@@ -55,6 +55,7 @@ const sbx = await client.sandboxes.create(
     template: "pt-base",              // or image: <Template> for an inline build
     type: "ephemeral",               // persistent (default) | ephemeral
     region: "fr-par",
+    runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
     ram_mb: 2048,
     disk_gb: 10,
@@ -72,7 +73,7 @@ The spec also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `m
 | `create(spec, opts?)` | Create, returns a `Sandbox` handle |
 | `get(id)` | Full sandbox state |
 | `connect(id)` | Hydrated handle for an existing sandbox |
-| `list({ limit?, offset?, state? })` | `{ rows, total, has_more }` |
+| `list({ limit?, offset?, state?, runtime? })` | `{ rows, total, has_more }` |
 | `iterate({ state?, pageSize? })` | Async generator over every page |
 | `rename(id, name)` | Set or clear the label (`null` clears) |
 | `delete(id)` | Destroy the sandbox |
@@ -89,6 +90,30 @@ await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node |
 ```
 
 `exec` and `runCode` default to a 30 second timeout. Raise it with `{ timeoutMs }`. When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Output is buffered. See [exec](../exec.md).
+
+## Run something that outlives the call
+
+Use `sbx.process` for a server, build, watcher, or REPL that should keep running
+after the starting request returns.
+
+```ts
+const p = await sbx.process.start({ cmd: ["npm", "run", "dev"], cwd: "/app" });
+
+for await (const ev of p.stream()) {
+  if (ev.type === "stdout") process.stdout.write(ev.text);
+  if (ev.type === "exit") break;
+}
+
+await p.signal("SIGTERM");
+```
+
+`sbx.process.start()` returns a `ProcessHandle`. Use it to stream or read output,
+send input, wait for completion, stop the program, or resize a PTY. Use
+`sbx.process.get(handle)` to reconnect later and `sbx.process.list()` to see the
+processes in a sandbox.
+
+See [managed processes](../processes.md) for when to use this API and the
+[API reference](/docs/api) for its complete contract.
 
 ## Work with files
 
@@ -194,6 +219,46 @@ const sbx = await client.sandboxes.create(
 
 Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, and Alpine. Chain steps to set env vars, the workdir, the user, and the entrypoint. Other steps install packages with pip, npm, or apt, and copy in local files. Finish with `build()`. Full guide: [declarative builder](../declarative-builder.md).
 
+## Spend a secret without holding it
+
+`client.secrets` stores an organization credential the sandbox never receives. The egress proxy writes it into the headers you name, for the exact hosts you allow. The value is never returned by any method.
+
+A binding grants the authority to make those requests, not access to the credential. It is not a claim that the sandbox can never read the value: a host you allow that echoes it back discloses it. Allow only hosts that consume the credential — see [secrets](../secrets.md#choose-the-allowed-hosts).
+
+```ts
+const secret = await client.secrets.create({
+  name: "search-api",
+  value: `Bearer ${process.env.SEARCH_API_KEY!}`,   // the FINISHED header value
+  allow: ["api.example.com"],         // exact hostnames, no wildcards
+  headers: ["authorization"],
+});
+// attach at create — the egress it needs is applied before the VM boots
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] });
+await sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum");   // the proxy adds the header
+```
+
+Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`new OpenAI({ apiKey: "unused" })`) — the proxy overwrites the header the guest set.
+
+| `client.secrets` | |
+|---|---|
+| `create({ name, value, allow, headers, description?, on_echo? })` | Store a credential; returns metadata |
+| `list({ limit?, cursor? })` | `{ items, total, cursor }` |
+| `get(id)` | Metadata plus this secret's live bindings |
+| `update(id, { description?, allow?, headers?, on_echo? })` | Edit metadata or the routing decision |
+| `rotate(id, value)` | New value, same bindings — bound sandboxes are not recreated |
+| `delete(id)` | Revoke every binding and erase the value |
+| `bind({ sandbox_id, secret, alias })` | Let one sandbox spend it (`env_name` is the same field, still accepted) |
+| `unbind(bindingId)` | Revoke one binding |
+
+| On a sandbox | |
+|---|---|
+| `sandboxes.create({ …, secrets: [...] })` | Attach at create (≤16). Entries are `"name"` or `{ secret, alias?, header? }` |
+| `sbx.secrets.list()` | What this box carries, and whether it is `armed` / `arming` / `unavailable` |
+| `sbx.secrets.set([...])` | Make the attached set be exactly this — re-sending an unchanged set is a no-op |
+| `sbx.secrets.detach(alias)` | Drop one, by the key you gave it |
+
+The allowlist is the security boundary: a sandbox can spend the credential against any host on it. A header transform carries a static, pre-formatted credential and cannot carry anything the client computes over (AWS SigV4, HMAC body signing, presigned URLs). Read [secrets](../secrets.md) before you widen an allowlist or design around the boundary.
+
 ## Other client methods
 
 | Method | |
@@ -244,3 +309,12 @@ type State = Schemas["schemas"]["SandboxState"];
 ```
 
 Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
+## Workers
+
+```ts
+await pt.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
+const { workers } = await pt.workers.list();            // name, script_name, version, cells
+await pt.workers.activate('pi-agent', version);         // { cells, restart_required }
+```
+
+`manifestFromWrangler(config)` is what `deploy` sends: celld's manifest fields, pinned against one celld wrote.

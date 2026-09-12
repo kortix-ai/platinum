@@ -152,9 +152,13 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 
 ## Allow only some destinations
 
-`allowOut` accepts IP addresses, CIDR blocks, hostnames and `*.` wildcards. `denyOut` accepts addresses only. Allow rules always win over deny rules.
+`allowOut` accepts IP addresses, CIDR blocks, hostnames and `*.` wildcards. `denyOut` accepts addresses only.
+
+Explicit address allows take first precedence. Explicit address denies beat hostname rules. A hostname rule beats only the catch-all default deny.
 
 Warning: a hostname allow-list needs `denyOut` to block everything else. The API rejects the combination without it.
+
+Use the literal `0.0.0.0/0` as the default-deny marker. Combining narrower blocks does not enable hostname exceptions.
 
 ```ts
 const sbx = await client.sandboxes.create({
@@ -187,6 +191,24 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 Platinum reads the hostname from the TLS server name on port 443 and the `Host` header on port 80. Traffic on other ports is filtered by address only. A hostname allow-list also permits DNS to `1.1.1.1` and `8.8.8.8` on port 53.
 
 Platinum resolves an allowed hostname itself and connects to that result. A sandbox cannot reach a different address by claiming an allowed name.
+
+## Combine secrets with network access
+
+Secret routing and network access are independent. A binding adds an exact credential route without replacing the user-owned network policy.
+
+| Network access | Result after attaching a secret |
+|---|---|
+| Open | Every destination remains reachable. Only the secret's exact HTTPS hosts receive the credential. |
+| Restricted | The secret's exact hosts become reachable. Every other destination remains blocked. |
+| Custom | Existing rules remain active. Explicit address denies still block matching secret destinations. |
+
+Removing the final binding removes only its managed routes. It restores the exact user-owned network policy.
+
+Restricted access limits where authenticated data can move. It does not prevent the sandbox from using the credential against an approved service.
+
+Warning: credential transforms support HTTP/1.1 over TCP port 443. They do not support QUIC, HTTP/3, HTTP/2, gRPC, ECH, mTLS, or certificate pinning.
+
+Unrelated passthrough traffic can still use every protocol allowed by the network policy.
 
 ## Update the policy on a running sandbox
 
@@ -246,6 +268,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 Platinum terminates TLS for a host that has a rule. Header injection into HTTPS is impossible otherwise. Platinum generates a certificate authority for that sandbox alone, trusts it inside the sandbox, and verifies the origin certificate on the outbound connection. Every host without a rule passes through untouched.
 
 Headers that control message framing are rejected. That list covers `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect` and the `Proxy-` headers.
+
+A rule's header values are part of the sandbox's policy, and readable back with `GET /v1/sandboxes/$ID/network`. For a credential, use a [secret](secrets.md) instead: the value is encrypted, is never returned by any endpoint, and is written into the header by the proxy on port 443 only. A rule carrying a secret is refused on port 80 with `426 Upgrade Required` rather than sent in the clear. A rule of your own static values, like the `X-Tenant` above, applies on either port.
 
 ## Understand a blocked connection
 

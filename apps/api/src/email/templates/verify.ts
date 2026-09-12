@@ -39,11 +39,19 @@ const C = {
   machined: '#36363c',
   text: '#e8e8ec',
   dim: '#a8a8af',
-  faint: '#5e5e64',
+  faint: '#8a8a91',
   metalA: '#fafafb',
   metalB: '#d8d8de',
 };
 const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+
+// Inbox preview text — the snippet a mail client shows under the subject. Left
+// to itself it grabs the first body copy, which just repeats the subject; this
+// says something new. The trailing zero-width run fills the snippet window.
+function preheader(text: string): string {
+  const spacer = '&#847;&zwnj;&nbsp;&#8203;'.repeat(30);
+  return `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;color:${C.bg};">${esc(text)}${spacer}</div>`;
+}
 
 export function renderVerifyEmail(p: VerifyEmailProps): { subject: string; html: string; text: string } {
   const to = esc(p.recipientEmail);
@@ -58,26 +66,48 @@ export function renderVerifyEmail(p: VerifyEmailProps): { subject: string; html:
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="dark" />
+<meta name="supported-color-schemes" content="dark" />
 <title>${esc(subject)}</title>
+<style>
+  :root { color-scheme: dark; supported-color-schemes: dark; }
+  @media only screen and (max-width: 480px) {
+    .pt-shell { padding: 20px 10px !important; }
+    .pt-pad { padding-left: 20px !important; padding-right: 20px !important; }
+    .pt-title { font-size: 19px !important; }
+  }
+</style>
 </head>
 <body style="margin:0;padding:0;background:${C.bg};">
+${preheader(`Confirm ${p.recipientEmail} so we know this address reaches you. The link expires in ${lifetime}.`)}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${C.bg};">
-  <tr><td align="center" style="padding:32px 16px;">
-    <table role="presentation" width="520" cellpadding="0" cellspacing="0" border="0" style="width:520px;max-width:100%;background:${C.card};border:1px solid ${C.hair};border-radius:0;">
-      <!-- brand bar -->
-      <tr><td style="padding:20px 28px;border-bottom:1px solid ${C.hair};">
-        <span style="font-family:${MONO};font-size:11px;letter-spacing:0.22em;text-transform:uppercase;color:${C.dim};">Platinum</span>
+  <tr><td align="center" class="pt-shell" style="padding:32px 16px;">
+    <!--[if mso]><table role="presentation" width="520" cellpadding="0" cellspacing="0" border="0" align="center"><tr><td><![endif]-->
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:520px;margin:0 auto;background:${C.card};border:1px solid ${C.hair};border-radius:0;">
+      <!-- brand bar: the shared Platinum lockup, a 12px solid square and the
+           wordmark in the SAME colour, exactly as apps/web/components/pt-logo.tsx
+           draws it in currentColor.
+           Deliberately NOT an image. Mail clients block remote images by
+           default, so the mark would often render as nothing; and since Gmail
+           does not invert images, a light mark would survive onto the inverted
+           light card and disappear. A background-coloured table cell inverts
+           together with its text, so the lockup stays correct in both modes. -->
+      <tr><td class="pt-pad" style="padding:20px 28px;border-bottom:1px solid ${C.hair};">
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+          <td width="12" height="12" bgcolor="${C.text}" style="width:12px;height:12px;background:${C.text};background-color:${C.text};font-size:12px;line-height:12px;">&nbsp;</td>
+          <td width="12" style="width:12px;font-size:12px;line-height:12px;">&nbsp;</td>
+          <td valign="middle" style="font-family:${MONO};font-size:12px;font-weight:400;letter-spacing:0.22em;line-height:12px;color:${C.text};white-space:nowrap;">PLATINUM</td>
+        </tr></table>
       </td></tr>
       <!-- body -->
-      <tr><td style="padding:32px 28px 8px;">
+      <tr><td class="pt-pad" style="padding:32px 28px 8px;">
         <div style="font-family:${MONO};font-size:10px;letter-spacing:0.18em;text-transform:uppercase;color:${C.faint};margin:0 0 8px;">Email verification</div>
-        <h1 style="font-family:${MONO};font-size:22px;line-height:1.3;font-weight:500;color:${C.metalA};margin:0 0 18px;">Verify your email</h1>
+        <h1 class="pt-title" style="font-family:${MONO};font-size:22px;line-height:1.3;font-weight:500;color:${C.metalA};margin:0 0 18px;">Verify your email</h1>
         <p style="font-family:${MONO};font-size:14px;line-height:1.6;color:${C.dim};margin:0 0 24px;">
           Confirm <span style="color:${C.text};">${to}</span> so we know this address reaches you.
         </p>
         <!-- CTA -->
         <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;">
-          <tr><td bgcolor="${C.metalA}" style="background:${C.metalA};background-image:linear-gradient(180deg, ${C.metalA} 0%, ${C.metalB} 100%);border:1px solid ${C.machined};border-radius:0;">
+          <tr><td bgcolor="${C.metalA}" style="background:${C.metalA};background-color:${C.metalA};border-radius:0;">
             <a href="${url}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:${MONO};font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#0a0a0c;text-decoration:none;">Verify email</a>
           </td></tr>
         </table>
@@ -85,13 +115,14 @@ export function renderVerifyEmail(p: VerifyEmailProps): { subject: string; html:
         <a href="${url}" target="_blank" style="font-family:${MONO};font-size:12px;color:${C.dim};word-break:break-all;">${url}</a>
       </td></tr>
       <!-- footer -->
-      <tr><td style="padding:24px 28px;border-top:1px solid ${C.hair};">
+      <tr><td class="pt-pad" style="padding:24px 28px;border-top:1px solid ${C.hair};">
         <p style="font-family:${MONO};font-size:11px;line-height:1.6;color:${C.faint};margin:0;">
           Sent to <span style="color:${C.dim};">${to}</span> &middot; This link expires in ${esc(lifetime)}.
           <br />If you did not ask to verify this address, you can ignore this email.
         </p>
       </td></tr>
     </table>
+    <!--[if mso]></td></tr></table><![endif]-->
   </td></tr>
 </table>
 </body>

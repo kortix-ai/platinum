@@ -48,74 +48,893 @@
 // trigger (POST /internal/gc/cas-sweep?dryRun=1) and run dry-run-first before
 // the daily real loop is trusted.
 
+import { capabilityLost } from './capabilityLoss';
+import { hostname } from 'node:os';
+import { randomBytes } from 'node:crypto';
 import { sql } from './db/client';
 import { isLeader } from './leader';
+import { readOwnMemory } from './memoryWatch';
+import { myDatacenters } from './regions';
+import { s3Cfg, makeClient, type S3Cfg } from './s3';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
 // not a tunable.
-const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
+export const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+// ── The two numbers below are load-bearing on EACH OTHER ─────────────────────
+//
+// cas/upload.go refreshes a dedup-hit chunk's LastModified only when it is
+// older than dedupRefreshMaxAge (24 h). That is what makes the pre-delete
+// freshness check in quarantineChunk able to see a mid-sweep reference at all —
+// and it is only sound while a chunk too young to be refreshed is also too
+// young to be classified:
+//
+//   classifiable  =>  mtime >= SAFETY_WINDOW_MS (48 h) at LIST time
+//   refreshed     =>  mtime >= DEDUP_REFRESH_MAX_AGE_MS (24 h) at HEAD time
+//
+// so an unrefreshed chunk has 48 - 24 = 24 h before it could be classified,
+// against a sweep that must finish inside that margin. Prod's longest measured
+// run is 8.7 h (2026-08-16, 366 k chunks), leaving 15 h of slack.
+//
+// Drop SAFETY_WINDOW_MS toward 24 h, or let a sweep run past 24 h, and the
+// guard goes quietly blind — no error, just chunks deleted out from under
+// manifests again. The relationship is asserted in casGC.revalidate.test.ts so
+// it fails loudly instead.
+export const DEDUP_REFRESH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const MAX_SWEEP_DURATION_MS = 12 * 60 * 60 * 1000;
+export const SWEEP_DURATION_ABORT = 'maximum safe sweep duration exceeded';
+
+/**
+ * The LastModified revalidation is only sound while a run finishes inside the
+ * blind-window budget documented above. This used to be a tested constant but
+ * not an enforced deadline, which allowed a live process to renew its lease for
+ * more than a day and keep moving chunks after the safety argument had expired.
+ */
+export function sweepDurationAbort(startedAt: number, now: number = Date.now()): string | undefined {
+  const elapsed = now - startedAt;
+  if (elapsed < MAX_SWEEP_DURATION_MS) return undefined;
+  return `${SWEEP_DURATION_ABORT}: ${Math.floor(elapsed / 60_000)}m >= ${
+    Math.floor(MAX_SWEEP_DURATION_MS / 60_000)}m; stopping before any more objects are moved`;
+}
 // Bounded delete fan-out. Scaleway Object Storage rate-limits per-bucket
 // request rate; 64-wide tripped "You're being rate limited!" on the initial
 // 320k-object cleanup. 24-wide stays under the throttle while still draining a
 // large backlog in a couple of minutes. Steady-state daily runs delete only a
 // handful, so this is never the bottleneck.
 const DELETE_CONCURRENCY = 24;
+// A quarantine costs four requests where a delete cost one, so it gets its own,
+// lower bound against the same per-bucket throttle.
+const QUARANTINE_CONCURRENCY = 8;
 // Daily — the leak is slow; there is nothing to gain from running it hotter,
 // and a destructive global sweep should be infrequent + observable.
-const RUN_INTERVAL_MS = 24 * 60 * 60 * 1000;
-// Let a freshly-elected leader settle (and let an operator catch a bad deploy)
-// before the first destructive run fires.
-const FIRST_RUN_DELAY_MS = 15 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** UTC hour the daily sweep is anchored to. Off-peak by default. */
+const GC_HOUR_UTC = Math.min(23, Math.max(0, parseInt(process.env.PT_CAS_GC_HOUR_UTC ?? '4', 10) || 0));
+/**
+ * Spread so several CPs do not converge on the same instant.
+ *
+ * Validated as FINITE, not merely clamped. `Math.max(0, NaN)` is `NaN`, which
+ * flows into `new Date(now + NaN).toISOString()` and throws — after
+ * `started = true`, so that process would never arm GC again and the failure
+ * would read as "GC silently stopped" rather than "bad env var".
+ */
+const GC_JITTER_MS = (() => {
+  const raw = Number(process.env.PT_CAS_GC_JITTER_MS ?? 30 * 60_000);
+  if (!Number.isFinite(raw) || raw < 0) {
+    console.warn(`[cas-gc-s3] PT_CAS_GC_JITTER_MS=${process.env.PT_CAS_GC_JITTER_MS} is not a non-negative number — using 0`);
+    return 0;
+  }
+  return raw;
+})();
 
-type S3Cfg = { bucket: string; endpoint: string; access: string; secret: string; region: string; prefix: string };
-
-function s3Cfg(): S3Cfg | null {
-  const bucket = process.env.PT_S3_BUCKET;
-  const endpoint = process.env.PT_S3_ENDPOINT;
-  const access = process.env.PT_S3_ACCESS_KEY;
-  const secret = process.env.PT_S3_SECRET_KEY;
-  if (!bucket || !endpoint || !access || !secret) return null;
-  return {
-    bucket,
-    endpoint: endpoint.startsWith('http') ? endpoint : `https://${endpoint}`,
-    access,
-    secret,
-    region: process.env.PT_S3_REGION ?? 'us-east-1',
-    prefix: (process.env.PT_S3_PREFIX ?? '').replace(/\/+$/, ''),
-  };
+/**
+ * The day's jitter offset — DETERMINISTIC, not random.
+ *
+ * Random-per-call jitter silently loses a day's GC. Say the anchor is 04:00 and
+ * a process rolls +20 min, so it is waiting for 04:20. It restarts at 04:05 —
+ * which, while the CP is recycling every ~25 minutes, is routine. The new
+ * process compares against the UNJITTERED 04:00, sees it passed, and schedules
+ * tomorrow. Today's sweep never happens, and nothing says so. Enough restarts
+ * landing in that window and GC stops running for days, which surfaces as
+ * ENOSPC on a host and reads as a host fault.
+ *
+ * Derived from the UTC date so every process, on every restart, computes the
+ * SAME instant for a given day — that is what makes the convergence guarantee
+ * true rather than merely intended. Salted with the hostname so a fleet still
+ * spreads across the window instead of stampeding one bucket.
+ *
+ * FNV-1a: tiny, no dependency, and its output distribution is far better than
+ * this needs.
+ */
+export function dailyJitterMs(now: number, jitterMs: number, salt: string): number {
+  if (!Number.isFinite(jitterMs) || jitterMs < 1) return 0;
+  const day = new Date(now).toISOString().slice(0, 10); // YYYY-MM-DD, UTC
+  const s = `${day}|${salt}`;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % Math.floor(jitterMs);
 }
 
-function makeClient(cfg: S3Cfg): any {
-  return new (Bun as any).S3Client({
-    bucket: cfg.bucket,
-    endpoint: cfg.endpoint,
-    region: cfg.region,
-    accessKeyId: cfg.access,
-    secretAccessKey: cfg.secret,
+/**
+ * Milliseconds until the next daily run, anchored to a UTC hour plus a stable
+ * per-day jitter.
+ *
+ * Pure and exported because the SCHEDULE is half the fix: the previous
+ * boot-relative timer (15 min after every process start) let a sweep that
+ * OOM-killed the control plane arm its own successor on the restart, which is
+ * why prod froze roughly hourly for two days. A wall-clock anchor cannot do
+ * that — a restart at 03:00 and one at 03:59 wait for the same instant.
+ *
+ * The jittered target is built BEFORE the past/future comparison. Comparing
+ * against the bare anchor and adding jitter afterwards is what skips a day.
+ */
+export function msUntilNextRun(
+  now: number, hourUtc: number, jitterMs: number, salt: string = hostname(),
+): number {
+  const d = new Date(now);
+  const anchor = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hourUtc, 0, 0, 0);
+  const today = anchor + dailyJitterMs(anchor, jitterMs, salt);
+  // Strictly future: exactly ON the target means tomorrow, never a zero wait
+  // that would spin a destructive sweep in a loop.
+  if (today > now) return today - now;
+  const tomorrowAnchor = anchor + DAY_MS;
+  return tomorrowAnchor + dailyJitterMs(tomorrowAnchor, jitterMs, salt) - now;
+}
+
+// The quarantine namespace's wire version: the reader contract a host must
+// implement before this sweep is allowed to move a byte into it. Bump only if
+// the trash key layout changes, and only together with cas.TrashChunkKey.
+export const CAS_TRASH_WIRE_VERSION = 1;
+
+// Host states that can still need to READ a chunk, now or shortly.
+//
+// Materialization happens on start/resume, so any host that can hold a running
+// VM can demand any chunk its manifests name. `draining` is in for the same
+// reason it is in LEASEABLE_HOST_STATES: it is still running every VM it holds.
+//
+// `quarantined` and `verifying` are in because BOTH CAN BECOME ACTIVE AGAIN
+// without any new information reaching this sweep. `quarantined` is an
+// operator-set sticky state (hosts.ts: "operator-set states and stay sticky"),
+// so it is one dashboard click from `ready`. `verifying` is the state a host
+// registers into, and nothing guarantees it registered on a current binary — a
+// rollback lands exactly there. Excluding them meant a host could sit out the
+// gate at v0, get flipped to ready, and immediately be asked to materialize
+// something whose chunks were moved while it was not being counted.
+//
+// `lost` and `gone` are deliberately OUT. Waiting on a box that is not
+// answering would wedge the sweep behind a dead machine forever, and this file
+// has learned twice now that a sweep which silently never runs is its own
+// outage. A `lost` host that comes back re-registers into `verifying`, which is
+// gated above, so it cannot slip in unnoticed either.
+//
+// `installing` is OUT because there is no agent yet to have an opinion: it has
+// never heartbeaten, so counting it would gate the sweep on every install in
+// progress. It becomes `verifying` before it can serve anything.
+export const QUARANTINE_READER_STATES = ['ready', 'draining', 'quarantined', 'verifying'] as const;
+
+// How many chunks move between gate re-checks. The gate is a statement about
+// the fleet AT AN INSTANT, and a sweep is not an instant — prod's took long
+// enough to move 118,837 objects across two days. A single check up front
+// licenses every move that follows it, including the ones that happen after an
+// agent rolls back or an operator un-quarantines a host still on an old build.
+//
+// 500 is ~a minute of moving at QUARANTINE_CONCURRENCY, so a fleet that
+// regresses is noticed in about that, against one extra host query per batch.
+const QUARANTINE_BATCH = 500;
+
+// ── The sweep's own memory ceiling ──────────────────────────────────────────
+// A CONTINGENCY, not the fix. readManifestText removes the growth; this bounds
+// what happens if some future body-materializing call, a larger fleet, or
+// ordinary request load walks the process toward the cgroup limit anyway.
+//
+// An incomplete sweep is a deferred cleanup — every chunk it did not classify
+// is still an orphan tomorrow, and the run is idempotent. An OOM is a control
+// plane outage. So when those two are the choices, the sweep yields.
+//
+// A FRACTION of the limit the kernel actually kills on, not a hardcoded size:
+// MemoryMax is 6 GiB today (measured on pt-cp), and a threshold in bytes
+// silently stops meaning anything the moment that changes.
+//
+// 0.75 is calibrated against a MEASURED healthy sweep, which is the only way
+// this number is worth anything — memoryWatch.ts has the scar tissue from
+// calibrating twice off a working set nobody had actually measured.
+//
+// Phase 2 replayed at full scale with the streaming read (5,390 manifests, a
+// live Set of 4.42 M distinct SHAs, Bun 1.3.14) peaks at 1.60 GiB rss, and
+// nearly all of it is the Set — heapUsed tracks it at 0.94-1.46 GiB. That part
+// is real, bounded and irreducible: it is what phase 3 classifies against.
+// On top of that the CP carries its own 0.26-0.99 GB, so a HEALTHY sweep can
+// legitimately reach ~2.6 GiB.
+//
+// So half the limit (3.0 GiB) would sit ~15% above normal operation and stand
+// the sweep down on good nights. 0.75 — 4.5 GiB — is ~1.7x the measured healthy
+// peak, and still leaves 1.5 GiB of headroom below the 6 GiB the kernel kills
+// at. For scale, the growth this replaces ran at ~4.6 MB/s, so even an
+// unbounded regression takes minutes to cross that last 1.5 GiB and the check
+// below runs every ~23 s.
+const SWEEP_MEM_ABORT_FRACTION = 0.75;
+
+// The abort reason's stable prefix. reportAbort dispatches on it, so it is a
+// contract between the two, not a message.
+const MEM_ABORT = 'memory guard:';
+
+/**
+ * Should the sweep stop here?
+ *
+ * Pure over a reading, because the DECISION is the part that has to be right
+ * and arranging a 3 GB control plane to test it is not an option.
+ *
+ * Reads the CGROUP, not process.memoryUsage(): the cgroup is the number the
+ * kernel kills on, and it counts precisely the native pages that made this
+ * incident invisible to heapUsed. No reading (a dev box, no cgroup v2) and no
+ * finite limit both mean "no ceiling to be measured against" — return null and
+ * let the sweep run rather than refusing to sweep on a box we cannot measure.
+ */
+export function sweepMemoryAbort(m: { usedBytes: number; limitBytes: number } | null): string | null {
+  if (!m || !Number.isFinite(m.limitBytes) || m.limitBytes <= 0) return null;
+  const ceiling = m.limitBytes * SWEEP_MEM_ABORT_FRACTION;
+  if (m.usedBytes < ceiling) return null;
+  const gib = (b: number) => (b / 1024 ** 3).toFixed(2);
+  return `${MEM_ABORT} rss ${gib(m.usedBytes)} GiB crossed ${Math.round(SWEEP_MEM_ABORT_FRACTION * 100)}%`
+    + ` of the ${gib(m.limitBytes)} GiB cgroup limit`;
+}
+
+/**
+ * Track consecutive memory stand-downs, and decide when one deserves a human.
+ *
+ * ONE stand-down is the mechanism working: the sweep noticed pressure, stopped
+ * without deleting anything, and the next daily run picks the same orphans up —
+ * they are still orphans tomorrow. Paging for that trains people to ignore the
+ * channel, which is the lesson of the 2026-08-07 alert-noise purge.
+ *
+ * TWO IN A ROW says something different: the sweep can no longer FINISH at this
+ * fleet size or under this load, so nothing is being reclaimed and it will not
+ * recover on its own. That is a capability loss and it gets a human.
+ *
+ * The whole policy is one pure function so both halves — the streak rule and
+ * the threshold — are testable without arranging a 3 GB control plane.
+ *
+ * Only a run that REACHED THE END clears the streak. Any other abort (a lost
+ * lease, a bad credential) says nothing about memory, so it must not launder
+ * the streak back to zero: otherwise a CP alternating "already running" with a
+ * memory stand-down never reaches two and never reports that GC has stopped.
+ */
+export function memAbortPolicy(
+  prev: number, res: { ran: boolean; reason?: string },
+): { streak: number; alert: boolean } {
+  const isMem = !!res.reason?.startsWith(MEM_ABORT);
+  const streak = res.ran ? 0 : isMem ? prev + 1 : prev;
+  return { streak, alert: isMem && streak >= 2 };
+}
+
+let memAbort = { streak: 0, alert: false };
+
+
+// ── Server-side copy ────────────────────────────────────────────────────────
+// Quarantine used to read the whole chunk into the control plane and write it
+// back: `arrayBuffer()` then `write(bytes)`. Both halves crossed the internet,
+// and the buffer was a NATIVE allocation the JS heap never accounted for — so
+// the collector felt no pressure and never reclaimed it. Measured on prod
+// 2026-08-09: a sweep pulled 2.3 GB from Scaleway and the CP's RSS tracked it
+// almost 1:1, from 0.16 GB to over 3 GB, until the cgroup killed the process.
+// Every ~hourly freeze since 2026-08-07 was one of those sweeps: boot -> 15 min
+// -> sweep -> OOM -> restart -> repeat.
+//
+// S3 can copy an object to another key entirely inside the storage backend.
+// The control plane sends one signed instruction and no bytes at all. Same
+// 1 MiB in the same place, byte-identical — the returned ETag matches the
+// source's exactly.
+//
+// Measured against the real Scaleway endpoint (s3.fr-par.scw.cloud) 2026-08-09,
+// two separate runs, both flat:
+//   exploratory canary, 200 x 1 MiB : RSS 71 -> 90 MB
+//   this code end-to-end, 150 x 1 MiB : RSS 97 -> 93 MB
+// The old path would have moved every one of those MiB through the process.
+//
+// Bun's S3Client has no CopyObject and presign() only signs method/acl, not
+// arbitrary headers — so `x-amz-copy-source` cannot be carried by anything
+// already in the tree. That leaves a SigV4 signer. aws4fetch is 88 KB and one
+// package; @aws-sdk/client-s3 measured 13 MB across five, for a single call, in
+// an apps/api that runs on eleven deliberately-chosen dependencies. Signing is
+// still not hand-rolled, which was the actual risk.
+//
+// S3-COMPATIBLE, not AWS-specific: pointed at the Scaleway endpoint with
+// Scaleway credentials, nothing goes near Amazon. Imported LAZILY so a control
+// plane that never sweeps never pays to load it.
+let awsClientPromise: Promise<any> | null = null;
+function awsClient(cfg: S3Cfg): Promise<any> {
+  if (!awsClientPromise) {
+    awsClientPromise = (async () => {
+      const { AwsClient } = await import('aws4fetch');
+      return new AwsClient({
+        accessKeyId: cfg.access, secretAccessKey: cfg.secret,
+        region: cfg.region, service: 's3',
+      });
+    })();
+  }
+  return awsClientPromise;
+}
+
+/**
+ * ETags arrive quoted, and from a RESPONSE BODY they arrive XML-escaped:
+ * `&#34;abc&#34;` where the same ETag in a header reads `"abc"`. Comparing the
+ * two forms raw returns false for a copy that is byte-perfect — and since a
+ * mismatch REFUSES the quarantine, that would have silently reclaimed nothing,
+ * for ever, while reporting success. Caught by the live canary, not by review.
+ */
+export function normalizeEtag(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const s = String(raw).replace(/&#34;|&quot;/g, '"').trim();
+  return s.replace(/^"+|"+$/g, '') || null;
+}
+
+/** Test seam: swap the copy implementation without reaching S3. */
+export type CopyFn = (bucket: string, srcKey: string, dstKey: string) => Promise<{ etag: string | null }>;
+let copyImpl: CopyFn | null = null;
+export function __setCopyImpl(fn: CopyFn | null): void { copyImpl = fn; awsClientPromise = null; }
+
+async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promise<{ etag: string | null }> {
+  if (copyImpl) return copyImpl(cfg.bucket, srcKey, dstKey);
+  const aws = await awsClient(cfg);
+  const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
+  const res = await aws.fetch(`${cfg.endpoint}/${cfg.bucket}/${enc(dstKey)}`, {
+    method: 'PUT',
+    // Path-style source, exactly as verified against Scaleway. The leading
+    // slash is required; the key is encoded per segment because slashes are
+    // structural and the prefix is operator-supplied.
+    headers: { 'x-amz-copy-source': `/${cfg.bucket}/${enc(srcKey)}` },
   });
+  const body = await res.text();
+  if (!res.ok) throw new Error(`CopyObject HTTP ${res.status}: ${body.slice(0, 200)}`);
+  // S3 writes the status line BEFORE the copy completes, so a failure can land
+  // inside a 200 with an <Error> body. A 200 without <CopyObjectResult> is that
+  // condition wearing a success code and must never be read as one.
+  if (!body.includes('<CopyObjectResult')) {
+    throw new Error(`CopyObject 200 with no CopyObjectResult (error inside a 200): ${body.slice(0, 200)}`);
+  }
+  return { etag: normalizeEtag(body.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1]) };
 }
 
-// The exact live-manifest set the host GC fetches via /internal/gc/chunk-
-// manifests, computed in-process here. Returns {bucket,key} pairs; bucket is
-// null for template manifests (→ default bucket).
-async function liveManifestKeys(): Promise<{ bucket: string | null; key: string }[]> {
+/**
+ * Read one manifest body WITHOUT letting Bun's S3 client materialize it.
+ *
+ * `S3File.text()` retains its response body for the lifetime of the PROCESS.
+ * Not a JS-heap retention — the collector cannot see it and cannot free it.
+ *
+ * Isolated against a local S3 endpoint serving a 1.05 MB manifest, on Bun
+ * 1.3.14 (the version prod runs), 5,390 sequential reads — the fleet's current
+ * live-manifest count:
+ *
+ *   .text()               rss   23.8 MB -> 4942.0 MB   (+1.05 MB per read)
+ *   this function         rss   23.8 MB ->  143.1 MB   (flat from ~1,500 on)
+ *
+ * heapUsed stayed under 53 MB in BOTH — which is exactly why this was invisible
+ * for four days and read as "not a leak". It is the same signature prod showed
+ * at 04:36 on 2026-08-10, heapUsed falling 0.40 GB while rss rose 0.64 GB.
+ *
+ * Ruled out as the mechanism, same harness, same body:
+ *   - plain fetch() of the identical body: FLAT at 96.6 MB over 2,000 reads.
+ *     So it is not HTTP, not the socket pool, and not the JS strings.
+ *   - Bun.gc(true) every 250 reads:        still +1.05 MB per read.
+ *   - a fresh S3Client every 250 reads:    still +1.05 MB per read.
+ *     So it is neither collectable nor held by the client object — dropping the
+ *     client does not drop it. That is why this streams instead of batching.
+ *   - .arrayBuffer() (+1.12 MB) and .json() (+1.19 MB) retain the same way;
+ *     .stat() (no body) does not. It is the body materialization, not the call.
+ *
+ * The stream path is byte-identical and fail-closed identically — verified on
+ * 1.3.14 against the same endpoint: NoSuchKey and AccessDenied both throw the
+ * same S3Error here as they do from .text(), and a good object returns the same
+ * 1072012 characters. That matters more than the memory: an unreadable manifest
+ * MUST keep aborting the sweep, because a short live set deletes live chunks.
+ *
+ * getReader() rather than `for await`: the reader protocol is stable across Bun
+ * versions, and this runs on whatever the CP happens to be deployed with.
+ */
+export async function readManifestText(client: any, key: string): Promise<string> {
+  const reader = client.file(key).stream().getReader();
+  const dec = new TextDecoder();
+  let out = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    // stream:true so a multi-byte character split across two chunks survives.
+    out += dec.decode(value as Uint8Array, { stream: true });
+  }
+  return out + dec.decode();
+}
+
+// THE live-manifest set, shared by both sweeps. This used to exist twice —
+// here and inline in the /internal/gc/chunk-manifests route — under a comment
+// asserting the two predicates were identical. They now differ on purpose, so
+// they get one definition rather than a comment promising they match.
+//
+// bucket is null for template manifests (→ default bucket).
+//
+// pinLocal answers "must a HOST keep these chunks on its disk?", and only the
+// host sweep reads it:
+//
+//   S3 sweep (below)      — ignores pinLocal and protects EVERY entry. S3 is
+//                           the backing store; a wrong delete is permanent
+//                           loss of a template or snapshot.
+//   host sweep (gc.go)    — keeps only pinLocal entries. Its chunk dir is a
+//                           cache in front of S3 (materialize.go: "correctness
+//                           comes from S3"), so a wrong delete is a re-fetch.
+//
+// For an identified host, a sandbox snapshot pins only on its current host or
+// on a host with a replica of the current snap_version. Every other host can
+// re-fetch those chunks from S3 if it later becomes responsible for the box.
+// Unknown identity deliberately falls back to pinning every non-archived snap.
+//
+// ARCHIVED sandboxes are the one class with no local presence even on those
+// hosts: archiving uploads the chunks and deletes the VM dir. Pinning them
+// locally anyway meant archiving freed a VM dir and left the same bytes in
+// cas-chunks forever: 1976 GiB of a 5.57 TiB host, measured on prod node-1.
+// Exactly 'archived' is unpinned; 'archiving' is mid-upload and stays pinned on
+// the host currently serving it.
+//
+// publishedAt answers "when did this reference last change?", and only the
+// phase-4 revalidation reads it. A snap manifest can be REPUBLISHED at a key
+// the sweep already saw — generation-unique keys make that rare on current
+// agents, but the fleet rolls independently and an older agent rewriting a
+// stable key must not become invisible. `snap_refs_uploaded_at` is stamped on
+// every snap-refs publish, so it catches the same-key case that comparing key
+// sets alone would miss — and it would miss it in the DATA-LOSS direction.
+// Templates are written once per id (a rebuild mints a new id and renames the
+// old row `__deleted_`), so for them a new key IS the new reference and this
+// stays null.
+export type LiveManifest = {
+  bucket: string | null; key: string; pinLocal: boolean;
+  // 'template' is written ONCE per id — a rebuild mints a new id and renames
+  // the old row `__deleted_` — so for it the key IS the identity and a key
+  // the sweep has already read cannot have changed underneath it. 'snap' can
+  // be republished at a key that is already in the set, which is why it needs
+  // a timestamp and the template does not.
+  kind: 'template' | 'snap';
+  publishedAt: number | null;
+};
+
+/**
+ * Resolve the host identity that may narrow a local CAS sweep.
+ *
+ * Only the authenticated AuthCtx is accepted. Headers, query parameters and
+ * request bodies are deliberately irrelevant: letting a caller choose another
+ * host would turn a cache-reclamation hint into an under-pinning primitive.
+ * An admin credential, bootstrap token, or legacy/unparseable host key has no
+ * reliable host identity, so callers pass null and retain the old conservative
+ * behaviour of pinning every non-archived sandbox snapshot.
+ */
+export function localGcHostId(auth: {
+  role?: string | null;
+  hostId?: string | null;
+  hostIdSource?: string | null;
+} | null | undefined): string | null {
+  if (auth?.role !== 'host' || auth.hostIdSource !== 'binding') return null;
+  const hostId = auth.hostId?.trim();
+  return hostId || null;
+}
+
+export async function liveManifestKeys(requestingHostId?: string | null): Promise<LiveManifest[]> {
+  // Region-scoped. A template built in another region has its manifest in THAT
+  // region's bucket, so this CP can neither read it nor is it responsible for
+  // the chunks it references. Without this filter the sweep tries to fetch a
+  // US manifest key out of the EU bucket, 404s, and — being fail-closed —
+  // ABORTS THE ENTIRE FLEET-WIDE SWEEP, permanently, from the day the first US
+  // template exists. No-op today: regionScope() is `true` until PT_REGION is set.
+  // PT_REGION IS ALREADY SET in both prod and dev (eu-west), so this filter is
+  // ACTIVE — not dormant. It matches everything today only because every host
+  // and sandbox sits in an eu-west datacenter.
+  //
+  // A NULL or empty region MUST be treated as ours. This is a GC live set: an
+  // over-inclusive set merely fails to reclaim something, while an
+  // under-inclusive one DELETES DATA. `'' = ANY(ARRAY[...])` is false, so
+  // without this clause an unregioned row drops out of the live set and the S3
+  // sweep frees its chunks — permanently, because for an ARCHIVED sandbox S3 is
+  // the only copy.
+  //
+  // Not hypothetical: prod carries sbx_01KYK6HNFFXRJR0ZGWZY6XR26C, archived,
+  // region '', WITH snap refs. Caught before this shipped. Fail-open here is
+  // the same discipline the rest of the module already applies (the non-empty
+  // guard, the 48h safety window, the abort on any unreadable manifest).
+  const dcs = myDatacenters();
+  // null is intentionally the compatibility/fail-closed mode. S3 callers omit
+  // the argument and therefore keep the global live set exactly as before;
+  // hosts whose authenticated identity is unavailable also over-pin rather
+  // than risk sweeping chunks they may still be serving.
+  const hostId = requestingHostId?.trim() || null;
   const tpls = (await sql`
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'`) as any[];
+       AND name NOT LIKE '%__deleted%'
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const snaps = (await sql`
-    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
-      FROM sandboxes
-     WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
-  const out: { bucket: string | null; key: string }[] = [];
-  for (const t of tpls) out.push({ bucket: null, key: t.key });
+    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
+           CASE
+             WHEN s.state = 'archived' THEN false
+             WHEN ${hostId === null} THEN true
+             WHEN s.host_id = ${hostId} THEN true
+             WHEN EXISTS (
+               SELECT 1 FROM sandbox_replicas r
+                WHERE r.sandbox_id = s.id
+                  AND r.host_id = ${hostId}
+                  AND r.snap_version = s.snap_version
+             ) THEN true
+             ELSE false
+           END AS pin_local,
+           snap_refs_uploaded_at AS published_at
+      FROM sandboxes s
+     WHERE s.deleted_at IS NULL
+       AND (s.snap_refs_rootfs_key IS NOT NULL OR s.snap_refs_mem_key IS NOT NULL)
+       AND (${dcs === null} OR s.region IS NULL OR s.region = ''
+            OR s.region = ANY(${dcs ?? []}::text[]))`) as any[];
+  const out: LiveManifest[] = [];
+  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true, kind: 'template', publishedAt: null });
   for (const s of snaps) {
-    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs });
-    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem });
+    const pinLocal = s.pin_local !== false;
+    // An unparseable/absent timestamp becomes null, which the revalidation
+    // treats as "cannot prove it is unchanged" and re-reads. Over-reading a
+    // manifest costs one GET; under-reading it deletes data.
+    const at = s.published_at ? new Date(s.published_at).getTime() : NaN;
+    const publishedAt = Number.isFinite(at) ? at : null;
+    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs, pinLocal, kind: 'snap', publishedAt });
+    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem, pinLocal, kind: 'snap', publishedAt });
   }
   return out;
+}
+
+/**
+ * Must phase 4 re-read this manifest, or are its SHAs already in the live set?
+ *
+ * Pure, and separate from the closure that uses it, because it is the whole
+ * correctness of the revalidation in four lines and both of its answers are
+ * expensive to get wrong: a false "new" re-reads a manifest for nothing (one
+ * GET), a false "seen" leaves the sweep deleting chunks something started
+ * referencing while it ran.
+ *
+ * A template is identified by its key — written once per id, a rebuild mints a
+ * new id — so a key already read cannot have changed underneath us.
+ *
+ * A snapshot can be republished AT A KEY ALREADY IN THE SET. Current agents
+ * write generation-unique snap keys, but the fleet rolls independently and an
+ * older agent rewriting a stable key must not become invisible, so the answer
+ * comes from `snap_refs_uploaded_at` rather than from the key. If that stamp is
+ * missing we cannot prove anything and re-read: prod carries zero such rows
+ * (3,001 snap rows, 0 null, measured 2026-08-19), so the safe answer is also
+ * the free one.
+ */
+export function isNewReference(
+  m: { key: string; kind: 'template' | 'snap'; publishedAt: number | null },
+  ingested: Map<string, number | null>,
+): boolean {
+  if (!ingested.has(m.key)) return true;
+  if (m.kind === 'template') return false;
+  if (m.publishedAt === null) return true;
+  return ingested.get(m.key) !== m.publishedAt;
+}
+
+const transientS3Err = (msg: string) =>
+  /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
+
+/**
+ * May this sweep move chunks into the quarantine namespace yet?
+ *
+ * The quarantine is only half a mechanism. Moving a chunk to chunks-trash/ is
+ * safe BECAUSE a reader that still needs it looks there and finds it
+ * (cas/materialize.go, "served from quarantine"). That reader ships in the
+ * host-agent, on its own rollout, days after the control plane that sweeps.
+ * Between the two the sweep is not reversible at all: a chunk it misjudges is,
+ * for every host on the old binary, exactly as gone as if it had been deleted —
+ * the failure the quarantine was built to remove.
+ *
+ * Nothing checked. The ordering held in prod on 2026-08-07 because a person
+ * remembered it, and the same person's runbook opens with "after the host
+ * rollout". A precondition that only a human enforces is one a new host
+ * install, a rollback, or a second region will eventually violate quietly. So
+ * it becomes a gate, on the same wire-version channel the org-secret datapath
+ * already uses (hosts.secret_policy_v).
+ *
+ * Fail CLOSED, and note WHICH hosts: not knowing what the fleet can read is not
+ * a licence to move data out from under it.
+ */
+export async function fleetCanReadQuarantine(): Promise<QuarantineGate> {
+  try {
+    const rows = (await sql`
+      SELECT id, agent_version, cas_trash_v
+        FROM hosts
+       WHERE state = ANY(${[...QUARANTINE_READER_STATES]}::text[])`) as any[];
+    return quarantineGate(rows.map(r => ({
+      id: r.id, agentVersion: r.agent_version, casTrashV: r.cas_trash_v,
+    })));
+  } catch (e: any) {
+    return { ok: false, reason: `host capability query failed (abort): ${e?.message ?? e}` };
+  }
+}
+
+/** Exactly the columns the decision needs — nothing else is read. */
+export type QuarantineReaderRow = { id: string; agentVersion: string | null; casTrashV: number | null };
+export type QuarantineGate = { ok: boolean; reason?: string };
+
+/**
+ * The policy half, pure, over the rows fleetCanReadQuarantine() fetched. Split
+ * out for the same reason orgSecrets/lease.ts splits hostLeaseGate from its
+ * query: this is a safety decision, so it should be testable by stating a fleet
+ * rather than by arranging one.
+ */
+export function quarantineGate(rows: QuarantineReaderRow[]): QuarantineGate {
+  // An empty fleet is not a green light. Either every host is down — in which
+  // case there is no hurry to reclaim — or this CP cannot see the fleet, and
+  // that is the state in which it is least entitled to move anything.
+  if (rows.length === 0) return { ok: false, reason: 'no ready/draining hosts — refusing to quarantine' };
+  const lagging = rows.filter(h => (h.casTrashV ?? 0) < CAS_TRASH_WIRE_VERSION);
+  if (lagging.length === 0) return { ok: true };
+  // Name the hosts. A refusal an operator cannot act on just becomes noise they
+  // learn to skip, and the action here is specific: roll THESE boxes.
+  const named = lagging.slice(0, 5)
+    .map(h => `${h.id}(v${h.casTrashV ?? 0}, agent ${h.agentVersion ?? '?'})`).join(', ');
+  return {
+    ok: false,
+    reason: `${lagging.length} of ${rows.length} hosts cannot read the quarantine namespace `
+      + `(need casTrashV>=${CAS_TRASH_WIRE_VERSION}): ${named}${lagging.length > 5 ? ', …' : ''}`
+      + ' — roll the host-agent before sweeping',
+  };
+}
+
+/** Where a chunk key's quarantined twin lives. */
+/**
+ * Membership set for hex chunk SHAs, held as sorted 64-bit prefixes.
+ *
+ * WHY THIS EXISTS — measured, prod 2026-08-15. The live set was
+ * `new Set<string>()`, one JS string per live chunk. At 5,462,413 live chunks
+ * that is roughly 765 MB of strings before hash-table overhead. The sweep
+ * reached rss=3.02 GB at 15:46:04Z and selfHeal's HANDOVER_FRACTION (0.50 of
+ * the 6 GB cgroup limit = 3.0 GB) swapped the colour out from under it: 3h46m
+ * of work discarded, the lease expired, ~363 GiB left unreclaimed.
+ *
+ * The bug was not the memory alone, it was TWO LIMITS FOR ONE RESOURCE. This
+ * sweep's own stand-down is memAbortPolicy's 0.75 x 6 GB = 4.5 GiB, so it was
+ * built expecting headroom it could never have — the guard protecting the CP
+ * always fired 1.5 GB earlier. A stand-down logs why and releases the lease; a
+ * handover just kills the work. The stricter mechanism silently won.
+ *
+ * Raising the handover is the wrong repair: it exists to swap BEFORE the 6 GB
+ * cgroup kill, and an OOM loses in-flight work without draining. So the sweep
+ * is made to fit instead — 8 bytes per SHA instead of ~140, about 44 MB at
+ * today's chunk count.
+ *
+ * SAFETY — the only property that matters, since this decides what gets
+ * deleted. A 64-bit prefix can collide, and the direction of that error is
+ * safe by construction: a live chunk's own prefix is always present, so has()
+ * can never return false for something live, and NO LIVE CHUNK CAN BE DELETED.
+ * A collision can only make an ORPHAN look live, which keeps it — less
+ * reclaim, never data loss. At 5.46 M entries the birthday probability of even
+ * one collision in a sweep is ~8e-7.
+ *
+ * Anything that is not exactly 64 lowercase hex chars goes to a string
+ * fallback rather than being dropped, so behaviour is identical to the Set for
+ * malformed input instead of risking a live chunk being unmatched.
+ */
+export class ShaPrefixSet {
+  private buf = new BigUint64Array(1 << 16);
+  private n = 0;
+  private sealedAt = -1;
+  /** Non-hex or wrong-length SHAs — expected empty; keeps exact Set parity. */
+  private readonly odd = new Set<string>();
+
+  private static prefix(sha: string): bigint | null {
+    if (sha.length !== 64) return null;
+    let v = 0n;
+    for (let i = 0; i < 16; i++) {
+      const c = sha.charCodeAt(i);
+      let d: number;
+      if (c >= 48 && c <= 57) d = c - 48;            // 0-9
+      else if (c >= 97 && c <= 102) d = c - 87;      // a-f
+      else if (c >= 65 && c <= 70) d = c - 55;       // A-F
+      else return null;
+      v = (v << 4n) | BigInt(d);
+    }
+    return v;
+  }
+
+  add(sha: string): void {
+    // Re-arm the seal guard on EVERY add, including the malformed path. The
+    // buffer is still sorted after an odd-only add, so this is stricter than
+    // strictly needed — but "any add requires a re-seal" is one invariant to
+    // hold in your head instead of two, and the cost is one extra sort.
+    this.sealedAt = -1;
+    const p = ShaPrefixSet.prefix(sha);
+    if (p === null) { this.odd.add(sha); return; }
+    if (this.n === this.buf.length) this.compact();
+    this.buf[this.n++] = p;
+  }
+
+  /**
+   * Sort + dedupe in place. Called on overflow as well as by seal(), so a
+   * manifest set whose chunk REFERENCES far exceed its distinct chunks (the
+   * normal case for CAS — that is the point of it) never grows the buffer past
+   * what the distinct count needs.
+   */
+  private compact(): void {
+    const a = this.buf.subarray(0, this.n);
+    a.sort();
+    let w = 0;
+    for (let r = 0; r < a.length; r++) if (r === 0 || a[r] !== a[r - 1]) a[w++] = a[r]!;
+    this.n = w;
+    // Still nearly full after deduping → genuinely that many distinct SHAs.
+    if (this.n > (this.buf.length >>> 1)) {
+      const bigger = new BigUint64Array(this.buf.length * 2);
+      bigger.set(this.buf.subarray(0, this.n));
+      this.buf = bigger;
+    }
+  }
+
+  seal(): void { this.compact(); this.sealedAt = this.n; }
+
+  get size(): number { return this.n + this.odd.size; }
+
+  has(sha: string): boolean {
+    if (this.sealedAt !== this.n) {
+      throw new Error('ShaPrefixSet.has() before seal() — the live set is not sorted, every chunk would read as an orphan');
+    }
+    if (this.odd.size && this.odd.has(sha)) return true;
+    const p = ShaPrefixSet.prefix(sha);
+    if (p === null) return false;
+    let lo = 0, hi = this.n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const v = this.buf[mid]!;
+      if (v === p) return true;
+      if (v < p) lo = mid + 1; else hi = mid - 1;
+    }
+    return false;
+  }
+}
+
+/**
+ * One object's LastModified in epoch-ms, or null if it cannot be established.
+ *
+ * Null is not "unchanged" — every caller here treats it as a refusal. The three
+ * ways to get it (missing object, a backend that omits the header, a thrown
+ * request) are indistinguishable from this side, and only one of them is
+ * benign, so they collapse to the safe answer.
+ *
+ * LIST and HEAD are compared against each other, so the parse has to be the
+ * same on both: `lastModified` arrives as a Date from one and an RFC-1123
+ * string from the other depending on the client, and `new Date(...)` folds
+ * both. Second-resolution on the wire is fine — this asks "did it change?",
+ * never "by how much?".
+ */
+export async function statMtimeMs(client: any, key: string): Promise<number | null> {
+  const st = await client.file(key).stat().catch(() => null);
+  if (!st?.lastModified) return null;
+  const ms = new Date(st.lastModified).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
+  const sha = chunkKey.slice(chunkKey.lastIndexOf('/') + 1);
+  return `${trashPrefix}${sha.slice(0, 2)}/${sha}`;
+}
+
+/**
+ * Move one chunk out of the live namespace, reversibly.
+ *
+ * Copy first, PROVE the copy landed with the same byte count, and only then drop
+ * the original. The size check is the whole safety argument: if the read is
+ * short, the write fails, or the landed object is the wrong size, the source is
+ * left exactly where it was and the chunk is simply swept again next run. There
+ * is no ordering here that can end with zero copies.
+ *
+ * Idempotent: a trash object of the right size already present means a previous
+ * run got as far as the copy, so it goes straight to dropping the source.
+ *
+ * `classifiedMtimeMs` is the LastModified this key had when phase 3 judged it an
+ * orphan, and it is checked again in the instant before the DELETE. Every other
+ * guard in this sweep answers "was this an orphan when we looked?"; this one is
+ * the only one that answers "is it still?" against the irreversible step itself.
+ * A writer that dedups onto a classified chunk now refreshes its LastModified
+ * (cas/upload.go), so a changed value means someone took a reference during the
+ * hours this sweep has been running — and the source stays exactly where it is.
+ * A stat that FAILS also refuses: not knowing is not a licence to delete.
+ *
+ * Pass null (or omit) to skip that check — that is the pre-existing behaviour,
+ * kept so callers that never classified the object are not forced to invent a
+ * timestamp.
+ *
+ * `allowDelete` is a synchronous final fence for run-scoped safety proofs such
+ * as deadline and lease ownership. It runs immediately before the irreversible
+ * source DELETE on BOTH copy paths. A refusal leaves both namespaces intact:
+ * this call may have copied the object, but withdrawing that copy after losing
+ * the run's proof would itself be an unlicensed destructive mutation.
+ *
+ * Exported so this can be exercised against a real bucket — it is the only part
+ * of the sweep that destroys anything.
+ */
+export async function quarantineChunk(
+  client: any, key: string, size: number, trashPrefix: string, cfg: S3Cfg,
+  classifiedMtimeMs?: number | null, allowDelete?: () => string | undefined,
+): Promise<boolean> {
+  const trashKey = trashKeyFor(key, trashPrefix);
+  const expect = typeof size === 'number' && size > 0 ? size : null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const already = await client.file(trashKey).stat().catch(() => null);
+      if (!already || (expect !== null && already.size !== expect)) {
+        // The bytes are copied INSIDE the storage backend and never enter this
+        // process — see serverSideCopy for why reading them here cost us eight
+        // OOM kills. Throws on any failure, which lands in the retry below with
+        // the source still in place.
+        const { etag: copyEtag } = await serverSideCopy(cfg, key, trashKey);
+        const landed = await client.file(trashKey).stat();
+        // Same guarantee as before, one step shorter. The old path proved
+        // landed.size === bytes.byteLength === expect; without the bytes we
+        // compare landed.size to expect directly, which is what that chain
+        // established anyway.
+        if (expect !== null && landed.size !== expect) {
+          console.warn(`[cas-gc-s3] ${trashKey}: copy landed ${landed.size}, LIST said ${expect} — not deleting source`);
+          return false;
+        }
+        // Content identity, which reading the bytes never actually checked: it
+        // only ever compared LENGTHS. CopyObject echoes the object's ETag, so a
+        // mismatch against what is now at rest means the thing we are about to
+        // trust is not the thing the copy produced — a concurrent overwrite, or
+        // a copy that did not land. Costs no extra request.
+        // BOTH sides normalized here, not upstream. The body form (&#34;x&#34;)
+        // and the header form ("x") are the same ETag, and a comparison that
+        // depends on some caller having already folded them is one refactor
+        // away from silently refusing every quarantine. Normalize where the
+        // comparison happens.
+        const atRest = normalizeEtag(landed?.etag);
+        const copied = normalizeEtag(copyEtag);
+        if (copied && atRest && copied !== atRest) {
+          console.warn(`[cas-gc-s3] ${trashKey}: etag ${atRest} != copy ${copied} — not deleting source`);
+          return false;
+        }
+      }
+      // LAST LOOK, on both paths into this line — the fresh-copy one above and
+      // the idempotent already-in-trash one that skips the copy entirely.
+      //
+      // Everything before this point reasoned about a snapshot taken hours ago:
+      // the live set was frozen at t0 and the LIST that classified this key
+      // finished, in prod, up to 4.8 h before the move reaches it. A dedup HEAD
+      // does not move LastModified, which is why the 48 h safety window never
+      // protected a re-referenced chunk; a dedup that REFRESHES it (upload.go)
+      // does, and this is where that refresh is read.
+      if (classifiedMtimeMs != null) {
+        const now = await statMtimeMs(client, key);
+        if (now === null) {
+          console.warn(`[cas-gc-s3] ${key}: source stat failed before delete — not deleting`);
+          return false;
+        }
+        if (now !== classifiedMtimeMs) {
+          console.warn(`[cas-gc-s3] ${key}: touched since classification (${
+            new Date(classifiedMtimeMs).toISOString()} -> ${new Date(now).toISOString()}) — not deleting`);
+          // Keep the trash copy even when THIS call made it. A stale run can
+          // reach this branch after another CP has taken the lease and begun
+          // trusting that trash object; withdrawing it is then a cross-run
+          // source delete and can leave the successor with zero copies. The
+          // duplicate is reversible and tiny compared with that loss mode.
+          return false;
+        }
+      }
+      const stop = allowDelete?.();
+      if (stop) {
+        console.warn(`[cas-gc-s3] ${key}: final delete fence refused: ${stop}`);
+        return false;
+      }
+      await client.delete(key);
+      return true;
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (!transientS3Err(msg) || attempt === 2) {
+        console.warn(`[cas-gc-s3] quarantine ${key} (attempt ${attempt + 1}): ${msg}`);
+        if (!transientS3Err(msg)) return false;
+      }
+      await Bun.sleep(250 * (attempt + 1) ** 2); // 250ms, 1s
+    }
+  }
+  return false;
 }
 
 export type CasGcResult = {
@@ -128,6 +947,13 @@ export type CasGcResult = {
   orphans: number;
   skippedFresh: number;
   freed: number; // chunks actually deleted (0 in dry-run)
+  // Orphans that became referenced again between classification and the move,
+  // and were therefore left alone. This is the race counter: on the first night
+  // after this shipped it should be NONZERO, because that is what the sweep was
+  // doing silently before. A run of zeroes means either the fleet is quiet or
+  // the revalidation stopped working — read it next to the host-side
+  // cas-quarantine-hit rate, which should fall as this rises.
+  skippedRelive: number;
   bytesOrphan: number;
   bytesFreed: number;
   otherBuckets: string[]; // snap buckets != configured bucket, left unswept
@@ -140,15 +966,297 @@ export type CasGcResult = {
  */
 export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcResult> {
   const t0 = Date.now();
+  // Single holder, fleet-wide. The daily tick is leader-gated but the manual
+  // trigger (POST /internal/gc/cas-sweep) is not, and two sweeps overlapping is
+  // not the harmless duplicate it was when this only issued DELETEs: one run can
+  // be moving a chunk to trash while the other reads chunks/ and concludes it is
+  // already gone.
+  //
+  // A LEASE ROW, not pg_advisory_lock. A session-level advisory lock needs the
+  // connection pinned for the whole sweep, and it is pinned for neither hop:
+  // postgres-js hands each query whichever pooled connection is free, and prod
+  // sits behind a transaction pooler on top of that (db/client.ts). So the
+  // unlock runs on a backend that does not hold the lock, returns false, and the
+  // lock stays on the backend that took it — after which every later sweep that
+  // draws a different connection reports "already running" and the GC is off for
+  // good, silently, which is the exact failure this file's own abort logging was
+  // just added to catch. leader.ts spells the same reasoning out at line 3 and
+  // is why leader_lease exists; this is a second scope in that table.
+  const holder = `cas-sweep-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  let renew: ReturnType<typeof setInterval> | undefined;
+  let leaseGuard: SweepLeaseGuard | undefined;
+  if (!opts.dryRun) {
+    const initialLeaseRequestStartedAt = performance.now();
+    const initialLease = await sweepLeaseRequest(holder);
+    if (initialLease !== 'held') {
+      return { ran: false, dryRun: false, liveManifests: 0, liveChunks: 0, scanned: 0, orphans: 0,
+        skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
+        reason: initialLease === 'lost'
+          ? 'another cas sweep is already running'
+          : 'sweep lease could not be confirmed (database request failed)',
+        ms: Date.now() - t0 };
+    }
+    // The sweep is O(objects in the bucket) and a quarantine is four requests
+    // where a delete was one, so its runtime has no useful upper bound to pick a
+    // TTL from. Renewing on a timer keeps the lease alive for exactly as long as
+    // this process is alive to renew it: a CP killed mid-sweep stops renewing
+    // and the next run takes over one TTL later, while a slow-but-healthy sweep
+    // is never stolen from. unref'd so it cannot hold the process open.
+    leaseGuard = newSweepLeaseGuard(
+      () => sweepLeaseRequest(holder), () => performance.now(), SWEEP_LEASE_MS,
+      initialLeaseRequestStartedAt,
+    );
+    // Keep the existing timer cadence. The guard coalesces a slow query with the
+    // next tick, tolerates a transient unknown result while the previous local
+    // proof remains valid, and every source DELETE checks that proof.
+    renew = setInterval(() => { void leaseGuard?.renew(); }, SWEEP_LEASE_RENEW_MS);
+    renew.unref?.();
+  }
+  try {
+    const res = await runCasChunkGcInner(opts, t0, leaseGuard);
+    // Dry runs classify without moving anything and are operator-triggered, so
+    // they are not evidence about the nightly sweep's health either way.
+    if (!opts.dryRun) memAbort = memAbortPolicy(memAbort.streak, res);
+    return res;
+  } finally {
+    if (!opts.dryRun) {
+      if (renew) clearInterval(renew);
+      // Scoped to `holder`, so a run that already lost its lease to a takeover
+      // cannot delete the row belonging to the sweep that supplanted it.
+      await sql`DELETE FROM leader_lease WHERE scope = ${SWEEP_LEASE_SCOPE} AND holder = ${holder}`
+        .catch((e: any) => console.warn(`[cas-gc-s3] lease release failed (expires in ${
+          Math.round(SWEEP_LEASE_MS / 1000)}s regardless): ${e?.message ?? e}`));
+    }
+  }
+}
+
+// Scope key in leader_lease. Distinct from leader.ts's 'global' / 'region:<dc>'
+// rows, which is the whole reason that table keys on an opaque scope string.
+export const SWEEP_LEASE_SCOPE = 'cas-sweep';
+const SWEEP_LEASE_MS = 10 * 60 * 1000;
+const SWEEP_LEASE_RENEW_MS = 2 * 60 * 1000; // 5× headroom against the TTL
+export const SWEEP_LEASE_ABORT = 'sweep lease no longer held';
+export type SweepLeaseStatus = 'held' | 'lost' | 'unknown';
+
+export type SweepLeaseGuard = {
+  renew(): Promise<boolean>;
+  stopReason(): string | undefined;
+};
+
+/**
+ * Local proof that this run still owns the database lease.
+ *
+ * A timer alone is not proof: an event-loop stall can postpone it past the TTL,
+ * and a failed renewal previously vanished into `void`. A confirmed competing
+ * holder, local proof expiry, or clock regression permanently fences the run.
+ * An unknown DB result gets retries only inside the already-proven TTL.
+ */
+export function newSweepLeaseGuard(
+  renewLease: () => Promise<SweepLeaseStatus>, now: () => number = () => performance.now(),
+  leaseMs: number = SWEEP_LEASE_MS, initialRequestStartedAt: number = now(),
+): SweepLeaseGuard {
+  // DB expiry is assigned while handling the request, never before its local
+  // start. requestStart + TTL is therefore a proven LOWER bound on expiry;
+  // responseTime + TTL would overstate it by the request's latency.
+  let validUntil = initialRequestStartedAt + leaseMs;
+  let lastObservedAt = initialRequestStartedAt;
+  let lost: string | undefined;
+  let inFlight: Promise<boolean> | undefined;
+  const sampleNow = () => {
+    const current = now();
+    // Production uses performance.now(), but keep the proof fail-closed even if
+    // a future caller accidentally supplies a wall clock or a broken test fake.
+    // A clock that moves backwards cannot prove how much of the DB TTL remains.
+    if (!lost && current < lastObservedAt) {
+      lost = `${SWEEP_LEASE_ABORT}: local monotonic clock moved backwards`;
+    }
+    if (current > lastObservedAt) lastObservedAt = current;
+    return current;
+  };
+  const stopReason = () => {
+    const current = sampleNow();
+    if (!lost && current >= validUntil) {
+      lost = `${SWEEP_LEASE_ABORT}: local validity expired before renewal`;
+    }
+    return lost;
+  };
+  const runRenewal = async () => {
+    if (stopReason()) return false;
+    const requestStartedAt = sampleNow();
+    if (lost) return false;
+    const status = await renewLease();
+    // The query itself can stall past the locally proven TTL. Do not let a
+    // late successful response resurrect a run that another CP was entitled
+    // to take over while we were waiting.
+    if (stopReason()) return false;
+    if (status === 'lost') {
+      lost = `${SWEEP_LEASE_ABORT}: database confirmed another holder`;
+      return false;
+    }
+    // A failed request proves neither loss nor renewal. Keep using the prior
+    // lower bound and let the 2m timer retry; final deletes stop at its 10m
+    // expiry if the database stays unavailable.
+    if (status === 'unknown') return true;
+    // Defensive even though renewals are coalesced: completion order can never
+    // move the locally proven expiry backwards.
+    validUntil = Math.max(validUntil, requestStartedAt + leaseMs);
+    return true;
+  };
+  return {
+    stopReason,
+    renew() {
+      if (stopReason()) return Promise.resolve(false);
+      if (!inFlight) {
+        inFlight = runRenewal().finally(() => { inFlight = undefined; });
+      }
+      return inFlight;
+    },
+  };
+}
+
+/**
+ * Claim or renew the sweep lease. True iff we hold it afterwards.
+ *
+ * One atomic statement, the same shape leader.ts uses: the row is taken only
+ * when it is ours already (a renew) or the previous holder's lease has lapsed.
+ * `holder` is minted per RUN rather than per process, so two sweeps started in
+ * one CP contend with each other exactly as two CPs would.
+ */
+export async function sweepLeaseRequest(holder: string): Promise<SweepLeaseStatus> {
+  const ttl = `${Math.round(SWEEP_LEASE_MS / 1000)} seconds`;
+  try {
+    const rows = await sql<{ holder: string }[]>`
+      INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at)
+      VALUES (${SWEEP_LEASE_SCOPE}, ${holder}, now(), now(), now() + ${ttl}::interval)
+      ON CONFLICT (scope) DO UPDATE
+        SET holder      = ${holder},
+            acquired_at = CASE WHEN leader_lease.holder = ${holder}
+                               THEN leader_lease.acquired_at ELSE now() END,
+            renewed_at  = now(),
+            expires_at  = now() + ${ttl}::interval
+        WHERE leader_lease.holder = ${holder}
+           OR leader_lease.expires_at < now()
+      RETURNING holder
+    `;
+    return rows.length > 0 && rows[0]!.holder === holder ? 'held' : 'lost';
+  } catch (e: any) {
+    console.warn(`[cas-gc-s3] lease request failed (ownership unknown): ${e?.message ?? e}`);
+    return 'unknown';
+  }
+}
+
+/** Compatibility/test helper: true only when the database positively confirms ownership. */
+export async function claimSweepLease(holder: string): Promise<boolean> {
+  return (await sweepLeaseRequest(holder)) === 'held';
+}
+
+/**
+ * Move the orphan set in batches, re-asking the gate before each one.
+ *
+ * Takes its gate and its mover as functions so the stop behaviour can be tested
+ * against a fleet that regresses mid-sweep — the case that matters and the one
+ * that is impossible to arrange against a real bucket.
+ *
+ * Stopping early is deliberately NOT a failure. Every batch that ran was
+ * licensed by a gate that was open when it ran, and those moves are safe and
+ * reversible; the run reports how far it got and the next one resumes, because
+ * a chunk that is still an orphan is still an orphan tomorrow.
+ *
+ * `revalidate` re-asks the OTHER question, the one the orphan list itself can no
+ * longer answer: has anything started referencing these chunks since they were
+ * classified? It runs before EVERY batch INCLUDING THE FIRST, and that first
+ * call is the important one — it is what retires the entire phase-3 LIST window
+ * (prod: up to 4.8 h) in a single step, before one object has moved. It returns
+ * the set of SHAs that have become live; anything in it is skipped, not moved.
+ *
+ * A revalidation that THROWS stops the run exactly like a closed gate. A new
+ * manifest we failed to read could reference any orphan in this list, so
+ * continuing would be the under-inclusive live set this file forbids — the one
+ * error class where "carry on and try again tomorrow" destroys data.
+ */
+export async function quarantineInBatches(args: {
+  keys: string[];
+  sizes: number[];
+  gate: () => Promise<QuarantineGate>;
+  // The index is passed because the caller carries per-orphan data parallel to
+  // `keys` (the classification mtime). Looking it up by key instead would be a
+  // linear scan per move — 366 k² on prod's worst night.
+  move: (key: string, size: number, index: number) => Promise<boolean>;
+  revalidate?: () => Promise<{ has(sha: string): boolean }>;
+  batchSize?: number;
+  concurrency?: number;
+}): Promise<{ moved: number; skippedRelive: number; stoppedBy?: string }> {
+  const batchSize = args.batchSize ?? QUARANTINE_BATCH;
+  const concurrency = args.concurrency ?? QUARANTINE_CONCURRENCY;
+  let moved = 0, skippedRelive = 0;
+  let relive: { has(sha: string): boolean } | null = null;
+  for (let start = 0; start < args.keys.length; start += batchSize) {
+    const gate = await args.gate();
+    if (!gate.ok) {
+      if (moved) {
+        console.warn(`[cas-gc-s3] stopping after ${moved} of ${args.keys.length}: ${gate.reason}`);
+      }
+      return { moved, skippedRelive, stoppedBy: gate.reason };
+    }
+    if (args.revalidate) {
+      try {
+        relive = await args.revalidate();
+      } catch (e: any) {
+        const reason = `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`;
+        console.warn(`[cas-gc-s3] stopping after ${moved} of ${args.keys.length}: ${reason}`);
+        return { moved, skippedRelive, stoppedBy: reason };
+      }
+    }
+    const end = Math.min(start + batchSize, args.keys.length);
+    let i = start;
+    const worker = async () => {
+      while (i < end) {
+        const idx = i++;
+        const key = args.keys[idx]!;
+        // Referenced since it was classified: the exact race this guard exists
+        // for. Not an error and not a stop — the chunk is simply live again, and
+        // a chunk that is live is not garbage.
+        if (relive?.has(key.slice(key.lastIndexOf('/') + 1))) { skippedRelive++; continue; }
+        if (await args.move(key, args.sizes[idx] ?? 0, idx)) moved++;
+      }
+    };
+    // Lower than the delete concurrency: a quarantine is a GET + PUT + stat +
+    // DELETE rather than one DELETE, and 64-wide already tripped Scaleway's
+    // per-bucket throttle on the original cleanup.
+    await Promise.all(Array.from({ length: Math.min(concurrency, end - start) }, worker));
+  }
+  return { moved, skippedRelive };
+}
+
+/** A final source-delete fence is as terminal as a closed batch gate. */
+export function mergeQuarantineStop(
+  stoppedBy: string | undefined, finalDeleteStop: string | undefined,
+): string | undefined {
+  // Prefer the final fence: when it fired in the last batch there may be no
+  // next batch gate to report it, and it names the actual safety proof lost.
+  return finalDeleteStop ?? stoppedBy;
+}
+
+export type QuarantineStopKind = 'duration' | 'lease' | 'gate' | undefined;
+export function quarantineStopKind(stop: string | undefined): QuarantineStopKind {
+  if (!stop) return undefined;
+  if (stop.startsWith(SWEEP_DURATION_ABORT)) return 'duration';
+  if (stop.startsWith(SWEEP_LEASE_ABORT)) return 'lease';
+  return 'gate';
+}
+
+async function runCasChunkGcInner(
+  opts: { dryRun: boolean }, t0: number, leaseGuard?: SweepLeaseGuard,
+): Promise<CasGcResult> {
   const base: CasGcResult = {
     ran: false, dryRun: opts.dryRun, liveManifests: 0, liveChunks: 0, scanned: 0,
-    orphans: 0, skippedFresh: 0, freed: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [], ms: 0,
+    orphans: 0, skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [], ms: 0,
   };
   const cfg = s3Cfg();
   if (!cfg) return { ...base, reason: 'S3 not configured (PT_S3_* unset)', ms: Date.now() - t0 };
 
   // 1) Live manifest keys.
-  let manifests: { bucket: string | null; key: string }[];
+  let manifests: LiveManifest[];
   try {
     manifests = await liveManifestKeys();
   } catch (e: any) {
@@ -159,17 +1267,49 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   }
 
   // 2) Union every live manifest's chunk SHAs. ANY fetch/parse failure aborts.
-  const live = new Set<string>();
+  const live = new ShaPrefixSet();
   const otherBuckets = new Set<string>();
+  // What this run has already folded into `live`, so phase 4 can re-ask the DB
+  // and read ONLY what is new. Key → the publishedAt it was ingested at (null
+  // for templates, which are written once per id). ~5.4 k entries in prod: a
+  // rounding error next to the 5.5 M-SHA set it guards, and bounded by the same
+  // manifest count the memory checkpoints already accept.
+  const ingestedAt = new Map<string, number | null>();
   const defClient = makeClient(cfg);
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
-  for (const m of manifests) {
-    if (m.bucket && m.bucket !== cfg.bucket) otherBuckets.add(m.bucket);
+  for (let i = 0; i < manifests.length; i++) {
+    const durationStop = sweepDurationAbort(t0);
+    if (durationStop) {
+      return { ...base, liveManifests: manifests.length,
+        reason: `${durationStop}; stopped after ${i} of ${manifests.length} manifests, nothing deleted`,
+        ms: Date.now() - t0 };
+    }
+    const m = manifests[i]!;
+    // Every 100 manifests: ~54 cgroup reads across the whole phase, against a
+    // phase that issues 5,390 network GETs. The cost is not measurable and the
+    // check is what keeps a bad day from becoming an outage.
+    if (i > 0 && i % 100 === 0) {
+      const stop = sweepMemoryAbort(await readOwnMemory());
+      if (stop) {
+        return { ...base, liveManifests: manifests.length,
+          reason: `${stop} — stopped after ${i} of ${manifests.length} manifests, nothing deleted; next run retries`,
+          ms: Date.now() - t0 };
+      }
+    }
+    // A manifest in ANOTHER region's bucket is not ours to read, and not ours
+    // to protect: with region-local storage its chunks live in that bucket too,
+    // so nothing it references can be in the prefix we delete from. Skip it and
+    // record the bucket. Previously we fetched it and a failure aborted the
+    // whole sweep — which is precisely how a second region would have silently
+    // stopped all garbage collection fleet-wide.
+    if (m.bucket && m.bucket !== cfg.bucket) { otherBuckets.add(m.bucket); continue; }
     let text: string;
     try {
-      text = await clientFor(m.bucket).file(m.key).text();
+      text = await readManifestText(clientFor(m.bucket), m.key);
     } catch (e: any) {
+      // A manifest in OUR OWN bucket that we cannot read still aborts: the live
+      // set would be incomplete and we would delete chunks that are in use.
       return { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
     }
     let chunks: unknown;
@@ -182,22 +1322,53 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
       return { ...base, reason: `manifest ${m.key} has no chunks[] (abort)`, ms: Date.now() - t0 };
     }
     for (const sha of chunks) if (typeof sha === 'string') live.add(sha);
+    ingestedAt.set(m.key, m.publishedAt);
   }
+  // Sort + dedupe once, here, between the fill phase and the scan phase. has()
+  // refuses to answer before this, so a future edit that interleaves the two
+  // fails loudly instead of silently reporting every chunk as an orphan.
+  live.seal();
   if (live.size === 0) {
     return { ...base, liveManifests: manifests.length, reason: 'live chunk set empty — refusing to sweep', ms: Date.now() - t0 };
   }
-
   // 3) List the single configured chunk store and classify orphans. Sweep ONLY
   //    PT_S3_BUCKET/<prefix>/chunks/ — the authoritative location every host
   //    writes to. The whitelist is SHA-keyed, so a chunk here referenced by a
   //    manifest in any OTHER bucket is still protected.
   const chunkPrefix = (cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/');
+  // Sibling of chunks/, deliberately OUTSIDE the namespace a writer's dedup HEAD
+  // can see (cas/upload.go builds its key as <prefix>/chunks/<sha[:2]>/<sha>).
+  // That invisibility is what makes the quarantine unraceable.
+  const trashPrefix = (cfg.prefix ? `${cfg.prefix}/chunks-trash/` : 'chunks-trash/');
   const cutoff = Date.now() - SAFETY_WINDOW_MS;
   const orphanKeys: string[] = [];
+  const orphanSizes: number[] = [];
+  // The mtime each orphan had WHEN IT WAS JUDGED. quarantineChunk re-reads the
+  // object's mtime in the instant before it deletes and refuses on any change,
+  // so this array is what turns "was an orphan hours ago" into "still is". 8 B
+  // per orphan — 3 MB at prod's worst night (366 k), alongside the key strings
+  // already held.
+  const orphanMtimes: number[] = [];
   let scanned = 0, skippedFresh = 0, bytesOrphan = 0;
   let token: string | undefined;
   try {
     do {
+      const durationStop = sweepDurationAbort(t0);
+      if (durationStop) {
+        return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+          reason: `${durationStop}; stopped after ${scanned} objects listed, nothing deleted`,
+          ms: Date.now() - t0 };
+      }
+      // Phase 3 runs for hours (prod: ~4.8 h over 4.98 M objects) at flat rss,
+      // so this is not guarding its own growth — it is guarding against the
+      // sweep still being here, holding its lease, while the REST of the CP
+      // walks toward the limit under load.
+      const stop = sweepMemoryAbort(await readOwnMemory());
+      if (stop) {
+        return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+          reason: `${stop} — stopped after ${scanned} objects listed, nothing deleted; next run retries`,
+          ms: Date.now() - t0 };
+      }
       const page: any = await defClient.list({ prefix: chunkPrefix, maxKeys: 1000, continuationToken: token });
       const contents: any[] = page?.contents ?? [];
       for (const obj of contents) {
@@ -210,6 +1381,8 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
         // missing metadata.
         if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
         orphanKeys.push(key);
+        orphanSizes.push(typeof obj.size === 'number' ? obj.size : 0);
+        orphanMtimes.push(lm);
         bytesOrphan += typeof obj.size === 'number' ? obj.size : 0;
       }
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
@@ -218,37 +1391,133 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, reason: `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
   }
 
-  // 4) Delete (unless dry-run), bounded concurrency.
-  let freed = 0, bytesFreed = 0;
+  // 4) QUARANTINE (unless dry-run), bounded concurrency.
+  //
+  // Not a delete. The orphan set was computed BEFORE this phase, and it cannot
+  // be revalidated into correctness: a build or stop-snapshot running right now
+  // may DEDUP onto one of these chunks, and dedup is a HEAD
+  // (cas/upload.go ChunkAndUpload), which does not move LastModified. So the
+  // 48h window gives a re-referenced chunk exactly zero protection, and any
+  // amount of re-checking still loses to "classify, writer references, delete".
+  //
+  // The NAMESPACE covers one half of that race, and this comment used to claim
+  // it covered all of it: "the writer's dedup gate only ever HEADs
+  // <prefix>/chunks/<sha[:2]>/<sha>, so a concurrent writer HEAD-misses and
+  // simply re-uploads". True — but ONLY for a writer whose HEAD lands AFTER the
+  // move. A writer whose HEAD lands BEFORE it gets a HIT, skips its upload, and
+  // publishes a manifest pointing at a chunk this loop is on its way to
+  // deleting. Nothing self-heals, because the writer never learns it lost.
+  //
+  // MEASURED, prod bucket 2026-08-08: of 27,875 SHAs that were quarantined while
+  // still referenced, 27,866 had NO live copy under chunks/. The re-upload
+  // rescue this paragraph promised had fired for NINE of them — 0.03%. It left
+  // 822 of 1,642 template manifests (50%) readable only through the reader's
+  // trash fallback. The window is not narrow either: prod's phase 3 + phase 4
+  // run 4–9 h nightly, and a dedup HEAD does not move LastModified, so the 48 h
+  // safety window above gives a re-referenced chunk exactly zero protection.
+  //
+  // So the namespace is now the THIRD line of defence, not the only one:
+  //
+  //   1. revalidate (below) re-reads manifests published since t0 before every
+  //      batch, which retires the whole phase-3 window before anything moves;
+  //   2. quarantineChunk re-reads the object's mtime in the instant before the
+  //      DELETE and refuses if a deduping writer refreshed it (cas/upload.go);
+  //   3. the move stays reversible, and the reader still falls back to trash.
+  //
+  // None of that is atomic — S3 has no conditional delete — so a residual
+  // remains between (2)'s stat and its DELETE. It is one round-trip wide
+  // instead of nine hours, and (3) still catches it.
+  //
+  // Reclaiming the trash needs one more thing to be true first: readers must
+  // fall back to chunks-trash/ on a miss, so that a chunk quarantined while
+  // still referenced is served rather than failing the materialize. That lands
+  // with the host-agent, and the fleet has to carry it BEFORE anything expires
+  // trash. Until then this sweep is monotonic: it moves bytes out of the way and
+  // never destroys them.
+  //
+  // Monotonic is not the same as harmless, which is why the gate below exists.
+  // "The bytes still exist somewhere" only helps a host that knows to look
+  // there. On a host still running the previous binary the fallback is absent,
+  // so a chunk quarantined while referenced fails its materialize exactly as a
+  // deleted one would — with the added insult that the data was right there.
+  // The reader has to be fleet-wide BEFORE the writer starts moving things, and
+  // that ordering is now enforced here instead of being remembered.
+  // Re-checked PER BATCH, not once. The gate answers a question about the fleet
+  // at an instant, and a sweep is not an instant — prod's has been moving
+  // objects across two days. A single check up front licenses every move that
+  // follows it, including the ones after an agent rolls back mid-sweep or an
+  // operator returns a quarantined host to service on an old build.
+  let freed = 0, bytesFreed = 0, skippedRelive = 0, gateStop: string | undefined;
   if (!opts.dryRun && orphanKeys.length) {
-    let i = 0;
-    // Retry transient failures (Scaleway throttle / 5xx) a couple of times with
-    // backoff before giving up on a key; a dropped key just reappears next run,
-    // but retrying keeps a single large cleanup from leaving a long tail.
-    const delWithRetry = async (key: string): Promise<boolean> => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try { await defClient.delete(key); return true; }
-        catch (e: any) {
-          const msg = String(e?.message ?? e);
-          const transient = /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
-          if (!transient || attempt === 2) {
-            console.warn(`[cas-gc-s3] delete ${key} (attempt ${attempt + 1}): ${msg}`);
-            if (!transient) return false;
-          }
-          await Bun.sleep(250 * (attempt + 1) ** 2); // 250ms, 1s
-        }
+    // SHAs that became live after phase 2 froze the set. Its own ShaPrefixSet
+    // rather than adding to `live`: that one is sealed, and re-sealing the
+    // 5.5 M-entry set on every batch would re-sort it 700 times a run.
+    const relive = new ShaPrefixSet();
+    relive.seal();
+    const revalidate = async () => {
+      const now = await liveManifestKeys();
+      let added = 0;
+      for (const m of now) {
+        // Not ours to read and not ours to protect — same reasoning as phase 2.
+        if (m.bucket && m.bucket !== cfg.bucket) continue;
+        if (!isNewReference(m, ingestedAt)) continue;
+        // Any failure here THROWS, which stops the run. A manifest we could not
+        // read may reference any orphan in this list.
+        const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
+        if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
+        for (const sha of chunks) if (typeof sha === 'string') { relive.add(sha); added++; }
+        ingestedAt.set(m.key, m.publishedAt);
       }
-      return false;
-    };
-    const worker = async () => {
-      while (i < orphanKeys.length) {
-        const idx = i++;
-        if (await delWithRetry(orphanKeys[idx]!)) freed++;
+      // seal() sorts; only pay for it when something actually arrived.
+      if (added) {
+        relive.seal();
+        console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
       }
+      return relive;
     };
-    await Promise.all(Array.from({ length: Math.min(DELETE_CONCURRENCY, orphanKeys.length) }, worker));
+    let finalDeleteStop: string | undefined;
+    const finalDeleteFence = () => {
+      const stop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
+      if (stop) finalDeleteStop ??= stop;
+      return stop;
+    };
+    const res = await quarantineInBatches({
+      keys: orphanKeys, sizes: orphanSizes,
+      gate: async () => {
+        const durationStop = sweepDurationAbort(t0);
+        if (durationStop) return { ok: false, reason: durationStop };
+        // Timer renewals own database traffic; batches only consult the local
+        // lower-bound proof. The final per-object fence repeats this check after
+        // every awaited copy/stat and immediately before the source DELETE.
+        const leaseStop = leaseGuard?.stopReason();
+        if (leaseStop) return { ok: false, reason: leaseStop };
+        return fleetCanReadQuarantine();
+      },
+      revalidate,
+      move: (key, size, idx) => quarantineChunk(defClient, key, size, trashPrefix, cfg,
+        orphanMtimes[idx] ?? null,
+        finalDeleteFence),
+    });
+    freed = res.moved;
+    skippedRelive = res.skippedRelive;
+    gateStop = mergeQuarantineStop(res.stoppedBy, finalDeleteStop);
+    const stopKind = quarantineStopKind(gateStop);
     // Approximate freed bytes from orphan average (per-object size already summed).
     bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
+    // Refused before moving anything: nothing happened, so it is an abort with a
+    // reason, exactly as a bad credential is. Stopping PART WAY is not an abort —
+    // the batches that ran were licensed by a gate that was open at the time, and
+    // the run reports what it did.
+    if (gateStop && freed === 0) {
+      return {
+        ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+        orphans: orphanKeys.length, skippedFresh, skippedRelive, bytesOrphan,
+        otherBuckets: [...otherBuckets],
+        reason: stopKind === 'duration' || stopKind === 'lease'
+          ? gateStop : `quarantine gate closed: ${gateStop}`,
+        ms: Date.now() - t0,
+      };
+    }
   }
 
   const result: CasGcResult = {
@@ -260,6 +1529,7 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     orphans: orphanKeys.length,
     skippedFresh,
     freed,
+    skippedRelive,
     bytesOrphan,
     bytesFreed,
     otherBuckets: [...otherBuckets],
@@ -269,9 +1539,33 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     `[cas-gc-s3] ${opts.dryRun ? 'DRY-RUN (nothing deleted)' : 'swept'}: ` +
     `liveManifests=${result.liveManifests} liveChunks=${result.liveChunks} | ` +
     `scanned=${scanned} orphans=${result.orphans} (${(bytesOrphan / 1 / (1 << 30)).toFixed(2)} GiB) ` +
-    `deleted=${freed} skippedFresh=${skippedFresh} | ${result.ms}ms` +
+    `deleted=${freed} skippedFresh=${skippedFresh} skippedRelive=${skippedRelive} | ${result.ms}ms` +
+    (gateStop ? ` | STOPPED EARLY: ${gateStop}` : '') +
     (otherBuckets.size ? ` | NOTE unswept other-bucket manifests: ${[...otherBuckets].join(',')}` : ''),
   );
+  // A run that moved some and then stopped is not an abort — it did real work —
+  // but the fleet regressed under it, and that is the same thing an operator has
+  // to go fix. Reported here because the ran=true path never reaches reportAbort.
+  if (gateStop) {
+    if (quarantineStopKind(gateStop) === 'duration') {
+      capabilityLost('cas.gc.duration',
+        `the S3 chunk sweep exceeded its safe runtime and stopped part way (${freed} of ${orphanKeys.length} moved): `
+        + `${gateStop}. A run beyond this deadline outlives the LastModified refresh safety budget; investigate `
+        + 'bucket LIST latency or backlog before increasing any limit.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    } else if (quarantineStopKind(gateStop) === 'lease') {
+      capabilityLost('cas.gc.lease',
+        `the S3 chunk sweep stopped after losing its database lease (${freed} of ${orphanKeys.length} moved): `
+        + `${gateStop}. The run fenced itself before any further source deletes; the next fresh sweep will `
+        + 'rebuild its live set and retry the remaining backlog.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    } else {
+      capabilityLost('cas.gc.gated',
+        `the S3 chunk sweep stopped part way (${freed} of ${orphanKeys.length} moved): ${gateStop}. `
+        + 'A host stopped being able to read the quarantine namespace while the sweep was running.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    }
+  }
   return result;
 }
 
@@ -282,16 +1576,170 @@ export function startCasChunkGc(): void {
   if (started) return;
   started = true;
   if (!s3Cfg()) {
-    console.log('[cas-gc-s3] S3 not configured — periodic chunk GC disabled');
+    // Chunk GC is what keeps hosts from filling. Disabled, nothing reclaims, and
+    // the first symptom is ENOSPC in a build or a boot — hours or days later,
+    // looking like a host fault. See the 2026-07-21 disk-pressure incident.
+    capabilityLost('cas.gc.disabled',
+      'S3 is not configured, so periodic CAS chunk GC will not run. Nothing reclaims dead chunks: '
+      + 'host disks fill until builds and boots fail with ENOSPC, which presents as a host fault rather '
+      + 'than as missing configuration.');
     return;
   }
-  console.log(`[cas-gc-s3] periodic S3 chunk GC armed (first run in ${FIRST_RUN_DELAY_MS / 60000}m, then daily)`);
+  // KILL SWITCH. Until 2026-08-09 there was no way to stop this sweep short of
+  // unsetting PT_S3_*, which is shared with templates and backups — so the only
+  // lever during the OOM incident was a deploy. One env var is the difference
+  // between "restart the CP with a flag" and "ship code at 4 AM".
+  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
+    capabilityLost('cas.gc.disabled',
+      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
+      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
+      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
+    return;
+  }
+  void preflightS3Access();
   const tick = async () => {
     // Re-check leadership at fire time: runAsLeader started us, but a long-lived
-    // interval must not run on a CP that has since lost the lease.
+    // timer must not run on a CP that has since lost the lease.
     if (!isLeader()) return;
-    try { await runCasChunkGc({ dryRun: false }); }
-    catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
+    try {
+      const res = await runCasChunkGc({ dryRun: false });
+      if (!res.ran) reportAbort(res.reason);
+    } catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
   };
-  setTimeout(() => { void tick(); setInterval(() => void tick(), RUN_INTERVAL_MS).unref(); }, FIRST_RUN_DELAY_MS).unref();
+  // WALL CLOCK, NOT BOOT-RELATIVE. FIRST_RUN_DELAY_MS scheduled a heavy sweep 15
+  // minutes after every process start — including every crash restart. Combined
+  // with the OOM the sweep itself caused, that closed a loop: boot -> 15 min ->
+  // sweep -> OOM -> restart -> 15 min -> sweep. Prod froze on roughly the hour
+  // for two days (00:53, 01:53, 02:56, 03:54, 04:59 on 2026-08-08) and every
+  // deploy re-armed it. Anchoring to a UTC hour breaks the loop structurally: a
+  // restart no longer schedules anything, so a sweep that kills the CP cannot
+  // schedule its own successor.
+  //
+  // Jitter so a fleet of CPs (or a redeploy of the same one) does not converge
+  // on the same instant. The lease still decides who actually runs.
+  const reschedule = () => {
+    const wait = msUntilNextRun(Date.now(), GC_HOUR_UTC, GC_JITTER_MS);
+    const at = new Date(Date.now() + wait).toISOString().replace('T', ' ').slice(0, 16);
+    console.log(`[cas-gc-s3] next sweep ~${at}Z (in ${Math.round(wait / 60000)}m; daily at ${GC_HOUR_UTC}:00Z +jitter)`);
+    setTimeout(() => { void tick().finally(reschedule); }, wait).unref();
+  };
+  reschedule();
+}
+
+// Losing to the lease is the ONE abort that is working as designed: another CP
+// holds the sweep and is running it right now. Everything else means this fleet
+// is not reclaiming, and wants a human.
+const BENIGN_ABORT = /another cas sweep is already running/;
+
+/**
+ * Report a sweep that did not run.
+ *
+ * An aborted run used to return its reason to nobody: only the success path
+ * logged. Then it became a console.warn, which is the same nobody with extra
+ * steps — capabilityLoss.ts opens with why ("console.log is not a signal.
+ * Nobody tails a control plane at 03:00"), and a sweep that fail-closes on every
+ * execution is precisely a capability the CP has silently lost.
+ *
+ * Not theoretical. On 2026-08-08, across the fleet: the staging namespace and
+ * the local control plane were BOTH aborting on `Access Denied` on every run —
+ * their S3 key could not read a single manifest — and had been since the sweep
+ * shipped. Six PT_S3_* variables were set, so every check that asks "is S3
+ * configured" said yes. Nothing reclaimed, and nothing said so.
+ */
+function reportAbort(reason: string | undefined): void {
+  const why = reason ?? 'unknown';
+  if (BENIGN_ABORT.test(why)) {
+    console.log(`[cas-gc-s3] sweep skipped: ${why}`);
+    return;
+  }
+  // Loud on the console every time — an operator reading logs should see that
+  // the sweep stood down and why. But a SINGLE stand-down is the contingency
+  // doing its job and recovering by itself, so it does not page.
+  if (why.startsWith(MEM_ABORT)) {
+    console.warn(`[cas-gc-s3] SWEEP STOOD DOWN ON MEMORY (${memAbort.streak} in a row, nothing deleted): ${why}`);
+    if (!memAbort.alert) return;
+    capabilityLost('cas.gc.memory',
+      `the S3 chunk sweep has aborted on memory pressure ${memAbort.streak} runs in a row and is `
+      + `reclaiming nothing: ${why}. One abort is self-healing — the next run retries the same `
+      + 'orphans — so two means it can no longer FINISH, and it will keep standing down nightly '
+      + 'until something changes. Check whether the control plane is carrying unrelated growth at '
+      + 'sweep time (the [mem] lines: heapUsed flat while rss climbs = native, not JS), and whether '
+      + 'the live-manifest count has outgrown the headroom. Dead chunks accumulate meanwhile; the '
+      + 'first visible symptom is the object-storage bill or a host disk filling, days later.',
+      { reason: why, consecutive: memAbort.streak });
+    return;
+  }
+  // Separate fingerprint for the gate, because it is a different job. A gated
+  // sweep is waiting on a host roll somebody can finish this afternoon; an
+  // aborted one is a broken credential or a bad manifest row. capabilityLost's
+  // `what` is the alert's identity, so folding them together would bury the
+  // actionable one under the recurring one.
+  if (why.startsWith('quarantine gate closed')) {
+    capabilityLost('cas.gc.gated',
+      `the S3 chunk sweep is holding off because the fleet cannot read the quarantine namespace: `
+      + `${why}. Nothing is being reclaimed until those hosts run an agent whose materializer falls `
+      + 'back to chunks-trash/ — sweeping first would make a misjudged chunk unrecoverable on exactly '
+      + 'those hosts.',
+      { reason: why });
+    return;
+  }
+  if (why.startsWith(SWEEP_LEASE_ABORT)) {
+    capabilityLost('cas.gc.lease',
+      `the S3 chunk sweep refused to start quarantine because it no longer holds its database lease: ${why}. `
+      + 'No source objects were moved; the next fresh sweep will take a new lease and rebuild the live set.',
+      { reason: why });
+    return;
+  }
+  capabilityLost('cas.gc.aborted',
+    `the S3 chunk sweep fail-closed and reclaimed nothing: ${why}. Dead chunks accumulate for as `
+    + 'long as this persists, and because the sweep is fail-closed it will keep aborting on its own '
+    + 'rather than recovering. First visible symptom is the object-storage bill or a host disk '
+    + 'filling, days later.',
+    { reason: why });
+}
+
+/**
+ * Prove the configured credentials can actually READ the chunk store.
+ *
+ * s3Cfg() only checks that six environment variables are non-empty, and every
+ * "is S3 configured?" test in this codebase is that same presence check. A key
+ * that is set and refused looks identical to a working one from inside the
+ * process — the CP logs "armed", reports full capability, and then aborts every
+ * run 15 minutes later and daily after that.
+ *
+ * One bounded LIST at arm time collapses that gap: after this, "armed" means
+ * "has read the bucket", and a credential that cannot is reported at boot,
+ * beside the deploy that caused it, rather than inferred later from a bill.
+ * Deliberately not fatal — a CP that cannot GC is still a CP that serves
+ * traffic.
+ */
+async function preflightS3Access(): Promise<void> {
+  const cfg = s3Cfg();
+  if (!cfg) return;
+  const chunkPrefix = cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/';
+  const client = makeClient(cfg);
+  try {
+    // LIST first, then actually FETCH one of the objects it named. ListBucket
+    // and GetObject are separate grants and a policy can hold one without the
+    // other, so a LIST that succeeds proves only that a LIST succeeds — while
+    // the sweep spends its whole life doing GETs (every manifest, and the body
+    // of every chunk it quarantines).
+    const page: any = await client.list({ prefix: chunkPrefix, maxKeys: 1 });
+    const first = (page?.contents ?? [])[0];
+    if (!first) {
+      // Nothing to fetch. Say exactly that rather than calling it verified — an
+      // empty namespace is normal for a fleet that has not built anything yet.
+      console.log(`[cas-gc-s3] preflight — ${cfg.bucket}/${chunkPrefix} is listable but empty (no object to read)`);
+      return;
+    }
+    await client.file(first.key).slice(0, 1).arrayBuffer();
+    console.log(`[cas-gc-s3] preflight OK — ${cfg.bucket}/${chunkPrefix} list + read verified`);
+  } catch (e: any) {
+    capabilityLost('cas.gc.unreadable',
+      `PT_S3_* is fully configured but the credentials cannot read ${cfg.bucket}/${chunkPrefix}: `
+      + `${e?.message ?? e}. Every sweep will fail-closed and reclaim nothing, and the same key is `
+      + 'copied into every host installed from this control plane (/install.sh), where it silently '
+      + 'breaks chunked-template materialization too. This is an IAM grant, not a code fix.',
+      { bucket: cfg.bucket, prefix: chunkPrefix, endpoint: cfg.endpoint });
+  }
 }

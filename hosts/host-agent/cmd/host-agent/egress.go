@@ -23,9 +23,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/netguard"
@@ -234,40 +236,38 @@ func applyEgressPolicy(sandboxID string, w egresspolicy.Wire) error {
 	return applyEgressPolicyToTap(sandboxID, v.tapName, v.ip, w)
 }
 
-// pendingEgress holds a create-time policy between the command handler reading
-// it off the wire and startVM applying it to the freshly-created TAP.
+// ─────────── how a create-time policy reaches the TAP that needs it ─────────
 //
-// The same shape as pendingEnvVars, and for the same reason: startVM's
-// signature is already long, and a create that never reaches startVM must not
-// leave the value behind.
-var (
-	pendingEgressMu sync.Mutex
-	pendingEgress   = map[string]egresspolicy.Wire{}
-)
-
-func setPendingEgress(sandboxID string, w egresspolicy.Wire) {
-	pendingEgressMu.Lock()
-	pendingEgress[sandboxID] = w
-	pendingEgressMu.Unlock()
-}
-
-// takePendingEgress reads the create-time policy WITHOUT consuming it: the
-// cold-boot path retries the whole VM bring-up up to four times, each with a
-// fresh TAP, and a policy consumed by the first attempt would leave every later
-// attempt unprotected. clearPendingEgress runs once the command completes.
-func takePendingEgress(sandboxID string) (egresspolicy.Wire, bool) {
-	pendingEgressMu.Lock()
-	defer pendingEgressMu.Unlock()
-	w, ok := pendingEgress[sandboxID]
-	return w, ok
-}
-
-func clearPendingEgress(sandboxID string) {
-	pendingEgressMu.Lock()
-	delete(pendingEgress, sandboxID)
-	pendingEgressMu.Unlock()
-}
-
+// AS AN ARGUMENT. Every function that hands a guest a fresh TAP — startVM,
+// loadAndResume, restoreVM, restoreClone — takes the sandbox's policy as a
+// trailing `egress *egresspolicy.Wire` parameter, nil meaning "the control plane
+// sent none", and applies it to the interface before the guest can reach the
+// network. The command handler passes the field it just unmarshalled straight
+// down. There is no intermediate storage.
+//
+// THIS WAS A MAP, KEYED BY SANDBOX ID, AND THAT WAS A FAIL-OPEN. The handler
+// stored the policy, the TAP-creating function read it, and a `defer` deleted it
+// when the command finished. The dispatcher runs one goroutine per command and
+// dedupes by command ID alone, so two fresh-TAP commands for the SAME sandbox
+// overlap freely — a reconciler-enqueued sandbox.start racing a sandbox.restore
+// is the ordinary case — and whichever finished first deleted the entry the
+// other was still going to read. The loser booted its guest with NO nft chain,
+// silently, with the control plane still reporting the policy.
+//
+// Making the delete compare-and-swap on a generation counter narrows that and
+// does not close it: A stages gen1, B stages gen2, B fails early and deletes
+// gen2 — its own, so the CAS matches — and A's read now misses entirely. Any
+// scheme where the writer and the reader are separated by shared mutable state
+// has this shape, because the lifetime of the value is being inferred rather
+// than stated. A parameter states it: the value lives exactly as long as the
+// call, and nothing else can reach it.
+//
+// The parameter also gives the NON-CONSUMING read for free, which the map had to
+// be careful about: sandbox.create retries the whole VM bring-up up to four
+// times, each attempt with a freshly created TAP, and a policy consumed by the
+// first attempt would leave the rest unprotected. A pointer argument re-read on
+// every attempt cannot be consumed.
+//
 // applyEgressPolicyToTap is the real implementation. It takes the interface and
 // address explicitly so it can run BEFORE the vms[] entry exists — which is
 // what lets a create-time policy be in force from the guest's first packet.
@@ -367,8 +367,13 @@ func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire
 			return fmt.Errorf("egress CA: %w", err)
 		}
 	}
+	caReady := ca != nil && caPreparedForBoot(sandboxID, ca)
 	if pol.Proxy {
-		proxyRegister(vmIP, tapName, sandboxID, pol, ca)
+		// A CA-backed entry is published pending unless durable proof says the
+		// exact authority already reached this guest. The lease loop can observe
+		// the registry immediately, so setting this after publication creates an
+		// arm-before-trust race.
+		proxyRegister(vmIP, tapName, sandboxID, pol, ca, caReady)
 	} else {
 		proxyUnregister(vmIP)
 	}
@@ -381,14 +386,20 @@ func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire
 		return err
 	}
 
-	// 7. Guest trust store. Only for a policy carrying a transform — the single
-	// case where a header cannot be injected without terminating TLS. A guest
-	// that is not up yet (create-time apply) is not an error: the pending flag
-	// makes the create path finish the job once the in-VM agent answers.
+	// 7. Guest trust store. Cold create prepares the public CA in the cloned
+	// rootfs before CH starts, so this path must not make the guaranteed-to-fail
+	// five-second vsock call that used to dominate secret-enabled boot time.
+	// Live policy changes still install through the already-ready guest agent;
+	// resume/recovery marks the work pending until readiness is proven.
 	if ca != nil {
-		if err := installCAInGuest(sandboxID, ca); err != nil {
-			log.Printf("[host-agent] egress CA install deferred for %s: %v", sandboxID, err)
-			markCAPending(vmIP)
+		if caReady {
+			// Already present before the image entrypoint started.
+			wakeSecretLeaseReconcile()
+		} else if !sandboxBootReady(sandboxID) {
+		} else {
+			// syncGuestCA owns the pending→ready transition and leaves the
+			// entry fail-closed on any install failure.
+			syncGuestCA(sandboxID)
 		}
 	} else if hadCA(sandboxID) {
 		// The policy no longer needs an authority. Withdraw the one the guest was
@@ -400,6 +411,46 @@ func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire
 	log.Printf("[host-agent] egress policy applied: sbx=%s tap=%s allow=%d deny=%d domains=%d rules=%d proxy=%v",
 		sandboxID, tapName, len(pol.Allow), len(pol.Deny), len(pol.Domains), len(pol.Rules), pol.Proxy)
 	return nil
+}
+
+// clearEgressPolicyFromTap applies the control plane's explicit `egress: null`
+// recovery verdict. An empty Wire is not a policy (Parse correctly rejects it),
+// so routing null through applyEgressPolicyToTap leaves ordinary recovered VMs
+// permanently "unhydrated" and makes the secrets loop ask about them forever.
+//
+// Remove the jump before the chain, and the redirect before the proxy registry:
+// those orderings avoid a dangling nft reference and a brief connection window
+// where traffic is redirected to a proxy that no longer knows the sandbox.
+func clearEgressPolicyFromTap(sandboxID, tapName, vmIP string) error {
+	chain := egressChainName(tapName)
+	cleanExistingJumps(tapName, vmIP)
+	removeEgressJumps(chain)
+
+	// A never-policy sandbox has no chain. Treat that as the desired state;
+	// only fail when a chain exists but cannot be removed.
+	if err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", chain).Run(); err == nil {
+		if out, err := exec.Command("nft", "flush", "chain", "inet", "platinum_filter", chain).CombinedOutput(); err != nil {
+			return fmt.Errorf("clear egress chain: %w: %s", err, bytes.TrimSpace(out))
+		}
+		if out, err := exec.Command("nft", "delete", "chain", "inet", "platinum_filter", chain).CombinedOutput(); err != nil {
+			return fmt.Errorf("delete egress chain: %w: %s", err, bytes.TrimSpace(out))
+		}
+	}
+
+	removeRedirectRules(vmIP)
+	proxyUnregister(vmIP)
+	if hadCA(sandboxID) {
+		forgetSandboxCA(sandboxID)
+		go removeCAFromGuest(sandboxID)
+	}
+	return nil
+}
+
+func sandboxBootReady(sandboxID string) bool {
+	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	v := vms[sandboxID]
+	return v != nil && v.bootReady
 }
 
 // netPolicyVersion is the network-policy wire version this agent enforces.
@@ -534,16 +585,6 @@ func reconcileProxyInput() {
 	}
 }
 
-// markCAPending records that the guest was not reachable when the authority was
-// installed, so the create path retries once the in-VM agent answers.
-func markCAPending(vmIP string) {
-	proxyReg.Lock()
-	defer proxyReg.Unlock()
-	if e := proxyReg.byIP[vmIP]; e != nil {
-		e.caPending = true
-	}
-}
-
 func hadCA(sandboxID string) bool {
 	caMu.Lock()
 	defer caMu.Unlock()
@@ -563,20 +604,59 @@ func syncGuestCA(sandboxID string) {
 	}
 	proxyReg.Lock()
 	e := proxyReg.byIP[v.ip]
-	pending := e != nil && e.caPending && e.ca != nil
+	pending := e != nil && e.caPending && !e.caSyncing && e.ca != nil
+	ready := e == nil || !e.caPending
 	var ca *sandboxCA
 	if pending {
 		ca = e.ca
-		e.caPending = false
+		e.caSyncing = true
 	}
 	proxyReg.Unlock()
 	if !pending {
+		// Wake only when no authority remains pending. A second callback while
+		// another goroutine is installing must not invite the lease loop to
+		// observe half-finished trust.
+		if ready {
+			wakeSecretLeaseReconcile()
+		}
 		return
 	}
-	if err := installCAInGuest(sandboxID, ca); err != nil {
-		log.Printf("[host-agent] WARN egress CA install failed for %s: %v", sandboxID, err)
-		markCAPending(v.ip)
+	err := installCAInGuest(sandboxID, ca)
+	proxyReg.Lock()
+	current := proxyReg.byIP[v.ip]
+	if current != nil && current.ca == ca {
+		current.caSyncing = false
+		if err == nil {
+			current.caPending = false
+		}
 	}
+	proxyReg.Unlock()
+	if err != nil {
+		log.Printf("[host-agent] WARN egress CA install failed for %s: %v", sandboxID, err)
+		return
+	}
+	wakeSecretLeaseReconcile()
+}
+
+// markGuestCAReady completes the registry half after a caller installed trust
+// concurrently with other mandatory readiness work (warm restore). The exact
+// CA pointer check prevents an older install from clearing pending after a
+// rotation/re-apply published a different authority.
+func markGuestCAReady(sandboxID string, ca *sandboxCA) {
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok || ca == nil {
+		return
+	}
+	proxyReg.Lock()
+	current := proxyReg.byIP[v.ip]
+	if current != nil && current.sandboxID == sandboxID && current.ca == ca {
+		current.caPending = false
+		current.caSyncing = false
+	}
+	proxyReg.Unlock()
+	wakeSecretLeaseReconcile()
 }
 
 // releaseEgressProxyStateByTap drops everything the proxy holds for one
@@ -593,7 +673,7 @@ func releaseEgressProxyStateByTap(tapName string) {
 	removeRedirectRules(ip)
 	proxyUnregister(ip)
 	if sandboxID != "" {
-		forgetSandboxCA(sandboxID)
+		releaseSandboxCAHandle(sandboxID)
 	}
 }
 
@@ -657,5 +737,193 @@ func cleanExistingJumps(tapName, ip string) {
 		}
 		handle := strings.TrimSpace(line[hi+len("# handle "):])
 		exec.Command("nft", "delete", "rule", "inet", "platinum_filter", "forward", "handle", handle).Run()
+	}
+}
+
+// ───────────────────── restart rehydration (design v2, part 3) ─────────────
+//
+// THE BUG THIS CLOSES. `proxyReg` is in-memory and `proxyLn` is lazy, but the
+// nft rules are KERNEL state and survive an agent restart untouched.
+// recoverRunningVMs repopulates vms[], the IP reservations and the death
+// watchers — and never re-applies the egress policy. The control plane only
+// replays a policy inside start/resume/migrate, i.e. on a fresh TAP, and a
+// restart creates no TAP. So after `systemctl restart platinum-host-agent`
+// every proxied sandbox still has its :80/:443 redirected into the proxy port,
+// where either nothing is listening (the listener is lazy and no policy has
+// asked for it yet) or the listener refuses the connection because no policy is
+// registered for that source address. The traffic blackholes SILENTLY: the CP
+// still reports the policy, the sandbox is still `running`, and the guest sees
+// connections that hang or reset with nothing in any log to explain it.
+//
+// THE HONEST TRADEOFF. This makes the control plane a hard dependency for host
+// boot recovery, which it was not before: previously a host could come back
+// with the CP unreachable and every recovered VM would keep working (wrongly,
+// as above, but working). Now a sandbox whose policy cannot be fetched stays
+// UNHYDRATED and fails closed on anything that needs a credential. That is the
+// right trade — a proxied sandbox was already broken in the old world, it just
+// did not say so — but it IS a trade, so: the request is batched, it runs off
+// the hot path, a failure never blocks the poll loop, and a background retry
+// keeps going until every sandbox is hydrated.
+
+// egressPolicyBatchMax bounds one canonical-policy request. Larger than the
+// lease batch because the payload is small and this runs once per boot.
+const egressPolicyBatchMax = 256
+
+// canonicalPolicyItem is one entry of the control plane's answer.
+//
+// `egress: null` with the id PRESENT means "this sandbox has no policy", and is
+// an instruction to clear whatever the kernel still holds for it — a policy
+// removed while the agent was down otherwise stays enforced forever. An id
+// simply ABSENT from the answer means the CP did not speak for it, and nothing
+// is touched: an incomplete answer must never be read as "no policy anywhere".
+type canonicalPolicyItem struct {
+	SandboxID string             `json:"sandboxId"`
+	Egress    *egresspolicy.Wire `json:"egress"`
+}
+
+type canonicalPolicyResponse struct {
+	Policies []canonicalPolicyItem `json:"policies"`
+}
+
+// recoverEgressPolicies is boot step 1.51.
+//
+// ORDERING — every one of these is load-bearing:
+//   - AFTER recoverRunningVMs (1.5). It needs vms[] for each sandbox's TAP name
+//     and address, and there is no other source for either.
+//   - BEFORE pollLoop (1.9). The poll loop starts executing commands against
+//     these same sandboxes; a stop/start/exec that lands before the policy is
+//     back runs against a half-configured datapath.
+//   - ensureAntispoof (1.52) must itself stay after recovery (see l2iso.go), so
+//     this sits between the two rather than before either.
+//
+// The apply is idempotent by construction: applyEgressPolicyToTap adds the
+// chain and then FLUSHES it, so re-applying a policy a sandbox already has is a
+// no-op with no window in which the chain is hooked but empty.
+func recoverEgressPolicies() {
+	targets := recoveredTapTargets()
+	if len(targets) == 0 {
+		log.Printf("[host-agent] egress rehydrate: no recovered VMs")
+		return
+	}
+	ids := make([]string, 0, len(targets))
+	for id := range targets {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	// Fail closed from here until each one is proven re-applied.
+	markHydrationPending(ids)
+	rehydrateEgressFor(ids, targets)
+	if len(pendingHydrationIDs()) > 0 {
+		go func() { defer guard("egressRehydrateRetry"); retryEgressRehydration() }()
+	}
+}
+
+// recoveredTapTargets snapshots the interface + address of every VM currently
+// in vms[]. Both are required: the chain is named after the TAP and the forward
+// hook matches on the source address.
+type tapTarget struct{ tap, ip string }
+
+func recoveredTapTargets() map[string]tapTarget {
+	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	out := make(map[string]tapTarget, len(vms))
+	for id, v := range vms {
+		if v.tapName == "" || v.ip == "" {
+			continue
+		}
+		out[id] = tapTarget{tap: v.tapName, ip: v.ip}
+	}
+	return out
+}
+
+// rehydrateEgressFor asks the control plane for the canonical policy of each id
+// and re-applies it. Ids the CP does not answer for stay pending.
+func rehydrateEgressFor(ids []string, targets map[string]tapTarget) {
+	applied, cleared, failed := 0, 0, 0
+	for start := 0; start < len(ids); start += egressPolicyBatchMax {
+		end := start + egressPolicyBatchMax
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var resp canonicalPolicyResponse
+		body := map[string]any{"sandboxIds": ids[start:end]}
+		if _, err := cpPostStatus("/internal/hosts/"+hostID+"/egress-policies", body, &resp, 20*time.Second); err != nil {
+			log.Printf("[host-agent] egress rehydrate: control plane refused a batch of %d: %v", end-start, err)
+			failed += end - start
+			continue
+		}
+		for _, it := range resp.Policies {
+			t, ok := targets[it.SandboxID]
+			if !ok {
+				continue // the CP answered for something this host is not running
+			}
+			var err error
+			if it.Egress == nil {
+				err = clearEgressPolicyFromTap(it.SandboxID, t.tap, t.ip)
+			} else {
+				err = applyEgressPolicyToTap(it.SandboxID, t.tap, t.ip, *it.Egress)
+			}
+			if err != nil {
+				log.Printf("[host-agent] egress rehydrate: %s: %v", it.SandboxID, err)
+				failed++
+				continue
+			}
+			// A recovered guest is already running; do not wait for the
+			// 30-second liveness heartbeat to rediscover that fact before
+			// acknowledging its persisted public CA. Run each guest operation
+			// concurrently so a host with many secret sandboxes does not
+			// serialize their availability.
+			if ent := secretsProxyEntry(it.SandboxID); ent != nil && ent.caPending {
+				go syncGuestCA(it.SandboxID)
+			}
+			if it.Egress == nil {
+				cleared++
+			} else {
+				applied++
+			}
+			markPolicyHydrated(it.SandboxID)
+		}
+	}
+	log.Printf("[host-agent] egress rehydrate: %d re-applied, %d cleared, %d unresolved of %d VM(s)",
+		applied, cleared, failed, len(ids))
+}
+
+// retryEgressRehydration keeps trying the ids that are still pending.
+//
+// Without it, one failed boot-time batch would leave those sandboxes failing
+// closed until the next agent restart — the correct SAFETY answer and a
+// terrible availability one, and there is no reason to accept both when the
+// retry costs fifteen lines. It re-reads the pending set each pass, so a
+// sandbox that was hydrated by the first attempt is never re-marked.
+func retryEgressRehydration() {
+	d := 5 * time.Second
+	for {
+		time.Sleep(d)
+		pending := pendingHydrationIDs()
+		if len(pending) == 0 {
+			return
+		}
+		targets := recoveredTapTargets()
+		live := pending[:0]
+		for _, id := range pending {
+			if _, ok := targets[id]; ok {
+				live = append(live, id)
+			} else {
+				// The VM went away while we were retrying. Nothing to hydrate;
+				// drop it so it stops holding the retry loop open.
+				markPolicyHydrated(id)
+				markLeaseHydrated(id)
+			}
+		}
+		if len(live) > 0 {
+			rehydrateEgressFor(live, targets)
+		}
+		if len(pendingHydrationIDs()) == 0 {
+			log.Printf("[host-agent] egress rehydrate: every recovered VM is hydrated")
+			return
+		}
+		if d < 2*time.Minute {
+			d *= 2
+		}
 	}
 }

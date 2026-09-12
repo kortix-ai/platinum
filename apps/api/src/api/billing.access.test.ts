@@ -109,6 +109,22 @@ test('member cannot PUT /limits (403, mutation not called)', async () => {
   expect(setUsageLimitsCalls).toBe(before);
 });
 
+// ── org paperwork is owner/admin, like every other org-money surface ─────────
+// A member's Billing tab is their OWN spend and nothing else. An invoice names
+// what the organization paid, and a charge row names the card it was taken from,
+// so both sit behind the same gate the ledger's money mutations do.
+test('member cannot GET /invoices (403)', async () => {
+  as(member);
+  const r = await get('/invoices');
+  expect(r.status).toBe(403);
+  expect(((await r.json()) as any).error).toContain('owner/admin only');
+});
+
+test('member cannot GET /charges (403)', async () => {
+  as(member);
+  expect((await get('/charges')).status).toBe(403);
+});
+
 // ── members CAN read everything (view stays open) ────────────────────────────
 test('member CAN GET /account', async () => { as(member); expect((await get('/account')).status).toBe(200); });
 test('member CAN GET /limits',  async () => { as(member); expect((await get('/limits')).status).toBe(200); });
@@ -140,5 +156,11 @@ for (const [label, auth] of [['owner', orgOwner], ['admin', orgAdmin], ['platfor
     const r = await put('/limits', { usage_limit_usd: 250 });
     expect(r.status).toBe(200);
     expect(setUsageLimitsCalls).toBe(before + 1);
+  });
+
+  test(`${label} CAN GET /invoices and /charges`, async () => {
+    as(auth);
+    expect((await get('/invoices')).status).toBe(200);
+    expect((await get('/charges')).status).toBe(200);
   });
 }

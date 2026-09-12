@@ -223,7 +223,11 @@ func handleRecoveryFailure(sandboxID string, probeErr error, sockIdx map[string]
 		return 0
 	case recovery.ForceKill:
 		log.Printf("[host-agent] recovery: %s probe failed (%v) and a live CH sits on a stopped jail → force-killing the ghost", sandboxID, probeErr)
-		forceKillWedgedCHFromDisk(sandboxID)
+		if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
+			// The ghost outlived SIGKILL. Its address is held rather than freed;
+			// say so, because the jail is no longer "cleaned up".
+			log.Printf("[host-agent] recovery: %s ghost survived the force-kill: %v", sandboxID, err)
+		}
 		return 0
 	}
 
@@ -290,6 +294,9 @@ func pendingRetryOnce() {
 		vmsMu.Unlock()
 		if tracked {
 			dropPending(id)
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				log.Printf("[recover-retry] %s adopted elsewhere but shared-volume recovery is still pending: %v", id, err)
+			}
 			continue
 		}
 		p := pendingCopy(id)
@@ -312,6 +319,9 @@ func pendingRetryOnce() {
 			}
 			_ = os.Remove(q.apiSock)
 			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				log.Printf("[recover-retry] %s: post-exit shared-volume recovery is still pending: %v", id, err)
+			}
 			continue
 		}
 		// A longer probe budget than startup's 2 s: nothing is blocked on this.
@@ -322,7 +332,15 @@ func pendingRetryOnce() {
 			trackVM(id, v)
 			dropPending(id)
 			if pid > 0 {
-				go watchCHByPid(id, pid)
+				go watchCHByPid(id, pid, v.epoch)
+			}
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				// Adoption remains successful. Persisted cleanup metadata and the
+				// periodic shared-volume debt pass retain ownership of any drain
+				// that could not complete in this attempt.
+				log.Printf("[recover-retry] %s adopted but shared-volume recovery is still pending: %v", id, err)
+				captureErr(fmt.Errorf("shared-volume recovery after pending VM adoption: %w", err),
+					"pendingRetry", map[string]string{"sandbox": id})
 			}
 			log.Printf("[recover-retry] %s adopted after %d attempts (ip=%s tap=%s)", id, p.attempts+1, v.ip, v.tapName)
 			continue
@@ -332,10 +350,97 @@ func pendingRetryOnce() {
 			log.Printf("[recover-retry] %s still unreachable after %d attempts (%v) → force-killing the wedged VMM", id, n, err)
 			captureErr(fmt.Errorf("wedged VMM force-killed after %d recovery retries: %w", n, err),
 				"pendingRetry", map[string]string{"sandbox": id})
-			forceKillWedgedCHFromDisk(id)
-			if q := dropPending(id); q != nil && q.ipOct != 0 {
+			// Same ownership rule as reapStaleVM: the force-kill releases the
+			// address only when it proved the VM is dead. This is the population
+			// MOST likely to be wedged in uninterruptible I/O, so it is the last
+			// place that should free an address on an unverified kill.
+			if err := forceKillWedgedCHFromDisk(id); err != nil {
+				// Held, not leaked: the address stays reserved for as long as the
+				// hypervisor is alive. Stop retrying anyway — the retry budget is
+				// already spent and re-killing an uninterruptible task every tick
+				// only pages repeatedly. The next agent start re-derives the
+				// reservation from the live hypervisor itself.
+				log.Printf("[recover-retry] %s: %v", id, err)
+				dropPending(id)
+			} else if q := dropPending(id); q != nil && q.ipOct != 0 {
 				releaseIP(q.ipOct)
 			}
 		}
 	}
+}
+
+// ── Sandboxes with a command in flight ──────────────────────────────────────
+//
+// The CP's disk reaper decides what is orphaned from its own view, and a spawn
+// in progress looks exactly like an orphan to it: the jail dir exists and its
+// files are written, but no VM is live yet. Deleting it mid-flight produced
+//
+//	sandbox.restore_clone failed: open …/snap/config.json:
+//	no such file or directory
+//
+// on prod 2026-08-10, and it is the same shape as the CAS temp-file race, the
+// restoreClone jail cleanup and the stale-binary roll found the same day: two
+// components with different ideas of what "in use" means, and the destructive
+// one acting on its own.
+//
+// The host is the only party that knows what it is doing right now, so it holds
+// the answer. Marked at the single command-dispatch choke point (handle()), not
+// inside each spawn path — a registry that guards some entry points and not
+// others looks correct and silently fails on the one that was missed.
+var (
+	sbxBusyMu sync.Mutex
+	sbxBusy   = map[string]int{} // sandboxID → in-flight command count
+)
+
+// markSandboxBusy holds a sandbox against the reaper. Refcounted: two commands
+// for one sandbox must not have the first to finish clear the second's hold.
+func markSandboxBusy(id string) {
+	if id == "" {
+		return
+	}
+	sbxBusyMu.Lock()
+	sbxBusy[id]++
+	sbxBusyMu.Unlock()
+}
+
+// clearSandboxBusy releases one hold, deleting the entry at zero so the map
+// cannot grow without bound across the agent's lifetime.
+func clearSandboxBusy(id string) {
+	if id == "" {
+		return
+	}
+	sbxBusyMu.Lock()
+	if n := sbxBusy[id] - 1; n > 0 {
+		sbxBusy[id] = n
+	} else {
+		delete(sbxBusy, id)
+	}
+	sbxBusyMu.Unlock()
+}
+
+// sandboxBusy reports whether any command is currently executing on this
+// sandbox. Fail-safe direction: an unknown id reads false, so this can only ever
+// DELAY a reap by one heartbeat, never suppress one for ever.
+func sandboxBusy(id string) bool {
+	sbxBusyMu.Lock()
+	defer sbxBusyMu.Unlock()
+	return sbxBusy[id] > 0
+}
+
+// sandboxBusyElsewhere reports whether a command OTHER THAN THE CALLER is
+// executing on this sandbox. handle() marks the caller busy at the dispatch
+// choke point, so the caller always owns one hold and sandboxBusy() is useless
+// from inside a handler — it can never read false.
+//
+// This exists for sandbox.delete, which destroys the sandbox's on-disk homes.
+// See the note at that call site: the CP stamps deleted_at when a command times
+// out, NOT only when work has stopped, so a delete can legitimately arrive
+// while a restore_clone is still running on this host.
+func sandboxBusyElsewhere(id string) bool {
+	if id == "" {
+		return false
+	}
+	sbxBusyMu.Lock()
+	defer sbxBusyMu.Unlock()
+	return sbxBusy[id] > 1
 }

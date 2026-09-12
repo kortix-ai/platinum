@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 )
 
 // snapshotOrphanSweep reclaims leaked per-sandbox snapshot dirs under
@@ -23,11 +25,26 @@ import (
 //      are safe to reap?" via the SAME heartbeat contract the jaildir reaper
 //      already trusts in prod: we send the candidate ids under `diskJailDirs`
 //      and delete ONLY the ids the CP echoes back under `reapDisk`. The CP's
-//      keep-query (hosts.ts) returns an id in reapDisk ONLY when its sandbox row
-//      is absent OR is deleted/failed-start with deleted_at older than 30 min;
-//      it KEEPS anything running/stopped/archived/migrating/replica/warming.
-//      A snapshots/<id> dir shares the sandbox id with vms/<id>, so the exact
-//      same keep-set applies — no CP change needed.
+//      keep-query answers a DIFFERENT question for this namespace, so it gets
+//      its own field: reapSnapshots.
+//
+//      THIS COMMENT USED TO SAY the jaildir keep-set applied unchanged — "no CP
+//      change needed". IT WAS WRONG, AND IT DESTROYED CUSTOMER DATA. reapDisk
+//      deliberately does NOT keep an archived sandbox:
+//
+//        hosts.ts: AND NOT (state = 'archived' AND archive_s3_key IS NOT NULL)
+//
+//      justified there by "a later /start re-fetches from S3". True of vms/<id>,
+//      which archive uploads. VACUOUS for snapshots/<id>, which archive NEVER
+//      uploads (main.go tars and removes only vms/<id>) and which lives nowhere
+//      else — an explicit snapshot's manifest key is a local:// path.
+//
+//      So archiving a sandbox — the DEFAULT, automatic after 7 idle days, and
+//      escalated under disk pressure — made every explicit snapshot of it
+//      eligible for deletion. Verified on prod 2026-08-11: all three archived
+//      sandboxes with snapshot rows on .121 had their snapshot dirs GONE while
+//      the rows survived, so the API still listed them as restorable and the
+//      loss only surfaces when a restore/clone/fork finally fails.
 //   2. Fail-CLOSED on every ambiguity. A network error, a non-200, or a missing
 //      reapDisk field yields an empty reap-set → we delete NOTHING this cycle.
 //      A transient CP outage or an old CP therefore leaves every dir untouched.
@@ -90,20 +107,69 @@ func snapshotOrphanSweep() {
 	// reaper is similar. Omitting the field leaves body.ownedSandboxes undefined
 	// so BOTH reapers are skipped, while reapDisk (which reads only diskJailDirs)
 	// still runs. This makes the probe genuinely read-only w.r.t. live VMs. The
-	// real 5 s heartbeat loop keeps last_heartbeat fresh; this extra call just
-	// re-stamps it, which is harmless.
+	// real 5 s heartbeat loop keeps last_heartbeat fresh; this extra call also
+	// re-stamps it. Re-stamping is harmless — but the beat is NOT otherwise
+	// side-effect free, which is what this comment used to claim: the handler
+	// also REPLACES the capability columns from the body. See the body below.
 	var resp struct {
-		ReapDisk []string `json:"reapDisk"`
+		// reapSnapshots, NOT reapDisk. See the note above about why the jaildir
+		// verdict is wrong for this namespace. Absent (older CP) => reap nothing.
+		ReapSnapshots []string `json:"reapSnapshots"`
+		ReapDisk      []string `json:"reapDisk"`
 	}
 	body := map[string]any{
 		"diskJailDirs": candidates,
+		// CAPABILITY FIELDS ARE MANDATORY ON EVERY BEAT, including this probe.
+		//
+		// The CP's heartbeat handler writes hosts.cas_trash_v and
+		// hosts.secret_policy_v from the body with ABSENT ⇒ 0, unconditionally,
+		// so that a rolled-back agent RETRACTS a capability it no longer has.
+		// That design only holds if "the field is missing" means "this agent
+		// predates it" — which is exactly what the 5 s beat's comment promises.
+		// This probe reuses the same endpoint, so a body without them is
+		// indistinguishable from a downgrade and retracts both.
+		//
+		// PROD 2026-08-15, measured: the nightly cas-gc-s3 sweep found 547,644
+		// orphans (534.81 GiB) and STOPPED at 175,500 — 32% — reporting
+		// "1 of 3 hosts cannot read the quarantine namespace ... roll the
+		// host-agent". All three hosts ran the SAME binary (sha 297dcf75de79),
+		// none had restarted in 17 h, and all three read cas_trash_v=1 minutes
+		// later. The gate re-reads the DB per batch and sampled the trough this
+		// probe had just written. ~363 GiB went unreclaimed, and the operator
+		// advice it printed — roll the agent — would have changed nothing.
+		//
+		// secret_policy_v (2 in prod) rides the same handler and is worse than
+		// a stalled sweep: at 0 the host stops attracting credential-bearing
+		// sandboxes, so this probe silently flaps placement eligibility.
+		//
+		// The comment below claiming this call is "harmless" was wrong about
+		// exactly this. Sent unconditionally, same as the real beat.
+		"casTrashV": cas.TrashWireVersion,
+		"secretsV":  secretsCapability(),
 	}
+	sharedCapabilityReason := addSharedVolumeCapability(body)
+	// Same replace-on-beat contract as everything above: the CP writes
+	// juicefs_volume_v with absent⇒0, so omitting this here retracted the
+	// host's JuiceFS capability on every sweep cycle. Observed on a live host
+	// — a healthy, mounted, fully-fingerprinted host sat at juicefsVolumeV=0
+	// and was silently unschedulable for JuiceFS work, with no log line
+	// anywhere explaining why.
+	addJuiceFSVolumeCapability(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		// Fail-closed: on ANY CP error we delete nothing this cycle.
 		log.Printf("[snapshot-orphan-sweep] CP probe failed (%d candidates, reaping none): %v", len(candidates), err)
 		return
 	}
-	if len(resp.ReapDisk) == 0 {
+	noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
+	// FAIL CLOSED against a CP that does not send reapSnapshots yet. Leaving an
+	// orphan snapshot dir costs disk; deleting a live one costs the customer
+	// their only copy. During a rollout the CP leads the hosts, but never assume
+	// the ordering held.
+	if resp.ReapSnapshots == nil {
+		log.Printf("[snapshot-orphan-sweep] CP sent no reapSnapshots (%d candidates, reaping none)", len(candidates))
+		return
+	}
+	if len(resp.ReapSnapshots) == 0 {
 		return // CP kept everything (or returned no verdict) → nothing to do
 	}
 	// Only the ids the CP AUTHORITATIVELY marked reapable. Intersect with our
@@ -115,7 +181,7 @@ func snapshotOrphanSweep() {
 	}
 	reaped := 0
 	var freedNote string
-	for _, id := range resp.ReapDisk {
+	for _, id := range resp.ReapSnapshots {
 		if !sbxDirRe.MatchString(id) {
 			continue
 		}

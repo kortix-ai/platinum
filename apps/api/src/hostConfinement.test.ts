@@ -27,6 +27,8 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
   // /internal/). If a call is added there without being added here it 403s in
   // production, which is the intended failure direction.
   const ALLOWED: [string, string][] = [
+    ['POST', '/v1/sandboxes/sbx_01ABC/resume'],   // the host edge's auto-resume (handler pins it to the host's own sandboxes)
+    ['GET',  '/v1/sandboxes/sbx_01ABC'],          // the same edge's post-wake state poll (handler pins it the same way)
     ['POST', '/internal/hosts/register'],
     ['POST', '/internal/hosts/host_1/vsock-cert'],
     ['POST', '/internal/hosts/host_1/state'],
@@ -37,6 +39,14 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
     ['POST', '/internal/hosts/host_1/build-logs'],
     ['POST', '/internal/hosts/host_1/sandboxes/sbx_1/snap-refs'],
     ['POST', '/internal/hosts/host_1/sandboxes/sbx_1/replica-arrived'],
+    // Org secrets. Missing entries here are not a soft failure: the global
+    // middleware 403s the call and the whole feature is silently dead.
+    ['POST', '/internal/hosts/host_1/sealing-key'],
+    ['POST', '/internal/hosts/host_1/secrets/lease'],
+    // Restart recovery. Missing here, the global middleware 403s the call and
+    // the agent leaves every recovered sandbox unhydrated — permanently, and on
+    // a host that otherwise looks healthy.
+    ['POST', '/internal/hosts/host_1/egress-policies'],
     ['POST', '/internal/gc/chunk-manifests'],
   ];
   for (const [method, path] of ALLOWED) {
@@ -45,13 +55,40 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
       expect(hostConfinementDenial(hostAuth(), method, path)).toBeNull();
     });
   }
+
+  // The secrets routes are POST-only and exact. A GET would be a different
+  // handler (there isn't one) and a near-miss path must not be admitted by the
+  // segment matcher.
+  const NEAR_MISSES: [string, string][] = [
+    ['GET',  '/internal/hosts/host_1/sealing-key'],
+    ['GET',  '/internal/hosts/host_1/secrets/lease'],
+    ['POST', '/internal/hosts/host_1/secrets'],
+    ['POST', '/internal/hosts/host_1/secrets/lease/extra'],
+    ['POST', '/internal/hosts/sealing-key'],
+    ['POST', '/internal/hosts/host_1/secrets/%6cease'],
+    ['GET',  '/internal/hosts/host_1/egress-policies'],
+    ['POST', '/internal/hosts/host_1/egress-policies/extra'],
+    ['POST', '/internal/hosts/egress-policies'],
+    // The per-sandbox tenant route, which is NOT a host endpoint: a host
+    // credential may READ the canonical policy for the boxes it holds, never
+    // write one for an arbitrary sandbox.
+    ['POST', '/v1/sandboxes/sbx_1/egress-policy'],
+    ['POST', '/internal/hosts/host_1/egress-policy'],
+  ];
+  for (const [method, path] of NEAR_MISSES) {
+    test(`${method} ${path} → denied`, () => {
+      expect(isHostRouteAllowed(method, path)).toBe(false);
+    });
+  }
 });
 
 describe('confinement — the surfaces that made a host key a super-admin', () => {
   // Each of these was reachable with a host key before the fix.
   const DENIED: [string, string][] = [
     ['POST', '/v1/sandboxes/sbx_victim/exec'],         // exec into any tenant's VM
-    ['GET',  '/v1/sandboxes/sbx_victim'],              // read any tenant's env_vars
+    // GET /v1/sandboxes/:id is allowed here and pinned in the handler to the
+    // host's own sandboxes (sandboxes.resume-by-host.full.int.test.ts proves
+    // another host's key reads 404) — a stranger's env_vars stay unreadable.
     ['GET',  '/v1/sandboxes'],                         // fleet-wide sandbox list
     ['DELETE', '/v1/sandboxes/sbx_victim'],
     ['POST', '/v1/admin/hosts/bootstrap-tokens'],      // mint a replacement credential
@@ -162,4 +199,18 @@ describe('the gates a host credential used to satisfy now fail closed', () => {
     expect(terminalScopeAllowed({ role: 'org', scopes: ['sandboxes:write'] })).toBe(true);
     expect(terminalScopeAllowed({ role: 'org', scopes: ['sandboxes:read'] })).toBe(false);
   });
+});
+
+// The /v1 scope middleware sits AFTER confinement. A host key's scopes are
+// ['host:*'] — no resource — so without this line every confined-allowed /v1
+// route (the edge's auto-resume) is 403'd one middleware later. Pinned in
+// source: the check must be the role, before the resource-scope lookup.
+import { readFileSync } from 'node:fs';
+test("the /v1 scope middleware lets a host credential through — confinement is its allowlist", () => {
+  const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  const mw = src.slice(src.indexOf("app.use('/v1/*', async (c: any, next: any) => {"));
+  const roleGate = mw.indexOf("if (auth.role === 'host') return next();");
+  const scopeLookup = mw.indexOf('requiredScope(method, path)');
+  expect(roleGate).toBeGreaterThan(0);
+  expect(roleGate).toBeLessThan(scopeLookup);
 });

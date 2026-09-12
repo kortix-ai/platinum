@@ -11,6 +11,9 @@ name: Tests
 #   edge — apps/edge preview-token suite.
 #   sdk  — sdk-ts + sdk-py offline unit tests (the live e2e files self-skip
 #          without PT_E2E).
+#   mcp  — packages/mcp tool + anti-drift suite.
+#   cli  — packages/cli command suite. These tests existed but nothing ran
+#          them, so a red CLI change could merge unnoticed.
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
@@ -58,6 +61,29 @@ jobs:
             exit "$rc" # real grep error
           fi
           echo "test-guards: clean"
+      - name: host deployment guards
+        run: |
+          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
+          # DISCOVERED, NOT LISTED. This was a hardcoded list of five files, and a
+          # hardcoded list is a silent opt-out: add infra/test/foo.test.sh and it
+          # simply never runs, with nothing red to tell you. A test that never
+          # runs is worse than no test, because it reads as coverage.
+          # (verify-fleet-list.test.sh landed in exactly that hole.)
+          #
+          # secret-gate.test.sh is deliberately excluded: it runs in
+          # secret-scan.yml, which is where its gating belongs.
+          shopt -s nullglob
+          ran=0
+          for t in infra/test/*.test.sh; do
+            case "$(basename "$t")" in
+              secret-gate.test.sh) continue ;;
+            esac
+            echo "--- $t"
+            bash "$t" || exit 1
+            ran=$((ran+1))
+          done
+          [ "$ran" -gt 0 ] || { echo "::error::no infra shell tests were discovered — the glob is wrong"; exit 1; }
+          echo "host deployment guards: $ran suite(s) passed"
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
@@ -117,6 +143,11 @@ jobs:
       # inserts don't pay for real disk fsync. Nothing here is persisted.
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+      # a real S3 for the suites that write object storage (workers deploy API)
+      PT_INT_S3_ENDPOINT: http://localhost:19000
+      PT_INT_S3_BUCKET: pt-int
+      PT_INT_S3_ACCESS_KEY: platinum
+      PT_INT_S3_SECRET_KEY: platinum-int-secret
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -137,6 +168,11 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
+      - name: Start MinIO (a real S3 for the suites that write object storage)
+        run: |
+          docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret quay.io/minio/minio server /data >/dev/null
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null && break; sleep 1; done
+          docker run --rm --network host --entrypoint sh quay.io/minio/mc -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |
@@ -231,6 +267,39 @@ jobs:
           path: ${{ runner.temp }}/mcp-tests.log
           retention-days: 14
 
+  cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      # Topological order, the same one the release build uses: the cli
+      # statically imports its `mcp` command, whose module graph resolves
+      # against packages/mcp/node_modules, and mcp wraps @platinum-dev/sdk
+      # resolved to sdk-ts's dist. Skip either install and every `pt` subprocess
+      # dies with "Cannot find module '@modelcontextprotocol/sdk/...'" — which
+      # looks like a failure of whichever command the test happened to run.
+      - name: build sdk-ts
+        working-directory: packages/sdk-ts
+        run: bun install && bun run build
+      - name: install mcp
+        working-directory: packages/mcp
+        run: bun install
+      - name: cli unit tests
+        working-directory: packages/cli
+        run: |
+          set -o pipefail
+          bun install
+          bun test 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-test-logs
+          path: ${{ runner.temp }}/cli-tests.log
+          retention-days: 14
+
   go:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -257,6 +326,27 @@ jobs:
           # detector needs cgo, so only the build is static; the test run isn't.
           CGO_ENABLED=0 go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
           go test -race ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+      # internal/cas assembles a template rootfs by cloning extents from the
+      # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
+      # Runner root disks are ext4, which always refuses — so the run above
+      # exercises the fallback and NOTHING exercises the path prod actually
+      # takes, where a bad clone lands wrong bytes in a rootfs instead of
+      # failing a test. A loop-backed XFS with reflink=1 is the same filesystem
+      # the hosts run (infra/01-bootstrap.sh); pointing TMPDIR at it makes the
+      # cas tests assert cloned>0 rather than skip themselves.
+      - name: cas clone tests on a reflink filesystem
+        if: matrix.module == 'hosts/host-agent'
+        working-directory: hosts/host-agent
+        run: |
+          set -eo pipefail
+          sudo apt-get install -y -qq xfsprogs \
+            || { sudo apt-get update -qq && sudo apt-get install -y -qq xfsprogs; }
+          truncate -s 2G "$RUNNER_TEMP/reflink.img"
+          mkfs.xfs -q -m reflink=1 "$RUNNER_TEMP/reflink.img"
+          sudo mkdir -p /mnt/reflink
+          sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink
+          sudo chown "$(id -u):$(id -g)" /mnt/reflink
+          TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4

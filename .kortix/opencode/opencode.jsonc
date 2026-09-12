@@ -1,0 +1,10 @@
+{
+  // OpenCode runtime config. Docs: https://opencode.ai/docs/
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "system",
+  "default_agent": "engineer",
+  "permission": "allow",
+  "disabled_providers": ["github-copilot", "github-models"],
+  "model": "kortix/glm-5.2",
+  "plugin": ["./pty/pty-tools.ts", "./continuation/kortix-continuation.ts"]
+}

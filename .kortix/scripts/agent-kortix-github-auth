@@ -1,0 +1,299 @@
+# Source-only GitHub identity gate for autonomous Kortix agents.
+# Copy of the canonical company repo script. Kept as a symlink target.
+#
+# Usage (from any repo/worktree before private GitHub reads or writes):
+#   . /workspace/.kortix/scripts/agent-kortix-github-auth
+#
+# The script intentionally runs when sourced. It fails closed unless the only
+# GitHub credential path is AGENT_KORTIX_GITHUB_TOKEN authenticated as the
+# dedicated agent-kortix account, and it leaves GH_TOKEN unset on every failure
+# path.
+
+_agent_kortix_direct_execution=0
+if [ -n "${ZSH_VERSION:-}" ]; then
+  case ":${ZSH_EVAL_CONTEXT:-}:" in
+    *:file:*) _agent_kortix_direct_execution=0 ;;
+    *) _agent_kortix_direct_execution=1 ;;
+  esac
+elif [ -n "${BASH_VERSION:-}" ]; then
+  if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    _agent_kortix_direct_execution=1
+  fi
+elif [ "${0##*/}" = "agent-kortix-github-auth" ]; then
+  _agent_kortix_direct_execution=1
+fi
+if [ "$_agent_kortix_direct_execution" = 1 ]; then
+  printf '%s\n' "agent-kortix-github-auth must be sourced, not executed" >&2
+  exit 2
+fi
+unset _agent_kortix_direct_execution
+
+# Every GitHub-token-shaped and author/committer-override env var the gate must
+# neutralize on entry and on every failure path.  Keep this list in sync with
+# _agent_kortix_fail below.
+_agent_kortix_unset_env() {
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GHE_TOKEN GITHUB_ENTERPRISE_API_TOKEN
+  unset GH_HOST GITHUB_HOST GH_ENTERPRISE_HOST GITHUB_ENTERPRISE_API_URL GH_CONFIG_DIR
+  unset SUNA_GITHUB_TOKEN KORTIX_GITHUB_TOKEN KORTIX_AI_GITHUB_TOKEN PERSONAL_GITHUB_TOKEN
+  unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_DATE
+  unset GIT_CREDENTIAL_HELPER GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_PARAMETERS
+  _agent_kortix_i=0
+  while [ "$_agent_kortix_i" -lt 64 ]; do
+    unset "GIT_CONFIG_KEY_$_agent_kortix_i" "GIT_CONFIG_VALUE_$_agent_kortix_i"
+    _agent_kortix_i=$((_agent_kortix_i + 1))
+  done
+  unset _agent_kortix_i
+}
+
+agent_kortix_github_auth() {
+  # Capture GIT_CONFIG_PARAMETERS before neutralizing it: it is git's own `-c`
+  # override channel and can re-assert user.name/user.email/credential.* even
+  # after the gate clears config, so a set value is a hostile override and must
+  # fail closed (not be silently unset).
+  _agent_kortix_inherited_parameters="${GIT_CONFIG_PARAMETERS:-}"
+
+  # Do not inherit any personal, enterprise, legacy, or env-author identity.
+  # GIT_CONFIG_PARAMETERS is git's own `-c` override channel and can carry
+  # user.name/user.email/credential.* overrides; unset and reject it so it can
+  # never re-assert an author/committer identity after the gate runs.
+  _agent_kortix_unset_env
+
+  export GIT_TERMINAL_PROMPT=0
+  export GH_PROMPT_DISABLED=1
+  export GCM_INTERACTIVE=never
+  export GIT_ASKPASS=/bin/false
+  export SSH_ASKPASS=/bin/false
+  PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}:/usr/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin:/bin"
+  export PATH
+
+  _agent_kortix_fail() {
+    _agent_kortix_unset_env
+    printf '%s\n' "agent-kortix GitHub auth failed: $1" >&2
+    return "${2:-1}"
+  }
+
+  # Reject GIT_CONFIG_PARAMETERS: a set value means someone tried to inject
+  # config overrides (author/committer/credential).  Fail closed.
+  if [ -n "$_agent_kortix_inherited_parameters" ]; then
+    unset _agent_kortix_inherited_parameters
+    _agent_kortix_fail "GIT_CONFIG_PARAMETERS must not be set; it can override author/committer identity" 2 || return $?
+  fi
+  unset _agent_kortix_inherited_parameters
+
+  command -v gh >/dev/null 2>&1 || _agent_kortix_fail "gh CLI is not available" 127 || return $?
+  command -v git >/dev/null 2>&1 || _agent_kortix_fail "git is not available" 127 || return $?
+
+  if [ -z "${AGENT_KORTIX_GITHUB_TOKEN:-}" ]; then
+    _agent_kortix_fail "AGENT_KORTIX_GITHUB_TOKEN is required" 2 || return $?
+  fi
+
+  GH_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-kortix-gh.XXXXXX")" \
+    || _agent_kortix_fail "cannot create isolated gh config dir" 1 || return $?
+  export GH_CONFIG_DIR
+  export GIT_CONFIG_SYSTEM=/dev/null
+  export GIT_CONFIG_NOSYSTEM=1
+
+  # Remove every GitHub-related credential, http, and url-rewrite key from the
+  # given scope before GH_TOKEN is introduced.  This is deliberately broad: it
+  # sweeps host variants WITH ports (credential.https://github.com:443.helper),
+  # credential-bearing http.*.extraHeader blobs (which can carry a Basic auth
+  # Authorization header), and host-agnostic credential.helper routing in
+  # addition to the legacy github.com helpers.  POSIX-safe: no $'...' quoting.
+  _agent_kortix_clear_github_config() {
+    scope="$1"
+    git config "$scope" --unset-all credential.helper >/dev/null 2>&1 || true
+    # IFS is space+tab (literal) for POSIX safety; never use $'...' quoting.
+    git config "$scope" --get-regexp '^(credential|http|url)\.' 2>/dev/null \
+      | while IFS=' 	' read -r key value rest; do
+          [ -n "${key:-}" ] || continue
+          # git lowercases config key names, but a malicious rewrite can hide
+          # GitHub/userinfo markers in the value (for example an insteadOf
+          # value of https://github.com/ on an evil URL key), so scan key+value.
+          lkey="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
+          lconfig="$(printf '%s %s %s' "$key" "${value:-}" "${rest:-}" | tr '[:upper:]' '[:lower:]')"
+          case "$lconfig" in
+            *github.com*|*extraheader*|*authorization*|*x-access-token*|*oauth*)
+              git config "$scope" --unset-all "$key" >/dev/null 2>&1 || true
+              ;;
+          esac
+          unset lconfig
+        done
+  }
+
+  # Remove inherited helper/rewrite/extraHeader behavior before GH_TOKEN is
+  # introduced, across every scope git reads.
+  _agent_kortix_clear_github_config --global
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _agent_kortix_clear_github_config --local
+  fi
+  # The current sandbox used to bake a system-level github.com helper. Future
+  # images remove it, but clear it opportunistically in existing sandboxes too.
+  _agent_kortix_clear_github_config --system
+
+  # Reject unsafe GitHub remotes: if a URL mentions github.com anywhere, allow
+  # only canonical clean https://github.com/path or https://github.com:443/path.
+  # This rejects SCP users (git@, deploy@, etc.), trailing-dot/www hosts, SSH,
+  # plain HTTP, non-443 ports, and credential-bearing HTTPS generically.  POSIX-
+  # safe parsing (no $'...' IFS), case-insensitive matching via tr, and never prints the rejected URL or any embedded userinfo/token.
+  _agent_kortix_reject_unsafe_remotes() {
+    git remote -v 2>/dev/null | while read -r name url rest; do
+      [ -n "${url:-}" ] || continue
+      # POSIX tr for case-insensitive matching; do not echo $url anywhere.
+      lurl="$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')"
+      unsafe=0
+      case "$lurl" in
+        *github.com*)
+          case "$lurl" in
+            https://github.com/*|https://github.com:443/*) unsafe=0 ;;
+            *) unsafe=1 ;;
+          esac
+          ;;
+      esac
+      if [ "$unsafe" = 1 ]; then
+        printf '%s\n' "unsafe GitHub remote rejected: $name (only clean https://github.com remotes are allowed)" >&2
+        exit 42
+      fi
+    done
+  }
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _agent_kortix_reject_unsafe_remotes || _agent_kortix_fail "unsafe GitHub remote" 2 || return $?
+  fi
+
+  export GH_TOKEN="$AGENT_KORTIX_GITHUB_TOKEN"
+
+  # Which GitHub account this repo's agents must act as.
+  #
+  # This file is a copy of the company repo's gate, where the answer is always
+  # agent-kortix. Platinum is a different repo with different people, so the
+  # login is configuration, not a constant — hardcoding it here meant the gate
+  # demanded an account nobody on this project could sign in as, and every agent
+  # commit, push and PR was blocked with:
+  #
+  #     GitHub login is 'kubet', expected 'agent-kortix'
+  #
+  # Default is unchanged, so a copy of this file with no env set behaves exactly
+  # as the company one does. What is NOT relaxed: the token must still be
+  # AGENT_KORTIX_GITHUB_TOKEN, it is still validated against the live API, and
+  # the gate still fails closed with GH_TOKEN unset — so a cached gh login or a
+  # stray credential can never stand in for the configured identity.
+  expected_login="${AGENT_KORTIX_GITHUB_LOGIN:-agent-kortix}"
+  login="$(gh api user --jq .login 2>/dev/null)" \
+    || _agent_kortix_fail "cannot validate GitHub API identity" 1 || return $?
+  if [ "$login" != "$expected_login" ]; then
+    _agent_kortix_fail "GitHub login is '$login', expected '$expected_login'" 1 || return $?
+  fi
+
+  gh auth setup-git --hostname github.com >/dev/null 2>&1 \
+    || _agent_kortix_fail "gh auth setup-git failed" 1 || return $?
+
+  # Replace anything setup-git or the environment inherited with the one verified
+  # gh credential route, both globally for future clones and locally for this repo.
+  _agent_kortix_clear_github_config --global
+  git config --global credential.https://github.com.helper '!gh auth git-credential' \
+    || _agent_kortix_fail "cannot install global gh credential route" 1 || return $?
+  git config --global credential.https://github.com.useHttpPath false \
+    || _agent_kortix_fail "cannot configure global GitHub credential path" 1 || return $?
+
+  git config --global user.name 'Kortix Agent' \
+    || _agent_kortix_fail "cannot set global Git author name" 1 || return $?
+  git config --global user.email '292857086+agent-kortix@users.noreply.github.com' \
+    || _agent_kortix_fail "cannot set global Git author email" 1 || return $?
+
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _agent_kortix_clear_github_config --local
+    git config --local credential.https://github.com.helper '!gh auth git-credential' \
+      || _agent_kortix_fail "cannot install local gh credential route" 1 || return $?
+    git config --local credential.https://github.com.useHttpPath false \
+      || _agent_kortix_fail "cannot configure local GitHub credential path" 1 || return $?
+    git config --local user.name 'Kortix Agent' \
+      || _agent_kortix_fail "cannot set local Git author name" 1 || return $?
+    git config --local user.email '292857086+agent-kortix@users.noreply.github.com' \
+      || _agent_kortix_fail "cannot set local Git author email" 1 || return $?
+  fi
+
+  _agent_kortix_assert_identity() {
+    scope="$1"
+    name="$(git config "$scope" user.name 2>/dev/null || true)"
+    email="$(git config "$scope" user.email 2>/dev/null || true)"
+    helper="$(git config "$scope" --get-all credential.https://github.com.helper 2>/dev/null | tr '\n' ';')"
+    if [ "$name" != "Kortix Agent" ]; then
+      _agent_kortix_fail "$scope user.name is not Kortix Agent" 1 || return $?
+    fi
+    if [ "$email" != "292857086+agent-kortix@users.noreply.github.com" ]; then
+      _agent_kortix_fail "$scope user.email is not agent-kortix noreply" 1 || return $?
+    fi
+    if [ "$helper" != "!gh auth git-credential;" ]; then
+      _agent_kortix_fail "$scope GitHub credential helper is not the verified gh route" 1 || return $?
+    fi
+  }
+
+  _agent_kortix_assert_identity --global || return $?
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _agent_kortix_assert_identity --local || return $?
+  fi
+
+  # Final forbidden-config scan over the EFFECTIVE merged config: only the
+  # single verified gh route and its useHttpPath toggle may remain for GitHub.
+  # This catches port-bearing host variants (credential.https://github.com:443.helper),
+  # credential-bearing http.*.extraHeader blobs, host-agnostic credential.helper,
+  # and any github-scoped url.* rewrite that survived the clear phase.  It is
+  # deliberately scoped to GitHub hosts + host-agnostic credential.helper so the
+  # legitimate Kortix git-proxy credential (credential.https://api.kortix.com.*)
+  # is preserved.
+  _agent_kortix_forbidden_config="$({
+    git config --get-regexp '^(credential\.|http\.|url\.)' 2>/dev/null || true
+  } | while IFS=' 	' read -r key value rest; do
+      [ -n "${key:-}" ] || continue
+      # git lowercases config key names (useHttpPath -> usehttppath), so compare
+      # the lowercased key against the two allowed routes.
+      lkey="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
+      if [ "$lkey" = "credential.https://github.com.helper" ] && [ "$value" = "!gh" ] && [ "$rest" = "auth git-credential" ]; then
+        continue
+      fi
+      if [ "$lkey" = "credential.https://github.com.usehttppath" ] && [ "$value" = "false" ]; then
+        continue
+      fi
+      lconfig="$(printf '%s %s %s' "$key" "${value:-}" "${rest:-}" | tr '[:upper:]' '[:lower:]')"
+      # Forbidden: host-agnostic credential.helper, OR any GitHub-scoped
+      # credential/http/url entry (with or without a port), value-only GitHub
+      # rewrite, extraHeader, Authorization, x-access-token, or oauth entry that
+      # is not the verified route above.
+      case "$lkey" in
+        credential.helper)
+          printf '%s %s %s\n' "$key" "$value" "$rest"
+          ;;
+      esac
+      case "$lconfig" in
+        *github.com*|*extraheader*|*authorization*|*x-access-token*|*oauth*)
+          printf '%s %s %s\n' "$key" "$value" "$rest"
+          ;;
+      esac
+      unset lconfig
+    done)"
+  if [ -n "$_agent_kortix_forbidden_config" ]; then
+    _agent_kortix_fail "effective Git config still contains forbidden GitHub credential, http, or url-rewrite entries" 1 || return $?
+  fi
+
+  # The clear phase and this guard together ensure no author/committer env
+  # override and no GIT_CONFIG_PARAMETERS can re-assert identity post-gate.
+  if [ -n "${GIT_AUTHOR_NAME:-}${GIT_AUTHOR_EMAIL:-}${GIT_COMMITTER_NAME:-}${GIT_COMMITTER_EMAIL:-}" ]; then
+    _agent_kortix_fail "Git author/committer environment overrides are still set" 1 || return $?
+  fi
+  if [ -n "${GIT_CONFIG_PARAMETERS:-}" ]; then
+    _agent_kortix_fail "GIT_CONFIG_PARAMETERS is still set; it can override author/committer identity" 1 || return $?
+  fi
+  if [ "${GIT_CONFIG_SYSTEM:-}" != "/dev/null" ]; then
+    _agent_kortix_fail "GIT_CONFIG_SYSTEM must be /dev/null to neutralize inherited system Git config" 1 || return $?
+  fi
+  if [ "${GIT_CONFIG_NOSYSTEM:-}" != "1" ]; then
+    _agent_kortix_fail "GIT_CONFIG_NOSYSTEM must be 1 to disable inherited system Git config" 1 || return $?
+  fi
+  if [ -n "${GH_TOKEN+x}" ] && [ "$GH_TOKEN" != "$AGENT_KORTIX_GITHUB_TOKEN" ]; then
+    _agent_kortix_fail "GH_TOKEN does not match AGENT_KORTIX_GITHUB_TOKEN" 1 || return $?
+  fi
+
+  printf '%s\n' "agent-kortix GitHub auth ready (identity: Kortix Agent <292857086+agent-kortix@users.noreply.github.com>)" >&2
+  return 0
+}
+
+agent_kortix_github_auth "$@"

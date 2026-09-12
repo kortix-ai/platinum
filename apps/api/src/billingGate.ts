@@ -73,7 +73,11 @@ export async function billingEnforcedFor(orgId: string, ex: Executor = db, flags
 // implies paying would fix it) can ask. Additive: creditGateBlocked below is
 // unchanged in signature/behaviour for existing callers, and delegates to
 // this so the SQL lives in exactly one place.
-export type GateBlockReason = 'org_deleted' | 'insufficient_credits';
+// 'org_suspended' is the same class of answer as 'org_deleted': an absolute
+// override that beats the flag, the allowlist, the internal bypass and a
+// positive balance. It differs only in being reversible, which is why callers
+// map it to 403 (temporary) rather than 410 (gone).
+export type GateBlockReason = 'org_deleted' | 'org_suspended' | 'insufficient_credits';
 
 export async function creditGateBlockReason(
   orgId: string,
@@ -81,19 +85,24 @@ export async function creditGateBlockReason(
   flags: GateFlags = liveFlags(),
 ): Promise<GateBlockReason | null> {
   let tombstoned = false;
+  let suspended = false;
   let balance = 0;
   try {
-    // One round trip for both checks. The tombstone half must fire even when
-    // the org isn't otherwise enforced (flag off, or excluded by allowlist),
-    // so it can't simply reuse billingEnforcedFor's short-circuit — instead
-    // it rides along with the balance lookup that already exists here rather
-    // than paying for a query of its own.
+    // One round trip for all three checks. The tombstone and suspension halves
+    // must fire even when the org isn't otherwise enforced (flag off, or
+    // excluded by allowlist), so they can't simply reuse billingEnforcedFor's
+    // short-circuit — instead they ride along with the balance lookup that
+    // already exists here rather than paying for a query of their own.
+    // The suspension half carries expires_at > now() so a lapsed suspension
+    // stops blocking without anyone having to clear the row.
     const rows = await ex.execute(sql`
       SELECT
         EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ${orgId}) AS tombstoned,
+        EXISTS (SELECT 1 FROM org_suspensions s WHERE s.org_id = ${orgId} AND s.expires_at > now()) AS suspended,
         COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance
     `) as any[];
     tombstoned = rows[0]?.tombstoned === true;
+    suspended = rows[0]?.suspended === true;
     balance = Number(rows[0]?.balance ?? 0);
   } catch (e: any) {
     // Fail-open, matching billingEnforcedFor's posture above: a transient DB
@@ -109,6 +118,9 @@ export async function creditGateBlockReason(
   // regardless of the enforcement flag, allowlist scoping, the internal-org
   // bypass, or a positive balance it still happens to carry.
   if (tombstoned) return 'org_deleted';
+  // Same absolute-override placement as the tombstone: a suspended org starts no
+  // new compute regardless of flag, allowlist, internal bypass, or balance.
+  if (suspended) return 'org_suspended';
   if (!(await billingEnforcedFor(orgId, ex, flags))) return null;
   return balance <= 0 ? 'insufficient_credits' : null;
 }

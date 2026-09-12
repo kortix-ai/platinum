@@ -39,11 +39,17 @@ func TestDetectFamily_RealFleet(t *testing.T) {
 	}{
 		{"pt-h2 fr-par-2", "GenuineIntel", "Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz", "fr-par", "intel-haswell-fr-par"},
 		{"waw-3", "GenuineIntel", "Intel(R) Xeon(R) CPU E3-1231 v3 @ 3.40GHz", "waw-3", "intel-haswell-waw-3"},
-		{"pt-h1 fr-par-2", "AuthenticAMD", "AMD EPYC 7232P 8-Core Processor", "fr-par", "amd-epyc72xx-fr-par"},
-		// Hetzner AX102 SKUs we're considering — make sure they classify
-		// before we provision so the scheduler treats sibling boxes as
-		// peers from the moment they land.
-		{"hetzner AX102 EPYC 7402P", "AuthenticAMD", "AMD EPYC 7402P 24-Core Processor", "hel-1", "amd-epyc74xx-hel-1"},
+		{"pt-h1 fr-par-2", "AuthenticAMD", "AMD EPYC 7232P 8-Core Processor", "fr-par", "amd-rome-fr-par"},
+		// EPYC SKUs classify by GENERATION now, not by the first two digits.
+		// 7232P and 7402P are both 7xx2 = Rome (Zen 2), so they share a family —
+		// which is correct: they have the same CPUID feature set. The old
+		// "epyc72xx"/"epyc74xx" split was arbitrary, and the same scheme merged
+		// Rome 7452 with Milan 7443P, which is the dangerous direction.
+		//
+		// Sharing a family is safe because family is only the COARSE gate: the
+		// exact key is hosts.metadata.cpuModel (see CPUModel's doc), which pins
+		// base/TSC clock as well and is what CH's --restore actually needs.
+		{"hetzner AX102 EPYC 7402P", "AuthenticAMD", "AMD EPYC 7402P 24-Core Processor", "hel-1", "amd-rome-hel-1"},
 		{"AWS m5 Skylake", "GenuineIntel", "Intel(R) Xeon(R) Platinum 8175M CPU @ 2.50GHz", "us-east-1", "intel-skylake-sp-us-east-1"},
 	}
 	for _, tc := range tests {

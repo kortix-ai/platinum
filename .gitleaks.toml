@@ -1,9 +1,11 @@
 # Gitleaks allowlist — false positives only.
 #
-# Every entry here is pinned to the exact extracted secret value (regexTarget
-# defaults to "secret"), never to a whole file or rule, so a real credential
-# added next to an allowlisted line still fails the scan. NEVER allowlist a
-# value that could be a real credential — remove/rotate it instead.
+# Every entry here is pinned as narrowly as the finding allows: normally to the
+# exact extracted secret value (regexTarget defaults to "secret"), and where the
+# rule extracts a whole multi-line blob, to the single immutable commit that
+# introduced it. Never to a rule. A real credential added next to an allowlisted
+# line still fails the scan. NEVER allowlist a value that could be a real
+# credential — remove/rotate it instead.
 
 [extend]
 # Keep the full default ruleset; this file only adds allowlists.
@@ -38,6 +40,10 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Shared-volume configuration key name, not a credential value"
+regexes = ['''^PT_VOLUME_S3_SECRET_KEY$''']
+
+[[allowlists]]
 description = "Multiline over-match: KEY= with an empty/<placeholder> value makes generic-api-key grab the NEXT env line (.env.example, docs/prod-bringup-runbook.md) as the 'secret'"
 regexes = [
   '''^AEC_S3_PREFIX=prod$''',
@@ -50,3 +56,27 @@ regexes = [
   '''^58bd1232-c5bd-41c6-883c-b5abec3e4d21$''',
   '''^0b3f5a8c-1d2e-4f3a-9b8c-7d6e5f4a3b2c$''',
 ]
+
+[[allowlists]]
+description = """
+Four disposable P-256 keys in commit 62b8d194's version of
+apps/api/src/orgSecrets/testCerts.ts: self-signed fixtures for the sealing unit
+tests (a CA anchor, a second fleet host, a loopback-only anchor, a non-CA cert).
+They were minted for that commit alone and are in no CA bundle, on no host and
+in no env, so they authorize nothing. The tree no longer contains them at all —
+testCerts.ts now mints its fixtures with openssl at import and deletes them
+before the module finishes loading — but the commit-range scan still reads the
+old blobs out of history, forever.
+
+Pinned with condition = "AND" to that ONE immutable commit, so it cannot
+suppress a private key anywhere else: not in the working tree (a `dir` scan has
+no commit to match), not in any future commit, not in any other historical one.
+A commit is content-addressed, so the set of findings this can ever hide is
+fixed at exactly the four it hides today. An exact-value pin is what would NOT
+be safe here: the private-key rule extracts the entire PEM block as the secret,
+so pinning by value would mean committing the four private keys back into this
+file, where every scanner that does not read this config would find them.
+"""
+condition = "AND"
+commits = ["62b8d1940c24f555028086455280173c01436177"]
+regexes = ['''^-----BEGIN PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PRIVATE KEY-----$''']

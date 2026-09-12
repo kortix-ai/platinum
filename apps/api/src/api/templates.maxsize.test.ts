@@ -27,6 +27,7 @@ mock.module('../db/client', () => {
     execute: async () => [row],
     select: () => selectChain,
     insert: () => ({ values: async () => undefined, onConflictDoUpdate: () => ({}) }),
+    transaction: async (fn: (tx: any) => Promise<unknown>) => fn(db),
   };
   return { db, sql: {}, url: '' };
 });
@@ -37,9 +38,12 @@ mock.module('../hostCommandPolicy', () => ({
   policyFor: () => ({}),
 }));
 
-// Import the route AND the actual cap constant — asserting against the value the
-// module computed at load makes the test independent of test-file load order.
-const { templatesRoute, ORG_MAX_SIZE_MB: ORG_CAP } = await import('./templates');
+// Import the route AND the live cap resolver — asserting against what the resolver
+// returns for this test's org (rather than a hardcoded number) keeps the test correct
+// when the cap is retiered per-org and independent of test-file load order.
+const { templatesRoute } = await import('./templates');
+const { orgTemplateSizeCapMb } = await import('../config');
+const ORG_CAP = orgTemplateSizeCapMb('org_test');
 
 // Mount the route under a parent app that injects an auth context (normally set
 // by upstream middleware). Hono propagates c.var into the mounted router.

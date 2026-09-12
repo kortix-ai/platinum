@@ -14,13 +14,56 @@
 // passed `keep_stopped=true`.)
 
 import { db } from './db/client';
-import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
+import { sandboxes, hosts, hostCommands, volumes, volumeAttachments } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
-import { enqueueHostCommand } from './hostCommandPolicy';
-import { storedPolicy, toHostPayload } from './api/network';
+import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
+import { requiredSecretPolicyVForSandbox } from './scheduler';
+import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
+import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
+import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
+import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
+
+// Cross-host S3 restore is safe only when every object is bound to one
+// immutable generation descriptor. Legacy rows intentionally remain nullable
+// during a rolling host-agent upgrade, but they must use the source-host
+// transfer path: treating their mutable fixed S3 keys as a complete snapshot
+// reintroduces the rootfs/RAM/sidecar mixing race the descriptor closes.
+export type ImmutableResumeRefs = {
+  snapRefsRootfsKey?: string | null;
+  snapRefsRootfsSize?: number | null;
+  snapRefsMemKey?: string | null;
+  snapRefsMemSize?: number | null;
+  snapRefsSidecarKey?: string | null;
+  snapRefsSidecarSize?: number | null;
+  snapRefsBucket?: string | null;
+  snapRefsDescriptorKey?: string | null;
+  snapRefsDescriptorEtag?: string | null;
+  snapRefsGeneration?: string | null;
+};
+
+export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
+  const generation = refs.snapRefsGeneration ?? '';
+  if (!/^\d{10,16}-[0-9a-f]{32}$/.test(generation)) return false;
+  const generationPath = `/generations/${generation}/`;
+  const keys = [
+    refs.snapRefsRootfsKey,
+    refs.snapRefsMemKey,
+    refs.snapRefsSidecarKey,
+    refs.snapRefsDescriptorKey,
+  ];
+  if (keys.some((key) => typeof key !== 'string' || !key.includes(generationPath))) return false;
+  if (!refs.snapRefsDescriptorKey!.endsWith('/resume-v2.json')) return false;
+  if (!refs.snapRefsBucket || !refs.snapRefsDescriptorEtag) return false;
+
+  const boundedPositiveInt = (value: number | null | undefined, max: number) =>
+    Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= max;
+  return boundedPositiveInt(refs.snapRefsRootfsSize, 256 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsMemSize, 64 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsSidecarSize, 16 * 1024 ** 2);
+}
 
 // Minimal host shape the compatibility check needs.
 export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown };
@@ -52,19 +95,106 @@ export type CompatHost = { id: string; family: string | null; region: string | n
 // intel-haswell-fr-par ↔ intel-haswell-waw-3) and still REFUSES a real
 // vendor/microarch mismatch (intel↔amd) that CH's CPUID check would reject.
 //
+// An EMPTY family means "this host has not been classified", NOT "this host is
+// compatible with everything", and the two readings are not close: family exists
+// precisely because waw-3 Haswell → pt-h1 Epyc failed at first VCPU init with
+// CpuidCheckCompatibility (2026-05-28, schema.ts hosts.family), and BEFORE the
+// column existed both of those hosts were exactly this case. Treating '' as a
+// wildcard hands that restore back — after a 130 s S3 fetch, as a host_command
+// failure, which pages. So an unknown microarch on EITHER side is refused, and
+// unknown-vs-unknown is refused too: two unclassified hosts are no more provably
+// same-silicon than a Haswell and an Epyc are. The scheduler's placement filter
+// already reads '' the same way ("exclude rather than match every empty-family
+// host", scheduler.ts tryAllocateOnAnyHost), so the two gates now agree.
+//
+// This is fail-CLOSED and self-clearing, not a wedge: every caller degrades to
+// "wait" rather than "do something unsafe" (a drain with no compatible target
+// just waits — reconciler FMEA G7b; rebalance reports no move; /migrate refuses
+// up front with the reason below), and the host-agent stamps family on every
+// heartbeat, which the CP adopts whenever the stored value is empty
+// (api/hosts.ts). An un-upgraded fleet therefore classifies itself within one
+// beat of the agent rollout, with no operator action and no migration attempted
+// on silicon nobody has identified. A single-host fleet is unaffected: it has no
+// migration targets at all.
+//
 // NOTE: the EVC config (kvm-clock, max_phys_bits) is baked at COLD-BOOT, so a
 // VM booted before that rollout isn't portable. We don't gate on that here —
 // migrateSandbox's non-destructive rollback makes a failed attempt a no-op, and
 // ephemeral sandboxes cycle onto the new config quickly.
+/**
+ * Why this sandbox cannot be shipped to another host, or null if it can.
+ *
+ * REFUSE EARLY instead of dispatching a doomed transfer. S3 CAS is the only
+ * cross-host transport on this fleet; the rsync fallback needs host→host ssh,
+ * which is not permitted, so the host-agent answers "cross-host rsync
+ * unavailable on this fleet". Without this guard the CP enqueued the command
+ * anyway, sat on a 10-minute deadline, and then failed — and because the
+ * failure arrives as a host_command error it ALSO PAGED, for a request that
+ * could never have succeeded. (Observed on prod 2026-08-04, five times.)
+ *
+ * A sandbox arrives here without fresh refs for one of two honest reasons, and
+ * neither is an incident:
+ *   - its stop-snapshot has not finished uploading. That upload is
+ *     ASYNCHRONOUS — 'stopped' lands first, and the refs appeared ~34s later
+ *     for a small box, measured on prod. Retrying later simply works.
+ *   - it is a warm-fork / disk-only VM that never had a snapshot at all. It can
+ *     never move as-is; archiving it to S3 frees the host AND lets it start
+ *     anywhere, which is the actual evacuation path for such a box.
+ *
+ * Same-box moves are deliberately exempt: they pass targetHost:'' and never ssh,
+ * so a local relocation works with no snapshot at all.
+ */
+export function crossHostTransferRefusal(opts: {
+  sameBox: boolean;
+  haveRootfsKey: boolean;
+  haveMemKey: boolean;
+  refsFresh: boolean;
+  sandboxId: string;
+}): string | null {
+  if (opts.sameBox) return null;
+  if (opts.haveRootfsKey && opts.haveMemKey && opts.refsFresh) return null;
+
+  // Name the specific missing piece — "stale" and "never existed" have
+  // different operator actions, and a generic message would hide which it is.
+  const why = !opts.haveRootfsKey || !opts.haveMemKey
+    ? `rootfs_key=${opts.haveRootfsKey ? 'set' : 'MISSING'}, mem_key=${opts.haveMemKey ? 'set' : 'MISSING'}`
+    : 'snapshot is STALE (uploaded before the sandbox last stopped)';
+  return (
+    `sandbox ${opts.sandboxId} has no usable cross-host snapshot, so it cannot move between hosts (${why}). `
+    + `A stopped sandbox uploads its snapshot asynchronously — retry once snap_refs_uploaded_at is set. `
+    + `A disk-only/warm-fork VM never gets one: archive it to S3 instead, which frees the host and lets it `
+    + `start on any host.`
+  );
+}
+
 export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string | null {
   const microarch = (h: CompatHost): string => {
-    const fam = (h.family ?? '').toLowerCase();
-    const reg = (h.region ?? '').toLowerCase();
+    // trim() so a whitespace-only family lands in the UNKNOWN bucket below
+    // rather than becoming a label that happens to equal another host's
+    // whitespace — " " must not be a microarch that two hosts "share".
+    const fam = (h.family ?? '').trim().toLowerCase();
+    const reg = (h.region ?? '').trim().toLowerCase();
     return reg && fam.endsWith(`-${reg}`) ? fam.slice(0, -(reg.length + 1)) : fam;
   };
   const a = microarch(src);
   const b = microarch(tgt);
-  if (a && b && a !== b) {
+  // Unknown silicon on either side — see the block comment above for why this is
+  // a refusal and not a wildcard. Name WHICH side is unclassified: "upgrade the
+  // agent on the target" and "upgrade it on the source" are different actions,
+  // and the raw family values are quoted because the empty-after-strip case
+  // (family == its own region suffix) is otherwise invisible in a log.
+  if (!a || !b) {
+    const which = !a && !b
+      ? `neither source ${src.id} nor target ${tgt.id} has`
+      : !a ? `source ${src.id} has` : `target ${tgt.id} has`;
+    return `unclassified-host migration refused: ${which} a snapshot-compat family, so CH's CPUID ` +
+      `subset check cannot be cleared in advance (src family='${src.family ?? ''}' region='${src.region ?? ''}', ` +
+      `tgt family='${tgt.family ?? ''}' region='${tgt.region ?? ''}'). An empty family means "not yet ` +
+      `classified", not "compatible with everything" — read as a wildcard it re-permits the Haswell→Epyc ` +
+      `restore that fails at first VCPU init. A host-agent that computes family backfills it on its next ` +
+      `heartbeat, so upgrading the agent clears this without operator action.`;
+  }
+  if (a !== b) {
     return `cross-microarch migration refused: source ${src.id} microarch=${a} (family=${src.family}) ` +
       `but target ${tgt.id} microarch=${b} (family=${tgt.family}). CH /restore fails the CPUID subset ` +
       `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +
@@ -105,6 +235,35 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
+  // `shared` is a public type, not a storage backend. A JuiceFS export can
+  // follow a sandbox only onto a fresh host advertising the exact ready
+  // fingerprint. Local and object-FUSE handling remains unchanged above/in its
+  // own dispatcher; never let a type='shared' fall through that namespace.
+  const juicefsAttachments = await db.select({ storageConfigFingerprint: volumes.storageConfigFingerprint })
+    .from(volumeAttachments)
+    .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
+    .where(and(
+      eq(volumeAttachments.sandboxId, sandboxId),
+      isNull(volumeAttachments.detachedAt),
+      eq(volumeAttachments.driver, 'juicefs'),
+      eq(volumes.driver, 'juicefs'),
+      isNull(volumes.deletedAt),
+    ));
+  if (juicefsAttachments.length) {
+    const fingerprint = await readyJuicefsConfigFingerprint();
+    if (!fingerprint
+      || juicefsAttachments.some((a) => a.storageConfigFingerprint !== fingerprint)
+      || !hostSupportsJuicefs(tgt, fingerprint)) {
+      throw new Error('target host is not configured for this JuiceFS volume namespace');
+    }
+  }
+  const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sandboxId);
+  if (Number(tgt.secretPolicyV ?? 0) < minSecretPolicyV) {
+    throw new Error(
+      `target host ${tgt.id} cannot carry this sandbox's org secrets `
+      + `(requires secret_policy_v >= ${minSecretPolicyV}, advertises ${tgt.secretPolicyV ?? 0})`,
+    );
+  }
   // Cross-region gate. The stop-snap rootfs + memory CAS refs live in the
   // region-local S3 bucket (PT_S3_* is per-CP/region), so a target in another
   // PUBLIC region could never fetch them — the restore would 404 on a foreign
@@ -164,11 +323,66 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // on rows STILL 'migrating' past a generous deadline; the next migrate's claim
   // overwrites it.
   const claim = await db.execute(sql`
+    WITH prev AS (SELECT state FROM ${sandboxes} WHERE id=${sandboxId})
     UPDATE ${sandboxes} SET state='migrating',
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
      WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
-    RETURNING id`);
-  if (!(claim as any[]).length) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state`);
+  const claimed = (claim as any[])[0];
+  if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+  // FLUSH COMPUTE AT THE CLAIM, using the state the claim overwrote.
+  //
+  // 'migrating' is not a compute state, so the moment this UPDATE lands the
+  // sampler stops billing cpu+ram — and the stop that Step 1 enqueues does not
+  // recover it either: the host's completion handler derives computeUntil from
+  // the state it reads, which by then is 'migrating', so it settles storage only.
+  // Everything a running box did since its last 60 s sample was forfeited, and
+  // forfeited permanently, because the start on the target re-stamps started_at.
+  //
+  // Settling here rather than enqueueing the stop first is the smaller change:
+  // the claim is one atomic UPDATE that exists precisely to serialize concurrent
+  // migrations, and moving the stop in front of it would reopen that race for
+  // the sake of a handoff the stop path cannot express anyway. The cost is that
+  // the seconds between this claim and the host actually halting the guest go
+  // unbilled — an under-bill of a few seconds, which is the right direction.
+  //
+  // NO INTERVAL IS BILLED TWICE — but not because storage is left alone here.
+  // It is not: finalizeInterval settles BOTH halves whenever bill_storage is on,
+  // so this call advances storage_billed_through to the claim instant as well
+  // (the flush log below reads `compute=Ns storage=Ns`, not storage=0s). What
+  // makes the double-bill impossible is the shared anchor: the stop completion
+  // that Step 1 drives settles from the watermark this call just advanced, so it
+  // can only ever charge for the seconds AFTER the claim.
+  //
+  // computeUntil:true is still the only judgement call here. Storage would be
+  // settled to the same instant by any flush; compute would not, because the
+  // state the completion handler re-reads by then says 'migrating'.
+  if (isComputeState(claimed.prev_state)) {
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        endAt: new Date(claimed.claimed_at),
+        computeUntil: true,
+        terminal: false,
+      });
+      // A deferral settles NOTHING and the migration proceeds anyway, so the
+      // residual is owed with nothing coming back for it — and the start on the
+      // target re-stamps started_at, which puts it out of reach for good. Say so
+      // and count it (shared with every other flush site).
+      if (flush.deferred) {
+        noteDeferredSettlement(sandboxId, 'migrate claim');
+      } else if (flush.billed) {
+        console.log(`[billing] migrate claim flush ${sandboxId}: compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      // Never fatal to the migration: a box wedged mid-migrate costs far more
+      // than the residual. The savepoint left the interval claimable, but
+      // nothing else will come for it.
+      console.error(`[billing] migrate claim flush FAILED for ${sandboxId} — residual unbilled: ${e?.message ?? e}`);
+    }
+  }
   let flipped = false;
   try {
   // Step 1: stop on source if needed.
@@ -245,21 +459,43 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // grace for an upload still in flight from a very recent stop. Cross-DC rsync
   // is NOT a usable fallback (no host↔host ssh between DCs), so on this fleet
   // the fast path has to win: the deadline must comfortably cover the upload.
+  //
+  // AND, ON A RUNNING-MIGRATE, THE CLONE THAT NOW PRECEDES THAT UPLOAD. The host
+  // takes the uploader's reflink behind the stop rather than inside it
+  // (snapupload_stage.go), so the stop we just awaited returns before the clone
+  // starts and this window has to cover both. Without the extra grace the change
+  // silently ate 26 s of the 240 s at p50 — and up to 102 s at the worst measured
+  // clone — off the budget for the upload itself, whose only fallback here is
+  // crossHostTransferRefusal throwing. Same per-row rate the CP budgets a start's
+  // fence wait with, from the same measurement. A stopped-migrate is untouched: no
+  // stop was kicked, so there is no clone of ours in flight, and lengthening its
+  // grace would only slow every drain of a box that has no refs at all.
   const srcS3Capable = !!(src.metadata as any)?.s3Configured;
   let cur = sbx;
   {
-    const deadline = Date.now() + (!srcS3Capable ? 0 : startedRunning ? 240000 : 30000);
+    const cloneGraceMs = startedRunning ? stageCloneBudgetS(sbx.diskGb) * 1000 : 0;
+    // A stopped row whose current upload is already fresh but descriptor-less
+    // came from a legacy publisher. No new stop/upload was started in this
+    // call, so waiting 30 seconds cannot make a descriptor appear; fall through
+    // immediately to the source-host transfer. A running migration (or stale
+    // refs after a new stop) still waits for the new immutable upload.
+    const currentLegacyRefs = !startedRunning
+      && !!(sbx.snapRefsUploadedAt && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt))
+      && !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)
+      && !hasCompleteImmutableResumeRefs(sbx);
+    const deadline = Date.now() + (!srcS3Capable || currentLegacyRefs
+      ? 0 : (startedRunning ? 240000 : 30000) + cloneGraceMs);
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r) cur = r;
       const ok = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt)
-        && cur.snapRefsRootfsKey && cur.snapRefsMemKey);
+        && hasCompleteImmutableResumeRefs(cur));
       if (ok || Date.now() >= deadline) break;
       await Bun.sleep(250);
     }
   }
   const refsFresh = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt));
-  const haveS3Refs = !!(cur.snapRefsRootfsKey && cur.snapRefsMemKey) && refsFresh;
+  const haveS3Refs = hasCompleteImmutableResumeRefs(cur) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   if (haveS3Refs && tgtS3Capable) {
     const fetchCmd = await enqueueHostCommand({
@@ -272,7 +508,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
           memManifestKey:    cur.snapRefsMemKey,
           memSizeBytes:      cur.snapRefsMemSize ?? 0,
           sidecarS3Key:      cur.snapRefsSidecarKey ?? '',
+		  sidecarSizeBytes:  cur.snapRefsSidecarSize ?? 0,
           s3Bucket:          cur.snapRefsBucket ?? '',
+          descriptorKey:     cur.snapRefsDescriptorKey ?? '',
+          descriptorETag:    cur.snapRefsDescriptorEtag ?? '',
+          generation:        cur.snapRefsGeneration ?? '',
         },
       },
     });
@@ -301,6 +541,16 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     const sameBox =
       src.publicIp === tgt.publicIp ||
       (!!src.internalIp && !!tgt.internalIp && src.internalIp === tgt.internalIp);
+
+    const refusal = crossHostTransferRefusal({
+      sameBox,
+      haveRootfsKey: !!cur.snapRefsRootfsKey,
+      haveMemKey: !!cur.snapRefsMemKey,
+      refsFresh,
+      sandboxId,
+    });
+    if (refusal) throw new Error(refusal);
+
     const xferCmd = await enqueueHostCommand({
       hostId: src.id, sandboxId, op: 'sandbox.transfer',
       payload: {
@@ -316,8 +566,34 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (!await waitCommand(xferCmd, 600000)) throw new Error('transfer to target did not complete');
   }
 
-  // Step 3: flip the host_id pointer.
-  await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+  // Step 3: revalidate immediately before the irreversible placement flip.
+  // Heartbeats can withdraw a capability after target selection (for example
+  // when anti-spoof enforcement drops), and a binding can be added while the
+  // bytes are in flight. Either event must abort back to the source instead of
+  // booting a sandbox whose credential transform cannot be enforced.
+  const requiredNow = await requiredSecretPolicyVForSandbox(sandboxId);
+  const [targetNow] = await db.select({ secretPolicyV: hosts.secretPolicyV })
+    .from(hosts).where(eq(hosts.id, tgt.id)).limit(1);
+  if (Number(targetNow?.secretPolicyV ?? 0) < requiredNow) {
+    throw new Error(
+      `target host ${tgt.id} lost required secrets capability during migration `
+      + `(requires secret_policy_v >= ${requiredNow}, advertises ${targetNow?.secretPolicyV ?? 0})`,
+    );
+  }
+
+  // Flip the host pointer and re-home desired Shared mounts together.  The
+  // attachment id stays stable across the VM generation; the target start
+  // completion dispatches it, while a late source command is ignored by the
+  // host-id-correlated attachment reconciler.
+  await db.transaction(async (tx) => {
+    await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
+    const [locked] = await tx.select({ hostId: sandboxes.hostId })
+      .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
+    if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
+    await moveSharedVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
+    await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
+    await tx.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+  });
   flipped = true;
 
   // Step 4: start on target if it was running before. If the sandbox
@@ -325,19 +601,25 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // the duration), restore 'stopped' now so callers don't see a
   // permanently-stuck 'migrating' row.
   if (startedRunning && !opts.keepStopped) {
-    await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
+    await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
     // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
     // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently
-    // regain open egress across a host move.
-    //
-    // Carried IN the start command rather than sent after it: the host applies
-    // the policy to the TAP before cloud-hypervisor runs, so the migrated guest
-    // never has a moment of unfiltered egress. The previous follow-up command
-    // left exactly that window open, and swallowed its own failures.
-    const netPolicy = storedPolicy(sbx);
+    // regain open egress across a host move. enqueueHostCommand splices the
+    // stored policy into every fresh-TAP op (hostCommandPolicy.ts), so it is
+    // carried IN this start command rather than sent after it: the host applies
+    // it to the TAP before cloud-hypervisor runs and the migrated guest never
+    // has a moment of unfiltered egress. A follow-up command would leave exactly
+    // that window open — and the ROLLBACK start below, which had no such
+    // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId, ...(netPolicy ? { egress: toHostPayload(sandboxId, netPolicy) } : {}) },
+      // runtime/orgId: the TARGET host has never held this sandbox, so it has no
+      // storage identity for it and no marker to recover one from. Cell
+      // credentials are derived per HOST, so without these the guest arrives
+      // holding the SOURCE host's credential and the target's gateway answers
+      // 403 to every storage request. This is the cross-host path those fields
+      // exist for.
+      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -352,14 +634,23 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // restart it on the source so the migration is a true no-op; only if that
     // ALSO fails do we settle on 'stopped' (still /start-recoverable).
     if (flipped) {
-      await db.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId)).catch(() => {});
+      await db.transaction(async (tx) => {
+        await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
+        await moveSharedVolumeAttachmentsToHost(tx, sandboxId, src.id);
+        await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, src.id);
+        await tx.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId));
+      }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }
     let recovered = false;
     if (startedRunning && !opts.keepStopped) {
       try {
-        await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
-        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
+        await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
+        // The ROLLBACK start, back on the source. It needs them for the same
+        // reason: if the agent restarted between the stop and this, the identity
+        // is gone from memory and only these two fields bring it back.
+        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
+          payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }

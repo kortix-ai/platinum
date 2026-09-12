@@ -54,8 +54,13 @@ mock.module('./db/client', () => {
 });
 
 const { authenticate } = await import('./auth');
+// These suites reuse ONE token/prefix and mutate keyRow between tests. The auth
+// cache is keyed by prefix and lives for the process, so without this each test
+// would authenticate against the PREVIOUS test's row.
+const { __clearAuthCacheForTests } = await import('./authCache');
 
 beforeEach(() => {
+  __clearAuthCacheForTests();
   membershipRow = null;
   keyRow = {
     id: 'key_host', orgId: 'org_admin', userId: null,

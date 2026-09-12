@@ -1,6 +1,7 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
+import { withReadOnlyRetry } from './readOnlyRetry';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -12,9 +13,28 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //   max:64           — at 50-concurrent /sandboxes load each request needs
 //                      ~2 connections. 20 was too tight; 64 gives headroom
 //                      on a 60GB box. Override via PT_DB_POOL_MAX.
-//   max_lifetime:1800 — cycle each connection every 30 min to free Postgres'
-//                       per-connection prepared-statement plan cache. Without
-//                       this, sustained-load connections never recycle.
+//   max_lifetime:120  — WAS 1800 (30 min), for the plan-cache reason below. That
+//                       is also how long a WRITE-DEAD connection stays in the
+//                       pool. On 2026-08-03 PlanetScale moved the primary and
+//                       some pooled connections kept landing on a read-only
+//                       backend: the CP logged `cannot execute UPDATE/INSERT in
+//                       a read-only transaction` 593 times in 20 minutes —
+//                       heartbeats, command polls, the reconciler cycle,
+//                       seed-baker and leader-lease renewal all failing — while
+//                       a FRESH connection wrote fine and pg_is_in_recovery()
+//                       was false. Nothing evicts a poisoned connection, so the
+//                       blast radius was bounded only by max_lifetime.
+//                       120s keeps the plan-cache recycling (its original
+//                       purpose) and bounds a repeat to ~2 minutes instead of
+//                       ~30. At a ~15-connection pool that is ~7 reconnects a
+//                       minute, which the pooler absorbs.
+//                       This is a MITIGATION, and it only ever addressed the
+//                       per-CONNECTION shape. 2026-08-11 was per-TRANSACTION:
+//                       the pooler routed individual transactions to a read-only
+//                       backend, so no connection lifetime could help. The fix
+//                       for that is db/readOnlyRetry.ts, which retries SQLSTATE
+//                       25006 onto a different backend. max_lifetime stays at
+//                       120 for its original plan-cache purpose.
 //   connect_timeout:5  — fail fast on DB unreachable; CP returns 503 instead
 //                        of hanging Bun's event loop.
 //   statement_timeout  — per-session runaway-query cap. Set SERVER-SIDE
@@ -22,10 +42,197 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //                        as a startup parameter: the prod PgBouncer transaction
 //                        pooler rejects it (see connection{} note below).
 //   application_name   — shows in pg_stat_activity per CP process.
-const poolMax = parseInt(process.env.PT_DB_POOL_MAX ?? '64');
+// Default sized for the SMALLEST database we actually run against (PlanetScale
+// PS-10, max_connections=25), not for a big one. The old default of 64 could not
+// fit that server even once, and nothing checked — see assertPoolFitsServer and
+// the 2026-08-04 incident. Raise it per-environment via PT_DB_POOL_MAX when the
+// server genuinely has the headroom; the boot guard will confirm.
+const poolRequested = parseInt(process.env.PT_DB_POOL_MAX ?? '8');
+
+/**
+ * Ask the server how many connections exist, BEFORE building the real pool.
+ *
+ * One short-lived max:1 client. If anything goes wrong we return null and the
+ * requested size stands — a diagnostic must never be what stops the CP booting.
+ */
+async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number; others: number } | null> {
+  let probe: ReturnType<typeof postgres> | null = null;
+  try {
+    probe = postgres(url, { max: 1, connect_timeout: 5, idle_timeout: 1, prepare: false,
+      connection: { application_name: 'platinum-cp-probe' } as any });
+    const [row] = await probe`
+      SELECT current_setting('max_connections')::int AS max_conn,
+             current_setting('superuser_reserved_connections')::int AS reserved,
+             (SELECT count(*) FROM pg_stat_activity
+               WHERE application_name NOT LIKE 'platinum-cp%'
+                 AND application_name <> 'platinum-cp-probe')::int AS others` as any[];
+    const maxConn = Number(row?.max_conn ?? 0);
+    if (!maxConn) return null;
+    return { maxConn, usable: maxConn - Number(row?.reserved ?? 0), others: Number(row?.others ?? 0) };
+  } catch { return null; }
+  finally { try { await probe?.end({ timeout: 2 }); } catch { /* nothing to salvage */ } }
+}
+
+/**
+ * Are we talking to a transaction pooler rather than Postgres directly?
+ *
+ * Port is the signal, because it is the one thing that is true of every
+ * deployment we run: PgBouncer/PlanetScale sit on 6432, direct Postgres on
+ * 5432. Deliberately NOT a feature probe — this decision is made at boot before
+ * the pool exists, and a probe that fails must not silently downgrade us into
+ * the starved path.
+ *
+ * Wrong in the safe direction: if this ever returns false for a pooled URL, we
+ * simply get the old conservative clamp back.
+ */
+/**
+ * The pool-size decision, as a pure function.
+ *
+ * It lived inline in a module-level block that runs at import, so the only way
+ * to "test" it was to assert on the SHAPE OF THE SOURCE — and a source
+ * assertion cannot tell you whether a branch is TAKEN. That is exactly how the
+ * starvation shipped: the code read correctly and ran wrongly.
+ */
+export function decidePoolSize(args: {
+  requested: number; controlRequested: number;
+  usable: number; others: number; pooled: boolean; headroom?: number;
+}): number {
+  const { requested, controlRequested, usable, others, pooled, headroom = 4 } = args;
+  // Behind a transaction pooler a client connection is not a server backend, so
+  // the backend budget does not bound the client pool.
+  if (pooled) return requested;
+  const free = usable - others - headroom;
+  return Math.min(requested, Math.max(2, free - controlRequested));
+}
+
+export function isTransactionPooler(u: string): boolean {
+  try { return new URL(u).port === '6432'; } catch { return false; }
+}
+
+function poolerHost(u: string): string {
+  try { const x = new URL(u); return `${x.hostname}:${x.port}`; } catch { return 'unknown'; }
+}
+
+/**
+ * CLAMP the pool to what the server can actually take.
+ *
+ * A warning was not enough. On 2026-08-04 PT_DB_POOL_MAX=40 against a PS-10
+ * (max_connections=25) exhausted the slots, PgBouncer lost its own auth
+ * connection, and it began serving the READ-ONLY REPLICA — every write in the
+ * fleet failing with SQLSTATE 25006 while pg_is_in_recovery() still said primary
+ * and /health stayed green. I set it to 8 live and the incident cleared.
+ *
+ * The next deploy put 40 straight back, because /etc/platinum.env is rendered
+ * from the committed encrypted profile. The boot guard printed its CRITICAL line
+ * naming the exact fix — and the CP started anyway and re-exhausted the server.
+ * A guard that can be ignored by a config file is not a guard.
+ *
+ * So the environment now expresses a REQUEST, and the server has the final say.
+ * 60% of usable leaves room for the other consumers on the same database: each
+ * host's edge proxy, replication, the provider's exporter/pooler/Patroni, and the
+ * second CP colour that is briefly live during a blue-green swap.
+ *
+ * Fail-open by design: if the probe cannot answer, the requested size stands.
+ * Refusing to size a pool because a probe timed out would turn a slow database
+ * into no control plane at all.
+ */
+const _limit = await probeServerConnLimit();
+const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+// Account for the independently cancellable request-meter connection without
+// changing the configured capacity of other control loops.
+const controlBudget = controlMaxRequested + 1;
+let poolMax = poolRequested;
+if (_limit) {
+  // Size from what is ACTUALLY free, not a percentage of the theoretical total.
+  //
+  // A flat 60% was still too generous: on the prod PS-10, PlanetScale's own
+  // processes hold 15 of the 25 connections (an unnamed pool, Patroni's
+  // heartbeat and REST API, two replication streams), so 60% of 22 handed us a
+  // budget larger than the server had left. Counting the live non-CP backends
+  // makes the number real. HEADROOM covers the other consumers that are not
+  // connected at this instant — each host's edge proxy, and the second CP colour
+  // during a blue-green swap.
+  const HEADROOM = 4;
+  const free = _limit.usable - _limit.others - HEADROOM;
+  const budget = Math.max(2, free - controlBudget);
+
+  // THROUGH A TRANSACTION POOLER, A CLIENT CONNECTION IS NOT A SERVER BACKEND.
+  //
+  // The clamp above counts server backends in pg_stat_activity and spends that
+  // budget on our CLIENT pool. That is the right model for a DIRECT connection
+  // (5432), where the two are the same thing — which is what the 2026-08-04
+  // incident was: PT_DB_POOL_MAX=40 against a 25-connection server.
+  //
+  // We do not connect directly. DATABASE_URL points at PgBouncer on 6432 in
+  // TRANSACTION mode, which multiplexes: a backend is held only for the length
+  // of a transaction, so N client connections consume far fewer than N backends.
+  // Applying the backend budget to the client pool therefore starves us for a
+  // shortage that pooling has already solved.
+  //
+  // It did, catastrophically. PlanetScale's own processes hold ~15 of the 25
+  // (their unnamed pool, Patroni, two replication streams, the exporter,
+  // PgBouncer itself), so free was 22-15-4 = 3 and the main pool clamped to
+  //
+  //     [db] CLAMPING request pool 8 -> 2
+  //
+  // The entire control plane — every API request, the reconciler, and
+  // sandboxProxy.lookupRoute — ran on TWO client slots. 2026-08-08 produced
+  // "write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432" from lookupRoute,
+  // statement timeouts, and heartbeat reads stalling long enough that all three
+  // hosts read as silent at once. Worse, an operator's own psql session counts
+  // toward `others`, so investigating the outage tightened the clamp further.
+  //
+  // So: behind a pooler, keep the requested client pool and let the pooler do
+  // its job. The clamp stays exactly as it was for a direct connection.
+  const pooled = isTransactionPooler(url);
+  poolMax = decidePoolSize({
+    requested: poolRequested, controlRequested: controlBudget,
+    usable: _limit.usable, others: _limit.others, pooled, headroom: HEADROOM,
+  });
+  if (pooled) {
+    console.log(
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter kept: connected via a TRANSACTION POOLER ` +
+      `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
+      `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
+      `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
+      `${_limit.others} backends held by others.`);
+  } else if (poolRequested > budget) {
+    console.error(
+      `[db] CLAMPING request pool ${poolRequested} -> ${budget}. The server allows ` +
+      `${_limit.maxConn} connections (${_limit.usable} non-superuser), ${_limit.others} are already ` +
+      `held by other processes, and this CP also runs a ` +
+      `control pool of ${controlMaxRequested}. Oversubscribing exhausts the slots, which makes ` +
+      `PgBouncer fail its auth refresh and serve the READ-ONLY REPLICA — every write then fails ` +
+      `with "cannot execute INSERT in a read-only transaction" while health stays green. ` +
+      `Fix PT_DB_POOL_MAX in the environment; this clamp is a backstop, not a setting. ` +
+      `(prod incident 2026-08-04)`);
+    poolMax = budget;
+  } else {
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter of ${_limit.usable} usable ` +
+      `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
+  }
+}
 const baseOpts = {
   idle_timeout: 30,
-  max_lifetime: 60 * 30,
+  // 1800 (30 min) — RESTORED to its original plan-cache value on 2026-08-13.
+  //
+  // It was cut to 120 as a MITIGATION for a POOLER failure: behind
+  // PlanetScale's pooler, a connection could land on a read-only backend and
+  // stay poisoned, and nothing evicts a poisoned connection — so max_lifetime
+  // was the only bound on the blast radius. #615 moved prod to the DIRECT
+  // endpoint (:5432). There is no pooler, so there is no poisoned connection to
+  // bound, and the mitigation now buys nothing.
+  //
+  // It was not free. 120s recycles a ~16-connection pool ~8 times a minute
+  // forever, and that churn fragments the allocator: prod reached rss 5.58 GB
+  // against heapUsed 0.72 GB — 93% of the 6 GB cgroup limit — roughly every 12
+  // hours, paging cp.memory.pressure and needing a restart that dropped it to
+  // 0.12 GB. Live objects were never the problem; the ~4.8 GB gap is freed
+  // pages the allocator has not returned.
+  //
+  // If prod is ever pointed back at :6432, this must go back to 120 — the
+  // mitigation is correct for that world and only that world.
+  max_lifetime: 1800,
   connect_timeout: 5,
   // PlanetScale/PSBouncer (transaction pooler) can't reuse server-side prepared
   // statements across pooled connections — disable them. Harmless on a direct
@@ -43,14 +250,55 @@ const baseOpts = {
 // recur: db-client-guards.test.ts (CI) rejects any non-tracked key in EVERY
 // connection{} block, and preflightDB() (below) crashes the CP loud at boot if
 // a connection can't be made.
-export const sql = postgres(url, {
+// A STARVED POOL MUST NEVER BE SURVIVABLE IN SILENCE.
+//
+// The clamp above is a safety backstop, and on 2026-08-08 it did its job so
+// quietly that nobody noticed the control plane had been running all night on
+// TWO client connections. What that looks like from outside is not "the pool is
+// small" — it is `write CONNECT_TIMEOUT …:6432` from sandboxProxy.lookupRoute,
+// statement timeouts, and every host heartbeat aging at once until the fleet
+// reads as down. Hours of user-visible failure whose true cause was one log line
+// at boot.
+//
+// So the floor is announced through the same channel every other production
+// error uses, not just stdout. A CP that cannot get a workable pool is a CP that
+// will time out real requests, and that must page BEFORE the symptoms do.
+const POOL_FLOOR = 4;
+if (poolMax < POOL_FLOOR) {
+  const msg =
+    `[db] STARVED POOL: the main pool is ${poolMax} (floor ${POOL_FLOOR}). The control plane serves ` +
+    `every API request, the reconciler and sandboxProxy.lookupRoute from this pool — at this size it ` +
+    `WILL time out user requests and stall host heartbeats until the fleet reads as silent. ` +
+    `Either the server is out of connections or the clamp is mis-measuring: if DATABASE_URL points at ` +
+    `a transaction pooler (:6432) the backend count does not bound the client pool. ` +
+    `(prod incident 2026-08-08)`;
+  console.error(msg);
+  // Fire-and-forget: observability is initialised by the server, and a boot-time
+  // import cycle here would be worse than a late alert.
+  void import('../observability')
+    .then((o) => o.observabilityEnabled?.() && o.captureMessage?.(msg, 'error', { poolMax, floor: POOL_FLOOR }))
+    .catch(() => { /* the console line above is the floor */ });
+}
+
+// EVERY query — raw tagged template, drizzle statement, or transaction — leaves
+// through withReadOnlyRetry, so a pooler that hands us a read-only backend is
+// retried onto a different one instead of surfacing as a 503 (incident
+// 2026-08-11; see db/readOnlyRetry.ts). Wrapped BEFORE drizzle() is built on it
+// so the ORM inherits it rather than needing its own pass.
+export const sql = withReadOnlyRetry(postgres(url, {
   ...baseOpts,
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-});
+}));
 export const db = drizzle(sql, { schema });
+
+// withWriteRetry() USED TO LIVE HERE. It did exactly what readOnlyRetry.ts now
+// does, but callers had to remember to wrap — and by 2026-08-11 it guarded ONE
+// of the 306 write statements in this codebase. The retry is now unconditional
+// at the client, so there is nothing left to opt into and no second, weaker path
+// for a future write to pick by accident.
 
 // Dedicated pool for the timer-driven control loops (reconciler, leader lease,
 // host reachability probe). Request handlers must NEVER use it.
@@ -66,14 +314,18 @@ export const db = drizzle(sql, { schema });
 // reservation only helps if the reserved connections stay unloaded. Same option
 // set as the request pool (shared baseOpts so the two cannot drift) with a
 // distinct application_name so pg_stat_activity shows the split.
-const controlMax = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
-export const sqlControl = postgres(url, {
+const controlMax = controlMaxRequested;
+// Same read-only retry as the request pool. The control loops are where a
+// misrouted write hurts most and shows least: on 2026-08-11 the status sampler
+// stopped writing for 186s and the only symptom anyone saw was the
+// cp_sampler_stale page, with no indication a write had been refused.
+export const sqlControl = withReadOnlyRetry(postgres(url, {
   ...baseOpts,
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
   } as any,
-});
+}));
 export const dbControl = drizzle(sqlControl, { schema });
 
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under
@@ -84,12 +336,64 @@ export const dbControl = drizzle(sqlControl, { schema });
 // rejecting a startup param, bad creds, missing DB/role) fails every attempt fast
 // and exits with an actionable message. This is the guard that converts the
 // "unsupported startup parameter" silent-degradation into an immediate crash.
+/**
+ * Refuse to oversubscribe the server's connection budget.
+ *
+ * PROD OUTAGE, 2026-08-04. PT_DB_POOL_MAX was 40 (code default 64) against a
+ * PlanetScale PS-10 with `max_connections = 25`. The CP alone held 17 of 22
+ * usable slots, and once the server ran out Postgres started answering
+ *
+ *     FATAL: remaining connection slots are reserved for roles with the
+ *            SUPERUSER attribute
+ *
+ * which is fatal in a way that does NOT look like connection exhaustion:
+ * PgBouncer could no longer open its own auth connection ("failed to refresh
+ * auth file") and began serving the READ-ONLY REPLICA instead. Every write in
+ * the fleet then failed with SQLSTATE 25006 — 35% of them at peak, including
+ * user-facing sandbox creates — while `pg_is_in_recovery()` still reported
+ * primary and health checks (a bare `select 1`) stayed green. Hours were spent
+ * treating it as a provider failover because nothing pointed at pool sizing.
+ *
+ * The budget is knowable at boot, so check it there and say so loudly. Warn
+ * rather than exit: a CP that refuses to start during a capacity squeeze makes
+ * an incident worse, and a smaller-than-configured pool still works.
+ */
+async function assertPoolFitsServer(): Promise<void> {
+  try {
+    const [row] = await sql`
+      SELECT current_setting('max_connections')::int AS max_conn,
+             current_setting('superuser_reserved_connections')::int AS reserved` as any[];
+    const maxConn = Number(row?.max_conn ?? 0);
+    const reserved = Number(row?.reserved ?? 0);
+    if (!maxConn) return;
+    const usable = maxConn - reserved;
+    const ours = poolMax + controlBudget; // includes the request-settlement slot
+    // Leave room for the OTHER consumers that share this database: each host's
+    // edge proxy, replication, the provider's exporter/pooler/Patroni, and any
+    // second CP during a blue-green swap (both colours are briefly live).
+    const budget = Math.floor(usable * 0.6);
+    if (ours > budget) {
+      console.error(
+        `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1) but the server allows ` +
+        `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
+        `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
+        `"cannot execute INSERT in a read-only transaction" on every write — not as ` +
+        `a connection error. Set PT_DB_POOL_MAX<=${Math.max(2, budget - controlBudget)}. ` +
+        `(prod incident 2026-08-04)`);
+    } else {
+      console.log(`[db] pool budget ok: ${ours} of ${usable} usable (server max_connections=${maxConn})`);
+    }
+  } catch { /* never let a diagnostic stop the CP from booting */ }
+}
+
 export async function preflightDB(): Promise<void> {
   const ATTEMPTS = 5;
   for (let i = 1; i <= ATTEMPTS; i++) {
     try {
       await sql`select 1`;
       if (i > 1) console.log(`[db] preflight ok on attempt ${i}`);
+      await assertPoolFitsServer();
       return;
     } catch (e: any) {
       const msg = String(e?.message ?? e);
@@ -116,24 +420,58 @@ export async function preflightDB(): Promise<void> {
   }
 }
 
-// Pool saturation alarm — fires once per minute when the pool is queueing
-// or near saturation, so operators see it in journal before users hit 504s.
-// `sql.parameters` is active connections; `sql.queue` is the in-process wait
-// queue (postgres-js queues requests when max is reached).
+// POOL SATURATION, MEASURED BY WHAT ACTUALLY HURTS: how long it takes to get a
+// connection.
+//
+// The previous version read `client.parameters?.length` and `client.queue?.length`.
+// Neither exists in postgres.js 3.4.9 — `parameters` is the SERVER-parameter
+// object (application_name, server_version, TimeZone), and the wait queue is a
+// closure-local `const queries = Queue()` never attached to the handle. Verified
+// against a real pool: with 20 queries outstanding on max:4 it computed
+// `active=0 queued=0`. Both branches were unreachable, so it never printed a
+// line — while OPS.md told operators to grep for `[pool:` during an incident.
+// An instrument that always reads zero is worse than none: on 2026-08-08 the CP
+// ran all night on two connections with every request queueing, this timer fired
+// ~500 times, and it said nothing.
+//
+// Acquisition latency needs no library internals and cannot silently become
+// wrong: a trivial SELECT that normally returns in single-digit milliseconds
+// takes as long as the queue is deep. That IS the user-visible symptom — it is
+// the same wait sandboxProxy.lookupRoute was paying when it timed out.
 if (process.env.PT_DB_POOL_MONITOR !== '0') {
-  const report = (label: string, client: any, max: number) => {
-    const active = client.parameters?.length ?? 0;
-    const queued = client.queue?.length ?? 0;
-    if (queued > 5) {
-      console.warn(`[pool:${label}] WARN queued=${queued} active=${active}/${max} — pool saturated`);
-    } else if (active >= max * 0.9) {
-      console.warn(`[pool:${label}] high-water active=${active}/${max} queued=${queued}`);
+  const SLOW_MS = 1_000;   // a healthy pool answers SELECT 1 in single digits
+  const consecutive: Record<string, number> = { req: 0, ctl: 0 };
+
+  const probe = async (label: string, client: postgres.Sql, max: number) => {
+    const t0 = Date.now();
+    try {
+      await client`SELECT 1`;
+    } catch (e) {
+      console.warn(`[pool:${label}] probe failed: ${(e as Error)?.message ?? e}`);
+      return;
+    }
+    const waited = Date.now() - t0;
+    if (waited < SLOW_MS) { consecutive[label] = 0; return; }
+    consecutive[label]++;
+    const msg =
+      `[pool:${label}] SATURATED: acquiring a connection took ${waited}ms (pool max ${max}), ` +
+      `${consecutive[label]} consecutive probe(s). Requests are queueing — this is what a starved ` +
+      `pool looks like from the inside, and it surfaces to users as proxy CONNECT_TIMEOUTs, ` +
+      `statement timeouts and hosts reading as silent. (prod incident 2026-08-08)`;
+    console.error(msg);
+    // Two in a row before paging: one slow probe can be a checkpoint or a
+    // failover blip, and this must not become the noise it was written to end.
+    if (consecutive[label] === 2) {
+      void import('../capabilityLoss')
+        .then((m) => m.capabilityLost(`db.pool.${label}.saturated`, msg, { waitedMs: waited, max }))
+        .catch(() => { /* the console line above is the floor */ });
     }
   };
+
   setInterval(() => {
-    report('req', sql, poolMax);
-    // The control pool queueing is the alarm that matters most: it means the
-    // reserved lane itself is the bottleneck, so heartbeat processing is late.
-    report('ctl', sqlControl, controlMax);
+    void probe('req', sql, poolMax);
+    // The control lane matters most: when IT queues, heartbeat processing is
+    // late and the fleet starts reading as silent.
+    void probe('ctl', sqlControl, controlMax);
   }, 60_000).unref();
 }

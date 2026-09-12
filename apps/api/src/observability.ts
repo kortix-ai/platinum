@@ -34,6 +34,7 @@
 //     backend source even exists — zero behavior change at empty config.
 
 import * as Sentry from '@sentry/bun';
+import { infraFingerprint } from './dbErrors';
 
 let enabled = false;
 
@@ -137,6 +138,24 @@ export interface CaptureContext {
 export function captureException(error: unknown, context?: CaptureContext): void {
   if (!enabled) return;
   Sentry.withScope((scope) => {
+    // Infrastructure classes get a STABLE fingerprint and warning level.
+    //
+    // A read-only-database window is one event, but it surfaces as a different
+    // failing statement in every subsystem that happens to write during it —
+    // different SQL, different stack, therefore a different Sentry group each
+    // time. On 2026-08-04 that turned a single PlanetScale pooler episode into
+    // ~31 alerts per minute across the reconciler, seed-baker, leader lease,
+    // billing and host-health, none of which said they shared a cause.
+    //
+    // Grouping them collapses the flood to ONE issue that stays visible (it is
+    // still reported — a condition nobody sees is worse than a noisy one), and
+    // 'warning' keeps it out of the error budget for bugs we can actually fix.
+    const fp = infraFingerprint(error);
+    if (fp) {
+      scope.setFingerprint([fp]);
+      scope.setLevel('warning');
+      scope.setTag('infra', fp);
+    }
     if (context?.orgId) scope.setTag('orgId', context.orgId);
     if (context?.apiKeyId) scope.setTag('apiKeyId', context.apiKeyId);
     if (context) {

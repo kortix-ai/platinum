@@ -198,6 +198,33 @@ func TestProxyFlagMustMatchContent(t *testing.T) {
 	mustReject(t, Wire{V: 2, Proxy: true, Allow: []string{"1.1.1.1/32"}, Deny: []string{AllTraffic}}, "proxy without content")
 }
 
+func TestRuleOnlyProxyPreservesDefaultOpenEgress(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true, Rules: []Rule{{
+		Host: "api.example.com", Headers: map[string]string{"Authorization": "Bearer placeholder"},
+	}}})
+	for _, tc := range []struct {
+		host string
+		addr string
+	}{
+		{"api.example.com", "203.0.113.10"},
+		{"github.com", "198.51.100.20"},
+		{"", "192.0.2.30"},
+	} {
+		if got := p.Decide(tc.host, addr(tc.addr)); got != VerdictAllowByCIDR {
+			t.Fatalf("Decide(%q, %s) = %v, want ordinary default-open allow", tc.host, tc.addr, got)
+		}
+	}
+	if !p.HostReachable("api.example.com") || !p.HostReachable("unrelated.example") {
+		t.Fatal("a rule-only default-open proxy must not turn its transform hosts into a network allow-list")
+	}
+	if got := p.RuleFor("api.example.com")["Authorization"]; got != "Bearer placeholder" {
+		t.Fatalf("credential transform = %q, want it preserved", got)
+	}
+	if got := p.RuleFor("github.com"); got != nil {
+		t.Fatalf("unrelated host inherited transform: %v", got)
+	}
+}
+
 // ── decision precedence ─────────────────────────────────────────────────────
 
 func addr(s string) netip.Addr { return netip.MustParseAddr(s) }
@@ -230,6 +257,46 @@ func TestDecidePrecedence(t *testing.T) {
 	}
 }
 
+func TestExplicitDenyWinsOverDomainButNotExplicitAllow(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true,
+		Allow:   []string{"203.0.113.7/32"},
+		Deny:    []string{"198.51.100.0/24", "203.0.113.0/24", AllTraffic},
+		Domains: []string{"api.example.com"},
+	})
+	if got := p.Decide("api.example.com", addr("198.51.100.9")); got != VerdictDeny {
+		t.Fatalf("domain grant overrode explicit deny: %v", got)
+	}
+	if got := p.Decide("api.example.com", addr("203.0.113.7")); got != VerdictAllowByCIDR {
+		t.Fatalf("explicit address allow must retain precedence: %v", got)
+	}
+	if got := p.Decide("api.example.com", addr("192.0.2.8")); got != VerdictAllowByDomain {
+		t.Fatalf("domain grant must still punch through catch-all default deny: %v", got)
+	}
+	if p.AllowsDomainAddress(addr("198.51.100.9")) {
+		t.Fatal("resolved domain address inside an explicit deny was allowed")
+	}
+	if !p.AllowsDomainAddress(addr("203.0.113.7")) {
+		t.Fatal("resolved domain address with an explicit allow was denied")
+	}
+	if !p.AllowsDomainAddress(addr("192.0.2.8")) {
+		t.Fatal("catch-all default deny must not defeat the explicit domain grant")
+	}
+}
+
+func TestHostReachableSeparatesDefaultOpenFromDefaultDeny(t *testing.T) {
+	open := mustParse(t, Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "api.example.com", Headers: map[string]string{"X-Key": "v"}}}})
+	if !open.HostReachable("api.example.com") {
+		t.Fatal("default-open transform host reported unreachable")
+	}
+	restricted := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic}, Domains: []string{"allowed.example"}})
+	if !restricted.HostReachable("allowed.example") {
+		t.Fatal("derived domain exception did not punch through default deny")
+	}
+	if restricted.HostReachable("blocked.example") {
+		t.Fatal("host outside a default-deny domain allow-list reported reachable")
+	}
+}
+
 func TestDecideUnmapsV4In6(t *testing.T) {
 	p := mustParse(t, Wire{V: 2, Deny: []string{"9.9.9.9/32"}})
 	if v := p.Decide("", netip.MustParseAddr("::ffff:9.9.9.9")); v != VerdictDeny {
@@ -250,6 +317,9 @@ func TestRuleForPrefersExactOverWildcard(t *testing.T) {
 	}
 	if got := p.RuleFor("example.com"); got != nil {
 		t.Fatalf("parent must not match a wildcard rule: %v", got)
+	}
+	if got := p.ExactRuleFor("other.example.com"); got != nil {
+		t.Fatalf("exact lookup accepted wildcard transform: %v", got)
 	}
 }
 

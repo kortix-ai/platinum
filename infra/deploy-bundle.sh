@@ -19,6 +19,10 @@ set -euo pipefail
 
 if [ "$#" -lt 1 ]; then echo "usage: $0 <cp-ssh-host> [<cp-ssh-host> ...]" >&2; exit 2; fi
 CP_HOSTS=("$@")
+case "${PT_ALLOW_SWEEP_INTERRUPT:-0}" in
+  0|1) ;;
+  *) echo "ERROR: PT_ALLOW_SWEEP_INTERRUPT must be 0 or 1" >&2; exit 2 ;;
+esac
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -31,13 +35,92 @@ SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
 DIRTY=""
 if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then DIRTY="-dirty"; fi
 VERSION="git:${SHA}${DIRTY}"
+
+# Which agent builds are CURRENT for this source tree.
+#
+# The admin "update available" badge compares a host's agent_version against what
+# the CP serves. Comparing against PT_SOURCE_VERSION alone is wrong: that bumps on
+# EVERY CP deploy, including commits touching no host code, so the entire fleet
+# instantly looks stale and the badge cries wolf. (It previously took a MAJORITY
+# VOTE of fleet versions, which was worse — two stale hosts outvoted the one host
+# actually on main and the up-to-date machine got flagged.)
+#
+# Every commit after the last host-touching one produces byte-identical host
+# binaries, so "current" is the SET [last host-touching commit .. HEAD]. The last
+# sha is listed explicitly rather than using ${LAST}^..HEAD, because the ^ form
+# errors on a repo with no parent commit.
+HOST_SRC_LAST=$(git log -1 --format=%H -- hosts/ apps/edge/ 2>/dev/null || true)
+if [ -n "$HOST_SRC_LAST" ]; then
+  HOST_VERSIONS=$( { git rev-parse --short=12 "$HOST_SRC_LAST"; \
+                     git log --format=%h --abbrev=12 "${HOST_SRC_LAST}..HEAD"; } | paste -sd, - )
+else
+  HOST_VERSIONS=""
+fi
 log "deploying $VERSION → ${CP_HOSTS[*]}"
+log "host builds considered current: ${HOST_VERSIONS:-<none>}"
 
 # 1. Build binaries (skip with PT_NO_BUILD=1 if dist/ is already current).
 # Shared with the deploy-hosts GitHub Action via infra/build-host-binaries.sh
 # so both build identically (same version stamp, same flags).
 if [ "${PT_NO_BUILD:-0}" != "1" ]; then
   VERSION="$VERSION" infra/build-host-binaries.sh
+fi
+
+# 1b. The binaries in dist/ must actually BE the version we are about to label
+# them with. PT_NO_BUILD ships whatever is already in dist/, while step 3 stamps
+# PT_SOURCE_VERSION from the current git sha — so a stale dist/ gets deployed
+# wearing a fresh label, and the lie is invisible until a host misbehaves.
+#
+# That is not hypothetical. On 2026-08-03 prod node-4 was installed FRESH and
+# came up on a 2026-07-14 agent: the CP bundle was a Jul-14 build labelled
+# git:70d330fe0e02 (Aug 2). Three weeks of host fixes missing — the cas.gc op
+# (so its sweeps failed with "unknown op"), the build cgroup EBUSY fix, the /dev
+# runtime capability guard. node-1/node-2 were fine only because they are rolled
+# by the CI workflow, which always builds from source. Every host INSTALLED from
+# the CP inherited the stale binary.
+#
+# The version is compiled in via -ldflags, so read it back and fail loudly on a
+# mismatch. A host bootstrapping from the wrong code is worth stopping a deploy.
+#
+# An ABSENT binary is the more dangerous half. dist/ is gitignored, so a CI
+# checkout starts empty; with PT_NO_BUILD=1 and nothing built, the bundle ships
+# no binaries at all and the CP silently keeps the last one it was ever given.
+# That is how the prod bundle stayed frozen on a Jul-14 build for three weeks.
+# Refuse rather than leave the CP serving an unknown vintage to new hosts.
+for bin in host-agent invm-agent pt-ka; do
+  if [ ! -f "dist/$bin" ]; then
+    echo "ERROR: dist/$bin is missing, so this deploy would ship no host binaries and" >&2
+    echo "       leave ${CP_HOSTS[*]} serving whatever /install bundle they already have." >&2
+    echo "       Run infra/build-host-binaries.sh first (or drop PT_NO_BUILD=1)." >&2
+    exit 1
+  fi
+done
+
+# Only host-agent carries a compiled-in version (-X main.agentVersion); the
+# others are unstamped, so there is nothing to compare for them.
+#
+# Every substitution below is `|| true`-guarded: under `set -euo pipefail` a
+# grep that matches nothing — or a missing `go`/`strings` on the runner — makes
+# the assignment non-zero and kills the whole deploy. That is exactly what this
+# guard did on its first run against prod (it aborted the CP deploy at
+# invm-agent, which has no stamp). Fail-closed is right for a version MISMATCH;
+# it is not right for "the version could not be read".
+agent_built=""
+if command -v go >/dev/null 2>&1; then
+  agent_built=$(go version -m dist/host-agent 2>/dev/null | grep -m1 -oE 'main\.agentVersion=[^" ]+' | cut -d= -f2 || true)
+fi
+if [ -z "$agent_built" ] && command -v strings >/dev/null 2>&1; then
+  agent_built=$(strings dist/host-agent 2>/dev/null | grep -m1 -oE 'git:[0-9a-f]{12}(-dirty)?' || true)
+fi
+if [ -z "$agent_built" ]; then
+  echo "WARN: could not read the compiled-in version from dist/host-agent (no go/strings?) — shipping unverified" >&2
+elif [ "$agent_built" != "$VERSION" ]; then
+  echo "ERROR: dist/host-agent was built at '$agent_built' but this deploy labels the bundle '$VERSION'." >&2
+  echo "       Newly installed hosts would bootstrap '$agent_built' while the CP claims '$VERSION'." >&2
+  echo "       Rebuild (drop PT_NO_BUILD=1) or check out the matching commit." >&2
+  exit 1
+else
+  ok "host binaries verified: dist/host-agent is $agent_built"
 fi
 
 # 2+3. Stage + swap each CP node SEQUENTIALLY. Rolling node-by-node behind a
@@ -137,6 +220,16 @@ fi
 # Always reconcile the preserved dependency tree with the committed lockfile.
 # --frozen-lockfile makes package/lock drift fatal; --force repairs stale or
 # incomplete nested dependency layouts instead of trusting node_modules.
+# The sandbox preview edge. Caddy is hand-installed on a CP (DEPLOY.md), and on
+# Development it never had the *.sbx-dev block, so every exposed-port URL was
+# dead. The installer is idempotent, validates before reloading and restores
+# the file on failure; it never fails the deploy, only says what it could not do.
+SBX_DOMAIN=\$(grep -m1 '^PT_SBX_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SBX_DOMAIN" ]; then
+  bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
+else
+  echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
+fi
 echo "▶ installing control-plane dependencies from frozen lockfile"
 (
   cd /opt/platinum/apps/api
@@ -151,8 +244,18 @@ echo "▶ installing control-plane dependencies from frozen lockfile"
 echo "✓ control-plane auth runtime dependencies load"
 
 # Patch /etc/platinum.env: set or update PT_SOURCE_VERSION.
+#
+# Remember what is ACTUALLY running first. cp-swap.sh reads PT_SOURCE_VERSION to
+# know which version to health-gate the new colour on, so the stamp has to be
+# written BEFORE the swap — but the swap can REFUSE (a cas-gc sweep is running),
+# and then the old binary keeps serving while the file claims the new version.
+# See the restore below the swap.
+PREV_SOURCE_VERSION=\$(grep -oE '^PT_SOURCE_VERSION=.*' /etc/platinum.env | head -1 | cut -d= -f2- || true)
 sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
 echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
+# The set of agent shas that are current for this tree (see HOST_VERSIONS above).
+sed -i '/^PT_HOST_SOURCE_VERSIONS=/d' /etc/platinum.env
+echo "PT_HOST_SOURCE_VERSIONS=$HOST_VERSIONS" >> /etc/platinum.env
 
 # Zero-downtime blue-green deploy (SO_REUSEPORT). Install/refresh the templated
 # unit, cap the DB pool so two colors fit under PG max_connections during the
@@ -160,8 +263,52 @@ echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
 # private port, drains the old — never unbinds :3000). Auto-rollback inside.
 install -m 0644 /opt/platinum/infra/systemd/platinum-control-plane@.service \
   /etc/systemd/system/platinum-control-plane@.service
+# Drop "systemctl set-property" drift so THIS FILE is the only source of truth.
+#
+# NOTE FOR EDITORS: this whole block is inside an UNQUOTED heredoc (<<EOF above),
+# so the LOCAL shell expands it before it is sent. Every remote variable needs a
+# backslash, and comments must never contain backticks — an earlier version of
+# this block had "systemctl set-property" in backticks and the local shell ran it
+# during the deploy, failing the run with "Too few arguments".
+#
+# set-property writes /etc/systemd/system.control/<unit>.d/*.conf, which OUTRANKS
+# both the unit above and any --runtime override (systemd.unit(5) load path puts
+# /etc/systemd/system.control first). During the 2026-08-08/09 incident an
+# operator set MemoryHigh/MemoryMax that way; the values then survived every
+# deploy, silently overrode the tracked unit, and MemoryHigh=6G is what wedged
+# the CP alive for 20 minutes. Config you cannot see in git is config you cannot
+# reason about at 4 AM. Log what we remove so it is never a silent revert.
+#
+# BOTH paths: plain set-property writes /etc/systemd/system.control, and
+# "set-property --runtime" writes /run/systemd/system.control. Clearing only
+# /etc leaves a runtime MemoryHigh alive until the next reboot, which is exactly
+# the wedge this deploy is supposed to make impossible.
+for d in /etc/systemd/system.control/platinum-control-plane@*.service.d \
+         /run/systemd/system.control/platinum-control-plane@*.service.d; do
+  [ -d "\$d" ] || continue
+  echo "▶ removing untracked set-property drift: \$d"
+  grep -H . "\$d"/*.conf 2>/dev/null | sed 's/^/    /' || true
+  rm -rf "\$d"
+done
 systemctl daemon-reload
-grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=40' >> /etc/platinum.env
+# Assert the tracked unit actually won — a silent revert is how MemoryHigh
+# survived every deploy for two days. Both colours, since cp-swap has not picked
+# one yet at this point.
+for colour in blue green; do
+  eff_high=\$(systemctl show "platinum-control-plane@\${colour}" -p MemoryHigh --value 2>/dev/null || echo '?')
+  eff_max=\$(systemctl show "platinum-control-plane@\${colour}" -p MemoryMax --value 2>/dev/null || echo '?')
+  echo "▶ \${colour}: MemoryHigh=\${eff_high} MemoryMax=\${eff_max}"
+  case "\$eff_high" in
+    infinity|'') ;;
+    *) echo "WARNING: \${colour} still has MemoryHigh=\${eff_high} after drift cleanup — a throttled CP cannot be killed and wedges alive instead; investigate before trusting this deploy" ;;
+  esac
+done
+# 8, not 40. A PS-10 allows 25 connections total (22 non-superuser) and this CP
+# also runs a control pool, so 40 could never fit — it exhausted the slots on
+# 2026-08-04, PgBouncer lost its own auth connection, and the fleet was served
+# the READ-ONLY REPLICA. db/client.ts clamps to what the server reports, so this
+# is just a sane starting point rather than the guarantee.
+grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=8' >> /etc/platinum.env
 
 # Domain-alert cron (Layer 3). Install the service+timer and enable it — without
 # this the alert-cron ships inert. Seed /etc/platinum/alert.env (dry-run until an
@@ -221,7 +368,7 @@ case "\$PT_DBHOST" in
     ;;
   *)
     # Remote/managed PostgreSQL boxes do not necessarily have a local server
-    # package, so `psql` may be absent even though the Bun driver can run the
+    # package, so psql may be absent even though the Bun driver can run the
     # versioned migration lane. Reconcile the client dependency here before
     # touching the operational DDL lane. This keeps a fresh CP host deployable
     # without a one-off bootstrap command and still fails closed if apt fails.
@@ -251,7 +398,48 @@ for migration in /opt/platinum/apps/api/migrations/*.sql; do
   "\${PT_PSQL[@]}" -v ON_ERROR_STOP=1 -f "\$migration"
 done
 
-bash /opt/platinum/infra/cp-swap.sh
+# THE STAMP MUST NOT OUTLIVE A SWAP THAT DID NOT HAPPEN.
+#
+# cp-swap refuses when a cas-gc sweep holds the leader lease (infra/cp-swap.sh,
+# added after the sweep was killed by a deploy twice). Under 'set -euo pipefail'
+# that refusal ended this script right here, with PT_SOURCE_VERSION already
+# rewritten above — so /etc/platinum.env named a version that nothing was
+# running, and every check that reads that file reported the deploy as landed.
+#
+# MEASURED, prod 2026-08-19: a deploy of git:4d6b47050361 was refused at 10:10:09
+# ("a cas-gc sweep is RUNNING and this swap would kill it"). The guard did its
+# job. But for the next 8 minutes /etc/platinum.env read PT_SOURCE_VERSION=
+# git:4d6b47050361 while pid 608664 — git:b47734cbf03c, up since 01:44Z — served
+# every request. The refusal was correct AND invisible.
+#
+# The running version is not a guess: each colour serves it on its private health
+# port ({"status":"ok","version":"git:..."}), which is what cp-swap gates on. This
+# only stops the FILE from disagreeing with it.
+if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" \
+    bash /opt/platinum/infra/cp-swap.sh; then
+  # ASK THE PROCESS, don't trust the file. Restoring PREV_SOURCE_VERSION alone
+  # only preserves whatever the file already said — and if a PREVIOUS deploy was
+  # refused, what it already said is wrong. That is the state this was written
+  # in: prod's file read git:4d6b47050361 from a refusal 40 minutes earlier while
+  # git:b47734cbf03c served. A restore-to-previous would have written the lie
+  # back, faithfully.
+  #
+  # Each colour reports its own version on its private health port, which is what
+  # cp-swap health-gates on, so it is the same source the deploy already trusts.
+  # Same idiom as deploy-cp.yml's "Verify the new version is live on every node".
+  live_colour=\$(cat /etc/platinum/cp-active 2>/dev/null || echo "")
+  if [ "\$live_colour" = blue ]; then live_hp=3001; else live_hp=3002; fi
+  RUNNING_VERSION=\$(curl -s -m3 "http://127.0.0.1:\$live_hp/health" 2>/dev/null | grep -oE 'git:[0-9a-f]+' | head -1 || true)
+  # Fall back to the file only when nothing answered — an unreachable health port
+  # is not a licence to invent a version.
+  [ -n "\$RUNNING_VERSION" ] || RUNNING_VERSION="\$PREV_SOURCE_VERSION"
+  sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
+  if [ -n "\$RUNNING_VERSION" ]; then
+    echo "PT_SOURCE_VERSION=\$RUNNING_VERSION" >> /etc/platinum.env
+  fi
+  echo "✗ deploy: cp-swap did not swap — PT_SOURCE_VERSION set to \${RUNNING_VERSION:-<unset>} (what :\$live_hp reports serving)"
+  exit 1
+fi
 EOF
 ok "deployed $VERSION to $CP_HOST"
 done

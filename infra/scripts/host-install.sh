@@ -40,7 +40,19 @@ PROVIDER="${PROVIDER:-manual}"
 PROVIDER_INSTANCE_ID="${PROVIDER_INSTANCE_ID:-}"
 PROVIDER_REGION="${PROVIDER_REGION:-}"
 PROVIDER_ID="${PROVIDER_ID:-}"
-REGION="${PROVIDER_REGION:-fr-par}"
+# A host MUST declare where it physically is. This used to default to `fr-par`,
+# which is how prod ended up with node-1/node-2 reporting fr-par while sitting in
+# nl-ams: the region feeds hosts.region AND the host-agent's snapshot-compat
+# `family` (vendor-microarch-region), so a wrong value silently split three
+# identical machines in one rack into two incompatible families — node-4 could
+# take fresh creates but was excluded from every resume, and migrations between
+# them were refused. In a multi-region fleet the same default would register a US
+# box as EU and hand it EU workloads.
+#
+# Failing the install is recoverable in seconds (pass the var). A silently
+# mis-regioned host is not: it looks healthy and misbehaves weeks later.
+: "${PROVIDER_REGION:?host must declare its region — set PROVIDER_REGION (e.g. PROVIDER_REGION=nl-ams). It sets hosts.region and the snapshot-compat family; a wrong value silently mis-places workloads.}"
+REGION="$PROVIDER_REGION"
 ZONE="${PT_ZONE:-${REGION}-1}"
 
 log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
@@ -50,9 +62,20 @@ need_root
 REPO_DIR="${PT_REPO:-/opt/platinum}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
-log "1/7 apt deps (go, virtiofsd, nft, qemu, podman, zstd, build deps)"
+# JuiceFS is an additive Development rig only. A normal Staging/Production
+# installer must not download a client, install units, or enable a timer merely
+# because this repository contains the feature.
+JUICEFS_DEVELOPMENT_ENABLED="${PT_JUICEFS_VOLUMES_ENABLED:-0}"
+case "$JUICEFS_DEVELOPMENT_ENABLED" in 0|1) ;; *) echo "FATAL: PT_JUICEFS_VOLUMES_ENABLED must be 0 or 1" >&2; exit 1;; esac
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
+  echo "FATAL: JuiceFS may be enabled only with PT_JUICEFS_ENVIRONMENT=development" >&2
+  exit 1
+fi
+
+log "1/7 apt deps (go, virtiofsd, fuse3, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
+KREL="$(uname -r)"
 # podman + zstd are LOAD-BEARING for the self-test, not optional: template builds
 # shell out to podman (pull/extract OCI images) and zstd decompresses the guest
 # kernel's .ko.zst modules before mkfs — without zstd the rootfs ships compressed
@@ -63,13 +86,32 @@ apt-get update -qq
 # the CH fork) fails "could not find netavark" and the build can't fetch crates.
 # List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 virtiofsd nftables qemu-utils podman netavark aardvark-dns zstd \
+  golang-1.22 virtiofsd fuse3 nftables qemu-utils podman netavark aardvark-dns zstd \
+  "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
-ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
 go version
-virtiofsd --version | head -1
+
+# Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
+# COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
+# beginning `FROM nginx:1.27-alpine` — i.e. most Dockerfiles anyone writes — dies
+# at STEP 1 with podman exit 125:
+#   short-name "nginx:1.27-alpine" did not resolve to an alias and no
+#   unqualified-search registries are defined
+# Every prod host was missing this on 2026-08-07, so short-name tenant builds had
+# NEVER worked; only fully-qualified Dockerfiles got through. A drop-in is used
+# rather than editing registries.conf so a podman package upgrade cannot revert
+# it. The host-agent asserts the same file before each build (registries.go).
+mkdir -p /etc/containers/registries.conf.d
+cat > /etc/containers/registries.conf.d/00-platinum-unqualified.conf <<'REGEOF'
+# Managed by platinum host-install/host-agent. Without this, every short-name
+# FROM (e.g. "FROM nginx:1.27-alpine") fails with podman exit 125.
+unqualified-search-registries = ["docker.io"]
+REGEOF
+chmod 0644 /etc/containers/registries.conf.d/00-platinum-unqualified.conf
+podman info --format '{{.Registries}}' | grep -q 'docker.io' \
+  || { echo "FATAL: podman still has no unqualified-search registry — short-name builds would fail" >&2; exit 1; }
 
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
@@ -154,6 +196,33 @@ log "   scheduler now: $(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || e
 
 log "4/7 build invm-agent + host-agent"
 mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum
+# This is intentionally after DATA_ROOT exists and before the host agent can
+# register.  The same idempotent reconciler is also run by the UI installer and
+# in-place host rolls; no provisioning path may silently skip the pinned
+# rclone/FUSE/AppArmor contract required for Shared Volume eligibility.
+PT_REPO="$REPO_DIR" DATA_ROOT="${DATA_ROOT:-/var/platinum/data}" \
+  bash "$REPO_DIR/infra/scripts/reconcile-shared-volume-runtime.sh"
+
+# JuiceFS is intentionally pinned separately from the existing object-FUSE
+# Shared Volume client. `install-juicefs.sh` is the sole canonical installer:
+# it uses the immutable release URL and committed per-architecture checksum.
+# Do not replace this with the convenience curl installer, which resolves a
+# mutable release.
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  "$REPO_DIR/infra/scripts/install-juicefs.sh"
+  /usr/local/bin/juicefs version | sed -n '1p'
+fi
+
+# Ubuntu 24.04 confines fusermount3. Reconcile its supported local include on
+# both fresh installation and existing-host rolls; the helper adds the JuiceFS
+# rule only for an explicitly enabled Development carrier. This must run AFTER
+# reconcile-shared-volume-runtime.sh: both own the same managed block in
+# /etc/apparmor.d/local/fusermount3, and only this helper emits the JuiceFS
+# host-mount rule, so it has to write the superset last.
+DATA_ROOT="${DATA_ROOT:-/var/platinum/data}"
+PT_JUICEFS_VOLUMES_ENABLED="$JUICEFS_DEVELOPMENT_ENABLED" \
+  PT_JUICEFS_ENVIRONMENT="${PT_JUICEFS_ENVIRONMENT:-}" \
+  DATA_ROOT="$DATA_ROOT" "$REPO_DIR/infra/scripts/configure-fusermount-apparmor.sh"
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build
 mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
@@ -218,6 +287,19 @@ else
   echo "    fleets). Per-host keys (omit PT_ADMIN_TOKEN) are preferred: one leaked shared token"
   echo "    = whole-fleet takeover."
 fi
+# PT_L2_ISOLATION pins the anti-spoof verdict. secretsCapability() advertises the
+# org-secret datapath only while it reads 'enforce', because the egress proxy
+# identifies a tenant by source IP and audit mode COUNTS a spoofed packet instead
+# of dropping it. It is written here rather than left to the l2Mode() default,
+# which is 'audit': that default is the right landing place for a host that
+# predates the anti-spoof rules and whose live guests have never been checked
+# against them, but a host being installed has no guests to grandfather. Starting
+# one in audit only means secrets silently do not work on it, behind a lease error
+# that blames the agent version. Existing hosts are migrated by hand, after
+# reading their audit counters — see OPS.md 6b.
+#
+# Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
+# this file is a systemd EnvironmentFile that gates host boot.
 cat > /etc/platinum/host.env <<HOSTENV
 CONTROL_PLANE_URL=$PT_API_URL
 ADMIN_TOKEN=$ADMIN_TOKEN
@@ -227,7 +309,91 @@ PROVIDER=$PROVIDER
 PROVIDER_INSTANCE_ID=$PROVIDER_INSTANCE_ID
 PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
+PT_L2_ISOLATION=enforce
 HOSTENV
+
+# Shared Volumes use an independent object-store plane. Preserve the all-or-
+# nothing contract: a partially configured host must fail attachment explicitly
+# rather than mounting a namespace derived from a mixture of old/new values.
+# Values are written only to the root-owned EnvironmentFile and never echoed.
+VOLUME_S3_KEYS=(
+  PT_VOLUME_S3_ENDPOINT PT_VOLUME_S3_REGION PT_VOLUME_S3_BUCKET
+  PT_VOLUME_S3_PREFIX PT_VOLUME_S3_ACCESS_KEY PT_VOLUME_S3_SECRET_KEY
+)
+volume_s3_set=0
+for key in "${VOLUME_S3_KEYS[@]}"; do
+  [ -n "${!key:-}" ] && volume_s3_set=$((volume_s3_set + 1))
+done
+if [ "$volume_s3_set" -ne 0 ] && [ "$volume_s3_set" -ne "${#VOLUME_S3_KEYS[@]}" ]; then
+  echo "FATAL: PT_VOLUME_S3_* must be supplied as a complete six-value set" >&2
+  exit 1
+fi
+valid_volume_bucket() {
+  local name="$1"
+  [ "${#name}" -ge 3 ] && [ "${#name}" -le 63 ] || return 1
+  [[ "$name" =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]$ ]] || return 1
+  case "$name" in *..*) return 1 ;; esac
+  [[ ! "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+if [ "$volume_s3_set" -gt 0 ]; then
+  valid_volume_bucket "$PT_VOLUME_S3_BUCKET" || {
+    echo "FATAL: PT_VOLUME_S3_BUCKET is invalid" >&2
+    exit 1
+  }
+  for key in "${VOLUME_S3_KEYS[@]}"; do
+    value="${!key}"
+    case "$value" in
+      *$'\n'*|*$'\r'*) echo "FATAL: $key contains an unsafe control character" >&2; exit 1 ;;
+    esac
+    printf '%s=%s\n' "$key" "$value" >> /etc/platinum/host.env
+  done
+fi
+
+# JuiceFS is an additive Development-only backend.  Do not create, rewrite,
+# remove, disable, or otherwise touch a JuiceFS file in a non-Development
+# install: a staging/production rollout must leave this Development-only plane
+# entirely absent.  A Development carrier which is default-off is likewise
+# absent and therefore advertises capability v0 without a partial namespace.
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  JUICEFS_KEYS=(
+    PT_JUICEFS_META_URL PT_JUICEFS_META_TLS_CA_BASE64 PT_JUICEFS_META_TLS_CA_SHA256 PT_JUICEFS_S3_ENDPOINT PT_JUICEFS_S3_REGION PT_JUICEFS_S3_PROJECT_ID
+    PT_JUICEFS_S3_BUCKET PT_JUICEFS_S3_PREFIX PT_JUICEFS_S3_ACCESS_KEY
+    PT_JUICEFS_S3_SECRET_KEY PT_JUICEFS_MOUNT_ROOT PT_JUICEFS_CACHE_DIR
+    PT_JUICEFS_CACHE_SIZE_MIB PT_JUICEFS_FREE_SPACE_RATIO PT_JUICEFS_LOG_DIR
+    PT_JUICEFS_FILESYSTEM_NAME PT_JUICEFS_BOOTSTRAP_OWNER
+  )
+  juicefs_set=0
+  for key in "${JUICEFS_KEYS[@]}"; do [ -n "${!key:-}" ] && juicefs_set=$((juicefs_set + 1)); done
+  if [ "$juicefs_set" -ne "${#JUICEFS_KEYS[@]}" ] || [ -z "${PT_JUICEFS_META_PASSWORD:-}" ] || [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
+    echo "FATAL: enabling JuiceFS requires its complete Development-only configuration and metadata password" >&2; exit 1
+  fi
+  if [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 0 ] && [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 1 ]; then
+    echo "FATAL: PT_JUICEFS_BOOTSTRAP_OWNER must be explicitly 0 or 1" >&2; exit 1
+  fi
+  # Fresh provisioning and an existing-host roll must have identical carrier
+  # parsing. Do not hand-write systemd EnvironmentFile syntax here: credentials
+  # containing quotes, substitutions or backslashes would otherwise be
+  # interpreted differently on the two paths. The shared helper moves only the
+  # metadata password into its root-only password file.
+  juicefs_carrier=$(mktemp /tmp/platinum-juicefs-carrier.XXXXXX)
+  chmod 0600 "$juicefs_carrier"
+  cleanup_juicefs_carrier() { rm -f -- "$juicefs_carrier"; }
+  trap cleanup_juicefs_carrier EXIT
+  {
+    printf 'PT_JUICEFS_VOLUMES_ENABLED=1\n'
+    printf 'PT_JUICEFS_ENVIRONMENT=development\n'
+    printf 'PT_JUICEFS_META_PASSWORD=%s\n' "$PT_JUICEFS_META_PASSWORD"
+    for key in "${JUICEFS_KEYS[@]}"; do
+      value="${!key}"
+      printf '%s=%s\n' "$key" "$value"
+    done
+    [ -z "${PT_JUICEFS_FILESYSTEM_UUID:-}" ] || printf 'PT_JUICEFS_FILESYSTEM_UUID=%s\n' "$PT_JUICEFS_FILESYSTEM_UUID"
+    [ -z "${PT_JUICEFS_GIT_WORKSPACES_ENABLED:-}" ] || printf 'PT_JUICEFS_GIT_WORKSPACES_ENABLED=%s\n' "$PT_JUICEFS_GIT_WORKSPACES_ENABLED"
+  } >"$juicefs_carrier"
+  "$REPO_DIR/infra/scripts/apply-host-juicefs-env.sh" "$juicefs_carrier" /etc/platinum/juicefs.env
+  rm -f -- "$juicefs_carrier"
+  trap - EXIT
+fi
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
 # CP uses the public IP. For a private-net host, also point CONTROL_PLANE_URL at the
@@ -308,72 +474,31 @@ if [ -n "${PT_MIGRATE_SSH_KEY_B64:-}${PT_MIGRATE_SSH_KEY:-}" ]; then
   fi
 fi
 
-log "6/7 systemd unit + start"
-# cgroup slices FIRST, before the host-agent unit — the agent's initLaunchMode()
-# probes `systemctl show pt-vms.slice/pt-builds.slice LoadState=loaded` at startup
-# and falls back to NO CPU protection (virtiofsd/build starvation, the #73 bug) if
-# they aren't loaded. Historically these were hand-installed on node-1 and NOTHING
-# in bring-up shipped them, so a fresh host — or any host after a reboot — silently
-# lost the shield. Install both + daemon-reload here so they're loaded before the
-# host-agent's first probe. Idempotent (install overwrites; slices are inert until a
-# systemd-run --slice references them).
-install -m 0644 infra/systemd/pt-vms.slice infra/systemd/pt-builds.slice /etc/systemd/system/
-systemctl daemon-reload
-install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
-# OnFailure alert unit (oneshot). Referenced by platinum-host-agent.service's
-# OnFailure=; must be present or the failed-state alert silently does nothing.
-# No-op unless PT_ONFAILURE_URL is in host.env.
-install -m 0644 infra/systemd/platinum-host-agent-alert.service /etc/systemd/system/
-mkdir -p /etc/systemd/system/platinum-host-agent.service.d
-cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
-[Service]
-Environment=
-EnvironmentFile=/etc/platinum/host.env
-OVR
-systemctl daemon-reload
-systemctl enable platinum-host-agent
-# restart, NOT `enable --now`: --now only START-if-stopped, so an idempotent re-run
-# (new binary built in step 4, rewritten host.env) would leave the OLD agent running
-# with stale code/env. restart always applies the fresh build. KillMode=process keeps
-# any live VMs alive across it (recoverRunningVMs re-adopts them).
-systemctl restart platinum-host-agent
+# ORDER IS LOAD-BEARING: the edge-proxy comes up BEFORE the host-agent.
+#
+# Starting the agent is what registers this host with the control plane and
+# makes it SCHEDULABLE. The edge-proxy step below used to run after that, and it
+# aborts hard when PT_EDGE_HMAC_SECRET / PT_DATABASE_URL are missing — so a
+# failure there left a registered, schedulable host with no edge on :80, and
+# every sandbox placed on it 502s ("Starting the agent" hangs forever).
+#
+# That is exactly how prod node-4 came up on 2026-08-03: no /etc/platinum/
+# edge-proxy.env, the unit not even enabled, the proxy defaulting to :8080, and
+# the host happily accepting placements. Making the edge step fail LOUD (the
+# 2026-06-28 fix for the node-2 outage) was not enough while it ran second — a
+# loud failure still shipped a broken schedulable host.
+#
+# Nothing in the edge step needs the agent, so it simply goes first. Now an
+# install that cannot bring up the edge dies BEFORE the host is ever advertised.
 
-# If the agent started with the bootstrap token but ADMIN_TOKEN was supplied
-# separately, swap it after first /register so the agent uses the long-lived
-# token from then on. (When the caller passes ADMIN_TOKEN already, this is
-# a no-op — the file already had the right value.)
-if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ]; then
-  sleep 3
-  sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/platinum/host.env
-  systemctl restart platinum-host-agent
-fi
-
-# ── Per-host edge-proxy (REQUIRED on every sandbox host) ──────────────────────
-# Sandbox preview/agent HTTP (the *.sbx.<domain> edge) is proxied
-# CP -> this host's edge-proxy on :80 -> the VM. A VM's internal_ip is only
-# reachable from ITS OWN host, so every sandbox host MUST run its own edge-proxy.
-# Without it every sandbox scheduled here is unreachable (CP -> :80 ECONNREFUSED
-# -> 502; sessions hang at "Starting the agent"). This was historically only a
-# PRINTED bootstrap instruction that no installer executed — which is exactly how
-# pt-host-ams-2 came up schedulable with no edge and 502'd every session on it.
-# Fail LOUD if we can't set it up rather than silently ship a broken host.
-log "6b/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
+log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
 : "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
 : "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
-# Pin Bun to the SAME version CI builds + tests against (bun-version: 1.3.14 in
-# every .github/workflows/*.yml). The old `curl bun.sh/install | bash` floated to
-# whatever "latest" was on install day, so two hosts provisioned weeks apart ran
-# different Bun runtimes under the edge-proxy — a moving-target class where a bad
-# Bun point-release (a regression, a native-addon ABI break) could crash-loop the
-# edge on ONE host and nowhere else, with nothing pointing at the version drift.
-# The official installer's first positional arg is a specific release tag; pass it
-# to install exactly this version instead of "latest".
-if ! [ -x /usr/local/bin/bun ]; then
-  curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14" >/dev/null 2>&1 \
-    || { echo "[!] Bun install (v1.3.14) failed — edge-proxy cannot run"; exit 5; }
-  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
-fi
+# Host CPUs are not uniformly AVX2-capable. Install Bun's x64 baseline build so
+# the edge proxy cannot crash with SIGILL after an otherwise healthy host roll.
+"$REPO_DIR/infra/scripts/install-host-bun.sh" \
+  || { echo "[!] Bun baseline install failed — edge-proxy cannot run"; exit 5; }
 ( cd "$REPO_DIR/apps/edge" && /usr/local/bin/bun install --production >/dev/null 2>&1 ) \
   || { echo "[!] edge-proxy: bun install failed in $REPO_DIR/apps/edge"; exit 5; }
 chown -R platinum:platinum "$REPO_DIR/apps/edge/node_modules"
@@ -384,6 +509,8 @@ EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
 EDGE_PORT=80
 EDGEENV
 chmod 0600 /etc/platinum/edge-proxy.env
+# CONTROL_PLANE_URL + ADMIN_TOKEN, from host.env — without them the edge cannot auto-resume a stopped sandbox.
+"$REPO_DIR/infra/scripts/render-edge-env.sh" /etc/platinum/host.env /etc/platinum/edge-proxy.env
 install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
 # OnFailure alert unit for the edge-proxy (oneshot). Referenced by
 # platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
@@ -401,6 +528,84 @@ else
   exit 5
 fi
 
+log "6b/7 systemd unit + start (registers this host — LAST, so a broken install is never schedulable)"
+# cgroup slices FIRST, before the host-agent unit — the agent's initLaunchMode()
+# probes `systemctl show pt-vms.slice/pt-builds.slice LoadState=loaded` at startup
+# and falls back to NO CPU protection (virtiofsd/build starvation, the #73 bug) if
+# they aren't loaded. Historically these were hand-installed on node-1 and NOTHING
+# in bring-up shipped them, so a fresh host — or any host after a reboot — silently
+# lost the shield. Install both + daemon-reload here so they're loaded before the
+# host-agent's first probe. Idempotent (install overwrites; slices are inert until a
+# systemd-run --slice references them).
+install -m 0644 infra/systemd/pt-vms.slice infra/systemd/pt-builds.slice /etc/systemd/system/
+systemctl daemon-reload
+install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  install -m 0644 infra/systemd/platinum-juicefs-bootstrap.service infra/systemd/platinum-juicefs-mount.service infra/systemd/platinum-juicefs-health.service infra/systemd/platinum-juicefs-health.timer /etc/systemd/system/
+  install -m 0644 infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
+  install -m 0755 infra/scripts/juicefs-bootstrap.sh infra/scripts/juicefs-identity.sh infra/scripts/juicefs-mount.sh infra/scripts/juicefs-umount.sh infra/scripts/juicefs-health.sh infra/scripts/juicefs-safe-log.sh infra/scripts/juicefs-with-meta-password.sh /opt/platinum/infra/scripts/
+fi
+# OnFailure alert unit (oneshot). Referenced by platinum-host-agent.service's
+# OnFailure=; must be present or the failed-state alert silently does nothing.
+# No-op unless PT_ONFAILURE_URL is in host.env.
+install -m 0644 infra/systemd/platinum-host-agent-alert.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/platinum-host-agent.service.d
+cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
+[Service]
+Environment=
+EnvironmentFile=/etc/platinum/host.env
+OVR
+systemctl daemon-reload
+systemctl enable platinum-host-agent
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  systemctl enable platinum-juicefs-mount
+  systemctl enable platinum-juicefs-health.timer
+fi
+# A freshly provisioned enabled Development host must prove the root-only
+# JuiceFS mount before it registers and can advertise v1. Disabled carriers
+# remain inert and do not touch a metadata/object namespace.
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
+  if [ -s /var/lib/platinum/juicefs/bootstrap.json ]; then
+    systemctl start platinum-juicefs-mount
+    systemctl is-active --quiet platinum-juicefs-mount || { echo 'FATAL: JuiceFS mount did not become active before host registration' >&2; exit 1; }
+    systemctl start platinum-juicefs-health.timer
+  else
+    # The first host still needs to register at v0 so the CP can deliver its
+    # one-shot bootstrap lease. No sandbox can be placed until that command
+    # formats, starts and proves the mount.
+    echo 'JuiceFS bootstrap pending: registering host at capability v0 for CP lease delivery'
+  fi
+fi
+# restart, NOT `enable --now`: --now only START-if-stopped, so an idempotent re-run
+# (new binary built in step 4, rewritten host.env) would leave the OLD agent running
+# with stale code/env. restart always applies the fresh build. KillMode=process keeps
+# any live VMs alive across it (recoverRunningVMs re-adopts them).
+systemctl restart platinum-host-agent
+
+# If the agent started with the bootstrap token but ADMIN_TOKEN was supplied
+# separately, swap it after first /register so the agent uses the long-lived
+# token from then on. (When the caller passes ADMIN_TOKEN already, this is
+# a no-op — the file already had the right value.)
+# …and ONLY when the file does not already carry it. Every deploy used to take
+# this branch and restart the agent a SECOND time 3 s after the first: two
+# S3-gateway blinks per deploy (dev, 2026-09-05: 22 restarts for 11 deploys),
+# and each blink can fence every running cell on the host.
+if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ] \
+   && ! grep -qxF "ADMIN_TOKEN=$PT_ADMIN_TOKEN" /etc/platinum/host.env; then
+  sleep 3
+  sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/platinum/host.env
+  systemctl restart platinum-host-agent
+fi
+
+# ── Per-host edge-proxy (REQUIRED on every sandbox host) ──────────────────────
+# Sandbox preview/agent HTTP (the *.sbx.<domain> edge) is proxied
+# CP -> this host's edge-proxy on :80 -> the VM. A VM's internal_ip is only
+# reachable from ITS OWN host, so every sandbox host MUST run its own edge-proxy.
+# Without it every sandbox scheduled here is unreachable (CP -> :80 ECONNREFUSED
+# -> 502; sessions hang at "Starting the agent"). This was historically only a
+# PRINTED bootstrap instruction that no installer executed — which is exactly how
+# pt-host-ams-2 came up schedulable with no edge and 502'd every session on it.
+# Fail LOUD if we can't set it up rather than silently ship a broken host.
 log "7/7 settle + tail agent logs"
 # Settle window: step 2 just ran a 96-core cargo build of cloud-hypervisor, so the
 # box is still hot (KSM scanning the build's pages, page-cache churn). The FIRST

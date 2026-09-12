@@ -1,10 +1,20 @@
 // `pt completion <bash|zsh|fish>` — prints a shell-completion script for the
-// top-level commands. (Deep per-subcommand completion is a follow-up; this
-// covers the common `pt <TAB>` case across all three shells.)
+// top-level commands, plus second-level subcommands for the groups listed in
+// SUB. (Full per-subcommand completion is still a follow-up; this covers the
+// common `pt <TAB>` case across all three shells.)
 import { defineCommand } from 'citty';
 import { fail } from '../util';
 
-const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'volume', 'app', 'key', 'webhook', 'api', 'completion'];
+const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'volume', 'app', 'key', 'secret', 'webhook', 'api', 'completion'];
+
+// Second-level completions. `pt secret` is enumerated because its subcommands
+// are how a credential is managed WITHOUT it ever touching a shell history —
+// a user who cannot find `update` reaches for `pt api PATCH`, which bypasses
+// the SDK projection that keeps a value from ever being printed. Keep in sync
+// with commands/secret.ts `subCommands`.
+const SUB: Record<string, string[]> = {
+  secret: ['create', 'list', 'ls', 'get', 'update', 'rotate', 'rm', 'delete', 'bind', 'unbind'],
+};
 
 export const completionCommand = defineCommand({
   meta: { name: 'completion', description: 'Output a shell completion script (bash | zsh | fish).' },
@@ -12,12 +22,17 @@ export const completionCommand = defineCommand({
   run({ args }) {
     const shell = String(args.shell);
     const words = TOP.join(' ');
+    const subs = Object.entries(SUB);
     if (shell === 'bash') {
       process.stdout.write(
 `_pt() {
   local cur="\${COMP_WORDS[COMP_CWORD]}"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "${words}" -- "$cur") )
+  elif [ "$COMP_CWORD" -eq 2 ]; then
+    case "\${COMP_WORDS[1]}" in
+${subs.map(([cmd, list]) => `      ${cmd}) COMPREPLY=( $(compgen -W "${list.join(' ')}" -- "$cur") ) ;;`).join('\n')}
+    esac
   fi
 }
 complete -F _pt pt
@@ -27,12 +42,21 @@ complete -F _pt pt
 `#compdef pt
 _pt() {
   local -a cmds; cmds=(${TOP.map((c) => `'${c}'`).join(' ')})
-  if (( CURRENT == 2 )); then _describe 'command' cmds; fi
+  if (( CURRENT == 2 )); then
+    _describe 'command' cmds
+  elif (( CURRENT == 3 )); then
+    case "\${words[2]}" in
+${subs.map(([cmd, list]) => `      ${cmd}) local -a s; s=(${list.map((x) => `'${x}'`).join(' ')}); _describe 'subcommand' s ;;`).join('\n')}
+    esac
+  fi
 }
 compdef _pt pt
 `);
     } else if (shell === 'fish') {
-      process.stdout.write(TOP.map((c) => `complete -c pt -n '__fish_use_subcommand' -a '${c}'`).join('\n') + '\n');
+      const top = TOP.map((c) => `complete -c pt -n '__fish_use_subcommand' -a '${c}'`);
+      const sub = subs.flatMap(([cmd, list]) =>
+        list.map((s) => `complete -c pt -n '__fish_seen_subcommand_from ${cmd}' -a '${s}'`));
+      process.stdout.write([...top, ...sub].join('\n') + '\n');
     } else {
       fail(new (class extends Error {})(`unknown shell "${shell}" (use bash | zsh | fish)`));
     }

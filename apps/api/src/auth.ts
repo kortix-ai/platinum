@@ -16,11 +16,12 @@
 // else. Per-org role (owner/admin/member) lives in `orgRole`.
 
 import { db } from './db/client';
-import { apiKeys, hostBootstrapTokens, auditEvents } from './db/schema';
+import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
+import { cached, evict, evictPrefix, authCacheKey } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, type AuthLane } from './authSemaphore';
@@ -183,7 +184,7 @@ export type AuthCtx = {
   //   'org'   — everyone else.
   // 'host' exists precisely so the ~68 `role === 'admin'` checks fail CLOSED
   // for a stolen host key without each one needing to remember `&& !hostId`.
-  role: 'admin' | 'host' | 'org';
+  role: 'admin' | 'host' | 'cache' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
   // API-key permission scopes (see scopes.ts). Set for user-minted pt_live_
   // keys AND for host keys (which carry their literal ['host:*'], matching no
@@ -202,6 +203,14 @@ export type AuthCtx = {
   // it is absent for bootstrap tokens and for a host key whose name failed to
   // parse. Test `role === 'host'`, which is derived fail-CLOSED from scopes.
   hostId?: string;
+  // Provenance for hostId. Only 'binding' is a cryptographically authenticated
+  // machine identity: api_keys.host_id is stamped at registration and protected
+  // by its FK. 'legacy-name' keeps old host routes working for pre-migration
+  // rows, but must not be used to narrow a destructive/reclamation decision.
+  hostIdSource?: 'binding' | 'legacy-name';
+  // Structural identity for a `cache:*` machine credential. Never inferred
+  // from a display name; registration stamps api_keys.cache_node_id once.
+  cacheNodeId?: string;
   // Set when a platform admin is impersonating this session's user (better-auth
   // admin plugin stamps bauth_session.impersonated_by). Audit rows written
   // during impersonation carry it in metadata so "who really did this" is
@@ -227,7 +236,7 @@ export type AuthCtx = {
  */
 export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user'): Promise<AuthCtx | null> {
   if (!token) return null;
-  const lane: AuthLane = token.startsWith('htok_') ? 'internal' : laneHint;
+  const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_')) ? 'internal' : laneHint;
   return withAuthSlot(lane, () => authenticateInner(token));
 }
 
@@ -245,6 +254,25 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // an operator credential. Confined by requireHostConfinement like any host.
     return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' };
   }
+  // Cache-node enrollment credentials are distinct from host bootstrap
+  // credentials. They can call only the cache registration route (enforced by
+  // cacheConfinement) and carry the pre-allocated node id from the hashed row.
+  if (token.startsWith('ctok_')) {
+    // Minted tokens are exactly ctok_ + 39 Crockford-base32 characters. Reject
+    // malformed/oversized attacker input before hashing or touching Postgres.
+    if (!/^ctok_[0-9a-hjkmnp-tv-z]{39}$/i.test(token)) return null;
+    const tokenHash = await sha256Hex(token);
+    const [row] = await db.select().from(cacheNodeBootstrapTokens)
+      .where(eq(cacheNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
+    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
+    return {
+      orgId: await getAdminOrgId(),
+      apiKeyId: `bootstrap-cache:${row.id}`,
+      role: 'cache',
+      scopes: ['cache:*'],
+      cacheNodeId: row.nodeId,
+    };
+  }
   if (ctEq(token, ADMIN_TOKEN)) {
     return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
   }
@@ -254,7 +282,16 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
   const u3 = u2 > 0 ? token.indexOf('_', u2 + 1) : -1;
   const prefix = u3 > 0 ? token.substring(0, u3) : '';
   if (prefix.startsWith('pt_live_')) {
-    const [key] = await db.select().from(apiKeys).where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
+    // Cached on the PREFIX (the public half of the token). The row — hash
+    // included — is what is cached, never a verdict: the sha256 + ctEq below
+    // still runs on every request, so a hit is a full credential check. See
+    // authCache.ts note 1. Revocation evicts this key directly, so the TTL only
+    // ever covers a change made by a DIFFERENT process.
+    const key = await cached(authCacheKey.apiKey(prefix), async () => {
+      const [row] = await db.select().from(apiKeys)
+        .where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
+      return row ?? null;
+    });
     if (!key) return null;
     const hash = await sha256Hex(token);
     if (!ctEq(hash, key.hash)) return null;
@@ -266,10 +303,13 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // usable indefinitely; the optional orgRole below then failed open.
     let orgRole: AuthCtx['orgRole'];
     if (key.userId) {
-      const [m] = await db.select().from(bauthMember).where(and(
-        eq(bauthMember.organizationId, key.orgId),
-        eq(bauthMember.userId, key.userId),
-      )).limit(1);
+      const m = await cached(authCacheKey.member(key.orgId, key.userId), async () => {
+        const [row] = await db.select().from(bauthMember).where(and(
+          eq(bauthMember.organizationId, key.orgId!),
+          eq(bauthMember.userId, key.userId!),
+        )).limit(1);
+        return row ?? null;
+      });
       if (!m) return null;
       orgRole = m.role as AuthCtx['orgRole'];
     }
@@ -286,23 +326,48 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // into any org's sandbox, drain/delete the fleet, mint bootstrap tokens.
     const scopes = (key.scopes ?? []) as string[];
     const isHostKey = scopes.includes('host:*') || scopes.includes('host');
-    // Host keys are minted with name `host:<id>` (hosts.ts /register). Derive
-    // the bound host id so the /internal/hosts/:id/* handlers can pin it.
-    // Fail-open: only set when the name parses cleanly to a host id.
-    const hostId = isHostKey ? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined) : undefined;
+    const hasCacheScope = scopes.includes('cache:*') || scopes.includes('cache');
+    // A cache role is granted only by BOTH the structural DB binding and its
+    // machine scope. A user-created key labelled/scoped "cache" cannot turn
+    // itself into a cache node. Contradictory machine bindings fail closed.
+    const isCacheKey = hasCacheScope && !!key.cacheNodeId;
+    if (key.hostId && key.cacheNodeId) return null;
+    if ((isHostKey && isCacheKey) || (!!key.cacheNodeId && !hasCacheScope)) return null;
+    // Bound host id, so the /internal/hosts/:id/* handlers can pin the
+    // credential to one host. `api_keys.host_id` is the real binding: it is
+    // stamped once at mint time by /internal/hosts/register and nothing
+    // renames it. The `name`-regex below is ONLY a fallback for keys minted
+    // before that column existed (the 0034 migration backfills the ones it
+    // can reach; a key whose name was edited since minting cannot be). `name`
+    // is free text a client may set, so the fallback is deliberately last and
+    // still gated on the key carrying a host scope.
+    // Fail-open on shape: an unparseable name leaves hostId undefined rather
+    // than risking a false 403 — role 'host' (derived from scopes, above) is
+    // the fail-CLOSED half of this pair.
+    const boundHostId = isHostKey ? (key.hostId || undefined) : undefined;
+    const legacyHostId = isHostKey && !boundHostId
+      ? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined)
+      : undefined;
+    const hostId = boundHostId ?? legacyHostId;
     return {
       orgId: key.orgId,
       apiKeyId: key.id,
       userId: key.userId ?? undefined,
-      role: isHostKey ? 'host' : 'org',
+      role: isHostKey ? 'host' : isCacheKey ? 'cache' : 'org',
       orgRole,
       hostId,
+      hostIdSource: boundHostId ? 'binding' : legacyHostId ? 'legacy-name' : undefined,
+      cacheNodeId: isCacheKey ? key.cacheNodeId! : undefined,
       // Host keys keep their literal ['host:*'] rather than `undefined`. The
       // scope gate (server.ts) and terminalScopeAllowed/compat dispatch both
       // treat a non-array `scopes` as "unscoped ⇒ full access", so handing a
       // host key `undefined` would re-open the very surfaces the 'host' role
       // closes. 'host:*' matches no /v1 resource, so those gates deny.
-      scopes: isHostKey ? (scopes.length ? scopes : ['host:*']) : (scopes.length ? scopes : ['*']),
+      scopes: isHostKey
+        ? (scopes.length ? scopes : ['host:*'])
+        : isCacheKey
+          ? (scopes.length ? scopes : ['cache:*'])
+          : (scopes.length ? scopes : ['*']),
     };
   }
   return null;
@@ -507,10 +572,16 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
         activeOrganizationId: bauthSession.activeOrganizationId,
         impersonatedBy: bauthSession.impersonatedBy,
       }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
-      if (fresh) {
-        resolvedOrgId = fresh.activeOrganizationId;
-        impersonatedBy = fresh.impersonatedBy ?? undefined;
-      }
+      // A session that names a row we cannot find is a session that has been
+      // REVOKED (signed out everywhere, admin-revoked, or deleted alongside a
+      // membership) — the cookie cache above will keep serving its signed
+      // payload for up to its 30 s TTL after the row is gone, so believing the
+      // cookie here is what makes revocation eventually-consistent instead of
+      // immediate. Fail closed; there is no legitimate flow that presents a
+      // session id with no backing row.
+      if (!fresh) return null;
+      resolvedOrgId = fresh.activeOrganizationId;
+      impersonatedBy = fresh.impersonatedBy ?? undefined;
     }
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
@@ -526,6 +597,27 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
       // 401 the entire dashboard while we figure out which org to scope to.
       const [m] = await db.select().from(bauthMember).where(eq(bauthMember.userId, user.id)).limit(1);
       if (m) { resolvedOrgId = m.organizationId; orgRole = m.role as AuthCtx['orgRole']; }
+      else {
+        // ZERO memberships anywhere. This used to fall through with
+        // resolvedOrgId still holding the STALE bauth_session
+        // .active_organization_id, so a member removed from their only org
+        // kept a fully-working session scoped to the org that evicted them:
+        // cookie sessions carry no `scopes`, and every gate that reads a
+        // non-array `scopes` as "unscoped ⇒ full access" then waved them
+        // through. orgRole was undefined, which only closed the handful of
+        // routes that check it. Membership — not orgRole truthiness — is the
+        // thing that has to hold, so resolve it to nothing and 401.
+        //
+        // One exception, and it is not a loophole: a PLATFORM admin
+        // (bauth_user.role = 'admin', set only by the better-auth admin
+        // plugin) is authorized by that role and not by any org membership.
+        // Operators routinely hold no org at all, and failing them closed
+        // here logs them out of the admin dashboard entirely. Scope them to
+        // the admin org — exactly where the ADMIN_TOKEN path lands, and the
+        // same reach they already had. Everyone else: null.
+        if (user.role !== 'admin') return null;
+        resolvedOrgId = await getAdminOrgId();
+      }
     }
     if (!resolvedOrgId) return null;
     const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';

@@ -15,6 +15,8 @@ import { cfgNumber, K } from "./config";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
+import { regionScope } from "./regionSql";
+import { wakeHost } from "./commandWake";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -167,7 +169,10 @@ async function reapAbandonedDynamicGens(): Promise<void> {
        LIMIT 10`) as any[];                        // bound per-tick blast radius
     const victims = rows.filter((r) => !warm.has(r.name as string));
     if (!victims.length) continue;
-    if (!readyHosts) readyHosts = (await db.execute(sql`SELECT id FROM ${hosts} WHERE state = 'ready'`)) as any[];
+    if (!readyHosts) readyHosts = (await db.execute(sql`
+      SELECT id FROM ${hosts}
+       WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
+       AND ${regionScope(sql`region`)}`)) as any[];
     for (const v of victims) {
       const snapName = `warm-${v.name}`;            // captured BEFORE mangle
       await db.execute(sql`UPDATE ${templates} SET state = 'deprecated', name = name || '__reaped' WHERE id = ${v.id}`);
@@ -237,7 +242,10 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
   const [tpl] = await db.select().from(templates).where(eq(templates.id, tplId)).limit(1);
   if (!tpl || tpl.capture !== 'stateful') return;
   const snapshotName = `stateful-${tplId}`;
-  const readyHosts = await db.execute(sql`SELECT id FROM ${hosts} WHERE state = 'ready'`);
+  const readyHosts = await db.execute(sql`
+    SELECT id FROM ${hosts}
+     WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
+       AND ${regionScope(sql`region`)}`);
   for (const h of readyHosts as any[]) {
     snapshotsBuiltPerHost.delete(`${h.id}|${snapshotName}`);
     lastBuildFailure.delete(`${h.id}|${snapshotName}`);
@@ -479,6 +487,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       },
     }, tx);
   });
+  // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+  // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+  wakeHost(placement.hostId);
   console.log(`[seed-baker] building snapshot template '${cfg.snapshotName}' via builder ${builderId} on host=${placement.hostId}`);
 
   // Wait for the builder to reach 'running' OR 'failed-start' — whichever
@@ -505,13 +516,34 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       : `deadline ${builderDeadlineMs/1000}s exceeded (state=${row?.state ?? 'unknown'})`;
     console.warn(`[seed-baker] builder ${builderId} on host=${placement.hostId} did not reach running after ${elapsed}ms — ${reason}`);
     const { recordHostEvent } = await import('./hostEvents');
+    // ONE failed bake is not an incident. These builders are internal
+    // (org_pool_warm_internal), nothing customer-facing depends on a given
+    // attempt, and the bake retries on the next maintain tick — on a different
+    // host, since the per-host backoff steers it away. Paging on each one is
+    // how five alerts fired inside 60 seconds on 2026-08-05 when a single host
+    // came back unproven: noise that buried the actual finding.
+    //
+    // What IS worth a human: the same snapshot failing over and over, because
+    // then the seed never bakes and forks stay cold. So count recent failures
+    // for THIS snapshot and escalate only once it is clearly not transient.
+    // Same philosophy as cmd_failed_benign — 'warn' keeps it in the incident
+    // timeline without paging.
+    const prior = await db.execute(sql`
+      SELECT count(*)::int AS n
+        FROM host_events
+       WHERE kind = 'warm_pool_fail'
+         AND context->>'snapshotName' = ${cfg.snapshotName}
+         AND ts > now() - interval '1 hour'`);
+    const persistent = Number((prior as any[])[0]?.n ?? 0) >= 2;   // this one makes 3
     recordHostEvent({
       hostId: placement.hostId,
       sandboxId: builderId,
       kind: 'warm_pool_fail',
-      severity: 'error',
-      message: `warm-pool builder for ${cfg.snapshotName} failed: ${reason}`,
-      context: { snapshotName: cfg.snapshotName, elapsedMs: elapsed, deadlineMs: builderDeadlineMs },
+      severity: persistent ? 'error' : 'warn',
+      message: persistent
+        ? `warm-pool builder for ${cfg.snapshotName} failed repeatedly (3+ in 1h): ${reason}`
+        : `warm-pool builder for ${cfg.snapshotName} failed: ${reason} (will retry)`,
+      context: { snapshotName: cfg.snapshotName, elapsedMs: elapsed, deadlineMs: builderDeadlineMs, persistent },
     });
     // CRITICAL: if waitState returned false due to deadline (state still
     // 'provisioning'), the CH process is STILL ALIVE on the host eating
@@ -533,6 +565,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     // stays bounded.
     try {
       const delCmd = await enqueueHostCommand({
+        destroys: 'seedbaker-builder-cleanup',
         hostId: placement.hostId,
         sandboxId: builderId,
         op: 'sandbox.delete',
@@ -565,6 +598,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     console.warn(`[seed-baker] builder ${builderId} ${what} — stateful capture ABORTED (no snapshot)`);
     try {
       const delCmd = await enqueueHostCommand({
+        destroys: 'seedbaker-builder-cleanup',
         hostId: placement.hostId, sandboxId: builderId,
         op: 'sandbox.delete', payload: { sandboxId: builderId },
       });
@@ -669,10 +703,28 @@ async function maintainOnce(): Promise<void> {
   // of re-baking everything after every CP restart (each "re-bake" is a full
   // builder VM boot + condition wait + snapshot; a deploy used to trigger
   // hosts × templates of them, starving fresh seeds for many minutes).
+  // A cordoned host is EXCLUDED here, exactly as the scheduler excludes it.
+  //
+  // The reconciler's slow-boot / disk cordon sets metadata.cordoned='true' and
+  // deliberately leaves hosts.state = 'ready' — so a `state = 'ready'` filter
+  // alone still selects a host the platform has already stopped sending work
+  // to. Prod 2026-08-01: node-3 was cordoned at 14:55:47 (quoted verbatim; the
+  // "can't boot guests" claim in it was retired on 2026-08-13 — see
+  // cordonUnhealthyHosts)
+  //
+  //     slow_boot_cordon: 2 sandboxes stuck starting >90s — can't boot guests
+  //
+  // and the scheduler correctly stopped placing on it, but this loop kept
+  // targeting it and re-failing every stateful seed — 12+ error events in 5
+  // minutes (warm_pool_fail → failed_start → cmd_failed, on repeat) against a
+  // host nothing else would touch. The cordon has to mean the same thing to
+  // every producer of work, not just to customer placement.
   const readyHosts = await db.execute(sql`
     SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps
       FROM ${hosts}
      WHERE state = 'ready'
+       AND COALESCE(metadata->>'cordoned', '') <> 'true'
+       AND ${regionScope(sql`region`)}
        AND extract(epoch from now() - last_heartbeat) < 60
   `);
   const hostIds: string[] = (readyHosts as any[]).map(r => r.id);

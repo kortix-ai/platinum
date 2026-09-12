@@ -21,6 +21,7 @@
 import os from 'node:os';
 import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
+import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 
 export type Severity = 'critical' | 'warning';
 
@@ -41,6 +42,14 @@ export interface Config {
   recurringFailureCount: number;
   denialWindowMin: number;
   denialCountThreshold: number;
+  ramAllocRatio: number;
+  ramTightFreeMb: number;
+  fleetSlotsWarn: number;
+  fleetSlotsCrit: number;
+  fleetBreachTicks: number;
+  fleetCheckEnabled: boolean;
+  buildWindowMin: number;
+  buildFailThreshold: number;
   webhookUrl: string;
 }
 
@@ -58,7 +67,13 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     queueBacklogMin:      num('PT_ALERT_QUEUE_BACKLOG_MIN', 2),
     failedWindowMin:      num('PT_ALERT_FAILED_WINDOW_MIN', 5),
     failedCountThreshold: num('PT_ALERT_FAILED_COUNT', 5),
-    diskFullPct:          num('PT_ALERT_DISK_FULL_PCT', 90),
+    // 85 = the point the host's own emergency reclaim engages
+    // (diskPressureHighWaterPct, disk_reclaim.go). 90 was the CORDON point, so
+    // the alert arrived after the fleet had already started refusing placement.
+    // The ladder below it is 78 (cold-evict low-water) and 80 (auto-archive
+    // escalation); 85 is the first rung that means "the gentle paths did not
+    // keep up".
+    diskFullPct:          num('PT_ALERT_DISK_FULL_PCT', 85),
     // 20/hour of ONE identical error class. Well above routine noise (a handful
     // of transient build retries) and far below the ~14/hour × 48h bleeds that
     // went unseen — those trip it inside the first two hours.
@@ -69,6 +84,37 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // 1, on purpose. This counts requests a CUSTOMER was refused, so the first
     // one already matters — the 2026-07-27 incident produced exactly two.
     denialCountThreshold: num('PT_ALERT_DENIAL_COUNT', 1),
+    // Mirrors overcommit.ram_alloc_ratio. Kept as its own knob because the cron
+    // runs out-of-process from the API and must not import the config registry.
+    ramAllocRatio: Number(env.PT_ALERT_RAM_ALLOC_RATIO ?? 0.8) || 0.8,
+    // One typical sandbox (4096m is 472 of the last 521 creates). The SLOT the
+    // fleet-capacity check counts in.
+    ramTightFreeMb: num('PT_ALERT_RAM_TIGHT_FREE_MB', 4096),
+    // Fleet-wide placeable-slot thresholds. Sized against reality: normal
+    // operation shows ~39 slots; the 2026-07-28 exhaustion (71 refusals)
+    // walked through 12 well before the first refusal. Warning leaves time to
+    // add a host (the 1-command install takes ~15 min); critical means the
+    // next real burst is refusals.
+    fleetSlotsWarn: num('PT_ALERT_FLEET_SLOTS_WARN', 12),
+    fleetSlotsCrit: num('PT_ALERT_FLEET_SLOTS_CRIT', 4),
+    // The workload is a create/delete SAWTOOTH (ephemeral sandboxes): headroom
+    // legitimately dips for a couple of minutes and recovers (2026-07-29: 35 →
+    // 11 → 31 slots inside twenty minutes; the dip paged and was noise). A real
+    // exhaustion PERSISTS — 07-28 stayed depleted for hours. Require the breach
+    // on this many CONSECUTIVE 2-min cron ticks before the capacity alert
+    // fires. userFacingDenials still pages on the FIRST actual refusal, so this
+    // persistence gate cannot hide a real outage.
+    fleetBreachTicks: num('PT_ALERT_FLEET_BREACH_TICKS', 3),
+    // Capacity is a PRODUCTION concern. The dev/staging CPs run this same cron
+    // against their toy fleets (two dev hosts packed with test junk read as
+    // "0 slots — add a host NOW") and spammed the shared channel with criticals
+    // the evening the check shipped. Same env resolution as observability.
+    fleetCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_FLEET_FORCE === '1',
+    buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
+    // 1, for the same reason as denials: a failed build is a customer blocked.
+    buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -78,12 +124,17 @@ export function readConfig(env: Record<string, string | undefined> = process.env
 export interface Metrics {
   stuckProvisioning: number;
   silentHosts: number;
+  cpSamplerStaleSec: number;
+  /** ready-host population, for the all-silent-at-once discrimination above */
+  readyHosts: number;
   queueBacklog: number;
   failedCommands: number;
   fullHosts: number;
+  ourDbConns: number;
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
-  cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
+  cordonedOrDiskCrit: number; // hosts CORDONED (disk is now its own metric below)
+  diskCritical: number;       // hosts actually >92% disk-used
   // Added 2026-07-25: the SLOW-BLEED shape the spike check structurally cannot
   // see. 684 identical "transfer: Permission denied (publickey)" failures ran
   // for two days at ~14/hour spread over both hosts — never 8-in-5-min on one
@@ -91,6 +142,16 @@ export interface Metrics {
   // Same window caught 813 archive-upload deadline failures. Counts the LARGEST
   // single repeated error class over a full hour, fleet-wide.
   recurringFailure: number;
+  // Added 2026-08-03. A host hard-reset (node-2 throws fatal uncorrected CPU
+  // cache errors every ~7-10 days) takes every VM on the box with it, but the
+  // outage is ~3.5 min — SHORTER than it looks detectable. host_silent needs a
+  // 3-min-stale heartbeat and the cron ticks every 2 min, so the condition is
+  // true for only ~30 s and a sampler misses it roughly 3 times in 4. This is
+  // edge-triggered instead: a crash ALWAYS orphans its running VMs, and the
+  // reaper records one phantom_reaped per VM. Real bursts on prod were 13 and
+  // 10 in a single minute (node-2, Aug 2 and Aug 1); the only other event in 7
+  // days was an isolated 1. Largest single-host burst in one minute.
+  hostVmLoss: number;
   // Added 2026-07-27. Every check above watches INFRASTRUCTURE — hosts, queues,
   // commands, disk. None watched whether users were being turned away, and those
   // are different events: a refused create writes an audit_events row and nothing
@@ -101,7 +162,160 @@ export interface Metrics {
   // fleet at 12% CPU), the alerting was structurally blind and the USER reported
   // it to us. Counts API-level refusals — the shape a customer actually feels.
   userFacingDenials: number;
+  // How many more typical sandboxes the FLEET can place (sum over ready,
+  // uncordoned, fresh-heartbeat hosts of their slot headroom against the
+  // allocatable ceiling). Leading indicator for the capacity refusals that
+  // userFacingDenials only reports after the fact. INVERTED: smaller = worse,
+  // so its no-data default is Infinity, not 0.
+  fleetSlots: number;
+  // Customer BUILD failures. Everything else here watches hosts and queues; a
+  // template build can fail every attempt and no check would notice, because no
+  // host is unhealthy and no command is stuck.
+  failedBuilds: number;
+  // Added 2026-08-13. NOTHING here watched whether running sandboxes are
+  // actually being BACKED UP — every check above watches the machinery (hosts,
+  // queues, commands, builds) and none watched the outcome that machinery
+  // exists for. So 12 running customer sandboxes were silently excluded from
+  // backup, the worst for 4.81 days, and the only reason anyone found out was a
+  // hand-written query. No host was unhealthy, no command was stuck, no build
+  // failed: every existing check was green and correct, and the data was
+  // unprotected anyway.
+  staleBackups: number;
+  // Added 2026-08-13. Every check above watches whether the platform is HEALTHY.
+  // None watched whether the platform DESTROYED CUSTOMER DATA — and on
+  // 2026-08-12 09:31:34 it did: the reconciler's stuck-starting reaper deleted
+  // sbx_01KZP370WDB8DGYNAQM1B875VR while it held a completed 4.87 GB backup, and
+  // every other check stayed green because nothing was unhealthy. We found out
+  // when the customer asked, thirty hours later.
+  //
+  // Counts sandboxes the platform tombstoned while a completed backup existed
+  // for them. Not a threshold metric: one is an incident.
+  restorableDestroyed: number;
+  /** Projected days until the fleet's fullest host reaches the 85% reclaim
+   *  valve, at the growth rate measured since the stored anchor. INVERTED:
+   *  Infinity means "no trend known / not shrinking", never an alert. */
+  diskDaysToValve: number;
+  // ── AFTER THE COMPACT-USAGE CUTOVER (added 2026-09-09) ───────────────────
+  //
+  // Every check above watches whether the platform is healthy or whether it
+  // destroyed data. None watched whether the platform is BILLING FOR USAGE IT
+  // NO LONGER COUNTS, and after the compact-read boundary is set that is a
+  // reachable state with no symptom anywhere: no host is unhealthy, no command
+  // fails, no build breaks, and the customer's invoice is simply wrong.
+  //
+  // The boundary flips every reader from "raw uptime rows" to "compact
+  // segments" at one instant. The cutover pre-flight checks that the whole
+  // fleet writes segments, and it says of itself that this is EVIDENCE, NOT
+  // PROOF: it can only see control planes that actually settled something in
+  // the readiness window, so one that is up, old and IDLE passes it. When that
+  // process later picks up work it writes raw rows above the boundary and no
+  // segment. Above the boundary nothing reads raw rows, and there is no segment
+  // to read instead — so the usage is counted by NEITHER representation, while
+  // the accumulator keeps debiting the wallet for it.
+  //
+  // All three are ZERO unless billing.compact_read_from is set, so they cost a
+  // count over an empty driving row on every fleet that has not cut over.
+  /** Uptime rows above the boundary, in the last 30 min, with no segment
+   *  covering them. Metered, debited, counted by nobody. */
+  cutoverUncoveredRows: number;
+  /** Segments that span the boundary and absorbed more than one settlement, so
+   *  their lower half is counted as raw rows AND inside the segment. */
+  cutoverStraddling: number;
+  /** Segment rows breaching a writer invariant every reader's apportionment
+   *  rests on. Post-cutover these are the only usage record there is. */
+  segmentInvariantBreaches: number;
+  /** Settlements the database fence REFUSED in the last 30 min: a control plane
+   *  advancing the watermark with no segment writer, caught in the act rather
+   *  than inferred from what it left behind. The only one of these four that can
+   *  see an 'accumulators'-mode offender, which leaves nothing behind at all. */
+  writerFenceHits: number;
+  fenceMissing: number;
 }
+
+// How old the newest off-host copy of a RUNNING sandbox may get before it is an
+// incident, expressed as a multiple of that sandbox's own backup_interval_min
+// with a floor — and derived from what the fleet actually achieves, not from
+// what the interval promises, because a host legitimately runs a backup deficit.
+//
+// Measured on prod 2026-08-13 (read-only; host_commands picked_at→finished_at,
+// and sandboxes.last_backup_at):
+//
+//   host        running sbx   achieved/h (6 h)   achieved/h (7 d)   round trip
+//   ams-1 .121       29            24.2               23.2            1.25 h
+//   ams-3 .125       37            33.7               23.9            1.55 h
+//   ams-2 .124       27            24.7               14.6            1.85 h
+//
+// Round trip = running sandboxes ÷ achieved rate: with oldest-copy-first
+// ordering that IS the age the oldest copy on a host reaches in steady state.
+// Every sandbox on prod runs backup_interval_min = 60, so demand is 27-37/h
+// against 14.6-33.7/h achieved — the deficit is real and the alert must not
+// fire on it. Worst round trip: 1.85 h.
+//
+// Add the longest a host legitimately stops draining backups at all. Measured
+// over 7 days, the largest gap between consecutive completions on one host was
+// 68.8 min = 1.15 h (a host roll restarts the agent; 2026-08-12's roll parked
+// one backup for 227 s).
+//
+//   1.85 h round trip + 1.15 h drain stall = 3.0 h ceiling on legitimate lag
+//   × 2 safety                             = 6 h
+//
+// Cross-checked against the fleet as it stands: excluding the 12 wedged rows,
+// the oldest last_backup_at among running sandboxes was 81 min on any host, so
+// 6 h clears the real distribution by 4.4×. And it catches what it exists to
+// catch by 19×: the wedged rows were at 47-115 h.
+//
+// The multiple (6 × interval, floored at 6 h) rather than a flat 6 h: the floor
+// is what the measurement above supports, and it is throughput-bound, so it must
+// NOT shrink when someone sets a 5-minute interval — the fleet still cannot beat
+// its round trip. Above a 60-min interval the multiple takes over, so a sandbox
+// deliberately backed up every 4 h is judged against 24 h, not paged hourly.
+// prod's 60-min interval lands exactly on the derived 6 h.
+//
+// Not a knob. A threshold you can tune from the environment is a threshold that
+// gets tuned until it stops firing; this one is re-derived by re-running the
+// two queries above.
+/** Minimum age of the stored disk anchor before a rate is computed from it.
+ *
+ *  MUST SPAN A FULL DAILY CYCLE. This shipped at 6 h and fired a false alarm on
+ *  its first real reading: 2026-08-18 23:24Z it paged "~2.5 days to the valve"
+ *  off a 17:22→23:22 window — the evening create ramp, and nothing else.
+ *
+ *  Host disk is not a monotonic process. It has a strong 24-hour cycle, and a
+ *  6 h window can sit entirely inside the growth half of it:
+ *
+ *    04:15Z    cas-gc sweep reclaims (357.55 GiB on the 2026-08-16 run)
+ *    all day   sandboxes stop, each pinning a full guest RAM image on disk
+ *    all day   the 7-day retention archives whole cohorts off-host
+ *
+ *  The window that fired saw the second of those and neither of the others. It
+ *  therefore over-projected by roughly the sweep's own 357 GiB/day — about 40%
+ *  of the measured slope — systematically, and always in the alarming direction.
+ *
+ *  AND THE GROWTH IT MEASURED WAS BOUNDED ANYWAY. Measured the same night:
+ *  865 stopped sandboxes, EVERY ONE under 7 days old, 1 in the 7-30 d window,
+ *  none overdue — auto-archive exactly keeping pace. Stops/day were flat to
+ *  declining (336, 428, 325, 307, 182, 241, 201) and 1.8 TiB of cohort was due
+ *  to age out within 48 h (08-12: 526 GiB, 08-13: 1258 GiB). A retention-bounded
+ *  population at steady state does not reach the valve; extrapolating it
+ *  linearly says it does.
+ *
+ *  24 h is the shortest window that necessarily contains one sweep, one full
+ *  day of stops, and one day of retention releases — so the slope it yields is
+ *  the NET the operator actually cares about. The cost is that a fresh CP
+ *  cannot alert for a day, which is the right trade for a check whose horizon
+ *  is a fortnight.
+ *
+ *  Not a knob, for the same reason as BACKUP_STALE_MIN below: a threshold you
+ *  can tune from the environment is one that gets tuned until it stops firing.
+ */
+export const DISK_ANCHOR_MIN_H = 24;
+/** Page when the fullest host is projected to reach the 85% reclaim valve
+ *  within this many days. Sized off what a response actually takes: the sweep
+ *  runs nightly, and a code fix + promote + roll took ~4 h on 2026-08-17, so a
+ *  fortnight is several independent chances to act rather than a scramble. */
+export const DISK_DAYS_WARN = 14;
+export const BACKUP_STALE_MIN = 360;
+export const BACKUP_STALE_INTERVAL_MULTIPLE = 6;
 
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
 // only thing that can tell "Postgres is unreachable" apart from "Postgres is
@@ -137,17 +351,39 @@ export function dbUnreachableAlert(detail: string): Alert {
   };
 }
 
+// cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
+// list that makes the cordon page actionable at a glance. Metrics stays strictly
+// numeric so every value in it is threshold-comparable.
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail';
+
 export interface GatherResult {
   metrics: Metrics;
-  failed: (keyof Metrics)[];
+  failed: CheckKey[];
   total: number;
+  cordonedDetail: string;
+  /** 'sbx_… (org_…, cause)' for each sandbox in restorableDestroyed. Same role
+   *  as cordonedDetail: the page must name what it is talking about. */
+  destroyedDetail: string;
+  /** 'sbx_… (host_…, Nh)' for each sandbox in staleBackups. Same role again,
+   *  and this one is the reason the pattern exists — see the alert body. */
+  staleBackupDetail: string;
+  /** 'ip pct% (N GiB to the valve)' per ready host, ordered by who runs out
+   *  first — so the disk page carries the answer instead of a prompt to go and
+   *  measure, which is what happened on 2026-08-17. */
+  diskTrendDetail: string;
+  /** The check keys, in the exact order their queries were issued. The unit
+   *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
+   *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
+   *  check silently re-points every later value at the wrong metric and the
+   *  suite keeps passing while asserting nonsense. */
+  keys: CheckKey[];
 }
 
 export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResult> {
   // Each check runs independently (allSettled): a single failing query degrades
   // just THAT metric to 0 (logged) instead of silencing every alert for the run
   // — a broken query must never hide an unrelated host_silent critical.
-  const checks: [keyof Metrics, Promise<{ n: number }[]>][] = [
+  const checks: [CheckKey, Promise<{ n: number | string }[]>][] = [
     // Only 'provisioning': created_at is the state-entry time for a fresh spawn.
     // 'starting' (resume/resize/unarchive) carries the row's OLD created_at, so
     // keying on it would false-critical every routine resume — excluded.
@@ -156,19 +392,117 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND created_at < now() - make_interval(mins => ${cfg.stuckProvisioningMin})`],
     ['silentHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND last_heartbeat < now() - make_interval(mins => ${cfg.hostSilentMin})`],
-    ['queueBacklog', sql`SELECT count(*)::int AS n FROM host_commands
-        WHERE status = 'pending' AND created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})`],
-    ['failedCommands', sql`SELECT count(*)::int AS n FROM host_commands
-        WHERE status = 'failed' AND finished_at > now() - make_interval(mins => ${cfg.failedWindowMin})`],
+    // How many ready hosts exist at all. Needed to tell "one host died" from
+    // "the control plane cannot see ANY of them", which are different incidents
+    // with different responders — see the host_silent branch in evaluate().
+    ['readyHosts', sql`SELECT count(*)::int AS n FROM hosts WHERE state = 'ready'`],
+    // THE CP-FROZE FINGERPRINT. On 2026-08-08 the control plane wedged at
+    // 19:02:34 and nothing paged for THIRTEEN MINUTES — a customer found it.
+    // Every host-side check stayed green because the HOSTS were fine; the thing
+    // that was broken was the CP itself, and nothing watched that.
+    //
+    // status_samples is written by the CP's own 1-minute sampler, so its age is
+    // a direct liveness signal for the process: if the CP cannot write, the
+    // number climbs. It caught the real incident exactly — the last sample was
+    // 19:02:34 and the next was 19:15:25.
+    //
+    // Deliberately measured in SECONDS from the newest row rather than a count,
+    // so the alert can say how long it has been dark. 0 when the table is empty
+    // (a fresh install has no samples yet and is not an incident).
+    //
+    // Honest about its blind spot: alert-cron runs on the same node, so this
+    // sees "CP wedged, box alive" — which IS the 2026-08-08 shape — but cannot
+    // report a node that is entirely gone. That case needs the off-box HTTP
+    // monitor; this closes the half that is closeable from here.
+    ['cpSamplerStaleSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM (now() - max(ts)))::int, 0) AS n
+        FROM status_samples`],
+
+    // A command waiting on a host that is DOWN is not "the queue backing up" —
+    // it is that host being down, which silentHosts already alerts on. Counting
+    // it here double-pages one incident under two names, and pages for a
+    // DELIBERATE maintenance action.
+    //
+    // 2026-08-12, measured: a host roll restarted the three agents at 13:25:46 /
+    // 13:31:09 / 13:36:18. A sandbox.backup enqueued for 51.158.248.121 at
+    // 13:22:05 sat unpicked while that agent was down and was picked at
+    // 13:25:52 — SIX SECONDS after it came back, having waited 227s. Exactly one
+    // command in 90 minutes waited over 60s, and it waited precisely as long as
+    // its host was absent. Nothing was backing up; an operator had asked for the
+    // restart.
+    //
+    // Joined to hosts and gated on a fresh heartbeat, this now means what its
+    // message says: hosts are UP and still not draining the queue. A missing
+    // host_id (or a host row that is gone) keeps counting — an orphaned command
+    // is a real backlog with nobody to pick it up.
+    ['queueBacklog', sql`SELECT count(*)::int AS n FROM host_commands c
+        LEFT JOIN hosts h ON h.id = c.host_id
+        WHERE c.status = 'pending' AND c.created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})
+          AND (h.id IS NULL OR h.last_heartbeat > now() - make_interval(mins => ${cfg.hostSilentMin}))`],
+    // Only NON-benign failures may page.
+    //
+    // isBenignCommandFailure() already classifies expected races (a backup whose
+    // sandbox was deleted first; a create cancelled mid-build; an optimisation op
+    // an un-rolled host doesn't implement yet) and records them as
+    // 'cmd_failed_benign' at warn severity. But this metric counted raw
+    // status='failed', so every one of them paged anyway and the classification
+    // bought nothing. PROD 2026-08-06: ~40 "failed commands" every 5 minutes for
+    // half an hour, all of them a new op reaching hosts that had not been rolled
+    // yet — nothing broken, alerting continuously.
+    //
+    // Excluding via the recorded EVENT keeps one source of truth: the predicate
+    // lives in TypeScript and this query never has to re-implement it.
+    ['failedCommands', sql`SELECT count(*)::int AS n FROM host_commands c
+        WHERE c.status = 'failed' AND c.finished_at > now() - make_interval(mins => ${cfg.failedWindowMin})
+          AND NOT EXISTS (
+            SELECT 1 FROM host_events e
+             WHERE e.kind = 'cmd_failed_benign'
+               AND e.context->>'commandId' = c.id
+          )`],
+    // REAL filesystem usage, not allocation. This read
+    // `disk_allocated_gb / disk_total_gb`, which is wrong twice over:
+    // allocation only counts RUNNING sandboxes (238 of prod's 269 live rows are
+    // stopped, and stopped frees the reservation), and `disk_total_gb` is
+    // `df --output=avail` — AVAILABLE space, not total. Measured 2026-08-03:
+    // the predicate read 9.1% on node-1 while df said 52.1%. It could not fire,
+    // which left the entire band unwatched — 78% (cold-evict low-water), 80%
+    // (auto-archive escalation), 85% (host emergency reclaim), 90% (cordon).
+    // Same expression `cordonedOrDiskCrit` below already uses.
     ['fullHosts', sql`SELECT count(*)::int AS n FROM hosts
-        WHERE state = 'ready' AND disk_total_gb > 0
-          AND disk_allocated_gb::float / disk_total_gb >= ${cfg.diskFullPct} / 100.0`],
+        WHERE state = 'ready'
+          AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                          / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0)
+              >= ${cfg.diskFullPct}`],
+    // FLEET placement headroom in typical-sandbox slots, against the same
+    // allocatable ceiling the scheduler judges (ram_total_mb × ram_alloc_ratio).
+    // This replaced a per-host "any host tight" count: template/warm-snapshot
+    // locality DELIBERATELY packs the dominant template's host toward the
+    // reserve while the rest of the fleet has room, so one tight host is the
+    // designed steady state and alerting on it cried wolf (2026-07-29: paged
+    // while the other host had 160 GiB / 39 slots free). What actually precedes
+    // refusals is THIS number walking to zero — on 2026-07-28 it did exactly
+    // that and 71 customers were refused with no earlier page. Counts only
+    // hosts placement would consider: ready, not cordoned, fresh heartbeat.
+    ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(
+            GREATEST(ram_total_mb::float8 * ${cfg.ramAllocRatio}::float8 - ram_allocated_mb::float8, 0)
+            / ${cfg.ramTightFreeMb}::float8)), 0)::int AS n
+        FROM hosts
+        WHERE state = 'ready' AND ram_total_mb > 0
+          AND (metadata->>'cordoned') IS DISTINCT FROM 'true'
+          AND last_heartbeat > now() - interval '2 minutes'`],
     // A per-host error-event spike is the fingerprint of a host melting down
     // (the 2026-07-21 storm emitted 362 cmd_failed on one host). max-over-hosts
     // so ONE bad host trips it regardless of how healthy the rest are.
+    // Scoped to HOST_HEALTH_KINDS, the same allow-list the reconciler's
+    // auto-drain uses. Without it this counted raw severity='error' and so
+    // counted the per-sandbox WORKLOAD kinds the drain deliberately excludes by
+    // name — a tenant retrying a broken Dockerfile eight times in five minutes
+    // read as "host melting down" and sent someone hunting archive storms for a
+    // missing pnpm. One list, two consumers, no drift: the next per-sandbox
+    // error kind anyone adds is excluded from both for free.
     ['hostErrorSpike', sql`SELECT COALESCE(max(cnt), 0)::int AS n FROM (
         SELECT count(*) AS cnt FROM host_events
          WHERE severity = 'error' AND ts > now() - make_interval(mins => 5)
+           AND kind IN ${sql(HOST_HEALTH_KINDS as unknown as string[])}
          GROUP BY host_id) x`],
     // ONE error class repeating fleet-wide for an hour. Grouped by the first 60
     // chars of the message so "transfer: … Permission denied" collapses into a
@@ -177,20 +511,114 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['recurringFailure', sql`SELECT COALESCE(max(cnt), 0)::int AS n FROM (
         SELECT count(*) AS cnt FROM host_events
          WHERE severity = 'error' AND ts > now() - make_interval(mins => 60)
+           AND kind IN ${sql(HOST_HEALTH_KINDS as unknown as string[])}
          GROUP BY left(message, 60)) x`],
     // A host the reconciler auto-cordoned, or one whose ACTUAL disk-used (not
     // just allocation) crossed the danger band — either means it can't safely
     // take new work and a human should look.
+    // A cordoned host is a STATE, not an event, and this cron has no ack — so a
+    // host cordoned for a TERMINAL reason pages every 2 minutes forever. That
+    // happened: node-2's CPU throws fatal cache errors, the reconciler cordoned
+    // it (sticky, operator-clears-after-RMA) and drained it, and this then fired
+    // on every tick with nothing left for anyone to do. An alert that repeats
+    // after the system has already responded trains people to ignore it, which
+    // costs far more than the one it was trying to surface.
+    //
+    // So: suppress ONLY the case that is both terminal and already handled —
+    // cordonReason 'host_reset' WITH the drain latch set, meaning the reconciler
+    // has cordoned it AND evacuated it. What remains is physically replacing
+    // hardware, which a page every 2 minutes does not accelerate.
+    //
+    // Everything else still alerts. slow_boot and disk_pressure are transient
+    // and self-healing, so their cordon genuinely wants eyes; the >92% disk
+    // limb is untouched; and a reset-cordoned host that has NOT been drained
+    // (no healthy peer to evacuate to) still fires, because that one really is
+    // unresolved.
+    // SPLIT, deliberately. This was one metric covering two unrelated
+    // conditions, and it alerted "auto-cordoned or >92% disk-used", so a
+    // deliberate maintenance cordon read as a disk emergency. 2026-08-06: a host
+    // cordoned by hand for a decayed /dev paged as a possible disk-full while
+    // every host sat at ~40% and 4 TB free. An alert you have to go and
+    // disambiguate is an alert that gets ignored.
+    //
+    // ANNOUNCE-ONCE. A cordon is a LATCHED state: it persists until something
+    // clears it, and for host_reset/probation that something is a person. The
+    // old filter tried to suppress exactly that case with
+    //   NOT (cordonReason = 'host_reset' AND autoDrainedAt IS NOT NULL)
+    // which only fires when autoDrainedAt is set — so a host_reset cordon
+    // WITHOUT it paged every single run, for ever. 51.159.221.6 was cordoned
+    // 2026-08-06 13:46 for a decayed /dev and re-paged every ~2 minutes for
+    // over a day. Repeating a page adds no information once it has been read;
+    // it only teaches people to ignore the channel.
+    //
+    // So: count a cordon only until it has been announced, then stamp
+    // cordonAlertedAt (below, after DELIVERY succeeds). Lifting the cordon
+    // drops the stamp with it — see the three uncordon sites — so a host that
+    // is cordoned again is genuinely new and pages again. The marker lives in
+    // the DB, not in this process: an in-process map is wiped by every CP
+    // restart and re-pages everything it had already announced.
     ['cordonedOrDiskCrit', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready'
-          AND ((metadata->>'cordoned') = 'true'
-               OR COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
-                              / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
+          AND ((metadata->>'cordoned') = 'true')
+          AND (metadata->>'cordonAlertedAt') IS NULL`],
+    ['diskCritical', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready'
+          AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                          / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92`],
+    // WHICH hosts, and WHY — so the page carries its own diagnosis instead of
+    // sending someone to psql at 3am to find out what it meant.
+    ['cordonedDetail', sql`SELECT COALESCE(string_agg(public_ip || ' (' || COALESCE(metadata->>'cordonReason','?') || ')', ', '), '')::text AS n
+        FROM hosts
+       WHERE state = 'ready'
+         AND ((metadata->>'cordoned') = 'true')
+         AND (metadata->>'cordonAlertedAt') IS NULL`],
     // User-facing refusals. Deliberately keyed on the ACTION PREFIX, not an
     // enumerated list: every `*.no_capacity` / `*.denied` / `*.rejected` audit
     // action counts, so a refusal added later is covered on the day it ships
     // instead of the day someone remembers to extend this query. Excludes
     // auth.sign_in_failed — a wrong password is a user error, not our outage.
+    // A build that reached 'failed' has already exhausted its retries, so this
+    // is a customer holding a broken template, not a blip. 2026-07-29: three
+    // ~9-minute attempts died on a Dockerfile heredoc buildah cannot parse and
+    // nothing paged — we found out when the customer said "why.. all fails".
+    // Windowed, and ONLY counting failures newer than the last announcement.
+    // Without the watermark this re-pages every 2-minute tick for the whole
+    // window: on 2026-08-07 three builds of one app failed at 14:01 (all with
+    // the same deterministic `podman build: exit status 125` — a host missing
+    // unqualified-search-registries) and the identical critical was delivered
+    // every tick until 14:32. Fifteen pages, one problem, already fixed by the
+    // second one. A repeat carries no information the first did not.
+    //
+    // The watermark advances only after DELIVERY succeeds, and to the newest
+    // failure that was actually counted — never to now() — so a build that
+    // fails between the count and the update is still newer than the watermark
+    // and pages on the next tick.
+    ['failedBuilds', sql`SELECT count(*)::int AS n FROM templates
+        WHERE state = 'failed'
+          AND created_at > now() - (${cfg.buildWindowMin}::int * interval '1 minute')
+          AND created_at > COALESCE(
+                (SELECT (value->>'ts')::timestamptz FROM app_config
+                  WHERE key = 'alert.build_failed_watermark'), '-infinity'::timestamptz)
+          -- A failure INSIDE a tenant RUN step is the tenant's own command
+          -- exiting non-zero. That is not an incident, it is Tuesday, and it
+          -- must never wake us: on 2026-08-07 a RUN pnpm install step on an image
+          -- without pnpm paged as a production critical.
+          --
+          -- Everything else still pages, including the case that matters most:
+          -- podman exiting 125 means it could not CREATE the build container at
+          -- all — our host config, not their Dockerfile — which is exactly how
+          -- the missing unqualified-search-registries surfaced the same day.
+          AND COALESCE(build_logs, '') !~ 'while running runtime: exit status'
+          -- …and the tenant's INPUTS being unusable is theirs too: an image we
+          -- are not allowed to pull, a tag that does not exist, a git repo we
+          -- cannot read. 2026-08-08 paged on
+          -- docker.io/kortix/kortix-sandbox:selfhost-local — "requested access
+          -- to the resource is denied" — where nothing on our side was wrong.
+          --
+          -- "did not resolve to an alias" is deliberately NOT here: that means
+          -- OUR host is missing unqualified-search-registries (#499) and must
+          -- keep paging. The line is who can fix it.
+          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
@@ -198,9 +626,451 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND (action LIKE '%no_capacity%' OR action LIKE '%denied%'
                OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
                OR action LIKE '%_limit%')`],
+    // Appended LAST on purpose: alert-cron.test.ts mocks `sql` positionally by
+    // call index, so inserting a check mid-array silently reshuffles every
+    // assertion after it. Order is functionally irrelevant — checks are keyed
+    // by name — so new ones go on the end.
+    ['hostVmLoss', sql`SELECT COALESCE(max(c), 0)::int AS n FROM (
+          SELECT count(*) AS c FROM host_events
+           WHERE kind = 'phantom_reaped' AND ts > now() - make_interval(mins => 10)
+           GROUP BY host_id, date_trunc('minute', ts)) q`],
+    // OUR OWN connection count — not a percentage of the server total.
+    //
+    // The first version of this alerted on total utilisation and PAGED
+    // CONTINUOUSLY. Measured on prod: 21 of 25 connections, rock steady, of which
+    // only 5 are ours — PlanetScale's own processes (an unnamed pool, Patroni's
+    // heartbeat and REST API, two replication streams) hold 16 permanently. So
+    // ~84% IS the baseline, and NO percentage threshold works: near it, it fires
+    // forever; above it, there is no warning left to give.
+    //
+    // What we can actually act on is OUR share. It is normally 5 (a clamped
+    // request pool, a control pool, one edge proxy per host). It climbs only when
+    // something of ours leaks — a colour that failed to close its pools on
+    // shutdown, which is exactly the bug that caused the 2026-08-04 read-only
+    // incident and is now fixed. That is a real, actionable signal; the
+    // provider's 16 is a constant we cannot do anything about.
+    ['ourDbConns', sql`
+      SELECT count(*)::int AS n FROM pg_stat_activity
+       WHERE application_name LIKE 'platinum%'`],
+    // RUNNING sandboxes with no recent off-host copy. The one check here that
+    // measures an OUTCOME instead of a mechanism — see BACKUP_STALE_MIN for the
+    // threshold and its arithmetic.
+    //
+    // COALESCE(last_backup_at, created_at): a sandbox that has NEVER been backed
+    // up is the worst case, not an excluded one, and its created_at is the right
+    // clock for how long it has been unprotected. Exclusions mirror
+    // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
+    // are disposable — so this can never page about a sandbox the platform was
+    // never going to back up.
+    //
+    // THE CLOCK STARTS AT THE LATER OF THE LAST COPY AND THE LAST START, and
+    // that GREATEST is the whole correction. What is at risk is WORK DONE SINCE
+    // THE LAST COPY, and a stopped sandbox does no work — its disk is at rest
+    // behind the stop-snapshot. Ageing on the backup alone charges a sandbox for
+    // the hours it spent stopped, which is time during which nothing could be
+    // lost.
+    //
+    // PROD 2026-08-17 12:02:02Z, one RUNNING sandbox reported unprotected:
+    // sbx_01KY6DGQ… had started at 12:00:10 and its backup was created at
+    // 12:00:12 and finished at 12:02:46. The page landed 44 SECONDS BEFORE the
+    // backup it was complaining about completed, and named a 12-hour deficit
+    // for a box that had been running for 112 seconds. It was stopped for the
+    // other 11 hours — a scheduled 00:00/12:00 workload.
+    //
+    // MEASURED over 7 days of host_commands (immutable; last_backup_at is
+    // mutable and cannot answer a question about the past — the 2026-08-13
+    // torn-manifest trap):
+    //
+    //   12,972 backups, of which 155 began >6 h after the previous one finished
+    //   141 of those 155 — 91% — the sandbox was STOPPED in the gap (avg 22.0 h)
+    //    14 of those 155 the sandbox RAN the whole gap (avg 40.4 h)
+    //   329.9 min/week spent in-flight while matching the old predicate
+    //
+    // So the old clock was wrong 91% of the time it fired. The 14 real ones are
+    // 11 boxes whose backups all resumed within seven minutes of each other on
+    // 08-13 18:56–19:03 (the 08-11→08-13 outage) plus 3 historical: every one
+    // still fires under the new clock, because a sandbox that RAN the gap has a
+    // started_at older than its last backup and GREATEST picks the backup.
+    //
+    // AN IN-FLIGHT BACKUP IS DELIBERATELY NOT EXCLUDED. It looks like the
+    // obvious second clause and it is wrong: a sandbox that ran 7 h without a
+    // copy is genuinely 7 h unprotected, and starting a backup does not
+    // retroactively protect those hours. Suppressing it would blind the alert at
+    // the exact moment the deficit is being remedied.
+    ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
+        WHERE state = 'running' AND deleted_at IS NULL
+          AND backup_interval_min > 0
+          AND (metadata->>'pool') IS DISTINCT FROM 'true'
+          AND GREATEST(COALESCE(last_backup_at, created_at),
+                       COALESCE(started_at, created_at)) < now() - make_interval(mins =>
+                GREATEST(${BACKUP_STALE_MIN}::int,
+                         backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
+
+    // ── DISK EQUILIBRIUM: how many days until the fullest host hits the valve ──
+    //
+    // Every other disk check here is a LEVEL: fullHosts at a percentage,
+    // diskCritical at 92%. A level tells you the day it is already too late.
+    // On 2026-08-17 nobody was told anything until a human asked "why is
+    // storage this high" — the fleet was at 63/62/52% and filling at a measured
+    // 1281 GiB/day (10-min window) / 1408 GiB/day (2-hour cross-check), which is
+    // 4 days of headroom, and every level check was green.
+    //
+    // So this measures the DERIVATIVE, against an anchor sample kept in
+    // app_config. There is no disk time series anywhere — host_events holds
+    // discrete events only — and a fixed-size anchor row is deliberately chosen
+    // over a samples table so this can never become its own retention incident
+    // (billing_events reached 999 MB that way).
+    //
+    // THE ANCHOR MUST BE OLD ENOUGH TO MEAN SOMETHING. alert-cron ticks every
+    // ~2 min; a 2-minute delta is one backup landing. The rate is only computed
+    // once the anchor is at least DISK_ANCHOR_MIN_H old, and the anchor rolls
+    // forward when it is used, so the reported rate is a 6h+ trailing average.
+    //
+    // INVERTED, like fleetSlots: no anchor, too young an anchor, a shrinking
+    // fleet, or a malformed row all yield Infinity — "no trend known" — because
+    // the failure mode of a capacity alert must be silence, not a false page.
+    // Shrinking matters in practice: the nightly cas-gc sweep and the reap that
+    // #685 unblocks both drop usage hard, and a negative rate must not project
+    // a negative deadline.
+    ['diskDaysToValve', sql`
+      WITH cur AS (
+        SELECT SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
+                   - (metadata->'diskUsage'->>'fsAvailBytes')::numeric) AS used,
+               SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric)   AS total,
+               MIN((metadata->'diskUsage'->>'fsAvailBytes')::numeric
+                   - (metadata->'diskUsage'->>'fsTotalBytes')::numeric * 0.15) AS worst_headroom
+          FROM hosts
+         WHERE state = 'ready'
+           AND metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
+           AND (metadata->'diskUsage'->>'fsTotalBytes')::numeric > 0
+      ), anchor AS (
+        SELECT (value->>'used')::numeric AS used,
+               (value->>'ts')::timestamptz AS ts
+          FROM app_config WHERE key = 'alert.disk_anchor'
+      )
+      SELECT CASE
+               WHEN cur.used IS NULL THEN 'Infinity'
+               WHEN anchor.ts IS NULL THEN 'Infinity'
+               WHEN anchor.ts > now() - (${DISK_ANCHOR_MIN_H}::int * interval '1 hour') THEN 'Infinity'
+               WHEN cur.used <= anchor.used THEN 'Infinity'
+               -- Already AT or past the valve: diskCritical and fullHosts own
+               -- that regime and this check is about LEAD TIME, so it stands
+               -- down rather than emitting 0. It also keeps 0 from ever being a
+               -- legitimate value of this metric — see the guard in evaluate().
+               WHEN cur.worst_headroom <= 0 THEN 'Infinity'
+               ELSE round(
+                 cur.worst_headroom
+                 / ((cur.used - anchor.used)
+                    / (EXTRACT(EPOCH FROM (now() - anchor.ts)) / 86400.0)), 2)::text
+             END AS n
+        FROM cur LEFT JOIN anchor ON true`],
+    // WHICH host runs out first, how fast, and how much is left — so the page is
+    // an answer, not a prompt to go and measure.
+    ['diskTrendDetail', sql`
+      WITH anchor AS (
+        SELECT (value->>'used')::numeric AS used, (value->>'ts')::timestamptz AS ts
+          FROM app_config WHERE key = 'alert.disk_anchor'
+      ), per_host AS (
+        SELECT h.public_ip,
+               round(100 * (1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::numeric
+                              / (h.metadata->'diskUsage'->>'fsTotalBytes')::numeric), 1) AS pct,
+               round(((h.metadata->'diskUsage'->>'fsAvailBytes')::numeric
+                      - (h.metadata->'diskUsage'->>'fsTotalBytes')::numeric * 0.15)
+                     / 1073741824) AS gib_left
+          FROM hosts h
+         WHERE h.state = 'ready'
+           AND h.metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
+           AND (h.metadata->'diskUsage'->>'fsTotalBytes')::numeric > 0
+      )
+      SELECT COALESCE(string_agg(
+               public_ip || ' ' || pct || '% (' || gib_left || ' GiB to the valve)', ', '
+               ORDER BY gib_left), '')::text AS n
+        FROM per_host`],
+    // ── WE DESTROYED RECOVERABLE CUSTOMER DATA ───────────────────────────────
+    //
+    // The exact condition, not a proxy for it: a sandbox_deletions row whose
+    // had_backup is true (the trigger froze "a completed backup existed" at the
+    // instant of the tombstone, so it stays answerable after the S3 object is
+    // gone) written by a path that was NOT a user asking.
+    //
+    // Nothing paged on 2026-08-12 when the reconciler deleted
+    // sbx_01KZP370WDB8DGYNAQM1B875VR — 4.87 GB backup, 14 clean start/stop
+    // cycles, parked by the customer 88 minutes earlier. A customer told us,
+    // thirty hours later.
+    //
+    // THE PREDICATE IS NARROWER THAN IT LOOKS, AND HAD TO BE. "had_backup AND a
+    // non-empty error_message" is the obvious formulation and it is ADJACENT to
+    // what it names — this repo's recurring alert defect. Measured over the
+    // ledger's whole life (2026-08-01 22:05 → 2026-08-13): that predicate
+    // matches 18 rows, and 12 of them are the auto_delete_days RETENTION sweep
+    // tombstoning archived rows that happen to still carry a stale
+    // error_message from some earlier failure. A customer-configured retention
+    // expiring on schedule is not us destroying anything. In the last 24 hours
+    // the naive predicate matched 6 and the true one matched 0 — it would have
+    // paged six times on its first day, for a policy working correctly, and
+    // been muted within the week.
+    //
+    // prev_state='archived' is the exclusion because it is EXACTLY that sweep:
+    // all 54 ledger rows with prev_state='archived' were written by that one
+    // statement, and that statement has never written any other prev_state.
+    //
+    // What remains — 6 events over the ledger's whole life, 0.60/day — is the
+    // real thing: rows in failed-start / starting / stopped that the platform
+    // deleted out from under a live backup. Four of the six have already been
+    // un-deleted by the recovery this incident started, which is exactly the
+    // window this alert exists to open. Threshold 1, no watermark, no smoothing:
+    // one is an incident, and the re-notify gate already stops it repeating.
+    //
+    // 60-minute window: the cron ticks every 2 min, so a burst is still reported
+    // on the next runs rather than vanishing between ticks, and the gate holds
+    // the repeat unless the count grows.
+    // ── AND NOW THE HARD DELETES TOO (#0044) ─────────────────────────────────
+    //
+    // Until migration 0044 the ledger fired on UPDATE OF deleted_at only, so this
+    // alert could see the RECOVERABLE case and was blind to the UNRECOVERABLE
+    // one: a hard `DELETE FROM sandboxes` wrote no ledger row, so the most
+    // destructive path on the platform was also the one that never paged.
+    //
+    // hard_deleted rows are admitted WITHOUT the error_message test. That test
+    // exists to separate "the platform destroyed this" from "a user asked", and
+    // for a hard delete there is nothing to separate: no user-facing path hard-
+    // deletes a sandbox. Grep of every DELETE against sandboxes in apps/api
+    // (2026-08-14) returns three statements, all in reconciler.ts, all system —
+    // plus the case that is in no file at all, an operator typing DELETE at a
+    // prod psql prompt, which leaves error_message empty and is precisely what
+    // must page loudest.
+    //
+    // AND NO prev_state='archived' EXCLUSION IS NEEDED HERE, because the 60-min
+    // window already does that work — which is why deleted_at is COALESCEd to
+    // statement_timestamp() only when the row was NOT already a tombstone:
+    //   • retention purge (30 d / 90 d): the row's deleted_at is ≥30 days old, so
+    //     it can never enter this window. Objects reaped on schedule, by design.
+    //   • a LIVE row hard-deleted: deleted_at is now. Always in the window.
+    // The discriminator is the mechanism itself, not a proxy for it, and it costs
+    // no extra predicate.
+    // AND THE USER DID NOT ASK. This alert says, in its own words, "not a user
+    // delete" — so it has to be able to tell. error_message <> '' cannot: it
+    // means the SANDBOX carried an error, which is true of every box a customer
+    // deletes after a failed start, and that is a common way for a sandbox to
+    // end its life.
+    //
+    // PROD 2026-08-17 14:14:20Z paged exactly that. sbx_01KZGZQ6WD… failed to
+    // start at 14:11:22 on a duplicate-guest-IP refusal (see #681), the customer
+    // retried into three 503s over two minutes, then read its secrets, wrote
+    // them somewhere safe, and issued DELETE /v1/sandboxes/… at 14:13:27 — 200,
+    // their own org, their own API key. The page told an operator the PLATFORM
+    // had destroyed recoverable customer data. It had not.
+    //
+    // The audit log carries the distinction the ledger cannot: a user delete
+    // writes action='sandbox.delete' with actor_type='api_key' (or a user),
+    // while everything the platform does to a sandbox is actor_type='system'
+    // under a host.* action. So: exclude a deletion a user is recorded as
+    // having asked for.
+    //
+    // MEASURED over 30 days before shipping, because narrowing an alert that
+    // exists to catch data loss is the dangerous direction:
+    //
+    //   7 ledger rows matched the old predicate
+    //   1 had a user-actor sandbox.delete (today's false page)
+    //   6 did not — every one still fires
+    //
+    // and specifically sbx_01KZP370WDB8DGYNAQM1B875VR, the 2026-08-12
+    // reconciler deletion this whole check was built for, has ZERO user-actor
+    // delete events and is unaffected.
+    //
+    // ±5 min, not an exact timestamp: the audit buffer flushes on a 2 s timer,
+    // so the row lands seconds after the ledger row, not in the same instant.
+    // If the audit write is ever LOST the deletion reads as platform-caused and
+    // pages — the correct direction to fail for a data-loss alert.
+    ['restorableDestroyed', sql`SELECT count(*)::int AS n FROM sandbox_deletions d
+        WHERE had_backup
+          AND deleted_at > now() - make_interval(mins => 60)
+          AND (hard_deleted
+               OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))
+          AND NOT EXISTS (SELECT 1 FROM audit_events a
+                           WHERE a.resource_id = d.sandbox_id
+                             AND a.action = 'sandbox.delete'
+                             AND a.actor_type IS DISTINCT FROM 'system'
+                             AND a.created_at BETWEEN d.deleted_at - interval '5 min'
+                                                  AND d.deleted_at + interval '5 min')`],
+    // WHICH sandbox, WHICH org, and WHY — so the page carries everything needed
+    // to run the restore, instead of sending someone to psql to find out whether
+    // customer data is on a clock. For a hard delete there IS no row left to look
+    // up, so the page carries the S3 key: it is the only remaining handle on the
+    // data, and the 99 orphaned objects on prod are what "no handle" looks like.
+    ['destroyedDetail', sql`SELECT COALESCE(string_agg(
+            sandbox_id || ' (' || COALESCE(org_id, 'org?') || ', '
+              || CASE WHEN hard_deleted THEN 'HARD DELETE, backup=' || COALESCE(backup_s3_key, '-') || ', ' ELSE '' END
+              || left(COALESCE(error_message, '?'), 60) || ')', ', '
+            ORDER BY deleted_at), '')::text AS n
+        FROM sandbox_deletions d
+       WHERE had_backup
+         AND deleted_at > now() - make_interval(mins => 60)
+         AND (hard_deleted
+              OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))
+         AND NOT EXISTS (SELECT 1 FROM audit_events a
+                          WHERE a.resource_id = d.sandbox_id
+                            AND a.action = 'sandbox.delete'
+                            AND a.actor_type IS DISTINCT FROM 'system'
+                            AND a.created_at BETWEEN d.deleted_at - interval '5 min'
+                                                 AND d.deleted_at + interval '5 min')`],
+    // WHICH sandboxes are unprotected — not just how many.
+    //
+    // PROD 2026-08-16: this alert fired ten times and named nobody. It shipped a
+    // SELECT for the operator to run, and by the time anyone ran it the answer
+    // was gone: the two sandboxes it counted at 13:33:56Z (18.3 h and 17.5 h
+    // since their last off-host copy) stopped at 13:35, two minutes later. The
+    // page was CORRECT and completely unactionable, which is how a real signal
+    // gets learned as noise.
+    //
+    // It also defeats after-the-fact investigation, because the recommended
+    // query filters state='running' AS IT IS NOW. Run it late and every
+    // sandbox that has since stopped vanishes, so a true page reads as a false
+    // one — I made exactly that mistake before finding these two.
+    //
+    // The predicate below is the SAME one as the staleBackups count, verbatim.
+    // They must never disagree: a body that names 3 boxes under a headline of 2
+    // is worse than no body, and drift between a count and its explanation is
+    // its own bug class. The suite pins them together.
+    ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
+            id || ' (' || COALESCE(host_id, 'host?') || ', '
+              || round((EXTRACT(EPOCH FROM (now() - GREATEST(COALESCE(last_backup_at, created_at),
+                                                             COALESCE(started_at, created_at)))) / 3600)::numeric, 1)
+              || 'h running since ' || CASE WHEN last_backup_at IS NULL THEN 'CREATE, never backed up' ELSE 'last backup' END
+              || ')', ', '
+            ORDER BY GREATEST(COALESCE(last_backup_at, created_at), COALESCE(started_at, created_at))), '')::text AS n
+        FROM sandboxes
+       WHERE state = 'running' AND deleted_at IS NULL
+         AND backup_interval_min > 0
+         AND (metadata->>'pool') IS DISTINCT FROM 'true'
+         AND GREATEST(COALESCE(last_backup_at, created_at),
+                      COALESCE(started_at, created_at)) < now() - make_interval(mins =>
+               GREATEST(${BACKUP_STALE_MIN}::int,
+                        backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
+
+    // ── THE COMPACT-READ BOUNDARY: USAGE COUNTED BY NEITHER REPRESENTATION ──
+    //
+    // The predicates are written out here rather than imported from
+    // src/billingCutover.ts on purpose, and it is the same trade every other
+    // check in this file makes (see ramAllocRatio): importing that module pulls
+    // in the config registry and the control-plane connection pool, so this
+    // 2-minute cron would open a second pool against the same database to read
+    // three counts. The queries below are pinned against the real schema by
+    // alert-cron-queries.int.test.ts and against the real product behaviour by
+    // billingSentinel.int.test.ts, which drives THIS gather() over a fixture the
+    // sentinel also reports.
+    //
+    // THE BOUNDARY IS READ FROM THE ROW, and defensively. `value #>> '{}'`
+    // yields the bare string for the encoding performCutover writes (drizzle
+    // binds the parameter as text), but a value written through postgres.js is
+    // JSON-encoded a second time and the same extraction still carries its
+    // quotes — see boundaryLiteral in billingCutover.ts. An unstripped quote
+    // makes the ::timestamptz cast raise, which would degrade the check to 0
+    // and take the alarm down silently on exactly the fleets that have cut over.
+    //
+    // Every one of the three is DRIVEN by `b`, so on a fleet that has not cut
+    // over there is nothing to drive them: the first two cross-join to zero rows
+    // and the third's aggregates are InitPlans behind an empty scan. Verified in
+    // EXPLAIN ANALYZE — every sub-aggregate reports "never executed" — so this
+    // costs one indexed lookup on app_config, not four scans, on every fleet
+    // that never sets a boundary.
+    ['cutoverUncoveredRows', sql`
+      WITH b AS (
+        SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
+          FROM app_config WHERE key = 'billing.compact_read_from'
+      )
+      SELECT count(*)::int AS n
+        FROM billing_events be, b
+       WHERE be.event_type = 'sandbox.uptime'
+         -- Bounded by the 30-minute window, not by the age of the boundary: this
+         -- must page on a bleed that is happening NOW, and re-counting every
+         -- orphaned row since the cutover would make one bad hour alert forever.
+         AND be.ts > GREATEST(b.c, now() - interval '30 minutes')
+         AND NOT EXISTS (
+           SELECT 1 FROM billing_usage_segments g
+            WHERE g.sandbox_id = be.sandbox_id
+              AND g.bill_state = CASE WHEN be.size_class = 'storage' THEN 'storage' ELSE 'compute' END
+              -- STRICTLY before. A real settlement's segment starts strictly
+              -- below the ts its rows carry; the settlement FOLLOWING an
+              -- orphaned one starts exactly AT it, so a non-strict test would
+              -- let that later span retroactively hide the very row this exists
+              -- to find.
+              AND g.started_at < be.ts
+              AND COALESCE(g.ended_at, g.settled_through) >= be.ts)`],
+    // A segment that COUNTS (settled_through >= C) but STARTED below the
+    // boundary absorbed settlements from both sides, so the raw rows for its
+    // lower half are being counted too. settle_count > 1 is what makes this
+    // exact: ONE settlement may legitimately straddle the boundary — the
+    // interval that was open when it arrived — and the writer isolates that one.
+    ['cutoverStraddling', sql`
+      WITH b AS (
+        SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
+          FROM app_config WHERE key = 'billing.compact_read_from'
+      )
+      SELECT count(*)::int AS n
+        FROM billing_usage_segments g, b
+       WHERE g.settled_through >= b.c AND g.started_at < b.c AND g.settle_count > 1`],
+    // The writer invariants. Before the cutover a breach is caught by the
+    // pre-flight and the raw rows are still authoritative; after it, the
+    // segments ARE the record, and nothing else looks at these again.
+    ['segmentInvariantBreaches', sql`
+      WITH b AS (
+        SELECT trim(both '"' from (value #>> '{}'))::timestamptz AS c
+          FROM app_config WHERE key = 'billing.compact_read_from'
+      )
+      SELECT COALESCE((SELECT
+          (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
+             WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)
+        + (SELECT count(*) FROM billing_usage_segments
+            WHERE ended_at IS NOT NULL AND ended_at <> settled_through)
+        + (SELECT count(*) FROM billing_usage_segments
+            WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))
+        + (SELECT count(*) FROM billing_usage_segments
+            WHERE close_reason IS DISTINCT FROM 'cap'
+              AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
+                  > settle_count)
+        FROM b), 0)::int AS n`],
+    // THE ONE CHECK HERE THAT IS NOT AN INFERENCE, and the only one that can see
+    // an 'accumulators'-mode offender at all: that build writes no raw row and no
+    // segment, so the three above have nothing to count. This counts settlements
+    // the DATABASE refused — see trg_billing_refuse_unstamped_settlement.
+    //
+    // NOT driven by `b` like the others, and deliberately so: the trigger already
+    // arms itself on the boundary, so a row here can only exist above one, and
+    // making the alert depend on the boundary a second time would silence it in
+    // exactly the state a rollback creates (boundary withdrawn, offending process
+    // still live and about to be re-armed). On a fleet that never cut over the
+    // table is empty and this is one index-only scan of nothing.
+    ['writerFenceHits', sql`
+      SELECT count(*)::int AS n FROM billing_writer_fence_hits
+       WHERE refused_at > now() - interval '30 minutes'`],
+    // THE FENCE ITSELF, and only once the boundary is set -- below it an
+    // unstamped writer is legitimate, so a missing fence is not a finding and
+    // every pre-cutover fleet and dev database would page forever.
+    //
+    // Counts the ways the fence is NOT usable, so 0 is healthy like every other
+    // metric here. Migrations run as the app role, which means that role can DROP
+    // or DISABLE the trigger and a drizzle-kit push from an older checkout would
+    // drop the evidence table underneath it. The readiness gate checks this once,
+    // at activation; after that nothing did.
+    ['fenceMissing', sql`
+      SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM app_config
+                                     WHERE key = 'billing.compact_read_from'
+                                       AND btrim(btrim(coalesce(value #>> '{}', ''), '"')) <> '')
+                   THEN 0
+                   WHEN NOT EXISTS (SELECT 1 FROM pg_trigger
+                                     WHERE tgname = 'trg_billing_refuse_unstamped_settlement'
+                                       AND tgrelid = 'sandbox_billing_watermark'::regclass
+                                       AND NOT tgisinternal
+                                       AND tgenabled = 'A')
+                   THEN 1 ELSE 0 END)::int AS n`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0 };
-  const failed: (keyof Metrics)[] = [];
+  // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
+  // must degrade to "no capacity alert", never to a false critical.
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0 };
+  let diskDet = '';
+  const failed: CheckKey[] = [];
+  let detail = '', destroyed = '', staleBk = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
     const key = checks[i][0];
@@ -209,37 +1079,139 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       // rejected gather(), rejected main(), exited 1 and fired NO alert at all.
       // Count it as a failed check instead of killing the run.
       const n = (r.value as any)?.[0]?.n;
-      if (typeof n === 'number') m[key] = n;
+      // cordonedDetail is the one STRING check: it carries 'ip (reason), …' into
+      // the page body so the alert explains itself. It is kept OUT of Metrics —
+      // that type is strictly numeric and the suite guards it, which is correct:
+      // every other value must stay comparable against a threshold.
+      if (key === 'cordonedDetail') detail = typeof n === 'string' ? n : '';
+      else if (key === 'destroyedDetail') destroyed = typeof n === 'string' ? n : '';
+      else if (key === 'staleBackupDetail') staleBk = typeof n === 'string' ? n : '';
+      else if (key === 'diskTrendDetail') diskDet = typeof n === 'string' ? n : '';
+      // Returned as text so 'Infinity' survives the wire; a malformed value
+      // degrades to Infinity, i.e. no alert.
+      else if (key === 'diskDaysToValve') {
+        const parsed = typeof n === 'string' ? Number(n) : Number(n);
+        m.diskDaysToValve = Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+      }
+      else if (typeof n === 'number') m[key as keyof Metrics] = n;
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {
       failed.push(key);
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, keys: checks.map((c) => c[0]) };
 }
 
-// Pure: metrics + config → the alerts that should fire.
-export function evaluate(m: Metrics, cfg: Config): Alert[] {
+// The fleet-capacity breach streak, persisted in app_config so it survives the
+// stateless 2-min cron runs (and any future second CP). One upsert computes the
+// new streak atomically: breached → +1, recovered → 0. On a state failure we
+// return the tick threshold (fail toward alerting): a broken state row must
+// degrade to the pre-persistence behavior, never to silence.
+export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg: Config): Promise<number> {
+  try {
+    const rows = await sql`INSERT INTO app_config (key, value, updated_by)
+      VALUES ('alert.fleet_breach_streak', jsonb_build_object('streak', ${breached ? 1 : 0}::int), 'alert-cron')
+      ON CONFLICT (key) DO UPDATE
+        SET value = jsonb_build_object('streak',
+              CASE WHEN ${breached} THEN COALESCE((app_config.value->>'streak')::int, 0) + 1 ELSE 0 END),
+            updated_at = now(), updated_by = 'alert-cron'
+      RETURNING (value->>'streak')::int AS n`;
+    const n = (rows as any)?.[0]?.n;
+    return typeof n === 'number' ? n : cfg.fleetBreachTicks;
+  } catch (e) {
+    console.error('[alert-cron] fleet streak state failed:', (e as any)?.message ?? e);
+    return cfg.fleetBreachTicks;
+  }
+}
+
+// Pure: metrics + config → the alerts that should fire. fleetStreak = how many
+// consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
+// defaults to "long enough" so callers without state keep threshold semantics.
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
       message: `${m.stuckProvisioning} sandbox(es) stuck in provisioning >${cfg.stuckProvisioningMin}m (host-agent not completing spawns?)` });
-  if (m.silentHosts > 0)
+  // EVERY ready host silent at once is not a fleet outage — it is us.
+  //
+  // 2026-08-07 21:15: all 3 hosts read as silent for exactly ONE tick and were
+  // back at 0 on the next, 2 minutes later. Their agents never stopped: every
+  // heartbeat was 3-4s old and 46 VMs were running throughout. What actually
+  // happened was a PostgresError ("canceling statement due to statement
+  // timeout") six minutes earlier — the shared component stalled, every
+  // last_heartbeat aged at once, and the page said "host down or not polling"
+  // about three healthy machines.
+  //
+  // Independent machines do not fail simultaneously. When the silent count IS
+  // the whole fleet, the evidence points at the control plane or its database,
+  // and the page must say so — sending someone to check three hosts that are
+  // fine is worse than not paging at all.
+  if (m.silentHosts > 0 && m.readyHosts > 1 && m.silentHosts >= m.readyHosts)
+    alerts.push({ key: 'cp_cannot_see_fleet', severity: 'critical', count: m.silentHosts,
+      message: `ALL ${m.readyHosts} ready host(s) went silent at once — that is a control-plane or database problem, not ${m.readyHosts} simultaneous host failures. Check the CP's DB connectivity first (statement timeouts, pooler saturation: SELECT count(*) FROM pg_stat_activity vs max_connections), THEN the hosts` });
+  else if (m.silentHosts > 0)
     alerts.push({ key: 'host_silent', severity: 'critical', count: m.silentHosts,
       message: `${m.silentHosts} ready host(s) silent >${cfg.hostSilentMin}m (no heartbeat — host down or not polling)` });
+  // The CP stopped writing its own heartbeat. 180s = three missed 60s samples,
+  // so one slow tick or a blue-green swap never trips it, but a genuine freeze
+  // pages in ~3 minutes instead of the THIRTEEN it took a customer to notice on
+  // 2026-08-08.
+  if (m.cpSamplerStaleSec >= 180)
+    alerts.push({ key: 'cp_sampler_stale', severity: 'critical', count: Math.round(m.cpSamplerStaleSec),
+      message: `the control plane has not written a status sample for ${Math.round(m.cpSamplerStaleSec)}s — the CP process itself is wedged or dead, NOT the fleet. Hosts will look healthy because they are. Check the CP: pool saturation ([pool:req]/[pool:ctl] SATURATED), memory pressure ([mem] rss= on the CP journal), then systemctl status platinum-control-plane@*` });
   if (m.queueBacklog > 0)
     alerts.push({ key: 'queue_backlog', severity: 'warning', count: m.queueBacklog,
       message: `${m.queueBacklog} command(s) pending >${cfg.queueBacklogMin}m unpicked (queue backing up)` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
+  // 34, not 16, and not a percentage.
+  //
+  // The old 16 was correct for a POOLED connection: behind the transaction
+  // pooler our 8+8 client connections multiplexed onto ~5 server backends, so
+  // steady state was 5 and ~12 was a blue-green swap. 16 meant a colour had
+  // leaked its pools — the failure that exhausted the server on 2026-08-04 and
+  // put the fleet on the read-only replica.
+  //
+  // 2026-08-12 changed the premise. Prod now connects DIRECT (:5432) instead of
+  // through PlanetScale's pooler, because that pooler was routing a majority of
+  // write transactions to a read-only backend and cost us 2,000 SQLSTATE 25006
+  // errors. With a direct connection every client connection IS a backend, so
+  // the same healthy 8+8 pool now shows as 16 — and the old threshold fired on
+  // the new steady state within two hours.
+  //
+  // Measured after the switch: 16 ours / 28 total / 100 max, with ZERO idle
+  // connections older than 5 minutes — a leak strands old idle backends, and
+  // there were none. 34 keeps the original intent (one leaked colour's worth of
+  // headroom above the real steady state: 16 healthy, ~32 during a blue-green
+  // swap) while still firing long before the server is exhausted at 100.
+  //
+  // Deliberately NOT a percentage of max_connections: that version paged
+  // continuously because the provider holds connections at rest, making the
+  // healthy baseline ~84%. An alert that fires on the steady state is the noise
+  // that trains people to ignore the channel — which is exactly what the stale
+  // 16 became the moment the architecture moved beneath it.
+  if (m.ourDbConns >= 34)
+    alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
+      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~16, ~32 mid-deploy). `
+        + `A colour that leaked its pools exhausts the server, and exhaustion is silent: PgBouncer loses its `
+        + `auth connection and serves the READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while `
+        + `pg_is_in_recovery() still says primary and /health stays green. `
+        + `Check pg_stat_activity by application_name for a platinum-cp-<pid> whose process is gone.` });
   if (m.fullHosts > 0)
     alerts.push({ key: 'host_disk', severity: 'warning', count: m.fullHosts,
-      message: `${m.fullHosts} ready host(s) at >=${cfg.diskFullPct}% disk allocation` });
+      message: `${m.fullHosts} ready host(s) at >=${cfg.diskFullPct}% disk USED (real filesystem usage, not allocation)` });
   // Thresholds hardcoded (not knobs): a single host with ≥8 error events in 5m is
   // a meltdown, and ANY cordoned/disk-critical host warrants eyes. These are the
   // two that would have paged within ~1 min on 2026-07-21 instead of 90 min late.
+  // >3 cleanly separates a crash from noise: prod's two real host resets
+  // orphaned 13 and 10 VMs in one minute, while the only benign event in 7 days
+  // was a single stray. Deliberately independent of heartbeat state — that is
+  // the whole point, since the heartbeat gap is too brief to sample reliably.
+  if (m.hostVmLoss > 3)
+    alerts.push({ key: 'host_vm_loss', severity: 'critical', count: m.hostVmLoss,
+      message: `a single host lost ${m.hostVmLoss} running sandboxes in one minute (phantom_reaped burst — host hard-reset/crash; survivors rolled back to their last backup)` });
   if (m.hostErrorSpike >= 8)
     alerts.push({ key: 'host_error_spike', severity: 'critical', count: m.hostErrorSpike,
       message: `a single host emitted ${m.hostErrorSpike} error events in 5m (host melting down — e.g. an archive/backup storm; check host_events)` });
@@ -248,11 +1220,149 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
       message: `one error class repeated ${m.recurringFailure}× in the last hour fleet-wide — a slow bleed the 5m spike check cannot see; run: SELECT left(message,60), count(*) FROM host_events WHERE severity='error' AND ts > now() - interval '1 hour' GROUP BY 1 ORDER BY 2 DESC LIMIT 5` });
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
-      message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });
-  // CRITICAL at >0, and the threshold is deliberately 1: unlike the host metrics,
-  // this counts requests a CUSTOMER was refused. One is already a bad session, and
-  // on 2026-07-27 the total was exactly two — a threshold of 5 would have stayed
-  // silent through the very incident this check exists for.
+      message: `${m.cordonedOrDiskCrit} host(s) cordoned — not taking new work: ${cordonedDetail || 'reason unavailable'}`
+        + ` (a cordon self-heals for slow_boot/disk_pressure/edge_down; host_reset and probation need an operator)` });
+  if (m.diskCritical > 0)
+    alerts.push({ key: 'host_disk_critical', severity: 'critical', count: m.diskCritical,
+      message: `${m.diskCritical} host(s) above 92% disk — placement refused and builds will ENOSPC` });
+  // INVERTED metric (smaller = worse). A failed query leaves it at the Infinity
+  // default rather than 0, so a broken check can never fire a false critical.
+  // count is the DEFICIT (how far below the warn line), not the slot count.
+  // The gate compares counts to decide whether a repeat is worse, and this is
+  // the one INVERTED metric — pushing the raw slot number made recovery look
+  // like deterioration (3 slots → 8 re-paged) and deterioration look like
+  // recovery. The human-readable message still carries the real slot number;
+  // only the machine-comparable field is normalised. Note this is also emitted
+  // as the Better Stack `count` extra and the webhook field.
+  const fleetDeficit = Math.max(0, cfg.fleetSlotsWarn - m.fleetSlots);
+  if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsCrit && fleetStreak >= cfg.fleetBreachTicks)
+    alerts.push({ key: 'fleet_capacity_low', severity: 'critical', count: fleetDeficit,
+      message: `fleet can place only ${m.fleetSlots} more ${cfg.ramTightFreeMb} MiB sandbox(es) (ready+uncordoned hosts, ${cfg.ramAllocRatio} RAM reserve) — the next burst gets refused; add a host NOW (infra/host-install.sh)` });
+  else if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsWarn && fleetStreak >= cfg.fleetBreachTicks)
+    alerts.push({ key: 'fleet_capacity_low', severity: 'warning', count: fleetDeficit,
+      message: `fleet placement headroom is down to ${m.fleetSlots} × ${cfg.ramTightFreeMb} MiB sandboxes (warn <${cfg.fleetSlotsWarn}) — capacity is thinning; plan a host add before the next burst` });
+  // DISK EQUILIBRIUM. Every other disk check is a level; this is the slope.
+  // On 2026-08-17 the fleet sat at 63/62/52% — every level check green — while
+  // filling at a measured ~1.3 TiB/day, which was 4 days of headroom. Nobody was
+  // told until a human asked. A capacity problem you learn about at 92% is a
+  // capacity problem you learn about too late.
+  //
+  // WARNING, not critical, and deliberately: nothing is broken yet and there is
+  // by construction more than a week to act. Making it critical would put a
+  // page with no immediate action next to the ones that mean data is at risk.
+  //
+  // `> 0` is load-bearing, not defensive noise. An all-zero Metrics object is
+  // this file's own sentinel for "NOTHING was measured" — the db_unreachable
+  // alert says exactly that — so a check whose zero value means "no days left"
+  // would page catastrophically on the one run that measured nothing at all.
+  // The query never emits 0 either (see worst_headroom above), so 0 here can
+  // only be the sentinel.
+  if (Number.isFinite(m.diskDaysToValve) && m.diskDaysToValve > 0 && m.diskDaysToValve < DISK_DAYS_WARN)
+    alerts.push({ key: 'disk_equilibrium', severity: 'warning', count: Math.floor(m.diskDaysToValve),
+      message: `host disk reaches the 85% reclaim valve in ~${m.diskDaysToValve.toFixed(1)} days at the growth `
+        + `measured over the last ${DISK_ANCHOR_MIN_H}h+ — this is the SLOPE, not a level; every level check is still green. `
+        + `${diskTrendDetail || 'per-host detail unavailable'}. `
+        + `Reclaim (cas-gc sweep, orphaned warm replicas) or add a host before the valve starts evicting.` });
+  if (m.failedBuilds >= cfg.buildFailThreshold)
+    alerts.push({ key: 'build_failed', severity: 'critical', count: m.failedBuilds,
+      message: `${m.failedBuilds} template build(s) FAILED in the last ${cfg.buildWindowMin}m — check templates.build_logs for the reason` });
+  // ONE is enough. This counts running sandboxes whose only copy is the local
+  // disk of one machine, and the fleet loses a host to a hard reset every 7-10
+  // days — so the count is how many customers lose their work when it happens
+  // next. Everything else on this page is recoverable; this one is not.
+  if (m.staleBackups > 0)
+    alerts.push({ key: 'backup_stale', severity: 'critical', count: m.staleBackups,
+      // The wording tracks the clock. It used to say "no off-host backup newer
+      // than 6h", which was true of a box that had been stopped for 11 of those
+      // hours and running for 112 seconds — the 2026-08-17 12:02:02Z page. What
+      // the alert can actually claim is UNPROTECTED RUNNING TIME, so it says
+      // that. Rewording changes the Better Stack fingerprint and re-pages once;
+      // worth it, because the old sentence described something the query no
+      // longer measures.
+      message: `${m.staleBackups} RUNNING sandbox(es) have been running more than ${BACKUP_STALE_MIN / 60}h `
+        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) since their last off-host copy — that much work is lost if the host is. `
+        + `Normal per-host lag is ~1.9h, so this is not the backup deficit. `
+        // NAMED, not a query to run later. The ten firings on 2026-08-16 each
+        // shipped a SELECT instead of an answer, and the answer expires: the two
+        // real sandboxes behind the 13:33:56Z page had stopped by 13:35. Worse,
+        // that SELECT filters state='running' AS IT IS NOW, so running it late
+        // returns nothing and a TRUE page reads as a false one.
+        + `Unprotected now: ${staleBackupDetail || 'detail unavailable'}.`
+        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.` });
+  // ONE is the threshold, and it is not a judgement call: this counts sandboxes
+  // whose data the platform destroyed while a restore would have worked. Six in
+  // the twelve days the ledger has existed, none in the last 24 hours — this is
+  // not a noisy signal that needs smoothing, and a "2 or more" version of it
+  // would have stayed silent for the 2026-08-12 incident, which was one.
+  //
+  // The message states exactly what was measured and nothing wider: the count,
+  // which sandbox and org, the recorded cause, that a COMPLETED backup existed
+  // at the moment of deletion, the command that undoes it, and the deadline
+  // after which it cannot be undone. An operator should never have to open psql
+  // to find out whether this page is urgent.
+  if (m.restorableDestroyed > 0)
+    alerts.push({ key: 'restorable_destroyed', severity: 'critical', count: m.restorableDestroyed,
+      message: `${m.restorableDestroyed} sandbox(es) DESTROYED BY THE PLATFORM in the last 60m while a COMPLETED backup existed`
+        + ` — recoverable customer data we deleted, not a user delete: ${destroyedDetail || 'detail unavailable'}.`
+        + ` Restore each NOW with POST /v1/sandboxes/:id/restore-from-backup.`
+        + ` RECOVERY IS TIME-LIMITED: the reconciler purge reaps the S3 objects 90 days after the tombstone, and then it is permanent.` });
+  // ── the compact-read boundary ────────────────────────────────────────────
+  //
+  // ONE IS THE THRESHOLD on all three, and none of them is a judgement call.
+  // Each counts usage that is already being billed wrongly: not a resource
+  // running low, not a retry that might succeed, but money moved against a
+  // number no reader can reproduce. There is no benign version of any of them
+  // — the writer's parity with the raw rows is exact by construction while both
+  // are written — so smoothing them would only delay a wrong invoice.
+  //
+  // Zero unless a boundary is set, so a fleet that has not cut over cannot
+  // produce any of these, and the re-notify gate already stops a standing
+  // condition paging every two minutes.
+  if (m.cutoverUncoveredRows > 0)
+    alerts.push({ key: 'billing_uncovered_usage', severity: 'critical', count: m.cutoverUncoveredRows,
+      message: `${m.cutoverUncoveredRows} metered uptime row(s) in the last 30m sit ABOVE the compact-read boundary with no segment covering them`
+        + ` — a control plane WITHOUT the segment writer is still settling. Above the boundary nothing reads raw rows and there is no segment to read instead,`
+        + ` so this usage is counted by NEITHER representation while the wallet is still debited for it: invoices and spend limits are silently short.`
+        + ` The cutover pre-flight cannot prevent this (fleet readiness is evidence, not proof — an OLD control plane that was idle during the check passes it).`
+        + ` Find the process: SELECT sandbox_id, max(ts) FROM billing_events WHERE event_type='sandbox.uptime' AND ts > now() - interval '30 minutes' GROUP BY 1 ORDER BY 2 DESC;`
+        + ` then drain it. The rows are append-only, so nothing is lost — but nothing counts them until the gap is repaired either.` });
+  if (m.cutoverStraddling > 0)
+    alerts.push({ key: 'billing_boundary_straddle', severity: 'critical', count: m.cutoverStraddling,
+      message: `${m.cutoverStraddling} usage segment(s) span the compact-read boundary and absorbed more than one settlement`
+        + ` — the seconds below the boundary are counted as raw rows AND inside the segment, so those customers are billed TWICE for them, in every report from now on.`
+        + ` Zero is the only acceptable value (GET /internal/admin/billing/cutover/verify).` });
+  if (m.segmentInvariantBreaches > 0)
+    alerts.push({ key: 'billing_segment_invariant', severity: 'critical', count: m.segmentInvariantBreaches,
+      message: `${m.segmentInvariantBreaches} usage segment(s) breach a writer invariant every reader's apportionment rests on`
+        + ` (more than one open segment for a resource, a close misaligned with its own settled_through, more seconds billed than the segment spans, or wall-clock lost without a cap).`
+        + ` Past the cutover the segments ARE the usage record, so this is not a reporting artefact — it is the number the invoice is built from.`
+        + ` GET /internal/admin/billing/reconcile names the rows.` });
+  // Same threshold of one, and for a stronger reason than the three above: this
+  // is not a count of wrong numbers, it is a count of times the DATABASE had to
+  // stop a control plane from taking money for usage it could not record. The
+  // money itself is safe — a refused settlement writes nothing and leaves the
+  // watermark open, so the next compatible settlement bills the interval in full
+  // — which is exactly why this must page: nothing else will ever notice, and the
+  // offending process keeps metering into a void until somebody drains it.
+  if (m.writerFenceHits > 0)
+    alerts.push({ key: 'billing_writer_fenced', severity: 'critical', count: m.writerFenceHits,
+      message: `${m.writerFenceHits} settlement(s) in the last 30m were REFUSED by the database billing fence`
+        + ` — a control plane that advances the billing watermark WITHOUT writing a segment is live and settling above the compact-read boundary.`
+        + ` In 'accumulators' mode that process would debit wallets while recording the interval neither as a raw row nor as a segment, which no other check can see:`
+        + ` it leaves nothing behind to be found. The intervals are retained (the watermark stays open and the next compatible settlement bills them in full), so this is not lost revenue — it is an incompatible build that must be drained.`
+        + ` Name it: SELECT application, client_addr, backend_pid, count(*), max(refused_at) FROM billing_writer_fence_hits WHERE refused_at > now() - interval '30 minutes' GROUP BY 1,2,3 ORDER BY 4 DESC;` });
+  // NOT A COUNT OF ANYTHING GOING WRONG -- a count of the thing that would tell
+  // us. Above the boundary the fence is the only check that can see an
+  // 'accumulators'-mode offender, because that offender leaves nothing behind for
+  // the other checks to find. So its absence is silent by construction:
+  // billing_writer_fenced stays at zero precisely because nothing is refusing.
+  if (m.fenceMissing > 0)
+    alerts.push({ key: 'billing_fence_missing', severity: 'critical', count: m.fenceMissing,
+      message: `the database billing writer fence is MISSING, DISABLED or not ENABLE ALWAYS while the compact-read boundary is set`
+        + ` — the one check that can see a control plane advancing the billing watermark without writing a segment is not there.`
+        + ` billing_writer_fenced will read zero for as long as this lasts, because a fence that does not exist refuses nothing.`
+        + ` Restore it: bun run db:migrate (migrations 0082-0085), then verify:`
+        + ` SELECT tgname, tgenabled FROM pg_trigger WHERE tgname = 'trg_billing_refuse_unstamped_settlement'; -- expect tgenabled = 'A'` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
@@ -307,6 +1417,206 @@ export interface RunDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** Stamp cordonAlertedAt on every ready+cordoned host that has not been
+ *  announced yet, so the cordon page fires ONCE per episode instead of every
+ *  ~2 minutes until a person acts.
+ *
+ *  Called only AFTER delivery succeeds: if Better Stack or the webhook rejects
+ *  the post, nothing is stamped and the next run tries again. Silence must
+ *  never be bought by a failed delivery.
+ *
+ *  Never throws — a marker that fails to write costs a duplicate page, which is
+ *  strictly better than an exception killing the run after the alert was sent.
+ */
+export async function markCordonsAnnounced(sql: postgres.Sql, at: Date): Promise<number> {
+  try {
+    const rows = await sql`
+      UPDATE hosts
+         SET metadata = COALESCE(metadata, '{}'::jsonb)
+                        || jsonb_build_object('cordonAlertedAt', ${at.toISOString()}::text)
+       WHERE state = 'ready'
+         AND (metadata->>'cordoned') = 'true'
+         AND (metadata->>'cordonAlertedAt') IS NULL
+       RETURNING id`;
+    return rows.length;
+  } catch (e) {
+    console.error('[alert-cron] could not stamp cordonAlertedAt (will re-page):', (e as Error)?.message ?? e);
+    return 0;
+  }
+}
+
+/** Stamp only when a cordon page actually went out. */
+async function announceCordons(sql: postgres.Sql, alerts: Alert[], deps: RunDeps): Promise<void> {
+  if (!alerts.some((a) => a.key === 'host_cordoned')) return;
+  const at = (deps.now ?? (() => new Date()))();
+  const n = await markCordonsAnnounced(sql, at);
+  if (n > 0) console.log(`[alert-cron] cordon announced for ${n} host(s) — will not re-page until the cordon lifts`);
+}
+
+/** Same rule for build failures: announce the batch once, not every tick for
+ *  the whole window. */
+async function announceBuildFailures(sql: postgres.Sql, alerts: Alert[], cfg: Config): Promise<void> {
+  if (!alerts.some((a) => a.key === 'build_failed')) return;
+  if (await markBuildFailuresAnnounced(sql, cfg.buildWindowMin)) {
+    console.log('[alert-cron] build failures announced — the same failures will not re-page');
+  }
+}
+
+/** Advance the build-failure watermark to the newest failure inside the alert
+ *  window, so the SAME failures are never paged twice.
+ *
+ *  Called only AFTER delivery succeeds. Deliberately set from the data
+ *  (max(created_at) of failures in-window) rather than now(): a build that
+ *  fails between the count and this update is still newer than the watermark
+ *  and pages on the next tick, so nothing can slip through the gap.
+ *
+ *  Never throws — a watermark that fails to advance costs a duplicate page,
+ *  which is strictly better than an exception after the alert was sent.
+ */
+export async function markBuildFailuresAnnounced(sql: postgres.Sql, windowMin: number): Promise<boolean> {
+  try {
+    const rows = await sql`
+      INSERT INTO app_config (key, value, updated_by)
+      SELECT 'alert.build_failed_watermark', jsonb_build_object('ts', max(created_at)), 'alert-cron'
+        FROM templates
+       WHERE state = 'failed'
+         AND created_at > now() - (${windowMin}::int * interval '1 minute')
+      HAVING max(created_at) IS NOT NULL
+      ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'
+      RETURNING 1 AS n`;
+    return rows.length > 0;
+  } catch (e) {
+    console.error('[alert-cron] could not advance the build watermark (will re-page):', (e as Error)?.message ?? e);
+    return false;
+  }
+}
+
+/** Roll the disk anchor forward once it has been used for a rate.
+ *
+ *  The anchor is one fixed-size app_config row, not a samples table: a disk
+ *  time series does not exist anywhere (host_events holds discrete events), and
+ *  a growing samples table would become its own retention incident — which is
+ *  exactly how billing_events reached 999 MB.
+ *
+ *  Written unconditionally when absent, and re-anchored only once it is older
+ *  than DISK_ANCHOR_MIN_H, so the measured rate is always a 6h+ trailing
+ *  average rather than one backup landing. Never throws: a stale anchor costs a
+ *  slightly older slope, which is strictly better than an exception in the
+ *  alerting path.
+ */
+export async function rollDiskAnchor(sql: postgres.Sql): Promise<boolean> {
+  try {
+    const rows = await sql`
+      INSERT INTO app_config (key, value, updated_by)
+      SELECT 'alert.disk_anchor',
+             jsonb_build_object('ts', now(), 'used',
+               SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
+                   - (metadata->'diskUsage'->>'fsAvailBytes')::numeric)),
+             'alert-cron'
+        FROM hosts
+       WHERE state = 'ready'
+         AND metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
+         AND (metadata->'diskUsage'->>'fsTotalBytes')::numeric > 0
+      HAVING SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric) > 0
+      ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'
+      WHERE (app_config.value->>'ts')::timestamptz
+              < now() - (${DISK_ANCHOR_MIN_H}::int * interval '1 hour')
+      RETURNING 1 AS n`;
+    return rows.length > 0;
+  } catch (e) {
+    console.error('[alert-cron] could not roll the disk anchor (slope will use the older sample):',
+      (e as Error)?.message ?? e);
+    return false;
+  }
+}
+
+/** The re-notify gate. EVERY alert passes through here before delivery.
+ *
+ *  The per-check watermarks (cordonAlertedAt, the build-failure watermark) stop
+ *  a stale condition being COUNTED. This is the backstop that stops any alert —
+ *  including checks added years from now, by someone who never read this file —
+ *  from paging the same thing over and over. Two independent layers, because a
+ *  new check will inevitably forget the first.
+ *
+ *  An alert is delivered when it is genuinely new information:
+ *    - its key is not currently firing (first sighting of this episode), or
+ *    - it got WORSE (count increased — 3 failed builds becoming 40 matters), or
+ *    - REMIND_AFTER_MS has passed, so a problem nobody fixed still nags, at
+ *      roughly hourly rather than every 2 minutes.
+ *
+ *  When a key stops firing its record is dropped, so the next occurrence pages
+ *  immediately — a resolved-then-recurring problem is always news.
+ *
+ *  Fails OPEN: any error here delivers everything. Alerting must never go quiet
+ *  because its own bookkeeping broke.
+ */
+const REMIND_AFTER_MS = 60 * 60_000;
+
+const SEVERITY_RANK: Record<string, number> = { warning: 1, critical: 2 };
+
+export function decideDeliveries(
+  alerts: Alert[],
+  prev: Record<string, { at: number; count: number; severity?: string }>,
+  nowMs: number,
+): { send: Alert[]; next: Record<string, { at: number; count: number; severity?: string }> } {
+  const send: Alert[] = [];
+  const next: Record<string, { at: number; count: number; severity?: string }> = {};
+  for (const a of alerts) {
+    const p = prev[a.key];
+    const worse = p !== undefined && a.count > p.count;
+    // ESCALATION, independent of count. Without this the gate silences the one
+    // moment that matters most, because a key can get WORSE while its count
+    // goes DOWN. fleet_capacity_low is exactly that: the metric is inverted and
+    // fleetSlotsCrit(4) < fleetSlotsWarn(12), so EVERY warning→critical
+    // transition carries a strictly lower count. Traced through the real
+    // evaluate(): 11,10,9,8,6,3,2 slots delivered ONE warning at 9 — then 3, 1
+    // and 0 slots were all held for the full hour. The check exists to warn
+    // BEFORE customers are refused; holding the critical hands that job to
+    // user_denied, which only fires after they already have been.
+    //
+    // Counts are normalised below so "worse" means worse, but this stays as the
+    // backstop: any future inverted or non-monotonic metric is covered without
+    // its author having to know this rule exists.
+    const escalated = p !== undefined
+      && (SEVERITY_RANK[a.severity] ?? 0) > (SEVERITY_RANK[p.severity ?? ''] ?? 0);
+    const stale = p !== undefined && nowMs - p.at >= REMIND_AFTER_MS;
+    if (p === undefined || worse || escalated || stale) {
+      send.push(a);
+      next[a.key] = { at: nowMs, count: a.count, severity: a.severity };
+    } else {
+      // Still true, still known. Keep the ORIGINAL announcement time so the
+      // hourly reminder is measured from when we first said it, not from the
+      // last tick — otherwise the reminder never arrives. Carry the severity
+      // forward too, so a de-escalation cannot be replayed as an escalation.
+      next[a.key] = { ...p, severity: p.severity ?? a.severity };
+    }
+  }
+  return { send, next };
+}
+
+async function loadDeliveryState(sql: postgres.Sql): Promise<Record<string, { at: number; count: number }>> {
+  try {
+    const rows = await sql`SELECT value FROM app_config WHERE key = 'alert.last_delivered'`;
+    const v = (rows as any)?.[0]?.value;
+    return v && typeof v === 'object' ? v : {};
+  } catch (e) {
+    console.error('[alert-cron] delivery state unreadable — delivering everything:', (e as Error)?.message ?? e);
+    return {};
+  }
+}
+
+async function saveDeliveryState(sql: postgres.Sql, state: Record<string, { at: number; count: number }>): Promise<void> {
+  try {
+    await sql`INSERT INTO app_config (key, value, updated_by)
+      VALUES ('alert.last_delivered', ${sql.json(state as any)}, 'alert-cron')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
+  } catch (e) {
+    console.error('[alert-cron] could not persist delivery state (may re-page):', (e as Error)?.message ?? e);
+  }
+}
+
 export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promise<Alert[]> {
   let alerts: Alert[];
   const probe = () => (deps.sleep ? probeDbWithRetry(sql, 3, 2000, deps.sleep) : probeDbWithRetry(sql));
@@ -320,7 +1630,15 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
-    const { metrics, failed, total } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail } = await gather(sql, cfg);
+    // Unconditional, and BEFORE any early return: the anchor has to be written
+    // on the very first tick or no slope is ever computable, and it must keep
+    // rolling on ticks that raise nothing — which is most of them. Placing it
+    // behind an alert (the way the cordon/build watermarks sit) would mean the
+    // disk trend is only measurable once it is already firing.
+    if (await rollDiskAnchor(sql)) {
+      console.log(`[alert-cron] disk anchor re-based (slope is measured over >=${DISK_ANCHOR_MIN_H}h)`);
+    }
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
     if (failed.length > 0 && !(await probe())) {
       // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
@@ -328,10 +1646,30 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       // "all 7 failed" test would misclassify this as a partial degrade.
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
-      alerts = evaluate(metrics, cfg);
+      const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail);
     }
   }
   if (alerts.length === 0) return alerts;
+
+  // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
+  // unreachable the state cannot be read or written anyway, and that alert must
+  // never be suppressed by bookkeeping that depends on the thing that is down.
+  const nowMs = (deps.now ?? (() => new Date()))().getTime();
+  const bypass = alerts.filter((a) => a.key === 'db_unreachable');
+  if (bypass.length === 0) {
+    const prev = await loadDeliveryState(sql);
+    const { send, next } = decideDeliveries(alerts, prev, nowMs);
+    await saveDeliveryState(sql, next);
+    const held = alerts.length - send.length;
+    if (held > 0) {
+      console.log(`[alert-cron] ${held} alert(s) already announced and unchanged — not re-paging `
+        + `(${alerts.filter((a) => !send.includes(a)).map((a) => a.key).join(', ')})`);
+    }
+    if (send.length === 0) return [];
+    alerts = send;
+  }
+
   const payload = formatPayload(
     alerts,
     (deps.host ?? (() => os.hostname()))(),
@@ -347,6 +1685,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     // alert 404'd and, before #254, was destroyed by the throw.)
     if (deps.raise && await deps.raise(alerts)) {
       console.log(`[alert-cron] raised ${alerts.length} alert(s) in Better Stack`);
+      await announceCordons(sql, alerts, deps);
+      await announceBuildFailures(sql, alerts, cfg);
     } else {
       console.warn('[alert-cron] no webhook AND no PT_SENTRY_DSN — alerts are journal-only');
     }
@@ -364,6 +1704,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   try {
     await deps.post(cfg.webhookUrl, payload);
     console.log(`[alert-cron] delivered ${alerts.length} alert(s) (${payload.severity})`);
+    await announceCordons(sql, alerts, deps);
+    await announceBuildFailures(sql, alerts, cfg);
   } catch (e) {
     // Loud, and distinguishable from "no alerts": an operator grepping for
     // UNDELIVERED sees both the failure and the payload above it. Rethrow so

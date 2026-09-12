@@ -38,6 +38,24 @@ jobs:
         working-directory: apps/edge
         run: bun install && bunx tsc --noEmit
 
+  sdk-py-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      # pyproject.toml claims both modules are `mypy --strict` clean. Nothing
+      # enforced that, so the claim had already gone stale once: a `list[...]`
+      # annotation in a class body that defines its own `list()` resolves to the
+      # method and errors, and the runtime suite cannot see it (postponed
+      # annotation evaluation means the bad annotation never runs).
+      - name: mypy --strict (packages/sdk-py)
+        working-directory: packages/sdk-py
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[test]' mypy
+          python -m mypy platinum/__init__.py platinum/aio.py
+
   web:
     runs-on: ubuntu-latest
     steps:
@@ -189,13 +207,27 @@ jobs:
           bun run db:migrate
           PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
           CP_PID=$!
-          for i in $(seq 1 60); do
-            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:3112/health || true)" = 200 ] && break
+          cleanup() {
+            status=$?
+            kill "$CP_PID" 2>/dev/null || true
+            wait "$CP_PID" 2>/dev/null || true
+            if [ "$status" -ne 0 ]; then
+              cat "$RUNNER_TEMP/route-cov-boot.log"
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          ready=0
+          for i in $(seq 1 120); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:3112/health || true)" = 200 ]; then
+              ready=1
+              break
+            fi
             kill -0 "$CP_PID" 2>/dev/null || { echo "CP exited before ready"; cat "$RUNNER_TEMP/route-cov-boot.log"; exit 1; }
             sleep 1
           done
+          [ "$ready" = 1 ] || { echo "CP did not become healthy within 120 seconds"; exit 1; }
           curl -sf localhost:3112/openapi.json -o openapi.json
-          kill "$CP_PID" 2>/dev/null || true
       - name: route coverage (apps/api)
         working-directory: apps/api
         run: bun scripts/route-coverage.ts --out route-coverage.json

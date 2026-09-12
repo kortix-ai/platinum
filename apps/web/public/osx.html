@@ -1,0 +1,843 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<meta http-equiv="Content-Script-Type" content="text/javascript">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Platinum // demo</title>
+<!--
+  /osx - Platinum demo
+  ===================
+  Full-screen software-rendered animations. One file. No framework, no build
+  step, no image, no network request of any kind.
+
+  Written to run in Firefox 1.5 (2005) and everything after it. The rules:
+    * ES3 only. var, function. No let/const, no arrows, no template strings,
+      no JSON, no Array extras, no trailing commas in literals.
+    * Feature detection, never UA sniffing.
+    * No flexbox, no grid, no rgba(), no CSS gradients, no transforms.
+    * Two render tiers, chosen at runtime:
+        canvas + getImageData  -> 192x108 per-pixel framebuffer, stretched
+        neither of those       -> 48x27 grid of divs, background-color
+      No JavaScript at all falls through to the <noscript> block.
+-->
+<style type="text/css">
+html, body {
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: #07090c; color: #c9d2dc;
+  font-family: "JetBrains Mono", Monaco, "Courier New", monospace;
+  font-size: 11px;
+}
+/* The framebuffer is 192x108 and CSS stretches it over the whole viewport,
+   which is how you get a full-screen effect out of 20k pixels of work. */
+#scr {
+  position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+  display: block; background: #07090c;
+  image-rendering: -moz-crisp-edges; image-rendering: pixelated;
+}
+#chunky { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: none; }
+#chunky div { position: absolute; font-size: 0; overflow: hidden; }
+
+/* hairline frame, sharp corners: the Platinum house style */
+#frame {
+  position: absolute; left: 18px; top: 18px; right: 18px; bottom: 18px;
+  border: 1px solid #46505c; z-index: 20;
+}
+.tick { position: absolute; width: 9px; height: 9px; z-index: 21; }
+
+/* Flat dark panels, sharp corners, one hairline each. The effect behind them
+   swings from black to near-white, so the chrome carries its own ground
+   rather than hoping for contrast. */
+.pan { background: #07090c; border: 1px solid #46505c; padding: 13px 16px; }
+
+#hud { position: absolute; left: 40px; top: 40px; z-index: 30; }
+#mark {
+  font-size: 19px; font-weight: bold; letter-spacing: 0.22em;
+  color: #eef3f8; margin: 0 0 7px 0;
+}
+#tag { color: #aab6c4; letter-spacing: 0.05em; margin: 0; line-height: 16px; }
+#tag b { color: #eef3f8; font-weight: normal; }
+
+#panel { position: absolute; left: 40px; bottom: 40px; z-index: 30; }
+#bar { margin: 0 0 10px 0; }
+.b {
+  /* Firefox 2 has no inline-block; -moz-inline-box is the 2005 spelling and
+     newer engines take the standard value on the line after it. */
+  display: -moz-inline-box; display: inline-block;
+  padding: 5px 9px; margin: 0 5px 5px 0;
+  border: 1px solid #46505c; color: #93a1b1; cursor: default;
+  letter-spacing: 0.10em; background: #0b0f14;
+}
+.b i { font-style: normal; color: #5c6875; margin-right: 6px; }
+.b.on { border-color: #a78bfa; color: #eef3f8; background: #14121d; }
+.b.on i { color: #a78bfa; }
+.b.hot { border-color: #7d8794; color: #dfe6ee; }
+
+#meta { color: #7d8794; letter-spacing: 0.08em; }
+#meta b { color: #eef3f8; font-weight: normal; }
+
+#out {
+  position: absolute; right: 40px; top: 40px; z-index: 30; text-align: right;
+  color: #7d8794; letter-spacing: 0.08em; line-height: 17px;
+}
+#out a { color: #c9d2dc; text-decoration: none; border-bottom: 1px solid #46505c; }
+#out a:hover { color: #a78bfa; border-bottom-color: #a78bfa; }
+
+/* DHTML sine scroller: one absolutely positioned span per character */
+#scroll {
+  position: absolute; left: 0; right: 0; height: 44px; z-index: 25; overflow: hidden;
+  background: #07090c; border-top: 1px solid #46505c; border-bottom: 1px solid #46505c;
+}
+#scroll span { position: absolute; font-size: 13px; color: #c9d2dc; letter-spacing: 0; }
+
+#legacy { display: none; }
+.plasma td { width: 11px; height: 11px; font-size: 0; }
+</style>
+</head>
+<body>
+
+<canvas id="scr" width="192" height="108"></canvas>
+<div id="chunky"></div>
+
+<div id="frame"></div>
+
+<div id="hud" class="pan">
+  <p id="mark">PLATINUM</p>
+  <p id="tag">Small, powerful computers.<br><b>A sandbox boots in 400 ms.</b></p>
+</div>
+
+<div id="out" class="pan">
+  every pixel plotted in javascript<br>
+  no framework &#183; no build step &#183; no request<br>
+  <a href="https://www.platinum.dev/">platinum.dev</a> &#183;
+  <a href="https://www.platinum.dev/docs">docs</a>
+</div>
+
+<div id="panel" class="pan">
+  <div id="bar"></div>
+  <div id="meta">&#160;</div>
+</div>
+
+<div id="scroll"></div>
+
+<noscript>
+<div id="legacy" style="display:block;position:absolute;left:0;top:0;width:100%;z-index:60;background:#07090c">
+  <div style="width:640px;margin:70px auto;border:1px solid #46505c;padding:26px">
+    <p style="font-size:19px;font-weight:bold;letter-spacing:0.22em;color:#eef3f8;margin:0 0 8px 0">PLATINUM</p>
+    <p style="color:#93a1b1;margin:0 0 18px 0">JavaScript is off, so the animations are off. Everything else still works.</p>
+    <marquee scrollamount="5" style="border:1px solid #46505c;color:#a78bfa;padding:7px">
+      SMALL POWERFUL COMPUTERS &#183; 400 MS COLD BOOT &#183; STOP RESUME FORK &#183; PLATINUM.DEV
+    </marquee>
+    <table class="plasma" cellspacing="0" cellpadding="0" border="0" style="margin:20px auto">
+      <tr><td bgcolor="#0a0e13"></td><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td><td bgcolor="#3f5468"></td></tr>
+      <tr><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#dcebf3"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td></tr>
+      <tr><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#dcebf3"></td><td bgcolor="#eef6fa"></td><td bgcolor="#dcebf3"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td></tr>
+      <tr><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#dcebf3"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td></tr>
+      <tr><td bgcolor="#0a0e13"></td><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td><td bgcolor="#3f5468"></td></tr>
+    </table>
+    <p style="text-align:center;margin:0">
+      <a href="https://www.platinum.dev/" style="color:#c9d2dc">platinum.dev</a> &#183;
+      <a href="https://www.platinum.dev/docs" style="color:#c9d2dc">docs</a>
+    </p>
+  </div>
+</div>
+</noscript>
+
+<script type="text/javascript">
+/* ==================================================================== *
+ * Platinum demo. The whole file parses as ECMA-262 3rd edition, which  *
+ * is what Firefox 1.5 through 3.6 actually ran.                        *
+ * ==================================================================== */
+(function () {
+
+/* ---------------------------------------------------------------- *
+ * 0. helpers (no querySelector: that is Firefox 3.5+)               *
+ * ---------------------------------------------------------------- */
+function $(id) { return document.getElementById(id); }
+
+function on(el, type, fn) {
+  if (el.addEventListener) { el.addEventListener(type, fn, false); }
+  else if (el.attachEvent) { el.attachEvent('on' + type, fn); }
+  else { el['on' + type] = fn; }
+}
+
+function ev(e) { return e || window.event; }
+function now() { return (new Date()).getTime(); }
+
+function hex2(n) {
+  var s = n.toString(16);
+  return s.length < 2 ? '0' + s : s;
+}
+
+function vpW() {
+  return window.innerWidth || document.documentElement.clientWidth ||
+         document.body.clientWidth || 1024;
+}
+function vpH() {
+  return window.innerHeight || document.documentElement.clientHeight ||
+         document.body.clientHeight || 700;
+}
+
+/* ---------------------------------------------------------------- *
+ * 1. capability probe. Nothing downstream reads navigator.userAgent *
+ * ---------------------------------------------------------------- */
+var cv = $('scr'), ctx = null, hasPixels = false;
+if (cv && cv.getContext) {
+  try { ctx = cv.getContext('2d'); } catch (e0) { ctx = null; }
+}
+if (ctx && ctx.getImageData && ctx.putImageData) {
+  try { ctx.getImageData(0, 0, 1, 1); hasPixels = true; } catch (e1) { hasPixels = false; }
+}
+var hasAudio = !!(window.AudioContext || window.webkitAudioContext);
+var TIER = hasPixels ? 'canvas' : 'div';
+
+/* The div renderer repaints one element background per cell per frame, so it
+   gets a much coarser screen. Both keep 16:9. */
+var W = (TIER === 'canvas') ? 192 : 48;
+var H = (TIER === 'canvas') ? 108 : 27;
+var N = W * H;
+if (cv) { cv.width = W; cv.height = H; }
+
+/* ---------------------------------------------------------------- *
+ * 2. framebuffer + palette                                          *
+ * ---------------------------------------------------------------- */
+var buf = new Array(N);
+var i, x, y;
+for (i = 0; i < N; i++) { buf[i] = 0; }
+
+var palR = new Array(256), palG = new Array(256), palB = new Array(256);
+var palHex = new Array(256);
+
+/* 0..247 is the cycling ramp. 248..255 are RESERVED and identical in every
+   palette: that is how a logo stays readable on top of a colour cycle. Fills
+   wrap through WRAP[] instead of &255 so nothing can stray into the band. */
+var CYC = 248;
+var WRAP = new Array(1024);
+for (i = 0; i < 1024; i++) { WRAP[i] = i % CYC; }
+
+var RESERVED = [[248, 7, 9, 12], [249, 26, 31, 38], [250, 60, 68, 78],
+                [251, 116, 127, 140], [252, 190, 201, 213], [253, 224, 232, 240],
+                [254, 255, 255, 255], [255, 167, 139, 250]];
+
+function buildPal(stops) {
+  var s, a, b, t, p, c;
+  for (s = 0; s < stops.length - 1; s++) {
+    a = stops[s]; b = stops[s + 1];
+    for (p = a[0]; p <= b[0]; p++) {
+      t = (b[0] === a[0]) ? 0 : (p - a[0]) / (b[0] - a[0]);
+      palR[p] = Math.round(a[1] + (b[1] - a[1]) * t);
+      palG[p] = Math.round(a[2] + (b[2] - a[2]) * t);
+      palB[p] = Math.round(a[3] + (b[3] - a[3]) * t);
+    }
+  }
+  for (s = 0; s < RESERVED.length; s++) {
+    p = RESERVED[s];
+    palR[p[0]] = p[1]; palG[p[0]] = p[2]; palB[p[0]] = p[3];
+  }
+  for (c = 0; c < 256; c++) {
+    if (palR[c] === undefined) { palR[c] = 0; palG[c] = 0; palB[c] = 0; }
+    palHex[c] = '#' + hex2(palR[c]) + hex2(palG[c]) + hex2(palB[c]);
+  }
+}
+
+var INK = 254, INK2 = 252, ACC = 255;
+
+/* Platinum is a cold grey metal, so every ramp is neutral silver with a
+   blue bias, and the only colour anywhere is the purple accent. */
+var PAL_PLASMA = [[0, 7, 9, 12], [60, 26, 34, 44], [112, 74, 88, 106],
+                  [158, 140, 158, 178], [192, 216, 228, 240], [222, 86, 98, 116],
+                  [247, 7, 9, 12]];
+var PAL_STARS  = [[0, 5, 6, 9], [90, 42, 50, 62], [168, 130, 146, 166],
+                  [224, 226, 234, 244], [247, 255, 255, 255]];
+var PAL_COPPER = [[0, 6, 8, 11], [40, 26, 34, 46], [82, 88, 104, 124],
+                  [120, 186, 200, 216], [150, 244, 249, 254], [198, 80, 94, 112],
+                  [247, 6, 8, 11]];
+var PAL_FIRE   = [[0, 0, 0, 0], [40, 22, 26, 36], [96, 74, 88, 108],
+                  [158, 158, 176, 196], [206, 232, 240, 248], [247, 255, 255, 255]];
+var PAL_TUNNEL = [[0, 8, 10, 14], [62, 40, 50, 64], [124, 122, 138, 158],
+                  [186, 232, 240, 248], [247, 8, 10, 14]];
+var PAL_ROTO   = [[0, 9, 11, 15], [58, 52, 63, 78], [116, 140, 156, 176],
+                  [166, 240, 246, 252], [214, 88, 102, 120], [247, 9, 11, 15]];
+
+/* ---------------------------------------------------------------- *
+ * 3. lookup tables: trig once at load, integer adds forever after   *
+ * ---------------------------------------------------------------- */
+var SIN = new Array(1024);    /* 0..63, four of these still fit in a byte */
+var SINF = new Array(1024);   /* -1..1 float, for the DOM scroller        */
+for (i = 0; i < 1024; i++) {
+  var ang = i * Math.PI * 2 / 1024;
+  SIN[i] = Math.round(32 + 31 * Math.sin(ang));
+  SINF[i] = Math.sin(ang);
+}
+
+/* tunnel: one distance byte and one angle byte per pixel, built once */
+var tunD = new Array(N), tunA = new Array(N);
+(function () {
+  var cx = W / 2, cy = H / 2, px, py, d, idx = 0;
+  for (var yy = 0; yy < H; yy++) {
+    for (var xx = 0; xx < W; xx++) {
+      px = xx - cx; py = yy - cy;
+      d = Math.sqrt(px * px + py * py);
+      if (d < 0.7) { d = 0.7; }
+      tunD[idx] = Math.floor(H * 5.2 / d) & 31;
+      tunA[idx] = Math.floor(Math.atan2(py, px) / (Math.PI * 2) * 32 + 64) & 31;
+      idx++;
+    }
+  }
+})();
+
+/* 32x32 texture with a hairline grid, shared by tunnel and rotozoom. TEXS is
+   the same thing rolled through the colour cycle: 1024 adds a frame instead
+   of one add on every one of the 20736 pixels. */
+var TEX = new Array(1024), TEXS = new Array(1024);
+(function () {
+  var xx, yy, v;
+  for (yy = 0; yy < 32; yy++) {
+    for (xx = 0; xx < 32; xx++) {
+      v = (((xx >> 3) + (yy >> 3)) & 1) ? 172 : 58;
+      if (xx === 0 || yy === 0) { v = 232; }
+      if (((xx - 16) * (xx - 16) + (yy - 16) * (yy - 16)) < 9) { v = 210; }
+      TEX[(yy << 5) + xx] = v;
+    }
+  }
+})();
+
+function rollTex(s) {
+  for (var q = 0; q < 1024; q++) { TEXS[q] = WRAP[TEX[q] + s]; }
+}
+
+/* ---------------------------------------------------------------- *
+ * 4. 5x7 bitmap font. Canvas had no fillText until Firefox 3.5, so  *
+ *    every letter on the screen is plotted by hand.                 *
+ * ---------------------------------------------------------------- */
+var FONT = {
+  'A': '01110,10001,10001,11111,10001,10001,10001',
+  'B': '11110,10001,10001,11110,10001,10001,11110',
+  'C': '01110,10001,10000,10000,10000,10001,01110',
+  'D': '11110,10001,10001,10001,10001,10001,11110',
+  'E': '11111,10000,10000,11110,10000,10000,11111',
+  'F': '11111,10000,10000,11110,10000,10000,10000',
+  'G': '01110,10001,10000,10111,10001,10001,01111',
+  'H': '10001,10001,10001,11111,10001,10001,10001',
+  'I': '01110,00100,00100,00100,00100,00100,01110',
+  'J': '00111,00010,00010,00010,00010,10010,01100',
+  'K': '10001,10010,10100,11000,10100,10010,10001',
+  'L': '10000,10000,10000,10000,10000,10000,11111',
+  'M': '10001,11011,10101,10101,10001,10001,10001',
+  'N': '10001,11001,10101,10011,10001,10001,10001',
+  'O': '01110,10001,10001,10001,10001,10001,01110',
+  'P': '11110,10001,10001,11110,10000,10000,10000',
+  'Q': '01110,10001,10001,10001,10101,10010,01101',
+  'R': '11110,10001,10001,11110,10100,10010,10001',
+  'S': '01111,10000,10000,01110,00001,00001,11110',
+  'T': '11111,00100,00100,00100,00100,00100,00100',
+  'U': '10001,10001,10001,10001,10001,10001,01110',
+  'V': '10001,10001,10001,10001,10001,01010,00100',
+  'W': '10001,10001,10001,10101,10101,11011,10001',
+  'X': '10001,10001,01010,00100,01010,10001,10001',
+  'Y': '10001,10001,01010,00100,00100,00100,00100',
+  'Z': '11111,00001,00010,00100,01000,10000,11111',
+  '0': '01110,10001,10011,10101,11001,10001,01110',
+  '1': '00100,01100,00100,00100,00100,00100,01110',
+  '2': '01110,10001,00001,00010,00100,01000,11111',
+  '3': '11111,00010,00100,00010,00001,10001,01110',
+  '4': '00010,00110,01010,10010,11111,00010,00010',
+  '5': '11111,10000,11110,00001,00001,10001,01110',
+  '6': '00110,01000,10000,11110,10001,10001,01110',
+  '7': '11111,00001,00010,00100,01000,01000,01000',
+  '8': '01110,10001,10001,01110,10001,10001,01110',
+  '9': '01110,10001,10001,01111,00001,00010,01100',
+  ' ': '00000,00000,00000,00000,00000,00000,00000',
+  '.': '00000,00000,00000,00000,00000,00000,00100',
+  ',': '00000,00000,00000,00000,00000,00100,01000',
+  '!': '00100,00100,00100,00100,00100,00000,00100',
+  '?': '01110,10001,00001,00010,00100,00000,00100',
+  '-': '00000,00000,00000,11111,00000,00000,00000',
+  '+': '00000,00100,00100,11111,00100,00100,00000',
+  ':': '00000,00100,00100,00000,00100,00100,00000',
+  '/': '00001,00001,00010,00100,01000,10000,10000',
+  '*': '00000,10101,01110,11111,01110,10101,00000',
+  '=': '00000,00000,11111,00000,11111,00000,00000',
+  '(': '00010,00100,01000,01000,01000,00100,00010',
+  ')': '01000,00100,00010,00010,00010,00100,01000',
+  '%': '11001,11010,00010,00100,01000,01011,10011'
+};
+
+/* split once, so the hot loop never calls String.split */
+var GLYPH = {};
+(function () {
+  for (var ch in FONT) {
+    if (FONT.hasOwnProperty(ch)) { GLYPH[ch] = FONT[ch].split(','); }
+  }
+})();
+var BLANK = GLYPH[' '];
+
+function drawText(str, ox, oy, sc, col) {
+  var ci, ch, g, r, c, px, py, sx, sy, base, row;
+  str = str.toUpperCase();
+  for (ci = 0; ci < str.length; ci++) {
+    ch = str.charAt(ci);
+    g = GLYPH[ch];
+    if (!g) { g = BLANK; }
+    base = ox + ci * 6 * sc;
+    if (base > W) { return; }
+    if (base + 5 * sc < 0) { continue; }
+    for (r = 0; r < 7; r++) {
+      row = g[r];
+      py = oy + r * sc;
+      for (c = 0; c < 5; c++) {
+        if (row.charAt(c) !== '1') { continue; }
+        px = base + c * sc;
+        for (sy = 0; sy < sc; sy++) {
+          if (py + sy < 0 || py + sy >= H) { continue; }
+          for (sx = 0; sx < sc; sx++) {
+            if (px + sx < 0 || px + sx >= W) { continue; }
+            buf[(py + sy) * W + px + sx] = col;
+          }
+        }
+      }
+    }
+  }
+}
+
+function textWidth(str, sc) { return str.length * 6 * sc; }
+
+/* Centre a word and give it a hard drop shadow. Two passes on purpose: the
+   whole shadow goes down first, then the whole word on top, otherwise the
+   shadow punches holes through the letter row underneath it. */
+function stamp(msg, oy, sc, col) {
+  /* Step the scale down until the word fits with a margin, and give up
+     rather than clip: the div tier is only 48 pixels wide. */
+  while (sc > 1 && textWidth(msg, sc) > W - 8) { sc--; }
+  if (textWidth(msg, sc) > W - 2) { return; }
+  var bx = Math.floor((W - textWidth(msg, sc)) / 2);
+  drawText(msg, bx + sc, oy + sc, sc, 248);
+  drawText(msg, bx, oy, sc, col);
+}
+
+/* ---------------------------------------------------------------- *
+ * 5. the effects                                                    *
+ * ---------------------------------------------------------------- */
+/* Spatial frequencies come from the screen size, so the div renderer shows
+   the same number of plasma lobes as the canvas one. */
+var KX1 = Math.round(3072 / W), KX2 = Math.round(1920 / W);
+var KY1 = Math.round(2200 / H), KY2 = Math.round(1380 / H);
+var colv = new Array(W), rowv = new Array(H);
+var cyc = 0;
+var MED = (TIER === 'canvas') ? 2 : 1;
+var BIG = MED;
+/* The scroller strip and the button panel cover the bottom ~20% of the
+   screen, so nothing that has to be read is allowed below this row. */
+var FLOOR = H - Math.round(H * 0.20);
+
+function fxPlasma(t) {
+  var o = 0, rv, xx, yy;
+  for (xx = 0; xx < W; xx++) {
+    colv[xx] = SIN[(xx * KX1 + t * 4) & 1023] + SIN[(xx * KX2 - t * 6) & 1023];
+  }
+  for (yy = 0; yy < H; yy++) {
+    rowv[yy] = SIN[(yy * KY1 + t * 5) & 1023] + SIN[(yy * KY2 + t * 3) & 1023];
+  }
+  /* the colour cycle is folded into the row constant: free motion */
+  for (yy = 0; yy < H; yy++) {
+    rv = rowv[yy] + cyc;
+    for (xx = 0; xx < W; xx++) { buf[o++] = WRAP[rv + colv[xx]]; }
+  }
+  stamp('PLATINUM', Math.floor(H / 2 - 4 * BIG), BIG, INK);
+  cyc = (cyc + 3) % CYC;
+}
+
+var stars = [];
+(function () {
+  var count = (TIER === 'canvas') ? 460 : 70;
+  for (var s = 0; s < count; s++) {
+    stars.push({ x: Math.random() * 2000 - 1000,
+                 y: Math.random() * 2000 - 1000,
+                 z: Math.random() * 900 + 40 });
+  }
+})();
+
+function fxStars(t) {
+  var s, p, sx, sy, b, idx, cxx = W >> 1, cyy = H >> 1, fl = H * 0.95;
+  for (idx = 0; idx < N; idx++) { buf[idx] = 0; }
+  for (s = 0; s < stars.length; s++) {
+    p = stars[s];
+    p.z -= 15;
+    if (p.z < 8) {
+      p.z = 940;
+      p.x = Math.random() * 2000 - 1000;
+      p.y = Math.random() * 2000 - 1000;
+    }
+    sx = Math.floor(p.x / p.z * fl) + cxx;
+    sy = Math.floor(p.y / p.z * fl) + cyy;
+    if (sx < 0 || sx >= W || sy < 0 || sy >= H) { continue; }
+    b = 247 - Math.floor(p.z / 4.6);
+    if (b < 78) { b = 78; }
+    idx = sy * W + sx;
+    buf[idx] = b;
+    /* near stars get a little bloom, which is the whole trick */
+    if (p.z < 260 && sx + 1 < W) { if (buf[idx + 1] < b - 60) { buf[idx + 1] = b - 60; } }
+    if (p.z < 260 && sy + 1 < H) { if (buf[idx + W] < b - 60) { buf[idx + W] = b - 60; } }
+  }
+  stamp('400 MS', Math.floor(H / 2 - 4 * BIG), BIG, INK);
+}
+
+function fxCopper(t) {
+  var o = 0, xx, yy, v;
+  var KC = Math.round(3300 / H);
+  for (yy = 0; yy < H; yy++) {
+    v = WRAP[SIN[(yy * KC + t * 6) & 1023] * 3 + SIN[(yy * KY2 - t * 4) & 1023] + cyc];
+    for (xx = 0; xx < W; xx++) { buf[o++] = v; }
+  }
+  var by = Math.floor(H * 0.42 - 4 * MED + SINF[(t * 6) & 1023] * (H / 5));
+  stamp('FORK IT', by, MED, INK);
+  cyc = (cyc + 2) % CYC;
+}
+
+var fire = new Array(N);
+for (i = 0; i < N; i++) { fire[i] = 0; }
+
+function fxFire(t) {
+  var xx, yy, o, v;
+  var cool = Math.max(1, Math.round(700 / FLOOR));  /* flames die ~3/4 up */
+  /* The fire burns off FLOOR, not off the bottom of the screen, so the
+     flames and the word both sit clear of the chrome. */
+  o = FLOOR * W;
+  for (xx = 0; xx < W; xx++) {
+    fire[o + xx] = (Math.random() < 0.72) ? 247 : 0;
+  }
+  /* the word is a second heat source stamped into the fire buffer, so the
+     plume above it carries the shape of the letters */
+  var msg = 'PLATINUM';
+  var bx = Math.floor((W - textWidth(msg, MED)) / 2);
+  var by = FLOOR - 11 * MED;
+  var save = buf;
+  buf = fire;
+  drawText(msg, bx, by, MED, 247);
+  buf = save;
+
+  for (yy = 0; yy < FLOOR; yy++) {
+    o = yy * W;
+    for (xx = 0; xx < W; xx++) {
+      v = (fire[o + W + ((xx - 1 + W) % W)] +
+           fire[o + W + xx] +
+           fire[o + W + ((xx + 1) % W)] +
+           fire[o + (yy < FLOOR - 1 ? W + W : W) + xx]) >> 2;
+      if (v > cool) { v -= cool; } else { v = 0; }
+      fire[o + xx] = v;
+      buf[o + xx] = v;
+    }
+  }
+  for (yy = FLOOR; yy < H; yy++) {
+    o = yy * W;
+    for (xx = 0; xx < W; xx++) { buf[o + xx] = fire[o + xx]; }
+  }
+  drawText(msg, bx, by, MED, INK);   /* and again, crisp, through the flames */
+}
+
+function fxTunnel(t) {
+  var idx, a = (t >> 1) & 31, b = (t >> 2) & 31;
+  rollTex(cyc);
+  for (idx = 0; idx < N; idx++) {
+    buf[idx] = TEXS[(((tunD[idx] + a) & 31) << 5) + ((tunA[idx] + b) & 31)];
+  }
+  stamp('DOCKER IMAGE', Math.round(H * 0.28), MED, INK);
+  cyc = (cyc + 1) % CYC;
+}
+
+function fxRoto(t) {
+  var a = t * 0.017;
+  var zoom = 1.6 + SINF[(t * 3) & 1023] * 1.1;
+  var ca = Math.floor(Math.cos(a) * zoom * 256);
+  var sa = Math.floor(Math.sin(a) * zoom * 256);
+  var u0 = Math.floor(SINF[(t * 2) & 1023] * 4000);
+  var v0 = Math.floor(SINF[(t * 2 + 256) & 1023] * 4000);
+  var o = 0, xx, yy, u, v;
+  rollTex(cyc);
+  for (yy = 0; yy < H; yy++) {
+    u = u0; v = v0;
+    for (xx = 0; xx < W; xx++) {
+      buf[o++] = TEXS[(((v >> 8) & 31) << 5) + ((u >> 8) & 31)];
+      u += ca; v += sa;
+    }
+    u0 -= sa; v0 += ca;
+  }
+  stamp('SCALE OUT', Math.floor(H / 2 - 4 * MED), MED, INK);
+  cyc = (cyc + 2) % CYC;
+}
+
+/* ---------------------------------------------------------------- *
+ * 6. renderers                                                      *
+ * ---------------------------------------------------------------- */
+var imgData = null, pix = null, render;
+
+if (TIER === 'canvas') {
+  imgData = ctx.getImageData(0, 0, W, H);
+  pix = imgData.data;
+  /* alpha is written once and never touched again: we reuse the same
+     ImageData object every frame, so that is 20736 stores a frame saved */
+  for (i = 3; i < N * 4; i += 4) { pix[i] = 255; }
+  render = function () {
+    var o = 0, p;
+    for (var idx = 0; idx < N; idx++) {
+      p = buf[idx];
+      pix[o] = palR[p]; pix[o + 1] = palG[p]; pix[o + 2] = palB[p];
+      o += 4;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  };
+} else {
+  /* One absolutely positioned div per cell, background-color rewritten every
+     frame. This is how it was done before canvas existed. Sizes are in
+     percent so the grid fills the viewport without a resize handler. */
+  if (cv) { cv.style.display = 'none'; }
+  var chunky = $('chunky');
+  chunky.style.display = 'block';
+  var cw = 100 / W, chh = 100 / H;
+  var cells = new Array(N), frag = [];
+  for (y = 0; y < H; y++) {
+    for (x = 0; x < W; x++) {
+      frag.push('<div style="left:' + (x * cw) + '%;top:' + (y * chh) +
+                '%;width:' + (cw + 0.2) + '%;height:' + (chh + 0.2) + '%"></div>');
+    }
+  }
+  chunky.innerHTML = frag.join('');
+  var kids = chunky.getElementsByTagName('div');
+  for (i = 0; i < kids.length; i++) { cells[i] = kids[i].style; }
+  var lastCol = new Array(N);
+  for (i = 0; i < N; i++) { lastCol[i] = ''; }
+  render = function () {
+    var c;
+    for (var idx = 0; idx < N; idx++) {
+      c = palHex[buf[idx]];
+      if (lastCol[idx] !== c) { cells[idx].backgroundColor = c; lastCol[idx] = c; }
+    }
+  };
+}
+
+/* ---------------------------------------------------------------- *
+ * 7. effect table, buttons, main loop                               *
+ * ---------------------------------------------------------------- */
+var EFFECTS = [
+  { name: 'PLASMA',    fn: fxPlasma, pal: PAL_PLASMA },
+  { name: 'STARFIELD', fn: fxStars,  pal: PAL_STARS },
+  { name: 'COPPER',    fn: fxCopper, pal: PAL_COPPER },
+  { name: 'FIRE',      fn: fxFire,   pal: PAL_FIRE },
+  { name: 'TUNNEL',    fn: fxTunnel, pal: PAL_TUNNEL },
+  { name: 'ROTOZOOM',  fn: fxRoto,   pal: PAL_ROTO }
+];
+
+var cur = -1, frame = 0, auto = true, autoAt = 0;
+var fps = 0, fpsCount = 0, fpsAt = now();
+var meta = $('meta'), btns = [];
+
+function buildBar() {
+  var html = [], s;
+  for (s = 0; s < EFFECTS.length; s++) {
+    html.push('<span class="b" id="fx' + s + '"><i>' + (s + 1) + '</i>' + EFFECTS[s].name + '</span>');
+  }
+  html.push('<span class="b" id="fxauto"><i>A</i>AUTO</span>');
+  html.push('<span class="b" id="fxsnd"><i>S</i>SOUND</span>');
+  $('bar').innerHTML = html.join('');
+  for (s = 0; s < EFFECTS.length; s++) {
+    (function (idx) {
+      var el = $('fx' + idx);
+      btns.push(el);
+      on(el, 'mousedown', function () { setEffect(idx, true); });
+      hover(el);
+    })(s);
+  }
+  on($('fxauto'), 'mousedown', function () { auto = !auto; autoAt = now(); markBar(); });
+  on($('fxsnd'), 'mousedown', function () { toggleSound(); });
+  hover($('fxauto'));
+  hover($('fxsnd'));
+}
+
+/* :hover on a span was not reliable in 2005, so wire it by hand */
+function hover(el) {
+  on(el, 'mouseover', function () { if (el.className === 'b') { el.className = 'b hot'; } });
+  on(el, 'mouseout', function () { if (el.className === 'b hot') { el.className = 'b'; } });
+}
+
+function markBar() {
+  for (var s = 0; s < btns.length; s++) {
+    btns[s].className = (s === cur) ? 'b on' : 'b';
+  }
+  $('fxauto').className = auto ? 'b on' : 'b';
+  $('fxsnd').className = soundOn ? 'b on' : 'b';
+}
+
+function setEffect(nth, byHand) {
+  if (nth === cur) { return; }
+  cur = nth;
+  buildPal(EFFECTS[nth].pal);
+  cyc = 0;
+  autoAt = now();
+  if (byHand) { auto = false; }
+  markBar();
+}
+
+function frameStep() {
+  frame++;
+  EFFECTS[cur].fn(frame);
+  render();
+
+  fpsCount++;
+  var t = now();
+  if (t - fpsAt >= 1000) {
+    fps = fpsCount; fpsCount = 0; fpsAt = t;
+    meta.innerHTML = '<b>' + EFFECTS[cur].name + '</b> &#183; ' + W + '&#215;' + H +
+      ' framebuffer &#183; ' + fps + ' fps &#183; ' +
+      (TIER === 'canvas' ? 'canvas' : 'div grid') + ' renderer';
+  }
+  if (auto && t - autoAt > 12000) { setEffect((cur + 1) % EFFECTS.length, false); }
+}
+
+var raf = window.requestAnimationFrame || window.mozRequestAnimationFrame ||
+          window.webkitRequestAnimationFrame || null;
+
+function loop() {
+  frameStep();
+  if (raf) { raf(loop); } else { window.setTimeout(loop, 33); }
+}
+
+/* ---------------------------------------------------------------- *
+ * 8. DHTML sine scroller, one span per character                    *
+ * ---------------------------------------------------------------- */
+var TXT = 'PLATINUM  //  SMALL POWERFUL COMPUTERS  //  A SANDBOX BOOTS IN 400 MS  //  ' +
+          'STOP IT, RESUME IT, FORK IT  //  ANY DOCKER IMAGE IS A SANDBOX  //  ' +
+          'THIS PAGE IS ONE HTML FILE WITH NO DEPENDENCIES AND NO REQUESTS  //  ' +
+          'IT RUNS IN FIREFOX 1.5  //  BUILT BY KORTIX  //  ';
+var scrEl = $('scroll'), spans = [], chars = [], SP = 13, deskX = 0, head = 0;
+
+function buildScroller() {
+  var n = Math.ceil(vpW() / SP) + 2, html = [], s;
+  for (s = 0; s < n; s++) { html.push('<span>&#160;</span>'); }
+  scrEl.innerHTML = html.join('');
+  var els = scrEl.getElementsByTagName('span');
+  spans = []; chars = [];
+  for (s = 0; s < els.length; s++) { spans.push(els[s]); chars.push(''); }
+  /* Sit the strip directly above the button panel, measured off the panel
+     rather than guessed: the panel grows when the buttons wrap on a narrow
+     window, and a fixed offset would let it cover the scroller. */
+  var pan = $('panel');
+  var top = (pan.offsetTop || (vpH() - 100)) - 46 - 24;
+  if (top < 60) { top = 60; }
+  scrEl.style.top = top + 'px';
+}
+
+function stepScroller(t) {
+  if (!spans.length) { return; }
+  deskX += 2;
+  if (deskX >= SP) { deskX -= SP; head = (head + 1) % TXT.length; }
+  for (var s = 0; s < spans.length; s++) {
+    var ch = TXT.charAt((head + s) % TXT.length);
+    if (chars[s] !== ch) {
+      spans[s].innerHTML = (ch === ' ') ? '&#160;' : ch;
+      chars[s] = ch;
+    }
+    var st = spans[s].style;
+    st.left = (s * SP - deskX) + 'px';
+    st.top = (14 + SINF[(s * 74 + t * 11) & 1023] * 11) + 'px';
+  }
+}
+
+/* corner ticks on the hairline frame */
+function buildTicks() {
+  var f = $('frame'), c = [['left:-1px;top:-1px', 'border-left:1px solid #a78bfa;border-top:1px solid #a78bfa'],
+                           ['right:-1px;top:-1px', 'border-right:1px solid #a78bfa;border-top:1px solid #a78bfa'],
+                           ['left:-1px;bottom:-1px', 'border-left:1px solid #a78bfa;border-bottom:1px solid #a78bfa'],
+                           ['right:-1px;bottom:-1px', 'border-right:1px solid #a78bfa;border-bottom:1px solid #a78bfa']];
+  var html = [];
+  for (var s = 0; s < c.length; s++) {
+    html.push('<span class="tick" style="' + c[s][0] + ';' + c[s][1] + '"></span>');
+  }
+  f.innerHTML = html.join('');
+}
+
+/* ---------------------------------------------------------------- *
+ * 9. sound: a chiptune, only where Web Audio exists                 *
+ * ---------------------------------------------------------------- */
+var soundOn = false, actx = null, tuneTimer = null, step = 0, nextAt = 0;
+var LEAD = [0, 4, 7, 12, 7, 4, 0, 4, 3, 7, 10, 15, 10, 7, 3, 7];
+var BASS = [0, 0, 0, 0, 0, 0, 0, 0, -4, -4, -4, -4, -4, -4, -4, -4];
+
+function note(semi, oct) { return 220 * Math.pow(2, (semi + oct * 12) / 12); }
+
+function blip(freq, at, dur, type, vol) {
+  var o = actx.createOscillator();
+  var g = actx.createGain ? actx.createGain() : actx.createGainNode();
+  try { o.type = type; } catch (eT) { /* pre-2013 WebKit wanted an int here */ }
+  o.frequency.value = freq;
+  g.gain.value = 0;
+  g.gain.setValueAtTime(vol, at);
+  g.gain.linearRampToValueAtTime(0.0001, at + dur);
+  o.connect(g);
+  g.connect(actx.destination);
+  if (o.start) { o.start(at); } else { o.noteOn(at); }
+  if (o.stop) { o.stop(at + dur + 0.02); } else { o.noteOff(at + dur + 0.02); }
+}
+
+function pump() {
+  if (!soundOn) { return; }
+  var t = actx.currentTime;
+  while (nextAt < t + 0.4) {
+    var s = step % 16;
+    blip(note(LEAD[s], 1), nextAt, 0.10, 'square', 0.05);
+    if ((s & 3) === 0) { blip(note(BASS[s], -1), nextAt, 0.22, 'triangle', 0.09); }
+    if ((s & 1) === 1) { blip(6000 + (s * 37), nextAt, 0.02, 'square', 0.011); }
+    nextAt += 0.115;
+    step++;
+  }
+}
+
+function toggleSound() {
+  if (!hasAudio) {
+    meta.innerHTML = 'No Web Audio in this browser. The demo runs silent.';
+    return;
+  }
+  if (soundOn) {
+    soundOn = false;
+    if (tuneTimer) { window.clearInterval(tuneTimer); tuneTimer = null; }
+  } else {
+    if (!actx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      actx = new AC();
+    }
+    if (actx.resume) { actx.resume(); }
+    soundOn = true;
+    step = 0;
+    nextAt = actx.currentTime + 0.05;
+    tuneTimer = window.setInterval(pump, 120);
+  }
+  markBar();
+}
+
+/* ---------------------------------------------------------------- *
+ * 10. keyboard, resize, boot                                        *
+ * ---------------------------------------------------------------- */
+on(document, 'keydown', function (e) {
+  e = ev(e);
+  var c = e.keyCode || e.which;
+  if (c >= 49 && c <= 48 + EFFECTS.length) { setEffect(c - 49, true); return false; }
+  if (c === 32) { setEffect((cur + 1) % EFFECTS.length, true); return false; }
+  if (c === 83) { toggleSound(); return false; }
+  if (c === 65) { auto = !auto; autoAt = now(); markBar(); return false; }
+  return true;
+});
+
+on(window, 'resize', buildScroller);
+
+buildTicks();
+buildBar();
+buildScroller();
+if (!hasAudio) { $('fxsnd').innerHTML = '<i>S</i>NO AUDIO'; }
+setEffect(0, false);
+window.setInterval(function () { stepScroller(frame); }, 40);
+loop();
+
+})();
+</script>
+</body>
+</html>

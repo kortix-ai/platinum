@@ -28,6 +28,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -42,6 +43,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
@@ -74,12 +76,40 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 		if len(scrubEnv) > 0 {
 			body["scrub_env"] = scrubEnv
 		}
-		_ = guestSendRaw(sandboxID, body, 5*time.Second)
+		// FAIL CLOSED. This was `_ = guestSendRaw(...)`.
+		//
+		// The caller did not ask for a best-effort scrub — it named clear_tmp,
+		// clear_ssh_keys or scrub_env explicitly. If the guest never got the
+		// message, the snapshot that follows CONTAINS THOSE SECRETS and is
+		// indistinguishable from one that was scrubbed. Templates are the worst
+		// case: a snapshot becomes a base image, so a missed scrub is copied
+		// into every sandbox forked from it, forever.
+		//
+		// A silently-unscrubbed snapshot is worse than no snapshot, so unlike
+		// the backup's flush (see main.go, sandbox.backup) this refuses rather
+		// than records. The caller can retry; a leaked key cannot be un-leaked.
+		if serr := guestSendRaw(sandboxID, body, 5*time.Second); serr != nil {
+			log.Printf("[snapshot] %s: secret scrub FAILED (%v) — REFUSING to snapshot; the image would "+
+				"still contain the material the caller asked to remove", sandboxID, serr)
+			return nil, fmt.Errorf("snapshot %s: guest secret scrub failed, refusing to capture an "+
+				"unscrubbed image: %w", sandboxID, serr)
+		}
 	}
 	// Flush guest page cache to the virtual disk so the rootfs copy below is
 	// a complete point-in-time image (unsynced writes would otherwise exist
 	// only in guest RAM).
-	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+	//
+	// ...AND SAY SO WHEN IT FAILS. This was `_, _ = guestExec(...)`, the same
+	// discarded consistency point as the 2026-08-15 backup bug, in the snapshot
+	// path. An unsynced snapshot is not crash-consistent: dirty pages that live
+	// only in guest RAM are simply absent from the rootfs copy.
+	//
+	// Non-fatal, matching the backup: a snapshot without a sync still beats no
+	// snapshot. What is not acceptable is that it look identical to a clean one.
+	if _, serr := guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second); serr != nil {
+		log.Printf("[snapshot] %s: guest sync FAILED (%v) — capturing anyway, but this image is NOT "+
+			"crash-consistent: writes still in guest RAM are absent from the rootfs copy", sandboxID, serr)
+	}
 
 	// DISK-ONLY snapshot — for EVERY sandbox, not just forks. Two CH v52
 	// device bugs force this (both verified live 2026-06-10):
@@ -105,8 +135,13 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	// 2. Disk: reflink — instant CoW on XFS. (The old memory-only snapshot
 	// rebuilt restore disks from the TEMPLATE's pristine rootfs, silently
 	// losing every file the user wrote.)
-	if out, err := exec.Command("cp", "--reflink=auto",
-		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")).CombinedOutput(); err != nil {
+	// FOREGROUND on the host's reflink bound, and it is the strongest claim to a
+	// slot on the box: the guest is PAUSED for exactly this cp, so every
+	// millisecond queued here is a customer VM answering nothing. Ungated
+	// entirely before 2026-08-14 — a /fork's snapshot froze a live VM for as long
+	// as an unbounded number of concurrent reflinks made it take.
+	if out, _, _, err := runReflink("snapshot "+sandboxID, false, "cp", "--reflink=auto",
+		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")); err != nil {
 		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort resume
 		return nil, fmt.Errorf("snapshot rootfs copy: %w: %s", err, out)
 	}
@@ -176,8 +211,14 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //     2) The TAP from the snapshot's net config must exist (we re-create with same name+MAC)
 //   - For SAME-sandbox restore, the snapshot's paths are exactly what we'd use anyway.
 //   - For clone (different sandbox id), this approach won't work — needs separate handling.
-func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string) (string, error) {
+//   - egress is the policy the control plane replayed into this command (the
+//     CLONE's own on the clone path), nil when it sent none. A parameter, not a
+//     lookup: see the note above applyEgressPolicyToTap.
+func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire, supersededAttachmentIDs []string) (string, error) {
 	stopVM(sandboxID) // safe even if not running
+	if err := cleanupSupersededSharedVolumeAttachments(sandboxID, supersededAttachmentIDs); err != nil {
+		return "", fmt.Errorf("retire superseded shared-volume attachments before restore: %w", err)
+	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil {
@@ -219,7 +260,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		_ = json.Unmarshal(mb, &snapMeta)
 	}
 	if snapMeta.DiskOnly {
-		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil)
+		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil, egress)
 		if err != nil {
 			return "", fmt.Errorf("disk-only snapshot boot: %w", err)
 		}
@@ -284,7 +325,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		}
 		// 1) reflink the parent rootfs (CoW — instant on XFS reflink=1)
 		cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
-		if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, cloneRootfs).CombinedOutput(); err != nil {
+		if out, _, _, err := runReflink("restore-clone "+sandboxID, false, "cp", "--reflink=auto", rootfsPath, cloneRootfs); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
 			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
@@ -335,7 +376,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 				return "", err
 			}
-			if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, dst).CombinedOutput(); err != nil {
+			if out, _, _, err := runReflink("restore "+sandboxID, false, "cp", "--reflink=auto", rootfsPath, dst); err != nil {
 				return "", fmt.Errorf("clone rootfs to %s: %w: %s", dst, err, out)
 			}
 		}
@@ -407,6 +448,56 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		snapDir = patchSnapDir
 	}
 
+	// Network policy for the restored / cloned guest, applied to the fresh TAP
+	// BEFORE cloud-hypervisor is launched.
+	//
+	// restoreVM ALWAYS hands the guest a new TAP — teardownTAP + setupTAP on
+	// the restore path, a freshly allocated one on the clone path — and
+	// teardownTAP takes the per-sandbox nft chain with it. Without this replay a
+	// locked-down sandbox comes back from /restore, and a clone or fork of one
+	// is born, with fully open egress while the control plane still reports the
+	// policy. Both branches converge here, so there is one apply point rather
+	// than one per branch.
+	//
+	// Fail the restore, don't downgrade to open: a caller who asked for a locked
+	// sandbox and got an open one is strictly worse off than one who got an
+	// error. Same rule as the cold-boot path in startVM.
+	//
+	// RESIDUAL WINDOW, clone path only: the chain is hooked in by `ip saddr
+	// <newIP>`, and a clone comes up holding the SNAPSHOT's baked address until
+	// the reconfigure_net below lands (tens of ms, serialized per source). While
+	// it still sources from the baked IP its packets miss this chain. The
+	// cross-tenant drops (table bridge pt_l2_v1, chain pt_xtenant at forward
+	// priority -20) are unaffected, so the exposure is "can reach the internet
+	// for that window", not "can reach a neighbour". Closing it properly means
+	// bringing the clone up on a DETACHED tap the way restoreClone does, which
+	// is a change to the clone boot sequence (verifyGuestOnIP provokes ARP over
+	// the bridge) and wants a host with KVM to prove out.
+	if egress != nil {
+		cleanupTap := func() {
+			if tapName != "" {
+				teardownTAP(tapName)
+				releaseIP(ipOct)
+			}
+		}
+		if tapName == "" {
+			// The snapshot carries no net device, so the guest comes up with no
+			// interface at all and there is no egress to filter. Log it: a policy
+			// arriving for a NIC-less guest means the control plane and this
+			// snapshot disagree about the sandbox's shape.
+			log.Printf("[host-agent] WARN restore %s: egress policy supplied but the snapshot has no net device; nothing to apply", sandboxID)
+		} else if ip == "" {
+			// The per-sandbox chain is hooked in by `ip saddr <vmIP>`; with no
+			// address there is nothing to match on and the policy would be
+			// installed but never consulted. Refuse rather than pretend.
+			cleanupTap()
+			return "", fmt.Errorf("cannot apply network policy: MAC %q does not decode to a pool IP", mac)
+		} else if err := applyEgressPolicyToTap(sandboxID, tapName, ip, *egress); err != nil {
+			cleanupTap()
+			return "", fmt.Errorf("apply network policy: %w", err)
+		}
+	}
+
 	// Start virtio-fs daemon at a fresh per-restart socket path, then
 	// rewrite the patched config we just wrote so fs[*].socket points at
 	// it. Doing it after patchSnapshotConfig means a single rewrite hits
@@ -448,14 +539,15 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 
+	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
-		cpu: snapCpu, ramMb: snapRamMb,
+		cpu: snapCpu, ramMb: snapRamMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd)
+	go watchCHExit(sandboxID, cmd, epoch)
 
 	// Wait for apiSock so we can talk to CH.
 	for i := 0; i < 200; i++ {
@@ -627,7 +719,9 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	// Copy live rootfs into the template (reflink, ~0ms on XFS).
 	srcRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
 	tplRootfs := filepath.Join(snapDir, "rootfs-template.ext4")
-	if out, err := exec.Command("cp", "--reflink=auto", srcRootfs, tplRootfs).CombinedOutput(); err != nil {
+	// Background: the source VM is killed immediately below, so nobody is waiting
+	// on this one.
+	if out, _, _, err := runReflink("warm-capture "+sandboxID, true, "cp", "--reflink=auto", srcRootfs, tplRootfs); err != nil {
 		return nil, fmt.Errorf("copy rootfs to template: %w: %s", err, out)
 	}
 
@@ -723,7 +817,85 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
 }
 
-func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string) (string, error) {
+// cloneForkRootfs reflinks a snapshot template's rootfs into a warm fork's jail
+// — restoreClone's equivalent of the overlay clone startVM takes on the cold arm.
+//
+// STRICT REFLINK, AND IT REFUSES. `--reflink=auto` is permission for GNU cp to
+// fall back SILENTLY to a full byte copy (#593), and on this path that
+// degradation is invisible twice over: the only timing restoreClone publishes
+// used to be `ch=`, which lumped the clone in with jail setup and the CH spawn,
+// so an O(size) copy and a slow reflink of the same file read identically in the
+// journal — which is why the cold arm had to be made loud (startVM, main.go),
+// and why the clone is timed separately here now.
+//
+// The cold arm keeps a loud FALLBACK where this refuses, and the asymmetry is
+// deliberate rather than inconsistent: cold boot is its own last resort, so a
+// spawn that works slowly must not become a spawn that fails. This path has a
+// better last resort — but be precise about WHO takes it and WHEN, because the
+// two halves of this paragraph used to disagree. hostHasSnapshot
+// (api/sandboxes.ts) is a PLACEMENT-time check: a host that does not carry the
+// snapshot is never sent the warm fork and spawns COLD instead. There is NO
+// failure-time cold retry — sandbox.restore_clone is maxAttempts:1 and a
+// failure sets failed-start. So on a data root that cannot reflink, the
+// customer eats hard failed-starts until an operator drops the snapshot; that
+// is the intended outcome of failing loudly, not an automatic recovery. The cold arm
+// clones the smaller file: hostCommandPolicy records 20 GiB CAS / 50 GiB rootfs
+// for tpl_01KZQFF8GS…, and node-1 has that snapshot's rootfs-template.ext4 at
+// 53,687,091,200 bytes. A host that cannot reflink cannot serve the warm fork in
+// any sense worth having; failing it loudly is what gets the snapshot dropped
+// from that host so spawns fall back to the boot they were meant to.
+//
+// FOREGROUND on cloneGate. The single enqueue site for sandbox.restore_clone is
+// the user's POST /v1/sandboxes — the same ternary that picks sandbox.create
+// (api/sandboxes.ts) — so somebody is waiting on it, and hostCommandPolicy sizes
+// both arms from one spawn deadline. Until now this was the ONE rootfs clone on
+// the host outside the gate, and the biggest: node-1's ch= phase, which is this
+// cp plus a few sub-ms syscalls, ran 111,891-512,091 ms on the 50 GiB templates
+// (2026-08-09 and 08-12) against ~30 ms on a 20 GiB one, while every host
+// command runs in its own goroutine (main.go dispatch — only
+// sandbox.egress_policy is serialized), so nothing bounded two of them at once.
+// Not hypothetical: inside host_commands' 7-day retention, 4 same-host pairs of
+// restore_clone overlapped on distinct sandboxes, and 7 overlapped a gated
+// sandbox.create/sandbox.stop on the same host.
+//
+// The slot covers the cp and nothing after it. The rest of restoreClone is the
+// CH restore and the guest's network move, not clone I/O; holding a clone slot
+// across an 8 s verifyGuestOnIP would throttle other spawns for no disk reason.
+// The restore's own I/O (ondemand UFFD prefault of memory-ranges) is left
+// UNGATED on purpose — bounding it is a separate decision and there is no
+// measurement behind it yet.
+//
+// Released by defer, never after the timing line: a slot leaked on a failed
+// clone ratchets the cap down until every spawn on this host blocks for ever,
+// which is strictly worse than having no gate.
+func cloneForkRootfs(src, dst string) (int64, error) {
+	// t0 BEFORE the acquire, deliberately. main.go's cp= starts its clock before
+	// its own acquire, so timing only the copy here would make the two numbers
+	// mean different things in one journal — and would make the gate this change
+	// just added INVISIBLE, hiding queue wait inside ch= next to jail setup and
+	// the CH spawn. That ambiguity is exactly what splitting clone= out of ch=
+	// was meant to remove.
+	t0 := time.Now()
+	cloneGate.acquire(false)
+	defer cloneGate.release(false)
+	out, _, _, err := runReflink("fork "+filepath.Base(filepath.Dir(dst)), false, "cp", "--reflink=always", src, dst)
+	if errors.Is(err, errReflinkBusy) {
+		return 0, err // saturated, not incapable — a different diagnosis from the one below
+	}
+	if err != nil {
+		return 0, fmt.Errorf("fork reflink rootfs: reflink unavailable for %s (%w: %s) — refusing a "+
+			"full byte copy of a snapshot rootfs, which moves more bytes than the cold boot this fork "+
+			"was chosen over; the data root must be on a reflink-capable filesystem (XFS reflink=1)",
+			src, err, strings.TrimSpace(string(out)))
+	}
+	return time.Since(t0).Milliseconds(), nil
+}
+
+// egress is the create-time network policy from the sandbox.restore_clone
+// command, nil when the control plane sent none. Applied while the TAP is still
+// off the bridge. A parameter, not a lookup: see the note above
+// applyEgressPolicyToTap.
+func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
 	tStart := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
@@ -740,8 +912,50 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	// Only clean up a jail dir THIS call created.
+	//
+	// The error paths below used to os.RemoveAll(jailDir) unconditionally, and
+	// MkdirAll is a no-op on a directory that already exists — so a restore for
+	// a sandbox that already has a jail (a retry, or anything running
+	// concurrently) would adopt the LIVE directory and then delete it on the way
+	// out: rootfs, the sandbox's egress CA key, and any file another path was
+	// mid-write on. That is where
+	//
+	//   [failed_start] inject boot environment: stage env file:
+	//   open /var/platinum/data/vms/sbx_…/env: no such file or directory
+	//
+	// came from on 2026-08-09 — writeEnvIntoOverlay staged into a directory this
+	// function had removed underneath it. Cleanup that deletes something it did
+	// not create is not cleanup.
+	_, jailStatErr := os.Stat(jailDir)
+	createdJail := os.IsNotExist(jailStatErr)
 	if err := os.MkdirAll(jailDir, 0755); err != nil {
 		return "", err
+	}
+	// Named so the intent survives: "undo what we made", not "wipe the path".
+	cleanupJailIfOurs := func() {
+		if createdJail {
+			_ = os.RemoveAll(jailDir)
+		}
+	}
+	// A warm restore cannot modify the mounted rootfs offline, but it can mint
+	// the host-only key before CH starts and overlap the public trust import
+	// with network reconfiguration/IP verification once the guest answers.
+	// Parse here so a malformed create-time policy fails before a VM is launched.
+	var guestCA *sandboxCA
+	if egress != nil {
+		pol, parseErr := egresspolicy.Parse(*egress)
+		if parseErr != nil {
+			cleanupJailIfOurs()
+			return "", fmt.Errorf("parse create-time network policy: %w", parseErr)
+		}
+		if pol.NeedsCA() {
+			guestCA, err = loadOrCreateSandboxCA(sandboxID, jailDir)
+			if err != nil {
+				cleanupJailIfOurs()
+				return "", fmt.Errorf("egress CA: %w", err)
+			}
+		}
 	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
@@ -751,9 +965,9 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
-	if out, err := exec.Command("cp", "--reflink=auto",
-		filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("reflink rootfs: %w: %s", err, out)
+	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)
+	if err != nil {
+		return "", err
 	}
 
 	// Allocate fresh IP/TAP/MAC for this clone.
@@ -828,14 +1042,15 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// during the api.sock-wait + template-mutex + resume window below (can be
 	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this
 	// entry to publish failed-start if CH dies during setup.
+	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
 		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
-		cpu: cpu, ramMb: ramMb,
+		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd)
+	go watchCHExit(sandboxID, cmd, epoch)
 	tCh := time.Now()
 
 	// Wait for api.sock to exist (CH writes it once it's ready).
@@ -884,6 +1099,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	conn.Close()
 	tReady := time.Now()
 
+	// Trust installation is necessary before the credential can arm, but it is
+	// independent of the mandatory MAC/IP move and reachability gate below.
+	// Run both at once so the CA does not become a second readiness phase.
+	var caInstall <-chan error
+	if guestCA != nil && !caPreparedForBoot(sandboxID, guestCA) {
+		done := make(chan error, 1)
+		go func() { done <- installCAInGuest(sandboxID, guestCA) }()
+		caInstall = done
+	}
+
 	// Stamp the unique per-clone MAC BEFORE reconfigure_net (so the IP lands on it).
 	// Stateful clones share the snapshot's baked MAC otherwise → bridge can only
 	// unicast to one of them and the rest stall on inbound. Synchronous + idempotent.
@@ -912,8 +1137,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// sandbox never has a route out. The policy is keyed on newIP, which the
 	// guest is in the middle of moving onto, so it has to be installed before
 	// the interface joins the segment rather than after.
-	if w, ok := takePendingEgress(sandboxID); ok {
-		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, w); err != nil {
+	if egress != nil {
+		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, *egress); err != nil {
 			stopVM(sandboxID)
 			return "", fmt.Errorf("apply create-time network policy: %w", err)
 		}
@@ -956,6 +1181,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err := writeGuestEnv(sandboxID, envVars); err != nil {
 		log.Printf("[host-agent] %s restoreClone env write: %v (CP post-push will cover)", sandboxID, err)
 	}
+	if caInstall != nil {
+		if err := <-caInstall; err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("install egress CA during restore: %w", err)
+		}
+		markGuestCAReady(sandboxID, guestCA)
+	}
 
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)
 	// and start the net keepalive that works around the CH-v52 missed-RX-interrupt
@@ -970,10 +1202,15 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		startGuestNetKeepalive(sandboxID)
 	}()
 
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
+	// clone= is broken out of ch= because the two cannot be told apart from the
+	// outside and one of them is the whole cost: ch=507791ms on node-1
+	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
+	// those commands had to assume which.
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
+		msClone,
 		tResume.Sub(tCh).Milliseconds(),
 		tReady.Sub(tResume).Milliseconds(),
 		tReconf.Sub(tReady).Milliseconds(),
@@ -988,8 +1225,11 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 // InvalidSharedMemoryWithMergeable at parse time, so a single legacy snapshot
 // can fail every restore against it. Modest KSM-dedup loss for restore
 // correctness — the right trade.
-// `newVfsdSock` (optional) rewrites the virtio-fs vhost-user socket to point at the clone's
-// per-jail daemon instead of the builder's stale path (the snapshot bakes in absolute paths).
+// `newVfsdSock` (optional) rewrites the generic virtio-fs vhost-user socket
+// to point at the clone's per-jail daemon instead of the builder's stale path
+// (the snapshot bakes in absolute paths). Shared-volume devices are never
+// rewritten: they are hot-plugged after a guest is ready and must not be
+// rebound to the generic share daemon during clone/restore.
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, newVfsdSock ...string) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
@@ -1022,6 +1262,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 			vs["socket"] = newVsockSock
 		}
 	}
+	stripSharedVolumeFSDevices(c)
 	// virtio-fs vhost-user socket: snapshot has the BUILDER's
 	// /var/platinum/data/vms/<builderId>/virtiofs.sock path; CH on restore
 	// tries to connect there and fails with "Cannot create virtio-fs device:
@@ -1085,6 +1326,86 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 		return nil, err
 	}
 	return out, nil
+}
+
+// stripSharedVolumeFSDevices removes only object-backed hot-plug devices from
+// a CH config.  The tag and socket forms are both checked because old snapshots
+// can predate the explicit id field.  Letting patchSnapshotConfig rewrite such
+// a socket to virtiofs.sock would bind a shared-volume tag to the generic jail
+// share on restore; a later add-fs then collides with the stale tag/device.
+//
+// This is deliberately conservative: the generic pt-share device remains for
+// the existing generic-share restore path, while every known shared-volume
+// representation is dropped. Cloud Hypervisor accepts a restored snapshot with
+// an fs device omitted; shared volumes are recreated only post-ready.
+func stripSharedVolumeFSDevices(c map[string]any) bool {
+	fsList, ok := c["fs"].([]any)
+	if !ok {
+		return false
+	}
+	filtered := make([]any, 0, len(fsList))
+	removed := false
+	for _, entry := range fsList {
+		fm, ok := entry.(map[string]any)
+		if ok && isSharedVolumeFSDevice(fm) {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	if !removed {
+		return false
+	}
+	if len(filtered) == 0 {
+		delete(c, "fs")
+	} else {
+		c["fs"] = filtered
+	}
+	return true
+}
+
+func isSharedVolumeFSDevice(device map[string]any) bool {
+	for _, key := range []string{"id", "tag"} {
+		if value, _ := device[key].(string); strings.HasPrefix(value, "ptsv-") {
+			return true
+		}
+	}
+	if socket, _ := device["socket"].(string); strings.Contains(filepath.Base(socket), "shared-volume-") {
+		return true
+	}
+	return false
+}
+
+// sanitizeSharedVolumeSnapshotConfig closes the final historical-snapshot
+// loophole after a successful pre-pause quiesce. Current pause code removes all
+// shared devices before asking CH to snapshot; this also strips a stale device
+// from a snapshot config created by an older agent, so it can never restore as
+// a generic-share binding. The caller treats a parse/write failure as an
+// explicit failed snapshot and resumes the guest instead of publishing it.
+func sanitizeSharedVolumeSnapshotConfig(cfgPath string) (bool, error) {
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return false, fmt.Errorf("read snapshot config: %w", err)
+	}
+	var c map[string]any
+	if err := json.Unmarshal(b, &c); err != nil {
+		return false, fmt.Errorf("parse snapshot config: %w", err)
+	}
+	if !stripSharedVolumeFSDevices(c) {
+		return false, nil
+	}
+	out, err := json.Marshal(c)
+	if err != nil {
+		return false, fmt.Errorf("encode snapshot config: %w", err)
+	}
+	tmp := cfgPath + ".shared-volumes.new"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return false, fmt.Errorf("write sanitized snapshot config: %w", err)
+	}
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		return false, fmt.Errorf("install sanitized snapshot config: %w", err)
+	}
+	return true, nil
 }
 
 // prepGuestForSnapshot asks invm-agent to sync + drop_caches + zero-touch free RAM.

@@ -1,0 +1,119 @@
+// In-process wakeup bus for host command delivery.
+//
+// THE PROBLEM. Host agents busy-poll POST /internal/hosts/:id/commands/poll every
+// 25 ms, and every poll runs a WRITE transaction (SELECT ... FOR UPDATE SKIP LOCKED
+// feeding UPDATE ... RETURNING). Measured on prod 2026-08-02: that single endpoint is
+// 55.6% of ALL database table-scan load and ~50 of 57 transactions/sec. It is also
+// self-clocked — the loop is `sleep(25ms) + round trip` — so the cost scales with
+// database RTT, not with how much work there is. At 13.75 ms (today) each host burns
+// ~25 polls/sec; against a US control plane on the EU database it would be ~9 polls/sec
+// while permanently pinning most of a pooled connection, and three US hosts would
+// exhaust the whole 25-backend budget before serving a single customer request.
+//
+// THE FIX. Long-poll: the host asks for work and the SERVER holds the request open
+// until work exists. Idle costs one request per wait window instead of forty per second,
+// and delivery gets FASTER — a command enqueued now returns immediately instead of
+// waiting out the remainder of a 25 ms sleep.
+//
+// WHY IN-PROCESS IS SUFFICIENT. This bus only has to connect "something enqueued a
+// command" to "a host is waiting for one". Both happen inside a single CP process:
+// prod runs exactly one (`platinum-control-plane@blue`, one `bun run src/server.ts`),
+// and the reconciler + seedBaker — the two biggest enqueuers — run in that same process
+// under the region leader. No Redis, no LISTEN/NOTIFY (which the PlanetScale transaction
+// pooler cannot support anyway, see db/client.ts).
+//
+// CORRECTNESS DOES NOT DEPEND ON THIS BUS. It is a latency optimisation layered on top
+// of an unchanged claim query. A missed wakeup costs one wait window of delay, never a
+// lost command:
+//   - blue-green deploys briefly run two processes, so green's enqueue cannot wake a
+//     host long-polling on blue. Bounded by the wait cap.
+//   - an old host agent that does not send `wait_ms` polls exactly as it does today.
+//   - an old CP that ignores `wait_ms` returns immediately; the agent falls back to its
+//     own sleep.
+// Both directions degrade to current behaviour, so this can roll out in either order.
+
+/** Waiters keyed by host id. A Set because two CP colours may briefly both serve a host. */
+const waiters = new Map<string, Set<() => void>>();
+
+/**
+ * Signal that `hostId` has work. Called after a host_commands INSERT commits.
+ *
+ * Fire-and-forget and never throws: a wakeup failure must not fail the enqueue that
+ * triggered it — the command is already durable in Postgres and the waiter's timeout
+ * is the backstop.
+ */
+export function wakeHost(hostId: string): void {
+  const set = waiters.get(hostId);
+  if (!set || set.size === 0) return;
+  // Copy before iterating: each resolver removes itself from the live Set.
+  for (const resolve of [...set]) {
+    try { resolve(); } catch { /* a dead waiter must not block the rest */ }
+  }
+}
+
+/**
+ * Wait until `hostId` has work, or `timeoutMs` elapses. Resolves true if woken by an
+ * enqueue, false on timeout — the caller re-runs the claim query either way, because a
+ * command may have been enqueued by another process (or another CP colour) that could
+ * not reach this bus.
+ *
+ * `signal` aborts the wait when the client disconnects or the server drains, so a
+ * shutting-down CP does not hold requests open for the full window.
+ */
+export function waitForWork(hostId: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    const set = waiters.get(hostId) ?? new Set();
+    if (!waiters.has(hostId)) waiters.set(hostId, set);
+
+    const finish = (woken: boolean) => {
+      if (done) return;
+      done = true;
+      set.delete(fire);
+      if (set.size === 0) waiters.delete(hostId);   // don't leak an entry per host forever
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(woken);
+    };
+    const fire = () => finish(true);
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+
+    set.add(fire);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Waiting hosts, for /metrics and tests. */
+export function waitingHostCount(): number {
+  return waiters.size;
+}
+
+// Drain. Owned here rather than imported from server.ts, which would be a cycle
+// (server.ts mounts the hosts route that calls this).
+let draining = false;
+
+/**
+ * Stop long-polling and release every open waiter. Called from the SIGTERM path.
+ *
+ * Without this a blue-green swap would sit behind up to `wait_ms` of held-open requests
+ * per host — turning a fast swap into a stall, exactly the class of problem the graceful
+ * shutdown work was done to avoid. After this the endpoint answers immediately with
+ * whatever the claim returns, so agents fall back to their own poll interval.
+ */
+export function drainWaiters(): void {
+  draining = true;
+  resetWaiters();
+}
+
+/** True once SIGTERM has been seen: new waits return immediately. */
+export function waitsDisabled(): boolean {
+  return draining;
+}
+
+/** Test-only: drop all waiters so one test cannot leak state into the next. */
+export function resetWaiters(): void {
+  for (const set of waiters.values()) for (const resolve of [...set]) { try { resolve(); } catch {} }
+  waiters.clear();
+}

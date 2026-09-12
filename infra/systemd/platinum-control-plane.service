@@ -38,6 +38,18 @@ WorkingDirectory=/opt/platinum/apps/api
 # of a cryptic systemd "Failed to load environment file" before bun runs.
 EnvironmentFile=-/etc/platinum/control-plane.env
 
+# ── Plaintext-never-hits-disk ───────────────────────────────────────────────
+# The control plane decrypts stored secrets in order to seal them for a host, so
+# plaintext exists transiently in this process's memory. Both kernel paths that
+# would spill that memory to persistent storage are closed:
+#
+#   LimitCORE=0     — no core dump on crash (a dump would contain every secret
+#                     decrypted since boot).
+#   MemorySwapMax=0 — anonymous pages holding plaintext are never written to
+#                     swap. Requires cgroup v2 (Ubuntu 22.04+ default).
+LimitCORE=0
+MemorySwapMax=0
+
 ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always
 RestartSec=2

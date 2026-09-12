@@ -59,12 +59,15 @@ mock.module('../auth/schema', () => ({
   bauthOrganization: { _name: 'bauth_organization' } as any,
   bauthUser:         { _name: 'bauth_user' } as any,
   bauthMember:       { _name: 'bauth_member' } as any,
+  bauthOAuthClient:  { _name: 'bauth_oauth_client' } as any,
+  bauthSession:      { _name: 'bauth_session' } as any,
 }));
 
 // Silence audit writes.
 mock.module('../audit', () => ({
   auditRaw:  async () => undefined,
   ctxActor:  () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
+  audit:     async () => undefined,
 }));
 
 // Deterministic email path — helper never actually calls Mailtrap.
@@ -80,10 +83,19 @@ mock.module('../email/templates/invite', () => ({
 
 // drizzle-orm helpers used at import time. Return no-ops that satisfy the
 // call shape — the stubbed db above doesn't inspect them.
+// This is a WHOLE-module replacement, so it has to cover every helper anything
+// in adminRoute's import graph names — not just this file's own usage.
 mock.module('drizzle-orm', () => ({
-  sql: (strings: TemplateStringsArray, ..._v: any[]) => strings.join(''),
+  sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { join: () => '' }),
   eq:  () => ({}),
+  asc: () => ({}),
   and: () => ({}),
+  gt:  () => ({}),
+  lt:  () => ({}),
+  ne:  () => ({}),
+  or:  () => ({}),
+  isNull:  () => ({}),
+  inArray: () => ({}),
 }));
 
 const { adminRoute } = await import('./admin');

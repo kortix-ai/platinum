@@ -78,6 +78,15 @@ export async function makeHost(
 // present it lands in payload.templateId (the column has no FK — host_commands
 // .payload is opaque jsonb). Supports both maxAttempts (#190 retry-fencing) and
 // finishedAt (#192 stall-detector timing).
+//
+// `attempts` is settable because the pair (attempts, max_attempts) is now a
+// LOAD-BEARING FACT, not bookkeeping: claimDueBackups (reconciler.ts) reads
+// `attempts >= max_attempts` to tell a chain that ran out of retries from one
+// the retry machinery declined to retry at all — the auto-stop race finalizes on
+// attempt 1 of 3 and must NOT back a sandbox off its backups. A fixture that
+// cannot express "attempt 1 of 3" cannot test either side of that, and the
+// column's default of 0 makes the silent direction the wrong one: a backoff test
+// written without it asserts against a row no production path ever produces.
 export async function makeHostCommand(
   pg: PG,
   rel: { hostId: string; templateId?: string | null; sandboxId?: string | null },
@@ -87,27 +96,37 @@ export async function makeHostCommand(
     status?: string;
     createdAt?: Date;
     finishedAt?: Date | null;
+    attempts?: number;
     maxAttempts?: number;
+    errorMessage?: string | null;
   } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('cmd_test');
   const payload = rel.templateId ? { templateId: rel.templateId } : {};
   await pg`INSERT INTO host_commands
-           (id, host_id, sandbox_id, op, payload, status, created_at, finished_at, max_attempts)
+           (id, host_id, sandbox_id, op, payload, status, created_at, finished_at, attempts, max_attempts, error_message)
            VALUES (${id}, ${rel.hostId}, ${rel.sandboxId ?? null}, ${opts.op ?? 'template.build_from_image'},
                    ${pg.json(payload)}, ${opts.status ?? 'pending'},
-                   ${opts.createdAt ?? new Date()}, ${opts.finishedAt ?? null}, ${opts.maxAttempts ?? 1})`;
+                   ${opts.createdAt ?? new Date()}, ${opts.finishedAt ?? null},
+                   ${opts.attempts ?? 0}, ${opts.maxAttempts ?? 1}, ${opts.errorMessage ?? null})`;
   return id;
 }
 
 export async function makeSandbox(
   pg: PG,
   rel: { orgId: string; templateId: string; hostId?: string | null },
-  opts: { id?: string; state?: string; billedThrough?: string } = {},
+  // `createdBy` matters more than it looks: production always populates it from
+  // the authenticated caller, and it is what makes billing attribute usage to a
+  // USER as well as an org. Leaving it unsettable meant no test could ever reach
+  // the per-user billing tables, so an entire writer went unexercised while
+  // firing on the very first real settlement.
+  // `diskGb` is settable so storage metering can actually be driven.
+  opts: { id?: string; state?: string; billedThrough?: string; createdBy?: string | null; diskGb?: number; runtime?: string } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('sbx_test');
-  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at)
-           VALUES (${id}, ${rel.orgId}, ${rel.templateId}, ${rel.hostId ?? null}, ${opts.state ?? 'running'}, 1, 512, 2, now())`;
+  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_by, created_at, runtime)
+           VALUES (${id}, ${rel.orgId}, ${rel.templateId}, ${rel.hostId ?? null}, ${opts.state ?? 'running'}, 1, 512,
+                   ${opts.diskGb ?? 2}, ${opts.createdBy ?? null}, now(), ${opts.runtime ?? 'microvm'})`;
   // Seed the metering watermark, exactly as POST /v1/sandboxes does. The sampler
   // INNER JOINs this table (it is the billing anchor), so a sandbox without a
   // watermark is invisible to billing — which is the correct production behaviour
@@ -129,6 +148,7 @@ export async function makeSandbox(
  * a cascade either. Safe to call for an org that has no billing rows.
  */
 export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
+  await pg`DELETE FROM billing_request_watermarks WHERE org_id = ${orgId}`;
   // audit_events references the org NO ACTION too, so it must go first or the
   // org DELETE raises 23503 and the fixture leaks into the dev DB, where the
   // next suite's auto-topup sweep happily treats it as a live candidate.
@@ -139,10 +159,33 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   await pg`DELETE FROM topup_attempts           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_payment_methods  WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_refund_requests  WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_invoices         WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_orders           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_customers        WHERE org_id = ${orgId}`;
   await pg`DELETE FROM credit_accounts          WHERE org_id = ${orgId}`;
   await pg`DELETE FROM user_spend_limits        WHERE org_id = ${orgId}`;
   await pg`DELETE FROM org_tombstones           WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_suspensions          WHERE org_id = ${orgId}`;
+  // The period accumulators carry an ON DELETE NO ACTION foreign key to the
+  // organisation, deliberately — usage is a financial record and must not
+  // vanish because an org row was removed. That means the test teardown has to
+  // clear them explicitly, exactly like credit_accounts above; without this the
+  // final DELETE fails on the FK and every suite that settles a sandbox leaks
+  // its fixture org.
+  await pg`DELETE FROM billing_usage_period_user WHERE org_id = ${orgId}`;
+  // Segments carry the same NO ACTION key for the same reason. Added when the
+  // sampler started writing them: any suite that settles a sandbox in 'dual' or
+  // 'accumulators' now leaves segment rows behind, and without this the org
+  // DELETE below raises 23503 and the fixture leaks -- the exact failure the
+  // period accumulators above already caused once.
+  await pg`DELETE FROM billing_usage_segments    WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
+  // AGAIN, immediately before the org row. The first delete above runs before
+  // fifteen others, and an in-process audit writer flushing a late event for
+  // this org — the org-delete audit itself — can land in that window. Measured
+  // once the merged tree ran everything in one process: auth.orgdelete.int
+  // raised 23503 on this exact row while passing alone. Idempotent, so it is
+  // free when nothing raced.
+  await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

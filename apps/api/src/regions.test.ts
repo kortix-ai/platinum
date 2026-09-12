@@ -8,7 +8,6 @@ import {
   resolveRegionToDatacenters, listRegions,
   normalizeToPublicRegion, publicRegionForDatacenter, isPublicRegion, isKnownDatacenter,
 } from './regions';
-import { DEFAULT_REGIONS } from './regionsDefault';
 
 // The datacenters live hosts report TODAY (hosts.region): fr-par = the EU dev
 // box, nl-ams = the prod cluster. If a new DC is added it MUST be mapped into a
@@ -29,7 +28,12 @@ test('every live datacenter is mapped to a public region (none orphaned)', () =>
 });
 
 test('resolveRegionToDatacenters: public → its DCs, legacy DC → [dc], unknown/empty → null', () => {
-  expect(resolveRegionToDatacenters('eu-west')).toEqual(DEFAULT_REGIONS['eu-west'].datacenters);
+  // Resolve against the live registry. A developer database may intentionally
+  // override placement.regions, so comparing the resolver to the code fallback
+  // makes this otherwise-pure invariant depend on stale local app_config.
+  const liveEuWest = listRegions().find((region) => region.key === 'eu-west');
+  expect(liveEuWest).toBeDefined();
+  expect(resolveRegionToDatacenters('eu-west')).toEqual(liveEuWest!.datacenters);
   expect(resolveRegionToDatacenters('fr-par')).toEqual(['fr-par']);   // legacy raw DC pin
   expect(resolveRegionToDatacenters('us-moon')).toBeNull();           // unknown → anywhere
   expect(resolveRegionToDatacenters('')).toBeNull();

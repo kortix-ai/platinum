@@ -21,9 +21,11 @@ import { whoamiCommand } from './commands/whoami';
 import { sandboxCommand } from './commands/sandbox';
 import { templateCommand } from './commands/template';
 import { volumeCommand } from './commands/volume';
+import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
+import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { billingCommand } from './commands/billing';
 import { auditCommand } from './commands/audit';
@@ -45,9 +47,11 @@ const main = defineCommand({
     sandbox: sandboxCommand,
     template: templateCommand,
     volume: volumeCommand,
+    worker: workerCommand,
     regions: regionsCommand,
     app: appCommand,
     key: keyCommand,
+    secret: secretCommand,
     webhook: webhookCommand,
     billing: billingCommand,
     audit: auditCommand,
@@ -111,6 +115,12 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
     ['pt key scopes', 'list available scopes + presets'],
+  ],
+  'pt secret': [
+    ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
+    ['pt secret bind search-api --sandbox <id> --env-name SEARCH_API', 'let one sandbox spend it'],
+    ['pt secret rotate <sec_id>', 'new value, same bindings — no sandbox is recreated'],
+    ['pt secret update <sec_id> --allow api.example.com,files.example.com', 'edit name/description/routing (never the value)'],
   ],
   'pt webhook': [
     ['pt webhook create --url https://example.com/hook', 'add an endpoint (secret shown once)'],

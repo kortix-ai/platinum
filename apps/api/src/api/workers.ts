@@ -1,0 +1,244 @@
+// WORKERS: DEPLOY WITHOUT STORAGE CREDENTIALS.
+//
+// A cell serves the Worker whose folder it was created for (`worker` on the
+// sandbox → the host roots CELLD_BUCKET at orgs/<org>/workers/<name>). Until
+// this router the only way to put a bundle there was `celld deploy` with the
+// platform's own S3 credentials — which a customer can never hold. Measured on
+// dev 2026-09-04: that is exactly how the first bundle got there.
+//
+// The layout is celld's, byte for byte, so a node reads it with no shim:
+//   deploy/<script>/<version>/index.js       the bundle
+//   deploy/<script>/<version>/manifest.json  celld's manifest (schema_version 1)
+//   deploy/<script>/current.json             pointer, and
+//   deploy/current.json                      the pointer a node boots from
+// plus one index of ours, versions/<version>.json, so activate can find the
+// script a version belongs to without listing.
+//
+// Keys are built from the authenticated org and a validated name — never from
+// the request path verbatim — and live at the bucket ROOT (the host's cell
+// gateway roots cells there, not under PT_S3_PREFIX).
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import type { AuthCtx } from '../auth';
+import { s3Cfg, makeClient } from '../s3';
+import { audit } from '../audit';
+
+const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const VERSION = /^[0-9a-f]{16}$/;
+const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 256 * 1024;
+
+const RESERVED_MODULE_NAMES = new Set(['manifest.json', '.', '..']);
+const Manifest = z.object({
+  script_name: z.string().regex(NAME, 'script_name is 1-63 of [a-z0-9-]'),
+  // The bundle's file name INSIDE the version folder. Two names in that folder
+  // are not the bundle: manifest.json is written right after the bundle under
+  // the same key (a manifest.json module boots its own manifest as code), and
+  // '.'/'..' are not files. Refused by name (found 2026-09-05).
+  main_module: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/)
+    .refine((v) => !RESERVED_MODULE_NAMES.has(v), { message: 'main_module cannot be manifest.json, "." or ".." — those are not the bundle' }),
+  do_classes: z.array(z.string()).default([]),
+  sqlite_classes: z.array(z.string()).default([]),
+  raw_metadata: z.record(z.unknown()).default({}),
+}).strip();
+
+const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
+const pointer = (script: string, version: string) =>
+  JSON.stringify({ script_name: script, version, prefix: `deploy/${script}/${version}`, rollout: { percent: 100 } }, null, 2) + '\n';
+
+function store() {
+  const cfg = s3Cfg();
+  return cfg ? makeClient(cfg) : null;
+}
+async function readJson(client: any, key: string): Promise<any | null> {
+  // One round trip: a missing key throws, and that is the "null" answer. The
+  // earlier exists()+text() pair doubled every read against a remote bucket.
+  try { return JSON.parse(await client.file(key).text()); } catch { return null; }
+}
+
+// THE LIST IS CACHED PER ORG. Listing means an object-store LIST plus one
+// pointer read per worker, against a bucket in another datacenter: measured
+// 3-5 s on dev for a single worker, while GET /v1/sandboxes took 90 ms. A
+// write through this API (a version upload, an activation) drops the org's
+// entry, so the page never shows a stale version after its own deploy.
+const LIST_TTL_MS = 30_000;
+const listCache = new Map<string, { at: number; workers: Promise<any[]> }>();
+export function forgetWorkerList(orgId: string): void { listCache.delete(orgId); }
+export function listWorkers(client: any, orgId: string): Promise<any[]> {
+  const hit = listCache.get(orgId);
+  if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.workers;
+  const workers = (async () => {
+    const l = await client.list({ prefix: `orgs/${orgId}/workers/`, delimiter: '/' });
+    const names = ((l.commonPrefixes ?? []) as { prefix: string }[])
+      .map((p) => p.prefix.slice(`orgs/${orgId}/workers/`.length).replace(/\/$/, '')).filter((n) => NAME.test(n));
+    // ONLY what the bucket says is cached. The cell count comes from the DB on
+    // every request (one grouped query, below): a cell created or deleted through
+    // /v1/sandboxes never passes through this file, so it can invalidate
+    // nothing — with the count inside the cache the Workers page showed the old
+    // number for up to 30 s after its own create (proved by the int test).
+    // A folder is a worker only if something was DEPLOYED to it. A cell's celld
+    // writes fleet/ and nodes/ under its worker's folder from the first boot, so
+    // a cell created for a name nobody deployed leaves a folder behind when it
+    // is deleted — and that ghost stayed in the list (version null, cells 0)
+    // forever (dev, 2026-09-05: shop-e2e-cellsonly). Live cells re-add a
+    // deploy-less name below, for as long as they live.
+    const rows = await Promise.all(names.map(async (name) => {
+      const cur = await readJson(client, root(orgId, name) + 'deploy/current.json');
+      return cur ? { name, script_name: cur.script_name ?? null, version: cur.version ?? null } : null;
+    }));
+    return rows.filter((r): r is { name: string; script_name: any; version: any } => r !== null);
+  })();
+  listCache.set(orgId, { at: Date.now(), workers });
+  workers.catch(() => listCache.delete(orgId));   // a failed listing is not worth remembering
+  return workers;
+}
+/** Live cells per worker for one org — one query, never cached. */
+async function cellCounts(orgId: string): Promise<Map<string, number>> {
+  const rows = await db.select({ worker: sandboxes.worker, n: sql<number>`count(*)::int` }).from(sandboxes)
+    .where(and(eq(sandboxes.orgId, orgId), isNull(sandboxes.deletedAt), sql`${sandboxes.worker} is not null`))
+    .groupBy(sandboxes.worker);
+  return new Map(rows.map((r) => [r.worker as string, Number(r.n)]));
+}
+async function cellsOf(orgId: string, name: string) {
+  const rows = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
+    .where(and(eq(sandboxes.orgId, orgId), eq(sandboxes.worker, name), isNull(sandboxes.deletedAt)));
+  return rows;
+}
+
+export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .get('/', async (c) => {
+    const auth = c.get('auth');
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const [base, counts] = await Promise.all([listWorkers(client, auth.orgId), cellCounts(auth.orgId)]);
+    // A worker the bucket has never heard of — a cell created before any
+    // version was deployed — is still a worker: it shows with no version and
+    // its cell count, the way GET /:name already answers for it. Without this
+    // the list was empty while the cell ran (found 2026-09-05).
+    const known = new Set(base.map((w) => w.name));
+    const cellsOnly = [...counts.keys()].filter((n) => !known.has(n) && NAME.test(n)).sort()
+      .map((name) => ({ name, script_name: null, version: null }));
+    return c.json({ workers: [...base, ...cellsOnly].map((w) => ({ ...w, cells: counts.get(w.name) ?? 0 })) });
+  })
+  .get('/:name', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const [cur, cells] = await Promise.all([readJson(client, root(auth.orgId, name) + 'deploy/current.json'), cellsOf(auth.orgId, name)]);
+    if (!cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    return c.json({ name, script_name: cur?.script_name ?? null, version: cur?.version ?? null, prefix: cur?.prefix ?? null, cells });
+  })
+  // GET /:name/versions — every uploaded version, newest first, with the active
+  // one marked. The Workers page activates from this list; until it existed the
+  // page asked for 16 hex characters typed by hand.
+  .get('/:name/versions', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const [cur, l, cells] = await Promise.all([
+      readJson(client, root(auth.orgId, name) + 'deploy/current.json'),
+      client.list({ prefix: root(auth.orgId, name) + 'versions/' }),
+      cellsOf(auth.orgId, name),
+    ]);
+    const keys = ((l.contents ?? []) as { key: string }[]).map((o) => o.key).filter((k) => /\/versions\/[0-9a-f]{16}\.json$/.test(k));
+    if (keys.length === 0 && !cur && cells.length === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    const versions = (await Promise.all(keys.map(async (k) => {
+      const version = k.slice(-21, -5);
+      const idx = await readJson(client, k);
+      return { version, script_name: idx?.script_name ?? null, bytes: idx?.bytes ?? null, uploaded_at: idx?.uploaded_at ?? null, active: cur?.version === version };
+    }))).sort((a, b) => (b.uploaded_at ?? '').localeCompare(a.uploaded_at ?? '') || a.version.localeCompare(b.version));
+    return c.json({ name, active: cur?.version ?? null, versions });
+  })
+  .post('/:name/versions', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const declared = Number(c.req.header('content-length') ?? '');
+    if (Number.isFinite(declared) && declared > MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES) {
+      return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
+    }
+    const body = await c.req.parseBody();
+    const bundle = body['bundle'];
+    const manifestRaw = body['manifest'];
+    if (!(bundle instanceof Blob)) return c.json({ error: 'multipart field "bundle" (the built module) is required', code: 'bad_request' }, 400);
+    if (bundle.size > MAX_BUNDLE_BYTES) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
+    const manifestText = manifestRaw instanceof Blob ? await manifestRaw.text() : typeof manifestRaw === 'string' ? manifestRaw : '';
+    if (manifestText.length > MAX_MANIFEST_BYTES) return c.json({ error: 'manifest too large', code: 'payload_too_large' }, 413);
+    let manifestIn: unknown;
+    try { manifestIn = JSON.parse(manifestText); } catch { return c.json({ error: 'multipart field "manifest" must be JSON', code: 'bad_request' }, 400); }
+    const parsed = Manifest.safeParse(manifestIn);
+    if (!parsed.success) return c.json({ error: 'manifest: ' + parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const m = parsed.data;
+    const bytes = new Uint8Array(await bundle.arrayBuffer());
+    // celld's version and module digest: the first 16 hex of sha256 (measured
+    // against a manifest celld itself wrote). Content-addressed, so the same
+    // bundle is the same version.
+    const digest = new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+    const version = digest.slice(0, 16);
+    const manifest = {
+      schema_version: 1,
+      version,
+      script_name: m.script_name,
+      main_module: m.main_module,
+      do_classes: m.do_classes,
+      sqlite_classes: m.sqlite_classes,
+      modules: [{ name: m.main_module, bytes: bytes.byteLength, sha256: digest.slice(0, 16) }],
+      raw_metadata: m.raw_metadata,
+    };
+    const base = root(auth.orgId, name) + `deploy/${m.script_name}/${version}/`;
+    // A VERSION IS CONTENT-ADDRESSED BY ITS BUNDLE, and celld caches by version.
+    // Re-uploading the same bundle with a DIFFERENT manifest (a binding added,
+    // a var changed) used to overwrite manifest.json under the same version id:
+    // a cell already pinned to it would boot with the old one, and nothing
+    // said so (this happened on dev 2026-09-05 while adding the queue's service
+    // binding). The same bundle with the same manifest is an idempotent
+    // re-deploy and stays 201; a different manifest must be a different bundle.
+    const existing = await readJson(client, base + 'manifest.json');
+    if (existing) {
+      const pick = (x: any) => JSON.stringify({ script_name: x.script_name, main_module: x.main_module, do_classes: x.do_classes, sqlite_classes: x.sqlite_classes, raw_metadata: x.raw_metadata });
+      if (pick(existing) !== pick(manifest)) {
+        return c.json({ error: `version ${version} already exists with a different manifest — a version is its bundle; change the bundle (a comment will do) to deploy a new manifest`, code: 'version_manifest_conflict', version }, 409);
+      }
+    }
+    await client.write(base + m.main_module, bytes);
+    await client.write(base + 'manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+    await client.write(root(auth.orgId, name) + `versions/${version}.json`,
+      JSON.stringify({ script_name: m.script_name, bytes: bytes.byteLength, uploaded_at: new Date().toISOString() }));
+    await audit(c, 'worker.version_upload', { resourceType: 'worker', resourceId: name,
+      metadata: { version, script_name: m.script_name, bytes: bytes.byteLength } });
+    forgetWorkerList(auth.orgId);
+    return c.json({ name, script_name: m.script_name, version, prefix: `deploy/${m.script_name}/${version}`, bytes: bytes.byteLength }, 201);
+  })
+  .post('/:name/activate', async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('name');
+    if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    const client = store();
+    if (!client) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
+    const body = z.object({ version: z.string().regex(VERSION) }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: 'version: 16 hex characters, from POST …/versions', code: 'bad_request' }, 400);
+    const { version } = body.data;
+    const idx = await readJson(client, root(auth.orgId, name) + `versions/${version}.json`);
+    if (!idx?.script_name) return c.json({ error: `no such version ${version} for worker ${name}`, code: 'not_found' }, 404);
+    const script = String(idx.script_name);
+    if (!(await client.file(root(auth.orgId, name) + `deploy/${script}/${version}/manifest.json`).exists())) {
+      return c.json({ error: `version ${version} has no manifest`, code: 'not_found' }, 404);
+    }
+    await client.write(root(auth.orgId, name) + `deploy/${script}/current.json`, pointer(script, version));
+    await client.write(root(auth.orgId, name) + 'deploy/current.json', pointer(script, version));
+    forgetWorkerList(auth.orgId);
+    const cells = await cellsOf(auth.orgId, name);
+    await audit(c, 'worker.activate', { resourceType: 'worker', resourceId: name,
+      metadata: { version, script_name: script, cells: cells.map((s) => s.id) } });
+    // celld 0.3.0 loads a deployment at startup; 0.4.0 polls the pointer.
+    return c.json({ name, script_name: script, version, cells, restart_required: true });
+  });

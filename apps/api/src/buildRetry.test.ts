@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -132,5 +132,465 @@ describe('git source failures', () => {
     expect(isTerminalBuildFailure(null, "fatal: unable to access 'https://git.example/x.git': Could not resolve host: git.example")).toBe(false);
     expect(isTerminalBuildFailure(null, "fatal: unable to access 'https://git.example/x.git': Connection timed out")).toBe(false);
     expect(isTerminalBuildFailure(null, 'error: RPC failed; HTTP 503 curl 22')).toBe(false);
+  });
+});
+
+// ── Deterministic Dockerfile failures must not be retried ──────────────────
+//
+// 2026-07-29: a customer's meta-template build failed on a heredoc COPY —
+//
+//   Error: building at STEP "COPY --chown=kortix:kortix <<'KORTIX_META_AGENT_GUIDE' /workspace/AGENTS.md":
+//   checking on sources under "…/ctx": copier: stat: "/<<KORTIX_META_AGENT_GUIDE": no such file or directory
+//
+// buildah 1.33 cannot parse heredocs, so it looked for a literal file named
+// `<<TAG`. Identical on every attempt, but `podman build: exit status 125` fell
+// through to the retry default: three ~9-minute attempts, then "build failed"
+// with no reason. Heredocs are expanded before the build now (heredoc.go); this
+// makes sure the whole missing-COPY-source CLASS costs one attempt, not three.
+
+describe('deterministic Dockerfile failures are terminal', () => {
+  const PROD_HEREDOC_LOG =
+    `Error: building at STEP "COPY --chown=kortix:kortix <<'KORTIX_META_AGENT_GUIDE' /workspace/AGENTS.md": ` +
+    `checking on sources under "/var/platinum/data/build-tmp/aec-ctx-2414825949/ctx": ` +
+    `copier: stat: "/<<KORTIX_META_AGENT_GUIDE": no such file or directory`;
+
+  test('THE PROD CASE: the heredoc COPY failure is terminal', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 125', PROD_HEREDOC_LOG)).toBe(true);
+  });
+
+  test('any missing COPY source is terminal — same context every attempt', () => {
+    expect(isTerminalBuildFailure(null,
+      'copier: stat: "/app/missing.txt": no such file or directory')).toBe(true);
+  });
+
+  test('unparseable Containerfile syntax is terminal', () => {
+    expect(isTerminalBuildFailure(null, 'Error: dockerfile parse error line 4: unknown instruction: COPYY')).toBe(true);
+    expect(isTerminalBuildFailure(null, 'Error: unknown flag: --chmodd')).toBe(true);
+  });
+
+  // The narrow anchor matters: "no such file or directory" on its own is common
+  // inside RUN steps, where a rerun genuinely can help (a mirror that dropped a
+  // file, a partially-fetched cache). Broadening it would turn transient build
+  // failures terminal and remove the retry that #217 added.
+  test('a bare no-such-file inside a RUN step still RETRIES', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 1',
+      'STEP 5/9: RUN ./configure\n./configure: line 2: ./deps.sh: No such file or directory')).toBe(false);
+  });
+
+  test('exit 125 on its own is still transient — it is a podman-level code', () => {
+    // 125 means "podman itself failed", which covers genuinely transient causes
+    // (cgroup EBUSY, netavark races). Only the LOG makes it terminal.
+    expect(isTerminalBuildFailure('podman build: exit status 125', 'STEP 3/9: RUN apt-get update\nConnection reset by peer')).toBe(false);
+  });
+});
+
+// ── Deterministic build failures measured on prod, not invented ──────────────
+//
+// Every string below is a VERBATIM line from a real failed build on prod,
+// pulled from templates.build_logs across 21 days (48 failures). Of those, 30
+// were retried three times; classifying the whole corpus by true cause gave:
+//
+//     18  already terminal
+//     11  cgroup-kill — the #189 bug, last seen 07-23, correctly retried
+//      7  unclassified (5 had EMPTY logs — wedged builds; 2 generic npm/node)
+//      6  DETERMINISTIC but retried  ← this block
+//      6  genuinely transient (network, agent roll) — must KEEP retrying
+//
+// Six failures burned three ~6-9 minute attempts each to re-learn a fact that
+// could not change between attempts: a customer waited ~20 minutes to be told
+// their image name was a typo. Nothing here is a guess about what MIGHT be
+// deterministic — each pattern is anchored on wording that only appears when
+// the input itself is wrong.
+
+describe('deterministic failures measured on the prod corpus', () => {
+  test('an unqualified image name cannot resolve on a retry', () => {
+    // `FROM python312` — no registry, no tag. The registries.conf on the host
+    // is identical next attempt, so this is settled on the first try.
+    expect(isTerminalBuildFailure(null,
+      'Error: creating build container: short-name "python312" did not resolve to an alias and no unqualified-search registries are defined in "/etc/containers/registries.conf"'
+    )).toBe(true);
+  });
+
+  test('an OCI artifact that is not a runnable image stays not-an-image', () => {
+    // `FROM docker.io/ai/qwen3` — an AI model artifact, not a container image.
+    expect(isTerminalBuildFailure(null,
+      'Error: parsing image configuration: unsupported image-specific operation on artifact with type "application/vnd.docker.ai.model.config.v0.1+json"'
+    )).toBe(true);
+  });
+
+  test('an ESM export mismatch is a property of the pinned versions', () => {
+    // pi-coding-agent@0.80.6 importing a binding pi-ai@0.80.6 does not export.
+    // Both versions are pinned in the Dockerfile, so every attempt re-resolves
+    // to the same two packages and fails identically.
+    expect(isTerminalBuildFailure(null,
+      "SyntaxError: The requested module '@earendil-works/pi-ai/oauth' does not provide an export named 'getOAuthApiKey'"
+    )).toBe(true);
+  });
+
+  test('pip cannot uninstall a distro-managed package on any attempt', () => {
+    // The base image ships numpy via apt, so pip has no RECORD to remove. The
+    // base image is the same next attempt.
+    expect(isTerminalBuildFailure(null,
+      'ERROR: Cannot uninstall numpy 1.26.4, RECORD file not found. Hint: The package was installed by debian.'
+    )).toBe(true);
+  });
+
+  // ── The other half of the job: these MUST still retry ──────────────────────
+  //
+  // Every one of these is also a verbatim prod line. Turning any of them
+  // terminal would undo #217 and make a customer re-run a build that would
+  // have succeeded on its own.
+
+  test('a killed container still retries — that was #189, not user error', () => {
+    // 11 of the 48 failures. A cgroup-v2 placement bug on our side, fixed in
+    // #189 and unseen since 07-23. Retrying was the right behaviour.
+    expect(isTerminalBuildFailure(null,
+      'Building format(s) --all.\nThis may take some time... container exited on killed'
+    )).toBe(false);
+  });
+
+  test('a failed download still retries — the network can differ next attempt', () => {
+    expect(isTerminalBuildFailure(null,
+      'error: Failed to download bun from "https://github.com/oven-sh/bun/releases/latest/download/bun-linux-x64.zip"'
+    )).toBe(false);
+  });
+
+  test('a build interrupted by our own deploy still retries', () => {
+    expect(isTerminalBuildFailure(null,
+      '[build interrupted: host-agent restarted (deploy roll) mid-build — retry]'
+    )).toBe(false);
+  });
+
+  test('a generic npm failure still retries — registry flakes are real', () => {
+    // Deliberately NOT classified: `npm ERR!` covers both a 503 from the
+    // registry and a genuine version conflict, and we cannot tell them apart
+    // from the log. Retrying the ambiguous case is the safe direction.
+    expect(isTerminalBuildFailure(null,
+      'npm ERR! A complete log of this run can be found in:\nnpm ERR!     /root/.npm/_logs/2026-07-23T22_16_04_920Z-debug-0.log'
+    )).toBe(false);
+  });
+
+  test('an empty log never classifies as terminal', () => {
+    // 5 of the 48 had no logs at all (wedged builds terminalized by the
+    // reconciler). Guessing from nothing would be the worst kind of wrong.
+    expect(isTerminalBuildFailure(null, '')).toBe(false);
+    expect(isTerminalBuildFailure(null, null)).toBe(false);
+  });
+});
+
+// ── echoed Dockerfile source must not decide retryability (prod 2026-08-05) ──
+//
+// The builder prints each instruction before running it:
+//   STEP 8/39: RUN case "$(uname -m)" in x86_64) ... ;; *) echo "unsupported uv
+//   architecture: $(uname -m)" >&2; exit 1 ;; esac
+// That `*)` arm never ran — the architecture was fine and the build continued for
+// another 31 steps. But the denylist substring-matched the whole log, so a
+// Kortix build that hung 45 minutes on an apt stall reaching archive.ubuntu.com
+// (textbook transient) was marked terminal and never retried.
+describe('a Dockerfile that mentions a terminal phrase is still retryable', () => {
+  const HUNG = 'podman build: build killed: exceeded active-time ceiling 45m0s '
+    + '(active≈45m0s, wall=45m0s, paused excluded) — treated as hung; signal: killed';
+
+  test('the verbatim production case is NOT terminal', () => {
+    const logs = [
+      'STEP 7/39: USER kortix',
+      'STEP 8/39: RUN case "$(uname -m)" in       x86_64) uv_arch=x86_64 ;;'
+        + '       *) echo "unsupported uv architecture: $(uname -m)" >&2; exit 1 ;;     esac',
+      'Get:1 http://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]',
+      'Ign:1 http://archive.ubuntu.com/ubuntu jammy InRelease',
+    ].join('\n');
+    expect(isTerminalBuildFailure(HUNG, logs)).toBe(false);
+  });
+
+  test('every denylist phrase is ignored when it appears only in an echoed STEP', () => {
+    // A defensive Dockerfile can legitimately contain any of these strings.
+    for (const phrase of [
+      'no space left on device',
+      'operation not permitted',
+      'unsupported architecture',
+      'repository not found',
+      'permission denied (publickey)',
+      'dockerfile parse error',
+    ]) {
+      const logs = `STEP 3/12: RUN echo "${phrase}" >&2 && exit 1\nsome real output\n`;
+      expect(isTerminalBuildFailure(HUNG, logs)).toBe(false);
+    }
+  });
+
+  test('the SAME phrase in real builder OUTPUT is still terminal', () => {
+    // The line this must not cross: stripping echoes must not blind us to an
+    // actual deterministic failure.
+    expect(isTerminalBuildFailure(null,
+      'STEP 3/12: RUN dd if=/dev/zero of=/big\nerror: no space left on device')).toBe(true);
+    expect(isTerminalBuildFailure(null,
+      'STEP 4/12: RUN rm -rf /tmp/x\nrm: cannot remove: operation not permitted')).toBe(true);
+  });
+
+  test('an errorMessage is always honoured, echoes or not', () => {
+    // errorMessage is the builder's own verdict, never Dockerfile text.
+    expect(isTerminalBuildFailure('podman build: no space left on device',
+      'STEP 1/2: RUN echo hi')).toBe(true);
+  });
+
+  test('a hung build with a clean log stays retryable', () => {
+    expect(isTerminalBuildFailure(HUNG, 'STEP 1/2: RUN apt-get update\nGet:1 ...')).toBe(false);
+  });
+});
+
+// ── THE FENCE: every denylist pattern, present and future ───────────────────
+//
+// This iterates TERMINAL_BUILD_PATTERNS itself, so a pattern added next year is
+// covered the moment it is written. That is the point: the 2026-08-05 bug was
+// not "someone wrote a bad regex", it was "this denylist matches USER-CONTROLLED
+// TEXT and nothing checked that". A build log contains the customer's own
+// Dockerfile, their package manager's chatter, their filenames.
+//
+// For each entry we assert BOTH directions, because either failure is expensive:
+//   - matched from echoed source   -> a transient failure is never retried
+//   - not matched in real output   -> three attempts wasted re-learning a
+//                                     deterministic failure (~9 min each)
+describe('no denylist pattern can be tripped by echoed Dockerfile source', () => {
+  test('the denylist is non-empty and every entry carries a sample', () => {
+    // Guards the guard: an empty list would make every assertion below vacuous.
+    expect(TERMINAL_BUILD_PATTERNS.length).toBeGreaterThanOrEqual(10);
+    for (const p of TERMINAL_BUILD_PATTERNS) {
+      expect(p.sample.length, `${p.name} needs a sample`).toBeGreaterThan(0);
+    }
+  });
+
+  test('every sample really does match its own pattern', () => {
+    // If a sample drifts from its regex the two tests below pass vacuously.
+    for (const p of TERMINAL_BUILD_PATTERNS) {
+      expect(p.re.test(p.sample.toLowerCase()), `${p.name}: sample no longer matches`).toBe(true);
+    }
+  });
+
+  for (const p of TERMINAL_BUILD_PATTERNS) {
+    test(`[${p.name}] is IGNORED inside an echoed STEP instruction`, () => {
+      // A defensive Dockerfile legitimately contains these strings — in an echo,
+      // a comment, a guard clause. It must not doom its own build.
+      const logs = [
+        'STEP 1/9: FROM ubuntu:22.04',
+        `STEP 2/9: RUN if [ -z "$OK" ]; then echo "${p.sample}" >&2; exit 1; fi`,
+        'Get:1 http://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]',
+      ].join('\n');
+      expect(isTerminalBuildFailure('podman build: build killed: exceeded active-time ceiling', logs)).toBe(false);
+    });
+
+    test(`[${p.name}] is still CAUGHT in real builder output`, () => {
+      // The line this must not cross: stripping echoes must not blind the
+      // classifier to an actual deterministic failure.
+      const logs = ['STEP 2/9: RUN do-something', p.sample].join('\n');
+      expect(isTerminalBuildFailure(null, logs)).toBe(true);
+    });
+  }
+
+  test('and in errorMessage, which is the builder\'s own verdict', () => {
+    for (const p of TERMINAL_BUILD_PATTERNS) {
+      expect(isTerminalBuildFailure(p.sample, 'STEP 1/2: RUN echo hi')).toBe(true);
+    }
+  });
+});
+
+// ── the 2026-08-07 incident, verbatim ────────────────────────────────────────
+// A tenant's Dockerfile ran `pnpm install` on node:22-bookworm-slim, which has
+// no pnpm. Deterministic — yet it was retried, then sat in 'building' until the
+// 10-minute stall reaper terminalized it and raised a production Error. The
+// tenant waited 20 minutes to be told "command not found".
+describe('a RUN step that cannot start is the tenant\'s bug, and is terminal', () => {
+  const REAL_LOG = [
+    '[1/2] STEP 1/5: FROM node:22-bookworm-slim AS build',
+    '[1/2] STEP 2/5: WORKDIR /source',
+    '--> 05adfd4cc2ed',
+    '[1/2] STEP 3/5: COPY . /source',
+    '--> f94df2d60b74',
+    '[1/2] STEP 4/5: RUN ["sh","-lc","pnpm install --frozen-lockfile"]',
+    '/usr/bin/sh: 1: pnpm: not found',
+    'Error: building at STEP "RUN sh -lc pnpm install --frozen-lockfile": while running runtime: exit status 127',
+  ].join('\n');
+
+  test('the real log is terminal — it must fail fast, not retry three times', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 127', REAL_LOG)).toBe(true);
+  });
+
+  test('126 (not executable) is terminal for the same reason', () => {
+    expect(isTerminalBuildFailure(null,
+      'Error: building at STEP "RUN ./configure": while running runtime: exit status 126')).toBe(true);
+  });
+
+  test('a bare "not found" in ordinary output is NOT terminal', () => {
+    // apt/npm say this constantly while a mirror is flaky — textbook transient,
+    // exactly what the retry exists for. Matching bare "not found" would kill it.
+    for (const log of [
+      'E: Unable to locate package foo\nErr:1 http://archive.ubuntu.com noble/main amd64 Packages\n  404  Not Found',
+      'npm warn tarball tarball data for foo@1.0.0 not found, retrying',
+      'Error: building at STEP "RUN apt-get install -y foo": while running runtime: exit status 100',
+    ]) {
+      expect(isTerminalBuildFailure(null, log), log.slice(0, 40)).toBe(false);
+    }
+  });
+
+  test('the tenant seeing 127 ECHOED in their own Dockerfile does not make it terminal', () => {
+    // Same trap as the 2026-08-05 "unsupported uv architecture" regression: the
+    // builder echoes each instruction before running it, and that text is the
+    // customer's, not ours.
+    const echoed = [
+      'STEP 3/9: RUN sh -c \'command -v pnpm || { echo "while running runtime: exit status 127"; exit 0; }\'',
+      '--> aabbccdd',
+      'STEP 4/9: RUN echo ok',
+    ].join('\n');
+    expect(isTerminalBuildFailure(null, echoed)).toBe(false);
+  });
+});
+
+// ── whose fault was it? ──────────────────────────────────────────────────────
+describe('the egress-policy race is benign, exactly like backup', () => {
+  // 2026-08-12: a single stopped sandbox raised a captureErr page AND a
+  // cmd_failed event. The CP enqueues egress_policy against a box it just saw
+  // running; the host runs it moments later and the box has stopped. The policy
+  // is re-applied from stored metadata on the next start, so nothing is lost.
+  const GONE = 'sandbox sbx_01KZTK2FP36VX5D1Y55PK6422F not running on this host';
+
+  test('THE ALERT: egress_policy on a stopped sandbox does not page', () => {
+    expect(isBenignCommandFailure('sandbox.egress_policy', GONE)).toBe(true);
+  });
+
+  test('backup keeps the behaviour it always had', () => {
+    expect(isBenignCommandFailure('sandbox.backup', GONE)).toBe(true);
+  });
+
+  test('a REAL egress failure still pages', () => {
+    // Only the lost-race message is benign. An nft/tap failure is ours.
+    expect(isBenignCommandFailure('sandbox.egress_policy', 'nft: applying ruleset failed: permission denied')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.egress_policy', 'setupTAP pt-tap-9: file exists')).toBe(false);
+  });
+
+  test('the message alone is not the signal — an unrelated op still pages', () => {
+    expect(isBenignCommandFailure('sandbox.start', GONE)).toBe(false);
+    expect(isBenignCommandFailure('sandbox.exec', GONE)).toBe(false);
+  });
+});
+
+describe('isTenantBuildFault separates their broken Dockerfile from our broken host', () => {
+  const THEIRS = 'Error: building at STEP "RUN sh -lc pnpm install": while running runtime: exit status 127';
+  const OURS = [
+    'STEP 1/7: FROM nginx:1.27-alpine',
+    'Error: creating build container: short-name "nginx:1.27-alpine" did not resolve to an alias',
+    '[build failed] podman build: exit status 125',
+  ].join('\n');
+
+  test('a tenant RUN step exiting non-zero is theirs', () => {
+    expect(isTenantBuildFault(null, THEIRS)).toBe(true);
+    expect(isTenantBuildFault('podman build: exit status 127', null)).toBe(false); // the wrapper alone is not the signal
+  });
+
+  test('podman exit 125 is OURS and must never be downgraded', () => {
+    // This is the one that must keep paging: it means podman could not create
+    // the build container at all. Misfiling it as the tenant's fault would have
+    // silenced the 2026-08-07 registries outage entirely.
+    expect(isTenantBuildFault(null, OURS)).toBe(false);
+    expect(isTenantBuildFault('podman build: exit status 125', OURS)).toBe(false);
+  });
+
+  test('ENOSPC and a lost host stay ours', () => {
+    expect(isTenantBuildFault(null, 'write /var/lib/containers: no space left on device')).toBe(false);
+    expect(isTenantBuildFault('host went away mid-build', null)).toBe(false);
+  });
+
+  test('the echoed-Dockerfile trap does not misfile OUR failure as theirs', () => {
+    // A customer guard clause printing the marker must not make an infra
+    // failure look like the tenant's fault — that would silence a real page.
+    const echoedThenOurs = [
+      'STEP 2/9: RUN sh -c \'true || echo "while running runtime: exit status 1"\'',
+      'Error: creating build container: short-name "x" did not resolve to an alias',
+      '[build failed] podman build: exit status 125',
+    ].join('\n');
+    expect(isTenantBuildFault(null, echoedThenOurs)).toBe(false);
+  });
+
+  test('ONE definition — the alert query and the event severity use the same rule', () => {
+    // These live in two files and two languages; two copies would drift, and a
+    // drift means either a tenant's Dockerfile pages us or a real outage goes
+    // silent. The alert's SQL must embed this exact source of truth.
+    const alertSrc = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    expect(alertSrc, 'alert-cron must filter on the same phrase as isTenantBuildFault')
+      .toContain('while running runtime: exit status');
+
+    const hostsSrc = require('fs').readFileSync('src/api/hosts.ts', 'utf8');
+    expect(hostsSrc, 'the host-event severity must be derived, not hardcoded to error')
+      .toContain('isTenantBuildFault(');
+    expect(TENANT_RUN_STEP_FAILURE.source).toContain('while running runtime: exit status');
+  });
+});
+
+// ── whose INPUTS were unusable? ──────────────────────────────────────────────
+// 2026-08-08, verbatim from prod. Two builds referencing a private/absent tag
+// paged us:
+//
+//   using unqualified-search registries (…/00-platinum-unqualified.conf)
+//   Trying to pull docker.io/kortix/kortix-sandbox:selfhost-local...
+//   Error: creating build container: initializing source
+//   docker://kortix/kortix-sandbox:selfhost-local: reading manifest
+//   selfhost-local in docker.io/kortix/kortix-sandbox: requested access to the
+//   resource is denied
+//   [build failed] podman build: exit status 125
+//
+// Nothing on our side was wrong — the #499 registries fix worked, the short name
+// resolved, Docker Hub answered. We are simply not entitled to that image, and
+// no operator attention changes that.
+describe("a tenant's unusable image or repo is their problem, not a page", () => {
+  const DENIED = [
+    'using unqualified-search registries (/etc/containers/registries.conf.d/00-platinum-unqualified.conf)',
+    'Trying to pull docker.io/kortix/kortix-sandbox:selfhost-local...',
+    'Error: creating build container: initializing source docker://kortix/kortix-sandbox:selfhost-local: reading manifest selfhost-local in docker.io/kortix/kortix-sandbox: requested access to the resource is denied',
+    '[build failed] podman build: exit status 125',
+  ].join('\n');
+
+  test('the real log is the tenant\'s fault', () => {
+    expect(isTenantBuildFault('podman build: exit status 125', DENIED)).toBe(true);
+  });
+
+  test('and it is terminal — retrying a denied pull just wastes their time', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 125', DENIED)).toBe(true);
+  });
+
+  test('a missing tag, a private repo and bad git creds are all theirs', () => {
+    for (const log of [
+      'Error: reading manifest v99 in docker.io/acme/app: manifest unknown',
+      'Error: initializing source: unauthorized: authentication required',
+      'Error: invalid reference format',
+      "fatal: repository 'https://github.com/acme/private.git/' not found",
+    ]) {
+      expect(isTenantBuildFault(null, log), log.slice(0, 40)).toBe(true);
+    }
+  });
+
+  test('but OUR missing registry config is still OURS and must page', () => {
+    // #499: the host lacked unqualified-search-registries. Same exit 125, same
+    // "creating build container" prefix — and entirely our fault. Misfiling this
+    // as the tenant's would have silenced that outage completely.
+    const ours = [
+      'STEP 1/7: FROM nginx:1.27-alpine',
+      'Error: creating build container: short-name "nginx:1.27-alpine" did not resolve to an alias and no unqualified-search registries are defined in "/etc/containers/registries.conf"',
+      '[build failed] podman build: exit status 125',
+    ].join('\n');
+    expect(isTenantBuildFault('podman build: exit status 125', ours)).toBe(false);
+  });
+
+  test('ENOSPC and a lost host stay ours', () => {
+    expect(isTenantBuildFault(null, 'write /var/lib/containers: no space left on device')).toBe(false);
+    expect(isTenantBuildFault('host went away mid-build', null)).toBe(false);
+  });
+
+  test('the alert query excludes the same class, and keeps ours', () => {
+    const alert = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    const i = alert.indexOf("['failedBuilds'");
+    // Strip comments: the block EXPLAINS why 'did not resolve to an alias' is
+    // excluded, and a test that cannot tell code from prose would forbid saying so.
+    const q = alert.slice(i, i + 2600).split('\n').filter((l: string) => !l.trim().startsWith('--')).join('\n');
+    expect(q).toContain('requested access to the resource is denied');
+    // The one that must still page.
+    expect(q, 'a host missing unqualified-search-registries is OURS — it must not be filtered')
+      .not.toContain('did not resolve to an alias');
   });
 });

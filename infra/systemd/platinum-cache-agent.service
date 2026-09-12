@@ -1,0 +1,62 @@
+[Unit]
+Description=Platinum regional CAS cache agent
+After=network-online.target
+Wants=network-online.target
+OnFailure=platinum-cache-agent-alert.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+# Large disposable indexes can take minutes to rebuild. The loopback
+# /startupz endpoint exposes progress while systemd remains activating.
+TimeoutStartSec=0
+# The installer creates this locked service account and makes only its
+# node-scoped control credential, pinned grant key, and cache directory
+# readable/writable by it. It owns no login shell or home.
+User=platinum-cache
+Group=platinum-cache
+EnvironmentFile=/etc/platinum/cache-agent.env
+ExecStart=/usr/local/bin/platinum-cache-agent
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+StateDirectory=platinum-cache-agent
+StateDirectoryMode=0700
+
+# The installer adds a validated, mount-specific ReadWritePaths directive. The
+# base unit can therefore make the remainder of the machine read-only.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=1048576
+TasksMax=2048
+MemoryAccounting=true
+# install-cache-node.sh writes capacity-derived MemoryHigh and MemoryMax values
+# to 20-storage.conf. A fixed base-unit ceiling would either under-size large
+# indexes or leave small nodes dangerously unbounded.
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

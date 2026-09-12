@@ -17,7 +17,9 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
+	"strings"
 	"sync"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -81,6 +83,37 @@ func releaseIP(o int) {
 	ipMu.Unlock()
 }
 
+// guestMACToIP is the inverse of the MAC allocIP mints: 02:42:00:00:HI:LO ->
+// 10.42.HI.LO. The encoding was chosen precisely so this direction exists
+// without a lookup (see the file header, and allocIP's own comment) — a guest's
+// MAC travels inside the snapshot, so it is the one piece of addressing that
+// survives a restore, which neither the kernel command line nor a stop-meta
+// does. reserveIPsFromLiveCH is the caller that needs it.
+//
+// Returns "" rather than a guess for anything that is not one of OUR pool
+// addresses: a foreign NIC, a malformed MAC, the host/infra .0/24, or a .0/.255
+// octet allocIP would never hand out. A wrong answer here would reserve an
+// address no VM holds, which quietly shrinks the pool; "" only costs the caller
+// the fallbacks it already has.
+func guestMACToIP(mac string) string {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil || len(hw) != 6 {
+		return ""
+	}
+	if hw[0] != 0x02 || hw[1] != 0x42 || hw[2] != 0x00 || hw[3] != 0x00 {
+		return "" // not minted by allocIP
+	}
+	hi, lo := int(hw[4]), int(hw[5])
+	if lo == 0 || lo == 255 {
+		return "" // broadcast/network octet — allocIP skips these
+	}
+	n := (hi << 8) | lo
+	if n < ipMinNum || n > ipMaxNum {
+		return "" // host/infra .0/24, or outside the pool
+	}
+	return encodeIP(n)
+}
+
 // setupTAP creates a TAP, binds it to its allocated IP/MAC in the anti-spoof
 // sets, and joins it to the bridge. The binding happens BETWEEN the create and
 // the bridge join so the TAP is never on the segment without one: an unbound
@@ -98,13 +131,14 @@ func setupTAP(tapName, mac, ip string) error {
 	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
-	addTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
+	stageTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
 	cmds := [][]string{
 		{"ip", "link", "set", "dev", tapName, "master", bridgeName},
 		{"ip", "link", "set", "dev", tapName, "up"},
 	}
 	for _, c := range cmds {
 		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			teardownTAP(tapName)
 			return fmt.Errorf("%v: %w: %s", c, err, out)
 		}
 	}
@@ -146,8 +180,9 @@ func setupTAPDetached(tapName, mac string) error {
 // would drop the guest's ARP and fail the clone. The baked entry is dropped by
 // the next reconcile pass, which is authoritative per TAP.
 func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
-	addTapBindings(tapName, binds...)
+	stageTapBindings(tapName, binds...)
 	if out, err := exec.Command("ip", "link", "set", "dev", tapName, "master", bridgeName).CombinedOutput(); err != nil {
+		teardownTAP(tapName)
 		return fmt.Errorf("attach %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
 	return nil
@@ -157,7 +192,7 @@ func teardownTAP(tapName string) {
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
 	// Drop the anti-spoof bindings with the interface. Best effort; the 60s
 	// reconcile is the real reaper.
-	delTapElems(tapName)
+	releaseTapBindings(tapName)
 	// Clean any per-TAP egress chain on the way out. Remove the forward jump(s)
 	// pointing at the chain FIRST — nft won't delete a referenced chain (it
 	// fails silently), which would leak both the jump and the chain and let a

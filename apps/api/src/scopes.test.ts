@@ -6,7 +6,11 @@
 // terminalScopeAllowed() (the WS upgrade guard that short-circuits before Hono).
 
 import { describe, test, expect } from 'bun:test';
-import { requiredScope, scopeAllows, terminalScopeAllowed, pathToResource } from './scopes';
+import { Hono } from 'hono';
+import {
+  requiredScope, scopeAllows, terminalScopeAllowed, pathToResource,
+  normalizeScopes, suspiciousScopePath, SCOPE_RESOURCES, SCOPE_PRESETS,
+} from './scopes';
 
 describe('requiredScope', () => {
   test('GET terminal upgrade requires sandboxes:WRITE (not read)', () => {
@@ -66,5 +70,253 @@ describe('terminalScopeAllowed', () => {
   });
   test('a key scoped to a DIFFERENT resource cannot terminal', () => {
     expect(terminalScopeAllowed({ role: 'org', scopes: ['templates:write'] })).toBe(false);
+  });
+});
+
+// ── the secrets three-action grammar ─────────────────────────────────────────
+// `use` = the egress proxy writes the org credential onto a sandbox's outbound
+// requests. It is a capability, not a rung above write, and nothing implies it.
+
+describe('secrets:use is implied by nothing', () => {
+  test('secrets:write does NOT grant secrets:use — the central claim', () => {
+    expect(scopeAllows(['secrets:write'], 'secrets', 'use')).toBe(false);
+  });
+  test('secrets:read does not grant use or write', () => {
+    expect(scopeAllows(['secrets:read'], 'secrets', 'use')).toBe(false);
+    expect(scopeAllows(['secrets:read'], 'secrets', 'write')).toBe(false);
+  });
+  test('secrets:use grants use and NOTHING else — not read, not write', () => {
+    expect(scopeAllows(['secrets:use'], 'secrets', 'use')).toBe(true);
+    expect(scopeAllows(['secrets:use'], 'secrets', 'read')).toBe(false);
+    expect(scopeAllows(['secrets:use'], 'secrets', 'write')).toBe(false);
+  });
+  test("secrets:write still implies secrets:read (write ⊇ read is unchanged)", () => {
+    expect(scopeAllows(['secrets:write'], 'secrets', 'read')).toBe(true);
+  });
+  test('only the wildcards confer use: secrets:* and *', () => {
+    expect(scopeAllows(['secrets:*'], 'secrets', 'use')).toBe(true);
+    expect(scopeAllows(['secrets'], 'secrets', 'use')).toBe(true);
+    expect(scopeAllows(['*'], 'secrets', 'use')).toBe(true);
+  });
+  test('a full-access SANDBOX key gets nothing on secrets', () => {
+    for (const s of ['sandboxes:*', 'sandboxes:write', 'templates:*', 'volumes:*', 'apps:*']) {
+      expect(scopeAllows([s], 'secrets', 'use')).toBe(false);
+      expect(scopeAllows([s], 'secrets', 'read')).toBe(false);
+      expect(scopeAllows([s], 'secrets', 'write')).toBe(false);
+    }
+  });
+  test('a sandbox:<id> token does NOT grant secrets:use', () => {
+    // The short-circuit in scopeAllows opens the `sandboxes` ROUTE group only.
+    // If it leaked here, the agent credential injected into a box could arm its
+    // own box with an org credential.
+    const s = ['sandbox:sbx_01KYCGYMSXSAMSCETWFMDD5A1X'];
+    expect(scopeAllows(s, 'sandboxes', 'write')).toBe(true);
+    expect(scopeAllows(s, 'secrets', 'use')).toBe(false);
+    expect(scopeAllows(s, 'secrets', 'read')).toBe(false);
+    expect(scopeAllows(s, 'secrets', 'write')).toBe(false);
+  });
+});
+
+describe('write ⊇ read still holds everywhere (no regression)', () => {
+  for (const r of ['sandboxes', 'templates', 'volumes', 'apps'] as const) {
+    test(`${r}: write grants read+write, read grants read only`, () => {
+      expect(scopeAllows([`${r}:write`], r, 'read')).toBe(true);
+      expect(scopeAllows([`${r}:write`], r, 'write')).toBe(true);
+      expect(scopeAllows([`${r}:read`], r, 'read')).toBe(true);
+      expect(scopeAllows([`${r}:read`], r, 'write')).toBe(false);
+      expect(scopeAllows([`${r}:*`], r, 'write')).toBe(true);
+      expect(scopeAllows([r], r, 'write')).toBe(true);
+    });
+  }
+  test('cross-resource isolation is unchanged', () => {
+    expect(scopeAllows(['templates:write'], 'sandboxes', 'read')).toBe(false);
+    expect(scopeAllows(['sandboxes:write'], 'apps', 'read')).toBe(false);
+  });
+  test('account-level routes (resource null) still require *', () => {
+    expect(scopeAllows(['secrets:*'], null, 'read')).toBe(false);
+    expect(scopeAllows(['*'], null, 'write')).toBe(true);
+  });
+});
+
+describe('normalizeScopes enforces the PER-RESOURCE action grammar', () => {
+  test('sandboxes:use is REJECTED — use is not part of that resource', () => {
+    expect(() => normalizeScopes(['sandboxes:use'])).toThrow(/invalid scope action "use" for resource "sandboxes"/);
+    for (const r of ['templates', 'volumes', 'apps']) {
+      expect(() => normalizeScopes([`${r}:use`])).toThrow();
+    }
+  });
+  test('secrets:use is accepted', () => {
+    expect(normalizeScopes(['secrets:use'])).toEqual(['secrets:use']);
+    expect(normalizeScopes(['SECRETS:USE'])).toEqual(['secrets:use']);
+    expect(normalizeScopes(['secrets:read', 'secrets:write', 'secrets:use']))
+      .toEqual(['secrets:read', 'secrets:write', 'secrets:use']);
+  });
+  test('secrets and secrets:* still collapse to the wildcard', () => {
+    expect(normalizeScopes(['secrets'])).toEqual(['secrets:*']);
+    expect(normalizeScopes(['secrets:*'])).toEqual(['secrets:*']);
+  });
+  test('unknown actions and unknown resources still throw', () => {
+    expect(() => normalizeScopes(['secrets:bind'])).toThrow();
+    expect(() => normalizeScopes(['secret:use'])).toThrow(/unknown scope resource/);
+  });
+  test('a third component is refused, not silently dropped', () => {
+    expect(() => normalizeScopes(['secrets:use:extra'])).toThrow(/expected <resource>/);
+    expect(() => normalizeScopes(['sandboxes:read:write'])).toThrow();
+  });
+  test('existing tokens are untouched', () => {
+    expect(normalizeScopes(['sandboxes:read', 'templates:write', 'volumes', 'apps:*']))
+      .toEqual(['sandboxes:read', 'templates:write', 'volumes:*', 'apps:*']);
+    expect(normalizeScopes(['*', 'sandboxes:read'])).toEqual(['*']);
+  });
+});
+
+describe('requiredScope for /v1/secrets', () => {
+  test('GET is read', () => {
+    expect(requiredScope('GET', '/v1/secrets')).toEqual({ resource: 'secrets', action: 'read' });
+    expect(requiredScope('GET', '/v1/secrets/sec_1')).toEqual({ resource: 'secrets', action: 'read' });
+    expect(requiredScope('HEAD', '/v1/secrets/sec_1').action).toBe('read');
+    // listing bindings is a read, not a use
+    expect(requiredScope('GET', '/v1/secrets/bindings')).toEqual({ resource: 'secrets', action: 'read' });
+  });
+  test('POST/PATCH/DELETE on a secret are write', () => {
+    expect(requiredScope('POST', '/v1/secrets')).toEqual({ resource: 'secrets', action: 'write' });
+    expect(requiredScope('PATCH', '/v1/secrets/sec_1')).toEqual({ resource: 'secrets', action: 'write' });
+    expect(requiredScope('DELETE', '/v1/secrets/sec_1')).toEqual({ resource: 'secrets', action: 'write' });
+  });
+  test('POST/DELETE on a binding is USE, not write', () => {
+    expect(requiredScope('POST', '/v1/secrets/bindings')).toEqual({ resource: 'secrets', action: 'use' });
+    expect(requiredScope('DELETE', '/v1/secrets/bindings/bnd_1')).toEqual({ resource: 'secrets', action: 'use' });
+  });
+  test('the bindings override does not leak onto a lookalike prefix', () => {
+    // /v1/secrets/bindingsX is a different route and must stay `write`.
+    expect(requiredScope('POST', '/v1/secrets/bindingsX').action).toBe('write');
+    expect(requiredScope('POST', '/v1/secrets/sec_1/bindings').action).toBe('write');
+  });
+  test('secrets is a scopeable resource with a use action; sandboxes is not', () => {
+    expect(pathToResource('/v1/secrets/sec_1')).toBe('secrets');
+    const byKey = Object.fromEntries(SCOPE_RESOURCES.map((r) => [r.key, r.actions as readonly string[]]));
+    expect(byKey.secrets).toEqual(['read', 'write', 'use']);
+    expect(byKey.sandboxes).toEqual(['read', 'write']);
+  });
+});
+
+describe('SCOPE_PRESETS never mint a secrets scope', () => {
+  test('no preset contains any secrets token', () => {
+    for (const p of SCOPE_PRESETS) {
+      if (p.key === 'full') continue;               // '*' is full access by definition
+      for (const s of p.scopes) expect(s.startsWith('secrets')).toBe(false);
+    }
+  });
+  test('there is no one-click secrets preset', () => {
+    // Cast: if the preset list ever gains a secrets entry this stops being a
+    // type error and starts being a failing assertion — both are the alarm.
+    expect(SCOPE_PRESETS.some((p) => (p.key as string) === 'secrets')).toBe(false);
+  });
+  test('the Read-only preset still covers every presetable resource', () => {
+    const read = SCOPE_PRESETS.find((p) => p.key === 'read')!;
+    expect([...read.scopes]).toEqual(['sandboxes:read', 'templates:read', 'volumes:read', 'apps:read']);
+  });
+  test('every preset scope survives normalizeScopes', () => {
+    for (const p of SCOPE_PRESETS) expect(() => normalizeScopes([...p.scopes])).not.toThrow();
+  });
+});
+
+// ── FIX 1: the gate and the router must read the same path ───────────────────
+
+describe('suspiciousScopePath', () => {
+  test('refuses percent-encoding in any position or case', () => {
+    expect(suspiciousScopePath('/v1/sandboxes/sbx_A/%73ecrets')).toBe(true);   // lower hex
+    expect(suspiciousScopePath('/v1/sandboxes/sbx_A/%53ECRETS')).toBe(true);   // upper hex
+    expect(suspiciousScopePath('/v1/sandboxes/sbx_A/sec%72ets')).toBe(true);   // mid-segment
+    expect(suspiciousScopePath('/v1/sandboxes/sbx_A/%2573ecrets')).toBe(true); // double-encoded
+    expect(suspiciousScopePath('/v1/secrets/%62indings')).toBe(true);
+    expect(suspiciousScopePath('/v1/sandboxes/sbx_A%2Fsecrets')).toBe(true);   // encoded separator
+  });
+  test('refuses dot segments, encoded or not', () => {
+    expect(suspiciousScopePath('/v1/sandboxes/../secrets')).toBe(true);
+    expect(suspiciousScopePath('/v1/sandboxes/%2e%2e/secrets')).toBe(true);
+    expect(suspiciousScopePath('/v1/sandboxes/./sbx_A')).toBe(true);
+  });
+  test('passes every legitimate shape', () => {
+    for (const p of [
+      '/v1/sandboxes',
+      '/v1/sandboxes/sbx_01KYCGYMSXSAMSCETWFMDD5A1X',
+      '/v1/sandboxes/sbx_01KY/terminal',
+      '/v1/sandboxes/sbx_01KY/files/list',
+      '/v1/secrets/bindings/bnd_01KY',
+      '/v1/auth/me',
+      '/v1/templates/pt-base',
+      '/v1/billing/checkout-session/cs_test_a1b2',
+      // a dot INSIDE a segment is fine — only '.' and '..' segments are refused
+      '/v1/templates/my.template.v2',
+    ]) expect(suspiciousScopePath(p)).toBe(false);
+  });
+});
+
+describe('percent-encoding cannot split the gate from Hono’s router', () => {
+  // Reproduces the bug against the real router, then pins the fix. The gate
+  // grades `new URL(c.req.url).pathname`; the router matches its own decoded
+  // `getPath`. Without the guard those are different strings for `%73ecrets`.
+  const build = (guard: boolean) => {
+    const app = new Hono();
+    const graded: string[] = [];
+    app.use('/v1/*', async (c: any, next: any) => {
+      const path = new URL(c.req.url).pathname;
+      if (guard && suspiciousScopePath(path)) return c.text('REFUSED', 400);
+      const { resource, action } = requiredScope(c.req.method, path);
+      graded.push(`${resource}:${action}`);
+      return next();
+    });
+    app.post('/v1/secrets/bindings', (c) => c.text('BINDING-HANDLER'));
+    app.all('*', (c) => c.text('NOTFOUND', 404));
+    return { app, graded };
+  };
+  // Encode a character in a LATER segment. Encoding the resource segment itself
+  // fails CLOSED (pathToResource returns null → the gate demands '*'); the
+  // dangerous shape is the one that keeps the resource and only defeats the
+  // per-route override, downgrading secrets:use to secrets:write.
+  const ENCODED = '/v1/secrets/%62indings';
+
+  test('the bug is real: unguarded, a secrets:WRITE grade reaches the bindings handler', async () => {
+    const { app, graded } = build(false);
+    const res = await app.request('http://x' + ENCODED, { method: 'POST' });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('BINDING-HANDLER');   // router decoded it
+    expect(graded).toEqual(['secrets:write']);          // gate did not — `use` never required
+    // …and a write-only key satisfies that grade, which is the whole bypass.
+    expect(scopeAllows(['secrets:write'], 'secrets', 'write')).toBe(true);
+    expect(scopeAllows(['secrets:write'], 'secrets', 'use')).toBe(false);
+  });
+
+  test('encoding the RESOURCE segment instead fails closed (resource → null)', async () => {
+    const { app, graded } = build(false);
+    const res = await app.request('http://x/v1/%73ecrets/bindings', { method: 'POST' });
+    expect(res.status).toBe(200);                       // router still reaches it
+    expect(graded).toEqual(['null:write']);             // but the gate demands '*'
+    expect(scopeAllows(['secrets:*'], null, 'write')).toBe(false);
+  });
+
+  test('guarded, the same request is refused before it is graded', async () => {
+    const { app, graded } = build(true);
+    const res = await app.request('http://x' + ENCODED, { method: 'POST' });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe('REFUSED');
+    expect(graded).toEqual([]);
+  });
+
+  test('the clean path still routes AND grades as secrets:use', async () => {
+    const { app, graded } = build(true);
+    const res = await app.request('http://x/v1/secrets/bindings', { method: 'POST' });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('BINDING-HANDLER');
+    expect(graded).toEqual(['secrets:use']);
+  });
+
+  test('the pre-existing /terminal override was bypassable the same way', () => {
+    // It survived only because a second object-level check in the WS open()
+    // handler closed it. The gate itself downgraded write → read.
+    expect(requiredScope('GET', '/v1/sandboxes/sbx_A/terminal').action).toBe('write');
+    expect(requiredScope('GET', '/v1/sandboxes/sbx_A/%74erminal').action).toBe('read');
+    expect(suspiciousScopePath('/v1/sandboxes/sbx_A/%74erminal')).toBe(true);
   });
 });

@@ -62,33 +62,119 @@ var casGCMu sync.Mutex
 // containing ".tmp" (writes in flight) and chunks younger than the safety window
 // (a chunk being written for a materialize whose manifest isn't the live one
 // yet).
+// casGCStats is what a sweep actually did. It exists because the cas.gc host
+// command used to answer {"casGc":"ran"} — which is how ~1.9 TiB of dead
+// archived-sandbox cache accumulated on prod node-1 without anyone seeing it.
+// A sweep that reclaims nothing and a sweep that reclaims a terabyte must not
+// look identical from the control plane.
+type casGCStats struct {
+	DryRun           bool  `json:"dryRun"`
+	LiveManifests    int   `json:"liveManifests"`
+	ArchivedUnpinned int   `json:"archivedUnpinned"`
+	LiveChunks       int   `json:"liveChunks"`
+	LocalChunks      int   `json:"localChunks"`
+	LocalMiB         int64 `json:"localMiB"`
+	Orphans          int   `json:"orphans"`
+	FreedMiB         int64 `json:"freedMiB"`
+	SkippedFresh     int   `json:"skippedFresh"`
+	StaleTemps       int   `json:"staleTemps"`
+	StaleTempMiB     int64 `json:"staleTempMiB"`
+	TookMs           int64 `json:"tookMs"`
+}
+
+// gcManifest is one entry of the CP's live-manifest list.
+type gcManifest struct {
+	Bucket   *string `json:"bucket"`
+	Key      string  `json:"key"`
+	PinLocal *bool   `json:"pinLocal"`
+}
+
+// splitLocallyPinned separates the manifests this host must keep chunks for
+// from the ones it need not. A nil PinLocal means PIN — the conservative
+// reading — so a new agent against an older CP that never sends the field
+// behaves exactly as before rather than treating the whole list as droppable.
+func splitLocallyPinned(all []gcManifest) (pinned []gcManifest, unpinnedN int) {
+	pinned = all[:0:0]
+	for _, m := range all {
+		if m.PinLocal == nil || *m.PinLocal {
+			pinned = append(pinned, m)
+		} else {
+			unpinnedN++
+		}
+	}
+	return pinned, unpinnedN
+}
+
+// casGC runs a sweep and discards the stats — for the callers (disk-reclaim
+// ladder, hourly loop, boot) that only branch on the error.
 func casGC(dryRun bool) error {
+	_, err := casGCRun(dryRun)
+	return err
+}
+
+func casGCRun(dryRun bool) (casGCStats, error) {
 	// Guard: never run two GCs at once. TryLock so a second caller (e.g. the
 	// hourly loop overlapping a still-running one-shot, or the operator kicking
 	// a manual run) returns immediately instead of piling on.
 	if !casGCMu.TryLock() {
 		log.Printf("[cas-gc] another casGC run is already in progress — skipping this invocation")
-		return nil
+		return casGCStats{}, nil
 	}
 	defer casGCMu.Unlock()
 
 	if s3Client == nil {
-		return fmt.Errorf("S3 not configured (PT_S3_* unset) — chunk GC needs S3 to enumerate manifests")
+		return casGCStats{}, fmt.Errorf("S3 not configured (PT_S3_* unset) — chunk GC needs S3 to enumerate manifests")
 	}
 	const safetyWindow = 24 * time.Hour
 	started := time.Now()
 
 	// 1) Live manifest keys from the CP (global set across all templates+snaps).
+	//
+	// pinLocal splits that set. This dir is a CACHE in front of S3 —
+	// materialize.go is explicit that "correctness comes from S3" and fetchChunk
+	// falls back to S3 on a local miss. So the local sweep only has to keep what
+	// this host can actually serve from disk, and the CP marks pinLocal:false
+	// for the one class with no local presence: ARCHIVED sandboxes.
+	//
+	// Two independent reasons that is safe for an archived box. Its restore
+	// reads the archive tarball (sandbox.unarchive via archive_s3_key), not
+	// these chunks — the stop-snap manifests still hanging off older archived
+	// rows are stale pointers. And even a path that did read them would
+	// re-materialize from S3, which the S3 sweep still protects.
+	//
+	// Proven on dev 2026-08-03: archive a sandbox, age every chunk past the
+	// window, run a real sweep that physically deleted 5,053 chunks / 5 GiB,
+	// then restore — marker file intact, and a fresh create still materialized
+	// from S3.
+	//
+	// That class was the whole leak. Archiving chunks a sandbox's files,
+	// uploads them, and deletes the VM dir — but cacheLocal() leaves every
+	// uploaded chunk behind, and pinning it here kept it forever, so archiving
+	// freed a VM dir and deposited the same bytes into cas-chunks for a net
+	// reclaim of ~zero. Measured on prod node-1: 2,023,977 chunks / 1976 GiB
+	// resident for nothing but archived rows, against 1555 GiB legitimately
+	// pinned.
+	//
+	// The S3 sweep (apps/api/src/casGC.ts) still protects EVERY manifest,
+	// archived included — there a wrong delete is permanent loss. Here it is a
+	// re-fetch. A missing pinLocal means pin, so this stays correct against an
+	// older CP that doesn't send the field.
 	var resp struct {
-		Manifests []struct {
-			Bucket *string `json:"bucket"`
-			Key    string  `json:"key"`
-		} `json:"manifests"`
+		Manifests []gcManifest `json:"manifests"`
 	}
 	if err := postJSON("/internal/gc/chunk-manifests", nil, &resp); err != nil {
-		return fmt.Errorf("fetch live-manifest list from CP: %w", err)
+		return casGCStats{}, fmt.Errorf("fetch live-manifest list from CP: %w", err)
 	}
-	log.Printf("[cas-gc] fetching %d live manifests (%d workers)…", len(resp.Manifests), casGCConcurrency)
+	pinned, unpinnedN := splitLocallyPinned(resp.Manifests)
+	// Guard: the fleet always has active templates. An all-unpinned list means
+	// the CP's live-set computation is broken, not that everything is garbage —
+	// refuse rather than delete the entire cache.
+	if len(pinned) == 0 {
+		return casGCStats{}, fmt.Errorf("live-manifest list has 0 locally-pinned manifests (%d unpinned) — refusing to sweep", unpinnedN)
+	}
+	resp.Manifests = pinned
+	log.Printf("[cas-gc] fetching %d locally-pinned live manifests (%d archived not pinned locally, %d workers)…",
+		len(resp.Manifests), unpinnedN, casGCConcurrency)
 
 	// 2) Union every live manifest's chunk SHAs, fetched in parallel with a
 	//    bounded worker pool. Any manifest that permanently fails aborts the
@@ -184,28 +270,77 @@ func casGC(dryRun bool) error {
 	// on it could delete chunks that are actually referenced. Skipping the sweep
 	// is always safe.
 	if firstErr != nil {
-		return firstErr
+		return casGCStats{}, firstErr
 	}
 	// Defense in depth: the count of successfully-fetched manifests MUST equal
 	// the count the CP handed us. If they diverge for any reason we didn't
 	// explicitly surface as firstErr, treat the live set as incomplete and abort.
 	if int(fetched) != len(resp.Manifests) {
-		return fmt.Errorf("manifest fetch incomplete (%d/%d) — aborting fail-closed, deleting nothing",
+		return casGCStats{}, fmt.Errorf("manifest fetch incomplete (%d/%d) — aborting fail-closed, deleting nothing",
 			fetched, len(resp.Manifests))
+	}
+	// Non-empty guard, mirroring the S3 sweep's. Manifests that all decode to
+	// zero chunks would make the entire local store look like garbage; that is
+	// a broken live set, not an empty fleet.
+	if len(live) == 0 {
+		return casGCStats{}, fmt.Errorf("live set is empty after fetching %d manifests — refusing to sweep", len(resp.Manifests))
 	}
 	log.Printf("[cas-gc] live set built: %d manifests → %d unique chunks (%s)", len(resp.Manifests), len(live), time.Since(started).Round(time.Second))
 
 	// 3) Walk local chunks; orphan = not live, not in-flight, older than window.
+	//
+	// DELIBERATELY UNGATED against in-flight clones, measured 2026-08-13. The
+	// slow_boot_cordon on node-1 fired next to this sweep's "scanned 2,150,000
+	// local chunks in 39s" and the obvious read was that the walk was starving
+	// the reflinks wedged in D state. It was not. 28 of those 39s were the S3
+	// manifest fetch above, which touches no local disk; the walk was 11s, and
+	// the 583s backup reflink / 768s materialize / 773s restore clone beside it
+	// overlapped that walk by 4s, 2s and 0s. Across 2026-08-06..13 the walk is
+	// 0.23-0.48% of wall clock per host and ops that START during one are not
+	// slower (materialize p50 2.90s inside vs 2.56s outside, n=30). The clones
+	// were contending with each other — see materializeInflight in
+	// internal/cas/materialize.go. Deferring this sweep would have bought that
+	// 0.3% and put a disk leak behind it.
 	cutoff := time.Now().Add(-safetyWindow)
-	var localN, orphanN, skippedFresh, skippedTmp int
-	var localBytes, orphanBytes, freedBytes int64
+	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN int
+	var localBytes, orphanBytes, freedBytes, staleTmpBytes int64
 	if err := filepath.WalkDir(cas.LocalChunkDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		name := d.Name()
 		if strings.Contains(name, ".tmp") {
-			skippedTmp++
+			// An abandoned staging file from cas.publishChunkFile. That function
+			// removes its own temp on every error path, so one can only survive a
+			// process that died between create and rename: SIGKILL, OOM, power
+			// loss. Nothing else reclaims it — readers resolve chunks by sha and
+			// never look at a temp name, and the orphan sweep below cannot touch
+			// it because a half-written file is not a chunk. So before this it was
+			// disk that nothing on the host could account for, and it accumulated
+			// one crash at a time.
+			//
+			// Age-bounded by the SAME 24 h window the orphan sweep uses, which is
+			// orders of magnitude longer than any materialize runs, so this can
+			// never delete a file a live writer is still filling — the property
+			// that made the per-writer temp safe in the first place.
+			//
+			// Counted separately from orphans: an orphan is a chunk that fell out
+			// of the live set, which is normal, while a stale temp is always the
+			// residue of a crash and is worth being able to see on its own.
+			info, ierr := d.Info()
+			if ierr != nil || info.ModTime().After(cutoff) {
+				skippedTmp++
+				return nil
+			}
+			staleTmpN++
+			staleTmpBytes += info.Size()
+			if !dryRun {
+				if rmErr := os.Remove(p); rmErr != nil {
+					log.Printf("[cas-gc] remove stale temp %s: %v", name, rmErr)
+					staleTmpN--
+					staleTmpBytes -= info.Size()
+				}
+			}
 			return nil
 		}
 		info, ierr := d.Info()
@@ -238,16 +373,29 @@ func casGC(dryRun bool) error {
 		}
 		return nil
 	}); err != nil {
-		return fmt.Errorf("walk %s: %w", cas.LocalChunkDir, err)
+		return casGCStats{}, fmt.Errorf("walk %s: %w", cas.LocalChunkDir, err)
 	}
 
 	mode := "DELETED orphans"
 	if dryRun {
 		mode = "dry-run (nothing deleted)"
 	}
-	log.Printf("[cas-gc] %s: liveManifests=%d liveChunks=%d | local=%d (%d MiB) orphans=%d (%d MiB) freed=%d MiB | skipped fresh=%d tmp=%d | took %s",
-		mode, len(resp.Manifests), len(live), localN, localBytes>>20, orphanN, orphanBytes>>20, freedBytes>>20, skippedFresh, skippedTmp, time.Since(started).Round(time.Second))
-	return nil
+	log.Printf("[cas-gc] %s: liveManifests=%d (+%d archived unpinned) liveChunks=%d | local=%d (%d MiB) orphans=%d (%d MiB) freed=%d MiB | stale temps=%d (%d MiB) | skipped fresh=%d tmp=%d | took %s",
+		mode, len(resp.Manifests), unpinnedN, len(live), localN, localBytes>>20, orphanN, orphanBytes>>20, freedBytes>>20, staleTmpN, staleTmpBytes>>20, skippedFresh, skippedTmp, time.Since(started).Round(time.Second))
+	return casGCStats{
+		DryRun:           dryRun,
+		LiveManifests:    len(resp.Manifests),
+		ArchivedUnpinned: unpinnedN,
+		LiveChunks:       len(live),
+		LocalChunks:      localN,
+		LocalMiB:         localBytes >> 20,
+		Orphans:          orphanN,
+		FreedMiB:         freedBytes >> 20,
+		SkippedFresh:     skippedFresh,
+		StaleTemps:       staleTmpN,
+		StaleTempMiB:     staleTmpBytes >> 20,
+		TookMs:           time.Since(started).Milliseconds(),
+	}, nil
 }
 
 // fetchManifestChunks downloads one manifest.json from S3, decodes+validates it,

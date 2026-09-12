@@ -395,3 +395,90 @@ dbTest('OBSERVE-ONLY (PT_BUILD_STALL_ENFORCE=0): a wedged build is DETECTED but 
     else process.env.PT_BUILD_STALL_ENFORCE = prev;
   }
 });
+
+// ── CASE (B): SUPERVISOR GONE, HOST ALIVE ────────────────────────────────────
+//
+// The 45m/90m build ceilings live in a goroutine INSIDE the host-agent process.
+// A systemd restart — deploy, roll, crash; 32 of them in 8 days on prod — kills
+// that supervisor while the podman child keeps running, reparented to init.
+// Nothing then owns either side:
+//
+//   case (a) skips it        the heartbeat is not FRESH
+//   host-loss reaper skips it   the host is not lost
+//
+// Measured 2026-07-29: a template sat in 'building' for 84 minutes and climbing,
+// while the matching host-side podman orphans were 4.0-6.3 DAYS old (five of
+// them across two hosts). The host half is buildorphan.go; this is the CP half.
+
+const ABANDON_MS = 1_200_000;
+
+dbTest('(b) THE PROD CASE: heartbeat stopped on a LIVE host — the build is abandoned', async () => {
+  // Exactly the prod row: progress AND heartbeat both stale by the same amount
+  // (they froze together when the supervisor died), host still 'ready'.
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({ state: 'building', hostId: h,
+    buildLastOutputAt: agoDate(5_064_000 / 1000 * 1000) });
+  await pg!`UPDATE templates SET build_last_heartbeat_at = ${agoDate(5_064_000)},
+              build_last_output_at = ${agoDate(5_064_000)} WHERE id = ${t}`;
+  const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_context' });
+
+  await reconcileStalledTemplateBuilds();
+
+  if (!stallEnforcementEnabled()) return; // observe-only fleet gate
+  const [tplRow] = await pg!`SELECT state, build_logs FROM templates WHERE id = ${t}`;
+  expect(tplRow.state).toBe('failed');
+  const [cmdRow] = await pg!`SELECT status FROM host_commands WHERE id = ${cmd}`;
+  expect(cmdRow.status).toBe('failed');
+});
+
+dbTest('(b) a brief agent restart is NOT an abandoned build', async () => {
+  // The whole reason case (b) uses a longer grace than case (a): restarts are
+  // normal and frequent. A heartbeat that stopped a minute ago must survive, or
+  // every deploy would fail every in-flight build on the fleet.
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({ state: 'building', hostId: h, buildLastOutputAt: new Date() });
+  await pg!`UPDATE templates SET build_last_heartbeat_at = ${agoDate(60_000)},
+              build_last_output_at = ${agoDate(60_000)} WHERE id = ${t}`;
+  await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_context' });
+
+  await reconcileStalledTemplateBuilds();
+
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state).toBe('building');
+});
+
+dbTest('(b) the boundary: just inside the abandon grace survives, just outside does not', async () => {
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+
+  const safe = await tpl({ state: 'building', hostId: h, buildLastOutputAt: new Date() });
+  await pg!`UPDATE templates SET build_last_heartbeat_at = ${agoDate(ABANDON_MS - BOUNDARY_MARGIN_MS * 12)},
+              build_last_output_at = ${new Date()} WHERE id = ${safe}`;
+  await makeHostCommand(pg!, { hostId: h, templateId: safe }, { op: 'template.build_from_context' });
+
+  const doomed = await tpl({ state: 'building', hostId: h, buildLastOutputAt: new Date() });
+  await pg!`UPDATE templates SET build_last_heartbeat_at = ${agoDate(ABANDON_MS + BOUNDARY_MARGIN_MS * 12)},
+              build_last_output_at = ${new Date()} WHERE id = ${doomed}`;
+  await makeHostCommand(pg!, { hostId: h, templateId: doomed }, { op: 'template.build_from_context' });
+
+  await reconcileStalledTemplateBuilds();
+
+  const [s1] = await pg!`SELECT state FROM templates WHERE id = ${safe}`;
+  expect(s1.state).toBe('building');
+  if (!stallEnforcementEnabled()) return;
+  const [s2] = await pg!`SELECT state FROM templates WHERE id = ${doomed}`;
+  expect(s2.state).toBe('failed');
+});
+
+dbTest('(b) a build with a fresh heartbeat AND fresh output is still never touched', async () => {
+  // Widening the query must not have weakened the original safeguard.
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({ state: 'building', hostId: h, buildLastOutputAt: new Date() });
+  await pg!`UPDATE templates SET build_last_heartbeat_at = ${new Date()},
+              build_last_output_at = ${new Date()} WHERE id = ${t}`;
+  await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_context' });
+
+  await reconcileStalledTemplateBuilds();
+
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state).toBe('building');
+});

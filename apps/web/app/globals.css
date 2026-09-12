@@ -320,12 +320,32 @@ select.input {
  * create/edit flows (heavier than a centered modal). The panel AND the backdrop
  * share ONE easing + duration so they move as a single unit; the curve is the
  * iOS / Vaul sheet curve, cubic-bezier(0.32, 0.72, 0, 1) @ 480ms. Lifecycle:
- * mount → next frame add `.drawer-in` (slides in); on close remove `.drawer-in`
- * and unmount on transitionend (slides out). prefers-reduced-motion: no slide. */
+ * mount = OPEN (the entrance is a CSS animation that runs itself); on close the
+ * owner adds `.drawer-out` and unmounts 480ms later. reduced-motion: no slide.
+ *
+ * The resting state of a MOUNTED panel is deliberately the on-screen one. It
+ * used to be the opposite — the panel rested off-screen at translateX(100%) and
+ * JS added a `.drawer-in` class from a requestAnimationFrame callback to bring
+ * it in — which made the drawer's usable position depend on that callback
+ * firing. requestAnimationFrame is not a timer: the browser runs it only when it
+ * performs a rendering update for the document, and it performs none at all
+ * while the window is occluded, minimised or backgrounded. The callback then sat
+ * queued indefinitely, `.drawer-in` was never applied, and the panel stayed
+ * parked off the right edge of the viewport with its fields and its submit
+ * button unreachable — while every OTHER part of the drawer (backdrop clicks,
+ * Esc, the data it had already fetched) behaved as if it were open. The next
+ * window resize forced a rendering update, the stale callback finally ran, and
+ * the drawer "snapped" into place, which is what made this look like a layout
+ * bug rather than a scheduling one. Declaring the open state in CSS removes the
+ * dependency entirely: a mounted panel is in the right place even if not one
+ * frame of the entrance is ever drawn. The exit stays class-driven because it is
+ * safe — it is followed by an unmount on a setTimeout, which does fire whether
+ * or not the document is rendering. */
 .drawer-backdrop {
   position: fixed; inset: 0; z-index: 60;
   background: rgba(0, 0, 0, .55);
-  opacity: 0;
+  opacity: 1;
+  animation: drawer-backdrop-in 480ms cubic-bezier(0.32, 0.72, 0, 1);
   transition: opacity 480ms cubic-bezier(0.32, 0.72, 0, 1);
   -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
 }
@@ -334,12 +354,18 @@ select.input {
   width: 100%; max-width: 440px;
   background: #0a0a0a; border-left: 1px solid #27272a;
   display: flex; flex-direction: column;
-  transform: translateX(100%);
+  transform: translateX(0);
+  animation: drawer-panel-in 480ms cubic-bezier(0.32, 0.72, 0, 1);
   transition: transform 480ms cubic-bezier(0.32, 0.72, 0, 1);
   will-change: transform;
 }
-.drawer-backdrop.drawer-in { opacity: 1; }
-.drawer-panel.drawer-in { transform: translateX(0); }
+@keyframes drawer-backdrop-in { from { opacity: 0; } }
+@keyframes drawer-panel-in { from { transform: translateX(100%); } }
+/* Exit. `animation: none` is load-bearing: a running animation outranks both the
+ * declared value and any transition, so closing during the first 480ms would
+ * otherwise keep sliding the panel IN while the owner unmounts it. */
+.drawer-backdrop.drawer-out { animation: none; opacity: 0; }
+.drawer-panel.drawer-out { animation: none; transform: translateX(100%); }
 .drawer-head {
   padding: 1.15rem 1.35rem; border-bottom: 1px solid #18181b;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
@@ -353,7 +379,7 @@ select.input {
   display: flex; align-items: center; justify-content: flex-end; gap: .65rem;
 }
 @media (prefers-reduced-motion: reduce) {
-  .drawer-backdrop, .drawer-panel { transition-duration: 1ms; }
+  .drawer-backdrop, .drawer-panel { transition-duration: 1ms; animation-duration: 1ms; }
 }
 /* Close (×) — a real hit target, not a bare glyph. It is the ONLY way out of a
  * full-screen mobile sheet (no backdrop left to tap), so it grows to 44px there. */
@@ -363,8 +389,8 @@ select.input {
   font-size: 20px; line-height: 1; color: #71717a;
 }
 .drawer-x:hover { color: #e4e4e7; }
-.pt-light .drawer-x { color: #71717a; }
-.pt-light .drawer-x:hover { color: #18181b; }
+.pt-light .drawer-x, html.pt-boot-light .drawer-x { color: #71717a; }
+.pt-light .drawer-x:hover, html.pt-boot-light .drawer-x:hover { color: #18181b; }
 /* Tab strip that scrolls sideways once the labels overrun a phone width. */
 .tabs-scroll { overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; overscroll-behavior-x: contain; }
 .tabs-scroll::-webkit-scrollbar { display: none; }
@@ -433,6 +459,37 @@ select.input {
 .data-table tbody tr td:first-child, .data-table thead tr th:first-child { padding-left: 1rem; }
 .data-table tbody tr td:last-child,  .data-table thead tr th:last-child  { padding-right: 1rem; }
 
+/* ── Horizontally scrollable table box (admin) ─────────────────────────────
+ * A 9-column ops table on a phone has two options: crush every column until
+ * the ids wrap to four lines, or scroll. Scrolling keeps every column present
+ * and legible, which is the whole point of the panel, so the box scrolls.
+ * `min-width: max-content` is what stops the crush — a `w-full` table inside an
+ * overflow box would otherwise shrink to the box instead of overflowing it.
+ * Above md nothing changes: the tables already fit and max-content is inert
+ * because `width: 100%` is the larger of the two.
+ * `.is-prose` opts out for tables whose cells carry sentences (runtime config
+ * descriptions): max-content would refuse to wrap them into a screen-wide row,
+ * so those get a plain floor and wrap normally. */
+.table-scroll { overflow-x: auto; overscroll-behavior-x: contain; }
+@media (max-width: 767px) {
+  .table-scroll > table { min-width: max-content; }
+  .table-scroll.is-prose > table { min-width: 40rem; }
+}
+
+/* Same idea for the templates list, which is a CSS grid rather than a <table>:
+ * its track list is mostly fixed px, so below md it gets a floor and scrolls
+ * with its header instead of collapsing the tracks into each other. */
+@media (max-width: 767px) {
+  .grid-scroll-body { min-width: 52rem; }
+}
+
+/* Admin terminal modal — 420px of xterm does not fit above the fold on a
+ * phone, and a modal whose footer is off-screen has no visible close. */
+.admin-term { height: 60vh; min-height: 420px; }
+@media (max-width: 767px) {
+  .admin-term { height: 52vh; min-height: 240px; }
+}
+
 /* Dashboard + admin both bump zoom for dense ops UI on 1440p+ screens. */
 html.dense-ui { zoom: 1.15; font-size: 14px; }
 
@@ -449,7 +506,15 @@ html.dense-ui { zoom: 1.15; font-size: 14px; }
  * they stay dark. Literals the ramp can't reach (bg-black, arbitrary bg-[#…],
  * inline/recharts hexes) are handled in the component files / per-class below.
  * ════════════════════════════════════════════════════════════════════════ */
-.pt-light {
+/* The SPA's .pt-light is an INNER div, but Modal and the ⋯ menu render through
+ * createPortal(document.body) — outside it. The ramp therefore never reached
+ * them and every portaled surface stayed dark on white. html.pt-boot-light is
+ * an ancestor of the portal target, is route-scoped, tracks the live theme and
+ * is dropped on the (dark-only) sign-in gate, so it is the correct second hook.
+ * Custom properties inherit, so this fixes every utility-class colour in any
+ * portal, present and future. */
+.pt-light,
+html.pt-boot-light {
   color-scheme: light;
   min-height: 100vh;
   background: #ffffff;
@@ -492,7 +557,13 @@ html.dense-ui { zoom: 1.15; font-size: 14px; }
   --color-cyan-950:#ecfeff; --color-cyan-900:#cffafe; --color-cyan-800:#a5f3fc; --color-cyan-700:#67e8f9; --color-cyan-600:#0e7490; --color-cyan-500:#06b6d4; --color-cyan-400:#0e7490; --color-cyan-300:#155e75; --color-cyan-200:#155e75; --color-cyan-100:#164e63; --color-cyan-50:#164e63;
   --color-orange-950:#fff7ed; --color-orange-900:#ffedd5; --color-orange-800:#fed7aa; --color-orange-700:#fdba74; --color-orange-600:#c2410c; --color-orange-500:#f97316; --color-orange-400:#c2410c; --color-orange-300:#9a3412; --color-orange-200:#9a3412; --color-orange-100:#7c2d12; --color-orange-50:#7c2d12;
   --color-yellow-950:#fefce8; --color-yellow-900:#fef9c3; --color-yellow-800:#fef08a; --color-yellow-700:#fde047; --color-yellow-600:#854d0e; --color-yellow-500:#eab308; --color-yellow-400:#854d0e; --color-yellow-300:#854d0e; --color-yellow-200:#713f12; --color-yellow-100:#713f12; --color-yellow-50:#713f12;
-  --color-violet-400:#7c3aed; --color-violet-300:#6d28d9;
+  /* violet is the JuiceFS/brand accent. It had only 400+300 remapped, which is
+   * the exact partial-remap trap called out above: 950/900/800/700/600/500/200
+   * kept their dark defaults, so `bg-violet-950/25` rendered as a lavender wash
+   * with near-white `text-violet-200` on top — the selected volume-type card and
+   * its advisory panel were unreadable on white. Full 11-step flip, same shape as
+   * the ramps above; 400/300 keep their existing (already AA) values. */
+  --color-violet-950:#f5f3ff; --color-violet-900:#ede9fe; --color-violet-800:#ddd6fe; --color-violet-700:#c4b5fd; --color-violet-600:#6d28d9; --color-violet-500:#8b5cf6; --color-violet-400:#7c3aed; --color-violet-300:#6d28d9; --color-violet-200:#5b21b6; --color-violet-100:#4c1d95; --color-violet-50:#4c1d95;
 }
 /* Kill the dark-body sliver on overscroll / html.dense-ui zoom. */
 body:has(.pt-light) { background: #ffffff; }
@@ -545,10 +616,42 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .icon-btn.danger { color: #dc2626; }
 .pt-light .icon-btn.danger:hover:not(:disabled) { color: #b91c1c; background: rgba(220,38,38,0.08); }
 
+/* ── volume type cards ─────────────────────────────────────────────────────
+ * The selected card gets an accent wash plus an inset glow, and the voxel
+ * figure swaps to the accent ramp. Both are declared as custom properties so
+ * the same markup carries the dark and light palettes — the design is authored
+ * dark, and a literal hex here would be invisible on white (see the portal /
+ * violet notes above for the two ways that has already bitten).
+ * `--vx-*` are the voxel face colours: -top/-left/-right per figure, with the
+ * `-d` suffix for the darker body ramp under the lighter head. */
+.vol-card {
+  --vx-i-top:#d7dae3;   --vx-i-left:#8a90a0;   --vx-i-right:#5c6272;
+  --vx-i-top-d:#b3b9c6; --vx-i-left-d:#6c7383; --vx-i-right-d:#464c5a;
+  --vx-a-top:#e9e3ff;   --vx-a-left:#a794ea;   --vx-a-right:#7a63d8;
+  --vx-a-top-d:#c6b9f6; --vx-a-left-d:#8570dd; --vx-a-right-d:#5e48c4;
+  border-radius: 3px;
+}
+.vol-card-on {
+  background: linear-gradient(180deg, rgba(139,115,255,.11), rgba(139,115,255,.05));
+  box-shadow: 0 0 0 1px rgba(139,115,255,.16), inset 0 0 18px rgba(139,115,255,.05);
+}
+/* Light mode: the same wash over white needs far less alpha to read, and the
+ * idle voxel ramp has to darken or the figure vanishes on a white card. */
+.pt-light .vol-card, html.pt-boot-light .vol-card {
+  --vx-i-top:#c2c6d1;   --vx-i-left:#8d94a4;   --vx-i-right:#666d7d;
+  --vx-i-top-d:#a8aebc; --vx-i-left-d:#767d8d; --vx-i-right-d:#525968;
+  --vx-a-top:#b9a7f5;   --vx-a-left:#7c5fe0;   --vx-a-right:#5b3fc4;
+  --vx-a-top-d:#9d86ee; --vx-a-left-d:#6b4dd6; --vx-a-right-d:#4c31ad;
+}
+.pt-light .vol-card-on, html.pt-boot-light .vol-card-on {
+  background: linear-gradient(180deg, rgba(109,40,217,.055), rgba(109,40,217,.02));
+  box-shadow: 0 0 0 1px rgba(109,40,217,.13), inset 0 0 18px rgba(109,40,217,.028);
+}
+
 /* modal shell — light surface, flat (no drop shadow anywhere in the chrome) */
-.pt-light .modal-shell { background: #ffffff; border-color: #e4e4e7; }
-.pt-light .modal-head { border-color: #ececef; }
-.pt-light .modal-foot { border-color: #ececef; }
+.pt-light .modal-shell, html.pt-boot-light .modal-shell { background: #ffffff; border-color: #e4e4e7; }
+.pt-light .modal-head, html.pt-boot-light .modal-head { border-color: #ececef; }
+.pt-light .modal-foot, html.pt-boot-light .modal-foot { border-color: #ececef; }
 .pt-light .search-wrap svg { color: #64646b; }
 
 /* ── buttons — NEUTRAL black primary (purple is a rare accent, not chrome) ─── */
@@ -777,3 +880,317 @@ html.pt-boot-light body { background: #ffffff; }
 @keyframes pt-dot-pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.72); } }
 .pt-cursor-blink { animation: pt-cursor-blink 1.05s step-end infinite; }
 @keyframes pt-cursor-blink { 50% { opacity: 0; } }
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * DATE PICKER (components/date-picker.tsx)
+ * ──────────────────────────────────────────────────────────────────────────
+ * Chrome for the one date/time chooser used by dashboard + admin. Replaces the
+ * browser's native calendar, which ignored the type scale, the hairline chrome
+ * and the sharp edges, and looked different on every OS.
+ *
+ * Design rules it follows: radius 0 everywhere; 1px hairlines only; mono
+ * tabular numerals so a 1 and a 7 occupy the same column and the grid never
+ * shimmers between months; filled-platinum selection (same fill as `.seg-on`,
+ * NOT purple — purple stays a rare accent); micro-labels uppercase + tracked.
+ *
+ * Sizing: the day grid is 7 × 36px = 252px, so `--dp-w` is 252 + 2×9 padding.
+ * The width is pinned here rather than left to content, so the panel does not
+ * jitter horizontally as the body swaps day → month → year; the month/year
+ * grids are sized to the same 216px the six day rows occupy. Height still
+ * varies a little per view (weekday row / presets row / year pager), which the
+ * component re-measures on every view change.
+ * The panel is PORTALLED to <body>, so it is styled with literal hex + a
+ * `.pt-light` override rather than relying on the zinc ramp inheriting.
+ * ════════════════════════════════════════════════════════════════════════ */
+:root { --dp-cell: 36px; --dp-pad: 9px; --dp-w: calc(var(--dp-cell) * 7 + var(--dp-pad) * 2); }
+
+/* No wrapper element: the component renders the trigger as a bare Fragment
+ * child so it inherits exactly the layout the native <input> had (a flex item
+ * in an inline row, a cell in a 2-col grid). The popover is `position: fixed`
+ * and portalled, so nothing here needs a positioning context. */
+
+/* Visually-hidden text (accessible name / live region) — not `display:none`,
+ * which would hide it from screen readers too. */
+.dp-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+/* ── trigger: a <button> wearing `.input`, so it lines up pixel-for-pixel with
+ *    every sibling field on the same --ctl-h baseline ─────────────────────── */
+.dp-trigger {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+  text-align: left; line-height: 1; cursor: pointer;
+  /* Floor the height at the control baseline. `.input` already sets `height`,
+   * but call sites that shrink an inline control pass Tailwind's `!h-auto`
+   * (`height: auto !important`) — which a native <input type="date"> and a
+   * <select> both IGNORE, since browsers give those an intrinsic height, so
+   * they still rendered at 36px next to their siblings. A <button> honours it
+   * and collapsed to text height, leaving the field visibly shorter than the
+   * select and the save button beside it. min-height reproduces the native
+   * floor so those rows keep lining up. */
+  min-height: var(--ctl-h);
+  /* Same reason `select.input` strips it: while `appearance` is the native
+   * widget value, Chrome paints its own button face for `:disabled` and the
+   * declared `background: #000` is ignored — the field flashed light grey on
+   * white text. Computed background was already correct; the UA widget was
+   * drawing over it. */
+  appearance: none; -webkit-appearance: none;
+}
+/* `.input:focus` would paint a ring on plain mouse clicks (buttons take focus on
+ * click); restrict it to keyboard focus and let the OPEN state carry the ring. */
+.dp-trigger:focus { outline: none; }
+.dp-trigger:focus-visible,
+.dp-trigger[aria-expanded="true"] { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-trigger:hover:not(:disabled) { border-color: #3f3f46; }
+.dp-trigger:disabled { opacity: .45; cursor: not-allowed; }
+.dp-trigger .dp-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Inline/table-row variant — the caller still supplies the height + padding
+ * overrides its sibling controls use; this only tightens the internals. */
+.dp-trigger.is-compact { gap: .3rem; }
+.dp-trigger[data-empty] .dp-value { color: #52525b; }
+.dp-trigger-right { display: inline-flex; align-items: center; gap: .5rem; color: #52525b; flex: none; }
+.dp-trigger:hover:not(:disabled) .dp-trigger-right { color: #a1a1aa; }
+/* The weekday tail — the human affordance a bare ISO date lacks. */
+.dp-dow-tag { font-size: 9px; letter-spacing: .1em; color: #52525b; }
+.dp-trigger.input-error:focus-visible,
+.dp-trigger.input-error[aria-expanded="true"] { outline-color: #b91c1c; }
+
+/* ── popover ───────────────────────────────────────────────────────────────
+ * z-index sits above the drawer (61) and the admin modal (50) so the panel is
+ * never trapped underneath the surface that hosts the field. */
+.dp-scrim { position: fixed; inset: 0; z-index: 70; }
+.dp-panel {
+  position: fixed; z-index: 71;
+  width: var(--dp-w); padding: var(--dp-pad);
+  background: #0a0a0a; border: 1px solid #3f3f46;
+  box-shadow: 0 16px 40px -12px rgba(0, 0, 0, .8);
+  font-family: var(--font-mono);
+  user-select: none;
+}
+
+/* head — ‹ month year › */
+.dp-head { display: flex; align-items: center; justify-content: space-between; gap: .25rem; }
+.dp-title { display: flex; align-items: baseline; gap: .4rem; }
+.dp-title-btn {
+  background: transparent; border: 0; padding: 2px 4px;
+  font-family: inherit; font-size: 12px; color: #e8e8ec; cursor: pointer;
+  border-bottom: 1px solid transparent; transition: color .12s, border-color .12s;
+}
+.dp-title-btn:hover { border-bottom-color: #52525b; }
+.dp-title-btn.is-on { color: #0a0a0c; background: #e8e8ec; border-bottom-color: transparent; }
+.dp-title-year { color: #a1a1aa; font-variant-numeric: tabular-nums; }
+.dp-title-year.is-on { color: #0a0a0c; }
+.dp-nav {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; color: #a1a1aa;
+  background: transparent; border: 1px solid transparent; cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.dp-nav:hover { color: #fafafa; border-color: #3f3f46; background: rgba(255, 255, 255, .04); }
+
+/* weekday header — the only uppercase micro-row in the panel */
+.dp-dow {
+  display: grid; grid-template-columns: repeat(7, var(--dp-cell));
+  margin-top: .55rem; padding-bottom: .35rem; border-bottom: 1px solid #1f1f23;
+}
+.dp-dow span {
+  text-align: center; font-size: 9px; letter-spacing: .12em;
+  text-transform: uppercase; color: #52525b;
+}
+
+/* day grid */
+.dp-grid { margin-top: .2rem; }
+.dp-week { display: grid; grid-template-columns: repeat(7, var(--dp-cell)); }
+.dp-day {
+  height: var(--dp-cell); display: flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent;
+  font-family: inherit; font-size: 12px; font-variant-numeric: tabular-nums;
+  color: #d4d4d8; cursor: pointer;
+  transition: background .1s, color .1s, border-color .1s;
+}
+.dp-day:hover:not(:disabled) { background: rgba(255, 255, 255, .06); color: #fafafb; }
+.dp-day:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-day.is-outside { color: #3f3f46; }
+/* today = hairline box (neutral, not the accent — purple stays rare) */
+.dp-day.is-today { border-color: #3f3f46; color: #fafafb; }
+/* selected = the platinum fill, and it outranks `today` when they coincide */
+.dp-day.is-sel,
+.dp-day.is-sel.is-today,
+.dp-day.is-sel.is-outside { background: #e8e8ec; border-color: #e8e8ec; color: #0a0a0c; }
+.dp-day.is-sel:hover:not(:disabled) { background: #fafafb; color: #0a0a0c; }
+.dp-day:disabled { color: #35353a; cursor: not-allowed; background: transparent; }
+
+/* month / year pickers — same footprint as the day grid so nothing jumps */
+.dp-pick { display: grid; gap: 1px; margin-top: .55rem; }
+.dp-pick-month { grid-template-columns: repeat(3, 1fr); }
+.dp-pick-year { grid-template-columns: repeat(3, 1fr); }
+.dp-cell {
+  height: calc(var(--dp-cell) * 6 / 4); display: flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent;
+  font-family: inherit; font-size: 12px; color: #d4d4d8; cursor: pointer;
+  transition: background .1s, color .1s, border-color .1s;
+}
+.dp-cell-year { font-variant-numeric: tabular-nums; }
+.dp-cell:hover:not(:disabled) { background: rgba(255, 255, 255, .06); color: #fafafb; }
+.dp-cell:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-cell.is-cursor { border-color: #3f3f46; color: #fafafb; }
+.dp-cell.is-sel { background: #e8e8ec; border-color: #e8e8ec; color: #0a0a0c; }
+.dp-cell:disabled { color: #35353a; cursor: not-allowed; background: transparent; }
+.dp-year-pager { grid-column: 1 / -1; display: flex; justify-content: center; gap: .35rem; margin-top: .2rem; }
+
+/* time row — two segments in one framed control, so HH:mm reads as a single
+ * field rather than two inputs that happen to sit next to each other */
+.dp-time {
+  display: flex; align-items: center; gap: .6rem;
+  margin-top: .55rem; padding-top: .55rem; border-top: 1px solid #1f1f23;
+}
+.dp-time-label {
+  font-size: 9px; letter-spacing: .12em; text-transform: uppercase;
+  color: #52525b; flex: none;
+}
+.dp-time-field {
+  display: inline-flex; align-items: center;
+  border: 1px solid #27272a; background: #000; height: 28px; padding: 0 .35rem;
+}
+.dp-time-field:focus-within { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-seg {
+  width: 2.1ch; background: transparent; border: 0; color: #e8e8ec;
+  font-family: inherit; font-size: 12px; font-variant-numeric: tabular-nums;
+  text-align: center; padding: 0;
+}
+.dp-seg:focus { outline: none; }
+.dp-colon { color: #52525b; font-size: 12px; padding: 0 1px; }
+
+/* preset chips + footer actions */
+.dp-presets {
+  display: flex; flex-wrap: wrap; gap: 4px;
+  margin-top: .55rem; padding-top: .55rem; border-top: 1px solid #1f1f23;
+}
+.dp-chip {
+  padding: 3px 7px; font-family: inherit; font-size: 10px;
+  letter-spacing: .04em; text-transform: uppercase;
+  color: #a1a1aa; background: transparent; border: 1px solid #27272a; cursor: pointer;
+  transition: color .12s, border-color .12s;
+}
+.dp-chip:hover:not(:disabled) { color: #fafafb; border-color: #3f3f46; }
+.dp-chip:disabled { opacity: .35; cursor: not-allowed; }
+
+.dp-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-top: .55rem; padding-top: .5rem; border-top: 1px solid #1f1f23;
+}
+.dp-foot-right { display: flex; align-items: center; gap: .35rem; }
+.dp-mini {
+  padding: 3px 7px; font-family: inherit; font-size: 11px;
+  color: #a1a1aa; background: transparent; border: 1px solid transparent; cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.dp-mini:hover:not(:disabled) { color: #fafafb; border-color: #3f3f46; }
+.dp-mini.is-strong { color: #e8e8ec; border-color: #27272a; }
+.dp-mini.is-strong:hover:not(:disabled) { background: #e8e8ec; color: #0a0a0c; border-color: #e8e8ec; }
+.dp-mini:disabled { opacity: .3; cursor: not-allowed; }
+
+/* ── light ────────────────────────────────────────────────────────────────── */
+.pt-light .dp-trigger:focus-visible,
+.pt-light .dp-trigger[aria-expanded="true"] { outline-color: #7c3aed; }
+.pt-light .dp-trigger:hover:not(:disabled) { border-color: #a1a1aa; }
+.pt-light .dp-trigger[data-empty] .dp-value { color: #a1a1aa; }
+.pt-light .dp-trigger-right { color: #a1a1aa; }
+.pt-light .dp-trigger:hover:not(:disabled) .dp-trigger-right { color: #52525b; }
+.pt-light .dp-dow-tag { color: #a1a1aa; }
+.pt-light .dp-trigger.input-error:focus-visible,
+.pt-light .dp-trigger.input-error[aria-expanded="true"] { outline-color: #dc2626; }
+
+.pt-light .dp-panel {
+  background: #ffffff; border-color: #d4d4d8;
+  box-shadow: 0 16px 40px -14px rgba(24, 24, 27, .22);
+}
+.pt-light .dp-title-btn { color: #18181b; }
+.pt-light .dp-title-btn:hover { border-bottom-color: #a1a1aa; }
+.pt-light .dp-title-btn.is-on { color: #ffffff; background: #18181b; }
+.pt-light .dp-title-year { color: #52525b; }
+.pt-light .dp-title-year.is-on { color: #ffffff; }
+.pt-light .dp-nav { color: #52525b; }
+.pt-light .dp-nav:hover { color: #18181b; border-color: #d4d4d8; background: rgba(0, 0, 0, .04); }
+.pt-light .dp-dow { border-bottom-color: #ececef; }
+.pt-light .dp-dow span { color: #a1a1aa; }
+.pt-light .dp-day { color: #3f3f46; }
+.pt-light .dp-day:hover:not(:disabled) { background: rgba(0, 0, 0, .05); color: #18181b; }
+.pt-light .dp-day:focus-visible { outline-color: #7c3aed; }
+.pt-light .dp-day.is-outside { color: #c8c8cd; }
+.pt-light .dp-day.is-today { border-color: #a1a1aa; color: #18181b; }
+.pt-light .dp-day.is-sel,
+.pt-light .dp-day.is-sel.is-today,
+.pt-light .dp-day.is-sel.is-outside { background: #18181b; border-color: #18181b; color: #ffffff; }
+.pt-light .dp-day.is-sel:hover:not(:disabled) { background: #000000; color: #ffffff; }
+.pt-light .dp-day:disabled { color: #cdcdd3; }
+.pt-light .dp-cell { color: #3f3f46; }
+.pt-light .dp-cell:hover:not(:disabled) { background: rgba(0, 0, 0, .05); color: #18181b; }
+.pt-light .dp-cell:focus-visible { outline-color: #7c3aed; }
+.pt-light .dp-cell.is-cursor { border-color: #a1a1aa; color: #18181b; }
+.pt-light .dp-cell.is-sel { background: #18181b; border-color: #18181b; color: #ffffff; }
+.pt-light .dp-cell:disabled { color: #cdcdd3; }
+.pt-light .dp-time { border-top-color: #ececef; }
+.pt-light .dp-time-label { color: #a1a1aa; }
+.pt-light .dp-time-field { background: #ffffff; border-color: #d4d4d8; }
+.pt-light .dp-time-field:focus-within { outline-color: #7c3aed; }
+.pt-light .dp-seg { color: #18181b; }
+.pt-light .dp-colon { color: #a1a1aa; }
+.pt-light .dp-presets { border-top-color: #ececef; }
+.pt-light .dp-chip { color: #52525b; border-color: #e4e4e7; }
+.pt-light .dp-chip:hover:not(:disabled) { color: #18181b; border-color: #a1a1aa; }
+.pt-light .dp-foot { border-top-color: #ececef; }
+.pt-light .dp-mini { color: #52525b; }
+.pt-light .dp-mini:hover:not(:disabled) { color: #18181b; border-color: #d4d4d8; }
+.pt-light .dp-mini.is-strong { color: #18181b; border-color: #e4e4e7; }
+.pt-light .dp-mini.is-strong:hover:not(:disabled) { background: #18181b; color: #ffffff; border-color: #18181b; }
+
+/* Phones: the panel is the widest thing on screen at 320px, so let it shrink
+ * with the viewport instead of forcing a horizontal scroll on <body>. */
+@media (max-width: 360px) {
+  .dp-panel { --dp-cell: 32px; }
+}
+
+/* Shared option menus follow the console's sharp frames and mono typography. */
+.pt-select-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; border-radius: 0; max-width: 100%; }
+.pt-select-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-select-caret { display: flex; flex-shrink: 0; color: #a1a1aa; }
+.pt-select-trigger:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.pt-select-trigger:disabled { opacity: .4; cursor: not-allowed; }
+.pt-select-menu {
+  z-index: 200; min-width: var(--radix-select-trigger-width);
+  max-width: calc(100vw - 16px); max-height: min(320px, var(--radix-select-content-available-height));
+  background: #0a0a0a; border: 1px solid #3f3f46; color: #e8e8ec;
+  font-family: var(--font-mono), monospace; font-size: 13px;
+  box-shadow: 0 8px 24px #0005; overflow: hidden;
+}
+.pt-select-viewport { padding: 4px; }
+.pt-select-option { position: relative; display: flex; align-items: center; min-height: 32px; padding: 6px 30px 6px 10px; line-height: 20px; cursor: pointer; outline: none; overflow-wrap: anywhere; user-select: none; }
+.pt-select-option[data-state='checked'] { background: #18181b; }
+.pt-select-option[data-highlighted] { background: #27272a; color: #fafafa; }
+.pt-select-option[data-disabled] { opacity: .4; cursor: not-allowed; }
+.pt-select-check { position: absolute; right: 9px; display: flex; }
+.pt-select-scroll { display: flex; justify-content: center; padding: 4px; color: #a1a1aa; }
+.pt-light .pt-select-menu { background: #fff; color: #18181b; border-color: #d4d4d8; box-shadow: 0 8px 24px #0001; }
+.pt-light .pt-select-option[data-state='checked'] { background: #f4f4f5; }
+.pt-light .pt-select-option[data-highlighted] { background: #e4e4e7; color: #09090b; }
+.pt-light .pt-select-trigger:focus-visible { outline-color: #52525b; }
+
+/* Credit selection stays inside the amount tile; checkout has a steady surface. */
+.billing-amount {
+  border: 1px solid #27272a;
+  background: transparent;
+  transition: border-color .12s ease, background-color .12s ease;
+}
+.billing-amount:hover { border-color: #71717a; }
+.billing-amount[aria-pressed="true"] { border-color: #a1a1aa; background: #18181b; }
+.billing-amount:focus-visible, .billing-checkout:focus-visible {
+  outline: 2px solid #a1a1aa;
+  outline-offset: 2px;
+}
+.billing-checkout:not(:disabled) { color: #e8e8ec; border-color: #71717a; }
+.pt-light .billing-amount { border-color: #d4d4d8; }
+.pt-light .billing-amount:hover { border-color: #71717a; }
+.pt-light .billing-amount[aria-pressed="true"] { border-color: #52525b; background: #f4f4f5; }
+.pt-light .billing-checkout:not(:disabled) { color: #18181b; border-color: #71717a; }

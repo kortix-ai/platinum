@@ -62,6 +62,7 @@ import {
 } from './credits';
 import { getPaymentMethodById, markPaymentMethodGone } from './paymentMethods';
 import { billingAudit } from './billingOrders';
+import { attachInvoiceToAttempt, invoicePaymentIntentId, upsertInvoice } from './billingInvoices';
 import { maybeEvaluateOrg } from './tierUpgrade';
 
 export type AttemptState = 'pending' | 'processing' | 'succeeded' | 'failed' | 'requires_action' | 'canceled';
@@ -283,6 +284,165 @@ function paymentIntentParams(orgId: string, attemptId: string, card: SavedCard, 
   };
 }
 
+// ── invoice charging (flags.topup_invoices) ───────────────────────────────
+// Same money, same guarantees, one extra artifact: a numbered invoice with a PDF,
+// so an automatic recharge leaves the customer the paperwork a manual purchase
+// gets from Checkout. Everything the PaymentIntent route promises still holds —
+// one claim per org, one settlement keyed `topup:<attemptId>`, requires_action
+// suspends — because this only changes HOW the charge is presented to Stripe.
+//
+// Three calls instead of one, so three things had to be handled that the bare-PI
+// route never faced:
+//
+//   RESUMABILITY. Each call carries its own key derived from the attempt's
+//   stripe_idempotency_key (`:inv`, `:item`, `:fin`, `:pay`). Stripe replays the
+//   stored response for a key it has seen, so re-running the sequence after a
+//   crash converges on the SAME invoice rather than raising a second one. This is
+//   also why the reaper must never replay a bare PaymentIntent create for an
+//   invoice-mode attempt: that key is unused, so the "replay" would be a brand-new
+//   charge on top of the invoice's own. topup_attempts.charge_mode is what keeps
+//   the two recovery routes apart.
+//
+//   THE PI's METADATA IS NOT THE INVOICE's. Stripe does not copy invoice metadata
+//   onto the PaymentIntent it creates at finalization, and the webhook settles a
+//   top-up off pi.metadata.topup_attempt_id. Left alone, every invoice-mode charge
+//   whose sweep call died before settling would sit unsettled forever: money taken,
+//   credit never granted. So the PI is stamped explicitly, BEFORE it is paid, and
+//   the webhook additionally resolves attempts by PI id (see reconcile* below).
+//
+//   AN UNPAID INVOICE IS NOT INERT. Left open it is a document Stripe will dun the
+//   customer about — emails, retries, an "unpaid invoice" balance on their account
+//   — for a top-up we already recorded as failed. auto_advance:false turns off
+//   Stripe's collection automation, and a definitive failure voids the invoice.
+const INVOICE_DESCRIPTION = 'Platinum auto top-up';
+
+interface InvoiceCharge {
+  invoiceId: string;
+  piId: string | null;
+  status: string;               // Stripe invoice status after the pay attempt
+  piStatus: string | null;      // the PaymentIntent's status — what 'not paid' MEANS
+  invoice: any;
+}
+
+/**
+ * Raise + pay one invoice for a claimed attempt. Throws whatever Stripe throws —
+ * the caller routes it through handleChargeError() exactly like the PI path, so
+ * decline classification, suspension and the unknown-outcome rule stay in one place.
+ */
+async function chargeViaInvoice(args: {
+  orgId: string; attemptId: string; card: SavedCard; chargeCents: number; idemKey: string;
+}): Promise<InvoiceCharge> {
+  const { orgId, attemptId, card, chargeCents, idemKey } = args;
+  const stripe = getStripe();
+  const metadata = { org_id: orgId, topup_attempt_id: attemptId, source: 'topup' };
+
+  // pending_invoice_items_behavior:'exclude' is load-bearing. Any unrelated
+  // pending invoice item on this customer would otherwise be swept onto OUR
+  // invoice and charged with it — a bigger charge than the attempt was claimed
+  // for, which would then disagree with the credit granted.
+  let invoice: any = await stripe.invoices.create({
+    customer: card.stripeCustomerId,
+    collection_method: 'charge_automatically',
+    default_payment_method: card.stripePaymentMethodId,
+    currency: 'usd',
+    description: INVOICE_DESCRIPTION,
+    // No dunning. Stripe must not chase, retry or email about this invoice on its
+    // own schedule: the sweep owns the retry policy (cooldown, daily cap, attempt
+    // budget) and a parallel Stripe retry would charge outside every one of them.
+    auto_advance: false,
+    pending_invoice_items_behavior: 'exclude',
+    metadata,
+  } as any, { idempotencyKey: `${idemKey}:inv` });
+
+  // Attach the line item to THIS invoice explicitly (never as a floating pending
+  // item, which is what the exclude above is defending against).
+  await stripe.invoiceItems.create({
+    customer: card.stripeCustomerId,
+    invoice: invoice.id,
+    amount: chargeCents,
+    currency: 'usd',
+    description: INVOICE_DESCRIPTION,
+    metadata,
+  } as any, { idempotencyKey: `${idemKey}:item` });
+
+  // Finalization is what mints the number, the PDF and the PaymentIntent.
+  invoice = await stripe.invoices.finalizeInvoice(
+    invoice.id, { auto_advance: false }, { idempotencyKey: `${idemKey}:fin` },
+  );
+
+  // Persist BEFORE paying: if the process dies during the charge, the attempt row
+  // already names the invoice, which is how the reaper finds out what happened.
+  await attachInvoiceToAttempt(attemptId, invoice.id);
+  await upsertInvoice(invoice, { orgId, source: 'topup', topupAttemptId: attemptId });
+
+  const piId = invoicePaymentIntentId(invoice);
+  if (piId) {
+    await db.execute(sql`
+      UPDATE topup_attempts SET stripe_payment_intent_id = ${piId}, updated_at = now()
+       WHERE id = ${attemptId} AND stripe_payment_intent_id IS NULL
+    `);
+    // The webhook settles off pi.metadata.topup_attempt_id, and an invoice's PI
+    // does not inherit invoice metadata. Stamp it before the charge exists, so
+    // even the first event Stripe emits can be attributed.
+    try {
+      await stripe.paymentIntents.update(piId, { metadata });
+    } catch (e: any) {
+      // Not fatal: reconcileTopup*() also resolves an attempt by PI id, and the
+      // reaper reads the invoice directly. Worth a line either way.
+      console.warn(`[topup] attempt=${attemptId} could not stamp pi=${piId} metadata: ${e?.message ?? e}`);
+    }
+  }
+
+  // expand the PaymentIntent: 'not paid' is ambiguous on the invoice alone, and
+  // the caller has to tell "the customer must authenticate" (suspend + void) from
+  // "the capture is still in flight" (leave it alone) without a second round trip.
+  const paid = await stripe.invoices.pay(
+    invoice.id,
+    { off_session: true, payment_method: card.stripePaymentMethodId, expand: ['payment_intent'] } as any,
+    { idempotencyKey: `${idemKey}:pay` },
+  );
+  await upsertInvoice(paid, { orgId, source: 'topup', topupAttemptId: attemptId });
+  const piStatus = typeof (paid as any)?.payment_intent === 'object'
+    ? ((paid as any).payment_intent?.status ?? null) : null;
+  return {
+    invoiceId: paid.id, status: String(paid.status ?? ''), invoice: paid, piStatus,
+    piId: invoicePaymentIntentId(paid) ?? piId,
+  };
+}
+
+/** The attempt's state right now — read after handleChargeError() to find out
+ *  whether it classified the failure as definitive (only then may we void). */
+async function attemptStateOf(attemptId: string): Promise<AttemptState | null> {
+  const rows = await db.execute(sql`SELECT state FROM topup_attempts WHERE id = ${attemptId} LIMIT 1`) as any[];
+  return rows.length ? (rows[0].state as AttemptState) : null;
+}
+
+/** The invoice this attempt was charged through, if it got that far. */
+async function attemptInvoiceId(attemptId: string): Promise<string | null> {
+  const rows = await db.execute(sql`SELECT stripe_invoice_id FROM topup_attempts WHERE id = ${attemptId} LIMIT 1`) as any[];
+  return rows.length ? (rows[0].stripe_invoice_id ?? null) : null;
+}
+
+/**
+ * Close out an invoice whose charge definitively failed. Best-effort and never
+ * throws: the attempt is already settled as failed by the time this runs, and an
+ * invoice we could not void is a cosmetic wrong, not a money one.
+ *
+ * Voiding matters because an `open` invoice is a live receivable at Stripe — it
+ * shows on the customer's invoice list and counts toward their balance — for a
+ * charge we have already given up on.
+ */
+async function voidInvoiceBestEffort(orgId: string, invoiceId: string | null): Promise<void> {
+  if (!invoiceId) return;
+  try {
+    const voided: any = await getStripe().invoices.voidInvoice(invoiceId);
+    await upsertInvoice(voided, { orgId, source: 'topup' });
+    console.log(`[topup] voided unpaid invoice ${invoiceId} org=${orgId}`);
+  } catch (e: any) {
+    console.warn(`[topup] could not void invoice ${invoiceId}: ${e?.message ?? e}`);
+  }
+}
+
 /** What the locked claim decided. Side effects are deliberately NOT done inside
  *  the transaction — suspendAutoTopup() writes the very row we hold locked, from a
  *  different pooled connection, which would deadlock against ourselves. */
@@ -388,9 +548,60 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
   // 'processing' BEFORE the network call: if the CP dies mid-flight the row still
   // holds the in-flight slot (no second charge), and reapStaleAttempts() resolves
   // it against Stripe later.
+  // charge_mode is written with the SAME statement that claims the in-flight slot
+  // for the network call, so the row records how it was charged before the charge
+  // exists. Recovery reads the row, never the live flag: flipping
+  // flags.topup_invoices mid-flight must not make the reaper replay a bare
+  // PaymentIntent for an attempt an invoice already charged (that would be a
+  // second, uncollapsible charge).
+  const viaInvoice = cfgBool(K.TOPUP_INVOICES);
   await db.execute(sql`
-    UPDATE topup_attempts SET state = 'processing', updated_at = now() WHERE id = ${attemptId}
+    UPDATE topup_attempts
+       SET state = 'processing', charge_mode = ${viaInvoice ? 'invoice' : 'payment_intent'}, updated_at = now()
+     WHERE id = ${attemptId}
   `);
+
+  if (viaInvoice) {
+    let charged: InvoiceCharge;
+    try {
+      charged = await chargeViaInvoice({ orgId, attemptId, card, chargeCents, idemKey: idempotencyKey });
+    } catch (e: any) {
+      // One classifier for both routes. It decides failed / suspended / unknown
+      // outcome, and only a DEFINITIVE failure (a settled 'failed' row) may void
+      // the invoice — an unknown outcome keeps the slot AND the invoice, because
+      // the charge may well have gone through.
+      await handleChargeError(orgId, attemptId, card.id, e);
+      const state = await attemptStateOf(attemptId);
+      if (state === 'failed' || state === 'requires_action') {
+        await voidInvoiceBestEffort(orgId, await attemptInvoiceId(attemptId));
+      }
+      return 'failed';
+    }
+    if (charged.status === 'paid') {
+      await settleSucceeded(orgId, attemptId, charged.piId, creditMicros, chargeCents);
+      return 'charged';
+    }
+    // Not paid, and Stripe did not throw. The invoice status alone cannot tell
+    // these apart, so the PaymentIntent decides:
+    //   requires_* — the customer must authenticate on-session. The sweep can
+    //                never satisfy that: suspend, and void the invoice so Stripe
+    //                is not left chasing a receivable we have given up on.
+    //   processing — an async capture is still in flight. Money may yet move, so
+    //                the row keeps the slot and the invoice STAYS: the webhook (or
+    //                the reaper) settles it. Voiding here could cancel a charge
+    //                that was about to succeed.
+    const ps = String(charged.piStatus ?? '');
+    if (ps === 'requires_action' || ps === 'requires_confirmation' || ps === 'requires_payment_method' || !ps) {
+      await settleRequiresAction(orgId, attemptId, charged.piId, `invoice ${charged.status || 'open'} (pi ${ps || 'unknown'})`);
+      await voidInvoiceBestEffort(orgId, charged.invoiceId);
+      return 'failed';
+    }
+    console.log(
+      `[topup] org=${orgId} attempt=${attemptId} invoice=${charged.invoiceId} status=${charged.status} ` +
+      `pi=${charged.piId} status=${ps} — awaiting webhook`,
+    );
+    return 'skipped';
+  }
 
   let pi: any;
   try {
@@ -725,9 +936,40 @@ async function handleChargeError(orgId: string, attemptId: string, cardId: strin
 // Off-session top-ups emit PaymentIntent events, NOT Checkout Session events, so
 // the purchase grant path in the webhook cannot see them at all.
 
-/** `payment_intent.succeeded` carrying metadata.topup_attempt_id. */
+/**
+ * Which attempt a PaymentIntent belongs to.
+ *
+ * metadata.topup_attempt_id is the primary handle — the sweep stamps it on every
+ * PaymentIntent it creates. But an INVOICE-mode top-up does not create the
+ * PaymentIntent: Stripe does, at finalization, and Stripe does NOT copy invoice
+ * metadata onto it. The sweep stamps it right after finalizing, yet that is one
+ * more call that can fail, and the events for that PI can be in flight before it
+ * lands. So the attempt row's own stripe_payment_intent_id is the fallback, and it
+ * is what makes an invoice-mode charge settle no matter which side got there first.
+ *
+ * Without this, an invoice-mode attempt whose sweep call died mid-charge would sit
+ * unsettled until the reaper: money taken, credit not granted.
+ */
+async function attemptIdForPaymentIntent(pi: any): Promise<string | null> {
+  const fromMeta = pi?.metadata?.topup_attempt_id;
+  if (typeof fromMeta === 'string' && fromMeta) return fromMeta;
+  const piId = typeof pi?.id === 'string' ? pi.id : null;
+  if (!piId) return null;
+  const rows = await db.execute(sql`
+    SELECT id FROM topup_attempts WHERE stripe_payment_intent_id = ${piId} LIMIT 1
+  `) as any[];
+  return rows.length ? (rows[0].id as string) : null;
+}
+
+/** True when this PaymentIntent belongs to an auto top-up — lets the webhook route
+ *  an event to the top-up reconciler instead of the purchase-failure audit. */
+export async function isTopupPaymentIntent(pi: any): Promise<boolean> {
+  return (await attemptIdForPaymentIntent(pi)) != null;
+}
+
+/** `payment_intent.succeeded` for a top-up (by metadata, or by the attempt row's PI). */
 export async function reconcileTopupSucceeded(pi: any, eventId: string): Promise<void> {
-  const attemptId: string | undefined = pi?.metadata?.topup_attempt_id;
+  const attemptId = await attemptIdForPaymentIntent(pi);
   if (!attemptId) return;
   const attempt = await getAttempt(attemptId);
   if (!attempt) {
@@ -751,9 +993,9 @@ export async function reconcileTopupSucceeded(pi: any, eventId: string): Promise
   );
 }
 
-/** `payment_intent.payment_failed` carrying metadata.topup_attempt_id. */
+/** `payment_intent.payment_failed` for a top-up (by metadata, or by the attempt row's PI). */
 export async function reconcileTopupFailed(pi: any, eventId: string): Promise<void> {
-  const attemptId: string | undefined = pi?.metadata?.topup_attempt_id;
+  const attemptId = await attemptIdForPaymentIntent(pi);
   if (!attemptId) return;
   const attempt = await getAttempt(attemptId);
   if (!attempt) return;
@@ -768,6 +1010,10 @@ export async function reconcileTopupFailed(pi: any, eventId: string): Promise<vo
   const declineCode = String(err.decline_code ?? '');
   if (code === 'authentication_required' || declineCode === 'authentication_required') {
     await settleRequiresAction(attempt.orgId, attempt.id, pi.id ?? null, 'authentication_required');
+    // An invoice-mode attempt leaves a live receivable behind when its charge
+    // fails. Void it, or Stripe dunning-emails the customer about a top-up we
+    // have already given up on.
+    await voidInvoiceBestEffort(attempt.orgId, attempt.stripeInvoiceId);
     return;
   }
   await db.execute(sql`
@@ -778,6 +1024,7 @@ export async function reconcileTopupFailed(pi: any, eventId: string): Promise<vo
            settled_at = COALESCE(settled_at, now()), updated_at = now()
      WHERE id = ${attempt.id}
   `);
+  await voidInvoiceBestEffort(attempt.orgId, attempt.stripeInvoiceId);
   if (HARD_DECLINES.has(code) || HARD_DECLINES.has(declineCode)) {
     const reason = `card declined (${declineCode || code})`;
     await suspendAutoTopup(attempt.orgId, reason);
@@ -836,11 +1083,19 @@ export async function recoverAutoTopup(orgId: string): Promise<{ cleared: boolea
  *     customer's recent PaymentIntents is the fallback, never the primary: a busy
  *     customer pushes the real intent off the page, the reaper concludes "no
  *     charge", frees the slot, and the next sweep charges the customer twice.
+ *
+ * An INVOICE-mode attempt (charge_mode = 'invoice') takes neither path. Its money
+ * question is answered by the invoice — retrieve it and read the status — and the
+ * PaymentIntent replay is actively DANGEROUS there: that idempotency key was never
+ * spent on a PaymentIntent, so "replaying" it would create a brand-new off-session
+ * charge alongside the one the invoice already made. charge_mode is read from the
+ * row, not from the live flag, precisely so this stays true across a flag flip.
  */
 async function reapStaleAttempts(): Promise<void> {
   const rows = await db.execute(sql`
     SELECT id, org_id, state, charge_cents, credit_micros, stripe_payment_intent_id, payment_method_id,
-           stripe_idempotency_key, EXTRACT(EPOCH FROM (now() - created_at)) / 60 AS age_min
+           stripe_idempotency_key, charge_mode, stripe_invoice_id,
+           EXTRACT(EPOCH FROM (now() - created_at)) / 60 AS age_min
       FROM topup_attempts
      WHERE state IN ('pending', 'processing')
        AND updated_at < now() - make_interval(mins => ${STALE_NO_PI_MIN}::int)
@@ -856,9 +1111,15 @@ async function reapStaleAttempts(): Promise<void> {
       piId: (r.stripe_payment_intent_id ?? null) as string | null,
       cardId: (r.payment_method_id ?? null) as string | null,
       idemKey: (r.stripe_idempotency_key ?? null) as string | null,
+      chargeMode: String(r.charge_mode ?? 'payment_intent'),
+      invoiceId: (r.stripe_invoice_id ?? null) as string | null,
       ageMin: r.age_min == null ? Infinity : Number(r.age_min),
     };
     try {
+      if (attempt.chargeMode === 'invoice') {
+        await reapInvoiceAttempt(attempt);
+        continue;
+      }
       if (attempt.piId) {
         const ageOkRows = await db.execute(sql`
           SELECT 1 AS ok FROM topup_attempts
@@ -895,6 +1156,99 @@ async function reapStaleAttempts(): Promise<void> {
       console.warn(`[topup] reap failed for attempt=${attempt.id}: ${e?.message ?? e}`);
     }
   }
+}
+
+/**
+ * Reconcile one wedged INVOICE-mode attempt against Stripe.
+ *
+ * The invoice is the record of the charge, so this is a read, not a gamble:
+ *   • invoice id known → retrieve it and settle off its status.
+ *   • invoice id NOT known → the sweep died before it could store one. Replay
+ *     `invoices.create` under the attempt's `:inv` key. Unlike a PaymentIntent
+ *     replay, this CANNOT charge anyone: a key Stripe has seen replays the
+ *     original invoice (which may be paid — settle it), and a key it has not seen
+ *     creates an empty DRAFT, which proves no charge was ever raised. The draft is
+ *     deleted again so it never surfaces in the customer's invoice list.
+ */
+async function reapInvoiceAttempt(attempt: {
+  id: string; orgId: string; chargeCents: number; creditMicros: number;
+  piId: string | null; cardId: string | null; idemKey: string | null; invoiceId: string | null; ageMin: number;
+}): Promise<void> {
+  let invoiceId = attempt.invoiceId;
+
+  if (!invoiceId) {
+    if (!attempt.idemKey || !(attempt.ageMin < IDEMPOTENT_REPLAY_MAX_AGE_MIN)) {
+      // Past Stripe's key retention the replay would raise a NEW invoice rather
+      // than return the original, which tells us nothing. Leave the slot claimed;
+      // recoverAutoTopup() releases it when the customer acts.
+      console.warn(`[topup] attempt=${attempt.id} invoice-mode, no invoice id, key unusable — slot held`);
+      return;
+    }
+    const card = attempt.cardId ? await getPaymentMethodById(attempt.cardId) : null;
+    if (!card || card.orgId !== attempt.orgId || !card.stripeCustomerId) {
+      console.warn(`[topup] attempt=${attempt.id} invoice-mode, cannot resolve the card — slot held`);
+      return;
+    }
+    let replayed: any;
+    try {
+      replayed = await getStripe().invoices.create({
+        customer: card.stripeCustomerId,
+        collection_method: 'charge_automatically',
+        default_payment_method: card.stripePaymentMethodId,
+        currency: 'usd',
+        description: INVOICE_DESCRIPTION,
+        auto_advance: false,
+        pending_invoice_items_behavior: 'exclude',
+        metadata: { org_id: attempt.orgId, topup_attempt_id: attempt.id, source: 'topup' },
+      } as any, { idempotencyKey: `${attempt.idemKey}:inv` });
+    } catch (e: any) {
+      console.warn(`[topup] attempt=${attempt.id} invoice replay inconclusive: ${e?.message ?? e} — slot held`);
+      return;
+    }
+    if (String(replayed?.status ?? '') === 'draft' && !Number(replayed?.amount_due)) {
+      // A fresh empty draft: the original request never reached Stripe, so no
+      // charge exists. Clean it up and free the slot.
+      try { await getStripe().invoices.del(replayed.id); } catch { /* cosmetic */ }
+      await db.execute(sql`
+        UPDATE topup_attempts
+           SET state = 'failed', failure_code = 'abandoned',
+               failure_message = 'no invoice was raised for this attempt',
+               settled_at = now(), updated_at = now()
+         WHERE id = ${attempt.id} AND state IN ('pending', 'processing')
+      `);
+      console.warn(`[topup] reaped abandoned invoice-mode attempt=${attempt.id} org=${attempt.orgId}`);
+      return;
+    }
+    invoiceId = replayed.id;
+    await attachInvoiceToAttempt(attempt.id, invoiceId!);
+  }
+
+  const inv: any = await getStripe().invoices.retrieve(invoiceId!, { expand: ['payment_intent'] } as any);
+  await upsertInvoice(inv, { orgId: attempt.orgId, source: 'topup', topupAttemptId: attempt.id });
+  const piId = invoicePaymentIntentId(inv) ?? attempt.piId;
+
+  if (String(inv?.status ?? '') === 'paid') {
+    await settleSucceeded(attempt.orgId, attempt.id, piId, attempt.creditMicros, attempt.chargeCents);
+    console.log(`[topup] reaper settled invoice-mode attempt=${attempt.id} from Stripe (paid)`);
+    return;
+  }
+  const piStatus = typeof inv?.payment_intent === 'object' ? String(inv.payment_intent?.status ?? '') : '';
+  if (piStatus === 'processing') return;                    // still in flight; leave it
+  if (piStatus === 'requires_action' || piStatus === 'requires_confirmation' || piStatus === 'requires_payment_method') {
+    await settleRequiresAction(attempt.orgId, attempt.id, piId, `invoice ${inv?.status} (pi ${piStatus})`);
+    await voidInvoiceBestEffort(attempt.orgId, invoiceId);
+    return;
+  }
+  await db.execute(sql`
+    UPDATE topup_attempts
+       SET state = 'failed', failure_code = ${String(inv?.status ?? 'unknown').slice(0, 64)},
+           failure_message = 'resolved from Stripe by the stale-attempt reaper',
+           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
+           settled_at = now(), updated_at = now()
+     WHERE id = ${attempt.id} AND state IN ('pending', 'processing')
+  `);
+  await voidInvoiceBestEffort(attempt.orgId, invoiceId);
+  console.warn(`[topup] reaper failed invoice-mode attempt=${attempt.id} (invoice status ${inv?.status})`);
 }
 
 async function settleFromRetrievedPI(
@@ -946,8 +1300,12 @@ async function settleFromRetrievedPI(
  */
 async function replayUnderIdempotencyKey(attempt: {
   id: string; orgId: string; chargeCents: number; creditMicros: number;
-  cardId: string | null; idemKey: string | null; ageMin: number;
+  cardId: string | null; idemKey: string | null; ageMin: number; chargeMode?: string;
 }): Promise<'resolved' | 'inconclusive' | 'unavailable'> {
+  // Belt and braces with the reaper's own branch: an invoice-mode attempt never
+  // spent its key on a PaymentIntent, so this "replay" would be a fresh charge on
+  // top of the invoice's. Never do it, whoever calls.
+  if (attempt.chargeMode === 'invoice') return 'unavailable';
   if (!attempt.idemKey) return 'unavailable';
   if (!(attempt.ageMin < IDEMPOTENT_REPLAY_MAX_AGE_MIN)) {
     console.warn(
@@ -1044,11 +1402,13 @@ async function findPaymentIntentForAttempt(
 interface AttemptRow {
   id: string; orgId: string; state: AttemptState; chargeCents: number; creditMicros: number;
   stripePaymentIntentId: string | null; grantedAt: Date | null;
+  chargeMode: string; stripeInvoiceId: string | null;
 }
 
 async function getAttempt(id: string): Promise<AttemptRow | null> {
   const rows = await db.execute(sql`
-    SELECT id, org_id, state, charge_cents, credit_micros, stripe_payment_intent_id, granted_at
+    SELECT id, org_id, state, charge_cents, credit_micros, stripe_payment_intent_id, granted_at,
+           charge_mode, stripe_invoice_id
       FROM topup_attempts WHERE id = ${id} LIMIT 1
   `) as any[];
   if (!rows.length) return null;
@@ -1061,6 +1421,8 @@ async function getAttempt(id: string): Promise<AttemptRow | null> {
     creditMicros: Number(r.credit_micros),
     stripePaymentIntentId: r.stripe_payment_intent_id ?? null,
     grantedAt: r.granted_at ?? null,
+    chargeMode: String(r.charge_mode ?? 'payment_intent'),
+    stripeInvoiceId: r.stripe_invoice_id ?? null,
   };
 }
 

@@ -33,14 +33,29 @@ const CPU = 1;
 async function seed(opts: { state?: string; watermarkSecsAgo?: number; stoppedSecsAgo?: number } = {}) {
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL }, { state: opts.state ?? 'running' });
   SBX.push(id);
+  // Anchor every seeded timestamp to the CALLER'S clock, not the database's.
+  //
+  // These tests assert "at least N seconds were billed" by seeding a watermark N
+  // seconds back and then calling finalizeInterval with `endAt: new Date()`.
+  // Seeding with the database's now() compares two DIFFERENT clocks: Postgres
+  // runs in a container whose clock can sit a fraction ahead of the host's, so
+  // the elapsed interval came out a hair under N and the integer truncation in
+  // the billing maths turned 90 into 89 — a flake that failed 1-4 assertions on
+  // roughly half of full-suite runs, on main as well as here.
+  //
+  // Deriving the watermark from Date.now() makes it the same clock endAt is read
+  // from, so elapsed is >= N by construction (endAt is sampled strictly later).
+  // No assertion had to be loosened to accommodate skew that is not the
+  // behaviour under test.
+  const nowMs = Date.now();
   if (opts.watermarkSecsAgo != null) {
+    const at = new Date(nowMs - opts.watermarkSecsAgo * 1000);
     await pg!`UPDATE sandbox_billing_watermark
-                 SET billed_through = now() - (${opts.watermarkSecsAgo} || ' seconds')::interval,
-                     storage_billed_through = now() - (${opts.watermarkSecsAgo} || ' seconds')::interval
+                 SET billed_through = ${at}, storage_billed_through = ${at}
                WHERE sandbox_id = ${id}`;
   }
   if (opts.stoppedSecsAgo != null) {
-    await pg!`UPDATE sandboxes SET stopped_at = now() - (${opts.stoppedSecsAgo} || ' seconds')::interval WHERE id = ${id}`;
+    await pg!`UPDATE sandboxes SET stopped_at = ${new Date(nowMs - opts.stoppedSecsAgo * 1000)} WHERE id = ${id}`;
   }
   // started_at old enough that the compute clamp never truncates our interval.
   await pg!`UPDATE sandboxes SET started_at = now() - interval '1 day' WHERE id = ${id}`;

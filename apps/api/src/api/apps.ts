@@ -272,6 +272,27 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Slugs are GLOBALLY addressable — the app URL is `<slug>.apps.<domain>`
+    // and carries no org — while the unique index behind the 23505 below is
+    // per-(org_id, slug). So a duplicate across orgs used to insert cleanly and
+    // then contend for one hostname, which the resolver silently awarded to the
+    // older org (see lookupAppRoute in sandboxProxy.ts). That let any member of
+    // an app-enabled org squat another org's hostname and receive its traffic
+    // and cookies. Reject the collision here so no new one can form.
+    //
+    // Racy by construction (two orgs claiming the same new slug in the same
+    // instant both pass this check), but lookupAppRoute fails closed on an
+    // ambiguous slug, so the race degrades to "neither routes" rather than
+    // "the wrong one routes". A global unique index is the durable fix and
+    // wants its own expand-only migration.
+    const [taken] = await db.execute(sqlExpr`
+      SELECT org_id FROM apps
+       WHERE slug = lower(${body.slug}) AND deleted_at IS NULL AND org_id <> ${auth.orgId}
+       LIMIT 1`) as any[];
+    if (taken) {
+      return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
+    }
+
     const id = `app_${ulid()}`;
     try {
       await db.insert(apps).values({
@@ -355,6 +376,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections))).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
+    // DESTROY(app-delete): git_connections, not sandboxes.
     await db.update(gitConnections).set({ deletedAt: new Date() }).where(eq(gitConnections.id, cid));
     await audit(auth, 'git_connection.delete', cid, c);
     return c.json({ id: cid, deleted: true });
@@ -432,6 +454,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
+    // DESTROY(app-delete): the apps row; the backing sandbox is detached, not tombstoned, here.
     await db.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
     // Tear down the live VM (best-effort — reconciler reaps a leak).
     if (app.currentSandboxId) {

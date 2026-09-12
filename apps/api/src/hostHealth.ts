@@ -25,6 +25,123 @@ const _warnedUnmappedDcs = new Set<string>();
 const PROBE_INTERVAL_MS = 30_000;
 let started = false;
 
+// How many CONSECUTIVE failed probes before we call it an outage.
+//
+// A host ROLL restarts platinum-host-agent, so :18048 disappears for a few
+// seconds of entirely planned work. Measured on prod across 10 days — every
+// Stopping→Started window on the three live hosts, n=38 — the agent is down
+// 0.1–20.1s, while the probe cadence is a steady 33.2s (53 consecutive gaps off
+// the CP journal). So a roll can fail AT MOST ONE probe. At N=1 (the old
+// behaviour) that single probe booked severity='error' and paged: the 2026-08-06
+// roll produced two error events, 33.3s and 33.2s wide, for healthy machines.
+//
+// Every GENUINE host-down in the same window failed at least 8 consecutive
+// probes (shortest real outage measured: 259.1s). So N=2 separates them cleanly:
+// 0 of 38 rolls alert, 7 of 7 real outages alert. N=3 buys nothing and doubles
+// the delay.
+//
+// What this costs: a real partition is reported one cycle (~33s) later. That is
+// only the ALERT — the scheduling exclusion is not delayed at all, because
+// proxy_reachable=false is written on the FIRST failed probe, before this block,
+// and the scheduler/status/placement paths all gate on that column. Containment
+// still lands immediately; only the page waits for confirmation.
+const UNREACHABLE_PROBES_TO_ALERT = 2;
+
+// Consecutive failed probes per host, and whether we have already announced the
+// outage. In-process, and therefore EMPTY after every CP restart — which is the
+// trap this code fell into once already (see decideProxySpeak).
+const consecProxyFail = new Map<string, number>();
+const announcedProxyDown = new Set<string>();
+
+/**
+ * Should this probe result be announced?
+ *
+ * Exported and pure so the test exercises THE REAL DECISION. The first version
+ * of this shipped with a test that re-implemented the logic locally; changing
+ * UNREACHABLE_PROBES_TO_ALERT from 2 to 5 left the suite green, which is how the
+ * regression below reached production.
+ *
+ * `prevReachable` is hosts.proxy_reachable, i.e. DURABLE state written by
+ * whichever CP process probed last.
+ *
+ * THE REGRESSION (prod 2026-08-06, caught 5 minutes after deploy): the counters
+ * above are in-process and wiped on every CP restart, while two hosts sit
+ * permanently in state='lost' with proxy_reachable=false. 'lost' is not 'gone'
+ * (so they are still probed) and not 'quarantined' (so they are not treated as
+ * planned) — so every fresh CP counted them from zero, hit N=2 on the second
+ * probe, and paged. Two error events 44s after the deploy, twice more on the
+ * blue-green swap. At 53 CP restarts in 7 days that is ~106 spurious error
+ * events per week to remove ~5 roll events: 20x worse than the problem.
+ *
+ * So a host whose DURABLE state is already "unreachable" is adopted as
+ * already-announced instead of being re-announced by every new process.
+ *
+ * The residual trade-off, stated plainly: if the CP restarts inside the ~33s
+ * window between probe 1 and probe 2 of a BRAND-NEW outage, prev is already
+ * false and that single alert is lost. host_silent (on last_heartbeat) and
+ * host_lost both cover the same condition independently. One missed alert in a
+ * narrow race beats a hundred spurious ones.
+ */
+export function decideProxySpeak(hostId: string, reachable: boolean, prevReachable: boolean): boolean {
+  if (!consecProxyFail.has(hostId) && !prevReachable) {
+    consecProxyFail.set(hostId, UNREACHABLE_PROBES_TO_ALERT);
+    announcedProxyDown.add(hostId);
+  }
+  const fails = reachable ? 0 : (consecProxyFail.get(hostId) ?? 0) + 1;
+  if (reachable) consecProxyFail.delete(hostId);
+  else consecProxyFail.set(hostId, fails);
+  const speak = reachable
+    // Recovery is only news if we announced the outage.
+    ? announcedProxyDown.delete(hostId)
+    // === not >=, so a long outage announces exactly once.
+    : fails === UNREACHABLE_PROBES_TO_ALERT;
+  if (!reachable && speak) announcedProxyDown.add(hostId);
+  return speak;
+}
+
+/** Test-only: clear the in-process debounce state. */
+export function __resetProxyDebounce(): void {
+  consecProxyFail.clear();
+  announcedProxyDown.clear();
+}
+
+/**
+ * How long a host stays worth probing after it goes 'lost'.
+ *
+ * Prod carries two permanently dead rows — .119 (retired node-2) and .122 (a
+ * Scaleway box that never completed its install). Both were probed every 30 s
+ * for DAYS: an edge probe, a proxy dial with a 4 s timeout, and a DB write per
+ * host per cycle, forever. ~5,760 pointless writes a day against a database
+ * that spent 2026-08-08 at its connection ceiling, and 4 s of dial timeout in a
+ * loop that also probes the hosts that matter.
+ *
+ * Safe to stop, because probing is NOT how a host comes back. Recovery is
+ * heartbeat-driven: POST /internal/hosts/:id/heartbeat writes
+ *   state = CASE WHEN state = 'lost' THEN 'ready' ELSE state END
+ * (api/hosts.ts), so a machine that returns from the dead re-registers itself
+ * and lands back in this query on the very next cycle. An hour is far longer
+ * than any real blip — the demotion threshold is five minutes — so this only
+ * ever skips hosts that are genuinely gone.
+ */
+const PROBE_GIVE_UP_AFTER_MS = 60 * 60_000;
+
+/**
+ * Is this host still worth spending a probe on?
+ *
+ * Pure and exported: the cost of getting it wrong is a host that is never
+ * probed again, which would look exactly like a healthy fleet.
+ */
+export function shouldProbeHost(args: {
+  state: string; lastHeartbeatMs: number | null; nowMs: number;
+}): boolean {
+  const { state, lastHeartbeatMs, nowMs } = args;
+  if (state !== 'lost') return true;
+  // A 'lost' host with NO heartbeat at all has never been up; treat unknown as
+  // recent so a freshly-registered row is not skipped on a technicality.
+  if (lastHeartbeatMs === null) return true;
+  return nowMs - lastHeartbeatMs < PROBE_GIVE_UP_AFTER_MS;
+}
+
 export function startHostReachabilityProbe(): void {
   if (started) return;
   started = true;
@@ -37,17 +154,126 @@ export function startHostReachabilityProbe(): void {
   })();
 }
 
+// Apply the edge verdict. Records the transition, and contains a dead edge with
+// a cordon — reversible, self-healing, and never applied while it would take the
+// last serving host out.
+async function reconcileEdgeHealth(
+  h: { id: string; state: string },
+  ok: boolean,
+  anyEdgeHealthy: boolean,
+): Promise<void> {
+  const [row] = (await db.execute(sql`
+    SELECT COALESCE(metadata->>'edgeOk', '')        AS prev,
+           COALESCE(metadata->>'cordonReason', '')  AS cordon_reason
+      FROM ${hosts} WHERE id = ${h.id}
+  `)) as Array<{ prev: string; cordon_reason: string }>;
+  const prev = !row || row.prev === '' ? null : row.prev === 'true';
+  const cordonedForEdge = row?.cordon_reason === 'edge_down';
+
+  // ::text is REQUIRED on the bound parameter. Inside jsonb_build_object()
+  // Postgres cannot infer a bare $1's type and fails the whole statement with
+  // "could not determine data type of parameter $1" — which the .catch() below
+  // then swallows into a log line, leaving the probe silently inert. Caught on
+  // prod within minutes of deploy: every host logged it and edgeOk was never
+  // written, so the containment would never have fired.
+  await db.execute(sql`
+    UPDATE ${hosts}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+             'edgeOk', ${ok ? 'true' : 'false'}::text, 'edgeCheckedAt', now()::text)
+     WHERE id = ${h.id}
+  `).catch((e: any) => console.warn(`[host-health] edge state ${h.id}: ${e?.message ?? e}`));
+
+  if (!ok && !cordonedForEdge && h.state === 'ready' && anyEdgeHealthy) {
+    await db.execute(sql`
+      UPDATE ${hosts}
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               'cordoned', 'true', 'cordonReason', 'edge_down', 'cordonedAt', now()::text)
+       WHERE id = ${h.id}
+         AND COALESCE(metadata->>'cordoned', '') <> 'true'
+    `).catch((e: any) => console.warn(`[host-health] edge cordon ${h.id}: ${e?.message ?? e}`));
+  }
+  // Self-heal: the moment the edge answers again, the cordon it caused is lifted.
+  if (ok && cordonedForEdge) {
+    await db.execute(sql`
+      UPDATE ${hosts}
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt')
+       WHERE id = ${h.id} AND COALESCE(metadata->>'cordonReason', '') = 'edge_down'
+    `).catch((e: any) => console.warn(`[host-health] edge uncordon ${h.id}: ${e?.message ?? e}`));
+  }
+
+  if (prev === null || prev === ok) return;   // only speak on a transition
+  const planned = h.state === 'quarantined';
+  recordHostEvent({
+    hostId: h.id,
+    kind: ok ? 'edge_reachable' : 'edge_unreachable',
+    severity: ok || planned ? 'info' : 'error',
+    message: ok
+      ? 'host edge proxy (:80) answering again — public previews restored'
+      : planned
+        ? 'quarantined host edge proxy (:80) not answering — expected (operator took it out of service)'
+        : anyEdgeHealthy
+          ? 'host edge proxy (:80) not answering — every preview URL and exposed port on this host is dead; cordoned'
+          : 'host edge proxy (:80) not answering AND no host in the fleet has a healthy edge — NOT cordoning (that would take the whole public datapath out); investigate the edge deploy',
+    context: { anyEdgeHealthy },
+  });
+}
+
+// Does the host's EDGE proxy answer on :80?
+//
+// The :18048 probe above covers exec/files. NOTHING covered the edge, which is
+// the entire public datapath: every preview URL and every exposed sandbox port
+// is served by the per-host edge proxy. A host with a dead edge stays 'ready',
+// keeps taking placements, and 502s every preview on it — invisibly.
+//
+// PROD 2026-08-05: node-2's replacement ran for hours with an EMPTY
+// /etc/platinum/edge-proxy.env. Its edge fell back to :8080 with no database,
+// so it was listening on the wrong port and serving nothing, while the host's
+// 11-check self-test passed, it registered 'ready', and it accepted workloads.
+// The install script hard-requires PT_EDGE_HMAC_SECRET/PT_DATABASE_URL for
+// exactly this reason, but nothing verified the RESULT afterwards.
+//
+// Any HTTP status counts as alive: the edge answers 404 for an unrouted Host
+// header, which is a healthy answer. Only a connection failure/timeout is dead.
+async function probeHostEdge(publicIp: string, timeoutMs = 4000): Promise<boolean> {
+  try {
+    const res = await fetch(`http://${publicIp}/`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'user-agent': 'platinum-cp-edge-probe' },
+    });
+    return typeof res.status === 'number' && res.status > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function probeAllHosts(): Promise<void> {
   // Region scope: a regional CP probes only ITS region's hosts. probeHostProxy
   // dials the host's internal_ip (region-local, private-network) — a US CP probing
   // an EU host would mark it proxy_reachable=false and the scheduler would drop
   // the whole remote region. Single-region CP → regionScope=sql`true` → probe all.
-  const rows = (await db.execute(sql`
-    SELECT id, public_ip, internal_ip, region, COALESCE(proxy_reachable, true) AS prev
+  const all = (await db.execute(sql`
+    SELECT id, public_ip, internal_ip, region, state, last_heartbeat,
+           COALESCE(proxy_reachable, true) AS prev
       FROM ${hosts}
      WHERE state <> 'gone'
        AND ${regionScope(sql`region`)}
-  `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; prev: boolean }>;
+  `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; state: string; last_heartbeat: any; prev: boolean }>;
+  // Drop hosts that have been dead for an hour — see shouldProbeHost. The row
+  // stays (the admin panel and history need it); we just stop spending a 4 s
+  // dial and a DB write on it every 30 s, for ever.
+  const now = Date.now();
+  const rows = all.filter((h) => shouldProbeHost({
+    state: h.state,
+    lastHeartbeatMs: h.last_heartbeat ? new Date(h.last_heartbeat).getTime() : null,
+    nowMs: now,
+  }));
+  if (rows.length !== all.length) {
+    const skipped = all.length - rows.length;
+    // Once per cycle at most, and only when it actually skips something.
+    console.log(`[host-health] skipping ${skipped} long-dead host(s); they return via /heartbeat, not via this probe`);
+  }
 
   for (const h of rows) {
     if (h.region && !isKnownDatacenter(h.region) && !_warnedUnmappedDcs.has(h.region)) {
@@ -56,25 +282,58 @@ async function probeAllHosts(): Promise<void> {
     }
   }
 
+  // Edge health, probed for every host FIRST so the cordon decision below can
+  // see the whole fleet at once. Cordoning a host whose edge is down is only
+  // safe while some OTHER host can still serve the public datapath — a bad edge
+  // deploy that breaks every host at once must not cordon the entire fleet and
+  // turn a degradation into a total outage.
+  const edgeOk = new Map<string, boolean>();
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
+    edgeOk.set(h.id, await probeHostEdge(h.public_ip));
+  }));
+  const anyEdgeHealthy = [...edgeOk.values()].some(Boolean);
+
+  await Promise.all(rows.map(async (h) => {
+    if (!h.public_ip) return;
+    await reconcileEdgeHealth(h, edgeOk.get(h.id) ?? true, anyEdgeHealthy);
     const reachable = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
     // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`
       UPDATE ${hosts} SET proxy_reachable = ${reachable}, proxy_checked_at = now() WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
-    // Loud on transition so an operator sees the partition (and its recovery).
-    if (h.prev !== reachable) {
+    // Loud on a CONFIRMED outage, and on its recovery — not on a single missed
+    // probe, which is all a planned host roll ever produces. See
+    // UNREACHABLE_PROBES_TO_ALERT above for the measurements behind N=2.
+    const speak = decideProxySpeak(h.id, reachable, h.prev);
+    if (speak) {
+      // A QUARANTINED host being unreachable is the operator's own instruction
+      // taking effect, not a partition. Quarantine is what you set before the
+      // datacentre reboots a machine into rescue, reseats it, or takes it for an
+      // RMA — so the probe failing is the outcome you asked for. Paging for it is
+      // the noise that trains people to ignore this channel, and this channel
+      // reports real network partitions.
+      //
+      // Caught live on 2026-08-05: node-2 was quarantined and rebooted into
+      // rescue for a CPU RMA. host_lost correctly logged at 'info' (it already
+      // knows about quarantine) while this probe fired at 'error' seconds
+      // earlier — the same event, two severities, one of them wrong.
+      //
+      // Still RECORDED, because the scheduling exclusion must stay visible in the
+      // timeline; only the severity reflects that it was planned.
+      const planned = h.state === 'quarantined';
       recordHostEvent({
         hostId: h.id,
         kind: reachable ? 'proxy_reachable' : 'proxy_unreachable',
-        severity: reachable ? 'info' : 'error',
+        severity: reachable || planned ? 'info' : 'error',
         message: reachable
           ? 'CP->host:18048 reachable again — host returns to scheduling'
           // FAA: include the probe failure reason so a silent exclusion explains
           // itself (e.g. "self-signed certificate" = the host's :18048 cert isn't
           // CA:TRUE / not in the CP's trust bundle) instead of a generic message.
-          : `CP cannot reach host vsock-rpc proxy (:18048) — excluded from scheduling (exec/files would fail)${lastHostProbeError.get(h.public_ip) ? ` — ${lastHostProbeError.get(h.public_ip)}` : ''}`,
+          : planned
+            ? `quarantined host unreachable on :18048 — expected (operator took it out of service; rescue boot / maintenance / RMA)`
+            : `CP cannot reach host vsock-rpc proxy (:18048) — excluded from scheduling (exec/files would fail)${lastHostProbeError.get(h.public_ip) ? ` — ${lastHostProbeError.get(h.public_ip)}` : ''}`,
       });
     }
   }));

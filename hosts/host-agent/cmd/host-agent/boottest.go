@@ -124,7 +124,7 @@ func bootTestTemplate(templateID, rootfsPath string) error {
 		// skipped the share passed templates whose fs-attached spawns failed.
 		cid := allocBootTestCid()
 		t0 := time.Now()
-		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, bootTestDiskGb, kernelPath, rootfsPath, cid, nil)
+		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, bootTestDiskGb, kernelPath, rootfsPath, cid, nil, nil /*egress: a throwaway boot probe, never on the bridge for a tenant*/)
 		if err != nil {
 			// startVM failing outright (clone/tap/CH-start error) is usually
 			// environmental, not the rootfs — but still a failure to boot. Clean

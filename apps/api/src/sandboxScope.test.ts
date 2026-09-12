@@ -29,13 +29,28 @@ test('a malformed sandbox scope is rejected, not silently dropped', () => {
   expect(() => normalizeScopes(['sandbox:../../etc/passwd'])).toThrow();
 });
 
-test('the SINGULAR token grants only sandboxes — never templates/volumes/apps', () => {
+test('the SINGULAR token grants only sandboxes — never templates/volumes/apps/secrets', () => {
   const s = [`sandbox:${SBX}`];
   expect(scopeAllows(s, 'sandboxes', 'write')).toBe(true);   // route gate opens…
   expect(scopeAllows(s, 'templates', 'read')).toBe(false);
   expect(scopeAllows(s, 'volumes', 'read')).toBe(false);
   expect(scopeAllows(s, 'apps', 'read')).toBe(false);
+  expect(scopeAllows(s, 'secrets', 'read')).toBe(false);
+  expect(scopeAllows(s, 'secrets', 'write')).toBe(false);
+  // The one that matters most: this is the credential injected INTO a sandbox.
+  // If the short-circuit leaked `use`, a box could arm itself with an org
+  // credential and read the plaintext off its own outbound request.
+  expect(scopeAllows(s, 'secrets', 'use')).toBe(false);
   expect(scopeAllows(s, null, 'read')).toBe(false);          // account-level stays shut
+});
+
+test('the sandbox short-circuit cannot answer an action sandboxes never declares', () => {
+  // `sandboxes:use` is not part of the grammar. The short-circuit opens the
+  // sandboxes route group, so it must not become the way a nonexistent action
+  // reads as granted if a future route ever asks for one.
+  expect(scopeAllows([`sandbox:${SBX}`], 'sandboxes', 'use' as any)).toBe(false);
+  expect(scopeAllows(['sandboxes:*'], 'sandboxes', 'use' as any)).toBe(false);
+  expect(() => normalizeScopes(['sandboxes:use'])).toThrow();
 });
 
 test('the plural `sandboxes` token is NOT a subtree scope (org-wide, unconfined)', () => {

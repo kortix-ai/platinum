@@ -135,6 +135,10 @@ func getZstdDec() *zstd.Decoder {
 		d, err := zstd.NewReader(nil,
 			zstd.WithDecoderConcurrency(1),
 			zstd.WithDecoderLowmem(true),
+			// ChunkSize is a protocol invariant. Without this bound, one
+			// corrupt or hostile L2/S3 blob can advertise a huge decoded size
+			// and make DecodeAll allocate it before the SHA check rejects it.
+			zstd.WithDecoderMaxMemory(uint64(ChunkSize)),
 		)
 		if err != nil {
 			panic(fmt.Sprintf("cas codec: zstd.NewReader init: %v", err))

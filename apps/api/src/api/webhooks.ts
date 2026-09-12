@@ -14,6 +14,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
+import { audit } from '../audit';
 import { orgScope } from './_helpers';
 import { assertDeliverableUrl, deliverToHook, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { encrypt } from '../secrets';
@@ -48,6 +49,8 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(webhooks).values({
       id, orgId: auth.orgId, url: body.url, secretEnc: encrypt(body.secret), events: body.events,
     });
+    await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: id,
+      metadata: { url: body.url, events: body.events } });
     return c.json({ id, url: body.url, events: body.events, secret_returned_once: body.secret }, 201);
   })
 
@@ -78,6 +81,8 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, webhooks),
     )).returning({ id: webhooks.id });
     if (!deleted.length) return c.json({ error: 'webhook not found' }, 404);
+    await audit(c, 'webhook.deleted', { resourceType: 'webhook', resourceId: c.req.param('id'),
+      metadata: {} });
     return c.json({ ok: true });
   })
 
@@ -106,6 +111,8 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, webhooks),
     )).returning({ id: webhooks.id, url: webhooks.url, events: webhooks.events, enabled: webhooks.enabled });
     if (!updated) return c.json({ error: 'webhook not found' }, 404);
+    await audit(c, 'webhook.updated', { resourceType: 'webhook', resourceId: c.req.param('id'),
+      metadata: { fields: Object.keys(patch) } });
     return c.json(updated);
   })
 
@@ -125,6 +132,8 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       test: true, webhook_id: id, message: 'Platinum webhook test event',
     });
     if (!dlvId) return c.json({ error: 'could not enqueue test delivery' }, 500);
+    await audit(c, 'webhook.tested', { resourceType: 'webhook', resourceId: c.req.param('id'),
+      metadata: { delivery_id: dlvId } });
     return c.json({ delivery_id: dlvId, status: 'sent — poll deliveries for the result' }, 202);
   })
 
@@ -186,5 +195,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     const row = (r as any[])[0];
     if (!row) return c.json({ error: 'delivery not found or not retryable (only failed/dead_letter)' }, 404);
+    await audit(c, 'webhook.delivery_retried', { resourceType: 'webhook', resourceId: c.req.param('id'),
+      metadata: { delivery_id: c.req.param('dlvId') } });
     return c.json(row);
   });

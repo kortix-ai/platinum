@@ -746,11 +746,17 @@ test('reconcileTopupSucceeded grants from the ATTEMPT row, not the event amounts
   expect(state.adjustCalls[0].idempotencyKey).toBe('topup:tua_1');
 });
 
-test('a PaymentIntent with no topup_attempt_id is ignored by both reconcilers', async () => {
+test('a PaymentIntent that belongs to no attempt is ignored by both reconcilers', async () => {
+  // No metadata AND no attempt row naming this PI. The lookup by PI id is the
+  // fallback that settles invoice-charged top-ups (Stripe does not copy invoice
+  // metadata onto the PaymentIntent it creates), so a miss here must still grant
+  // nothing — a purchase's PaymentIntent takes exactly this path.
+  state.handlers = [{ match: 'FROM topup_attempts WHERE stripe_payment_intent_id', rows: [] }];
   await reconcileTopupSucceeded({ id: 'pi_x', metadata: {} }, 'evt_1');
   await reconcileTopupFailed({ id: 'pi_x', metadata: {} }, 'evt_1');
   expect(state.adjustCalls).toHaveLength(0);
-  expect(state.queries).toHaveLength(0);
+  // One lookup per reconciler, and nothing else: no state was written.
+  expect(state.queries.every((q: any) => /SELECT id FROM topup_attempts/.test(q.sql))).toBe(true);
 });
 
 test('an unknown attempt id audits instead of granting', async () => {

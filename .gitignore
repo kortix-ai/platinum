@@ -39,6 +39,11 @@ secrets/
 
 # Dependencies
 node_modules/
+# …and as a plain entry too. The trailing slash above matches a DIRECTORY only,
+# so a `node_modules` SYMLINK (the usual "borrow deps from another checkout"
+# trick) sailed past it and got committed, breaking every CI job that runs
+# `bun install` with ENOENT.
+node_modules
 .bun/
 target/        # Rust
 dist/
@@ -46,6 +51,14 @@ build/
 *.egg-info/
 __pycache__/
 .venv/
+
+# Kortix workspace — opencode runtime deps
+.kortix/opencode/node_modules/
+# Local agent-run artifacts. `kortix ship` does `git add -A`, so without these
+# a local run's output — metrics, tool logs, and a whole nested git WORKTREE —
+# gets committed into the repo on the next ship.
+.kortix/runs/
+.kortix/queue.jsonl
 
 # Editor / OS
 .DS_Store
@@ -60,6 +73,11 @@ __pycache__/
 logs/
 tmp/
 .cache/
+
+# Disposable local JuiceFS rig credentials, TLS material, timing logs and
+# runtime marker. start.sh creates this directory mode 0700; it is removed by
+# the guarded stop.sh teardown unless an operator deliberately preserves it.
+infra/test/juicefs-rig/.state/
 
 # Operator-local prod fleet list (infra/hosts.fleet.example is committed)
 infra/hosts.fleet

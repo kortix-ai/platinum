@@ -12,6 +12,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
@@ -28,6 +29,20 @@ import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { DateTimePicker } from '@/components/date-picker';
+import {
+  cacheDeviceBlocked,
+  cacheDeviceCeilingGiB,
+  cacheDeviceConfirmPhrase,
+  cacheDeviceIsBlank,
+  cacheDeviceIsMd,
+  cacheDeviceMemberIds,
+  cacheDeviceMemberLines as cacheDeviceMemberLinesWith,
+  cacheDeviceMembers,
+  cacheDeviceSignatureLabel,
+} from '@/lib/cache-device';
+import { patchOrgOverride } from './org-override-client';
+import { resolvedTierBoolean, resolvedTierNumber } from './volume-tier-defaults';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
 // `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
@@ -128,9 +143,9 @@ const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loadi
     </button>`;
 };
 
-const Spinner = () => html`<svg class="animate-spin h-3.5 w-3.5 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
-  <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
-  <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
+const Spinner = () => html`<svg className="animate-spin h-3.5 w-3.5 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" className="opacity-25"/>
+  <path d="M4 12a8 8 0 018-8" stroke="currentColor" strokeWidth="3" className="opacity-75"/></svg>`;
 
 // ── skeleton loading blocks — dimension-matched placeholders so admin screens
 // SETTLE instead of "load and jump". CSS primitives live in globals.css
@@ -158,7 +173,7 @@ const SkelRows = ({ cols, n = 12 }) => html`${Array.from({ length: n }, (_, r) =
 // SkelTable: full shell incl. its own <thead> from a labels array — for full-page
 // spinner sites so the whole `<Spinner/> loading…` div becomes a non-jumping table.
 const SkelTable = ({ heads, cols, n = 10 }) => html`
-  <div class="overflow-x-auto"><table class="w-full text-xs data-table">
+  <div class="table-scroll"><table class="w-full text-xs data-table">
     <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
       ${heads.map((hd, i) => html`<th key=${i}>${hd}</th>`)}
     </tr></thead>
@@ -169,10 +184,21 @@ const SkelStat = () => html`<div class="frame p-3 fade-in">
   <span class="skeleton skel-value block" style=${{ width: '90px' }}></span>
   <div class="mt-2"><${SkelLine} w=${60} cls="opacity-60" /></div>
 </div>`;
-// grid columns via inline style (a runtime `grid-cols-${n}` string would be
-// dropped by Tailwind's JIT since it can't see it at build time).
+// Column counts are looked up from a literal map rather than interpolated into
+// the class string: Tailwind's JIT can't see a runtime `grid-cols-${n}`, and an
+// inline gridTemplateColumns can't carry breakpoints — which is what a skeleton
+// needs, since the row it stands in for (CapacityView's stat row) is itself
+// 2-up on a phone and 6-up on a desktop. A skeleton that doesn't match its real
+// layout re-introduces exactly the load-and-jump it exists to prevent.
+const SKEL_ROW_COLS = {
+  6: 'grid-cols-2 md:grid-cols-3 lg:grid-cols-6',
+  4: 'grid-cols-2 md:grid-cols-4',
+  3: 'grid-cols-1 sm:grid-cols-3',
+  2: 'grid-cols-2',
+  1: 'grid-cols-1',
+};
 const SkelStatRow = ({ n = 6, cols = 6 }) => html`
-  <div class="grid gap-2" style=${{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+  <div class=${'grid gap-2 ' + (SKEL_ROW_COLS[cols] || 'grid-cols-2 md:grid-cols-4')}>
     ${Array.from({ length: n }, (_, i) => html`<${SkelStat} key=${i} />`)}
   </div>`;
 const SkelChart = ({ height = 240 }) =>
@@ -204,6 +230,7 @@ const uiConfirm = (props) => _dlgOpen('confirm', props); // → Promise<boolean>
 const uiAlert   = (props) => _dlgOpen('alert', props);   // → Promise<void>
 const uiPrompt  = (props) => _dlgOpen('prompt', props);  // → Promise<string|null>
 const uiDrain   = (props) => _dlgOpen('drain', props);   // → Promise<object|null>
+const uiSuspend = (props) => _dlgOpen('suspend', props); // → Promise<object|null>
 
 // "1440" → "1d", "90" → "1h 30m" — humanises the drain restart deadline.
 const fmtMins = (m) => {
@@ -234,10 +261,10 @@ const DialogShell = ({ onClose, icon: Icon, tone = 'neutral', title, subtitle, c
     return () => document.removeEventListener('keydown', onKey);
   }, []);
   return html`
-    <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-6 dlg-fade"
+    <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 dlg-fade"
          onClick=${onClose}>
       <div onClick=${(e) => e.stopPropagation()}
-           class="w-full frame bg-zinc-950 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88vh] overflow-hidden dlg-pop"
+           class="w-full frame bg-zinc-950 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88dvh] overflow-hidden dlg-pop"
            style=${{ maxWidth: wide ? '560px' : '440px' }}>
         <div class="shrink-0 flex items-start gap-3 px-4 pt-4 pb-3 border-b border-zinc-900">
           ${Icon && html`<div class=${`shrink-0 w-8 h-8 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
@@ -339,6 +366,82 @@ const DrainDialog = ({ label, onClose }) => {
     <//>`;
 };
 
+// Suspending an org: a reversible freeze (no new spend, no mutations) with a
+// mandatory reason and a mandatory end date. Modelled on DrainDialog rather than
+// a uiPrompt chain because three stacked prompts for one action is exactly the
+// off-brand flow those helpers were introduced to replace.
+//
+// There is no "forever" option on purpose: the API requires an expiry so a
+// suspension always lifts itself, and an org you never intend to unfreeze should
+// be deleted instead.
+const SUSPEND_WINDOWS = [
+  { id: '1',  title: '24 hours',  blurb: 'A pause to get attention. Lifts itself tomorrow.' },
+  { id: '7',  title: '7 days',    blurb: 'A real freeze while something gets resolved.' },
+  { id: '30', title: '30 days',   blurb: 'Long hold. Consider deletion if it will not come back.' },
+];
+const SuspendDialog = ({ label, onClose }) => {
+  const [days, setDays] = useState('7');
+  const [reason, setReason] = useState('');
+  const [grace, setGrace] = useState('');
+  const submit = () => {
+    const r = reason.trim();
+    if (!r) return;                                  // reason is required server-side
+    const expiresAt = new Date(Date.now() + (parseInt(days, 10) || 7) * 86400000).toISOString();
+    // Empty grace means "leave running sandboxes alone", which is the default and
+    // the safe answer. A typed 0 is a real value (stop them on the next cycle).
+    const g = grace.trim() === '' ? undefined : parseInt(grace, 10);
+    onClose({ reason: r, expiresAt, ...(g === undefined || Number.isNaN(g) ? {} : { cleanupGraceHours: g }) });
+  };
+  const footer = html`<${React.Fragment}>
+    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
+    <button class="btn-danger-solid" disabled=${!reason.trim()} onClick=${submit}>Suspend org</button>
+  <//>`;
+  return html`
+    <${DialogShell} onClose=${() => onClose(null)} icon=${AlertTriangle} tone="danger" wide=${true}
+      title="Suspend organization" subtitle=${label} footer=${footer}>
+      <${React.Fragment}>
+      <div class="text-[12px] text-zinc-400 mb-3">
+        Blocks new sandboxes and every change for this org. Data is kept and running sandboxes keep running.
+      </div>
+      <div class="space-y-2">
+        ${SUSPEND_WINDOWS.map((w) => {
+          const active = days === w.id;
+          return html`
+            <button key=${w.id} type="button" onClick=${() => setDays(w.id)}
+              class=${`w-full text-left flex items-start gap-3 px-3 py-2.5 border transition-colors ${active ? 'border-red-500/50 bg-red-500/[0.07]' : 'border-zinc-800 hover:border-zinc-700 bg-black/[0.02]'}`}>
+              <div class=${`shrink-0 mt-0.5 w-5 h-5 inline-flex items-center justify-center border ${active ? 'border-red-400 text-red-400' : 'border-zinc-700 text-zinc-600'}`}>
+                <${AlertTriangle} className="w-3 h-3" strokeWidth=${1.5} />
+              </div>
+              <div class="min-w-0">
+                <div class=${`text-[12px] ${active ? 'text-red-300' : 'text-zinc-200'}`}>${w.title}</div>
+                <div class="text-[11px] text-zinc-500 leading-snug mt-0.5">${w.blurb}</div>
+              </div>
+            </button>`;
+        })}
+      </div>
+      <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-zinc-900 pt-3">
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Reason (required, shown to the org)</div>
+          <input autoFocus value=${reason} placeholder="payment dispute under review"
+            onInput=${(e) => setReason(e.target.value)}
+            class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30" />
+        </div>
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Cleanup grace (hours, optional)</div>
+          <input value=${grace} inputMode="numeric" placeholder="leave blank"
+            onInput=${(e) => setGrace(e.target.value.replace(/[^0-9]/g, ''))}
+            class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono text-right outline-none focus:ring-1 focus:ring-zinc-200/30" />
+          <div class="text-[10px] text-zinc-600 mt-1">
+            ${grace.trim() === ''
+              ? 'Running sandboxes are left alone.'
+              : `Running sandboxes are STOPPED after ${grace}h suspended. Never deleted.`}
+          </div>
+        </div>
+      </div>
+      <//>
+    <//>`;
+};
+
 // Shared confirm/alert layout (icon + message + buttons). `requireType` adds a
 // type-to-confirm gate for destructive actions: the primary button stays
 // disabled until the operator types the exact phrase (e.g. "delete"), so a
@@ -368,7 +471,7 @@ const ConfirmDialog = ({ kind, props: p, onClose }) => {
         ${needType && html`
           <div class="mt-3.5">
             <div class="text-[11px] text-zinc-500 mb-1.5">Type <span class="font-mono text-zinc-200 select-none">${p.requireType}</span> to confirm</div>
-            <input autoFocus value=${typed} placeholder=${p.requireType} spellcheck=${false} autoComplete="off"
+            <input autoFocus value=${typed} placeholder=${p.requireType} spellCheck=${false} autoComplete="off"
               onInput=${(e) => setTyped(e.target.value)}
               onKeyDown=${(e) => { if (e.key === 'Enter') fire(); }}
               class="w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono outline-none focus:ring-1 focus:ring-zinc-200/30" />
@@ -391,6 +494,7 @@ const DialogHost = () => {
   if (!d) return null;
   const close = (v) => _dlgResolve(d.id, v);
   if (d.kind === 'drain')  return html`<${DrainDialog}  key=${d.id} ...${d.props} onClose=${close} />`;
+  if (d.kind === 'suspend') return html`<${SuspendDialog} key=${d.id} ...${d.props} onClose=${close} />`;
   if (d.kind === 'prompt') return html`<${PromptDialog} key=${d.id} ...${d.props} onClose=${close} />`;
   return html`<${ConfirmDialog} key=${d.id} kind=${d.kind} props=${d.props} onClose=${close} />`;
 };
@@ -404,6 +508,7 @@ const stateColour = (state) => ({
   archived: 'b-arch', installing: 'b-arch',
   provisioning: 'b-stop', starting: 'b-stop', stopping: 'b-stop', resuming: 'b-stop',
   unarchiving: 'b-stop', pending: 'b-stop', in_progress: 'b-stop', verifying: 'b-stop', draining: 'b-stop',
+  awaiting_inventory: 'b-stop', awaiting_plan: 'b-stop',
   'failed-start': 'b-err', failed: 'b-err', lost: 'b-err', quarantined: 'b-err', error: 'b-err',
 }[state] || 'b-mut');
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
@@ -422,7 +527,7 @@ const Card = ({ className = '', title, action, children }) => html`
 // 768px. TerminalModal + SpawnSandboxModal render their own chrome and do NOT
 // use this — keep it that way (the xterm body must not live in .modal-body).
 const Modal = ({ title, onClose, children, wide }) => html`
-  <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
+  <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-6"
     onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
     <div class="modal-shell" style=${wide ? { maxWidth: '768px' } : undefined}>
       <div class="modal-head">
@@ -444,7 +549,7 @@ const Field = ({ label, hint, children }) => html`
 
 const Input = ({ className = '', ...p }) => html`<input class=${`input ${className}`} ...${p} />`;
 
-const Select = ({ className = '', children, ...p }) => html`<select class=${`input ${className}`} ...${p}>${children}</select>`;
+const Select = ({ className = '', children, ...p }) => html`<${PlatinumSelect} className=${`input ${className}`} ...${p}>${children}<//>`;
 
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
@@ -462,38 +567,77 @@ const useFetch = (path, token, ms) => {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
+  const requestRef = useRef(0);
   const load = useCallback(async () => {
-    try { setData(await apiJSON(path, token)); setErr(null); }
-    catch (e) { setErr(e.message); }
-    finally { setLoading(false); }
+    const request = ++requestRef.current;
+    if (!path) { setData(null); setErr(null); setLoading(false); return; }
+    try {
+      const next = await apiJSON(path, token);
+      if (request !== requestRef.current) return;
+      setData(next); setErr(null);
+    } catch (e) {
+      if (request !== requestRef.current) return;
+      setErr(e.message);
+    } finally {
+      if (request === requestRef.current) setLoading(false);
+    }
   }, [path, token]);
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    setData(null); setErr(null); setLoading(true);
+    load();
+  }, [load]);
   useInterval(load, ms);
   return { data, err, loading, reload: load };
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
-const Pager = ({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
-  const start = total === 0 ? 0 : offset + 1;
-  const end   = Math.min(offset + limit, total);
+// Three total states, not two, because the server can no longer always afford an
+// exact count (see boundedCount in api/admin.ts):
+//
+//   exact           → "1–50 of 1,573",  page 1 / 32
+//   capped          → "1–50 of 10,000+", page 1        — last page unknowable
+//   lower bound     → "1–50 of 51+",     page 1        — no count was computed
+//
+// `has_more` is authoritative for the next button in every state: it comes from
+// an over-fetch, not from the total, so it stays correct past the cap. Deriving
+// it from a capped total is what made the next button live forever.
+//
+// `rows` is passed so the range end is the real last row on this page rather
+// than offset+limit, which over-reports on a short final page.
+const Pager = ({ total, offset, limit, has_more, rows = null, totalExact = true, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
+  const known = total !== null && total !== undefined;
+  const onPage = rows === null || rows === undefined ? limit : rows;
+  // A zero-row page is empty at every offset. This matters after records are
+  // deleted between page requests, and for a manually entered stale offset:
+  // offset 40,000 with zero rows must not render the inverted "40,001–40,000".
+  // The total clause preserves the fallback for callers that omit `rows`.
+  const empty = onPage === 0 || (known && total === 0);
+  const start = empty ? 0 : offset + 1;
+  const end   = offset + onPage;
   const page  = Math.floor(offset / limit) + 1;
-  const pages = Math.max(1, Math.ceil(total / limit));
+  // Only claim a page count when the total is both known and not saturated —
+  // otherwise "page 3 / 1" is arithmetic the data cannot support.
+  const pages = known && totalExact ? Math.max(1, Math.ceil(total / limit)) : null;
+  const rangeLabel = empty
+    ? 'no rows'
+    : `${start.toLocaleString()}–${end.toLocaleString()}` +
+      (known ? ` of ${total.toLocaleString()}${totalExact ? '' : '+'}` : '');
   return html`
-    <div class="flex items-center justify-between gap-3 px-3 py-2 border-t border-zinc-800 text-[11px]">
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 border-t border-zinc-800 text-[11px]">
       <div class="text-zinc-500 tabular-nums">
-        ${total === 0 ? 'no rows' : `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}`}
+        ${rangeLabel}
       </div>
-      <div class="flex items-center gap-3">
-        <span class="text-zinc-600">size</span>
-        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))}
-                class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
+      <div class="flex items-center gap-2 sm:gap-3 ml-auto">
+        <span class="text-zinc-600 hidden sm:inline">size</span>
+        <${PlatinumSelect} value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
+                className="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
           ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
-        <span class="text-zinc-600 tabular-nums ml-2">page ${page} / ${pages}</span>
+        <//>
+        <span class="text-zinc-600 tabular-nums sm:ml-2 whitespace-nowrap"><span class="hidden sm:inline">page </span>${page}${pages === null ? '' : ` / ${pages}`}</span>
         <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
-                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
+                class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
         <button onClick=${() => has_more && onOffset(offset + limit)} disabled=${!has_more}
-                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">next ›</button>
+                class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">next ›</button>
       </div>
     </div>`;
 };
@@ -609,7 +753,33 @@ const Stat = ({ label, value, sub }) => html`
 //   quarantined  → scheduler skips; operator must promote back to ready
 //   lost         → set by reconciler after 5 min of no heartbeat (auto-recovers
 //                  on next heartbeat). Not directly settable.
-const HostActions = ({ host, onAction }) => {
+// Per-host L2 regional-cache canary toggle. POST /v1/admin/hosts/:id/regional-cache
+// sets hosts.regional_cache_enabled (a dedicated column, not metadata — the
+// heartbeat merges host-asserted JSON into metadata and would clobber a
+// CP-authoritative control bit). This is the advanced, one-host-at-a-time path;
+// the cache-nodes tab's "enable l2 on all <region> hosts" banner is the fast path.
+const HostL2Toggle = ({ host, token, onAction }) => {
+  const [busy, setBusy] = useState(false);
+  const on = !!host.regionalCacheEnabled;
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      const r = await apiFetch(`/v1/admin/hosts/${host.id}/regional-cache`, token, {
+        method: 'POST', body: JSON.stringify({ enabled: !on }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { await uiAlert({ title: 'l2 cache toggle failed', subtitle: host.id, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      onAction?.(`${host.id.slice(0, 24)} → l2 ${on ? 'disabled' : 'enabled'}`);
+    } finally { setBusy(false); }
+  };
+  return html`
+    <button onClick=${toggle} disabled=${busy} title=${on ? 'l2 regional cache on for this host — click to disable' : 'l2 regional cache off for this host — click to enable'}
+      class=${`icon-btn ${on ? '!text-emerald-400 hover:!text-emerald-200' : ''}`}>
+      ${busy ? html`<${Spinner} />` : html`<span class="text-[9px] font-semibold tracking-wide">L2</span>`}
+    </button>`;
+};
+
+const HostActions = ({ host, token, onAction }) => {
   const [busy, setBusy] = useState(null);
   const setState = async (state, opts = {}) => {
     const label = host.id.slice(0, 24);
@@ -699,6 +869,7 @@ const HostActions = ({ host, onAction }) => {
       ${st !== 'quarantined' && st !== 'verifying' && html`
         <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing compute units here. Operator must re-enable manually.'})} />
       `}
+      <${HostL2Toggle} host=${host} token=${token} onAction=${onAction} />
       <${IconBtn} icon=${Trash2} label="delete host (irreversible)" tone="danger" loading=${busy === 'delete'} onClick=${remove} />
     </div>`;
 };
@@ -878,16 +1049,30 @@ const HostStoragePanel = ({ host }) => {
 // (it used to render in full on every card — the main source of clutter). Uses
 // the shared `frame`/`badge` classes + the existing Badge/IconBtn/HostActions so
 // it matches the user dashboard's look and reuses one set of primitives.
-const HostCard = ({ h, onAction, newest }) => {
+const HostCard = ({ h, token, onAction, newest, currentSet }) => {
   const [showStorage, setShowStorage] = useState(false);
   const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
   const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
   const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
   const ver = h.agentVersion || '—';
-  // "behind" = this host's agent version differs from the fleet's most-common
-  // one → an update/roll is available to reconcile it.
-  const behind = !!(h.agentVersion && newest && h.agentVersion !== newest);
+  // "behind" = this host is NOT running any build that is current for the
+  // deployed source tree.
+  //
+  // currentSet is [last host-touching commit .. HEAD] from deploy-bundle.sh:
+  // every commit after the last host-touching one ships byte-identical host
+  // binaries, so matching ANY of them means there is nothing to roll. Falls back
+  // to the single sourceVersion when an older CP doesn't publish the set.
+  //
+  // Two earlier versions of this were wrong in opposite directions: a MAJORITY
+  // VOTE of fleet versions (two stale hosts outvoted the one host on main, so the
+  // up-to-date machine was the one flagged), then an exact match against
+  // sourceVersion (which bumps on every CP-only deploy, flagging the whole fleet).
+  const set = Array.isArray(currentSet) ? currentSet : [];
+  const behind = !!h.agentVersion && (
+    set.length ? !set.includes(h.agentVersion.replace(/^git:/, '')) && !set.includes(h.agentVersion)
+               : !!newest && h.agentVersion !== newest);
   const realPct = h.metadata?.cpu_used_pct;
+  const realMem = h.metadata?.mem_used_pct;
   const stealPct = h.metadata?.cpu_steal_pct ?? 0;
   const [rolling, setRolling] = useState(false);
   // One-click roll: fire the health-gated deploy-hosts workflow for THIS host
@@ -917,6 +1102,12 @@ const HostCard = ({ h, onAction, newest }) => {
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
           <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
+          ${/* runner kinds the host advertised on heartbeat — what the scheduler
+               gates a runtime's placement on. Absent means an agent older than
+               the field, which the CP treats as microvm-only. */
+            Array.isArray(h.metadata?.runnerKinds) && h.metadata.runnerKinds.length
+              ? html`<div class="text-[10px] text-zinc-500 mt-0.5" title="runner kinds advertised on heartbeat — the scheduler places a runtime only where its runner is">runs ${h.metadata.runnerKinds.join(' · ')}</div>`
+              : null}
         </div>
         <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
       </div>
@@ -942,15 +1133,27 @@ const HostCard = ({ h, onAction, newest }) => {
           <div class="h-1 mt-1 bg-zinc-900 flex"><div class=${`h-full ${realPct >= 85 ? 'bg-red-500' : realPct >= 60 ? 'bg-amber-500' : 'bg-emerald-500'}`} style=${{width:`${Math.max(0, realPct - stealPct)}%`}}/>${stealPct >= 1 && html`<div class="h-full bg-zinc-500" style=${{width:`${stealPct}%`}} title="hypervisor steal"/>`}</div>
         </div>`}
         <div>
-          <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
+          <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram sold</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
           <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-emerald-500" style=${{width:`${ramPct}%`}}/></div>
         </div>
+        ${/* MEASURED memory, the twin of "cpu real" above. Until this shipped the
+              card showed sold RAM and nothing else, so a host the scheduler was
+              refusing on memory looked identical to an idle one. Absent (agent
+              not yet rolled) hides the row rather than drawing a 0% bar. The
+              85/60 bands mirror the cpu bar above and are a WARNING, not the
+              refuse line — this card has no threshold plumbed to it; the
+              capacity tab is the one that draws the live gate. */
+          realMem != null && html`
+        <div>
+          <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram real</span><span class="tabular-nums">${realMem.toFixed(0)}%</span></div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class=${`h-full ${realMem >= 85 ? 'bg-red-500' : realMem >= 60 ? 'bg-amber-500' : 'bg-emerald-500'}`} style=${{width:`${realMem}%`}}/></div>
+        </div>`}
       </div>
 
       <div class="mt-3 flex items-center justify-between gap-2">
         <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)} ago</span>
         <div class="flex items-center gap-0.5">
-          <${HostActions} host=${h} onAction=${onAction} />
+          <${HostActions} host=${h} token=${token} onAction=${onAction} />
           <${IconBtn} icon=${HardDrive} label=${showStorage ? 'hide storage' : 'storage'} onClick=${() => setShowStorage(v => !v)} />
         </div>
       </div>
@@ -958,28 +1161,45 @@ const HostCard = ({ h, onAction, newest }) => {
     </div>`;
 };
 
-const HostsView = ({ hosts, onAction }) => {
+const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
-  // Fleet's most-common agent version = "current"; hosts off it get an ↑update flag.
-  const vc = {};
-  hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
-  const newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+  // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
+  // the fleet's most common version.
+  //
+  // The old majority vote inverted the moment stale hosts outnumbered fresh
+  // ones: on 2026-08-05 two hosts 11 commits behind outvoted the one host on
+  // main, so the ONLY up-to-date machine was the one flagged "↑ update" — and
+  // the two that genuinely needed rolling looked current. Popularity is not
+  // recency. Fall back to the vote only if an older CP reports no source
+  // version, so the badge degrades rather than disappearing mid-deploy.
+  // A host is CURRENT if its build is any of the shas that ship identical host
+  // binaries for this tree — [last host-touching commit .. HEAD], published by
+  // deploy-bundle.sh. Comparing to sourceVersion alone flagged the whole fleet
+  // after every CP-only deploy, which is the same cry-wolf failure as the
+  // majority vote this replaced.
+  const currentSet = Array.isArray(hostSourceVersions) ? hostSourceVersions.filter(Boolean) : [];
+  let newest = sourceVersion || '';
+  if (!newest) {
+    const vc = {};
+    hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
+    newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+  }
   if (hosts.length <= 12) {
     return html`
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
-        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} onAction=${onAction} newest=${newest} />`)}
+        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} token=${token} onAction=${onAction} newest=${newest} currentSet=${currentSet} />`)}
       </div>`;
   }
   // > 12 hosts: dense table, each row expands its storage panel inline.
-  return html`<${HostsTable} hosts=${hosts} onAction=${onAction} />`;
+  return html`<${HostsTable} hosts=${hosts} token=${token} onAction=${onAction} />`;
 };
 
 // Table view for high-host-count clusters. Same data as the card view but
 // the storage panel lives in a per-row expander rather than always-visible.
-const HostsTable = ({ hosts, onAction }) => {
+const HostsTable = ({ hosts, token, onAction }) => {
   const [openId, setOpenId] = useState(null);
   return html`
-    <div class="overflow-x-auto">
+    <div class="table-scroll">
     <table class="w-full text-xs data-table">
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th></th>
@@ -1002,7 +1222,7 @@ const HostsTable = ({ hosts, onAction }) => {
             <td class="tabular-nums">${h.diskAllocatedGb}/${h.diskTotalGb}g</td>
             <td class="text-zinc-500">${ageStr(h.lastHeartbeat)}</td>
             <td class="text-zinc-600 font-mono">${h.agentVersion || ''}</td>
-            <td><${HostActions} host=${h} onAction=${onAction} /></td>
+            <td><${HostActions} host=${h} token=${token} onAction=${onAction} /></td>
           </tr>
           ${openId === h.id && html`
             <tr class="bg-zinc-950/30">
@@ -1039,6 +1259,7 @@ const SandboxRow = ({ s, token, onAction, onShell }) => {
       <td class="text-zinc-500">${s.orgId.slice(0, 12)}</td>
       <td><${Badge} state=${s.state} /></td>
       <td class="text-zinc-300 tabular-nums text-[11px]">${s.cpu}c·${(s.ramMb/1024).toFixed(1)}g${s.gpus?`·${s.gpus}gpu`:''}</td>
+      <td class="text-violet-300 font-mono text-[11px]" title="the Worker this cell boots from (runtime cell)">${s.worker || '—'}</td>
       <td class="text-zinc-300 text-[11px]">${s.internalIp || '—'}</td>
       <td class="text-zinc-500 text-[11px]">${ageStr(s.createdAt)}</td>
       <td class="px-3">
@@ -1071,7 +1292,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
 
   return html`
     <div>
-      <div class="flex items-center gap-2 p-3 border-b border-zinc-800">
+      <div class="flex flex-wrap items-center gap-2 p-3 border-b border-zinc-800">
         <div class="flex items-center gap-1 flex-wrap">
           ${filters.map(f => html`
             <button key=${f} onClick=${() => setFilter(f)}
@@ -1084,10 +1305,10 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
       ${filtered.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">${list.length === 0 ? 'no compute units yet. click "new compute unit" or POST /v1/sandboxes.' : `nothing in '${filter}' state.`}</div>`
         : html`
-          <div class="overflow-x-auto">
+          <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-                <th>id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="text-right">actions</th>
+                <th>id</th><th>org</th><th>state</th><th>spec</th><th>worker</th><th>ip</th><th>age</th><th class="text-right">actions</th>
               </tr></thead>
               <tbody class="divide-y divide-zinc-900">${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
             </table>
@@ -1173,7 +1394,7 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
           <${Input} value=${entrypoint} onInput=${(e) => setEntrypoint(e.target.value)} placeholder="sleep infinity" />
         <//>
         <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 mt-4">resources</div>
-        <div class="grid grid-cols-4 gap-2 mb-1">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-1">
           <${Field} label="cpu"><${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
           <${Field} label="ram (mb)"><${Input} type="number" min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
           <${Field} label="disk (gb)"><${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
@@ -1286,11 +1507,11 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
   return html`
     <${Modal} title="provision scaleway bare-metal host" onClose=${onClose} wide=${true}>
       <form onSubmit=${submit}>
-        <div class="grid grid-cols-2 gap-2 mb-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
           <${Field} label="zone">
-            <select value=${zone} onChange=${(e) => setZone(e.target.value)} class="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
+            <${PlatinumSelect} value=${zone} onChange=${(e) => setZone(e.target.value)} className="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
               ${['fr-par-1','fr-par-2','fr-par-3','nl-ams-1','nl-ams-2','pl-waw-1','pl-waw-2','pl-waw-3'].map(z => html`<option key=${z} value=${z}>${z}</option>`)}
-            </select>
+            <//>
           <//>
           <${Field} label="commercial_type" hint="scaleway offer name">
             <${Input} value=${commercialType} onInput=${(e) => setCt(e.target.value)} placeholder="EM-B130E-NVMe-64G" />
@@ -1324,26 +1545,933 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 };
 
 // ── HOSTS TAB WRAPPER (adds the action buttons over HostsView) ──────────
-const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
+const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSourceVersions }) => {
   const [toast, setToast] = useState(null);
+  const [rebalancing, setRebalancing] = useState(false);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // Level the fleet's disk NOW, instead of waiting for the reconciler's slow
+  // continuous pass. The two moments an operator wants this: right after adding
+  // a host (it starts empty and would otherwise only receive NEW placements, so
+  // it stays empty for as long as the existing sandboxes live), and right after
+  // a drain (which piles every evacuated sandbox onto whichever host had the
+  // lowest CPU at that moment).
+  //
+  // Only STOPPED sandboxes with S3 snapshots move, so this is invisible to
+  // users — they cold-resume on the new host on next access. Running sandboxes
+  // are never touched.
+  const rebalance = async () => {
+    // Show what WOULD happen before doing anything — the fleet's current disk
+    // gradient is the whole basis for the decision, so the operator should see
+    // it rather than trust a button.
+    const preview = await apiJSON('/v1/admin/rebalance', token, {
+      method: 'POST', body: JSON.stringify({ dry_run: true }),
+    }).catch(() => null);
+    if (!preview) { await uiAlert({ title: 'Rebalance', body: 'could not read fleet state', tone: 'danger' }); return; }
+
+    const lines = (preview.fleet || []).map((h) =>
+      `  ${String(h.ip || h.host_id).padEnd(16)} ${String(h.disk_pct).padStart(3)}% disk · ${h.movable_sandboxes} movable${h.cordoned ? ' · CORDONED' : ''}${h.state === 'draining' ? ' · draining' : ''}`).join('\n');
+    if (!(await uiConfirm({
+      title: 'Rebalance the fleet?',
+      subtitle: preview.would_move ? `${preview.would_move}  (spread ${preview.spread_pct}pp)` : `spread ${preview.spread_pct}pp — nothing to do`,
+      body: `Moves STOPPED sandboxes from the fullest host to the emptiest. Invisible to users: they cold-resume on the new host on next access. Running sandboxes are never touched.\n\n${lines}`,
+      confirmLabel: 'Rebalance now',
+    }))) return;
+
+    setRebalancing(true);
+    try {
+      // force: the operator asked explicitly, so skip the automatic pass's
+      // patience (its trigger threshold and cooldown). It does NOT skip safety —
+      // the server still refuses an incompatible pair or a target that is not
+      // meaningfully emptier.
+      const j = await apiJSON('/v1/admin/rebalance', token, {
+        method: 'POST', body: JSON.stringify({ force: true }),
+      });
+      setToast(j.moved ? `rebalance: ${j.reason}` : `rebalance: nothing moved — ${j.reason}`);
+    } catch (e) {
+      await uiAlert({ title: 'Rebalance failed', body: String(e?.message || e), tone: 'danger' });
+    } finally { setRebalancing(false); }
+  };
+
   return html`
     <div>
-      <div class="flex items-center gap-2 px-3 py-2 border-b border-zinc-800">
-        <div class="text-[11px] text-zinc-500 mr-auto">
+      <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
+        <div class="text-[11px] text-zinc-500 sm:mr-auto">
           ${hosts?.length || 0} host${(hosts?.length || 0) === 1 ? '' : 's'} ·
           adding capacity: <span class="text-zinc-400">+ add host</span> mints a one-time install token to paste on a fresh bare-metal box;
           <span class="text-zinc-400">buy scaleway</span> provisions one for you.
         </div>
+        <${Btn} variant="ghost" onClick=${rebalance} disabled=${rebalancing}>
+          ${rebalancing ? 'rebalancing…' : 'rebalance disk'}
+        <//>
         <${Btn} variant="ghost"   onClick=${onScaleway}>buy scaleway host<//>
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
       ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
-      <${HostsView} hosts=${hosts} onAction=${setToast} />
+      <${HostsView} hosts=${hosts} token=${token} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
+    </div>`;
+};
+
+// ── REGIONAL L2 CACHE NODES ─────────────────────────────────────────────
+// Cache nodes are deliberately separate from compute hosts: they serve only
+// immutable CAS chunks and are never scheduler candidates. S3 remains the
+// durable origin, so a disabled, stale, or failed node is a cache miss rather
+// than a data-loss event.
+const cachePct = (used, capacity) => {
+  const u = Number(used || 0), c = Number(capacity || 0);
+  return c > 0 && Number.isFinite(u) && Number.isFinite(c)
+    ? Math.max(0, Math.min(100, Math.round(u / c * 100)))
+    : null;
+};
+const copyToClipboard = (value) => navigator.clipboard?.writeText(value);
+const CACHE_NODE_MAX_GIB = Math.floor(32_000_000_000_000 / 1024 ** 3);
+
+// Hit rate deserves more care than a raw percentage. A REGIONAL cache with
+// fewer enrolled hosts than the compute fleet is a strict subset of one
+// host's own local cache and structurally can never hit — 0.0% across tens
+// of thousands of reads is an expected, designed-in state there, not a
+// broken node. So `requests === 0` (nothing observed yet) and `hits === 0`
+// with real traffic both read as "unproven" — muted, distinct from a healthy
+// non-zero rate, but deliberately NOT styled as an error. Non-zero splits
+// low (amber — earning something, room to grow) from healthy (emerald) so a
+// genuine regression still stands out.
+const cacheHitRate = (hits, misses) => {
+  const h = Number(hits || 0), m = Number(misses || 0), requests = h + m;
+  const pct = requests > 0 ? (h / requests) * 100 : null;
+  const tier = pct === null ? 'none' : pct === 0 ? 'unproven' : pct < 30 ? 'low' : 'healthy';
+  return { hits: h, misses: m, requests, pct, tier };
+};
+const CACHE_HIT_TEXT = { none: 'text-zinc-600', unproven: 'text-zinc-400', low: 'text-amber-400', healthy: 'text-emerald-400' };
+const CACHE_HIT_BAR  = { none: 'bg-zinc-700', unproven: 'bg-zinc-500', low: 'bg-amber-500', healthy: 'bg-emerald-500' };
+
+const CacheNodeActions = ({ node, token, onChanged, onEdit }) => {
+  const [busy, setBusy] = useState('');
+  const mutate = async (path, opts, success) => {
+    setBusy(success);
+    try {
+      const r = await apiFetch(path, token, opts);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        await uiAlert({ title: 'Cache node action failed', subtitle: node.label, body: j?.error || `${r.status}`, tone: 'danger' });
+        return;
+      }
+      onChanged?.();
+    } catch (e) {
+      await uiAlert({ title: 'Cache node action failed', subtitle: node.label, body: String(e?.message || e), tone: 'danger' });
+    } finally { setBusy(''); }
+  };
+  const drain = async () => {
+    if (!(await uiConfirm({
+      title: 'Drain this cache node?', subtitle: node.endpoint,
+      body: 'New cache placement will stop using this node. Existing entries remain disposable; compute hosts fall through to another cache node or S3.',
+      confirmLabel: 'Drain cache node', tone: 'warn',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, {
+      method: 'PATCH', body: JSON.stringify({ state: 'draining' }),
+    }, 'draining');
+  };
+  const enable = async () => {
+    if (!(await uiConfirm({
+      title: 'Return this cache node to service?', subtitle: node.endpoint,
+      body: 'Only do this after its storage and network checks pass.', confirmLabel: 'Mark ready',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, {
+      method: 'PATCH', body: JSON.stringify({ state: 'ready' }),
+    }, 'ready');
+  };
+  const disable = async () => {
+    if (!(await uiConfirm({
+      title: 'Disable this cache node?', subtitle: node.endpoint,
+      body: 'This revokes the node control-plane credential and removes it from service. Cache data is disposable; durable CAS objects stay in S3.',
+      confirmLabel: 'Disable node', tone: 'danger', requireType: 'disable',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}/disable`, {
+      method: 'POST', body: JSON.stringify({}),
+    }, 'disabled');
+  };
+  const remove = async () => {
+    if (!(await uiConfirm({
+      title: 'Delete this cache-node record?', subtitle: node.endpoint,
+      body: 'This removes the registry record and revokes its control-plane credential. It does not erase disks on the remote server.',
+      confirmLabel: 'Delete record', tone: 'danger', requireType: 'delete',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, { method: 'DELETE' }, 'deleted');
+  };
+  return html`
+    <span class="inline-flex items-center justify-end whitespace-nowrap">
+      ${node.state !== 'disabled' && html`<${IconBtn} icon=${SlidersHorizontal} label="edit cache-node label and placement weight" onClick=${() => onEdit?.(node)} disabled=${!!busy} />`}
+      ${node.state === 'draining' && html`<${IconBtn} icon=${Play} label="return cache node to service" tone="success" onClick=${enable} disabled=${!!busy} loading=${busy === 'ready'} />`}
+      ${node.state === 'ready' && html`<${IconBtn} icon=${Pause} label="drain cache node" onClick=${drain} disabled=${!!busy} loading=${busy === 'draining'} />`}
+      ${node.state !== 'disabled' && html`<${IconBtn} icon=${ShieldOff} label="disable cache node" tone="danger" onClick=${disable} disabled=${!!busy} loading=${busy === 'disabled'} />`}
+      <${IconBtn} icon=${Trash2} label="delete cache-node record" tone="danger" onClick=${remove} disabled=${!!busy} loading=${busy === 'deleted'} />
+    </span>`;
+};
+
+const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
+  const [label, setLabel] = useState(node.label);
+  const [weight, setWeight] = useState(node.weight);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  // The raise ceiling the CP will enforce, recomputed from the same numbers it
+  // uses: 70% of the node's reported free space plus what the cache already
+  // holds. Without a filesystem_available_bytes in the last heartbeat the CP
+  // refuses the raise, so the input is not offered at all.
+  const currentBytes = Number(node.capacity_bytes) || 0;
+  const availBytes = Number(node.metadata?.filesystem_available_bytes);
+  const ceilingBytes = Number.isFinite(availBytes)
+    ? Math.floor((availBytes + (Number(node.used_bytes) || 0)) * 0.7) : null;
+  const minRaiseGiB = Math.floor(currentBytes / 1024 ** 3) + 1;
+  const maxRaiseGiB = ceilingBytes === null ? null : Math.floor(ceilingBytes / 1024 ** 3);
+  const canRaise = maxRaiseGiB !== null && maxRaiseGiB >= minRaiseGiB;
+  const [capacityGiB, setCapacityGiB] = useState('');
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    try {
+      // The raise goes first: it is the change with a ceiling the box can
+      // refuse, and an operator who has to retype a number should not have
+      // had the label saved out from under the failed attempt.
+      if (canRaise && String(capacityGiB).trim() !== '') {
+        const r = await apiFetch(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}/capacity`, token, {
+          method: 'POST', body: JSON.stringify({ capacity_bytes: Math.floor(Number(capacityGiB) * 1024 ** 3) }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      }
+      const r = await apiFetch(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, token, {
+        method: 'PATCH', body: JSON.stringify({ label: label.trim(), weight: Number(weight) }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      onSaved?.();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally { setBusy(false); }
+  };
+  return html`
+    <${Modal} title="edit cache-node placement" onClose=${onClose}>
+      <form onSubmit=${submit}>
+        <${Field} label="label"><${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} /><//>
+        <${Field} label="placement weight" hint="relative capacity/throughput weight; topology changes on the next compute-host discovery refresh">
+          <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+        <//>
+        ${canRaise ? html`
+          <${Field} label="raise capacity (GiB)" hint=${`now ${(currentBytes / 1024 ** 3).toFixed(1)} GiB · max ${maxRaiseGiB} GiB (70% of this node's free space). leave blank to keep it. the node picks the new budget up on a heartbeat — nothing is evicted.`}>
+            <${Input} type="number" min=${minRaiseGiB} max=${maxRaiseGiB} step="1" placeholder="unchanged" value=${capacityGiB} onChange=${(e) => setCapacityGiB(e.target.value)} />
+          <//>` : html`
+          <p class="text-[10px] text-zinc-600 mb-3">Capacity cannot be raised right now: this node has not reported its free space recently enough for the control plane to validate a new budget.</p>`}
+        <p class="text-[10px] text-zinc-600 mb-3">Region and endpoint are enrollment attestations and cannot be edited. Capacity can be raised (never lowered) up to 70% of the node's free space.</p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end"><${Btn} variant="ghost" type="button" onClick=${onClose}>cancel<//><${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'saving…' : 'save'}<//></div>
+      </form>
+    <//>`;
+};
+
+// Discovery-mode mint: label/region/ttl only. Topology (endpoint + capacity)
+// is deliberately NOT collected here — it is bound later at plan approval,
+// an audited admin action, from what the box actually reports. A stolen
+// enrollment token must never be able to steer an attacker endpoint into
+// region topology, because compute hosts background-PUT encoded CAS bytes
+// (rootfs + memory dumps) to these endpoints.
+const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
+  const [label, setLabel] = useState('');
+  const [region, setRegion] = useState('fr-par');
+  const [ttl, setTtl] = useState(86400);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [minted, setMinted] = useState(null);
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    try {
+      const r = await apiFetch('/v1/admin/cache-nodes/bootstrap-tokens', token, {
+        method: 'POST',
+        body: JSON.stringify({ label: label.trim(), region: region.trim(), ttl_seconds: Number(ttl) }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      setMinted(j);
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // install_command comes back from the CP verbatim — never rebuilt here.
+  // Rendering a client-assembled command is exactly the "fill in the flags
+  // yourself" footgun this flow replaces.
+  if (minted) return html`
+    <${Modal} title="cache-node enrollment · token shown once" onClose=${() => onMinted?.()} wide=${true}>
+      <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
+        copy this now — token plaintext is shown once. closing forfeits it.
+      </div>
+      <${Field} label="one-time enrollment token">
+        <div class="relative">
+          <textarea readOnly spellCheck=${false} value=${minted.token_returned_once} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-16 resize-none" onClick=${(e) => e.target.select()} />
+          <button type="button" onClick=${() => copyToClipboard(minted.token_returned_once)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+        </div>
+      <//>
+      <${Field} label="install command (paste on the new box as root)" hint="the token is asked for interactively at a hidden prompt — it never lands in argv, an env file, or shell history.">
+        <div class="relative">
+          <textarea readOnly spellCheck=${false} value=${minted.install_command} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-28 resize-none" onClick=${(e) => e.target.select()} />
+          <button type="button" onClick=${() => copyToClipboard(minted.install_command)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+        </div>
+      <//>
+      <div class="text-[10px] text-zinc-500 mb-3">
+        node <span class="font-mono text-zinc-300">${minted.node_id}</span> · expires ${new Date(minted.expires_at).toLocaleString()} ·
+        the box probes its disks and NICs read-only, posts the inventory, and prints "safe to close this terminal" — no disk is touched
+        until you pick one in the cache-nodes list below.
+      </div>
+      <div class="flex justify-end"><${Btn} variant="primary" onClick=${() => onMinted?.()}>done<//></div>
+    <//>`;
+  return html`
+    <${Modal} title="add cache node" onClose=${onClose}>
+      <form onSubmit=${submit}>
+        <${Field} label="label" hint="operator-facing name">
+          <${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="par2-sata-cache-01" />
+        <//>
+        <${Field} label="region" hint="cache lookup stays within this region">
+          <${Input} required value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
+        <//>
+        <${Field} label="token lifetime (seconds)" hint="60–604800; single-use">
+          <${Input} required type="number" min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+        <//>
+        <p class="text-[10px] text-zinc-600 mt-1 mb-3">
+          the box reports its disks and network interfaces after install. endpoint and capacity are picked from that report, not typed here or on the box.
+        </p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end">
+          <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'minting…' : 'mint enrollment token'}<//>
+        </div>
+      </form>
+    <//>`;
+};
+
+// ── DISK PICKER · plan approval ──────────────────────────────────────────
+// The crux of the flow: this is the ONE place topology (endpoint + capacity
+// + which disk) gets bound to a node, and it's an audited admin click, not a
+// self-reported field from the box. Every "blocked" reason below is derived
+// client-side from the raw inventory the box posted — there is no
+// server-computed status field to trust or not trust.
+const CACHE_DEFAULT_PORT = 8082;
+
+// The picker's pure decisions — which rows are blocked and why, what the
+// confirm dialog states, what the admin types back, what the capacity field is
+// prefilled with — live in lib/cache-device.ts so they can be tested without
+// rendering this app. Each one mirrors a refusal the control plane makes at
+// approval and the box makes again before it formats anything.
+const cacheDeviceType = (d) => {
+  if (cacheDeviceIsMd(d)) {
+    const parents = cacheDeviceMembers(d).map((m) => String(m?.parent_disk || ''));
+    const kind = parents.length && parents.every((p) => p.startsWith('nvme')) ? 'nvme' : (d.rotational ? 'hdd' : 'ssd');
+    return `md · ${kind}`;
+  }
+  return d.rotational ? 'hdd' : (String(d.name || '').startsWith('nvme') ? 'nvme' : 'ssd');
+};
+// What the operator needs to recognise the array by: the disks it is made of.
+const cacheDeviceMemberLabel = (d) => {
+  const members = cacheDeviceMembers(d);
+  if (!members.length) return '—';
+  return members.map((m) => `${m?.name || '?'} (${m?.parent_disk || '?'})`).join(', ');
+};
+// cacheDeviceMemberLines takes fmtBytes rather than importing it, so the lib
+// stays free of app helpers.
+const cacheDeviceMemberLines = (d) => cacheDeviceMemberLinesWith(d, fmtBytes);
+const cacheDeviceContents = (d) => cacheDeviceIsBlank(d)
+  ? 'blank — no filesystem'
+  : `${d.fstype || d.partition_table} — has data, ${d.mounted_at ? 'mounted' : 'not mounted'}`;
+
+// Exactly one row gets `recommended`: the largest eligible blank
+// non-rotational disk. This only removes guesswork on the common case — the
+// admin still clicks a row, nothing auto-selects itself.
+const cacheRecommendedDevice = (devices) => {
+  const candidates = devices.filter((d) => !cacheDeviceBlocked(d) && cacheDeviceIsBlank(d) && !d.rotational);
+  if (!candidates.length) return null;
+  return candidates.reduce((best, d) => (Number(d.size_bytes) > Number(best.size_bytes) ? d : best), candidates[0]);
+};
+
+// Real bare metal never has a blank disk to offer — every disk is a RAID1
+// member carrying the OS. "use existing storage" (a directory under an
+// already-mounted filesystem) is the path that actually works there, so it's
+// the primary option; see contract addendum. 50 GiB free is the floor below
+// which a cache node isn't worth standing up.
+const CACHE_FS_MIN_AVAIL_BYTES = 50 * 1024 ** 3;
+const cacheFsBlocked = (f) => {
+  if (f.read_only) return 'read-only';
+  if (Number(f.avail_bytes) < CACHE_FS_MIN_AVAIL_BYTES) return 'not enough free space';
+  return null;
+};
+// `data_root` mirrors what the control plane's directory-mode validation
+// requires: an absolute dedicated subdirectory under the chosen mount, never
+// the mount point itself. Fixed, not typed — nothing else is touched.
+const cacheDirDataRoot = (mount) => `${String(mount || '').replace(/\/+$/, '')}/var/platinum/cache-l2`;
+const cacheRecommendedFilesystem = (filesystems) => {
+  const candidates = filesystems.filter((f) => !cacheFsBlocked(f));
+  if (!candidates.length) return null;
+  return candidates.reduce((best, f) => (Number(f.avail_bytes) > Number(best.avail_bytes) ? f : best), candidates[0]);
+};
+
+const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp, inventoryReportedAt, onClose, onPlanned }) => {
+  const devices = inventory?.devices || [];
+  const filesystems = inventory?.filesystems || [];
+  const addresses = (inventory?.addresses || []).filter((a) => a.private);
+  const recommended = useMemo(() => cacheRecommendedDevice(devices), [inventory]);
+  // Recommended only lands on a filesystem when there's no blank disk to
+  // recommend instead — see addendum: "recommended goes on the blank disk"
+  // when one's eligible, otherwise it goes on the best filesystem.
+  const recommendedFs = useMemo(() => (recommended ? null : cacheRecommendedFilesystem(filesystems)), [inventory, recommended]);
+  const [selectedId, setSelectedId] = useState(recommended?.by_id || null);
+  const selected = devices.find((d) => d.by_id === selectedId) || null;
+  const [capacityGiB, setCapacityGiB] = useState(() => recommended ? cacheDeviceCeilingGiB(recommended) : null);
+  const [ip, setIp] = useState(() => addresses.find((a) => a.address === inventorySourceIp)?.address || addresses[0]?.address || '');
+  const [port, setPort] = useState(CACHE_DEFAULT_PORT);
+  const [weight, setWeight] = useState(100);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const [selectedFsMount, setSelectedFsMount] = useState(recommendedFs?.mount || null);
+  const selectedFs = filesystems.find((f) => f.mount === selectedFsMount) || null;
+  const dataRoot = selectedFs ? cacheDirDataRoot(selectedFs.mount) : '';
+  const dirMaxGiB = selectedFs ? Math.floor((Number(selectedFs.avail_bytes) * 0.7) / 1024 ** 3) : null;
+  const [dirCapacityGiB, setDirCapacityGiB] = useState(() => recommendedFs ? Math.floor((Number(recommendedFs.avail_bytes) * 0.6) / 1024 ** 3) : null);
+  const [dirIp, setDirIp] = useState(() => addresses.find((a) => a.address === inventorySourceIp)?.address || addresses[0]?.address || '');
+  const [dirPort, setDirPort] = useState(CACHE_DEFAULT_PORT);
+  const [dirWeight, setDirWeight] = useState(100);
+  const [dirBusy, setDirBusy] = useState(false);
+  const [dirErr, setDirErr] = useState('');
+
+  useEffect(() => {
+    if (selected) setCapacityGiB(cacheDeviceCeilingGiB(selected));
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (selectedFs) setDirCapacityGiB(Math.floor((Number(selectedFs.avail_bytes) * 0.6) / 1024 ** 3));
+  }, [selectedFsMount]);
+
+  const ageSec = Math.max(0, Math.round((Date.now() - new Date(inventoryReportedAt).getTime()) / 1000));
+
+  const submitDirectory = async () => {
+    if (!selectedFs || !dirIp) return;
+    const ok = await uiConfirm({
+      title: 'Enrol this cache node?',
+      body: `no disk is formatted. the cache lives in a directory on ${selectedFs.mount} and is capped at ${dirCapacityGiB} GiB.\ncache data is disposable; S3 remains authoritative.`,
+      confirmLabel: 'Enrol',
+      tone: 'success',
+    });
+    if (!ok) return;
+    setDirBusy(true); setDirErr('');
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/enrollments/${encodeURIComponent(tokenId)}/plan`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          target_kind: 'directory',
+          mount: selectedFs.mount,
+          data_root: dataRoot,
+          endpoint: `https://${dirIp}:${Number(dirPort)}`,
+          capacity_bytes: Math.floor(Number(dirCapacityGiB) * 1024 ** 3),
+          weight: Number(dirWeight),
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setDirErr(j?.error || `${r.status}`); return; }
+      onPlanned?.();
+    } catch (e) {
+      setDirErr(String(e?.message || e));
+    } finally {
+      setDirBusy(false);
+    }
+  };
+
+  const submit = async () => {
+    if (!selected || !ip) return;
+    const isMd = cacheDeviceIsMd(selected);
+    const memberIds = cacheDeviceMemberIds(selected);
+    // What the admin has to type back: the device and its size, both of which
+    // are read off this dialog and off the box, and neither of which the
+    // control plane supplies on their behalf.
+    const confirmPhrase = cacheDeviceConfirmPhrase(selected);
+    // Every member enumerated by name, size, parent disk, model and serial —
+    // this is the last screen before those disks are erased, and an array id
+    // alone does not tell anyone WHICH hardware is about to go.
+    const memberDetail = isMd
+      ? `\n\nmembers, all of which are erased:\n${cacheDeviceMemberLines(selected).map((l) => `  · ${l}`).join('\n')}`
+      : '';
+    const ok = await uiConfirm({
+      title: isMd ? 'Format this array?' : 'Format this disk?',
+      subtitle: isMd
+        ? `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.by_id}`
+        : `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.model || '—'} · ${selected.serial || selected.wwn}`,
+      body: isMd
+        ? `mkfs erases everything on ${selected.name} and on every disk it is made of.\ncurrently: ${cacheDeviceSignatureLabel(selected)}.${memberDetail}\n\nthe plan is single-use and pinned to this array's uuid, size and member disks — the box\nrefuses on any drift. cache data is disposable; S3 remains authoritative.`
+        : `mkfs erases everything on ${selected.name}.\ncurrently: ${cacheDeviceSignatureLabel(selected)}.\n\nthe plan is single-use and pinned to this disk's serial, wwn and size — the box refuses\non any drift. cache data is disposable; S3 remains authoritative.`,
+      confirmLabel: 'Format + enroll',
+      tone: 'danger',
+      requireType: confirmPhrase,
+    });
+    if (!ok) return;
+    setBusy(true); setErr('');
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/enrollments/${encodeURIComponent(tokenId)}/plan`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          device_by_id: selected.by_id,
+          device_serial: selected.serial || '',
+          device_wwn: selected.wwn || '',
+          device_size_bytes: Number(selected.size_bytes),
+          device_model: selected.model || '',
+          ...(isMd ? { device_members: memberIds } : {}),
+          endpoint: `https://${ip}:${Number(port)}`,
+          capacity_bytes: Math.floor(Number(capacityGiB) * 1024 ** 3),
+          weight: Number(weight),
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      onPlanned?.();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return html`
+    <${Modal} title="choose storage · ${nodeId}" onClose=${onClose} wide=${true}>
+      <p class="text-[11px] text-zinc-500 mb-3">reported by the box ${ageSec}s ago</p>
+
+      <div class="text-[11px] uppercase tracking-wider text-zinc-300 mb-1.5">use existing storage — nothing is formatted</div>
+      <div class="table-scroll mb-1 border border-zinc-800">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>filesystem</th><th>size</th><th>free</th><th>type</th><th>status</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${filesystems.length === 0 && html`<tr><td colSpan="5" class="text-center text-zinc-500 py-4">no filesystems reported</td></tr>`}
+            ${filesystems.map((f) => {
+              const blocked = cacheFsBlocked(f);
+              const isRecommended = !!recommendedFs && f.mount === recommendedFs.mount;
+              const isSelected = !!selectedFsMount && selectedFsMount === f.mount;
+              return html`
+                <tr key=${f.mount}
+                  onClick=${() => !blocked && setSelectedFsMount(f.mount)}
+                  class=${`${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/60'} ${isSelected ? 'bg-zinc-900' : ''}`}>
+                  <td class="text-zinc-200 font-mono">${f.mount}${f.is_root ? html`<span class="text-zinc-600"> (root)</span>` : ''}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(f.size_bytes))}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(f.avail_bytes))}</td>
+                  <td class="text-zinc-400">${f.fstype}</td>
+                  <td>${isRecommended
+                    ? html`<${Badge} state="ready">recommended<//>`
+                    : blocked
+                      ? html`<${Badge} state="failed">blocked · ${blocked}<//>`
+                      : html`<${Badge} state="eligible">eligible<//>`}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p class="text-[11px] text-zinc-500 mb-3">the cache lives in a directory on this filesystem. no disk is erased. capped at 70% of free space.</p>
+
+      ${selectedFs ? html`
+        <${React.Fragment}>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+            <${Field} label="cache budget (GiB)" hint=${`disposable byte limit. max ${dirMaxGiB} GiB (70% of free space on ${selectedFs.mount}).`}>
+              <${Input} required type="number" min="1" max=${dirMaxGiB} step="1" value=${dirCapacityGiB ?? ''} onChange=${(e) => setDirCapacityGiB(+e.target.value)} />
+            <//>
+            <${Field} label="placement weight" hint="relative capacity/throughput weight">
+              <${Input} required type="number" min="1" max="10000" value=${dirWeight} onChange=${(e) => setDirWeight(+e.target.value)} />
+            <//>
+          </div>
+          <${Field} label="cache directory" hint="created for the cache; nothing else is touched.">
+            <${Input} readOnly value=${dataRoot} className="font-mono text-zinc-500 bg-zinc-950/50 cursor-not-allowed" />
+          <//>
+          <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-x-3">
+            <${Field} label="private endpoint" hint="must be reachable from compute hosts. preselected: the address on the fleet's subnet.">
+              <${Select} required value=${dirIp} onChange=${(e) => setDirIp(e.target.value)}>
+                ${addresses.length === 0 && html`<option value="">no private address reported<//>`}
+                ${addresses.map((a) => html`<option key=${a.address} value=${a.address}>${a.address} · ${a.iface}<//>`)}
+              <//>
+            <//>
+            <${Field} label="port">
+              <${Input} required type="number" min="1" max="65535" value=${dirPort} onChange=${(e) => setDirPort(+e.target.value)} style=${{ width: '6rem' }} />
+            <//>
+          </div>
+        <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select a filesystem above to continue.</p>`}
+
+      ${dirErr && html`<p class="text-red-400 text-[11px] mb-3">${dirErr}</p>`}
+      <div class="flex gap-2 justify-end mb-5">
+        <${Btn} variant="primary" onClick=${submitDirectory} disabled=${dirBusy || !selectedFs || !dirIp}>
+          ${dirBusy ? 'enrolling…' : (selectedFs ? `use ${selectedFs.mount} + enroll →` : 'select a filesystem')}
+        <//>
+      </div>
+
+      <div class="text-[11px] uppercase tracking-wider text-zinc-600 mb-1.5 pt-3 border-t border-zinc-900">format a whole device</div>
+      <p class="text-[11px] text-zinc-500 mb-3">pick the disk or md array that will hold the cache. everything on it is erased. an array's members may share physical disks with the OS — only the block devices the OS actually uses are refused.</p>
+      <div class="table-scroll mb-3 border border-zinc-800">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>device</th><th>size</th><th>type</th><th>model / members</th><th>contents</th><th>status</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${devices.length === 0 && html`<tr><td colSpan="6" class="text-center text-zinc-500 py-4">no devices reported</td></tr>`}
+            ${devices.map((d) => {
+              const blocked = cacheDeviceBlocked(d);
+              const isRecommended = !!recommended && d.by_id === recommended.by_id;
+              const isSelected = !!selectedId && selectedId === d.by_id;
+              return html`
+                <tr key=${d.by_id || d.name}
+                  title=${cacheDeviceIsMd(d)
+                    ? `${d.by_id} · members ${cacheDeviceMemberLabel(d)}`
+                    : `serial ${d.serial || '—'} · wwn ${d.wwn || '—'}`}
+                  onClick=${() => !blocked && setSelectedId(d.by_id)}
+                  class=${`${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/60'} ${isSelected ? 'bg-zinc-900' : ''}`}>
+                  <td class="text-zinc-200 font-mono">${d.name}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(d.size_bytes))}</td>
+                  <td class="text-zinc-400">${cacheDeviceType(d)}</td>
+                  <td class="text-zinc-400 truncate max-w-[220px]"
+                    title=${cacheDeviceIsMd(d) ? cacheDeviceMemberLabel(d) : d.model}>
+                    ${cacheDeviceIsMd(d) ? cacheDeviceMemberLabel(d) : (d.model || '—')}
+                  </td>
+                  <td class="text-zinc-400">${cacheDeviceContents(d)}</td>
+                  <td>${isRecommended
+                    ? html`<${Badge} state="ready">recommended<//>`
+                    : blocked
+                      ? html`<${Badge} state="failed">blocked · ${blocked}<//>`
+                      : html`<${Badge} state="eligible">eligible<//>`}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      ${selected && !cacheDeviceIsBlank(selected) && html`
+        <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
+          ${selected.name} already carries a ${cacheDeviceSignatureLabel(selected)} — this is an earlier enrollment of ours that
+          died before it finished, so the box re-adopts the filesystem instead of formatting it again. anything else
+          carrying a signature is refused here; clear it on the box with <span class="font-mono">wipefs -a /dev/${selected.name}</span> first.
+        </div>`}
+
+      ${selected && cacheDeviceIsMd(selected) && html`
+        <div class="text-[11px] text-zinc-400 bg-zinc-900/60 border border-zinc-800 p-2 mb-3">
+          ${selected.name} is an md array. the plan pins it by its array uuid, its size, and the ids of the
+          devices its members are, so a member swapped between now and the apply is a refusal rather than a
+          silent format. every one of these disks is erased:
+          <ul class="mt-1.5 font-mono text-zinc-300">
+            ${cacheDeviceMemberLines(selected).map((line) => html`<li key=${line}>· ${line}</li>`)}
+            ${cacheDeviceMemberLines(selected).length === 0 && html`<li>· no members reported</li>`}
+          </ul>
+        </div>`}
+
+      ${selected ? html`
+        <${React.Fragment}>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+            <${Field} label="cache budget (GiB)" hint=${`disposable byte limit — prefilled to the whole of ${selected.name}, which is the number to accept: the box formats this device for the cache alone, measures the real filesystem after mounting it, and clamps the budget to what mkfs actually left`}>
+              <${Input} required type="number" min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
+            <//>
+            <${Field} label="placement weight" hint="relative capacity/throughput weight">
+              <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+            <//>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-x-3">
+            <${Field} label="private endpoint" hint="must be reachable from compute hosts. preselected: the address on the fleet's subnet.">
+              <${Select} required value=${ip} onChange=${(e) => setIp(e.target.value)}>
+                ${addresses.length === 0 && html`<option value="">no private address reported<//>`}
+                ${addresses.map((a) => html`<option key=${a.address} value=${a.address}>${a.address} · ${a.iface}<//>`)}
+              <//>
+            <//>
+            <${Field} label="port">
+              <${Input} required type="number" min="1" max="65535" value=${port} onChange=${(e) => setPort(+e.target.value)} style=${{ width: '6rem' }} />
+            <//>
+          </div>
+        <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select an eligible disk above to continue.</p>`}
+
+      ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+      <div class="flex gap-2 justify-end">
+        <${Btn} variant="danger" onClick=${submit} disabled=${busy || !selected || !ip}>
+          ${busy ? 'enrolling…' : (selected ? `format ${selected.name} + enroll →` : 'select a disk')}
+        <//>
+      </div>
+
+      <div class="flex gap-2 justify-end mt-3 pt-3 border-t border-zinc-900">
+        <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+      </div>
+    <//>`;
+};
+
+// Pending enrollments (unused, unexpired bootstrap-token rows) are
+// synthesized into the same GET /cache-nodes list as registered nodes — see
+// contract. A row is pending iff its state is one of these four; registered
+// cache_nodes.state values ('ready' | 'draining' | 'disabled') never collide
+// with them.
+const CACHE_PENDING_STATES = new Set(['awaiting_inventory', 'awaiting_plan', 'installing', 'failed']);
+
+// Card twin of the old pending-enrollment row. Every field the row carried
+// survives: label + node id, region, derived state badge, install-stage
+// line, journalctl hint while installing, the failed/fingerprint-drift
+// detail, the inventory source ip + age, agent version, and the choose-disk
+// / re-mint / discard actions. Same "frame" chrome as a registered node's
+// card — the badge and body content carry the pending-ness, not a different
+// shell.
+const PendingCacheNodeCard = ({ row, token, onChanged, onChooseDisk, onRemint }) => {
+  const [busy, setBusy] = useState(false);
+  const expired = !!row.expires_at && new Date(row.expires_at).getTime() < Date.now();
+  const discard = async () => {
+    if (!(await uiConfirm({
+      title: 'Discard this enrollment token?', subtitle: row.label || row.node_id,
+      body: 'Removes the pending row. If the box is still running the installer, its next poll will fail.',
+      confirmLabel: 'Discard', tone: 'danger',
+    }))) return;
+    setBusy(true);
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/bootstrap-tokens/${encodeURIComponent(row.token_id)}`, token, { method: 'DELETE' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); await uiAlert({ title: 'discard failed', subtitle: row.label || row.node_id, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      onChanged?.();
+    } finally { setBusy(false); }
+  };
+  // The apply-failure detail field's exact name on the wire isn't nailed down
+  // by the contract (no dedicated column — see migration list), so read
+  // whichever of these the server actually sends rather than betting on one.
+  const detail = row.install_detail || row.detail || row.install_stage || '';
+  const fingerprintDrift = row.state === 'failed' && /fingerprint/i.test(detail);
+  return html`
+    <div key=${row.token_id || row.id} class="frame bg-black/[0.02] p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs text-zinc-200 truncate" title=${row.label}>${row.label || '—'}</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate" title=${row.node_id}>${row.node_id}</div>
+        </div>
+        <${Badge} state=${row.state}>${String(row.state).replace(/_/g, ' ')}<//>
+      </div>
+      <div class="mt-1 text-[10px] text-zinc-500">${row.region}</div>
+
+      ${row.install_stage && html`<div class="text-[10px] text-cyan-300 mt-2 font-mono">→ ${row.install_stage}</div>`}
+      ${row.state === 'installing' && html`<div class="text-[9px] text-zinc-600 mt-0.5">stuck? on the box: <span class="font-mono text-zinc-500">journalctl -u platinum-cache-enroll -f</span></div>`}
+      ${row.state === 'failed' && html`
+        <div class="text-[10px] text-red-400/90 mt-2 border border-red-900/50 bg-red-950/30 px-1.5 py-1">
+          ${fingerprintDrift
+            ? 'device fingerprint changed since the plan was approved — the box refused to format it. re-run the installer on the box to post a fresh inventory, then choose a disk again.'
+            : (detail || 'the box reported a failed apply.')}
+        </div>`}
+
+      <div class="mt-2 space-y-1 text-[11px] text-zinc-500">
+        <div title=${row.inventory_reported_at || ''}>
+          ${row.inventory_source_ip
+            ? html`source <span class="font-mono text-zinc-300">${row.inventory_source_ip}</span> · ${ageStr(row.inventory_reported_at)} ago`
+            : 'no inventory reported yet'}
+        </div>
+        <div>agent <span class="font-mono text-zinc-300">${row.inventory?.agent_version || '—'}</span></div>
+        ${expired && html`<div class="text-amber-400/90">enrollment token expired</div>`}
+      </div>
+
+      <div class="mt-3 flex items-center justify-end gap-1.5">
+        ${row.state === 'awaiting_plan' && html`<${Btn} variant="primary" size="sm" onClick=${() => onChooseDisk?.(row)}>choose disk<//>`}
+        ${expired && html`<${Btn} variant="subtle" size="sm" onClick=${onRemint}>re-mint<//>`}
+        <${IconBtn} icon=${Trash2} label="discard enrollment token" tone="danger" loading=${busy} onClick=${discard} />
+      </div>
+    </div>`;
+};
+
+// A node's FAULT, which is not the same question as its freshness badge.
+//
+// The freshness badge answers "did this node beat in the last 30 seconds",
+// which goes amber during any restart — normal, and not worth an operator's
+// attention. A fault is the node telling us something is wrong that will not
+// fix itself: its storage guard could not re-prove the filesystem, its disk
+// turned unhealthy, it refused to serve a budget its disk cannot hold, or it
+// is running a smaller object index than it was configured for. Rendering
+// both through one badge is how "briefly restarting" and "its array did not
+// reassemble" came to look identical.
+//
+// The control plane decides which one applies (cacheNodeFault); this is only
+// the wording and the colour.
+const CACHE_FAULT = {
+  stale: { label: 'no heartbeat', tone: 'red', hint: 'this node has been silent for over five minutes — it is out of host topology and serving nothing' },
+  storage_guard: { label: 'storage guard', tone: 'red', hint: 'the node could not re-prove its data filesystem after a boot' },
+  disk: { label: 'disk unhealthy', tone: 'red', hint: 'the node reported ENOSPC, EROFS or EIO on its cache filesystem' },
+  refusing: { label: 'refusing to serve', tone: 'red', hint: 'the node refused its configured budget: it does not fit the filesystem it was pointed at' },
+  index_limited: { label: 'index limited', tone: 'amber', hint: 'the filesystem has too few inodes for the configured object index, so the node lowered it — serving correctly, just smaller' },
+};
+const CACHE_FAULT_CLASS = {
+  red: 'border-red-900/50 bg-red-950/30 text-red-400',
+  amber: 'border-amber-900/50 bg-amber-950/30 text-amber-400',
+};
+
+// Card twin of HostCard — same frame, same metric-bar language. Every column
+// the old wide table carried survives here: label + node id, region,
+// endpoint, state, weight, capacity/used (a bar, like host ram/cpu sold),
+// hit rate (its own colour tier — see cacheHitRate), errors (a red banner
+// the instant it's non-zero, calm grey at 0), heartbeat age, agent version,
+// and the same actions cluster.
+const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
+  const pct = cachePct(node.used_bytes, node.capacity_bytes);
+  const displayState = node.state === 'ready' && !node.healthy ? 'stale' : node.state;
+  const badgeState = node.healthy ? node.state : (node.state === 'ready' ? 'failed' : node.state);
+  const { hits, misses, tier: hitTier, pct: hitPct } = cacheHitRate(node.metadata?.hit_count, node.metadata?.miss_count);
+  const hitLabel = hitPct === null ? 'no reads yet' : hitTier === 'unproven' ? `${hitPct.toFixed(1)}% · no hits yet` : `${hitPct.toFixed(1)}%`;
+  const errors = Number(node.metadata?.error_count || 0);
+  const objects = Number(node.metadata?.object_count || 0);
+  const evictions = Number(node.metadata?.eviction_count || 0);
+  const fault = CACHE_FAULT[node.fault];
+  const freeInodes = Number(node.metadata?.filesystem_free_inodes || 0);
+  const minFree = Number(node.metadata?.min_free_bytes || 0);
+  // Headroom is what this node can still take before its own floor stops it,
+  // which is the number that matters and is not the same as free space: the
+  // store refuses to spend the last min_free_bytes of the filesystem whatever
+  // its budget says.
+  const available = Number(node.metadata?.filesystem_available_bytes || 0);
+  const headroom = available > 0 ? Math.max(0, available - minFree) : null;
+  return html`
+    <div key=${node.id} class="frame bg-black/[0.02] p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs text-zinc-200 truncate" title=${node.label}>${node.label}</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate" title=${node.id}>${node.id}</div>
+        </div>
+        <${Badge} state=${badgeState}>${displayState}<//>
+      </div>
+      <div class="mt-1 text-[10px] text-zinc-500 truncate" title=${node.endpoint}>
+        ${node.region} · <span class="font-mono">${node.endpoint}</span>
+      </div>
+      ${fault && html`
+        <div class=${`mt-2 flex items-center gap-1 border px-1.5 py-1 text-[10px] ${CACHE_FAULT_CLASS[fault.tone]}`} title=${fault.hint}>
+          <${AlertTriangle} className="w-3 h-3 shrink-0" strokeWidth=${1.5}/>
+          <span class="truncate">${fault.label}</span>
+          ${node.topology_depooled && html`<span class="ml-auto shrink-0 opacity-80">depooled</span>`}
+        </div>`}
+
+      <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span>agent <span class="font-mono text-zinc-300">${node.agent_version || '—'}</span></span>
+        <span>weight <span class="font-mono text-zinc-300">${node.weight}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span>objects <span class="font-mono text-zinc-300 tabular-nums">${objects.toLocaleString()}</span></span>
+        <span>evictions <span class="font-mono text-zinc-300 tabular-nums">${evictions.toLocaleString()}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span title="free bytes minus the floor the node refuses to spend">headroom <span class="font-mono text-zinc-300 tabular-nums">${headroom === null ? '—' : fmtBytes(headroom)}</span></span>
+        <span title=${`the node holds back ${minFree ? fmtBytes(minFree) : 'a floor'} of this filesystem whatever its budget says`}>floor <span class="font-mono text-zinc-300 tabular-nums">${minFree ? fmtBytes(minFree) : '—'}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span title="0 means this filesystem does not account inodes, not that none are left">free inodes <span class="font-mono text-zinc-300 tabular-nums">${freeInodes ? freeInodes.toLocaleString() : '—'}</span></span>
+        <span>index <span class="font-mono text-zinc-300 tabular-nums">${node.metadata?.index_limited_by ? String(node.metadata.index_limited_by) : 'configured'}</span></span>
+      </div>
+
+      <div class="mt-2 space-y-1.5 text-[11px]">
+        <div>
+          <div class="flex justify-between text-zinc-500">
+            <span><${HardDrive} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>used</span>
+            <span class="tabular-nums" title=${`${objects.toLocaleString()} objects · ${evictions.toLocaleString()} evictions`}>
+              ${fmtBytes(Number(node.used_bytes))} / ${fmtBytes(Number(node.capacity_bytes))}${pct === null ? '' : ` · ${pct}%`}
+            </span>
+          </div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-cyan-500" style=${{ width: `${pct ?? 0}%` }}/></div>
+        </div>
+
+        <div>
+          <div class="flex justify-between text-zinc-500">
+            <span><${TrendingUp} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>hit rate</span>
+            <span class=${`tabular-nums font-medium ${CACHE_HIT_TEXT[hitTier]}`} title=${`${hits.toLocaleString()} hits · ${misses.toLocaleString()} misses`}>${hitLabel}</span>
+          </div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class=${`h-full ${CACHE_HIT_BAR[hitTier]}`} style=${{ width: `${hitPct ?? 0}%` }}/></div>
+        </div>
+
+        ${errors > 0
+          ? html`<div class="flex items-center justify-between gap-2 border border-red-900/50 bg-red-950/30 px-1.5 py-1 text-red-400">
+              <span class="flex items-center gap-1"><${AlertTriangle} className="w-3 h-3" strokeWidth=${1.5}/>errors</span>
+              <span class="tabular-nums font-semibold">${errors.toLocaleString()}</span>
+            </div>`
+          : html`<div class="flex justify-between text-zinc-600">
+              <span><${AlertTriangle} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>errors</span>
+              <span class="tabular-nums">0</span>
+            </div>`}
+      </div>
+
+      <div class="mt-3 flex items-center justify-between gap-2">
+        <span class=${`text-[10px] ${node.healthy ? 'text-emerald-500' : 'text-zinc-600'}`} title=${node.last_heartbeat || ''}>
+          ${node.last_heartbeat ? `${ageStr(node.last_heartbeat)} ago` : 'never'}
+        </span>
+        <${CacheNodeActions} node=${node} token=${token} onChanged=${onChanged} onEdit=${onEdit} />
+      </div>
+    </div>`;
+};
+
+// Loading placeholder matching CacheNodeCard's shape, dimension-matched so
+// the grid SETTLES instead of loading-then-jumping (same rule as SkelTable).
+const SkelCacheNodeCard = () => html`
+  <div class="frame bg-black/[0.02] p-3 fade-in">
+    <div class="flex items-start justify-between gap-2">
+      <div class="min-w-0 flex-1"><${SkelLine} w=${120} cls="mb-1" /><${SkelLine} w=${160} cls="opacity-60" /></div>
+      <${SkelBadge} />
+    </div>
+    <div class="mt-3"><${SkelLine} w="100%" cls="opacity-70" /></div>
+    <div class="mt-3 space-y-2">
+      <${SkelLine} w="100%" /><${SkelLine} w="100%" /><${SkelLine} w="100%" />
+    </div>
+    <div class="mt-3 flex items-center justify-between">
+      <${SkelLine} w=${50} cls="opacity-60" /><${SkelBtns} n=${4} />
+    </div>
+  </div>`;
+
+const CacheNodesTab = ({ token, onAdd, hosts }) => {
+  const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
+  const rows = data?.nodes || [];
+  const [editing, setEditing] = useState(null);
+  const [planning, setPlanning] = useState(null);
+  const isPending = (row) => CACHE_PENDING_STATES.has(row.state);
+  const registered = rows.filter((r) => !isPending(r));
+
+  // Ready-but-dark: a node with nothing region-wide serving it yet. Per-host
+  // toggles are the advanced path (HostActions); this banner is the fast one.
+  const readyRegions = [...new Set(registered.filter((n) => n.state === 'ready').map((n) => n.region))];
+  const l2OnRegions = new Set((hosts || []).filter((h) => h.regionalCacheEnabled).map((h) => h.region));
+  const darkRegions = readyRegions.filter((rg) => !l2OnRegions.has(rg));
+
+  const enableRegion = async (rg) => {
+    if (!(await uiConfirm({
+      title: `Enable l2 on all ${rg} hosts?`,
+      body: 'Flips the canary column on every compute host in this region. A host with no reachable cache node just falls through to S3.',
+      confirmLabel: `Enable l2 on all ${rg} hosts`,
+    }))) return;
+    const r = await apiFetch('/v1/admin/hosts/regional-cache', token, {
+      method: 'POST', body: JSON.stringify({ region: rg, enabled: true }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { await uiAlert({ title: 'enable l2 failed', subtitle: rg, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+    reload();
+  };
+
+  return html`
+    <div>
+      <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
+        <div class="text-[11px] text-zinc-500 sm:mr-auto">
+          ${registered.length} registered · immutable CAS only · disposable L2 · S3 remains authoritative
+          <div class="text-[9px] text-zinc-600 mt-0.5">endpoint and capacity are bound when you choose a disk, not typed on the box</div>
+        </div>
+        <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
+        <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add cache node<//>
+      </div>
+      ${darkRegions.map((rg) => html`
+        <div key=${rg} class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-zinc-800 bg-amber-950/20">
+          <span class="text-[11px] text-amber-300/90">cache node ready — l2 is off on all compute hosts <span class="text-zinc-500">(${rg})</span></span>
+          <${Btn} variant="primary" size="sm" onClick=${() => enableRegion(rg)}>enable l2 on all ${rg} hosts<//>
+        </div>`)}
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+          ${Array.from({ length: 6 }, (_, i) => html`<${SkelCacheNodeCard} key=${i} />`)}
+        </div>` :
+        rows.length === 0 ? html`<div class="p-8 text-center text-zinc-500 text-xs">no regional cache nodes. click "add cache node" — the box reports its disks and you pick one here.</div>` : html`
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+          ${rows.map((row) => isPending(row)
+            ? html`<${PendingCacheNodeCard} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`
+            : html`<${CacheNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} />`)}
+        </div>`}
+      ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
+      ${planning && html`<${DiskPickerModal} token=${token} tokenId=${planning.token_id} nodeId=${planning.node_id ?? planning.id} inventory=${planning.inventory} inventorySourceIp=${planning.inventory_source_ip} inventoryReportedAt=${planning.inventory_reported_at} onClose=${() => setPlanning(null)} onPlanned=${() => { setPlanning(null); reload(); }} />`}
     </div>`;
 };
 
@@ -1359,7 +2487,8 @@ const CommandsTab = ({ token }) => {
   const [offset, setOffset]     = useState(0);
   useEffect(() => { setOffset(0); }, [dq, status, limit, stuckOnly]);
   const { data, err, loading } = usePaginated('/internal/admin/commands.json', token,
-    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } }, 5000);
+    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } },
+    dq ? 0 : 5000);
   // 'stuck >2m' quick-filter = the dedicated stuck.json (pending/in_progress
   // host-commands older than 2 min) — what the old standalone 'stuck' tab showed.
   const stuck = useFetch('/internal/admin/stuck.json', token, 15000);
@@ -1375,9 +2504,9 @@ const CommandsTab = ({ token }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)} disabled=${stuckOnly}
                  placeholder="search op · compute · host · error…" class="input disabled:opacity-40" />
         </div>
-        <select value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} class="input disabled:opacity-40" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} className="input disabled:opacity-40" style=${{ width: 'auto' }}>
           ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         <button onClick=${() => setStuckOnly(v => !v)} title="show only host-commands stuck >2m"
           class=${`badge ${stuckOnly ? 'b-err' : 'b-mut'}`} style=${{ height: 'var(--ctl-h)', display: 'inline-flex', alignItems: 'center', padding: '0 .6rem', cursor: 'pointer' }}>
           stuck >2m${stuckRows.length ? ` · ${stuckRows.length}` : ''}
@@ -1386,7 +2515,7 @@ const CommandsTab = ({ token }) => {
       ${e ? html`<div class="p-4 text-red-400 text-xs">${e}</div>` :
         busy ? html`<${SkelTable} heads=${['time', 'op', 'compute', 'host', 'status', 'error']} cols=${[{ w: 80, num: true }, { w: 120, cls: 'font-mono' }, { w: 160, cls: 'font-mono' }, { w: 90, cls: 'font-mono' }, { type: 'badge' }, { w: 200 }]} n=${16} />` :
         rows.length === 0 ? html`<div class=${`p-6 text-center text-xs ${stuckOnly ? 'text-emerald-400/70' : 'text-zinc-500'}`}>${stuckOnly ? 'no stuck commands · every dispatch resolved' : 'no commands match.'}</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>time</th><th>op</th><th>compute</th><th>host</th><th>status</th><th>error</th>
@@ -1417,6 +2546,7 @@ const CommandsTab = ({ token }) => {
             </tr>`)}</tbody>
         </table></div>`}
       ${!stuckOnly && html`<${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false} rows=${data.rows?.length}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
     </div>`;
 };
@@ -1439,14 +2569,15 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)}
                  placeholder="search id · template · ip · org…" class="input" />
         </div>
-        <select value=${state} onChange=${e => setState(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${state} onChange=${e => setState(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         ${onCreate && html`<button onClick=${onCreate} class="btn-primary ml-auto">+ create</button>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false} rows=${data.rows?.length}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
     </div>`;
 };
@@ -1457,12 +2588,16 @@ const AuditView = ({ token }) => {
   const [limit, setLimit] = useState(50);
   const [offset, setOffset] = useState(0);
   useEffect(() => { setOffset(0); }, [dq, limit]);
+  // 30s, not 5s. Each unfiltered poll re-runs the page query over audit_events
+  // (222k rows on prod). At 5s an open tab issued 720 requests an hour; at 30s
+  // it issues 120. A substring search cannot use the current B-tree indexes, so
+  // filtered results load once and never repeat that scan on a timer.
   const { data, err, loading } = usePaginated('/internal/admin/audit.json', token,
-    { limit, offset, q: dq }, 5000);
+    { limit, offset, q: dq }, dq ? 0 : 30000);
   return html`
     <div>
-      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
-        <div class="search-wrap flex-1 max-w-md">
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+        <div class="search-wrap flex-1 max-w-md min-w-0">
           <${Search} />
           <input value=${q} onChange=${e => setQ(e.target.value)}
                  placeholder="search action · resource · org · ip…" class="input" />
@@ -1471,7 +2606,7 @@ const AuditView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && data.rows.length === 0 ? html`<${SkelTable} heads=${['time', 'action', 'resource', 'org', 'ip']} cols=${[{ w: 60, cls: 'font-mono' }, { w: 140 }, { w: 140, cls: 'font-mono' }, { w: 100, cls: 'font-mono' }, { w: 120, cls: 'font-mono' }]} n=${20} />` :
         data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no audit events match.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>time</th><th>action</th><th>resource</th><th>org</th><th>ip</th>
@@ -1486,6 +2621,7 @@ const AuditView = ({ token }) => {
             </tr>`)}</tbody>
         </table></div>`}
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false} rows=${data.rows?.length}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
     </div>`;
 };
@@ -1516,28 +2652,28 @@ const EventsView = ({ token }) => {
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3 text-[12px]">
-        <select value=${kind} onChange=${e => setKind(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${kind} onChange=${e => setKind(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${EVENT_KINDS.map(k => html`<option key=${k} value=${k}>${k || 'all kinds'}</option>`)}
-        </select>
-        <select value=${severity} onChange=${e => setSev(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${severity} onChange=${e => setSev(e.target.value)} className="input" style=${{ width: 'auto' }}>
           <option value="">all severity</option>
           <option value="error">error</option>
           <option value="warn">warn</option>
           <option value="info">info</option>
-        </select>
-        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} className="input" style=${{ width: 'auto' }}>
           <option value=${1}>last 1h</option>
           <option value=${6}>last 6h</option>
           <option value=${24}>last 24h</option>
           <option value=${72}>last 3d</option>
           <option value=${168}>last 7d</option>
-        </select>
+        <//>
         <span class="text-zinc-600">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && rows.length === 0 ? html`<${SkelTable} heads=${['time', 'sev', 'kind', 'host', 'compute', 'message']} cols=${[{ w: 60, cls: 'font-mono' }, { type: 'badge', w: 40 }, { w: 100 }, { w: 150, cls: 'font-mono' }, { w: 150, cls: 'font-mono' }, { w: 300 }]} n=${16} />` :
         rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no events match.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>time</th><th>sev</th><th>kind</th>
@@ -1557,8 +2693,13 @@ const EventsView = ({ token }) => {
 };
 
 const BillingView = ({ token }) => {
-  const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 30000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
+  // 5 min, not 30 s. This is a 24-hour revenue aggregate over billing_events
+  // (999 MB on prod) — it does not meaningfully change inside a 30-second
+  // window, and polling it at that rate from an open tab was recomputing the
+  // whole day's GROUP BY 120 times an hour. The server also caches and
+  // single-flights it now (analyticsCache.ts); this halves the work again.
+  const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
   return html`
@@ -1567,16 +2708,17 @@ const BillingView = ({ token }) => {
       ${rows.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">no billing events recorded yet.</div>`
         : html`
-          <div class="overflow-x-auto">
+          <div class="table-scroll">
           <table class="w-full text-xs data-table">
             <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>usd</th>
+              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>requests</th><th>usd</th>
             </tr></thead>
             <tbody class="divide-y divide-zinc-900">${rows.map((b, i) => html`
               <tr key=${i}>
                 <td class="text-zinc-300 font-mono">${(b.orgId || b.org_id || '').slice(0, 24)}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.cpuSeconds || b.cpu_seconds || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.ramMbSeconds || b.ram_mb_seconds || 0).toLocaleString()}</td>
+                <td class="tabular-nums text-zinc-300">${Number(b.requests || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-emerald-300">$${(Number(b.microsTotal || b.micros_total || 0)/1_000_000).toFixed(6)}</td>
               </tr>`)}</tbody></table></div>`}
     </div>`;
@@ -1591,7 +2733,26 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
       cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
       theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
     });
-    const fit = new FitAddon.FitAddon();
+    // The IMPORTED class, not `FitAddon.FitAddon`.
+    //
+    // This read `new FitAddon.FitAddon()`, which is correct only against the
+    // CDN UMD global — that script assigns `window.FitAddon = {FitAddon: class}`,
+    // and terminal-tab.tsx still consumes it that way through `W.FitAddon`.
+    // Here the identifier resolves to the module-scope `import { FitAddon }`
+    // instead, which IS the class, so `.FitAddon` is undefined and this threw
+    //
+    //   TypeError: FitAddon.FitAddon is not a constructor
+    //
+    // inside useEffect, on every attempt to open a compute unit's terminal from
+    // the admin panel. An effect that throws is not caught by rendering: React
+    // unmounts the tree, and /admin has no error boundary, so the whole page
+    // went to "This page couldn't load" rather than the modal failing.
+    //
+    // The window shim on line ~50 stays — dashboard/page.tsx and
+    // components/tabs/terminal-tab.tsx both read `window.Terminal` /
+    // `window.FitAddon.FitAddon`, and AGENTS.md documents that contract. This
+    // file simply has the real import in scope and should use it.
+    const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(containerRef.current);
     fit.fit();
@@ -1632,10 +2793,10 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
   }, [onClose]);
 
   return html`
-    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-4"
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="w-full max-w-4xl bg-zinc-950 border border-zinc-800 flex flex-col overflow-hidden">
-        <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
+      <div class="w-full max-w-4xl max-h-full bg-zinc-950 border border-zinc-800 flex flex-col overflow-hidden">
+        <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800 shrink-0">
           <div class="flex items-center gap-2 min-w-0">
             <${TerminalIcon} className="w-3.5 h-3.5 text-zinc-200 flex-shrink-0" strokeWidth=${1.5} />
             <div class="min-w-0">
@@ -1647,8 +2808,11 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
             <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
           </button>
         </div>
-        <div class="bg-black p-2"><div ref=${containerRef} style=${{ height: '60vh', minHeight: '420px' }}></div></div>
-        <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex items-center justify-between">
+        <!-- min-h-0 + overflow-hidden so a short viewport takes rows off the
+             terminal rather than pushing the footer (and its close hint) off
+             the bottom of the shell. -->
+        <div class="bg-black p-2 min-h-0 overflow-hidden"><div ref=${containerRef} class="admin-term w-full"></div></div>
+        <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 shrink-0">
           <span>type to interact · <kbd class="px-1 bg-zinc-900 border border-zinc-800">esc</kbd> to close</span>
           <span>${sandbox.cpu}c · ${(sandbox.ramMb/1024).toFixed(1)} gb</span>
         </div>
@@ -1682,7 +2846,7 @@ const RecBanner = ({ rec }) => {
     buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'add capacity now' },
   }[rec.action] || { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: rec.action };
   return html`
-    <div class=${`flex items-center gap-3 border px-4 py-3 ${tone.cls}`}>
+    <div class=${`flex flex-wrap items-center gap-x-3 gap-y-1 border px-4 py-3 ${tone.cls}`}>
       <${tone.Icon} className="w-4 h-4 shrink-0" strokeWidth=${1.5} />
       <div class="text-[11px] uppercase tracking-wider font-medium">${tone.tag}</div>
       <div class="text-xs opacity-80">${rec.reason || ''}</div>
@@ -1704,8 +2868,8 @@ const Sparkline = ({ points }) => {
   }
   const max = Math.max(1, ...hours.map(h => h.n));
   const w = 100 / hours.length;
-  return html`
-    <svg viewBox="0 0 100 30" preserveAspectRatio="none" class="w-full h-16">
+  return html`<div>
+    <svg viewBox="0 0 100 30" preserveAspectRatio="none" className="w-full h-16">
       ${hours.map((h, i) => {
         const bh = max ? (h.n / max) * 28 : 0;
         return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill=${ct.spark} />`;
@@ -1713,13 +2877,14 @@ const Sparkline = ({ points }) => {
     </svg>
     <div class="flex justify-between text-[9px] text-zinc-600 mt-1 px-0.5">
       <span>24h ago</span><span>peak ${max}/h</span><span>now</span>
-    </div>`;
+    </div>
+  </div>`;
 };
 
 // One horizontal RAM bar per host, sorted by % allocated. Color shifts amber
 // → red as we approach saturation so the operator's eye lands on the worst
 // host first.
-const HostBars = ({ hosts }) => {
+const HostBars = ({ hosts, memRefusePct }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no live hosts</div>`;
   return html`
     <div class="space-y-2 p-2">
@@ -1730,11 +2895,25 @@ const HostBars = ({ hosts }) => {
         // host-agent on this box predates the cpu_used_pct field — fall back
         // gracefully (the bar just shows declared, like before).
         const realPct = typeof h.cpuUsedPct === 'number' ? h.cpuUsedPct : null;
+        // Actual host memory pressure, (1 - MemAvailable/MemTotal)*100. Same
+        // NULL-until-rolled contract as CPU, and NULL is shown as n/a: a 0 here
+        // would read as an empty host, which is exactly the misreading the
+        // metric was chosen to avoid.
+        const realMem = typeof h.memUsedPct === 'number' ? h.memUsedPct : null;
         const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
         const ramColor  = ramPct  > 85 ? 'bg-red-500' : ramPct  > 70 ? 'bg-amber-500' : 'bg-emerald-500';
         const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-zinc-400';
         const realColor = realPct == null ? 'bg-zinc-700'
                         : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
+        // Coloured against the LIVE knob the scheduler is enforcing, not a
+        // hardcoded 90 — an operator who retunes overcommit.host_ram_refuse_pct
+        // must not be left reading a bar that turns red at the old line. Red
+        // here means the placement gate is refusing this host right now, which
+        // is the whole reason this column exists.
+        const memRefused = realMem != null && memRefusePct != null && realMem >= memRefusePct;
+        const memColor  = realMem == null ? 'bg-zinc-700'
+                        : memRefused ? 'bg-red-500'
+                        : memRefusePct != null && realMem > memRefusePct - 15 ? 'bg-amber-500' : 'bg-emerald-500';
         return html`
           <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/[0.02]">
             <div class="flex items-center justify-between mb-2 gap-3">
@@ -1748,10 +2927,14 @@ const HostBars = ({ hosts }) => {
                 <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)}</span>
               </div>
             </div>
-            <div class="grid grid-cols-3 gap-3 text-[10px]">
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 sm:gap-3 text-[10px]">
               <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM sold</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM real${memRefused ? html` <span class="text-red-400">· refused</span>` : ''}</span><span class="text-zinc-300 tabular-nums">${realMem == null ? '— · n/a' : `${realMem.toFixed(0)}% · gate ${memRefusePct ?? '—'}%`}</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${memColor}`} style=${{width:`${realMem ?? 0}%`}}/></div>
               </div>
               <div>
                 <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU sold</span><span class="text-zinc-300 tabular-nums">${cpuPct}% · ${h.cpuAllocated}/${h.cpuTotal}</span></div>
@@ -1771,7 +2954,7 @@ const CapacityView = ({ token, overview }) => {
   const { data, err, loading } = useFetch('/internal/admin/capacity.json', token, 5000);
   if (loading && !data) return html`<div class="fade-in space-y-3">
     <${SkelStatRow} n=${6} cols=${6} />
-    <div class="grid gap-2" style=${{ gridTemplateColumns: '1fr 1fr' }}><${SkelChart} height=${200} /><${SkelChart} height=${200} /></div>
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-2"><${SkelChart} height=${200} /><${SkelChart} height=${200} /></div>
     <${SkelTable} heads=${['when', 'org', 'shape', 'region', 'reason']} cols=${[{ w: 90 }, { w: 140, cls: 'font-mono' }, { w: 100 }, { w: 80 }, { w: 200 }]} n=${6} />
   </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
@@ -1780,6 +2963,8 @@ const CapacityView = ({ token, overview }) => {
   // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
   // from `cpu_pct` (declared-vCPU / advertised), this measures actual saturation.
   const realCpu = cc.cpu_used_pct_avg;
+  const realMem = cc.mem_used_pct_avg;
+  const memPeak = cc.mem_used_pct_max;
   // Provisioning-in-flight — the one signal the old standalone dashboard carried
   // that capacity.json doesn't; folded in here from overview.json so nothing is
   // lost when that duplicate tab is removed.
@@ -1790,8 +2975,14 @@ const CapacityView = ({ token, overview }) => {
     <div class="space-y-3">
       <${RecBanner} rec=${recommendation} />
 
-      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
-        <${Stat} label="cluster RAM" value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
+      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-2">
+        <${Stat} label="RAM sold"    value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
+        ${/* The tile that did not exist: RAM was sold-only up here while CPU had
+              both, which is the same asymmetry the placement gate had. Headlines
+              the PEAK, unlike the CPU tile next to it — refusal is per-host, so
+              a fleet average stays calm while one host is already unplaceable,
+              and the peak is the number that predicts the first refusal. */''}
+        <${Stat} label="RAM real"    value=${html`<span class=${pctColor(memPeak)}>${memPeak == null ? '—' : `${Math.round(memPeak)}%`}</span>`} sub=${memPeak == null ? 'host-agent has no mem_used_pct' : `busiest host · avg ${realMem ?? '—'}% · gate ${cc.mem_refuse_pct ?? '—'}%`} />
         <${Stat} label="CPU sold"    value=${html`<span class=${pctColor(cc.cpu_pct)}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
         <${Stat} label="CPU real"    value=${html`<span class=${pctColor(realCpu)}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
@@ -1801,7 +2992,7 @@ const CapacityView = ({ token, overview }) => {
 
       <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
         <${Card} title="hosts — sorted by RAM utilization">
-          <${HostBars} hosts=${hosts} />
+          <${HostBars} hosts=${hosts} memRefusePct=${cc.mem_refuse_pct} />
         <//>
         <${Card} title="compute units created · last 24h">
           <div class="p-3">
@@ -1814,6 +3005,7 @@ const CapacityView = ({ token, overview }) => {
         ${(nc || []).length === 0
           ? html`<div class="p-4 text-[11px] text-zinc-600">no schedule failures — every create has placed cleanly</div>`
           : html`
+            <div class="table-scroll">
             <table class="w-full text-[11px]">
               <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
                 <th class="py-1.5 px-3">when</th><th>org</th><th>requested shape</th><th class="px-3">source IP</th>
@@ -1826,7 +3018,7 @@ const CapacityView = ({ token, overview }) => {
                   <td class="text-zinc-500">${r.ip || ''}</td>
                 </tr>`)}
               </tbody>
-            </table>`}
+            </table></div>`}
       <//>
     </div>`;
 };
@@ -1834,28 +3026,78 @@ const CapacityView = ({ token, overview }) => {
 // ── TOP ORGS — who's driving load right now ──────────────────────────────
 const TopOrgsView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'running', 'created·1h', 'created·24h', 'live RAM']} cols=${[{ w: 220 }, { w: 60, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 100, num: true }]} n=${8} />`;
+  const [sortKey, setSortKey] = useState('running');
+  const [sortDir, setSortDir] = useState('desc');
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'lifecycle', 'created', 'live compute', 'sandbox storage', 'templates']} cols=${[{ w: 220 }, { w: 150 }, { w: 100 }, { w: 130 }, { w: 160 }, { w: 200 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
+
+  const sortOptions = [
+    ['running', 'running'], ['stopped', 'stopped'], ['archived', 'archived'], ['failed', 'failed'],
+    ['created1h', 'created · 1h'], ['created24h', 'created · 24h'],
+    ['ramMbLive', 'live RAM'], ['cpuLive', 'live CPU'], ['logicalDiskGb', 'logical disk'],
+    ['snapshotManifestBytes', 'snapshot manifests'], ['readyTemplates', 'ready templates'],
+    ['readyTemplateSourceBytes', 'template source'], ['inactiveReadyTemplates7d', 'inactive · 7d'],
+    ['inactiveReadyTemplates30d', 'inactive · 30d'], ['neverUsedReadyTemplates', 'never used'],
+    ['safeInactiveReadyTemplates7d', 'safe inactive · 7d'],
+    ['safeInactiveReadyTemplateSourceBytes', 'safe inactive source'],
+  ];
+  const n = (o, k) => Number(o?.[k] ?? 0);
+  const rows = [...data].sort((a, b) => {
+    const d = n(a, sortKey) - n(b, sortKey);
+    return (sortDir === 'asc' ? d : -d) || String(a.orgName || a.orgSlug || a.orgId).localeCompare(String(b.orgName || b.orgSlug || b.orgId));
+  });
+  const totals = data.reduce((a, o) => ({
+    running: a.running + n(o, 'running'), ram: a.ram + n(o, 'ramMbLive'), cpu: a.cpu + n(o, 'cpuLive'),
+    disk: a.disk + n(o, 'logicalDiskGb'), templates: a.templates + n(o, 'readyTemplates'),
+    templateBytes: a.templateBytes + n(o, 'readyTemplateSourceBytes'), safe: a.safe + n(o, 'safeInactiveReadyTemplates7d'),
+    safeBytes: a.safeBytes + n(o, 'safeInactiveReadyTemplateSourceBytes'),
+  }), { running: 0, ram: 0, cpu: 0, disk: 0, templates: 0, templateBytes: 0, safe: 0, safeBytes: 0 });
   return html`
-    <div class="overflow-x-auto">
-    <table class="w-full text-xs data-table">
-      <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-        <th>org</th><th>running</th><th>created · 1h</th><th>created · 24h</th><th>live RAM</th>
-      </tr></thead>
-      <tbody class="divide-y divide-zinc-900">${data.map(o => html`
-        <tr key=${o.orgId}>
-          <td class="text-zinc-300">
-            <div class="truncate max-w-[260px]">${o.orgName || o.orgSlug || html`<span class="text-zinc-600">(no name)</span>`}</div>
-            <div class="font-mono text-[10px] text-zinc-600 truncate max-w-[260px]" title=${o.orgId}>${o.orgId}</div>
-          </td>
-          <td class="tabular-nums">${o.running}</td>
-          <td class="tabular-nums">${o.created_1h ?? o.created1h ?? 0}</td>
-          <td class="tabular-nums">${o.created_24h ?? o.created24h ?? 0}</td>
-          <td class="tabular-nums">${fmtBytesMB(Number(o.ramMbLive))}</td>
-        </tr>`)}
-      </tbody>
-    </table></div>`;
+    <div class="space-y-2">
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+        <${Stat} label="live compute" value=${`${totals.running} running`} sub=${`${totals.cpu} vCPU · ${fmtBytesMB(totals.ram)} RAM`} />
+        <${Stat} label="sandbox allocation" value=${`${totals.disk} GiB`} sub="logical disk · not physical usage" />
+        <${Stat} label="ready templates" value=${totals.templates} sub=${`${fmtBytes(totals.templateBytes)} source bytes`} />
+        <${Stat} label="safe inactive · 7d" value=${totals.safe} sub=${`${fmtBytes(totals.safeBytes)} source · zero live refs`} />
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 border border-amber-900/30 bg-amber-950/10 px-3 py-2 text-[10px] text-amber-300/80">
+        <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
+        <div class="flex items-center gap-1 shrink-0">
+          <span class="text-zinc-600">sort</span>
+          <${PlatinumSelect} className="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
+            ${sortOptions.map(([key, label]) => html`<option key=${key} value=${key}>${label}</option>`)}
+          <//>
+          <button class="border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200" onClick=${() => setSortDir(d => d === 'desc' ? 'asc' : 'desc')} title="toggle sort direction">${sortDir === 'desc' ? '↓' : '↑'}</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+      <table class="w-full text-[11px] data-table">
+        <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+          <th>org</th><th>lifecycle</th><th>created</th><th>live compute</th><th>sandbox storage</th><th>ready templates</th>
+        </tr></thead>
+        <tbody class="divide-y divide-zinc-900">${rows.map(o => html`
+          <tr key=${o.orgId}>
+            <td class="text-zinc-300">
+              <div class="truncate max-w-[240px]">${o.orgName || o.orgSlug || html`<span class="text-zinc-600">(no name)</span>`}</div>
+              <div class="font-mono text-[9px] text-zinc-600 truncate max-w-[240px]" title=${o.orgId}>${o.orgId}</div>
+            </td>
+            <td class="tabular-nums whitespace-nowrap">
+              <div><span class="text-emerald-400">${n(o, 'running')} run</span> · ${n(o, 'stopped')} stop</div>
+              <div class="text-zinc-600">${n(o, 'archived')} arch · <span class=${n(o, 'failed') ? 'text-red-400' : ''}>${n(o, 'failed')} fail</span></div>
+            </td>
+            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'created1h')} · 1h</div><div class="text-zinc-600">${n(o, 'created24h')} · 24h</div></td>
+            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'cpuLive')} vCPU</div><div class="text-zinc-600">${fmtBytesMB(n(o, 'ramMbLive'))} RAM</div></td>
+            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'logicalDiskGb')} GiB <span class="text-zinc-700">logical</span></div><div class="text-zinc-600">${fmtBytes(n(o, 'snapshotManifestBytes'))} snap manifests</div></td>
+            <td class="tabular-nums whitespace-nowrap">
+              <div>${n(o, 'readyTemplates')} · ${fmtBytes(n(o, 'readyTemplateSourceBytes'))} <span class="text-zinc-700">source</span></div>
+              <div class="text-zinc-600">inactive ${n(o, 'inactiveReadyTemplates7d')}/7d · ${n(o, 'inactiveReadyTemplates30d')}/30d · ${n(o, 'neverUsedReadyTemplates')} never</div>
+              <div class=${n(o, 'safeInactiveReadyTemplates7d') ? 'text-amber-400' : 'text-zinc-700'}>safe ${n(o, 'safeInactiveReadyTemplates7d')} · ${fmtBytes(n(o, 'safeInactiveReadyTemplateSourceBytes'))} source</div>
+            </td>
+          </tr>`)}
+        </tbody>
+      </table></div>
+    </div>`;
 };
 
 // ── ORGS — feature flags (currently just gpu_enabled) ───────────────────
@@ -1873,6 +3115,35 @@ const OrgsView = ({ token }) => {
       reload?.();
     } catch (e) {
       await uiAlert({ title: 'Toggle failed', subtitle: org.id, body: e.message, tone: 'danger' });
+    } finally {
+      setBusyOrgId(null);
+    }
+  };
+
+  // Suspend / unsuspend. Suspending collects a reason + window (and an optional
+  // cleanup grace) in one dialog; lifting is a single confirm, because it is the
+  // safe direction and an operator undoing a mistake shouldn't have to fill in a
+  // form to do it.
+  const setSuspended = async (org, suspend) => {
+    let body = null;
+    if (suspend) {
+      body = await uiSuspend({ label: org.name || org.id });
+      if (!body) return;
+    } else if (!(await uiConfirm({
+      title: 'Lift suspension?',
+      subtitle: org.name || org.id,
+      body: 'The org can create sandboxes and make changes again immediately.',
+    }))) return;
+    setBusyOrgId(org.id + ':suspend');
+    try {
+      const r = await apiFetch('/internal/admin/orgs/' + org.id + '/' + (suspend ? 'suspend' : 'unsuspend'), token, {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200));
+      reload?.();
+    } catch (e) {
+      await uiAlert({ title: suspend ? 'Suspend failed' : 'Unsuspend failed', subtitle: org.id, body: e.message, tone: 'danger' });
     } finally {
       setBusyOrgId(null);
     }
@@ -1936,18 +3207,18 @@ const OrgsView = ({ token }) => {
       setBusyOrgId(null);
     }
   };
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'billable', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'billable', 'access', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
-    <div class="overflow-x-auto">
+    <div class="table-scroll">
     <table class="w-full text-xs data-table">
       <!-- the last two columns are the internal/billable toggle and a purge
            button; they were labelled "revenue" and "storage", which described
            neither what they show nor what clicking them does. -->
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>purge</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>access</th><th>purge</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -1972,6 +3243,17 @@ const OrgsView = ({ token }) => {
               onClick=${() => toggle(o, 'internal', !o.internal)}
               title="internal orgs are excluded from finance revenue and shown as internal spend"
             >${busyOrgId === o.id + ':internal' ? '…' : (o.internal ? 'internal · make billable' : 'billable · make internal')}</button>
+          </td>
+          <td>
+            <button
+              class=${'badge ' + (o.suspended ? 'b-err' : 'b-mut')}
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':suspend' ? 0.5 : 1 }}
+              disabled=${busyOrgId === o.id + ':suspend'}
+              onClick=${() => setSuspended(o, !o.suspended)}
+              title=${o.suspended
+                ? `suspended: ${o.suspensionReason || '—'} · lifts ${o.suspensionExpiresAt ? new Date(o.suspensionExpiresAt).toLocaleString() : '—'}`
+                : 'freeze this org: no new sandboxes and no changes, reversibly. data and running sandboxes are kept'}
+            >${busyOrgId === o.id + ':suspend' ? '…' : (o.suspended ? 'suspended · lift' : 'active · suspend')}</button>
           </td>
           <td>
             <button
@@ -2003,6 +3285,389 @@ const CAP_FIELDS = [
   ['inflight', 'in-flight'], ['templates', 'templates'],
   ['maxCpu', 'max vCPU'], ['maxRamMb', 'max RAM·MB'], ['maxDiskGb', 'max disk·GB'],
 ];
+
+const SHARED_VOLUME_LIMIT_FIELDS = [
+  ['sharedVolumeMaxCount', 'volumes'], ['sharedVolumeMaxTotalGiB', 'aggregate GiB'],
+  ['sharedVolumeMaxSizeGiB', 'max GiB / volume'], ['sharedVolumeMaxSnapshotsPerVolume', 'snapshots / volume'],
+  ['sharedVolumeMaxMountedPerSandbox', 'mounted / sandbox'], ['sharedVolumeMaxRwAttachments', 'RW attachments'],
+  ['sharedVolumeCreatePerMinute', 'creates / minute'], ['sharedVolumeCreatePerHour', 'creates / hour'],
+  ['sharedVolumeSnapshotPerTenMinutes', 'snapshots / 10 min'], ['sharedVolumeSnapshotPerDay', 'snapshots / day'],
+];
+const SHARED_VOLUME_MASTER_SWITCHES = [
+  ['flags.shared_volume_creation_enabled', 'allow volume creation'], ['flags.shared_volume_rw_mounts_enabled', 'allow read-write mounts'],
+  ['flags.shared_volume_snapshots_enabled', 'allow snapshots'], ['flags.shared_volume_emergency_write_lock', 'emergency write lock'],
+];
+const SHARED_VOLUME_CLIENT_MAX = {
+  sharedVolumeMaxCount: 1000, sharedVolumeMaxTotalGiB: 65536, sharedVolumeMaxSizeGiB: 8192,
+  sharedVolumeMaxSnapshotsPerVolume: 100, sharedVolumeMaxMountedPerSandbox: 32,
+  sharedVolumeMaxRwAttachments: 1, sharedVolumeCreatePerMinute: 1000,
+  sharedVolumeCreatePerHour: 10000, sharedVolumeSnapshotPerTenMinutes: 1000,
+  sharedVolumeSnapshotPerDay: 10000,
+};
+
+
+// ── Local Volume limits ──────────────────────────────────────────────────────
+// A Local Volume is a sparse file on ONE host's data disk, so these caps are
+// scheduling authority over physical capacity rather than a billing dial. The
+// panel therefore shows live usage against every cap and warns when a lowered
+// limit has left an organization above it (existing data is never deleted; new
+// allocation simply stops).
+const LOCAL_VOLUME_LIMIT_FIELDS = [
+  ['localVolumeMaxCount', 'volumes'], ['localVolumeMaxTotalGiB', 'aggregate GiB'],
+  ['localVolumeMaxSizeGiB', 'max GiB per volume'], ['localVolumeMaxSnapshotsPerVolume', 'snapshots per volume'],
+  ['localVolumeMaxMountedPerSandbox', 'mounted per sandbox'], ['localVolumeCreatePerMinute', 'creates / minute'],
+  ['localVolumeCreatePerHour', 'creates / hour'], ['localVolumeSnapshotPerTenMinutes', 'snapshots / 10 min'],
+  ['localVolumeSnapshotPerDay', 'snapshots / day'],
+];
+const LOCAL_VOLUME_MASTER_SWITCHES = [
+  ['flags.local_volumes_enabled', 'local volumes enabled'],
+  ['flags.local_volume_creation_enabled', 'allow volume creation'],
+];
+const LOCAL_VOLUME_HOST_FLOORS = [
+  ['limits.local_volume_host_min_free_gib', 'host min free GiB', 0, 16384],
+  ['limits.local_volume_host_min_free_pct', 'host min free %', 0, 90],
+];
+// Mirror of LOCAL_VOLUME_TIER_DEFAULTS in apps/api/src/config.ts. The tiers
+// config in the database carries no localVolume* fields until someone edits
+// one, so rendering `tier[field] ?? 0` showed every tier as fully disabled
+// while the backend was really applying these. Zero here has to mean "the
+// operator set zero", never "nobody has written this yet".
+const LOCAL_VOLUME_TIER_FALLBACK = {
+  free:       { localVolumeMaxCount: 0,  localVolumeMaxTotalGiB: 0,    localVolumeMaxSizeGiB: 0,   localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 0, localVolumeCreatePerMinute: 0, localVolumeCreatePerHour: 0,  localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,  localVolumeAllowCreate: false },
+  t1:         { localVolumeMaxCount: 1,  localVolumeMaxTotalGiB: 5,    localVolumeMaxSizeGiB: 5,   localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 1, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 3,  localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,  localVolumeAllowCreate: true },
+  t2:         { localVolumeMaxCount: 2,  localVolumeMaxTotalGiB: 20,   localVolumeMaxSizeGiB: 10,  localVolumeMaxSnapshotsPerVolume: 1, localVolumeMaxMountedPerSandbox: 2, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 5,  localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 2,  localVolumeAllowCreate: true },
+  pro:        { localVolumeMaxCount: 2,  localVolumeMaxTotalGiB: 20,   localVolumeMaxSizeGiB: 10,  localVolumeMaxSnapshotsPerVolume: 1, localVolumeMaxMountedPerSandbox: 2, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 5,  localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 2,  localVolumeAllowCreate: true },
+  t3:         { localVolumeMaxCount: 5,  localVolumeMaxTotalGiB: 100,  localVolumeMaxSizeGiB: 25,  localVolumeMaxSnapshotsPerVolume: 2, localVolumeMaxMountedPerSandbox: 4, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10, localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,  localVolumeAllowCreate: true },
+  t4:         { localVolumeMaxCount: 10, localVolumeMaxTotalGiB: 250,  localVolumeMaxSizeGiB: 50,  localVolumeMaxSnapshotsPerVolume: 3, localVolumeMaxMountedPerSandbox: 6, localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10, localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,  localVolumeAllowCreate: true },
+  enterprise: { localVolumeMaxCount: 20, localVolumeMaxTotalGiB: 1000, localVolumeMaxSizeGiB: 100, localVolumeMaxSnapshotsPerVolume: 5, localVolumeMaxMountedPerSandbox: 8, localVolumeCreatePerMinute: 2, localVolumeCreatePerHour: 20, localVolumeSnapshotPerTenMinutes: 2, localVolumeSnapshotPerDay: 10, localVolumeAllowCreate: true },
+};
+// What the backend will apply for this tier+field right now, and whether that
+// value is configured or inherited — the table marks inherited values so an
+// operator can tell "explicitly 0" from "never set".
+const localTierValue = (name, tier, field) => {
+  const configured = tier?.[field];
+  if (typeof configured === 'number') return { value: configured, inherited: false };
+  const fb = LOCAL_VOLUME_TIER_FALLBACK[name] ?? LOCAL_VOLUME_TIER_FALLBACK.free;
+  return { value: Number(fb[field] ?? 0), inherited: true };
+};
+const localTierAllowsCreate = (name, tier) => {
+  if (typeof tier?.localVolumeAllowCreate === 'boolean') return tier.localVolumeAllowCreate;
+  return (LOCAL_VOLUME_TIER_FALLBACK[name] ?? LOCAL_VOLUME_TIER_FALLBACK.free).localVolumeAllowCreate;
+};
+
+const LOCAL_VOLUME_CLIENT_MAX = {
+  localVolumeMaxCount: 100, localVolumeMaxTotalGiB: 1024, localVolumeMaxSizeGiB: 500,
+  localVolumeMaxSnapshotsPerVolume: 20, localVolumeMaxMountedPerSandbox: 16,
+  localVolumeCreatePerMinute: 10, localVolumeCreatePerHour: 100,
+  localVolumeSnapshotPerTenMinutes: 10, localVolumeSnapshotPerDay: 100,
+};
+
+const LocalVolumeLimitsView = ({ token }) => {
+  const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
+  const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
+  const { data: hostCap } = useFetch('/internal/admin/local-volume-host-capacity.json', token, 15000);
+  const [tiers, setTiers] = useState(null);
+  const [overrides, setOverrides] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [orgQuery, setOrgQuery] = useState('');
+  const [selectedOrg, setSelectedOrg] = useState('');
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+  const [masterValues, setMasterValues] = useState(null);
+  const [floors, setFloors] = useState(null);
+  const { data: effectiveData, err: effectiveErr, reload: reloadEffective } =
+    useFetch(selectedOrg ? '/internal/admin/local-volume-limits.json?org_id=' + encodeURIComponent(selectedOrg) : null, token, 0);
+  const effective = effectiveData?.effective || null;
+  const usage = effectiveData?.usage || null;
+  const granted = effectiveData?.granted === true;
+
+  useEffect(() => {
+    if (!cfgData) return;
+    const cfg = cfgData.config || [];
+    if (tiers === null) setTiers(cfg.find((item) => item.key === 'limits.tiers')?.value || {});
+    if (overrides === null) setOverrides(cfg.find((item) => item.key === 'limits.org_overrides')?.value || {});
+    if (masterValues === null) setMasterValues(Object.fromEntries(LOCAL_VOLUME_MASTER_SWITCHES.map(([key]) => [key, cfg.find((item) => item.key === key)?.value === true])));
+    if (floors === null) setFloors(Object.fromEntries(LOCAL_VOLUME_HOST_FLOORS.map(([key]) => [key, Number(cfg.find((item) => item.key === key)?.value ?? 0)])));
+  }, [cfgData, tiers, overrides, masterValues, floors]);
+
+  const putKey = async (key, value, label) => {
+    setBusy(key); setMsg(null);
+    try {
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(key), token, { method: 'PUT', body: JSON.stringify({ value }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
+  const patchOverride = async (set, unset, label) => {
+    setBusy('orgOverride'); setMsg(null);
+    try {
+      const j = await patchOrgOverride(apiFetch, token, selectedOrg, { set, unset });
+      setOverrides((current) => { const next = { ...current }; if (j.entry) next[selectedOrg] = j.entry; else delete next[selectedOrg]; return next; });
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      await reloadEffective();
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
+  const validateDraft = () => {
+    for (const [field, label] of LOCAL_VOLUME_LIMIT_FIELDS) {
+      const value = draft?.[field];
+      if (!Number.isSafeInteger(value) || value < 0) return `${label} must be a finite non-negative integer`;
+      if (value > LOCAL_VOLUME_CLIENT_MAX[field]) return `${label} exceeds the hard safety maximum ${LOCAL_VOLUME_CLIENT_MAX[field]}`;
+    }
+    if (draft.localVolumeMaxSizeGiB > draft.localVolumeMaxTotalGiB) return 'max GiB per volume cannot exceed aggregate GiB';
+    if (draft.localVolumeCreatePerMinute > draft.localVolumeCreatePerHour) return 'creates per minute cannot exceed creates per hour';
+    if (draft.localVolumeSnapshotPerTenMinutes > draft.localVolumeSnapshotPerDay) return 'snapshots per 10 minutes cannot exceed snapshots per day';
+    return null;
+  };
+  // Merge, never replace: limits.tiers and limits.org_overrides carry unrelated
+  // Shared Volume and sandbox fields that this panel must not clobber.
+  const saveTier = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const previous = tiers[editing] || {};
+    const increased = LOCAL_VOLUME_LIMIT_FIELDS.some(([field]) => Number(draft[field] || 0) > Number(previous[field] || 0))
+      || (draft.localVolumeAllowCreate && !previous.localVolumeAllowCreate);
+    if (increased && !(await uiConfirm({ title: 'Increase Local Volume limits?', subtitle: editing, body: 'This hands every organization on this tier more capacity on physical hosts. The backend applies it immediately.', confirmLabel: 'Increase limits', tone: 'warn' }))) return;
+    const next = { ...tiers, [editing]: { ...previous, ...draft } };
+    if (await putKey('limits.tiers', next, `${editing} Local Volume limits`)) { setTiers(next); setEditing(null); await reloadEffective(); }
+  };
+  const saveOverride = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const set = { ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, draft[field]])), localVolumeAllowCreate: draft.localVolumeAllowCreate === true };
+    if (await patchOverride(set, [], 'organization override')) setEditing(null);
+  };
+  const resetOverride = async () => {
+    await patchOverride({}, [...LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => field), 'localVolumeAllowCreate'], 'Local Volume override reset');
+  };
+  const setGrant = async (value) => {
+    if (value && !(await uiConfirm({ title: 'Grant Local Volumes?', subtitle: selectedOrg, body: 'This organization will be able to reserve capacity on physical hosts, within its tier limits.', confirmLabel: 'Grant', tone: 'warn' }))) return;
+    await patchOverride({ localVolumes: value }, [], value ? 'Local Volume grant' : 'Local Volume revocation');
+  };
+
+  if ((loading && !cfgData) || tiers === null || overrides === null || masterValues === null || floors === null) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  const orgs = (orgsData || []).filter((org) => !orgQuery || `${org.name || ''} ${org.id}`.toLowerCase().includes(orgQuery.toLowerCase())).slice(0, 30);
+
+  return html`<div class="space-y-6">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+    <div class="rounded border border-zinc-800 bg-zinc-950/40 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">Local Volumes</div>
+      <div class="text-[10px] text-zinc-600 mb-3">Sparse files on one host's data disk. <b class="text-zinc-400">Zero disables creation</b> — it never means unlimited. Turning the master switch on grants nobody anything until an organization is granted below.</div>
+      <div class="grid sm:grid-cols-2 gap-2">${LOCAL_VOLUME_MASTER_SWITCHES.map(([key, label]) => { const enabled = masterValues[key] === true; return html`
+        <button key=${key} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-amber-800 bg-amber-950/20' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === key}
+          onClick=${async () => { if (!enabled && !(await uiConfirm({ title: `Enable ${label}?`, body: 'This changes backend admission immediately and is audit logged.', confirmLabel: 'Enable', tone: 'warn' }))) return; if (await putKey(key, !enabled, label)) setMasterValues((values) => ({ ...values, [key]: !enabled })); }}>
+          <div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-amber-400' : 'text-zinc-600')}>${busy === key ? 'saving…' : (enabled ? 'enabled' : 'disabled')}</div>
+        </button>`; })}</div>
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mt-4 mb-1">host headroom</div>
+      <div class="text-[10px] text-zinc-600 mb-2">Free space that must remain on a host data disk after a reservation. The stricter of the two wins. Missing or stale host telemetry refuses admission outright.</div>
+      <div class="grid sm:grid-cols-2 gap-2">${LOCAL_VOLUME_HOST_FLOORS.map(([key, label, min, max]) => html`
+        <div key=${key} class="border border-zinc-800 rounded px-3 py-2">
+          <div class="text-[9px] uppercase text-zinc-600 mb-1">${label}</div>
+          <div class="flex gap-2">
+            <${Input} type="number" min=${String(min)} max=${String(max)} step="1" value=${floors[key]} onInput=${(e) => setFloors((v) => ({ ...v, [key]: Number(e.target.value) }))} />
+            <button class="btn-secondary" disabled=${busy === key} onClick=${async () => {
+              const value = Number(floors[key]);
+              if (!Number.isSafeInteger(value) || value < min || value > max) { setMsg({ ok: false, text: `${label} must be between ${min} and ${max}` }); return; }
+              await putKey(key, value, label);
+            }}>save</button>
+          </div>
+        </div>`)}</div>
+    </div>
+
+    <div class="table-scroll rounded border border-zinc-800"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+      <th>tier</th><th>creation</th>${LOCAL_VOLUME_LIMIT_FIELDS.map(([, label]) => html`<th key=${label}>${label}</th>`)}<th></th>
+    </tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(tiers).map(([name, tier]) => html`<tr key=${name}>
+      <td class="font-mono text-zinc-200">${name}</td>
+      <td><span class=${'badge ' + (localTierAllowsCreate(name, tier) && localTierValue(name, tier, 'localVolumeMaxCount').value > 0 ? 'b-run' : 'b-mut')}>${localTierAllowsCreate(name, tier) && localTierValue(name, tier, 'localVolumeMaxCount').value > 0 ? 'allowed' : 'disabled'}</span></td>
+      ${LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => { const v = localTierValue(name, tier, field); return html`<td key=${field} class=${'tabular-nums ' + (v.inherited ? 'text-zinc-600' : 'text-zinc-300')} title=${v.inherited ? 'inherited from the built-in tier default' : 'set in limits.tiers'}>${v.value}${v.inherited ? '*' : ''}</td>`; })}
+      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, localTierValue(name, tier, field).value])), localVolumeAllowCreate: localTierAllowsCreate(name, tier) }); }}>edit limits</button></td>
+    </tr>`)}</tbody></table></div>
+    <div class="text-[10px] text-zinc-600 px-1">* inherited from the built-in tier default — not yet written to <span class="font-mono">limits.tiers</span>. Editing a tier persists every field shown.</div>
+
+    <div class="rounded border border-zinc-800 p-3 space-y-3">
+      <div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization grant &amp; override</div><div class="text-[10px] text-zinc-600">Local Volumes are opt-in per organization. Revoking a grant stops new creates and attachments; listing, detaching, snapshot restore and deletion stay available so no data is stranded.</div></div>
+      <${Input} value=${orgQuery} placeholder="search organization…" onInput=${(e) => setOrgQuery(e.target.value)} />
+      <${Select} value=${selectedOrg} onChange=${(e) => setSelectedOrg(e.target.value)}><option value="">select organization…</option>${orgs.map((org) => html`<option key=${org.id} value=${org.id}>${org.name || org.id} · ${org.id}</option>`)}<//>
+      ${selectedOrg && html`<div class="rounded bg-zinc-950 border border-zinc-900 p-3">
+        ${effectiveErr && html`<div class="text-red-400 text-xs mb-2">${effectiveErr}</div>`}
+        <div class="flex gap-2 items-center mb-3 flex-wrap">
+          <span class="font-mono text-xs text-zinc-300">${selectedOrg}</span>
+          <span class="badge b-mut">${effective?.tier || 'loading'}</span>
+          <span class=${'badge ' + (granted ? 'b-run' : 'b-mut')}>${granted ? 'granted' : 'not granted'}</span>
+          <button class="btn-secondary ml-auto" disabled=${busy} onClick=${() => setGrant(!granted)}>${granted ? 'revoke local volumes' : 'grant local volumes'}</button>
+          <button class="btn-secondary" onClick=${() => { setDraft({ ...Object.fromEntries(LOCAL_VOLUME_LIMIT_FIELDS.map(([field]) => [field, effective?.[field] ?? 0])), localVolumeAllowCreate: effective?.localVolumeAllowCreate === true }); setEditing('__org__'); }}>edit override</button>
+          <button class="btn-secondary" disabled=${!overrides[selectedOrg]} onClick=${resetOverride}>reset to tier defaults</button>
+        </div>
+        ${usage?.over_limit && html`<div class="text-[11px] px-3 py-2 rounded border border-amber-900 bg-amber-950/30 text-amber-300 mb-3">This organization is already above a configured cap (${usage.count} volumes / ${usage.declared_gb} GiB declared). Existing data is untouched; new allocation is blocked until usage falls below the limit or the limit is raised.</div>`}
+        <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-2 mb-3">
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">volumes used</div><div class="text-sm tabular-nums text-zinc-200">${usage?.count ?? '—'} / ${effective?.localVolumeMaxCount ?? '—'}</div></div>
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">declared GiB</div><div class="text-sm tabular-nums text-zinc-200">${usage?.declared_gb ?? '—'} / ${effective?.localVolumeMaxTotalGiB ?? '—'}</div></div>
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">remaining volumes</div><div class="text-sm tabular-nums text-zinc-200">${usage?.remaining_count ?? '—'}</div></div>
+          <div class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">remaining GiB</div><div class="text-sm tabular-nums text-zinc-200">${usage?.remaining_gb ?? '—'}</div></div>
+        </div>
+        <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">${LOCAL_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<div key=${field} class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">${label}</div><div class="text-sm tabular-nums text-zinc-200">${effective?.[field] ?? '—'}</div></div>`)}</div>
+      </div>`}
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">host capacity</div>
+      <div class="text-[10px] text-zinc-600 mb-2">Observed free space against what Local Volumes have declared on each host. A host with stale telemetry is refused, not guessed at.</div>
+      <div class="table-scroll rounded border border-zinc-900"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+        <th>host</th><th>state</th><th>free GiB</th><th>total GiB</th><th>declared</th><th>snapshots</th><th>reserved</th><th>telemetry</th>
+      </tr></thead><tbody class="divide-y divide-zinc-900">${(hostCap?.hosts || []).map((h) => { const stale = h.telemetry_age_s === null || Number(h.telemetry_age_s) > 120; return html`<tr key=${h.id}>
+        <td class="font-mono text-zinc-300">${h.id}</td><td class="text-zinc-400">${h.state}</td>
+        <td class="tabular-nums text-zinc-200">${h.data_disk_free_gb ?? '—'}</td>
+        <td class="tabular-nums text-zinc-400">${h.data_disk_total_gb ?? '—'}</td>
+        <td class="tabular-nums text-zinc-400">${h.volume_gb}</td>
+        <td class="tabular-nums text-zinc-400">${h.snapshot_gb}</td>
+        <td class="tabular-nums text-zinc-400">${h.reserved_gb}</td>
+        <td><span class=${'badge ' + (stale ? 'b-err' : 'b-run')}>${stale ? 'stale — refused' : `${h.telemetry_age_s}s`}</span></td>
+      </tr>`; })}</tbody></table></div>
+    </div>
+
+    ${editing && html`<${Modal} title=${editing === '__org__' ? 'Organization Local Volume override' : `${editing} · Local Volume limits`} onClose=${() => setEditing(null)} wide>
+      <div class="text-[10px] text-zinc-500 mb-3">Zero disables the operation. Values above the hard safety ceiling are rejected by the backend as well as here.</div>
+      <div class="grid sm:grid-cols-2 gap-x-4">${LOCAL_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${`${label} · max ${LOCAL_VOLUME_CLIENT_MAX[field]}`}><${Input} type="number" min="0" step="1" value=${draft?.[field] ?? ''} onInput=${(e) => setDraft((v) => ({ ...v, [field]: Number(e.target.value) }))} /><//>`)}</div>
+      <label class="flex items-center gap-2 text-xs text-zinc-300 mb-4"><input type="checkbox" checked=${draft?.localVolumeAllowCreate === true} onChange=${(e) => setDraft((v) => ({ ...v, localVolumeAllowCreate: e.target.checked }))} /> tier permits Local Volume creation</label>
+      <div class="text-[10px] text-amber-500 mb-3">Creation also requires the global switch and an explicit per-organization grant.</div>
+      <div class="flex justify-end gap-2"><button class="btn-secondary" onClick=${() => setEditing(null)}>cancel</button><button class="btn-primary" disabled=${busy} onClick=${editing === '__org__' ? saveOverride : saveTier}>save limits</button></div><//>`}
+  </div>`;
+};
+
+const SharedVolumeLimitsView = ({ token }) => {
+  const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
+  const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
+  const [tiers, setTiers] = useState(null);
+  const [overrides, setOverrides] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [orgQuery, setOrgQuery] = useState('');
+  const [selectedOrg, setSelectedOrg] = useState('');
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+  const [masterValues, setMasterValues] = useState(null);
+  const { data: effectiveData, err: effectiveErr, reload: reloadEffective } = useFetch(selectedOrg ? '/internal/admin/shared-volume-limits.json?org_id=' + encodeURIComponent(selectedOrg) : null, token, 0);
+  const effective = effectiveData?.effective || null;
+  const tiersConfig = (cfgData?.config || []).find((item) => item.key === 'limits.tiers');
+  // `value` can be a legacy persisted map with no sharedVolume* fields. The
+  // backend resolves those holes from this code default; use the same fallback
+  // payload so the operator never sees a misleading zero before granting.
+  const tierDefaults = tiersConfig?.default || {};
+  const tierValue = (name, tier, field) => resolvedTierNumber(name, tier, tierDefaults, field);
+  const tierAllowsRw = (name, tier) => resolvedTierBoolean(name, tier, tierDefaults, 'sharedVolumeAllowRwMount');
+
+  useEffect(() => {
+    if (!cfgData) return;
+    if (tiers === null) setTiers((cfgData.config || []).find((item) => item.key === 'limits.tiers')?.value || {});
+    if (overrides === null) setOverrides((cfgData.config || []).find((item) => item.key === 'limits.org_overrides')?.value || {});
+    if (masterValues === null) setMasterValues(Object.fromEntries(SHARED_VOLUME_MASTER_SWITCHES.map(([key]) => [key, (cfgData.config || []).find((item) => item.key === key)?.value === true])));
+  }, [cfgData, tiers, overrides, masterValues]);
+
+  const putKey = async (key, value, label) => {
+    setBusy(key); setMsg(null);
+    try {
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(key), token, { method: 'PUT', body: JSON.stringify({ value }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
+  const patchOverride = async (set, unset, label) => {
+    setBusy('orgOverride'); setMsg(null);
+    try {
+      const j = await patchOrgOverride(apiFetch, token, selectedOrg, { set, unset });
+      setOverrides((current) => { const next = { ...current }; if (j.entry) next[selectedOrg] = j.entry; else delete next[selectedOrg]; return next; });
+      setMsg({ ok: true, text: `${label} saved · effective without redeploy` });
+      await reloadEffective();
+      return true;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return false; }
+    finally { setBusy(''); }
+  };
+  const validateDraft = () => {
+    for (const [field, label] of SHARED_VOLUME_LIMIT_FIELDS) {
+      const value = draft?.[field];
+      if (!Number.isSafeInteger(value) || value < 0) return `${label} must be a finite non-negative integer`;
+      if (value > SHARED_VOLUME_CLIENT_MAX[field]) return `${label} exceeds the hard safety maximum ${SHARED_VOLUME_CLIENT_MAX[field]}`;
+    }
+    if (draft.sharedVolumeMaxSizeGiB > draft.sharedVolumeMaxTotalGiB) return 'maximum GiB per volume cannot exceed aggregate GiB';
+    if (draft.sharedVolumeMaxRwAttachments > draft.sharedVolumeMaxMountedPerSandbox) return 'RW attachments cannot exceed mounted volumes per sandbox';
+    if (draft.sharedVolumeCreatePerMinute > draft.sharedVolumeCreatePerHour) return 'creates per minute cannot exceed creates per hour';
+    return null;
+  };
+  const saveTier = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const previous = tiers[editing] || {};
+    const increased = SHARED_VOLUME_LIMIT_FIELDS.some(([field]) => Number(draft[field] || 0) > tierValue(editing, previous, field).value) || (draft.sharedVolumeAllowRwMount && !tierAllowsRw(editing, previous));
+    if (increased && !(await uiConfirm({ title: 'Increase Shared Volume limits?', subtitle: editing, body: 'This increases storage or write authority for every organization on this tier. The backend applies it immediately.', confirmLabel: 'Increase limits', tone: 'warn' }))) return;
+    // MERGE, never replace. `draft` holds only the Shared fields, so assigning
+    // it wholesale deleted every localVolume* key in the same tier bundle —
+    // and a deleted key silently falls back to the built-in default, which can
+    // be LARGER than the cap the operator had set. Editing one product's
+    // limits must never move the other's.
+    const next = { ...tiers, [editing]: { ...previous, ...draft } };
+    if (await putKey('limits.tiers', next, `${editing} Shared Volume limits`)) { setTiers(next); setEditing(null); await reloadEffective(); }
+  };
+  const saveOverride = async () => {
+    const invalid = validateDraft();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const set = { ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, draft[field]])), sharedVolumeAllowRwMount: draft.sharedVolumeAllowRwMount === true };
+    if (await patchOverride(set, [], 'organization override')) setEditing(null);
+  };
+  const resetOverride = async () => {
+    await patchOverride({}, [...SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => field), 'sharedVolumeAllowRwMount'], 'Shared Volume override reset');
+  };
+  const setGrant = async (value) => {
+    if (value && !(await uiConfirm({ title: 'Grant Shared Volumes?', subtitle: selectedOrg, body: 'This organization can create and mount object-backed Shared Volumes within its tier limits.', confirmLabel: 'Grant', tone: 'warn' }))) return;
+    await patchOverride({ sharedVolumes: value }, [], value ? 'Shared Volume grant' : 'Shared Volume revocation');
+  };
+
+  if ((loading && !cfgData) || tiers === null || overrides === null || masterValues === null) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  const orgs = (orgsData || []).filter((org) => !orgQuery || `${org.name || ''} ${org.id}`.toLowerCase().includes(orgQuery.toLowerCase())).slice(0, 30);
+
+  return html`<div class="space-y-6">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+    <div class="rounded border border-zinc-800 bg-zinc-950/40 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">Shared Volumes</div>
+      <div class="text-[10px] text-zinc-600 mb-3">Hard backend policy. Zero disables; blank or unlimited values are rejected. RW stays globally off until mounted-write accounting is proven.</div>
+      <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2">${SHARED_VOLUME_MASTER_SWITCHES.map(([key, label]) => { const enabled = masterValues[key] === true; return html`
+        <button key=${key} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-amber-800 bg-amber-950/20' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === key}
+          onClick=${async () => { if (!enabled && !(await uiConfirm({ title: `Enable ${label}?`, body: 'This changes backend admission immediately and is audit logged.', confirmLabel: 'Enable', tone: 'warn' }))) return; if (await putKey(key, !enabled, label)) setMasterValues((values) => ({ ...values, [key]: !enabled })); }}>
+          <div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-amber-400' : 'text-zinc-600')}>${busy === key ? 'saving…' : (enabled ? 'enabled' : 'disabled')}</div>
+        </button>`; })}</div>
+    </div>
+    <div class="table-scroll rounded border border-zinc-800"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+      <th>tier</th><th>enabled</th>${SHARED_VOLUME_LIMIT_FIELDS.map(([, label]) => html`<th key=${label}>${label}</th>`)}<th></th>
+    </tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(tiers).map(([name, tier]) => html`<tr key=${name}>
+      <td class="font-mono text-zinc-200">${name}</td><td><span class=${'badge ' + (tierValue(name, tier, 'sharedVolumeMaxCount').value > 0 ? 'b-run' : 'b-mut')}>${tierValue(name, tier, 'sharedVolumeMaxCount').value > 0 ? 'yes' : 'no'}</span></td>
+      ${SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => { const v = tierValue(name, tier, field); return html`<td key=${field} class=${'tabular-nums ' + (v.inherited ? 'text-zinc-600' : 'text-zinc-300')} title=${v.inherited ? 'inherited from the built-in tier default' : 'set in limits.tiers'}>${v.value}${v.inherited ? '*' : ''}</td>`; })}
+      <td><button class="btn-secondary whitespace-nowrap" onClick=${() => { setEditing(name); setDraft({ ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, tierValue(name, tier, field).value])), sharedVolumeAllowRwMount: tierAllowsRw(name, tier) }); }}>edit limits</button></td>
+    </tr>`)}</tbody></table></div>
+    <div class="text-[10px] text-zinc-600 px-1">* inherited from the built-in tier default — not yet written to <span class="font-mono">limits.tiers</span>. Editing a tier persists every field shown.</div>
+    <div class="rounded border border-zinc-800 p-3 space-y-3">
+      <div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization grant &amp; override</div><div class="text-[10px] text-zinc-600">Shared Volumes are opt-in per organization. Granting the product is separate from setting its numeric limits.</div></div>
+      <${Input} value=${orgQuery} placeholder="search organization…" onInput=${(e) => setOrgQuery(e.target.value)} />
+      <${Select} value=${selectedOrg} onChange=${(e) => setSelectedOrg(e.target.value)}><option value="">select organization…</option>${orgs.map((org) => html`<option key=${org.id} value=${org.id}>${org.name || org.id} · ${org.id}</option>`)}<//>
+      ${selectedOrg && html`<div class="rounded bg-zinc-950 border border-zinc-900 p-3">${effectiveErr && html`<div class="text-red-400 text-xs mb-2">${effectiveErr}</div>`}<div class="flex gap-2 items-center mb-3 flex-wrap"><span class="font-mono text-xs text-zinc-300">${selectedOrg}</span><span class="badge b-mut">${effective?.tier || 'loading'}</span><span class=${'badge ' + (effectiveData?.granted === true ? 'b-run' : 'b-mut')}>${effectiveData?.granted === true ? 'granted' : 'not granted'}</span>
+        <button class="btn-secondary ml-auto" disabled=${busy} onClick=${() => setGrant(effectiveData?.granted !== true)}>${effectiveData?.granted === true ? 'revoke shared volumes' : 'grant shared volumes'}</button><button class="btn-secondary" onClick=${() => { setDraft({ ...Object.fromEntries(SHARED_VOLUME_LIMIT_FIELDS.map(([field]) => [field, effective?.[field] ?? 0])), sharedVolumeAllowRwMount: effective?.sharedVolumeAllowRwMount === true }); setEditing('__org__'); }}>edit override</button><button class="btn-secondary" disabled=${!overrides[selectedOrg]} onClick=${resetOverride}>reset to tier defaults</button></div>
+        <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">${SHARED_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<div key=${field} class="border border-zinc-900 rounded px-2 py-1.5"><div class="text-[9px] uppercase text-zinc-600">${label}</div><div class="text-sm tabular-nums text-zinc-200">${effective?.[field] ?? '—'}</div></div>`)}</div></div>`}
+    </div>
+    ${editing && html`<${Modal} title=${editing === '__org__' ? 'Organization Shared Volume override' : `${editing} · Shared Volume limits`} onClose=${() => setEditing(null)} wide>
+      <div class="grid sm:grid-cols-2 gap-x-4">${SHARED_VOLUME_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${label}><${Input} type="number" min="0" step="1" value=${draft?.[field] ?? ''} onInput=${(e) => setDraft((v) => ({ ...v, [field]: Number(e.target.value) }))} /><//>`)}</div>
+      <label class="flex items-center gap-2 text-xs text-zinc-300 mb-4"><input type="checkbox" checked=${draft?.sharedVolumeAllowRwMount === true} onChange=${(e) => setDraft((v) => ({ ...v, sharedVolumeAllowRwMount: e.target.checked }))} /> tier permits RW mounts</label>
+      <div class="text-[10px] text-amber-500 mb-3">RW also requires the global switch. Platinum keeps that switch off until the mounted-write gateway is quota-proven.</div>
+      <div class="flex justify-end gap-2"><button class="btn-secondary" onClick=${() => setEditing(null)}>cancel</button><button class="btn-primary" disabled=${busy} onClick=${editing === '__org__' ? saveOverride : saveTier}>save limits</button></div><//>`}
+  </div>`;
+};
 
 const OrgTiersView = ({ token }) => {
   const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
@@ -2048,7 +3713,7 @@ const OrgTiersView = ({ token }) => {
       const t = Number(base[k]);  if (Number.isFinite(t) && t > 0) return t;
       return defaults[k];
     };
-    return { inflight: pick('inflight'), templates: pick('templates') };
+    return Object.fromEntries(CAP_FIELDS.map(([field]) => [field, pick(field)]));
   };
 
   const putKey = async (key, value, label) => {
@@ -2059,6 +3724,16 @@ const OrgTiersView = ({ token }) => {
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
       setMsg({ ok: true, text: label + ' saved · applies fleet-wide within ~20s' });
     } catch (e) { setMsg({ ok: false, text: label + ': ' + e.message }); }
+    finally { setBusy(null); }
+  };
+  const patchOrg = async (orgId, set, unset, label) => {
+    setBusy('orgOverride'); setMsg(null);
+    try {
+      const j = await patchOrgOverride(apiFetch, token, orgId, { set, unset });
+      setOvr((current) => { const next = { ...current }; if (j.entry) next[orgId] = j.entry; else delete next[orgId]; return next; });
+      setMsg({ ok: true, text: label + ' saved · applies fleet-wide within ~20s' });
+      return true;
+    } catch (e) { setMsg({ ok: false, text: label + ': ' + e.message }); return false; }
     finally { setBusy(null); }
   };
 
@@ -2073,16 +3748,32 @@ const OrgTiersView = ({ token }) => {
   const removeTier = (name) => setTiers((m) => { const n = { ...m }; delete n[name]; return n; });
 
   // org assignments
-  const setOvrTier = (orgId, tier) => setOvr((m) => {
-    if (tier === '__custom__') return { ...m, [orgId]: { ...resolveCaps(m[orgId]) } };
-    return { ...m, [orgId]: { tier } };
-  });
-  const setOvrField = (orgId, field, val) => setOvr((m) => ({ ...m, [orgId]: { ...m[orgId], [field]: val === '' ? undefined : Number(val) } }));
-  const removeOvr = (orgId) => setOvr((m) => { const n = { ...m }; delete n[orgId]; return n; });
+  const sandboxFields = CAP_FIELDS.map(([field]) => field);
+  const setOvrTier = async (orgId, tier) => {
+    const entry = ovr[orgId] || {};
+    if (tier === '__custom__') {
+      const caps = resolveCaps(entry);
+      await patchOrg(orgId, { ...caps }, ['tier'], 'custom org limits');
+      return;
+    }
+    // A tier assignment owns the sandbox caps. Remove only those fields so
+    // explicit custom numbers no longer shadow the chosen tier, while grants,
+    // Local/Shared limits, and unknown future fields survive untouched.
+    await patchOrg(orgId, { tier }, sandboxFields, 'organization tier');
+  };
+  const setOvrFieldDraft = (orgId, field, val) => setOvr((current) => ({
+    ...current,
+    [orgId]: { ...(current[orgId] || {}), [field]: val === '' ? undefined : Number(val) },
+  }));
+  const saveOvrField = async (orgId, field, val) => {
+    if (val === '') await patchOrg(orgId, {}, [field], 'organization limit');
+    else await patchOrg(orgId, { [field]: Number(val) }, [], 'organization limit');
+  };
+  const removeOvr = async (orgId) => await patchOrg(orgId, {}, ['tier', ...sandboxFields], 'organization assignment reset');
   const addOvrRow = () => {
     if (!addOrg) return;
     const t = addTier || tierNames[0];
-    setOvr((m) => ({ ...m, [addOrg]: t ? { tier: t } : { ...defaults } }));
+    void patchOrg(addOrg, t ? { tier: t } : { ...defaults }, [], 'organization assignment');
     setAddOrg('');
   };
   const unassigned = (orgsData || []).filter((o) => !ovr[o.id]);
@@ -2092,12 +3783,13 @@ const OrgTiersView = ({ token }) => {
       ${msg && html`<div class=${"text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
 
       <div>
-        <div class="flex items-center gap-2 mb-2 pl-4">
+        <div class="flex flex-wrap items-center gap-2 mb-2 px-1 md:pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">tier definitions</div>
           <span class="text-[10px] text-zinc-600">caps each tier grants · blank = fall back to default</span>
           <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} onClick=${addTierRow}>+ tier</button>
           <button class="btn-secondary" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.tiers'} onClick=${() => putKey('limits.tiers', tiers, 'tiers')}>save tiers</button>
         </div>
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>tier</th>${CAP_FIELDS.map(([, lbl]) => html`<th key=${lbl}>${lbl}</th>`)}<th></th>
@@ -2117,14 +3809,16 @@ const OrgTiersView = ({ token }) => {
               </tr>`)}
           </tbody>
         </table>
+        </div>
       </div>
 
       <div>
-        <div class="flex items-center gap-2 mb-2 pl-4">
+        <div class="flex flex-wrap items-center gap-2 mb-2 px-1 md:pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">org assignments</div>
           <span class="text-[10px] text-zinc-600">orgs not listed use the default tier</span>
-          <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.org_overrides'} onClick=${() => putKey('limits.org_overrides', ovr, 'assignments')}>save assignments</button>
+          <span class="ml-auto text-[10px] text-zinc-600">changes save atomically per organization</span>
         </div>
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>org</th><th>tier</th>${CAP_FIELDS.map(([, lbl]) => html`<th key=${lbl}>${lbl}</th>`)}<th>running</th><th></th>
@@ -2150,18 +3844,21 @@ const OrgTiersView = ({ token }) => {
                   ${CAP_FIELDS.map(([f]) => html`
                     <td key=${f}>
                       ${isCustom
-                        ? html`<${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''} onInput=${(ev) => setOvrField(orgId, f, ev.target.value)} />`
+                        ? html`<${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''}
+                            onInput=${(ev) => setOvrFieldDraft(orgId, f, ev.target.value)}
+                            onBlur=${(ev) => saveOvrField(orgId, f, ev.target.value)} />`
                         : html`<span class="tabular-nums text-zinc-400">${caps[f]}</span>`}
                     </td>`)}
                   <td class="tabular-nums text-zinc-500">${org?.activeSandboxes ?? '—'}</td>
-                  <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeOvr(orgId)}>remove</button></td>
+                  <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeOvr(orgId)}>reset assignment</button></td>
                 </tr>`;
             })}
             ${!Object.keys(ovr).length && html`<tr><td colspan="7" class="text-center text-zinc-600 py-3">no per-org overrides — every org uses the default tier</td></tr>`}
           </tbody>
         </table>
-        <div class="flex items-center gap-2 mt-2">
-          <${Select} style=${{ width: '16rem' }} value=${addOrg} onChange=${(e) => setAddOrg(e.target.value)}>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 mt-2 px-1">
+          <${Select} className="max-w-full" style=${{ width: '16rem' }} value=${addOrg} onChange=${(e) => setAddOrg(e.target.value)}>
             <option value="">add org…</option>
             ${unassigned.map((o) => html`<option key=${o.id} value=${o.id}>${o.name ? `${o.name} · ` : ''}${o.id}</option>`)}
           <//>
@@ -2394,8 +4091,8 @@ const TopologyView = ({ token, onCreate, navigate }) => {
       ${toast && html`<div class="border border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
 
       <!-- Cluster health header -->
-      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center" style=${{gridTemplateColumns: 'minmax(0,1.4fr) auto auto auto auto auto'}}>
-        <div class="min-w-0">
+      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center grid-cols-2 sm:grid-cols-3 lg:grid-cols-[minmax(0,1.4fr)_auto_auto_auto_auto_auto]">
+        <div class="min-w-0 col-span-2 sm:col-span-3 lg:col-span-1">
           <div class="text-[11px] text-zinc-200 font-medium">cluster topology</div>
           <div class="text-[9px] text-zinc-600 font-mono truncate">S3: ${s3.endpoint || '—'}/${s3.bucket || '—'}/${s3.prefix || ''}</div>
         </div>
@@ -2408,8 +4105,8 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 
       <!-- Hosts: one-line summary + deep-link (full host mgmt lives in Fleet › Hosts) -->
       <button onClick=${() => navigate?.('fleet', 'hosts')}
-        class="w-full frame frame-hover px-3 py-2 flex items-center gap-2 text-left">
-        <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        class="w-full frame frame-hover px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
+        <${Server} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
         <span class="text-[11px] text-zinc-200">${hosts.length} hosts</span>
         <span class="text-[9px] text-zinc-600 tabular-nums">${totalLiveSbx} live sbx · ${fmtBytes(totalCasBytes)} cas cached</span>
         <span class="ml-auto text-[10px] text-brand-400">manage hosts →</span>
@@ -2417,36 +4114,43 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 
       <!-- Templates table — the actual content -->
       <div class="frame">
-        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
-          <${FileBox} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+          <${FileBox} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
           <span class="text-[11px] text-zinc-200">templates · ${visible.length}/${tagged.length}</span>
-          <div class="flex gap-1 ml-auto items-center">
+          <div class="flex flex-wrap gap-1 sm:ml-auto items-center">
             <${FilterBtn} id="needs-attention" label="needs attention" count=${(sum.needs_chunk ?? 0) + (sum.missing ?? 0)} />
             <${FilterBtn} id="active"          label="active"          count=${tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag !== 'unused').length} />
             <${FilterBtn} id="all"             label="all (ready)"     count=${tagged.length} />
-            ${onCreate && html`<button onClick=${onCreate} class="text-[10px] px-2 py-1 border border-zinc-700 text-zinc-200 hover:border-zinc-500 ml-1">+ new template</button>`}
+            ${onCreate && html`<button onClick=${onCreate} class="text-[10px] px-2 py-1 border border-zinc-700 text-zinc-200 hover:border-zinc-500 sm:ml-1">+ new template</button>`}
           </div>
         </div>
-        <!-- Column header -->
-        <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: TPL_GRID_COLS }}>
-          <span></span>
-          <span>name · version</span>
-          <span>kind</span>
-          <span>hosts (xff IP last octet)</span>
-          <span class="text-right">live</span>
-          <span class="text-right">total</span>
-          <span class="text-right">size</span>
-          <span>used / age</span>
-          <span></span>
+        <!-- The row track list is mostly fixed px, so below md the whole body
+             (header + rows) scrolls sideways as one block — scrolling the header
+             away from its columns is what makes a wide table unreadable. -->
+        <div class="table-scroll">
+          <div class="grid-scroll-body">
+            <!-- Column header -->
+            <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: TPL_GRID_COLS }}>
+              <span></span>
+              <span>name · version</span>
+              <span>kind</span>
+              <span>hosts (xff IP last octet)</span>
+              <span class="text-right">live</span>
+              <span class="text-right">total</span>
+              <span class="text-right">size</span>
+              <span>used / age</span>
+              <span></span>
+            </div>
+            ${visible.length === 0 ? html`<div class="px-3 py-6 text-[10px] text-zinc-600 text-center">no templates in this view</div>` : null}
+            ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
+          </div>
         </div>
-        ${visible.length === 0 ? html`<div class="px-3 py-6 text-[10px] text-zinc-600 text-center">no templates in this view</div>` : null}
-        ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
       </div>
 
       <!-- Activity: deep-link to the full log (Observability › Commands) -->
       <button onClick=${() => navigate?.('observability', 'commands')}
-        class="w-full frame frame-hover px-3 py-2 flex items-center gap-2 text-left">
-        <${Activity} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        class="w-full frame frame-hover px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
+        <${Activity} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
         <span class="text-[11px] text-zinc-200">recent activity</span>
         <span class="text-[9px] text-zinc-600">${(activity || []).length} events · last 6h</span>
         <span class="ml-auto text-[10px] text-brand-400">view commands →</span>
@@ -2476,6 +4180,21 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 // older control plane must never block the dialog — it degrades to "unavailable".
 const KEY_BILLING_ENFORCED = 'flags.billing_enforced';
 const KEY_AUTO_TOPUP = 'flags.auto_topup';
+const KEY_BILLING_WRITE_MODE = 'billing.write_mode';
+const BILLING_WRITE_MODES = {
+  disabled: 'Stop usage metering. Time while disabled is not billed on resume.',
+  events: 'Record usage in per-minute billing events.',
+  dual: 'Write both billing events and accumulators for reconciliation.',
+  // The conditions are named rather than summarised as "cutover checks": this
+  // used to say a completed cutover was the requirement, which was true and
+  // useless -- the transition was then refused for a 24h wait the operator had
+  // no way to see coming. The wait is gone; these four are what the server
+  // actually evaluates, and it returns the failing ones verbatim.
+  accumulators: 'Use accumulators without per-minute uptime events. Requires a completed compact-read '
+    + 'cutover whose boundary has passed, the database writer fence installed and armed and proven to '
+    + 'refuse an unstamped settlement, no fenced settlement in the last 30 minutes, and recent '
+    + 'segment-writing settlements on every arm that has work.',
+};
 const fetchBlastRadius = async (token) => {
   try { return await apiJSON('/internal/admin/billing/blast-radius', token); }
   catch (e) { return { _err: String(e?.message || e) || 'unavailable' }; }
@@ -2542,7 +4261,11 @@ const ConfigView = ({ token }) => {
   const [edits, setEdits] = useState({});
   const [busy, setBusy] = useState(null);
   const [msg, setMsg] = useState(null);
-  const cfg = data?.config || [];
+  // Category chip + free-text filter. The only excluded key is the protected
+  // per-org overrides map, which has its own atomic editor above.
+  const [cat, setCat] = useState('__all__');
+  const [query, setQuery] = useState('');
+  const cfg = (data?.config || []).filter((item) => item.key !== 'limits.org_overrides');
 
   // Mutations go through apiFetch (relative path + cookie auth) — the web-next
   // helper. There is no base-URL const in this panel, so a raw fetch that
@@ -2555,15 +4278,20 @@ const ConfigView = ({ token }) => {
     // category === 'pricing', so flags.billing_enforced (category 'flags') was
     // one unconfirmed click away from enforcing real money fleet-wide.
     const key = item.key;
+    const modeChange = key === KEY_BILLING_WRITE_MODE;
+    if (modeChange && !Object.hasOwn(BILLING_WRITE_MODES, value)) return;
     const hardGate = key === KEY_BILLING_ENFORCED || key === KEY_AUTO_TOPUP;
     const moneyish = item.category === 'pricing' || item.category === 'billing'
-      || /^flags\.(bill|auto_topup)/.test(key) || hardGate;
+      || /^flags\.(bill|auto_topup)/.test(key) || hardGate || modeChange;
     if (moneyish) {
       const on = value === true;
       let title = 'Change billing config?';
       let body = `Set ${key} = ${shortJson(value)}`;
       let tone = 'warn';
-      if (item.category === 'pricing') {
+      if (modeChange) {
+        title = 'Change metering mode?';
+        body = `Change ${item.value} → ${value}.\n\n${BILLING_WRITE_MODES[value]}\n\nApplies fleet-wide. Server cutover checks still apply.`;
+      } else if (item.category === 'pricing') {
         title = 'Change pricing config?';
         body = `Set ${key} = ${shortJson(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`;
       } else if (key === KEY_BILLING_ENFORCED) {
@@ -2605,7 +4333,7 @@ const ConfigView = ({ token }) => {
       const ok = await uiConfirm({
         title, subtitle: key, body, tone,
         confirmLabel: hardGate ? (on ? 'Enable' : 'Disable') : 'Apply',
-        requireType: hardGate ? (on ? 'enable' : 'disable') : undefined,
+        requireType: modeChange ? value : hardGate ? (on ? 'enable' : 'disable') : undefined,
       });
       if (!ok) return;
     }
@@ -2623,7 +4351,7 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?` + (item.key === KEY_BILLING_WRITE_MODE ? `\n\nChange ${item.value} → ${item.default}. ${BILLING_WRITE_MODES[item.default] || ''} Applies fleet-wide. Server cutover checks still apply.` : ''), confirmLabel: 'Revert', tone: 'warn', requireType: item.key === KEY_BILLING_WRITE_MODE ? String(item.default) : undefined }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -2642,16 +4370,53 @@ const ConfigView = ({ token }) => {
     </div>`)}
   </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  // limits.org_overrides is deliberately absent: it must use the atomic
+  // per-organization editor above, never a stale whole-map write.
+  // Categories come from the API, never a hard-coded list: a new config
+  // category must never be able to make its keys unreachable in this panel.
   const cats = [...new Set(cfg.map(c => c.category))];
+  const needle = query.trim().toLowerCase();
+  // Search spans EVERY category, so a key you can name is one type away no
+  // matter which chip is selected.
+  const matches = (item) => !needle
+    || item.key.toLowerCase().includes(needle)
+    || String(item.description || '').toLowerCase().includes(needle);
+  const visibleCats = needle
+    ? cats.filter((cat) => cfg.some((c) => c.category === cat && matches(c)))
+    : (cat === '__all__' ? cats : cats.filter((c) => c === cat));
+  const hitCount = cfg.filter(matches).length;
 
   return html`
     <div class="space-y-4">
       ${msg && html`<div class=${"text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
-      ${cats.map(cat => html`
-        <div key=${cat}>
-          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1 px-1">${cat}</div>
+
+      <div class="flex flex-col gap-2 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm py-2 -mt-2">
+        <div class="flex items-center gap-2">
+          <input type="search" value=${query} placeholder="filter by key or description…" spellcheck=${false}
+            class="input font-mono" style=${{ width: '100%', maxWidth: '24rem' }}
+            onInput=${(e) => setQuery(e.target.value)} />
+          ${needle && html`<span class="text-[11px] text-zinc-500 whitespace-nowrap">${hitCount} match${hitCount === 1 ? '' : 'es'}</span>`}
+          ${needle && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300" onClick=${() => setQuery('')}>clear</button>`}
+        </div>
+        <div class="tabs-scroll flex items-stretch gap-1">
+          <button class=${'px-2.5 py-1 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
+            + (cat === '__all__' && !needle ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300')}
+            onClick=${() => { setCat('__all__'); setQuery(''); }}>all · ${cfg.length}</button>
+          ${cats.map((c) => html`<button key=${c}
+            class=${'px-2.5 py-1 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
+              + (cat === c && !needle ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300')}
+            onClick=${() => { setCat(c); setQuery(''); }}>${c} · ${cfg.filter((i) => i.category === c).length}</button>`)}
+        </div>
+      </div>
+      ${needle && hitCount === 0 && html`<div class="text-xs text-zinc-500 px-1 py-6 text-center">No config key matches “${query}”.</div>`}
+      ${visibleCats.map(catName => html`
+        <div key=${catName}>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1 px-1">${catName}</div>
+          <!-- is-prose: the key column carries a sentence of description, so this
+               one gets a plain min-width floor and wraps, not max-content. -->
+          <div class="table-scroll is-prose">
           <table class="w-full text-xs"><tbody>
-            ${cfg.filter(c => c.category === cat).map(item => {
+            ${cfg.filter(c => c.category === catName && matches(c)).map(item => {
               const draft = edits[item.key];
               const changed = draft !== undefined;
               const cur = changed ? draft : item.value;
@@ -2673,7 +4438,22 @@ const ConfigView = ({ token }) => {
                     <div class="text-zinc-600 text-[11px]">${item.description}</div>
                   </td>
                   <td class="px-3 py-2">
-                    ${item.type === 'boolean'
+                    ${item.key === KEY_BILLING_WRITE_MODE
+                      ? html`<div class="flex flex-col gap-2" style=${{ minWidth: '16rem' }}>
+                          <div class="flex items-center gap-2">
+                            <${PlatinumSelect} aria-label="Billing write mode" className="input font-mono" style=${{ width: '16rem' }}
+                              value=${cur ?? ''} disabled=${busy === item.key}
+                              onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}>
+                              ${!Object.hasOwn(BILLING_WRITE_MODES, cur) && html`<option value=${cur ?? ''} disabled>${cur || 'Unknown mode'}</option>`}
+                              ${Object.keys(BILLING_WRITE_MODES).map(mode => html`<option key=${mode} value=${mode}>${mode}</option>`)}
+                            <//>
+                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                              disabled=${!changed || cur === item.value || !Object.hasOwn(BILLING_WRITE_MODES, cur) || busy === item.key}
+                              onClick=${() => put(item, String(cur))}>save</button>
+                          </div>
+                          <div class="text-[11px] text-zinc-500">${BILLING_WRITE_MODES[cur] || 'Select a supported metering mode.'}</div>
+                        </div>`
+                      : item.type === 'boolean'
                       ? html`<button
                           class=${'badge ' + (cur ? 'b-run' : 'b-mut')}
                           style=${{ cursor: 'pointer', opacity: busy === item.key ? 0.5 : 1 }}
@@ -2727,6 +4507,7 @@ const ConfigView = ({ token }) => {
                 </tr>`;
             })}
           </tbody></table>
+          </div>
         </div>`)}
       <div class="text-[10px] text-zinc-600 px-1">changes apply fleet-wide within ~20s · every write is server-validated + audited · pricing is not retroactive</div>
     </div>`;
@@ -2827,7 +4608,7 @@ const BillingCreditsView = ({ token }) => {
     <div class="space-y-4">
       <!-- blast radius -->
       <div>
-        <div class="flex items-baseline gap-3 px-1 mb-1">
+        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1 mb-1">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">enforcement blast radius</div>
           <div class="text-[10px] text-zinc-600">
             ${numStr(brOrgsBlocked(data))} org(s) blocked · ${numStr(brRunningSbx(data))} running sandbox(es) · ${numStr(brNegOrgs(data))} already negative
@@ -2843,7 +4624,7 @@ const BillingCreditsView = ({ token }) => {
               ? html`<div class="p-6 text-center text-xs text-zinc-500">
                   no orgs would be blocked right now${brOrgsBlocked(data) == null ? ' (or this control plane does not report the list yet)' : ''}.
                 </div>`
-              : html`<div class="overflow-x-auto"><table class="w-full text-xs data-table">
+              : html`<div class="table-scroll"><table class="w-full text-xs data-table">
                   <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                     <th>org</th><th>name</th><th>balance</th><th>running</th><th>negative for</th><th></th>
                   </tr></thead>
@@ -2921,7 +4702,7 @@ const BillingCreditsView = ({ token }) => {
             </div>
             ${ledger.length === 0
               ? html`<div class="text-xs text-zinc-500 mt-2">no ledger rows for this org yet.</div>`
-              : html`<table class="w-full text-xs data-table mt-2">
+              : html`<div class="table-scroll mt-2"><table class="w-full text-xs data-table">
                   <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                     <th>when</th><th>type</th><th>amount</th><th>reason</th>
                   </tr></thead>
@@ -2933,7 +4714,7 @@ const BillingCreditsView = ({ token }) => {
                       <td class=${'tabular-nums ' + ((amt ?? 0) < 0 ? 'text-zinc-300' : 'text-emerald-300')}>${usdStr(amt, 4)}</td>
                       <td class="text-zinc-500">${r.reason || r.description || '—'}</td>
                     </tr>`;
-                  })}</tbody></table>`}
+                  })}</tbody></table></div>`}
           </div>`}
       </div>
     </div>`;
@@ -3097,7 +4878,7 @@ const ConsequencesPanel = ({ c, token, orgId, onChanged }) => {
       : { tone: 'neutral', headline: at.enabled ? 'No re-charge due' : 'Off for this org', detail: at.note, action: null };
 
   return html`
-    <div class="grid gap-2" style=${{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+    <div class="grid gap-2 grid-cols-1 sm:grid-cols-3">
       <${ConsequenceCard} icon=${Gauge} label="balance"
         tone=${negative ? 'danger' : 'neutral'}
         headline=${microsUsd(c.balance_micros)}
@@ -3197,12 +4978,12 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
         </div>
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">stripe reason</div>
-          <select value=${stripeReason} class="input" style=${{ width: '13rem' }}
+          <${PlatinumSelect} value=${stripeReason} className="input" style=${{ width: '13rem' }}
             onChange=${e => setStripeReason(e.target.value)}>
             <option value="requested_by_customer">requested by customer</option>
             <option value="duplicate">duplicate</option>
             <option value="fraudulent">fraudulent</option>
-          </select>
+          <//>
         </div>
         <div class="flex-1" style=${{ minWidth: '15rem' }}>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required, audited)</div>
@@ -3267,7 +5048,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
       ${p && html`<${React.Fragment}>
 
         <!-- headline figures -->
-        <div class="grid gap-2" style=${{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}>
+        <div class="grid gap-2 grid-cols-2 lg:grid-cols-4">
           <${PayStat} label="charged" value=${centsUsd(p.cash_cents)}
             sub=${p.type === 'topup' ? 'auto top-up' : (p.pack_id || 'credit purchase')} />
           <${PayStat} label="credit granted" value=${microsUsd(p.credit_micros)}
@@ -3289,8 +5070,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
             <span class="font-mono text-zinc-500">${p.org_id}</span>
             <span class="text-zinc-600 ml-auto">${ageStr(p.created_at)} ago</span>
           </div>
-          <div class="grid gap-x-4 gap-y-0.5 text-[10px] font-mono text-zinc-600"
-               style=${{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
+          <div class="grid gap-x-4 gap-y-0.5 text-[10px] font-mono text-zinc-600 grid-cols-1 sm:grid-cols-2 break-all">
             ${p.payment_intent && html`<div>pi · <span class="text-zinc-400">${p.payment_intent}</span></div>`}
             ${p.checkout_session && html`<div>cs · <span class="text-zinc-400">${p.checkout_session}</span></div>`}
             ${p.order_id && html`<div>order · <span class="text-zinc-400">${p.order_id}</span></div>`}
@@ -3377,6 +5157,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
         ${(data.clawbacks?.length > 0) && html`
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 px-0.5">clawbacks against this payment</div>
+            <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                 <th>when</th><th>type</th><th>credit</th><th>cash</th><th>by</th><th>reason</th>
@@ -3391,11 +5172,13 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                   <td class="text-zinc-500">${r.reason || r.description || '—'}</td>
                 </tr>`)}
               </tbody></table>
+            </div>
           </div>`}
 
         ${(data.refund_requests?.length > 0) && html`
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 px-0.5">refunds issued from this panel</div>
+            <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                 <th>when</th><th>amount</th><th>state</th><th>refund id</th><th>reason</th>
@@ -3409,12 +5192,13 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                   <td class="text-zinc-500">${r.failure_message || r.reason || '—'}</td>
                 </tr>`)}
               </tbody></table>
+            </div>
           </div>`}
       <//>`}
     </div>`;
 
   return html`
-    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
+    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-6"
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="modal-shell" style=${{ maxWidth: '940px' }}>
         <div class="modal-head">
@@ -3457,14 +5241,14 @@ const PaymentsView = ({ token }) => {
         </div>
         <!-- .input is width:100%, so these must be pinned or each select eats a
              whole toolbar row and pushes the table off the first screen. -->
-        <select value=${type} class="input" style=${{ width: '10rem' }}
+        <${PlatinumSelect} value=${type} className="input" style=${{ width: '10rem' }}
           onChange=${e => setFilter(setType)(e.target.value)}>
           ${PAY_TYPES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
-        <select value=${state} class="input" style=${{ width: '13rem' }}
+        <//>
+        <${PlatinumSelect} value=${state} className="input" style=${{ width: '13rem' }}
           onChange=${e => setFilter(setState)(e.target.value)}>
           ${PAY_STATES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
+        <//>
         ${data?.stripe_configured === false && html`
           <span class="badge b-err" title="STRIPE_SECRET_KEY is unset on this control plane">refunds unavailable</span>`}
         <button class="ml-auto text-[10px] text-zinc-500 hover:text-zinc-200" onClick=${reload}>refresh</button>
@@ -3481,7 +5265,7 @@ const PaymentsView = ({ token }) => {
             ? html`<div class="p-8 text-center text-xs text-zinc-500">
                 no payments match${q || type !== 'all' || state !== 'all' ? ' these filters' : ' yet'}.
               </div>`
-            : html`<div class="overflow-x-auto"><table class="w-full text-xs data-table">
+            : html`<div class="table-scroll"><table class="w-full text-xs data-table">
                 <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                   <th>when</th><th>org</th><th>type</th>
                   <th class="text-right">charged</th><th class="text-right">credit</th><th class="text-right">refunded</th>
@@ -3515,6 +5299,7 @@ const PaymentsView = ({ token }) => {
               </div>`}
 
       <${Pager} total=${data?.total || 0} offset=${offset} limit=${limit} has_more=${data?.has_more}
+        rows=${data?.rows?.length}
         onOffset=${setOffset} onLimit=${(n) => { setLimit(n); setOffset(0); }} />
 
       ${open && html`<${PaymentDetail} id=${open} token=${token}
@@ -3559,7 +5344,7 @@ const PromoRedemptions = ({ token, promo }) => {
   if (err) return html`<div class="px-3 py-3 text-red-400 text-[11px]">${err}</div>`;
   if (rows.length === 0) return html`<div class="px-3 py-3 text-[11px] text-zinc-500">no redemptions yet.</div>`;
   return html`
-    <div class="px-3 pb-3">
+    <div class="px-3 pb-3 table-scroll">
       <table class="w-full text-[11px] data-table">
         <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
           <th>org</th><th>amount</th><th>redeemed</th>
@@ -3662,12 +5447,14 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
             ? html`<${Input} value=${code} onChange=${(e) => setCode(e.target.value.toUpperCase())} placeholder="SUMMER25" className="font-mono" />`
             : html`<div class="text-[11px] text-zinc-500">a code is generated on save.</div>`}
         <//>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <${Field} label="starts">
-            <${Input} type="datetime-local" value=${startsAt} onChange=${(e) => setStartsAt(e.target.value)} />
+            <${DateTimePicker} value=${startsAt} onChange=${setStartsAt}
+              placeholder="pick a start" aria-label="promotion start" />
           <//>
           <${Field} label="expires">
-            <${Input} type="datetime-local" value=${endsAt} onChange=${(e) => setEndsAt(e.target.value)} />
+            <${DateTimePicker} value=${endsAt} onChange=${setEndsAt}
+              placeholder="pick an expiry" aria-label="promotion expiry" align="end" />
           <//>
         </div>
         <${Field} label="max total redemptions">
@@ -3723,7 +5510,7 @@ const PromotionsView = ({ token }) => {
 
   return html`
     <div>
-      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
         <div class="text-[11px] text-zinc-500">${rows.length ? `${rows.length} promotion(s)` : ''}</div>
         <div class="ml-auto">
           <${Btn} variant="primary" onClick=${() => setCreating(true)}>
@@ -3734,7 +5521,7 @@ const PromotionsView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && rows.length === 0 ? html`<${SkelTable} heads=${['', 'code', 'credit', 'window', 'redeemed', 'exposure', 'status', 'actions']} cols=${[{ w: 20 }, { w: 100, cls: 'font-mono' }, { w: 60, num: true }, { w: 140 }, { w: 70, num: true }, { w: 150, num: true }, { type: 'badge' }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${6} />` :
         rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no promotions yet. create one to get started.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th></th><th>code</th><th>credit</th><th>window</th><th>redeemed</th><th>exposure</th><th>status</th><th class="text-right pr-3">actions</th>
@@ -3826,7 +5613,7 @@ const TiersView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && rows.length === 0 ? html`<${SkelTable} heads=${['org', 'from → to', 'rank', 'mode', 'signals', 'when', 'actions']} cols=${[{ w: 140 }, { w: 110 }, { w: 40, num: true }, { type: 'badge' }, { w: 160 }, { w: 60 }, { type: 'btns', n: 1, cls: 'text-right' }]} n=${8} />` :
         rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no automatic tier grants yet.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>org</th><th>from → to</th><th class="text-right">rank</th><th>mode</th><th>signals</th><th>when</th><th class="text-right pr-3">actions</th>
@@ -3865,12 +5652,17 @@ const StuckBadge = ({ token }) => {
 // divider at the foot of the sidebar (Settings).
 // ── FINANCE · pricing vs competitor + profitability ───────────────────────
 // Read-only model: revenue (billing_events) vs infra cost (hosts burn), plus a
-// "target" column modeling price at ⅓ of the competitor reference. The factor
+// "target" column modeling price at a factor (default 0.67) of the competitor reference. The factor
 // input edits the MODEL only; live billing rates are untouched (change those in
-// settings if you ever decide to actually apply ⅓-of-competitor pricing).
+// settings if you ever decide to actually apply the modeled factor).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
-  const [hours, setHours] = useState(720);
+  // 24h default and no 30d option: this view runs four aggregations over the raw
+  // billing_events table, and the server caps the window at 7 days. Offering a
+  // 30d button the server silently clamps would label seven days of revenue as
+  // thirty — a wrong number presented confidently, which is the one failure mode
+  // this panel must not have. Longer windows belong on a rollup, not here.
+  const [hours, setHours] = useState(24);
   const { data, err, loading, reload } = useFetch('/internal/admin/profitability.json?hours=' + hours, token, 0);
   const [factor, setFactor] = useState('');
   const [saving, setSaving] = useState(false);
@@ -3892,7 +5684,11 @@ const ProfitabilityView = ({ token }) => {
   // margin is meaningless when there's ~no external revenue (near-zero denominator
   // blows the % up) — show a dash instead of a nonsense number like -322277%.
   const mpct = (d) => ((d && d.revenue_usd) || 0) < 1 ? '—' : num(d.margin_pct, 1) + '%';
-  const winLabel = hours === 24 ? '24h' : hours === 168 ? '7d' : '30d';
+  // Label the window the SERVER actually used (it echoes window_hours), never the
+  // one we asked for. The two differ whenever the request is clamped, and every
+  // figure on this page is denominated in the served window.
+  const servedHours = data?.window_hours ?? hours;
+  const winLabel = servedHours === 24 ? '24h' : servedHours % 24 === 0 ? `${servedHours / 24}d` : `${servedHours}h`;
   const saveFactor = async () => {
     const n = parseFloat(factor);
     if (!(n > 0)) return;
@@ -3934,7 +5730,7 @@ const ProfitabilityView = ({ token }) => {
         <div class="space-y-2">
           ${bar('competitor', usd(compV, 4), w(compV), 'bg-zinc-600')}
           ${bar('current', usd(curV, 4), w(curV), 'bg-zinc-400')}
-          ${bar('target ⅓', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
+          ${bar('target', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
         </div>
       </div>`;
   };
@@ -3945,7 +5741,7 @@ const ProfitabilityView = ({ token }) => {
     ['cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd, 4), num(cost.capacity.vcpu) + ' vCPU capacity'],
   ];
   const pnlCard = (title, d, isTarget) => html`
-    <div class=${'frame p-5 ' + (isTarget ? 'border-brand-500/30' : '')}>
+    <div class=${'frame p-4 sm:p-5 ' + (isTarget ? 'border-brand-500/30' : '')}>
       <div class="flex items-center gap-2 mb-4">
         <div class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</div>
         ${isTarget ? html`<span class="badge border-brand-700 text-brand-400 text-[9px]">modeled</span>` : ''}
@@ -3965,12 +5761,12 @@ const ProfitabilityView = ({ token }) => {
     </div>`;
   return html`
     <div class="space-y-6">
-      <div class="flex items-center gap-3">
-        ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
-        <span class="ml-auto text-[10px] uppercase tracking-wider text-zinc-600">read-only model · live billing untouched</span>
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+        ${seg([[24, '24h'], [72, '3d'], [168, '7d']], hours, setHours)}
+        <span class="sm:ml-auto text-[10px] uppercase tracking-wider text-zinc-600">read-only model · live billing untouched</span>
       </div>
 
-      <div class="frame bg-zinc-950/40 p-5 flex items-baseline gap-4">
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-4">
         <div>
           <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">profit · ${winLabel}</div>
           <div class=${'text-4xl tabular-nums ' + mColor(cur.margin_pct)}>${usd(cur.profit_usd)}</div>
@@ -3981,8 +5777,8 @@ const ProfitabilityView = ({ token }) => {
         </div>
       </div>
 
-      <div class="frame bg-zinc-950/40 p-5">
-        <div class="flex items-center justify-between mb-5">
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-5">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">revenue history</div>
           <div class="text-[10px] text-zinc-600">bars = billed revenue / ${data.series && data.series.bucket || 'day'} · <span class="text-red-400/80">line = infra cost</span></div>
         </div>
@@ -4012,8 +5808,8 @@ const ProfitabilityView = ({ token }) => {
       </div>
 
       ${intl.orgs && intl.orgs.length ? html`
-      <div class="frame bg-zinc-950/40 p-5">
-        <div class="flex items-baseline justify-between mb-3">
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+        <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 mb-3">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">internal spend · ${winLabel}</div>
           <div class="text-[10px] text-zinc-600">excluded from revenue · valued at current rates</div>
         </div>
@@ -4030,8 +5826,8 @@ const ProfitabilityView = ({ token }) => {
         </div>
       </div>` : ''}
 
-      <div class="frame p-5">
-        <div class="flex items-center justify-between mb-4">
+      <div class="frame p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">pricing · competitor vs platinum <span class="text-zinc-600">($/hr)</span></div>
           <div class="flex items-center gap-2 text-[12px]">
             <span class="text-zinc-600">target × competitor</span>
@@ -4046,19 +5842,19 @@ const ProfitabilityView = ({ token }) => {
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         ${pnlCard('at current pricing', cur, false)}
-        ${pnlCard('at ⅓-of-competitor pricing', tgt, true)}
+        ${pnlCard('at target-of-competitor pricing', tgt, true)}
       </div>
 
-      <div class="frame p-5">
-        <div class="flex items-center justify-between mb-1">
+      <div class="frame p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-1">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">infra cost · per host</div>
           <div class="text-[10px] text-zinc-600">set real $/hr — feeds the P&L above</div>
         </div>
         <div class="text-[11px] text-zinc-600 mb-4">unpriced hosts use the <span class="text-zinc-400">$${num(cost.fallback_host_usd_per_hour, 2)}/hr</span> fallback (settings · pricing.infra_cost_per_host_hour_usd)</div>
         <div class="divide-y divide-zinc-900">
           ${(data.hosts || []).map((h) => html`
-            <div key=${h.id} class="flex items-center gap-4 py-3">
-              <div class="min-w-0 flex-1">
+            <div key=${h.id} class="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
+              <div class="min-w-0 flex-1 basis-full sm:basis-0">
                 <div class="text-[13px] text-zinc-200 truncate">${h.sku || h.id}${h.region ? html` <span class="text-zinc-600 text-[11px]">${h.region}</span>` : ''}</div>
                 <div class="text-[11px] text-zinc-500">${num(h.vcpu)} vCPU · ${num(h.ram_gib)} GiB · ${num(h.disk_gb)} GB${h.state !== 'ready' ? html` · <span class="text-amber-400">${h.state}</span>` : ''}</div>
               </div>
@@ -4305,7 +6101,7 @@ const InvitesTab = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && (data.rows || []).length === 0 ? html`<${SkelTable} heads=${['email', 'org', 'role', 'status', 'expires', 'invited by', 'actions']} cols=${[{ w: 180 }, { w: 120, cls: 'font-mono' }, { w: 60 }, { type: 'badge' }, { w: 90 }, { w: 140 }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${12} />` :
         filteredRows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no invites match.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>email</th><th>org</th><th>role</th><th>status</th><th>expires</th><th>invited by</th><th class="text-right pr-3">actions</th>
@@ -4333,16 +6129,135 @@ const InvitesTab = ({ token }) => {
           })}</tbody>
         </table></div>`}
       ${statusFilter !== 'expired' && html`<${Pager} total=${totalForPager} offset=${offset} limit=${limit}
+        rows=${data.rows?.length}
         has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
       ${creating ? html`<${InviteCreateModal} token=${token} onClose=${() => setCreating(false)}
         onCreated=${() => { setCreating(false); reload(); }} />` : null}
     </div>`;
 };
 
+const JUICEFS_ADMIN_LIMIT_FIELDS = [
+  ['juicefsVolumeMaxCount', 'volumes'], ['juicefsVolumeMaxSizeGiB', 'GiB / volume'], ['juicefsVolumeMaxTotalGiB', 'aggregate GiB'],
+  ['juicefsVolumeMaxInodes', 'inodes / volume'], ['juicefsVolumeMaxSnapshotsPerVolume', 'checkpoints / volume'],
+  ['juicefsSnapshotMaxTotalGiB', 'checkpoint GiB'], ['juicefsSnapshotMaxTotalInodes', 'checkpoint inodes'], ['juicefsSnapshotRetentionDays', 'retention days'],
+  ['juicefsVolumeMaxMountedPerSandbox', 'mounts / sandbox'], ['juicefsVolumeMaxRwAttachments', 'RW attachments'],
+  ['juicefsVolumeCreatePerMinute', 'creates / min'], ['juicefsVolumeCreatePerHour', 'creates / hour'],
+  ['juicefsVolumeSnapshotPerTenMinutes', 'checkpoints / 10m'], ['juicefsVolumeSnapshotPerDay', 'checkpoints / day'],
+  ['juicefsGitProjectMaxCount', 'Git projects'], ['juicefsGitProjectMaxSizeGiB', 'Git GiB / project'],
+  ['juicefsGitProjectMaxTotalGiB', 'Git aggregate GiB'], ['juicefsGitProjectMaxInodes', 'Git inodes / project'],
+];
+const JUICEFS_ADMIN_FLAG_DEFS = [
+  ['juicefsVolumesEnabled', 'juicefs_volumes_enabled', 'volume driver'],
+  ['juicefsMultiRwEnabled', 'juicefs_multi_rw_enabled', 'multi-RW'],
+  ['juicefsSnapshotsEnabled', 'juicefs_snapshots_enabled', 'checkpoints'],
+  ['juicefsGitWorkspacesEnabled', 'juicefs_git_workspaces_enabled', 'Git workspaces'],
+  ['juicefsBillingEvidenceEnabled', 'juicefs_billing_evidence_enabled', 'billing evidence'],
+];
+
+// Development-only operator rail. It does not reuse the generic config editor:
+// its server endpoints row-lock and merge only JuiceFS fields, preserving every
+// Local/object-FUSE/tier attribute even when two panels edit concurrently.
+const JuicefsAdminView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/juicefs.json', token, 5000);
+  const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+  const [tierEdit, setTierEdit] = useState(null);
+  const [tierDraft, setTierDraft] = useState({});
+  const [orgId, setOrgId] = useState('');
+  const [orgDraft, setOrgDraft] = useState({});
+  const [orgGrant, setOrgGrant] = useState(false);
+  const call = async (path, body, label) => {
+    setBusy(label); setMsg(null);
+    try {
+      const r = await apiFetch(path, token, { method: 'PUT', body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setMsg({ ok: true, text: `${label} saved` }); await reload(); return j;
+    } catch (e) { setMsg({ ok: false, text: `${label}: ${e.message}` }); return null; }
+    finally { setBusy(''); }
+  };
+  const saveTier = async () => {
+    const patch = {};
+    for (const [field] of JUICEFS_ADMIN_LIMIT_FIELDS) {
+      const n = Number(tierDraft[field]);
+      if (!Number.isSafeInteger(n) || n < 0) { setMsg({ ok: false, text: `${field} must be a non-negative integer` }); return; }
+      patch[field] = n;
+    }
+    patch.juicefsVolumeAllowRwMount = tierDraft.juicefsVolumeAllowRwMount === true;
+    const out = await call('/internal/admin/juicefs/tiers/' + encodeURIComponent(tierEdit), patch, `${tierEdit} JuiceFS limits`);
+    if (out) setTierEdit(null);
+  };
+  const chooseOrg = (id) => {
+    setOrgId(id);
+    const o = data?.org_overrides?.[id] || {};
+    setOrgGrant(o.juicefsVolumes === true);
+    setOrgDraft(Object.fromEntries(JUICEFS_ADMIN_LIMIT_FIELDS.map(([field]) => [field, o[field] ?? 0])));
+  };
+  const saveOrg = async () => {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) { setMsg({ ok: false, text: 'select a valid organization' }); return; }
+    const limits = {};
+    for (const [field] of JUICEFS_ADMIN_LIMIT_FIELDS) {
+      const n = Number(orgDraft[field]);
+      if (!Number.isSafeInteger(n) || n < 0) { setMsg({ ok: false, text: `${field} must be a non-negative integer` }); return; }
+      limits[field] = n;
+    }
+    limits.juicefsVolumeAllowRwMount = orgDraft.juicefsVolumeAllowRwMount === true;
+    await call('/internal/admin/juicefs/orgs/' + encodeURIComponent(orgId), { grant: orgGrant, limits }, 'organization JuiceFS grant + override');
+  };
+  if (loading && !data) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err && !data) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  if (data?.state === 'unavailable') return html`<div class="p-4"><div class="rounded border border-amber-900/60 bg-amber-950/15 p-3 text-xs text-amber-200"><div class="font-medium">JuiceFS is unavailable</div><div class="mt-1 text-amber-200/70">This operator surface only activates on the Development control plane. No gates or limits can be changed here.</div></div></div>`;
+  const flags = data?.flags || {};
+  const hosts = data?.hosts || [];
+  const summary = data?.summary || {};
+  return html`<div class="space-y-5">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+    <div class="rounded border border-violet-900/50 bg-violet-950/10 p-3">
+      <div class="flex items-start gap-3"><div><div class="text-[11px] uppercase tracking-wider text-violet-300">JuiceFS Shared Volumes · Development</div><div class="text-[10px] text-zinc-500 mt-1">Every gate defaults off. Zero limits disable the matching operation; grants are explicit per organization.</div></div>
+      <button class=${'btn-secondary ml-auto text-[11px] ' + (flags.emergency_write_lock ? '!border-red-800 !text-red-300' : '')} disabled=${busy === 'write lock'} onClick=${() => call('/internal/admin/juicefs/emergency-write-lock', { enabled: !flags.emergency_write_lock }, 'write lock')}>${flags.emergency_write_lock ? 'unlock writes' : 'emergency read-only lock'}</button></div>
+      <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2 mt-3">${JUICEFS_ADMIN_FLAG_DEFS.map(([bodyKey, flagKey, label]) => { const enabled = flags[flagKey] === true; return html`<button key=${flagKey} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-violet-800 bg-violet-950/30' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === label} onClick=${() => call('/internal/admin/juicefs/flags', { [bodyKey]: !enabled }, label)}><div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-violet-300' : 'text-zinc-600')}>${enabled ? 'enabled' : 'disabled'}</div></button>`; })}</div>
+    </div>
+
+    <div class="grid md:grid-cols-2 xl:grid-cols-4 gap-3">
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">bootstrap</div><div class="mt-1 text-sm text-zinc-200">${data?.bootstrap?.state || 'uninitialized'}</div><div class="text-[10px] text-zinc-600 mt-1">${data?.bootstrap?.uuid_recorded ? 'filesystem UUID recorded' : 'UUID unavailable — scheduling refused'}</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">metadata database</div><div class="mt-1 text-sm text-zinc-200">${data?.metadata_database?.status || 'unavailable'}</div><div class="text-[10px] text-zinc-600 mt-1">latency ${data?.metadata_database?.latency_ms ?? 'unavailable'} · URL never shown</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">object storage</div><div class="mt-1 text-sm text-zinc-200">unavailable</div><div class="text-[10px] text-zinc-600 mt-1">v1 reports only aggregate errors; no endpoint or bucket is shown</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">cache</div><div class="mt-1 text-sm text-zinc-200">v1 free-space only</div><div class="text-[10px] text-zinc-600 mt-1">used/configured bytes require a future verified heartbeat</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">live usage</div><div class="mt-1 text-sm text-zinc-200 tabular-nums">${fmtBytes(Number(summary.logical_bytes || 0))} · ${Number(summary.logical_inodes || 0).toLocaleString()} inodes</div><div class="text-[10px] text-zinc-600 mt-1">${summary.active_attachments || 0} attachments · ${summary.active_rw_attachments || 0} RW · ${summary.uncertain_operations || 0} uncertain${Number(summary.manual_required_operations || 0) ? ` · ${summary.manual_required_operations} manual` : ''}</div>${flags.emergency_write_lock && html`<div class=${'text-[10px] mt-1 ' + (Number(summary.emergency_rw_outstanding || 0) ? 'text-amber-300' : 'text-emerald-300')}>${Number(summary.emergency_rw_outstanding || 0) ? `${summary.emergency_rw_outstanding} RW export(s) awaiting verified quiesce · ${summary.emergency_quiesce_uncertain || 0} uncertain` : 'all RW exports quiesced'}</div>`}</div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3"><div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">host compatibility + mount health</div><div class="text-[10px] text-zinc-600 mb-3">Missing/stale telemetry is unavailable and refused. The panel never infers green health from a version alone.</div>
+      <div class="table-scroll rounded border border-zinc-900"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left"><th>host</th><th>compatibility</th><th>heartbeat</th><th>mount</th><th>cache</th><th>Git</th><th>attachments</th><th>metadata/object errors</th></tr></thead><tbody class="divide-y divide-zinc-900">${hosts.map((h) => html`<tr key=${h.id}><td class="font-mono text-zinc-300">${h.id}</td><td><span class=${'badge ' + (h.compatibility === 'compatible' ? 'b-run' : h.compatibility === 'degraded' ? 'b-mut' : 'b-err')}>${h.compatibility}</span></td><td class="tabular-nums text-zinc-500">${h.heartbeat_age_s == null ? '—' : h.heartbeat_age_s + 's'}</td><td>${h.metrics == null ? 'unavailable' : h.metrics.mount_healthy ? 'healthy' : 'failed'}</td><td>${h.metrics == null ? 'unavailable' : (h.metrics.cache_pressure ? 'pressure' : fmtBytes(h.metrics.cache_free_bytes))}</td><td>${h.juicefs_git_v === 1 ? 'v1' : 'unavailable'}</td><td class="tabular-nums">${h.metrics?.active_attachments ?? '—'}</td><td class="tabular-nums text-zinc-500">${h.metrics == null ? '—' : `${h.metrics.metadata_errors ?? 0} / ${h.metrics.object_store_errors ?? 0}`}</td></tr>`)}</tbody></table></div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3"><div class="flex items-center"><div><div class="text-[11px] uppercase tracking-wider text-zinc-400">tier policy</div><div class="text-[10px] text-zinc-600 mt-1">Live, checkpoint and canonical-Git caps. Editing merges only these fields under a server-side row lock.</div></div></div>
+      <div class="table-scroll rounded border border-zinc-900 mt-3"><table class="w-full text-xs data-table"><thead class="bg-zinc-950 text-zinc-500"><tr class="text-left"><th>tier</th><th>volumes</th><th>GiB / total</th><th>inode cap</th><th>checkpoint cap / retention</th><th>RW cap</th><th>Git projects · GiB / total</th><th></th></tr></thead><tbody class="divide-y divide-zinc-900">${Object.entries(data?.tiers || {}).map(([tier, v]) => html`<tr key=${tier}><td class="font-mono text-zinc-200">${tier}</td><td>${v.juicefsVolumeMaxCount ?? 0}</td><td>${v.juicefsVolumeMaxSizeGiB ?? 0} / ${v.juicefsVolumeMaxTotalGiB ?? 0}</td><td>${Number(v.juicefsVolumeMaxInodes ?? 0).toLocaleString()}</td><td>${v.juicefsVolumeMaxSnapshotsPerVolume ?? 0} / ${v.juicefsSnapshotRetentionDays ?? 0}d</td><td>${v.juicefsVolumeMaxRwAttachments ?? 0}</td><td>${v.juicefsGitProjectMaxCount ?? 0} · ${v.juicefsGitProjectMaxSizeGiB ?? 0} / ${v.juicefsGitProjectMaxTotalGiB ?? 0}</td><td><button class="btn-secondary text-[11px]" onClick=${() => { setTierEdit(tier); setTierDraft({ ...Object.fromEntries(JUICEFS_ADMIN_LIMIT_FIELDS.map(([f]) => [f, v[f] ?? 0])), juicefsVolumeAllowRwMount: v.juicefsVolumeAllowRwMount === true }); }}>edit</button></td></tr>`)}</tbody></table></div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3 space-y-3"><div><div class="text-[11px] uppercase tracking-wider text-zinc-400">organization grant + override</div><div class="text-[10px] text-zinc-600">Grant/revoke is isolated to <span class="font-mono">juicefsVolumes</span>; Local and object-FUSE policy remains intact.</div></div>
+      <${Select} value=${orgId} onChange=${(e) => chooseOrg(e.target.value)}><option value="">select organization…</option>${(orgsData || []).map((o) => html`<option key=${o.id} value=${o.id}>${o.name || o.id} · ${o.id}</option>`)}<//>
+      ${orgId && html`<div class="frame p-3"><div class="flex gap-2 items-center mb-3"><span class="font-mono text-xs text-zinc-300">${orgId}</span><span class=${'badge ' + (orgGrant ? 'b-run' : 'b-mut')}>${orgGrant ? 'granted' : 'not granted'}</span><button class="btn-secondary ml-auto text-[11px]" onClick=${() => setOrgGrant(!orgGrant)}>${orgGrant ? 'revoke' : 'grant'}</button><button class="btn-ghost text-[11px]" disabled=${busy === 'reset JuiceFS override'} onClick=${() => call('/internal/admin/juicefs/orgs/' + encodeURIComponent(orgId), { resetLimits: true }, 'reset JuiceFS override')}>reset override</button></div><div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2">${JUICEFS_ADMIN_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${label}><${Input} type="number" min="0" step="1" value=${orgDraft[field] ?? 0} onInput=${(e) => setOrgDraft((d) => ({ ...d, [field]: Number(e.target.value) }))} /><//>`)}</div><label class="flex items-center gap-2 text-xs text-zinc-300 mt-3"><input type="checkbox" checked=${orgDraft.juicefsVolumeAllowRwMount === true} onChange=${(e) => setOrgDraft((d) => ({ ...d, juicefsVolumeAllowRwMount: e.target.checked }))} /> organization may use RW mounts within global/tier cap</label><div class="flex justify-end mt-3"><button class="btn-primary" disabled=${busy} onClick=${saveOrg}>save grant + override</button></div></div>`}
+    </div>
+
+    <div class="grid md:grid-cols-2 xl:grid-cols-4 gap-3"><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">usage drift</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${fmtBytes(Math.abs(Number(summary.usage_drift_bytes || 0)))} / ${Number(summary.usage_drift_inodes || 0).toLocaleString()} i</div><div class="text-[10px] text-zinc-600 mt-1">quota drift ${fmtBytes(Math.abs(Number(summary.quota_drift_bytes || 0)))}</div></div><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">checkpoint retention</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${summary.ready_snapshots || 0} ready · ${fmtBytes(Number(summary.snapshot_logical_bytes || 0))}</div><div class="text-[10px] text-zinc-600 mt-1">versions accounted separately from /live quota</div></div><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">Git project state</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${summary.git_projects || 0} projects · ${summary.git_workspaces || 0} workspaces</div><div class="text-[10px] text-zinc-600 mt-1">reserved ${fmtBytes(Number(summary.git_quota_bytes || 0))} · ${Number(summary.git_inode_quota || 0).toLocaleString()} i</div><div class="text-[10px] text-zinc-600 mt-1">${summary.git_logical_bytes == null ? 'logical usage unavailable pending verified host receipt' : `${fmtBytes(Number(summary.git_logical_bytes))} · ${Number(summary.git_logical_inodes || 0).toLocaleString()} i`}</div><div class="text-[10px] text-zinc-600 mt-1">drift ${fmtBytes(Math.abs(Number(summary.git_usage_drift_bytes || 0)))} · ${summary.git_billing_evidence_samples || 0} verified samples</div><div class="text-[10px] text-zinc-600 mt-1">${summary.git_retained_workspaces || 0} retained/deleting · ${summary.git_next_retention_until ? `next ${fmtDate(summary.git_next_retention_until)}` : 'no retention deadline'}</div></div><div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">billing evidence</div><div class="text-sm text-zinc-200 tabular-nums mt-1">${flags.juicefs_billing_evidence_enabled ? 'observe-only enabled' : 'disabled'}</div><div class="text-[10px] text-zinc-600 mt-1">${summary.billing_evidence_samples || 0} volume samples · ${summary.git_billing_evidence_samples || 0} Git samples</div><div class="text-[10px] text-zinc-600 mt-1">${summary.billing_evidence_outbox_pending || 0} / ${summary.git_billing_evidence_outbox_pending || 0} pending · no pricing, credits, cache or object allocation</div></div></div>
+    ${(data?.uncertain_operations || []).length > 0 && html`<div class="rounded border border-amber-900/60 bg-amber-950/15 p-3"><div class="text-[11px] uppercase tracking-wider text-amber-300 mb-2">uncertain durable operations</div><div class="text-[10px] text-amber-200/70 mb-2">Timeout/lost response is not treated as failure. Reconciliation retains the fence until a verified host receipt resolves it; a manual-required receipt stops automated retries without releasing the fence.</div><div class="font-mono text-[11px] text-zinc-400 space-y-1">${data.uncertain_operations.map((o) => html`<div key=${o.id}>${o.kind} · ${o.id} · attempt ${o.attempt}${o.manual_required_at ? ` · manual:${o.manual_resolution || 'required'}` : ''}</div>`)}</div></div>`}
+    ${tierEdit && html`<${Modal} title=${tierEdit + ' · JuiceFS limits'} onClose=${() => setTierEdit(null)} wide><div class="text-[10px] text-zinc-500 mb-3">Zero disables the operation. Backend validation also enforces consistent aggregate, rate and RW relationships.</div><div class="grid sm:grid-cols-2 gap-x-4">${JUICEFS_ADMIN_LIMIT_FIELDS.map(([field, label]) => html`<${Field} key=${field} label=${label}><${Input} type="number" min="0" step="1" value=${tierDraft[field] ?? 0} onInput=${(e) => setTierDraft((d) => ({ ...d, [field]: Number(e.target.value) }))} /><//>`)}</div><label class="flex items-center gap-2 text-xs text-zinc-300 mt-3"><input type="checkbox" checked=${tierDraft.juicefsVolumeAllowRwMount === true} onChange=${(e) => setTierDraft((d) => ({ ...d, juicefsVolumeAllowRwMount: e.target.checked }))} /> tier permits RW mounts</label><div class="flex justify-end gap-2 mt-4"><button class="btn-secondary" onClick=${() => setTierEdit(null)}>cancel</button><button class="btn-primary" disabled=${busy} onClick=${saveTier}>save limits</button></div><//>`}
+  </div>`;
+};
+
+const SETTINGS_SUBS = [
+  { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
+  { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
+  { id: 'local-volumes', label: 'local volumes', hint: 'host disk · hard limits' },
+  { id: 'juicefs-volumes', label: 'JuiceFS · development', hint: 'distributed POSIX · default off' },
+];
+
 const NAV = [
   { id: 'overview',      label: 'overview',      icon: Gauge },
   { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
     { id: 'hosts',     label: 'hosts' },
+    { id: 'cache-nodes', label: 'cache nodes' },
     { id: 'templates', label: 'templates' },
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
@@ -4366,16 +6281,52 @@ const NAV = [
     { id: 'audit',     label: 'audit' },
   ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
-  { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true },
+  { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
+    { id: 'runtime',        label: 'runtime config' },
+    { id: 'shared-volumes', label: 'shared volumes' },
+    { id: 'local-volumes',  label: 'local volumes' },
+    { id: 'juicefs-volumes', label: 'JuiceFS · development' },
+  ] },
 ];
 
+// ── URL hash ↔ nav state ─────────────────────────────────────────────────
+// The nav used to live purely in React state with nothing tying it to the
+// URL, so a refresh on e.g. fleet/cache-nodes dumped you straight back on
+// overview. Hash (not a router) because this route is `dynamic(..., { ssr:
+// false })` — Next never re-routes or re-renders the page on a hash change,
+// so this can't fight the app router — and it comes with refresh-survival,
+// working back/forward, and a bookmarkable/shareable tab for free. Shape:
+// '#section' or '#section/sub'.
+const hashFor = (sectionId, subId) => `#${sectionId}${subId ? '/' + subId : ''}`;
+
+// Parse + validate a raw location.hash against NAV. A garbage hash — unknown
+// section, a sub that belongs to a different section, or outright junk like
+// '#nonsense/xyz' or a bad %-escape — must fall back cleanly (unknown
+// section → overview, unknown sub → that section's first sub) rather than
+// blank the panel. Never throws.
+const parseHash = (raw) => {
+  let clean = (raw || '').replace(/^#/, '');
+  try { clean = decodeURIComponent(clean); } catch { /* malformed escape — fall through on the raw string */ }
+  const [sectionId, subId] = clean.split('/');
+  const sec = NAV.find((n) => n.id === sectionId) || NAV[0];
+  const subs = sec.subs || [];
+  const sub = subs.find((s) => s.id === subId) ? subId : (subs[0]?.id ?? null);
+  return { tab: sec.id, sub };
+};
+
 const Shell = ({ token, onLogout, theme, onSetTheme }) => {
-  const [tab, setTab] = useState('overview');     // active top-level section
-  const [sub, setSub] = useState(null);           // active sub-tab within the section
+  // Seeded straight from the URL hash rather than a fixed 'overview' default
+  // plus a correcting effect — ssr:false means window is always there by the
+  // time this runs, so there's no SSR mismatch to dodge, and seeding here
+  // means no one-frame flash of overview before snapping to the real tab.
+  const [tab, setTab] = useState(() => parseHash(typeof window !== 'undefined' ? window.location.hash : '').tab);
+  const [sub, setSub] = useState(() => parseHash(typeof window !== 'undefined' ? window.location.hash : '').sub);
+  const [navOpen, setNavOpen] = useState(false);  // mobile: the rail is a drawer
   const [shellTarget, setShellTarget] = useState(null);
   const [showNewSbx, setShowNewSbx] = useState(false);
   const [showNewTpl, setShowNewTpl] = useState(false);
   const [showAddHost,  setShowAddHost]  = useState(false);
+  const [showAddCache, setShowAddCache] = useState(false);
   const [showScaleway, setShowScaleway] = useState(false);
   const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
   useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
@@ -4389,6 +6340,41 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       .catch(() => setIdentity(null));
   }, []);
 
+  // Escape closes the mobile nav drawer — same reflex as every dialog here.
+  // Must stay ABOVE the loading/error early-returns below: a hook declared
+  // after them runs on the loaded render but not the loading one, which is
+  // "Rendered more hooks than during the previous render" and a blank panel.
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [navOpen]);
+
+  // Normalize the URL once on mount: a bare '/admin' has no hash at all, and
+  // an old bookmark or a hand-typed hash might not match any section — both
+  // get rewritten to whatever { tab, sub } was actually seeded above.
+  // replaceState, not a location.hash assignment (which pushes): landing on
+  // the page must not itself become a history entry, or Back would just
+  // bounce between the raw and normalized URL instead of leaving the panel.
+  useEffect(() => {
+    const normalized = hashFor(tab, sub);
+    if (window.location.hash !== normalized) history.replaceState(null, '', normalized);
+  }, []);
+
+  // Back/forward: the browser changes location.hash on its own, so pick the
+  // section/sub back up from it. This is the other half of navigate() below
+  // — between the two, the hash and { tab, sub } never drift apart.
+  useEffect(() => {
+    const onHashChange = () => {
+      const { tab: t, sub: s } = parseHash(window.location.hash);
+      setTab(t);
+      setSub(s);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
   if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
   if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
 
@@ -4398,20 +6384,27 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const subs = section.subs || [];
   const activeSub = subs.find((s) => s.id === sub) ? sub : (subs[0]?.id ?? null);
   // Deep-link helper used by the sidebar + cross-screen links (e.g. topology →
-  // hosts). Switching section resets to its first sub-tab unless one is named.
+  // hosts) and both sub-tab strips below. Switching section resets to its
+  // first sub-tab unless one is named. Also pushes the hash — that's the
+  // actual fix for "refresh on cache-nodes dumps you back on overview", and
+  // it's what gives Back/Forward a real trail to walk.
   const navigate = (sectionId, subId) => {
     const sec = NAV.find((n) => n.id === sectionId);
+    const resolvedSub = subId || sec?.subs?.[0]?.id || null;
     setTab(sectionId);
-    setSub(subId || sec?.subs?.[0]?.id || null);
+    setSub(resolvedSub);
+    setNavOpen(false);   // mobile: the drawer got you here, get out of the way
+    const h = hashFor(sectionId, resolvedSub);
+    if (window.location.hash !== h) window.location.hash = h;
   };
 
   const Body = () => {
     switch (tab) {
       case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
       case 'fleet':
-        return activeSub === 'templates'
-          ? html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`
-          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
+        if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
+        if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} onAdd=${() => setShowAddCache(true)} /><//>`;
+        return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
         if (activeSub === 'invites') return html`<${Card} title="beta invites · admin"><${InvitesTab} token=${token} /><//>`;
@@ -4428,29 +6421,56 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
-      case 'settings':  return html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`;
+      case 'settings': {
+        // One page, four sections, reachable horizontally. The sidebar and the
+        // mobile strip already route these (NAV.settings.subs); this strip is
+        // what makes them reachable on desktop without hunting the rail, and it
+        // shares the same navigate() so the hash stays deep-linkable.
+        // Keep this fallback aligned with SETTINGS_SUBS[0] and NAV.settings.subs[0],
+        // or landing on #settings shows one tab while another reads as active.
+        const current = SETTINGS_SUBS.find((s) => s.id === activeSub)?.id ?? SETTINGS_SUBS[0].id;
+        return html`<div class="space-y-4">
+          <div class="hidden md:flex tabs-scroll items-stretch gap-1 border-b border-zinc-800 pb-px">
+            ${SETTINGS_SUBS.map((s) => html`
+              <button key=${s.id} onClick=${() => navigate('settings', s.id)}
+                title=${s.hint}
+                class=${'px-3 py-2 text-xs whitespace-nowrap shrink-0 border-b-2 -mb-px transition-colors '
+                  + (current === s.id
+                    ? 'border-brand-500 text-brand-400'
+                    : 'border-transparent text-zinc-500 hover:text-zinc-200')}>
+                ${s.label}
+              </button>`)}
+          </div>
+          ${current === 'shared-volumes' && html`<${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//>`}
+          ${current === 'local-volumes'  && html`<${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//>`}
+          ${current === 'juicefs-volumes' && html`<${Card} title="JuiceFS Shared Volumes · Development"><${JuicefsAdminView} token=${token} /><//>`}
+          ${current === 'runtime'        && html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
+        </div>`;
+      }
       default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
     }
   };
 
   // One sidebar entry: a section button + (when active and sectioned) its inline
   // sub-tab list. Active treatment mirrors the user dashboard (brand accent).
+  // Rows are taller below md (py-2.5 vs py-1.5) — the desktop rail is a dense
+  // pointer target, the drawer is a thumb target.
   const navItem = (n) => {
     const active = tab === n.id;
     return html`
       <div key=${n.id}>
         <button onClick=${() => navigate(n.id)}
-          class=${`w-full px-4 py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
-          <${n.icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+          class=${`w-full px-4 py-2.5 md:py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
+          <${n.icon} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
           <span>${n.label}</span>
           ${n.id === 'observability' && html`<${StuckBadge} token=${token} />`}
         </button>
         ${active && n.subs && html`
           <div class="pb-1">
             ${n.subs.map((s) => html`
-              <button key=${s.id} onClick=${() => setSub(s.id)}
-                class=${`w-full pl-10 pr-4 py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
-                <span class=${`w-1 h-1 rounded-full ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
+              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
+                class=${`w-full pl-10 pr-4 py-2 md:py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
+                <span class=${`w-1 h-1 rounded-full shrink-0 ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
                 <span>${s.label}</span>
               </button>`)}
           </div>`}
@@ -4459,12 +6479,27 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
   return html`
     <div class="h-screen flex overflow-hidden">
-      <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
-      <aside class="w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto">
+      <!-- Mobile scrim. Always mounted so the drawer can fade rather than pop;
+           pointer-events-none while closed keeps it out of the way. -->
+      <div onClick=${() => setNavOpen(false)} aria-hidden="true"
+        class=${'fixed inset-0 z-40 bg-black/60 md:hidden transition-opacity duration-200 '
+          + (navOpen ? 'opacity-100' : 'opacity-0 pointer-events-none')}></div>
+
+      <!-- sidebar — a static rail at md+, an overlay drawer below it. Always
+           mounted (never conditionally rendered) so it can slide both ways and
+           so its poll clock / sign-out stay in the tree. -->
+      <aside class=${'w-64 md:w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto '
+          + 'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-out will-change-transform '
+          + (navOpen ? 'translate-x-0 ' : '-translate-x-full ')
+          + 'md:static md:z-auto md:translate-x-0 md:transition-none'}>
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
           <${PtLogo} />
           <span class="text-zinc-600">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
+          <button onClick=${() => setNavOpen(false)} aria-label="Close navigation"
+            class="md:hidden ml-auto -mr-1 w-8 h-8 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
+            <${X} className="w-4 h-4" strokeWidth=${1.5} />
+          </button>
         </div>
         <nav class="flex-1 py-2 overflow-y-auto">
           ${NAV.filter((n) => !n.bottom).map(navItem)}
@@ -4473,15 +6508,23 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           ${NAV.filter((n) => n.bottom).map(navItem)}
         </div>
         <div class="border-t border-zinc-800 p-3 space-y-1.5">
+          <!-- Identity lives here as well as in the header: below lg the header
+               has no room for an email address, and "who am I signed in as" is
+               not something an operator panel should ever hide. -->
+          ${identity?.email && html`
+            <div class="lg:hidden pb-1.5 mb-0.5 border-b border-zinc-900">
+              <div class="text-[9px] uppercase tracking-wider text-zinc-600">signed in as</div>
+              <div class="text-[10px] text-zinc-300 truncate" title=${identity.email}>${identity.email}</div>
+            </div>`}
           <div class="flex items-center gap-2 text-[10px] text-zinc-600">
             <span class="w-1.5 h-1.5 bg-emerald-500"></span>
             <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
             <span class="ml-auto">3s poll</span>
           </div>
-          <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1">
+          <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
           </button>
-          <button onClick=${onLogout} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1">
+          <button onClick=${onLogout} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
           </button>
           <div class="text-[9px] text-zinc-600 tracking-wider mt-2">${BUILD}</div>
@@ -4490,11 +6533,17 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
       <!-- main — the only thing that scrolls -->
       <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm">
-          <span class="text-zinc-500">$</span>
-          <span class="text-sm text-zinc-200">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
-          <span class="text-[10px] text-zinc-600 caret"></span>
-          <div class="ml-auto flex items-center gap-2">
+        <div class="px-2 md:px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-30 bg-zinc-950/95 backdrop-blur-sm">
+          <button onClick=${() => setNavOpen(true)} aria-label="Open navigation"
+            class="md:hidden -ml-1 w-9 h-9 shrink-0 inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <line x1="3" x2="21" y1="6" y2="6" /><line x1="3" x2="21" y1="12" y2="12" /><line x1="3" x2="21" y1="18" y2="18" />
+            </svg>
+          </button>
+          <span class="text-zinc-500 hidden sm:inline">$</span>
+          <span class="text-[13px] sm:text-sm text-zinc-200 truncate min-w-0">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
+          <span class="text-[10px] text-zinc-600 caret hidden sm:inline"></span>
+          <div class="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div class="inline-flex frame overflow-hidden" role="group" aria-label="Color theme">
               ${[['light', Sun], ['system', Monitor], ['dark', Moon]].map(([m, Icon]) => html`
                 <button key=${m} onClick=${() => onSetTheme(m)} title=${'Theme: ' + m} aria-label=${'Theme: ' + m} aria-pressed=${theme === m}
@@ -4503,22 +6552,38 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
                 </button>`)}
             </div>
             ${identity?.email && html`
-              <span class="text-[11px] text-zinc-500">signed in as</span>
-              <span class="text-[11px] text-zinc-200 tabular-nums">${identity.email}</span>
+              <span key="identity-label" class="text-[11px] text-zinc-500 hidden xl:inline">signed in as</span>
+              <span key="identity-email" class="text-[11px] text-zinc-200 tabular-nums hidden lg:inline max-w-[220px] truncate" title=${identity.email}>${identity.email}</span>
             `}
-            <button onClick=${onLogout}
+            <button onClick=${onLogout} title="sign out" aria-label="sign out"
               class="text-[11px] text-zinc-300 hover:text-red-300 border border-zinc-800 hover:border-red-500/40 px-2 py-1 flex items-center gap-1.5 transition">
-              <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
+              <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /><span class="hidden sm:inline">sign out</span>
             </button>
           </div>
         </div>
-        <div class="p-3">${Body()}</div>
+
+        <!-- Sub-tabs below md. They live in the drawer too, but a drawer
+             round-trip per sub-tab is not a workable way to move between
+             'billing' and 'credits'; this strip is thumb-reachable and scrolls
+             sideways when the labels overrun the width. -->
+        ${subs.length > 0 && html`
+          <div class="md:hidden tabs-scroll flex items-stretch gap-1 px-2 py-1.5 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur-sm sticky top-11 z-20">
+            ${subs.map((s) => html`
+              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
+                class=${'px-2.5 py-1.5 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
+                  + (activeSub === s.id ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500')}>
+                ${s.label}
+              </button>`)}
+          </div>`}
+
+        <div class="p-2 sm:p-3">${Body()}</div>
       </main>
 
       ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}
       ${showNewSbx && html`<${NewSandboxModal} token=${token} templates=${data?.templates} onClose=${() => setShowNewSbx(false)} onCreated=${reload} />`}
       ${showNewTpl && html`<${NewTemplateModal} token=${token} onClose=${() => setShowNewTpl(false)} onCreated=${reload} />`}
       ${showAddHost && html`<${NewHostModal} token=${token} onClose=${() => setShowAddHost(false)} onMinted=${() => { setShowAddHost(false); reload(); }} />`}
+      ${showAddCache && html`<${NewCacheNodeModal} token=${token} onClose=${() => setShowAddCache(false)} onMinted=${() => { setShowAddCache(false); reload(); }} />`}
       ${showScaleway && html`<${ScalewayProvisionModal} token=${token} onClose=${() => setShowScaleway(false)} />`}
     </div>`;
 };
@@ -4585,8 +6650,8 @@ const App = () => {
   // sign-in + loading screens stay dark. DialogHost sits inside the scope so its
   // uiConfirm/uiAlert dialogs match the current theme.
   return React.createElement(ChartThemeCtx.Provider, { value: resolvedTheme }, html`<div class=${resolvedTheme === 'light' ? 'pt-light' : ''}>
-    <${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} />
-    <${DialogHost} />
+    <${Shell} key="shell" token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} />
+    <${DialogHost} key="dialogs" />
   </div>`);
 };
 

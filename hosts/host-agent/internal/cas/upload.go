@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path"
 	"sync"
@@ -44,6 +45,66 @@ func ChunkKey(prefix, sha string) string {
 	// failure mode on very busy templates.
 	return path.Join(prefix, ChunkKeyPrefix, sha[:2], sha)
 }
+
+// TrashChunkKeyPrefix is where the control-plane sweep parks a chunk it believes
+// is unreferenced, instead of deleting it.
+//
+// It is a SIBLING of ChunkKeyPrefix, and that separation is load-bearing rather
+// than cosmetic: a LIST over chunks/ must not see the trash it just wrote, and a
+// writer's dedup HEAD over chunks/ must not see a quarantined object and skip an
+// upload on the strength of it.
+//
+// What the separation does NOT do is make the move safe to race, which is what
+// this comment used to claim. The claimed rescue — "a concurrent writer
+// HEAD-misses and simply re-uploads" — only holds for a writer whose HEAD lands
+// AFTER the move. In the ordering that actually dominates, the writer HEADs a
+// chunk the sweep has already classified and is about to move, HITS, skips its
+// upload, and publishes a manifest referencing a doomed chunk. A HEAD does not
+// move LastModified, so the sweep's 48 h freshness cutoff gives a chunk that was
+// re-referenced one second ago exactly as much protection as one nothing has
+// touched in a month: none.
+//
+// Measured on the prod bucket 2026-08-19: of 27,875 quarantined-but-still-
+// referenced SHAs, 27,866 had NO live copy under chunks/. The re-upload rescue
+// worked for 9 of them — 0.03%. 822 of 1,642 template manifests (50%) reference
+// at least one quarantined chunk, i.e. half of prod's templates boot today only
+// because of the reader fallback below.
+//
+// Two things close that window, neither of them the namespace split:
+//   - the writer refreshes LastModified on a dedup hit (see the refresh branch in
+//     ChunkAndUpload), which puts a re-referenced chunk back outside the 48 h
+//     cutoff so the NEXT sweep cannot classify it, and
+//   - the reader copies a verified quarantine hit back into chunks/ (see
+//     Materializer.fetchChunk), which turns each residual race from a permanent
+//     trash dependency into a one-time event.
+//
+// The fallback itself remains the last line: a chunk swept while still
+// referenced is served rather than lost.
+const TrashChunkKeyPrefix = "chunks-trash"
+
+// TrashChunkKey is ChunkKey's counterpart in the quarantine namespace.
+func TrashChunkKey(prefix, sha string) string {
+	return path.Join(prefix, TrashChunkKeyPrefix, sha[:2], sha)
+}
+
+// TrashWireVersion is the quarantine-reader contract this binary implements: it
+// says "my materializer falls back to TrashChunkKey() when a chunk is missing
+// from ChunkKey()". The agent advertises it on register and on every heartbeat,
+// and the control-plane sweep refuses to move a chunk into the quarantine while
+// any host in the fleet reports less (apps/api/src/casGC.ts).
+//
+// That gate is the point. The sweep and the reader ship in the same commit but
+// reach production on two different rollouts, and in between "quarantined" and
+// "deleted" are the same thing to a host that does not look in the trash. Bump
+// this ONLY together with a change to the key layout above, and expect the
+// fleet to be refused a sweep until the roll completes — that refusal is the
+// feature.
+//
+// A build constant rather than a runtime probe, unlike secretsWireVersion:
+// there is nothing to arm. The fallback is a code path in Materializer, so a
+// binary that contains it can always take it. A host with no S3 at all reports
+// it too and is harmless — it never fetches a chunk from either namespace.
+const TrashWireVersion = 1
 
 // ManifestKey returns the S3 key for a template's manifest.
 func ManifestKey(prefix, templateID string) string {
@@ -85,6 +146,16 @@ type UploadOptions struct {
 	// path there's no subprocess to wrap. nil (the default, e.g. cross-host
 	// resume) leaves priority at best-effort where fetch latency matters.
 	LowerIOPriority func() (ok bool, unlock func())
+	// ProducerEncodedChunkCache publishes each distinct chunk THIS UPLOAD
+	// CREATED to L2, only after that chunk is authoritative in S3. The bounded
+	// synchronous call completes before the manifest is published, so the first
+	// consumer of fresh content can hit L2. Cache failures never fail the
+	// authoritative upload.
+	//
+	// A dedup hit is deliberately NOT offered: see the dedup branch in
+	// ChunkAndUpload for why re-offering content S3 already holds was ~99% of
+	// this host's L2 write traffic and stored almost nothing.
+	ProducerEncodedChunkCache ProducerEncodedChunkCache
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -135,7 +206,40 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	tStart := time.Now()
 	var uploaded atomic.Int64 // count of chunks we actually PUT (not dedup-skipped)
 	var bytesUploaded atomic.Int64
+	// refreshed = dedup hits whose LastModified we bumped so the sweep can see
+	// this manifest's reference; refreshErrs = bumps that failed and left the
+	// chunk exposed to the next classification. Both are in the summary line
+	// because "how many references are invisible to the GC" is the number that
+	// tells us whether this fix is working, and there is no other place a
+	// per-upload count of it survives.
+	var refreshed, refreshErrs atomic.Int64
 	var firstErr atomic.Value // first error encountered, returned to caller
+	var producerFills, producerFillErrors atomic.Int64
+	var producerFillAttempted sync.Map
+	fillProducerCache := func(sha string, encoded []byte) {
+		if opts.ProducerEncodedChunkCache == nil {
+			return
+		}
+		// Memory snapshots contain thousands of identical zero-page chunks. One
+		// authoritative PUT per distinct SHA is sufficient and avoids turning
+		// producer warming into duplicate cache traffic.
+		if _, loaded := producerFillAttempted.LoadOrStore(sha, struct{}{}); loaded {
+			return
+		}
+		if err := opts.ProducerEncodedChunkCache.PutProducer(ctx, sha, encoded); err != nil {
+			producerFillErrors.Add(1)
+			return
+		}
+		producerFills.Add(1)
+	}
+	var primeWG sync.WaitGroup
+	primeSourceCache := func(sha string, data []byte) {
+		primeWG.Add(1)
+		go func() {
+			defer primeWG.Done()
+			primeLocalCache(sha, data)
+		}()
+	}
 
 	// Lower THIS goroutine's (the producer's — it does every f.ReadAt over the
 	// whole rootfs) I/O priority to idle when the caller asked. See the option doc.
@@ -147,6 +251,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 
 	sem := make(chan struct{}, opts.Parallelism)
 	var wg sync.WaitGroup
+	var readErr error
 
 	for i := 0; i < chunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
@@ -159,7 +264,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		offset := int64(i) * int64(ChunkSize)
 		n, rerr := f.ReadAt(buf, offset)
 		if rerr != nil && rerr != io.EOF {
-			return nil, fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
+			readErr = fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
+			break
 		}
 		chunk := buf[:n]
 		if len(chunk) == 0 {
@@ -188,15 +294,67 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			key := ChunkKey(s3.KeyPrefix(), sha)
 			mc := s3.Mc()
 			bucket := s3.Bucket()
+			encodedBody := func() []byte {
+				if compressEnabled {
+					return encodeChunk(data)
+				}
+				return data
+			}
 
 			// HEAD first to avoid re-uploading existing chunks. ~80%
 			// hit rate in practice on derived templates.
 			if !opts.SkipExistenceCheck {
 				sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
-				_, serr := mc.StatObject(sctx, bucket, key, minio.StatObjectOptions{})
+				oi, serr := mc.StatObject(sctx, bucket, key, minio.StatObjectOptions{})
 				scancel()
-				if serr == nil {
-					// Already in S3, but also drop a copy in the local
+				dedup := serr == nil
+				// A dedup hit is a REFERENCE, and until now it left no trace S3
+				// could see. The control-plane sweep classifies a chunk as orphaned
+				// from a LIST plus a 48 h LastModified cutoff, and a HEAD does not
+				// move LastModified — so the chunk this manifest is about to depend
+				// on can be classified, moved to chunks-trash/, and eventually
+				// reclaimed, with the reference recorded nowhere the sweep looks.
+				// See TrashChunkKeyPrefix for what that cost in prod. Touching the
+				// object is how the reference becomes visible.
+				if dedup && time.Since(oi.LastModified) > dedupRefreshMaxAge {
+					switch rerr := refreshChunkMTime(ctx, mc, bucket, key); {
+					case rerr == nil:
+						refreshed.Add(1)
+					case isNoSuchKey(rerr):
+						// The object went away between the HEAD and the copy: the
+						// sweep moved it in exactly the window this whole branch
+						// exists because of. We are holding the chunk's bytes, so
+						// fall through to the normal PUT and put a live copy back
+						// under chunks/. This is the self-heal the old comment
+						// claimed already happened by accident.
+						dedup = false
+					default:
+						// Anything else — throttle, 5xx, timeout — leaves the chunk
+						// where it was and the dedup skip is still correct bytes-wise.
+						// Proceed as before: the control-plane guards and the reader's
+						// trash fallback both still stand behind this.
+						refreshErrs.Add(1)
+					}
+				}
+				if dedup {
+					// NOT offered to L2. A successful HEAD proves the immutable SHA
+					// is already authoritative in S3, which means some earlier upload
+					// created it and pushed it to L2 on the branch below. Re-offering
+					// it on every subsequent snapshot is work whose expected value is
+					// almost exactly zero: measured on the production node over 120 s,
+					// 1,051 offered PUTs produced 218 refusals and only 125 new
+					// entries, so ~88% of everything offered was redundant. A typical
+					// stop-snap pushed ~40 GiB to store ~15 MB of genuinely new bytes,
+					// and the refusals it manufactured fell on the writes that DID
+					// carry new content.
+					//
+					// Dropping it costs one S3 fetch on a chunk L2 has since evicted —
+					// the read-through fill path (Materializer.fillEncodedChunkCache)
+					// puts it back on that first miss, which is exactly the pre-L2
+					// behaviour and exactly what happens for any chunk this host never
+					// uploaded in the first place.
+					//
+					// Already in S3, but still drop a copy in the local
 					// chunk cache for the source host. Without this, a
 					// cross-host migration that lands BACK on the upload
 					// host (common during /resume bouncing) re-pulls
@@ -205,13 +363,13 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 					// avoidable S3 GET on the second pt-base migrate
 					// round-trip; scales with workload diff.
 					//
-					// Background goroutine: caching is best-effort and
-					// must not stall the upload worker. Holding the sem
+					// Cache asynchronously relative to the upload slot. Holding the sem
 					// slot while writing 1 MiB to disk turned 7 s memory
 					// uploads into 28 s (768 sequential writes blocking
-					// the next round of S3 PUTs). Spawn a detached writer
-					// and release the upload slot immediately.
-					go primeLocalCache(sha, data)
+					// the next round of S3 PUTs). The separate wait group
+					// releases that slot immediately while still ensuring
+					// no cache writer survives ChunkAndUpload's return.
+					primeSourceCache(sha, data)
 					return // already exists
 				}
 			}
@@ -223,10 +381,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			// the same S3 key and the readers' decode auto-detects
 			// the envelope. See cas/codec.go for the wire format and
 			// rollout invariants.
-			body := data
-			if compressEnabled {
-				body = encodeChunk(data)
-			}
+			body := encodedBody()
 			// Retry transient scw stalls — one slow chunk PUT must not fail the
 			// whole snapshot upload (which would force cross-host migrate onto
 			// the rsync fallback). 60s per try, 3 tries.
@@ -236,14 +391,19 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			}
 			uploaded.Add(1)
 			bytesUploaded.Add(int64(len(body)))
-			// Same primer for newly-uploaded chunks. Background for the
-			// same reason as the HEAD-hit branch above: writing the chunk
-			// to local disk must not block the next round of S3 PUTs.
-			go primeLocalCache(sha, data)
+			// Never publish to L2 before S3 accepts the same immutable SHA.
+			// This preserves S3 as the only durability and authorization origin.
+			fillProducerCache(sha, body)
+			// Same tracked asynchronous primer for newly-uploaded chunks.
+			primeSourceCache(sha, data)
 		}(i, shaHex, chunk)
 	}
 
 	wg.Wait()
+	primeWG.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
 	if e := firstErr.Load(); e != nil {
 		return nil, e.(error)
 	}
@@ -269,9 +429,102 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d bytes_new=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), bytesUploaded.Load(), dur, mkey)
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d refreshed=%d refresh_errs=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), refreshed.Load(), refreshErrs.Load(), bytesUploaded.Load(),
+		producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
+}
+
+// dedupRefreshMaxAge is how old a dedup-hit chunk may be before ChunkAndUpload
+// touches it to record that this upload just took a reference on it.
+//
+// WHY 24 h, and why that is provably enough:
+//
+// The control-plane sweep can only classify a chunk as orphaned if its
+// LastModified is at least 48 h old at LIST time (apps/api/src/casGC.ts). So a
+// chunk younger than 24 h at HEAD-hit time is not classified now, and cannot be
+// classified by any LIST that starts within the next 24 h either — by then it is
+// at most 48 h old, which is exactly the boundary, and a sweep that starts
+// before that boundary cannot cross it mid-run: prod sweeps run 4-9 h, and
+// 24 + 9 = 33 < 48 leaves 15 h of margin. Anything old enough to be classifiable
+// at all (>= 48 h) is by definition older than 24 h and is therefore ALWAYS
+// refreshed. There is no age at which a chunk is both classifiable and skipped.
+//
+// The cost is bounded at one copy per distinct chunk per 24 h across the whole
+// fleet, because the refresh is what makes the next HEAD read young. On the
+// ~80%-dedup workload that is a few thousand zero-byte server-side copies a day
+// against hundreds of thousands of HEADs.
+const dedupRefreshMaxAge = 24 * time.Hour
+
+// dedupRefreshTimeout bounds one refresh attempt, in the same spirit as the 5 s
+// stat above it: a metadata-only server-side copy is a single round-trip with no
+// payload, and this must never become a way for a stalled endpoint to hold an
+// upload worker. There is no retry — a missed refresh costs one more sweep cycle
+// of exposure for that chunk, not correctness, and the reader-side restore in
+// Materializer.fetchChunk still covers the outcome.
+const dedupRefreshTimeout = 10 * time.Second
+
+// refreshChunkMTime bumps a chunk's LastModified without moving its bytes, by
+// copying the object onto itself with the metadata-REPLACE directive. (S3
+// rejects a self-copy that does NOT replace metadata — "this copy request is
+// illegal" — so the directive is load-bearing, not decoration.)
+//
+// THE ETAG IS PRESERVED, and that is not incidental. Chunks are single-part
+// 1 MiB PUTs, so their ETag is the content MD5, and a metadata-replacing
+// server-side copy of a single-part object re-writes metadata around the same
+// bytes and returns the same MD5. The control plane's quarantineChunk compares
+// the ETag it copied against the ETag at rest and REFUSES to delete the source
+// when they differ; if a refresh could change an ETag it would start failing
+// those comparisons on chunks it never touched. The test fake asserts the
+// preservation for the same reason.
+//
+// Content-Type is carried across explicitly because REPLACE means "the
+// destination gets exactly the metadata in this request" — omitting it would
+// silently retype every refreshed chunk. No storage class is sent, so a refresh
+// writes the bucket default; that is correct today (no lifecycle transitions on
+// this bucket) but is the thing to revisit first if chunks/ ever gets a cold
+// tier, since a self-copy resets lifecycle age by design.
+//
+// Takes a hostInflight slot: this is an S3 request like any other, and the whole
+// point of that gate is that the host's in-flight request count is bounded
+// across all concurrent uploads (see hostInflight). A refresh storm during nine
+// simultaneous stop-snapshots must not be the thing that reintroduces the
+// oversubscription putWithRetry exists to prevent.
+func refreshChunkMTime(ctx context.Context, mc *minio.Client, bucket, key string) error {
+	select {
+	case hostInflight <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-hostInflight }()
+
+	cctx, cancel := context.WithTimeout(ctx, dedupRefreshTimeout)
+	defer cancel()
+	_, err := mc.CopyObject(cctx,
+		minio.CopyDestOptions{
+			Bucket:          bucket,
+			Object:          key,
+			ReplaceMetadata: true,
+			UserMetadata:    map[string]string{"Content-Type": "application/octet-stream"},
+		},
+		minio.CopySrcOptions{Bucket: bucket, Object: key})
+	return err
+}
+
+// isNoSuchKey reports whether an S3 error means the object is not there, as
+// opposed to "the request failed". The distinction decides whether a failed
+// refresh falls through to a re-upload (the chunk is gone, we hold its bytes) or
+// keeps the dedup skip (the chunk is fine, our request was not). Both the S3
+// error code and the bare 404 are accepted: object stores differ on which they
+// send for a missing COPY SOURCE, and getting this wrong in the conservative
+// direction costs a re-upload while getting it wrong the other way loses the
+// self-heal entirely.
+func isNoSuchKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	resp := minio.ToErrorResponse(err)
+	return resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound
 }
 
 // putWithRetry PUTs an object, retrying transient failures (a stalled scw
@@ -280,6 +533,38 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 // timeout; the parent ctx (the 30-min snap→S3 budget) still bounds the total.
 // One transient stall on any single object must not fail the whole snapshot
 // upload and demote cross-host migration to the (cross-DC-broken) rsync path.
+// hostInflight bounds S3 PUTs IN FLIGHT ACROSS THE WHOLE HOST, not per upload.
+//
+// UploadOptions.Parallelism (64) bounds one ChunkAndUpload call. Nothing bounded
+// the number of CONCURRENT calls, so the fan-out multiplied. Prod .119,
+// 2026-07-29 20:59 — nine stop-snapshot uploads landing together:
+//
+//	uploaded id=sbx_…YXQ chunks=40960 new=14 bytes_new=14680064 elapsed=1m0.937s
+//	uploaded id=sbx_…HZ3 chunks=40960 new=16 bytes_new=16777216 elapsed=1m0.636s
+//	…7 more, all ~1m0.x
+//
+// Nine × 64 = ~576 requests at once. Each upload moved only ~15 MB of new data —
+// work that takes about a second — yet every one took just over 60 s, because
+// individual PUTs starved and tripped their 60 s per-try deadline before the
+// retry succeeded. Over that day: 1216 first-attempt timeouts, 26 second, ZERO
+// third. Nothing failed; the host just spent minutes waiting on connections it
+// had oversubscribed itself.
+//
+// This is the 2026-07-21 archive-storm shape (see archiveGate) in a path that
+// fix missed: pauseAndSave ships the stop-snapshot from a bare `go func()` with
+// no gate at all, so every concurrent /stop multiplied the fan-out again.
+//
+// Capping the NUMBER OF UPLOADS would be the wrong lever — these are ~15 MB of
+// deduped delta each, so serialising them behind a slot makes eight of them WAIT
+// on work worth about a second. The contended resource is in-flight requests, so
+// that is what is bounded: one upload alone still gets its full 64 and behaves
+// exactly as before, while nine now share 64 instead of demanding 576.
+//
+// Sized to the previous single-upload default, deliberately: it was tuned
+// against this NIC and endpoint (see defaultParallelism) and one upload's
+// behaviour must not change.
+var hostInflight = make(chan struct{}, defaultParallelism)
+
 func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration, tries int) error {
 	var last error
 	for a := 0; a < tries; a++ {
@@ -290,11 +575,23 @@ func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body [
 			case <-time.After(time.Duration(a) * 500 * time.Millisecond):
 			}
 		}
+		// Take a host-wide slot for THIS attempt only. Acquired here, after the
+		// backoff above, so a sleeping retry never occupies capacity another
+		// uploader could be using. See hostInflight.
+		select {
+		case hostInflight <- struct{}{}:
+		case <-ctx.Done():
+			if last != nil {
+				return last
+			}
+			return ctx.Err()
+		}
 		pctx, cancel := context.WithTimeout(ctx, perTry)
 		_, err := s3.Mc().PutObject(pctx, bucket, key,
 			bytes.NewReader(body), int64(len(body)),
 			minio.PutObjectOptions{ContentType: contentType})
 		cancel()
+		<-hostInflight
 		if err == nil {
 			return nil
 		}

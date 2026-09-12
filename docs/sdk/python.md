@@ -80,7 +80,7 @@ Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the h
 |---|---|
 | `sandboxes.get(id)` | raw row (`dict`) |
 | `sandboxes.connect(id)` | hydrated `Sandbox` handle (404 raises `NotFoundError`) |
-| `sandboxes.list(limit=50, offset=0, state=None)` | `{rows, total, has_more}` |
+| `sandboxes.list(limit=50, offset=0, state=None, runtime=None)` | `{rows, total, has_more}` |
 | `sandboxes.iter(state=None, page_size=100)` | generator over every page |
 | `sandboxes.rename(id, name)` | set or clear the name (`None` clears; 409 if taken) |
 | `sandboxes.delete(id)` | delete (also `sbx.delete()`) |
@@ -117,6 +117,31 @@ sbx.run_code("print(sum(range(10)))")  # lang defaults to the sandbox language
 | `exec(cmd, timeout_ms=30_000)` | argv list or string; returns `ExecResult`; `.check()` raises on nonzero exit |
 | `sh(script, timeout_ms=30_000)` | sugar for `exec(["sh", "-c", script])` |
 | `run_code(code, lang=None, timeout_ms=30_000)` | `lang`: `python`, `bash`, `node`, or `sh`; defaults to the create-time `language` |
+
+### Run something that outlives the call
+
+Use `sbx.process` for a server, build, watcher, or REPL that should keep running
+after the starting request returns.
+
+```python
+p = sbx.process.start(["npm", "run", "dev"], cwd="/app")
+
+for ev in p.stream():
+    if ev.type in ("stdout", "stderr"):
+        print(ev.data, end="")
+    if ev.type == "exit":
+        break
+
+p.signal("SIGTERM")
+```
+
+`sbx.process.start()` returns a `Process`. Use it to stream or read output, send
+input, wait for completion, stop the program, or resize a PTY. Use
+`sbx.process.get(handle)` to reconnect later and `sbx.process.list()` to see the
+processes in a sandbox.
+
+See [managed processes](../processes.md) for when to use this API and the
+[API reference](/docs/api) for its complete contract.
 
 ### Files
 
@@ -199,6 +224,46 @@ Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, 
 
 `build()` waits until the build finishes. Pass `wait_ms=0` to skip the wait and poll later.
 
+## Spend a secret without holding it
+
+`client.secrets` stores an organization credential the sandbox never receives. The egress proxy writes it into the headers you name, for the exact hosts you allow. The value is never returned by any method.
+
+A binding grants the authority to make those requests, not access to the credential. It is not a claim that the sandbox can never read the value: a host you allow that echoes it back discloses it. Allow only hosts that consume the credential — see [secrets](../secrets.md#choose-the-allowed-hosts).
+
+```python
+secret = client.secrets.create(
+    "search-api",
+    f"Bearer {os.environ['SEARCH_API_KEY']}",   # the FINISHED header value
+    allow=["api.example.com"],         # exact hostnames, no wildcards
+    headers=["authorization"],
+)
+# attach at create — the egress it needs is applied before the VM boots
+sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"])
+sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum")   # the proxy adds the header
+```
+
+Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`OpenAI(api_key="unused")`) — the proxy overwrites the header the guest set.
+
+| `client.secrets` | |
+|---|---|
+| `create(name, value, *, allow, headers, description?, on_echo?)` | Store a credential; returns metadata |
+| `list(limit?, cursor?)` | `{items, total, cursor}` |
+| `get(id)` | Metadata plus this secret's live bindings |
+| `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or the routing decision |
+| `rotate(id, value)` | New value, same bindings — bound sandboxes are not recreated |
+| `delete(id)` | Revoke every binding and erase the value |
+| `bind(sandbox_id, secret, alias=…)` | Let one sandbox spend it (`env_name` is the same field, still accepted positionally) |
+| `unbind(binding_id)` | Revoke one binding |
+
+| On a sandbox | |
+|---|---|
+| `sandboxes.create(…, secrets=[...])` | Attach at create (≤16). Entries are `"name"` or `{"secret": …, "alias": …, "header": …}` |
+| `sbx.secrets.list()` | What this box carries, and whether it is `armed` / `arming` / `unavailable` |
+| `sbx.secrets.set([...])` | Make the attached set be exactly this — re-sending an unchanged set is a no-op |
+| `sbx.secrets.detach(alias)` | Drop one, by the key you gave it |
+
+The allowlist is the security boundary: a sandbox can spend the credential against any host on it. A header transform carries a static, pre-formatted credential and cannot carry anything the client computes over (AWS SigV4, HMAC body signing, presigned URLs). Read [secrets](../secrets.md) before you widen an allowlist or design around the boundary.
+
 ## Other client methods
 
 | Method | |
@@ -247,3 +312,10 @@ except RateLimitError as e:
 ```
 
 Branch on `.code` for conflict detail, for example `sandbox_not_running`.
+## Workers
+
+```python
+client.workers.deploy("pi-agent", wrangler=platinum.parse_jsonc(Path("wrangler.jsonc").read_text()), bundle=Path("dist/worker.js").read_bytes())
+client.workers.list()                      # {"workers": [{name, script_name, version, cells}]}
+client.workers.activate("pi-agent", version)
+```

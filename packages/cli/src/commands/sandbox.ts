@@ -1,7 +1,8 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { GLOBAL_ARGS, handler, spinner, note } from '../util';
+import { Sandbox } from '@platinum-dev/sdk';
+import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -37,8 +38,58 @@ const COLS: Column[] = [
   { key: 'state', get: (r) => stateColor(String(r.state ?? '-')) },
   { key: 'template', get: (r) => r.templateName || r.template_name || r.template || '-' },
   { key: 'region', get: (r) => r.region || '-' },
+  // Only a non-default runtime is worth a cell: every sandbox was a microVM before runtimes existed.
+  { key: 'runtime', get: (r) => (r.runtime && r.runtime !== 'microvm') ? r.runtime : paint.dim('-') },
   { key: 'age', header: 'age', get: (r) => AGE(r.createdAt || r.created_at) },
 ];
+
+// citty gives a string for one --secret and an array for several. Commas split
+// too, because a secret name and a `sec_…` id can never contain one (both are
+// [a-z0-9_-] / Crockford base32), so there is no ambiguity to trade away.
+const secretRefs = (v: unknown): string[] =>
+  (v === undefined ? [] : (Array.isArray(v) ? v : [v]))
+    .flatMap((s) => String(s).split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+export type CliVolumeAttachment = {
+  volume_id: string;
+  mount_path: string;
+  subpath: string;
+  mode: 'rw' | 'ro';
+};
+
+/** Parse repeatable create-time volume descriptors. The compact spelling is
+ * `vol_id:/mount/path[:subpath[:rw|ro]]`; JSON is accepted when a path needs a
+ * literal colon. Validation remains authoritative in the control plane. */
+export function volumeAttachmentRefs(value: unknown): CliVolumeAttachment[] {
+  const raw = value === undefined ? [] : (Array.isArray(value) ? value : [value]);
+  return raw.map((entry) => {
+    const text = String(entry).trim();
+    let parsed: Record<string, unknown>;
+    if (text.startsWith('{')) {
+      try { parsed = JSON.parse(text); }
+      catch { throw new CliError('invalid --volume JSON', 'pass {"volume_id":"vol_...","mount_path":"/mnt/data","subpath":"","mode":"rw"}'); }
+    } else {
+      const parts = text.split(':');
+      if (parts.length < 2 || parts.length > 4) {
+        throw new CliError('invalid --volume descriptor', 'use vol_id:/mount/path[:subpath[:rw|ro]], or a JSON object');
+      }
+      parsed = { volume_id: parts[0], mount_path: parts[1], subpath: parts[2] ?? '', mode: parts[3] ?? 'rw' };
+    }
+    const volumeId = String(parsed.volume_id ?? '');
+    const mountPath = String(parsed.mount_path ?? '');
+    const subpath = String(parsed.subpath ?? '');
+    const mode = String(parsed.mode ?? 'rw');
+    if (!volumeId || !mountPath.startsWith('/')) {
+      throw new CliError('invalid --volume descriptor', 'volume_id and an absolute mount_path are required');
+    }
+    if (mode !== 'rw' && mode !== 'ro') {
+      throw new CliError('invalid --volume mode', 'mode must be rw or ro');
+    }
+    return { volume_id: volumeId, mount_path: mountPath, subpath, mode };
+  });
+}
 
 // Any *fail*/*error* state (failed, failed-start, error, boot-error…) or a
 // delete is terminal — bail immediately instead of polling until the timeout.
@@ -66,6 +117,8 @@ const list = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     state: { type: 'string', description: 'Filter by state (running, stopped, …)' },
+    runtime: { type: 'string', description: 'Filter by runtime (microvm, cell, …)' },
+    worker: { type: 'string', description: "Filter by a cell's Worker (folder under the org prefix)" },
     parent: { type: 'string', description: 'Only children of this sandbox' },
     roots: { type: 'boolean', description: 'Only top-level sandboxes (no parent)' },
     limit: { type: 'string', description: 'Max rows (default 50)' },
@@ -73,6 +126,8 @@ const list = defineCommand({
   run: handler(async (ctx, args) => {
     const q: Record<string, unknown> = { paginated: 'true', limit: args.limit || '50' };
     if (args.state) q.state = args.state;
+    if (args.runtime) q.runtime = args.runtime;
+    if (args.worker) q.worker = args.worker;
     // --roots and --parent are the same server-side filter; 'none' is the
     // sentinel the API takes for "no parent".
     if (args.roots) q.parent_id = 'none';
@@ -109,8 +164,13 @@ const create = defineCommand({
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
     region: { type: 'string', description: 'Region' },
+    runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },
+    worker: { type: 'string', description: "A cell's Worker: its folder under the org's storage prefix. Only with --runtime cell" },
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
+    secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
+    volume: { type: 'string', description: 'Repeatable vol_id:/mount/path[:subpath[:rw|ro]] (Local and Shared may be mixed)' },
+    'volume-id': { type: 'string', description: 'Repeatable legacy Local Volume id shorthand' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
   },
@@ -131,12 +191,29 @@ const create = defineCommand({
     if (args.ram) body.ram_mb = Number(args.ram);
     if (args.disk) body.disk_gb = Number(args.disk);
     if (args.region || ctx.region) body.region = args.region || ctx.region;
+    if (args.runtime) body.runtime = args.runtime;
+    if (args.worker) body.worker = args.worker;
     if (args.parent) body.parent_id = args.parent;
     if (args.env) {
       const env: Record<string, string> = {};
       for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
       body.envVars = env;
     }
+    // Attach org secrets before the box boots. The egress each one needs (its
+    // allowed hostnames, and the header the value lands in) is DERIVED by the
+    // control plane and applied to the interface before first boot — so the
+    // sandbox is never up with the destination reachable and the credential
+    // absent. A name that does not resolve fails the create rather than
+    // producing a box that cannot spend what it was created with.
+    //
+    // Nothing lands in the guest: no env var, no file, no placeholder. See what
+    // is attached with `pt sandbox secrets <id>`.
+    const secrets = secretRefs(args.secret);
+    if (secrets.length) body.secrets = secrets;
+    const volumeSpecs = volumeAttachmentRefs(args.volume);
+    if (volumeSpecs.length) body.volumes = volumeSpecs;
+    const legacyVolumeIds = secretRefs(args['volume-id']);
+    if (legacyVolumeIds.length) body.volume_ids = legacyVolumeIds;
     const sp = spinner('creating sandbox');
     let sb;
     try {
@@ -264,7 +341,8 @@ const unexpose = defineCommand({
   meta: { name: 'unexpose', description: 'Remove a port exposure (kills every token minted for it).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
-    await ctx.client.del(`/v1/sandboxes/${args.id}/expose/${args.port}`);
+    const port = portSegment(args.port);
+    await ctx.client.del(`/v1/sandboxes/${args.id}/expose/${port}`);
     note(ctx, paint.green('✓') + ` unexposed port ${args.port} on ${args.id}`);
   }),
 });
@@ -300,12 +378,14 @@ const cp = defineCommand({
     if (s && d) throw new CliError('both paths are remote', 'one side must be local');
     if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
     if (d) { // upload local → sandbox
-      const [, id, path] = d;
+      const [, rawId, path] = d;
+      const id = resourceIdSegment(rawId, 'sandbox id');
       const bytes = new Uint8Array(readFileSync(src));
       await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
       note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
     } else { // download sandbox → local
-      const [, id, path] = s!;
+      const [, rawId, path] = s!;
+      const id = resourceIdSegment(rawId, 'sandbox id');
       const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
       let out = dst;
       try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}
@@ -521,19 +601,25 @@ const restoreFromBackup = defineCommand({
 });
 const fork = defineCommand({
   meta: { name: 'fork', description: 'Fork a running sandbox into a new one (snapshot + restore).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' }, 'volume-policy': { type: 'string', description: 'Required when attached volumes exist: omit, reattach, or clone' } },
   run: handler(async (ctx, args) => {
     const sp = spinner('forking');
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, args.name ? { name: args.name } : {}).finally(() => sp.stop());
+    const body: Record<string, unknown> = {};
+    if (args.name) body.name = args.name;
+    if (args['volume-policy']) body.volume_policy = args['volume-policy'];
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, body).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` forked → ${r.id || ''} ${r.state ? stateColor(r.state) : ''}`);
     render(r, ctx.output);
   }),
 });
 const clone = defineCommand({
   meta: { name: 'clone', description: 'Clone a sandbox from its latest (or a given) snapshot.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'string', description: 'Snapshot id (default: latest)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'string', description: 'Snapshot id (default: latest)' }, 'volume-policy': { type: 'string', description: 'Required when the snapshot records volumes: omit, reattach, or clone' } },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/clone`, args.snapshot ? { snapshot_id: args.snapshot } : {});
+    const body: Record<string, unknown> = {};
+    if (args.snapshot) body.snapshot_id = args.snapshot;
+    if (args['volume-policy']) body.volume_policy = args['volume-policy'];
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/clone`, body);
     note(ctx, paint.green('✓') + ` cloned → ${r.id || ''}`);
     render(r, ctx.output);
   }),
@@ -660,6 +746,57 @@ const network = defineCommand({
   }),
 });
 
+// `pt sandbox secrets <id>` — which org secrets this box may spend, and whether
+// the datapath is actually carrying them.
+//
+// Descriptors only. There is no value and no placeholder in this response, by
+// construction: nothing in the guest holds the credential, so "is it attached?"
+// is a question only the control plane can answer, and answering it is the
+// whole point of the route. `state` is the answer worth reading:
+//   armed        the host has it and the box is up — spend it
+//   arming       consistent, the datapath has not caught up (boot, or the ~15s
+//                lease cycle). Retry; do not reconfigure.
+//   unavailable  waiting will not help. The secret was deleted, the header it
+//                needs is taken, or this box's egress policy cannot carry a
+//                credential at all.
+const SECRET_COLS: Column[] = [
+  { key: 'alias' },
+  { key: 'secret_name', header: 'secret' },
+  { key: 'header', get: (r) => r.header || '-' },
+  { key: 'hosts', get: (r) => (r.hosts || []).join(',') || '-' },
+  { key: 'gen', get: (r) => r.gen ?? '-' },
+  { key: 'state', get: (r) => (r.state === 'armed' ? paint.green(r.state) : r.state === 'arming' ? paint.yellow(r.state) : paint.red(String(r.state ?? '-'))) },
+  { key: 'binding_id', header: 'binding' },
+];
+
+const secretsCmd = defineCommand({
+  meta: { name: 'secrets', description: 'Show the org secrets attached to a sandbox (never a value).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id' } },
+  run: handler(async (ctx, args) => {
+    // Through the SDK, not ctx.client: its projection is the ONE place "a
+    // credential never comes back out" is implemented, and a raw passthrough
+    // here would print whatever a compromised or buggy upstream returned.
+    const r = await viaSdk(() => new Sandbox(sdk(ctx), String(args.id)).secrets.list());
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    const rows = r.secrets;
+    if (!rows.length) {
+      note(ctx, paint.dim('  no secrets attached — ') + paint.cyan(`pt secret bind <secret> --sandbox ${args.id} --alias <NAME>`));
+      return;
+    }
+    render(rows, 'table', SECRET_COLS);
+    note(ctx, paint.dim(`  set ${r.state}  (epoch ${r.epoch}, host leased ${r.leased_epoch})`));
+    if (r.implied_egress.domains.length) {
+      note(ctx, paint.dim('  reachable because of these bindings: ') + r.implied_egress.domains.join(', '));
+    }
+    // Nothing will ever arm until the policy can carry a credential — say so
+    // rather than leaving three `unavailable` rows to be interpreted.
+    if (r.policy_blocked?.length) {
+      process.stderr.write(paint.yellow('! ') + "this sandbox's egress policy cannot carry a credential\n");
+      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + m + '\n');
+    }
+  }),
+});
+
 // `pt sandbox ssh <id>` — an interactive shell in the box, over the same
 // WebSocket PTY the dashboard terminal uses (GET /:id/terminal). Not the SSH
 // protocol: no port 22, no keys, no networking exposure — it rides the CLI's
@@ -750,7 +887,7 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network,
+    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

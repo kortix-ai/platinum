@@ -12,10 +12,10 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'How does billing work?',
-    a: 'Per-second, only while a sandbox runs: $0.0168 per vCPU-hour plus $0.0054 per GB of RAM-hour. A stopped sandbox costs at most its disk ($0.026 per GB-month). Prepaid credits, no subscription. New accounts get $10 free.',
+    a: 'Per-second, only while a sandbox runs: $0.0324 per vCPU-hour plus $0.0108 per GB of RAM-hour. A stopped sandbox costs at most its disk ($0.0526 per GB-month). Prepaid credits, no subscription. New accounts get $10 free.',
   },
   {
-    q: 'How can it cost a third of the other sandbox clouds?',
+    q: 'How can it cost a third less than the other sandbox clouds?',
     a: 'Platinum is Kortix Web Services, the same play Amazon ran when AWS productized the infrastructure behind Amazon.com. This is the infrastructure that runs Kortix in production today, on our own capacity-packed bare metal. We pay for it anyway, so productizing it hands you our economics instead of a hyperscaler markup.',
   },
   {

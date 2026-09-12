@@ -87,3 +87,36 @@ export function normalizeToPublicRegion(input: string | null | undefined): strin
 
 export const listRegions = () =>
   Object.entries(getRegions()).map(([key, d]) => ({ key, label: d.label, datacenters: d.datacenters }));
+
+/**
+ * The API origin a client should use for a sandbox in `publicRegion`.
+ *
+ * WHY THIS EXISTS
+ * api.platinum.dev is one anycast endpoint, and ~18 sandbox routes are pure DB
+ * and correct from any control plane. But 14 routes plus the terminal
+ * WebSocket, the preview gateway and the envd compat path DIAL THE HOST — and a
+ * host may only be dialled by its own region's CP (invmAgent.ts). So a client
+ * holding a sandbox needs to know which CP owns it.
+ *
+ * Two routing options were killed by measurement rather than opinion:
+ *   - a cross-origin 307/308 STRIPS the Authorization header, so every SDK and
+ *     the CLI would silently lose their bearer token
+ *   - WebSocket clients refuse redirects outright (close 1002), so /terminal,
+ *     the preview tunnel and Tabs would all break
+ * Which leaves the server TELLING the client where to go, and the client
+ * pinning its sandbox handle to that origin.
+ *
+ * Derived from PT_API_HOST (default api.platinum.dev) as
+ * `<region>.<api-host>`. Returns the apex unchanged when the region is unknown
+ * or when PT_REGIONAL_API is not enabled — so today every sandbox reports the
+ * same api.platinum.dev it already uses, and the field is inert until the DNS
+ * for a regional hostname actually exists. Turning it on before that would hand
+ * clients an origin that does not resolve.
+ */
+export function apiOriginForRegion(publicRegion: string | null | undefined): string {
+  const apex = (process.env.PT_API_HOST ?? 'api.platinum.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const scheme = process.env.PT_API_SCHEME ?? 'https';
+  if (process.env.PT_REGIONAL_API !== '1') return `${scheme}://${apex}`;
+  if (!publicRegion || !getRegions()[publicRegion]) return `${scheme}://${apex}`;
+  return `${scheme}://${publicRegion}.${apex}`;
+}

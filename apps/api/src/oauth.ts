@@ -5,6 +5,30 @@
 import { normalizeScopes } from './scopes';
 
 export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] as const;
+
+// Scopeable resources deliberately NOT grantable over OAuth.
+//
+// `secrets` is excluded. Client registration here is dynamic AND unauthenticated
+// (auth/index.ts: allowDynamicClientRegistration + allowUnauthenticatedClient-
+// Registration), so any anonymous client can ASK for any listed scope and the
+// only barrier is a consent screen rendering raw scope strings. `secrets:use`
+// authorizes the egress proxy to write an org credential onto a sandbox's
+// outbound requests, and `secrets:write` can edit a secret's allowlist, which is
+// disclosure by another route. Neither is recoverable by revoking the grant
+// afterwards, and neither is needed by the agent/MCP flows OAuth exists for
+// here. Org secrets are reachable only from a deliberately minted API key.
+//
+// Note this does not constrain '*': an OAuth grant of '*' is full account
+// access by definition and the user consents to it under that name. The
+// exclusion governs the enumerated, partial grants.
+//
+// This list is hand-written on purpose. Deriving it from SCOPE_RESOURCES would
+// mean a future resource joins the OAuth surface by merely existing — the same
+// silent-registration bug in the opposite direction. oauth.test.ts asserts the
+// two stay in sync modulo this list, so adding a resource fails the test until
+// someone decides which side it belongs on.
+export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets'] as const;
+
 export const OAUTH_RESOURCE_SCOPES = [
   '*',
   'sandboxes:read', 'sandboxes:write',
@@ -51,6 +75,10 @@ export function oauthAgentAuthMetadata(issuer = oauthIssuer()) {
 
 // Identity-only scopes never grant Platinum API access. Do not call
 // normalizeScopes([]): its API-key compatibility behavior returns ['*'].
+//
+// The filter below is also what ENFORCES OAUTH_EXCLUDED_SCOPE_RESOURCES: a
+// token carrying `secrets:use` has it dropped here and never reaches
+// normalizeScopes, so it cannot appear on the resulting credential.
 export function platinumScopesFromOAuth(scope: string): string[] {
   const resource = scope.split(/\s+/).filter((value) =>
     (OAUTH_RESOURCE_SCOPES as readonly string[]).includes(value),

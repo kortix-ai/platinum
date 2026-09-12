@@ -136,6 +136,16 @@ describe('billing.custom_amount', () => {
   });
 });
 
+describe('limits.org_overrides product grants', () => {
+  test('requires explicit booleans for Shared and Local Volume grants', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { sharedVolumes: true, localVolumes: false } });
+    for (const badValue of ['true', 1, null, {}, []]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { sharedVolumes: badValue } })).toContain('sharedVolumes');
+      expect(bad(K.ORG_OVERRIDES, { org_a: { localVolumes: badValue } })).toContain('localVolumes');
+    }
+  });
+});
+
 describe('billing.enforce_org_allowlist', () => {
   test('accepts an empty list and well-formed org ids', () => {
     ok(K.ENFORCE_ORG_ALLOWLIST, []);
@@ -238,6 +248,11 @@ describe('newly bounded billing numbers', () => {
 });
 
 describe('the validation hook itself', () => {
+  test('mounted Shared Volume RW switch is boolean and default-off', () => {
+    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, false)).toBeNull();
+    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, true)).toBeNull();
+  });
+
   test('coarse type checks still run before the shape validator', () => {
     expect(check('flags.billing_enforced', 'true')).toContain('boolean');
     expect(check('github.app_id', 42)).toContain('string');
@@ -255,12 +270,24 @@ describe('the validation hook itself', () => {
   test('every key carrying a validator is one of the known money/policy keys', () => {
     const withValidator = Object.entries(REGISTRY).filter(([, d]) => typeof (d as any).validate === 'function').map(([k]) => k).sort();
     expect(withValidator).toEqual([
+      // The coverage boundary between the per-minute rows and the compact
+      // segments. An unparseable instant would make every usage reader drop one
+      // side of the split with no error anywhere, so it is checked at write time.
+      'billing.compact_read_from',
       'billing.credit_packs',
       'billing.custom_amount',
       'billing.enforce_org_allowlist',
+      // The internal resume epoch is a timestamp and must remain parseable for
+      // every writer that floors a post-resume interval at it.
+      'billing.resume_at',
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
+      // Closed enum. An unrecognised value must be refused at write time rather
+      // than coerced at read time: this key decides whether usage is metered at
+      // all, and a typo that silently fell back to a default would either meter
+      // nothing or meter everything.
+      'billing.write_mode',
       // The two limits blobs decide customer quotas and are admin-editable, so
       // they get the same write-time shape check the money keys have. Without
       // one, a typo fell through to the defaults and looked applied.
@@ -268,6 +295,8 @@ describe('the validation hook itself', () => {
       'limits.tiers',
       'pricing.cpu_second_micros',
       'pricing.ram_gib_second_micros',
+      // per request, not per second — the unit a runtime billed by traffic uses
+      'pricing.requests_micros',
       'pricing.storage_gb_hour_micros',
     ]);
   });

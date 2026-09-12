@@ -4,11 +4,14 @@ title: Processes & code execution
 description: Run one-shot commands and code snippets inside a sandbox.
 ---
 
-Run one-shot commands and code snippets inside a sandbox. Use `exec` for commands and `run-code` for snippets. For an interactive shell that stays alive, use the [terminal](terminal.md).
+Run one-shot commands and code snippets inside a sandbox. Use `exec` for commands and `run-code` for snippets. For anything that has to outlive the request, use [managed processes](processes.md). For an interactive shell that stays alive, use the [terminal](terminal.md).
 
 ## Run a command
 
 `POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. The maximum is 300 s.
+
+For a server, build, watcher, or other task that should outlive the request, use
+a [managed process](processes.md) instead.
 
 An argv array runs with `execve`. A string runs with `sh -c`. `sh()` is shorthand for the string form. `check()` throws on a non-zero exit code.
 
@@ -45,11 +48,8 @@ For a working directory, use a shell string: `"cd /workspace && make"`.
 
 ### Background processes
 
-The sandbox kills a process backgrounded with `&` when the call returns. To keep a server running past the call, detach it with `setsid`:
-
-```bash
-setsid myserver >/tmp/server.log 2>&1 </dev/null &
-```
+`exec` is for one-shot commands. To keep a server, build, or watcher running,
+start a [managed process](processes.md) instead.
 
 ## Run code
 
@@ -82,6 +82,7 @@ Output is text only (`stdout`/`stderr`). For plots, images, or other files, writ
 
 ## See also
 
+- **[Managed processes](processes.md)** — start a process that outlives the call
 - **[Filesystem](filesystem.md)** — read, write, and search files; watch for changes
 - **[Terminal](terminal.md)** — interactive PTY over WebSocket
 - **[Python SDK](sdk/python.md)** — async client `AsyncPlatinum` mirrors these methods 1:1

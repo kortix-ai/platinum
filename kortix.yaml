@@ -1,0 +1,89 @@
+kortix_version: 2
+default_agent: engineer
+project:
+  name: platinum
+  description: "Platinum — hardware-isolated sandboxes for developers and AI agents. Bare-metal, self-hosted, Cloud Hypervisor microVMs per sandbox."
+env:
+  required:
+    - AGENT_KORTIX_GITHUB_TOKEN
+    - DATABASE_URL
+    - ADMIN_TOKEN
+    - PT_BAUTH_SECRET
+  optional:
+    - PT_PRODUCTION
+    - PT_REGION
+    - PT_DB_POOL_MAX
+    - PT_PUBLIC_API_URL
+    - PT_PUBLIC_APP_ORIGIN
+    - PT_AUTH_BASE_URL
+    - PT_BAUTH_BASE_URL
+    - PT_AUTH_TRUSTED_ORIGINS
+    - PT_COOKIE_DOMAIN
+    - PT_SBX_DOMAIN
+    - PT_SIGNUP_MODE
+    - PT_SIGNUP_DOMAIN_ALLOWLIST
+    - PT_ADMIN_EMAILS
+    - PT_RETURN_RESET_CODE
+    - PT_SECRETS_KEY
+    - PT_SIG_PRIVATE_KEY
+    - PT_SIG_REQUIRED
+    - GOOGLE_CLIENT_ID
+    - GOOGLE_CLIENT_SECRET
+    - PT_GH_TOKEN
+    - EDGE_PORT
+    - EDGE_HMAC_SECRET
+    - EDGE_HINT_SECRET
+    - PT_VSOCK_PROXY_URL
+    - PT_VSOCK_PROXY_TOKEN
+    - PT_VSOCK_PROXY_CA
+    - PT_S3_ENDPOINT
+    - PT_S3_REGION
+    - PT_S3_BUCKET
+    - PT_S3_PREFIX
+    - PT_S3_ACCESS_KEY
+    - PT_S3_SECRET_KEY
+    - STRIPE_SECRET_KEY
+    - STRIPE_WEBHOOK_SECRET
+    - MAILTRAP_API_TOKEN
+    - MAILTRAP_FROM_EMAIL
+    - MAILTRAP_FROM_NAME
+    - PT_SENTRY_DSN
+    - PT_SENTRY_ENV
+    - PT_ONFAILURE_URL
+    - SCW_ACCESS_KEY
+    - SCW_SECRET_KEY
+    - SCW_PROJECT_ID
+    - SCW_ORG_ID
+    # flowcheck (qa agent) — dev-CP tenant key + recorder inputs
+    - PT_QA_API_KEY
+    - PT_QA_VERCEL_BYPASS
+    - QA_USER
+    - QA_PASS
+    - QA_SLACK_CHANNEL
+sandbox:
+  default: suna-dev
+  templates:
+    - slug: suna-dev
+      name: suna-dev golden image (node22 + pnpm + warm store)
+      dockerfile: .kortix/Dockerfile.dev
+      cpu: 6
+      memory: 12
+      disk: 40
+opencode:
+  config_dir: .kortix/opencode
+agents:
+  engineer:
+    connectors: all
+    secrets: all
+    kortix_cli: all
+    skills: all
+  kortix:
+    connectors: all
+    secrets: all
+    kortix_cli: all
+    skills: all
+  qa:
+    connectors: all
+    secrets: all
+    kortix_cli: all
+    skills: all

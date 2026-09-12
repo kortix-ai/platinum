@@ -80,8 +80,8 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 
 | Command | What it does |
 |---|---|
-| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). |
-| `pt sandbox list [--state s] [--limit n]` | List sandboxes (default 50). `ls` works too. |
+| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--runtime r] [--env K=V,K2=V2] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). |
+| `pt sandbox list [--state s] [--runtime r] [--limit n]` | List sandboxes (default 50). `ls` works too. |
 | `pt sandbox get <id>` | Show one sandbox. |
 | `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
 | `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
@@ -180,6 +180,34 @@ See [API keys](api-keys.md) and [Webhooks](webhooks.md).
 | `pt webhook retry <id> <deliveryId>` | Retry one failed or dead-letter delivery. |
 | `pt webhook list` / `rm <id>` | List / delete. |
 
+## Manage secrets
+
+`pt secret` stores an org credential a sandbox can spend but never holds. See [Secrets](secrets.md).
+
+**The value is never a command-line flag.** There is no `--value`. It is read from a hidden prompt when you have a terminal, and from stdin when you do not, so it never reaches your shell history, `ps`, or a CI log.
+
+```bash
+printf 'Bearer %s' "$SEARCH_API_KEY" | pt secret create search-api --allow api.example.com --header authorization
+pt sandbox create -t pt-base --secret search-api       # attach at create
+pt sandbox secrets $SBX                                # what does this box carry?
+```
+
+Store the finished header value, scheme prefix and all: the proxy writes it verbatim.
+
+| Command | What it does |
+|---|---|
+| `pt secret create <name> --allow h1,h2 --header a,b [--description d] [--on-echo block\|redact]` | Store a secret. `--allow` is exact hostnames (no wildcards); `--header` is the request headers the value is written into. |
+| `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
+| `pt secret get <id>` | One secret and its live bindings. |
+| `pt secret rotate <id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
+| `pt secret rm <id>` | Delete: revokes every binding and erases the stored value. |
+| `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
+| `pt secret unbind <bindingId>` | Revoke one binding. |
+| `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |
+| `pt sandbox secrets <id>` | What that sandbox carries, and whether each credential is `armed` / `arming` / `unavailable`. |
+
+Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.example.com"]}'`.
+
 ## View billing and audit
 
 See [Billing](billing.md) and [Audit log](audit.md). Both read org-scoped data. Limits and the audit log are owner/admin only.
@@ -249,3 +277,12 @@ export PLATINUM_API_KEY=pt_live_…
 pt sandbox list --state running -o json | jq -r '.[].id'
 pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ```
+
+## Workers
+
+```
+pt worker deploy [dir] [--name <worker>] [--bundle <built file>] [--no-activate]
+pt worker list · pt worker get <name> · pt worker activate <name> <version>
+```
+
+`deploy` reads `wrangler.json[c]` in `dir` and the module it already built (`main`), derives celld's manifest, uploads it (`POST /v1/workers/<name>/versions`, version = first 16 hex of sha256) and activates it. No storage credentials and no celld binary; on celld 0.3.0 the cells it names must be restarted to load the version.

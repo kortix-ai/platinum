@@ -230,7 +230,8 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	// build's CAS upload can't starve a co-resident guest boot's disk I/O — the
 	// in-process counterpart to the build subprocess ionice (see buildio.go).
 	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
-		LowerIOPriority: ioprioSetIdleSelf,
+		LowerIOPriority:           ioprioSetIdleSelf,
+		ProducerEncodedChunkCache: regionalProducerCache(),
 	})
 	stopHB()
 	if err != nil {
@@ -248,11 +249,17 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	log.Printf("[host-agent] chunk-upload done template=%s chunks=%d totalSize=%d elapsed=%s",
 		templateID, manifest.ChunkCount, manifest.TotalSize, time.Since(tStart))
 	return map[string]any{
-		"manifestS3Key":  cas.ManifestKey(s3Client.KeyPrefix(), templateID),
-		"manifestSha256": manSha,
-		"chunkSize":      manifest.ChunkSize,
-		"totalSizeBytes": manifest.TotalSize,
-		"chunkCount":     manifest.ChunkCount,
+		"manifestS3Key": cas.ManifestKey(s3Client.KeyPrefix(), templateID),
+		// Report WHICH BUCKET we wrote to. The key itself carries no bucket, so
+		// without this every future reader resolves it against its own
+		// PT_S3_BUCKET — fine with one bucket, wrong the moment a second region
+		// exists. The CP stores it in templates.manifest_s3_bucket and ships it
+		// back in the spawn payload.
+		"manifestS3Bucket": s3Client.Bucket(),
+		"manifestSha256":   manSha,
+		"chunkSize":        manifest.ChunkSize,
+		"totalSizeBytes":   manifest.TotalSize,
+		"chunkCount":       manifest.ChunkCount,
 	}
 }
 
@@ -349,24 +356,62 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 // `podman build`, then hands the resulting local image to template-from-docker.sh
 // (with --skip-pull so it uses our just-built tag instead of trying to pull).
 //
-// Step ops: env / workdir / user / run / pip / npm / apt / copy.
+// Step ops: env / workdir / user / run / pip / npm / apt / copy /
+// kernel_modules. kernel_modules is a host-side rootfs capability.
 // Anything unknown is silently skipped — callers should send valid ops.
+func kernelModuleProfileFromSteps(steps []map[string]any) (string, error) {
+	profile := "runtime"
+	for i, step := range steps {
+		if str(step["op"]) != "kernel_modules" {
+			continue
+		}
+		requested := str(step["profile"])
+		if requested != "container" {
+			return "", fmt.Errorf("step %d kernel_modules: unsupported profile %q", i, requested)
+		}
+		profile = requested
+	}
+	return profile, nil
+}
+
 func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	// Deferred BEFORE the slot acquire (LIFO) so the prune runs after our own
+	// slot is released — the prune skips itself while any slot is held.
+	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
 	acquireBuildSlot()
 	defer releaseBuildSlot()
-	// Prune the just-built aec-build/* image (+ any other unused images) once the
-	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
-	defer prunePodmanImages()
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(work)
+	kernelModuleProfile, err := kernelModuleProfileFromSteps(steps)
+	if err != nil {
+		return "", err
+	}
 
+	dockerfile, err := specToDockerfile(baseImage, steps, entrypoint, work)
+	if err != nil {
+		return dockerfile, err
+	}
+	return finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
+}
+
+// specToDockerfile renders a build spec into a Containerfile, writing any
+// inline `copy` payloads into ctxDir.
+//
+// Split out from buildTemplateFromSpec so the rendering can be tested without
+// podman, a build slot, or a disk image. The bug it exists to prevent
+// (2026-08-08, multi-line RUN → podman exit 125) was invisible to every test
+// because the only way to reach this code was to run a real build.
+func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxDir string) (string, error) {
+	work := ctxDir
 	var df strings.Builder
 	df.WriteString("FROM " + baseImage + "\n")
 	for i, st := range steps {
@@ -379,7 +424,34 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		case "user":
 			df.WriteString("USER " + str(st["user"]) + "\n")
 		case "run":
-			df.WriteString("RUN " + str(st["cmd"]) + "\n")
+			// A multi-line cmd is ONE shell script, not N Dockerfile lines.
+			//
+			// Written verbatim, podman reads lines 2..N as INSTRUCTIONS. A step
+			// as ordinary as
+			//     set -eux
+			//     export DEBIAN_FRONTEND=noninteractive
+			//     apt-get update
+			// failed Kortix's CI template on 2026-08-08 with
+			//     Error: building at STEP "EXPORT ": Unknown instruction: "EXPORT"
+			// i.e. podman exit 125 — a deterministic parse failure, not retried,
+			// and paged as OUR fault because 125 means podman could not create
+			// the container at all. Single-line cmds are unaffected.
+			//
+			// Emitted as a heredoc so the SAME expander that gives context
+			// builds their multi-line RUN semantics (heredoc.go — body becomes a
+			// COPY'd script, shebang honoured) applies here too. buildah 1.33
+			// cannot parse heredocs itself; expandHeredocs below runs before
+			// podman ever sees the file.
+			if cmd := str(st["cmd"]); strings.Contains(cmd, "\n") {
+				tag := fmt.Sprintf("PT_SPEC_RUN_%d", i)
+				// The terminator must not occur in the body it terminates.
+				for strings.Contains(cmd, tag) {
+					tag += "_X"
+				}
+				df.WriteString("RUN <<'" + tag + "'\n" + cmd + "\n" + tag + "\n")
+			} else {
+				df.WriteString("RUN " + cmd + "\n")
+			}
 		case "pip":
 			pkgs := asStringSlice(st["packages"])
 			if len(pkgs) > 0 {
@@ -414,6 +486,8 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 			if mode, ok := st["mode"].(string); ok && mode != "" {
 				df.WriteString(fmt.Sprintf("RUN chmod %s %s\n", mode, dst))
 			}
+		case "kernel_modules":
+			// Host-side rootfs capability. It does not produce a Dockerfile line.
 		}
 	}
 	if entrypoint != "" {
@@ -424,7 +498,24 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err := os.WriteFile(filepath.Join(work, "Dockerfile"), []byte(dockerfile), 0644); err != nil {
 		return dockerfile, err
 	}
+	// Materialise any heredoc the loop above emitted (multi-line RUN). buildah
+	// 1.33.7 — the newest podman on noble — takes `<<TAG` literally and fails
+	// the build, so the file must contain no heredocs by the time podman runs.
+	// A no-op for specs whose run steps are all single-line.
+	if _, err := expandHeredocs(filepath.Join(work, "Dockerfile"), work); err != nil {
+		return dockerfile, fmt.Errorf("expand multi-line run steps: %w", err)
+	}
+	// Report what podman actually built, not what we generated before expansion
+	// — the build log is the only artefact an operator gets after a failure.
+	if expanded, err := os.ReadFile(filepath.Join(work, "Dockerfile")); err == nil {
+		dockerfile = string(expanded)
+	}
+	return dockerfile, nil
+}
 
+// finishSpecBuild runs podman against the rendered context and hands the image
+// to template-from-docker.sh.
+func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
@@ -434,6 +525,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// a transient host glitch that then sticks as a cached build_failed template.
 	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
 	// writes must not starve a co-resident guest boot's disk I/O.
+	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
 	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
@@ -467,6 +559,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
 	sargs := append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...)
+	sargs = append(sargs, "--kernel-modules", kernelModuleProfile)
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
@@ -495,13 +588,15 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
 func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	// This is the kortix-default base build path. Deferred BEFORE the slot
+	// acquire (LIFO) so the prune runs after our own slot is released — the
+	// prune skips itself while any slot is held.
+	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
 	acquireBuildSlot()
 	defer releaseBuildSlot()
-	// Prune the just-built aec-build/* image (+ any other unused images) once the
-	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
-	// This is the kortix-default base build path.
-	defer prunePodmanImages()
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}
@@ -539,11 +634,22 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 		df = "Dockerfile"
 	}
 
+	// buildah 1.33 (podman 4.9.3, newest on noble) cannot parse Dockerfile
+	// heredocs; expand them into real context files first. No-op when the
+	// Dockerfile has none. See heredoc.go.
+	if n, e := expandHeredocs(filepath.Join(ctxDir, df), ctxDir); e != nil {
+		return "", fmt.Errorf("dockerfile heredoc: %w", e)
+	} else if n {
+		log.Printf("[host-agent] context-build: expanded Dockerfile heredocs for %s", templateID)
+		sink([]byte("\x1b[36m\u25b6\x1b[0m Expanded Dockerfile heredocs (podman 4.9 lacks native support)\n"))
+	}
+
 	// 3. podman build.
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
+	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
 	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
@@ -603,9 +709,10 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
 func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
+	defer prunePodmanImages()
 	acquireBuildSlot()
 	defer releaseBuildSlot()
-	defer prunePodmanImages()
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
@@ -699,9 +806,19 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 	}
 
+	// Same heredoc expansion as the context build — a cloned repo's Dockerfile
+	// is just as likely to use them. See heredoc.go.
+	if n, e := expandHeredocs(dfPath, buildCtx); e != nil {
+		return logs, fmt.Errorf("dockerfile heredoc: %w", e)
+	} else if n {
+		log.Printf("[host-agent] git-build: expanded Dockerfile heredocs for %s", templateID)
+		sink([]byte("\x1b[36m\u25b6\x1b[0m Expanded Dockerfile heredocs (podman 4.9 lacks native support)\n"))
+	}
+
 	// 3. podman build — context per the note above (repo root for a Dockerfile).
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
+	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(bargs...))
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))

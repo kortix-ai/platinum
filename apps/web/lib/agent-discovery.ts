@@ -66,6 +66,15 @@ export const API_CATALOG = {
   ],
 };
 
+// Mirror of the control plane's /.well-known/oauth-protected-resource. It must
+// stay byte-equivalent to `OAUTH_RESOURCE_SCOPES` in apps/api/src/oauth.ts,
+// which is the source of truth — this package cannot import from apps/api, so
+// the sync is manual. Advertising a scope the authorization server refuses
+// sends agents into a failing grant; omitting one it grants hides capability.
+//
+// `secrets:*` is absent DELIBERATELY, not by oversight: org secrets are not
+// grantable over OAuth at all (see OAUTH_EXCLUDED_SCOPE_RESOURCES). Do not add
+// them here to "complete" the list.
 export const PROTECTED_RESOURCE_METADATA = {
   resource: API_ORIGIN,
   authorization_servers: [API_ORIGIN],
@@ -190,6 +199,8 @@ The same header authenticates the REST API at ${API_ORIGIN}/v1 and the Streamabl
 - \`apps:read\` and \`apps:write\` control app access when enabled.
 
 Write scopes imply read access for the same resource. Use the smallest set that supports the agent's task.
+
+Organization secrets are not grantable over OAuth. The \`secrets:read\`, \`secrets:write\`, and \`secrets:use\` scopes exist only on API keys you mint yourself. Requesting one here is ignored.
 
 ## Refresh and revoke
 

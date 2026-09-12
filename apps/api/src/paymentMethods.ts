@@ -357,8 +357,20 @@ export async function claimCardFromSetupSession(session: any): Promise<{
     const fingerprint = typeof pm === 'object' ? (pm?.card?.fingerprint ?? null) : null;
     // Measure first: after saveAndMaybeFund the twin IS this card's row.
     const twin = await findLiveByFingerprint(orgId, fingerprint);
+    // ...but a twin carrying THIS SAME pm_ id is not a card the org already had.
+    // It is our own webhook's write of the very session being claimed: the
+    // setup-mode checkout.session.completed handler calls this same capture
+    // (api/stripeWebhook.ts), and Stripe's delivery almost always beats the
+    // browser back from Checkout. Counting that row made EVERY first-time add
+    // report "already added" on an org with no cards at all.
+    //
+    // Only a DIFFERENT handle for the same fingerprint is a genuine re-add —
+    // that is the case this flag exists for, and recordPaymentMethod's
+    // ON CONFLICT (stripe_payment_method_id) keeps the id stable across the
+    // webhook/claim pair, so the comparison holds however many times it runs.
+    const alreadyOnFile = !!twin && twin.stripePaymentMethodId !== pmId;
     const card = await saveAndMaybeFund({ orgId, pmId, customerId, pm });
-    return { card, alreadyOnFile: !!twin };
+    return { card, alreadyOnFile };
   } catch (e: any) {
     console.warn(`[payment-methods] setup capture failed for session ${session?.id}: ${e?.message ?? e}`);
     await billingAudit({

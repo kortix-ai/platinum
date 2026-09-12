@@ -1,3 +1,4 @@
+import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } from './workers.js';
 // @platinum-dev/sdk — typed TypeScript client.
 //
 // Pre-built template:
@@ -30,6 +31,8 @@
 
 // ───────────────────────── types ─────────────────────────
 
+import { portSegment, resourceIdSegment } from './resource-id.js';
+
 export interface PlatinumOptions {
   apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
   url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
@@ -40,6 +43,350 @@ export interface PlatinumOptions {
 
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
+export type VolumeType = 'local' | 'shared';
+/** Never infer JuiceFS from type=shared: object_fuse and juicefs are distinct products. */
+export type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
+export type VolumeMode = 'rw' | 'ro';
+
+export type JuicefsOperationState = 'pending' | 'dispatched' | 'running' | 'succeeded' | 'failed' | 'uncertain' | 'cancelled';
+export type JuicefsOperationKind =
+  | 'bootstrap'
+  | 'create'
+  | 'resize'
+  | 'usage'
+  | 'checkpoint'
+  | 'snapshot_delete'
+  | 'restore'
+  | 'delete'
+  | 'attach'
+  | 'detach'
+  | 'git_workspace_create'
+  | 'git_checkpoint'
+  | 'git_restore'
+  | 'git_workspace_delete'
+  | 'git_merge'
+  | 'git_project_usage'
+  | 'git_project_delete';
+
+/** Pass a caller-owned key again only when recovering the same logical mutation.
+ * Persist it before transport I/O: the SDK never generates retry identities. */
+export interface VolumeIdempotencyOptions { idempotencyKey?: string; }
+
+export interface JuicefsVolumeOperation {
+  id: string;
+  operation_id: string;
+  kind: JuicefsOperationKind;
+  state: JuicefsOperationState;
+  volume_id?: string | null;
+  target_volume_id?: string | null;
+  attachment_id?: string | null;
+  snapshot_id?: string | null;
+  error?: string | null;
+  /** True only when recovery cannot prove a completion. The CP fence remains active. */
+  manual_required?: boolean;
+  manual_resolution?: 'bootstrap_identity' | 'attachment_transport' | 'namespace_mutation' | 'git_workspace' | 'usage_evidence' | null;
+  created_at?: string;
+  completed_at?: string | null;
+  poll_after_ms?: number | null;
+}
+
+export interface JuicefsVolumeCreateResponse {
+  id: string;
+  name: string;
+  type: 'shared';
+  driver: 'juicefs';
+  size_gb: number;
+  inode_quota: number;
+  state: 'pending';
+  operation_id: string;
+}
+
+export interface JuicefsCheckpointResponse {
+  id: string;
+  volume_id: string;
+  driver: 'juicefs';
+  /** Stable public operation receipt for both first admission and replay. */
+  operation: JuicefsVolumeOperation;
+}
+
+export interface JuicefsRestoreForkResponse {
+  operation: JuicefsVolumeOperation;
+  target_volume_id: string;
+  source_volume_id: string;
+  snapshot_id: string;
+}
+
+/** Host paths, gitdirs, remotes, and credentials are never part of this API. */
+export interface JuicefsGitProject {
+  id: string;
+  default_branch: string;
+  default_commit?: string | null;
+  quota_bytes: number;
+  inode_quota: number;
+  logical_bytes: number | null;
+  logical_inodes: number | null;
+  usage_reconciled_at: string | null;
+  state: 'creating' | 'ready' | 'conflicted' | 'failed' | 'deleting' | 'deleted' | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JuicefsGitWorkspace {
+  id: string;
+  project_id: string;
+  volume_id: string;
+  sandbox_id: string;
+  attachment_id: string;
+  branch: string;
+  base_commit: string | null;
+  head_commit: string | null;
+  head_tree: string | null;
+  state: 'creating' | 'ready' | 'checkpointing' | 'restoring' | 'deleting' | 'retained' | 'conflicted' | 'failed' | 'deleted' | string;
+  generation: number;
+  retention_until: string | null;
+  last_checkpoint_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JuicefsGitCheckpoint {
+  id: string;
+  branch: string;
+  commit: string | null;
+  tree: string | null;
+  message: string;
+  state: 'creating' | 'ready' | 'failed' | 'deleted' | string;
+  created_at: string;
+  completed_at: string | null;
+  restored_at: string | null;
+}
+
+export interface JuicefsGitMerge {
+  id: string;
+  source_branch: string;
+  target_branch: string;
+  commit: string | null;
+  tree: string | null;
+  state: 'creating' | 'ready' | 'conflicted' | 'failed' | string;
+  conflict_code: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+/** Git lifecycle receipts intentionally use the same durable operation id
+ * polling endpoint as volume lifecycle operations. */
+export interface JuicefsGitOperationReceipt {
+  id: string;
+  state: JuicefsOperationState;
+  kind: Extract<JuicefsOperationKind, `git_${string}`>;
+  result?: Record<string, unknown> | null;
+  error?: string | null;
+  /** True means the host exhausted bounded same-op recovery. The operation
+   * remains fenced and an operator must resolve it; this is never success. */
+  manual_required?: boolean;
+  manual_resolution?: 'bootstrap_identity' | 'attachment_transport' | 'namespace_mutation' | 'git_workspace' | 'usage_evidence' | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JuicefsGitWorkspaceCreateResponse { workspace_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitCheckpointCreateResponse { checkpoint_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitRestoreResponse { checkpoint_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitWorkspaceDeleteResponse { operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitProjectDeleteResponse { project_id: string; operation: JuicefsGitOperationReceipt; }
+export interface JuicefsGitMergeResponse { merge_id: string; operation: JuicefsGitOperationReceipt; }
+/** A bounded Git read returns content on 200. If the host has not completed
+ * within the bound, the API raises retryable HTTP 503; there is no 202 command
+ * receipt or public polling token for reads. */
+export interface JuicefsGitReadContent { status?: string; diff?: string; log?: string; branches?: string; }
+/** Stable usage-admission receipt. Fetch the project after the durable
+ * operation settles; fresh and replayed requests intentionally share exactly
+ * this shape. */
+export interface JuicefsGitProjectUsageResponse { project_id: string; operation: JuicefsGitOperationReceipt; }
+
+/** A concrete mount requested at sandbox creation. `volume_ids` remains the
+ * legacy Local Volume shorthand; use this descriptor for Shared Volumes and
+ * any attachment whose mount path differs from the volume default. */
+export interface VolumeAttachmentSpec {
+  volume_id: string;
+  mount_path: string;
+  subpath?: string;
+  mode?: VolumeMode;
+}
+
+export interface VolumeCreateSpec {
+  /** User-visible, organization-unique name. Renaming never moves data. */
+  /** Required for Shared Volumes; optional legacy Local callers receive a deterministic name. */
+  name?: string;
+  type?: VolumeType;
+  /** Local is the only Local driver; Shared must choose object_fuse or juicefs explicitly for new integrations. */
+  driver?: VolumeDriver;
+  size_gb?: number;
+  /** Required for driver='juicefs'. This is the logical inode hard quota. */
+  inode_quota?: number;
+  /** Local Volume default mount path; Shared Volumes set it per attachment. */
+  mount_path?: string;
+  /** Local Volume host selection / optional running-sandbox auto-attach. */
+  sandbox_id?: string;
+  host_id?: string;
+}
+
+export interface VolumeAttachment {
+  id: string;
+  volume_id: string;
+  sandbox_id: string;
+  host_id?: string | null;
+  mount_path: string;
+  subpath: string;
+  mode: VolumeMode;
+  driver?: VolumeDriver | null;
+  state: 'pending' | 'attached' | 'detaching' | 'detached' | 'failed' | string;
+  error?: string | null;
+  attached_at?: string | null;
+  detached_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface Volume {
+  id: string;
+  name: string;
+  type: VolumeType;
+  driver: VolumeDriver;
+  size_gb: number;
+  state: string;
+  host_id?: string | null;
+  mount_path?: string | null;
+  attachment_count?: number;
+  attachments?: VolumeAttachment[];
+  usage_bytes?: number;
+  inode_quota?: number | null;
+  usage_inodes?: number;
+  usage_drift_bytes?: number;
+  usage_drift_inodes?: number;
+  usage_reconciled_at?: string | null;
+  generation?: number;
+  write_locked?: boolean;
+  object_count?: number;
+  usage_updated_at?: string | null;
+  created_at?: string;
+  deleted_at?: string | null;
+  deletion_started_at?: string | null;
+  deletion_completed_at?: string | null;
+  deletion_error?: string | null;
+  [key: string]: unknown;
+}
+
+export interface VolumeDeleteResponse {
+  id: string;
+  state: 'deleting' | 'deleted';
+}
+
+export interface VolumeRenameResponse { id: string; name: string; type: VolumeType; }
+export interface LocalVolumeAttachResponse {
+  id: string; attachment_id: string; sandbox_id: string; mount_path: string;
+  device_path?: string; state?: 'attaching' | 'attached';
+}
+export interface LocalVolumeDetachResponse {
+  id: string; attachment_id?: string; state: 'detaching' | 'available';
+}
+export type VolumeAttachResponse = VolumeAttachment | LocalVolumeAttachResponse;
+export type VolumeDetachResponse = VolumeAttachment | LocalVolumeDetachResponse;
+
+export interface VolumeSnapshot {
+  id: string;
+  volume_id: string;
+  type?: VolumeType;
+  driver?: VolumeDriver;
+  state: 'creating' | 'ready' | 'failed' | 'deleted' | 'restored' | string;
+  manifest_key?: string | null;
+  object_count?: number;
+  size_bytes?: number;
+  logical_bytes?: number;
+  inode_count?: number;
+  error?: string | null;
+  source_generation?: number | null;
+  restore_volume_id?: string | null;
+  retention_until?: string | null;
+  created_at?: string;
+  completed_at?: string | null;
+}
+
+/**
+ * Options for a direct Shared Volume upload. The control plane deliberately
+ * requires a byte length so it can admit an upload against the volume quota
+ * before it starts consuming the request body. Byte-like values infer this
+ * automatically. A `ReadableStream` must provide it explicitly because web
+ * streams intentionally have no length metadata.
+ */
+export interface SharedVolumeUploadOptions {
+  contentType?: string;
+  /** Required for ReadableStream bodies; inferred for strings, bytes, blobs, and ArrayBuffers. */
+  contentLength?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+function sharedVolumeContentLength(
+  body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>,
+  supplied?: number,
+): number {
+  const inferred = typeof body === 'string'
+    ? new TextEncoder().encode(body).byteLength
+    : body instanceof Uint8Array
+      ? body.byteLength
+      : body instanceof ArrayBuffer
+        ? body.byteLength
+        : body instanceof Blob
+          ? body.size
+          : undefined;
+  const length = supplied ?? inferred;
+  if (length === undefined) {
+    throw new ValidationError(0, undefined,
+      'Shared Volume ReadableStream uploads require opts.contentLength; the server admits writes before streaming them.',
+      'content_length_required');
+  }
+  if (!Number.isSafeInteger(length) || length < 0) {
+    throw new ValidationError(0, undefined,
+      'Shared Volume upload contentLength must be a non-negative safe integer.',
+      'invalid_content_length');
+  }
+  if (inferred !== undefined && supplied !== undefined && supplied !== inferred) {
+    throw new ValidationError(0, undefined,
+      `Shared Volume upload contentLength (${supplied}) does not match the ${inferred}-byte body.`,
+      'content_length_mismatch');
+  }
+  return length;
+}
+
+function volumeIdempotencyHeaders(opts?: VolumeIdempotencyOptions): Record<string, string> {
+  // Public methods cannot persist an intent before transport I/O. Never mint
+  // a process-local fallback: the API rejects a missing key for JuiceFS/Git,
+  // while local/object-FUSE callers retain their existing no-header behavior.
+  // A caller that needs JuiceFS/Git semantics must provide and retain one key.
+  if (opts?.idempotencyKey === undefined) return {};
+  const key = opts.idempotencyKey.trim();
+  if (!key) throw new ValidationError(0, undefined, 'idempotencyKey must not be empty', 'idempotency_key_invalid');
+  return { 'idempotency-key': key };
+}
+
+function isTerminalJuicefsOperation(op: JuicefsVolumeOperation): boolean {
+  return op.state === 'succeeded' || op.state === 'failed' || op.state === 'cancelled';
+}
+
+function isManualRecoveryJuicefsOperation(op: JuicefsVolumeOperation): boolean {
+  return op.state === 'uncertain' && op.manual_required === true;
+}
+
+export interface SharedVolumeFileEntry {
+  path: string;
+  name?: string;
+  type?: 'file' | 'directory';
+  size_bytes?: number;
+  etag?: string | null;
+  last_modified?: string | null;
+  [key: string]: unknown;
+}
 
 /** Inline declarative image spec — alternative to `template`. Mirror of
  *  `POST /v1/templates/from-spec` body, minus `name`/`version` (Platinum
@@ -72,6 +419,10 @@ export interface SandboxSpec {
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
   region?:            string;
+  /** Execution backend — one of GET /v1/runtimes. Omit for microvm. See docs/runtimes.md. */
+  runtime?:           string;
+  /** A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with runtime 'cell'. */
+  worker?:            string;
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
@@ -82,6 +433,10 @@ export interface SandboxSpec {
   envVars?:           Record<string, string>;
   /** Pre-existing volume IDs to attach at create-time. */
   volume_ids?:        string[];
+  /** Explicit Local/Shared Volume attachments. This supports distinct mount
+   * paths, Shared Volume subpaths, and read-only mode. May be mixed with the
+   * legacy `volume_ids` shorthand. */
+  volumes?:           VolumeAttachmentSpec[];
   /** OpenSSH public keys, one per line — written to /root/.ssh/authorized_keys. */
   ssh_keys?:          string[];
   /** Default language for `runCode` calls. */
@@ -106,6 +461,19 @@ export interface SandboxSpec {
   allowInternetAccess?: boolean;
   /** Fine-grained egress: allow/deny lists and per-host request transforms. */
   network?:           NetworkConfig;
+  /** Org secrets this sandbox may spend, attached before it boots. Max 16.
+   *  A bare string is a secret id or name (`secrets: ['search-api']`).
+   *
+   *  The egress the credential needs is DERIVED: each secret's allowed
+   *  hostnames and the header it lands in are added to this sandbox's policy
+   *  and applied to the interface before first boot, so the box is never up
+   *  with the destination reachable and the credential absent. An entry that
+   *  cannot be resolved fails the create — a sandbox that exists but cannot
+   *  spend what it was created with is the failure this exists to kill.
+   *
+   *  Nothing lands in the guest: no env var, no file, no placeholder. Read
+   *  back what is attached with `sbx.secrets.list()`. */
+  secrets?:           SecretAttach[];
 }
 
 /** `0.0.0.0/0` — every destination. Prefer the selector form
@@ -175,7 +543,12 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   return out;
 }
 
-/** Read-back shape of GET /:id/network. */
+/** Read-back shape of GET /:id/network.
+ *
+ *  The top level is the policy IN FORCE, which since org-secret bindings can
+ *  include entries the control plane derived. `owned` and `managed` split it by
+ *  author — see their own docs for why that split matters if you ever POST a
+ *  policy back. */
 export interface NetworkView {
   allow_internet_access: boolean;
   allow_out: string[];
@@ -183,10 +556,406 @@ export interface NetworkView {
   rules: Record<string, NetworkRule[]>;
   proxy: boolean;
   applied_at?: string;
+  /** Your own policy — exactly what a POST to /:id/network replaces, in the
+   *  vocabulary it accepts.
+   *
+   *  HYDRATE A FORM FROM THIS, NOT FROM THE TOP LEVEL. The top level carries
+   *  the CP-derived hostnames and the `<org-secret>` marker standing in for a
+   *  credential's header value; POSTing those back would freeze a derived
+   *  destination into your own allowlist (so unbinding the secret would leave
+   *  it reachable forever) and send a marker the API refuses. Round-tripping
+   *  `owned` is a no-op by construction.
+   *
+   *  Optional only because a control plane older than this field omits it. */
+  owned?: {
+    allow_internet_access: boolean;
+    allow_out: string[];
+    deny_out: string[];
+    rules: Record<string, NetworkRule[]>;
+  };
+  /** What the control plane added on your behalf, so a UI can say "this host is
+   *  reachable BECAUSE a secret is bound" instead of showing rules the user did
+   *  not write and cannot delete. READ-ONLY: no endpoint accepts it. Change it
+   *  by attaching or detaching a secret. */
+  managed?: {
+    allow_out: string[];
+    rules: Record<string, NetworkRule[]>;
+    reason: string;
+    /** Distinct credentials the applied policy is carrying (not rule count). */
+    bindings: number;
+  };
   /** Present when the sandbox's host is too old to enforce hostname rules or
    *  transforms; the address part of the policy is in force and the rest is
    *  denied. */
   warning?: string;
+}
+
+// ───────────────────────── org secrets ─────────────────────────
+//
+// A secret is an org-scoped credential the sandbox NEVER holds. There is no
+// env var, no file and no placeholder inside the guest. The host's egress
+// proxy writes the value into the request headers named in `headers`, on
+// HTTPS only, for the exact hostnames in `allow`, on its way out.
+//
+// Two consequences the types above cannot express, so read them here:
+//   * `allow` IS the security boundary. A sandbox can spend the credential
+//     against any host on that list without limit. A host it can write to and
+//     read back from is equivalent to publishing the credential.
+//   * The value is never returned by any endpoint at any scope. Nothing on
+//     this client can hand it back — see toSecret().
+
+/** What the proxy does when the credential's own bytes appear in a response
+ *  on the way back to the guest. `block` (the default) kills the response;
+ *  `redact` replaces the bytes, which leaks their length. Both are tripwires
+ *  for an origin that echoes by accident, not defences against a hostile one. */
+export type SecretOnEcho = 'block' | 'redact';
+
+export interface SecretSpec {
+  /** Org-unique label: lowercase, starts with a letter, ≤64 chars. */
+  name:         string;
+  /** The credential. Sent once, on this call, and never returned by anything. */
+  value:        string;
+  description?: string;
+  /** EXACT hostnames the value may be spent against. No wildcards — `*.x.com`
+   *  is refused client-side and server-side. Required and non-empty: a secret
+   *  with no destination can never be spent. */
+  allow:        string[];
+  /** Request headers the proxy may write the value into (e.g. `authorization`).
+   *  Required and non-empty. Header names only — there is no body or query
+   *  substitution. */
+  headers:      string[];
+  on_echo?:     SecretOnEcho;
+}
+
+/** PATCH body. `value` is deliberately absent: a new value is a rotation
+ *  (`rotate()`), which keeps the placeholder stable. */
+export interface SecretPatch {
+  /** Rename. Org-unique, same rules as `SecretSpec.name`. Metadata only — a
+   *  rename does not reseal the value or bump the generation. */
+  name?:        string;
+  description?: string;
+  allow?:       string[];
+  headers?:     string[];
+  on_echo?:     SecretOnEcho;
+}
+
+/** Metadata for one secret. There is no `value` field on this type, on the
+ *  wire, or anywhere else. */
+export interface Secret {
+  id:           string;
+  name:         string;
+  description:  string | null;
+  /** Version counter. A rotation or a routing edit bumps it; never reused. */
+  current_gen:  number;
+  allow:        string[];
+  headers:      string[];
+  on_echo:      SecretOnEcho;
+  created_at:   string | null;
+  created_by:   string | null;
+  last_used_at: string | null;
+}
+
+/** GET /v1/secrets/:id — metadata plus this secret's live bindings. */
+export interface SecretDetail extends Secret {
+  bindings: SecretBinding[];
+}
+
+/** "This sandbox may spend this secret." The binding's placeholder is not
+ *  part of this shape — the API never returns it and nothing outside the
+ *  control plane and the host proxy has a use for it. */
+export interface SecretBinding {
+  id:         string;
+  sandbox_id: string;
+  secret_id:  string;
+  /** The key this binding is addressed by — `detach(alias)` takes it. */
+  alias:      string;
+  /** The same value as `alias`, always. The spelling that shipped first; both
+   *  are returned by every endpoint and neither is going away. */
+  env_name:   string;
+  /** Request header this binding lands in, once the derive has placed it.
+   *  null when the host has not resolved one yet. */
+  header:     string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+  /** Set by `unbind()` when the revoke SUCCEEDED but the host refused the
+   *  updated egress policy. The credential is gone either way; the dead
+   *  transform rule that stays behind makes every request from that sandbox to
+   *  the allowed hostname fail CLOSED (503) until the policy is re-applied.
+   *  Surface it — an unbind that returns this is not a clean success. */
+  warning?:   string;
+}
+
+export interface SecretPage {
+  items:  Secret[];
+  /** Total live secrets in the org, when the API reports one. */
+  total:  number | null;
+  /** Pass back as `cursor` for the next page; null on the last page. */
+  cursor: string | null;
+}
+
+export interface SecretDeleted {
+  id: string;
+  name: string;
+  deleted: boolean;
+  /** True when the ciphertext was erased, not merely flagged deleted. */
+  value_erased: boolean;
+}
+
+// ─────────────────── secrets attached to one sandbox ───────────────────
+//
+// The other half of the question: not "what credentials does my org have"
+// but "what can THIS box spend, and is it live yet". Attach at create
+// (`SandboxSpec.secrets`), replace declaratively (`sbx.secrets.set`), read
+// back (`sbx.secrets.list`).
+
+/** One requested attachment. A bare string is the common case and means "this
+ *  secret, under its own name, in whichever header it permits" — it is read as
+ *  a secret id (`sec_…`) OR a secret name.
+ *
+ *  The object form exists for the two things that cannot be defaulted: a second
+ *  key for the same secret (`alias`), and an explicit destination when two
+ *  secrets compete for one header on one host (`header`). */
+export type SecretAttach = string | {
+  /** Secret id (`sec_…`) or name. */
+  secret:  string;
+  /** Key this binding is addressed by. Defaults to the secret's own name.
+   *  `^[A-Za-z_][A-Za-z0-9_-]{0,63}$` — and NOT an env var: nothing of this
+   *  name exists in the guest. */
+  alias?:  string;
+  /** Which of the secret's own `headers[]` the value is written into. Must be
+   *  one of them; anything else is refused (the ciphertext does not authorize
+   *  a header outside that list). */
+  header?: string;
+};
+
+/** Is this credential in force on the datapath, on its way, or not going to be?
+ *
+ *  `armed`       the host has the credential and the sandbox is up. The only
+ *                value that means "spend it".
+ *  `arming`      consistent, but the datapath has not caught up (still booting,
+ *                or the ~15 s lease cycle has not run). Retry; do not
+ *                reconfigure.
+ *  `unavailable` waiting will not help: the secret was deleted, the header it
+ *                needs is taken, or this sandbox's egress policy cannot carry a
+ *                credential at all. Something has to change first. */
+export type SecretBindingState = 'armed' | 'arming' | 'unavailable';
+
+/** One credential attached to one sandbox. No value, no placeholder, ever —
+ *  not on this type, not on the wire. */
+export interface AttachedSecret {
+  binding_id:  string;
+  secret_id:   string;
+  /** null when the secret was deleted out from under the binding. */
+  secret_name: string | null;
+  alias:       string;
+  /** Always equal to `alias` (see SecretBinding). */
+  env_name:    string;
+  /** Exact hostnames this credential may be spent against. */
+  hosts:       string[];
+  /** Header the derive actually placed it in — the outcome, not the request. */
+  header:      string | null;
+  on_echo:     SecretOnEcho | null;
+  gen:         number | null;
+  state:       SecretBindingState;
+}
+
+/** GET/PUT/DELETE `/v1/sandboxes/:id/secrets`, and the `secrets` block folded
+ *  into a create that carried `secrets:`. */
+export interface SandboxSecrets {
+  sandbox_id:   string;
+  /** What the control plane wants the host to carry. */
+  epoch:        number;
+  /** What the host last leased. `leased_epoch >= epoch` on a running box is
+   *  what makes a binding `armed`. */
+  leased_epoch: number;
+  /** Worst case over `secrets[]`. No bindings is `armed`: the datapath carries
+   *  exactly what it should, which is nothing. */
+  state:        SecretBindingState;
+  /** Present when this sandbox's egress policy cannot carry a credential at
+   *  all — each entry names a rule the policy is missing. */
+  policy_blocked?: string[];
+  /** What the bindings ADD to this sandbox's egress. None of it is stored: it
+   *  is recomputed from the bindings on every push, so a hostname reachable
+   *  BECAUSE of a credential is visible as such. */
+  implied_egress: {
+    domains: string[];
+    /** host → the header names written on requests to it. */
+    rules:   Record<string, string[]>;
+    proxy:   boolean;
+  };
+  secrets: AttachedSecret[];
+  /** `detach()` only, and only when the revoke landed but the host refused the
+   *  re-pushed egress policy — same meaning as `SecretBinding.warning`. */
+  warning?: string;
+}
+
+/** Refuse a wildcard before it reaches the wire. The API refuses it too; doing
+ *  it here means the error names the real problem at the call site. A wildcard
+ *  hands the holder every subdomain, including ones an attacker can register
+ *  or write to, which collapses the boundary the allowlist exists to draw. */
+function checkAllow(allow: string[]): string[] {
+  if (!Array.isArray(allow) || allow.length === 0) {
+    throw new PlatinumError(0, undefined, 'secrets: allow must name at least one exact hostname', 'invalid_allow');
+  }
+  for (const entry of allow) {
+    if (typeof entry === 'string' && entry.includes('*')) {
+      throw new PlatinumError(0, undefined,
+        `secrets: wildcard allow entry ${JSON.stringify(entry)} is not permitted — list exact hostnames`,
+        'wildcard_allow_forbidden');
+    }
+  }
+  return allow;
+}
+
+// Explicit projections, mirroring the API's own rule: a raw response body is
+// never handed back to the caller. If a future server (or a proxy in the
+// middle) ever put a `value` in a secrets response, it would stop here rather
+// than land in a caller's log line. The cost is that a genuinely new metadata
+// field needs an SDK bump to become visible.
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+function toSecret(raw: unknown): Secret {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  return {
+    id:           str(r.id),
+    name:         str(r.name),
+    description:  strOrNull(r.description),
+    current_gen:  typeof r.current_gen === 'number' ? r.current_gen : 0,
+    allow:        strList(r.allow),
+    headers:      strList(r.headers),
+    on_echo:      r.on_echo === 'redact' ? 'redact' : 'block',
+    created_at:   strOrNull(r.created_at),
+    created_by:   strOrNull(r.created_by),
+    last_used_at: strOrNull(r.last_used_at),
+  };
+}
+
+function toBinding(raw: unknown): SecretBinding {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  // `alias` and `env_name` are one field with two spellings and the API returns
+  // both. Each falls back to the other so this stays right against a control
+  // plane that only knows one of them.
+  const alias = str(r.alias) || str(r.env_name);
+  return {
+    id:         str(r.id),
+    sandbox_id: str(r.sandbox_id),
+    secret_id:  str(r.secret_id),
+    alias,
+    env_name:   alias,
+    header:     strOrNull(r.header),
+    created_at: strOrNull(r.created_at),
+    revoked_at: strOrNull(r.revoked_at),
+    // Carried through, not dropped: this is the ONLY signal that the datapath
+    // was left failing closed. Absent on a clean call, so the key stays off the
+    // object rather than becoming an empty string nobody checks.
+    ...(typeof r.warning === 'string' && r.warning !== '' ? { warning: r.warning } : {}),
+  };
+}
+
+/** Encode an id into one path segment. A malformed id then 404s instead of
+ *  reaching a different route — and the scope gate refuses `%` outright, so a
+ *  smuggled path can never be graded as a weaker scope than it deserves. */
+function secretPath(id: string): string {
+  const value = String(id ?? '');
+  if (value === '.' || value === '..') {
+    throw new ValidationError(0, { field: 'secret id' }, 'secret id cannot be a dot path segment', 'invalid_resource_id');
+  }
+  return encodeURIComponent(value);
+}
+
+/** Normalize one attach entry into the wire shape. A string passes straight
+ *  through (the API reads it as an id or a name); an object is rebuilt key by
+ *  key so a stray field cannot ride along into the request. */
+export function serializeSecretAttach(entry: SecretAttach): unknown {
+  if (typeof entry === 'string') return entry;
+  const e = (entry ?? {}) as { secret?: string; alias?: string; header?: string };
+  const out: Record<string, unknown> = { secret: e.secret };
+  if (e.alias !== undefined) out.alias = e.alias;
+  if (e.header !== undefined) out.header = e.header;
+  return out;
+}
+
+const serializeAttachList = (list: readonly SecretAttach[] | undefined): unknown[] | undefined =>
+  (list === undefined ? undefined : list.map(serializeSecretAttach));
+
+/** Rebuild a volume attachment rather than spreading caller input so the wire
+ * shape cannot silently carry a misspelled security-relevant field. */
+export function serializeVolumeAttachment(entry: VolumeAttachmentSpec): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    volume_id: entry.volume_id,
+    mount_path: entry.mount_path,
+  };
+  if (entry.subpath !== undefined) out.subpath = entry.subpath;
+  if (entry.mode !== undefined) out.mode = entry.mode;
+  return out;
+}
+
+function toAttachedSecret(raw: unknown): AttachedSecret {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const alias = str(r.alias) || str(r.env_name);
+  const state = r.state === 'armed' || r.state === 'arming' ? r.state : 'unavailable';
+  return {
+    binding_id:  str(r.binding_id),
+    secret_id:   str(r.secret_id),
+    secret_name: strOrNull(r.secret_name),
+    alias,
+    env_name:    alias,
+    hosts:       strList(r.hosts),
+    header:      strOrNull(r.header),
+    on_echo:     r.on_echo === 'redact' ? 'redact' : (r.on_echo === 'block' ? 'block' : null),
+    gen:         typeof r.gen === 'number' ? r.gen : null,
+    state,
+  };
+}
+
+/** Same explicit-projection rule as toSecret(): nothing the client did not ask
+ *  for reaches the caller. There is no value and no placeholder in this
+ *  response — that is a property of the endpoint, and this keeps it a property
+ *  of the client too. */
+export function toSandboxSecrets(raw: unknown): SandboxSecrets {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const eg = (r.implied_egress ?? {}) as Record<string, unknown>;
+  const rules: Record<string, string[]> = {};
+  if (eg.rules && typeof eg.rules === 'object') {
+    for (const [host, names] of Object.entries(eg.rules as Record<string, unknown>)) {
+      rules[host] = strList(names);
+    }
+  }
+  const items = Array.isArray(r.secrets) ? r.secrets.map(toAttachedSecret) : [];
+  const state = r.state === 'armed' || r.state === 'arming' ? r.state : 'unavailable';
+  return {
+    sandbox_id:   str(r.sandbox_id),
+    epoch:        typeof r.epoch === 'number' ? r.epoch : 0,
+    leased_epoch: typeof r.leased_epoch === 'number' ? r.leased_epoch : 0,
+    state,
+    ...(Array.isArray(r.policy_blocked) && r.policy_blocked.length
+      ? { policy_blocked: strList(r.policy_blocked) } : {}),
+    implied_egress: {
+      domains: strList(eg.domains),
+      rules,
+      proxy:   eg.proxy === true,
+    },
+    secrets: items,
+    // Carried through for the same reason unbind's is: it is the only signal
+    // that the datapath was left failing closed.
+    ...(typeof r.warning === 'string' && r.warning !== '' ? { warning: r.warning } : {}),
+  };
+}
+
+function toSecretPage(raw: unknown): SecretPage {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  // `items`/`total`/`cursor` is what the API answers and what the spec
+  // documents. `rows`/`next_cursor` is accepted as a legacy alias so an older
+  // control plane (or a rename on either side) is not an outage.
+  const rows = Array.isArray(r.items) ? r.items : (Array.isArray(r.rows) ? r.rows : []);
+  const cursor = r.cursor ?? r.next_cursor;
+  return {
+    items:  rows.map(toSecret),
+    total:  typeof r.total === 'number' ? r.total : null,
+    cursor: typeof cursor === 'string' && cursor !== '' ? cursor : null,
+  };
 }
 
 export interface SandboxState {
@@ -201,6 +970,10 @@ export interface SandboxState {
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   type?: SandboxType;
   region: string | null;
+  /** Execution backend — one of GET /v1/runtimes. Every sandbox created before runtimes existed is 'microvm'. */
+  runtime?: string;
+  /** A cell's Worker folder under the org prefix; null/absent = the org root. */
+  worker?: string | null;
   cpu: number;
   ramMb: number;
   diskGb: number;
@@ -294,6 +1067,8 @@ export interface SandboxMetrics {
   ts: string;
   state: string;
   cpu_count: number;
+  /** The sandbox's configured (guest) RAM. This is the SPEC value — it is the
+   *  denominator for what you asked for, NOT for `mem_used_mb`. */
   mem_total_mb: number;
   disk_total_gb: number;
   gpus?: number;
@@ -303,7 +1078,18 @@ export interface SandboxMetrics {
   age_seconds: number;
   /** null until the first heartbeat sample lands (~30 s after start) or when stale. */
   cpu_pct: number | null;
+  /** Host cgroup `memory.current` for the VM's scope, in MiB — the memory the
+   *  hypervisor process is charged for, which INCLUDES host page cache from the
+   *  guest's disk I/O. It is therefore routinely larger than what the guest
+   *  reports for itself, and can exceed `mem_total_mb`.
+   *
+   *  Divide by `mem_limit_mb`, not by `mem_total_mb`: those two are the same
+   *  accounting domain and the kernel guarantees the ratio stays ≤ 100%. */
   mem_used_mb: number | null;
+  /** Host cgroup `memory.max` for the same scope, in MiB — the ceiling the
+   *  kernel throttles and OOM-kills against. null when the sandbox's host agent
+   *  predates this field. */
+  mem_limit_mb: number | null;
   disk_used_mb: number | null;
 }
 
@@ -324,14 +1110,26 @@ export interface RegionInfo {
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
-  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
   errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
 } from './errors.js';
+
+// Managed processes (`sbx.process.*`) — a process that outlives the call that
+// started it, with offset-addressed output that survives a dropped connection.
+// The value import is one-way: process.ts imports Platinum as a TYPE only, so
+// there is no runtime cycle to unwind here.
+import { SandboxProcesses } from './process.js';
+export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
+export type {
+  ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
+  ProcessStartSpec, ProcessStartOptions, ProcessCallOptions, ProcessLogsOptions,
+  ProcessStreamOptions, ProcessWaitOptions, ProcessStdinResult,
+} from './process.js';
 
 // ───────────────────────── client ─────────────────────────
 
@@ -363,7 +1161,7 @@ export class Platinum {
   async request<T = unknown>(
     method: string, path: string,
     body?: unknown,
-    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; signal?: AbortSignal },
+    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<T> {
     const q = opts?.query
       ? '?' + Object.entries(opts.query)
@@ -371,7 +1169,7 @@ export class Platinum {
           .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
           .join('&')
       : '';
-    const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    const headers: Record<string, string> = { authorization: `Bearer ${this.token}`, ...(opts?.headers ?? {}) };
     // fetch accepts Uint8Array at runtime in every modern runtime (Bun/Node/Deno/
     // browsers); the lib.dom.d.ts BodyInit union doesn't include it cleanly across
     // versions, so cast through `any` once at the boundary instead of polluting
@@ -384,6 +1182,16 @@ export class Platinum {
       payload = JSON.stringify(body);
     }
     const url = this.apiUrl + path + q;
+    // Node's fetch requires `duplex: 'half'` for a ReadableStream request body.
+    // Browsers ignore the extension; both still receive the explicit byte count
+    // the volume API requires before accepting a streamed upload.
+    const requestInit = (signal?: AbortSignal) => ({
+      method,
+      headers,
+      body: payload,
+      ...(opts?.rawBody instanceof ReadableStream ? { duplex: 'half' as const } : {}),
+      ...(signal ? { signal } : {}),
+    });
 
     // Raw-response WITH a caller-owned signal: the caller owns the deadline, and
     // its timer must span reading the body — which happens AFTER we hand the
@@ -394,9 +1202,15 @@ export class Platinum {
     // timeout-vs-cancel from its own flag.
     if (opts?.rawResponse && opts.signal) {
       try {
-        const res = await this._fetch(url, { method, headers, body: payload, signal: opts.signal });
+        const res = await this._fetch(url, requestInit(opts.signal) as RequestInit);
+        if (!res.ok) {
+          const raw = await res.text();
+          throw errorFromResponse(method, path, res.status, raw ? safeParse(raw) : null,
+            res.headers.get('retry-after') ? Number(res.headers.get('retry-after')) : undefined);
+        }
         return res as unknown as T;
       } catch (e: unknown) {
+        if (e instanceof PlatinumError) throw e;
         const msg = e instanceof Error ? e.message : String(e);
         throw new PlatinumConnectionError(undefined, `${method} ${path} failed: ${msg}`, e);
       }
@@ -419,7 +1233,7 @@ export class Platinum {
     try {
       let res: Response;
       try {
-        res = await this._fetch(url, { method, headers, body: payload, signal: ctl.signal });
+        res = await this._fetch(url, requestInit(ctl.signal) as RequestInit);
       } catch (e: unknown) {
         // Transport never yields a Response: a caller abort, our own timer fired,
         // or the connection itself failed (DNS/refused/TLS). All become typed
@@ -429,7 +1243,18 @@ export class Platinum {
         const msg = e instanceof Error ? e.message : String(e);
         throw new PlatinumConnectionError(undefined, `${method} ${path} failed: ${msg}`, e);
       }
-      if (opts?.rawResponse) return res as unknown as T;
+      if (opts?.rawResponse) {
+        // A streaming download must still preserve the SDK's typed error
+        // contract. Do this before returning the Response so a 404/403 never
+        // masquerades as an empty readable stream.
+        if (!res.ok) {
+          const raw = await res.text();
+          const parsed = raw ? safeParse(raw) : null;
+          const ra = res.headers?.get?.('retry-after');
+          throw errorFromResponse(method, path, res.status, parsed, ra ? Number(ra) : undefined);
+        }
+        return res as unknown as T;
+      }
       let text: string;
       try {
         text = await res.text();
@@ -456,6 +1281,29 @@ export class Platinum {
   }
 
   // ──────────── high-level: sandboxes ────────────
+  /** Workers: deploy a built module to the folder cells created with `worker: <name>` boot from. No storage credentials. */
+  readonly workers = {
+    /** GET /v1/workers — every worker in the org with its active version and cell count. */
+    list: async (): Promise<{ workers: Worker[] }> => this.request('GET', '/v1/workers'),
+    /** GET /v1/workers/:name — the active version and the cells serving it. */
+    get: async (name: string): Promise<Worker> => this.request('GET', `/v1/workers/${encodeURIComponent(name)}`),
+    /** POST /v1/workers/:name/versions — upload a built module + manifest; the version is content-addressed. */
+    deployVersion: async (name: string, input: { bundle: Uint8Array | Blob; manifest: WorkerManifestInput }): Promise<WorkerVersion> => {
+      const fd = new FormData();
+      fd.append('bundle', input.bundle instanceof Blob ? input.bundle : new Blob([input.bundle as any], { type: 'application/javascript' }), 'index.js');
+      fd.append('manifest', JSON.stringify(input.manifest));
+      return this.request('POST', `/v1/workers/${encodeURIComponent(name)}/versions`, undefined, { rawBody: fd });
+    },
+    /** POST /v1/workers/:name/activate — point the worker at a version; cells named in the reply need a restart on celld 0.3.0. */
+    activate: async (name: string, version: string): Promise<WorkerActivation> =>
+      this.request('POST', `/v1/workers/${encodeURIComponent(name)}/activate`, { version }),
+    /** Build the manifest from wrangler config, upload, activate. */
+    deploy: async (name: string, input: { wrangler: WranglerConfig; bundle: Uint8Array | Blob }): Promise<WorkerActivation> => {
+      const v = await this.workers.deployVersion(name, { bundle: input.bundle, manifest: manifestFromWrangler(input.wrangler) });
+      return this.workers.activate(name, v.version);
+    },
+  };
+
   readonly sandboxes = {
     /**
      * Create a sandbox. Pass `template` (pre-built name/id) or `image`
@@ -484,6 +1332,11 @@ export class Platinum {
       // open sandbox while believing it was locked down, so this conversion is
       // never optional.
       if (spec.network) body.network = serializeNetwork(spec.network);
+      // Rebuilt entry by entry rather than passed through, for the same reason
+      // the network config is: the object form has exactly three keys and a
+      // typo'd fourth silently attaching nothing is worse than a 400.
+      if (spec.secrets) body.secrets = serializeAttachList(spec.secrets);
+      if (spec.volumes) body.volumes = spec.volumes.map(serializeVolumeAttachment);
       const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
       const query = wait
         ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
@@ -503,17 +1356,17 @@ export class Platinum {
         exposed: created.exposed,
       });
     },
-    get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${id}`),
+    get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`),
     /** Fetch an existing sandbox by id and return a hydrated handle (name,
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
       const s = await this.sandboxes.get(id);
       return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
-    list:   async (opts?: { limit?: number; offset?: number; state?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
+    list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
         query: {
-          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state,
+          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state, runtime: opts?.runtime, worker: opts?.worker,
           // 'none' is the server's sentinel for "no parent". rootsOnly wins so
           // passing both can't silently produce a contradictory filter.
           parent_id: opts?.rootsOnly ? 'none' : opts?.parent_id,
@@ -524,12 +1377,12 @@ export class Platinum {
      *  Throws NotFoundError(404) for a sandbox you don't own, rather than
      *  returning an empty list. */
     children: async (id: string): Promise<SandboxState[]> =>
-      this.request('GET', `/v1/sandboxes/${id}/children`),
-    delete: async (id: string): Promise<void> => { await this.request('DELETE', `/v1/sandboxes/${id}`); },
+      this.request('GET', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}/children`),
+    delete: async (id: string): Promise<void> => { await this.request('DELETE', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`); },
     /** Set or clear a sandbox's display label by id. Pass null/'' to clear it.
      *  Throws ConflictError(409) if another active sandbox already uses the name. */
     rename: async (id: string, name: string | null): Promise<SandboxState> =>
-      this.request('PATCH', `/v1/sandboxes/${id}`, { name }),
+      this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, { name }),
     /** Iterate ALL sandboxes (auto-pagination over list()):
      *    for await (const s of dn.sandboxes.iterate({ state: 'running' })) ...
      */
@@ -554,11 +1407,11 @@ export class Platinum {
     /** GET /v1/templates/:id — one template incl. state/build fields
      *  (build internals are stripped unless you own it). */
     get: async (id: string): Promise<Record<string, unknown>> =>
-      this.request('GET', `/v1/templates/${id}`),
+      this.request('GET', `/v1/templates/${resourceIdSegment(id, 'template id')}`),
     /** DELETE /v1/templates/:id — refuses while a build is in flight or a
      *  live sandbox still uses the template (409). */
     delete: async (id: string): Promise<void> => {
-      await this.request('DELETE', `/v1/templates/${id}`);
+      await this.request('DELETE', `/v1/templates/${resourceIdSegment(id, 'template id')}`);
     },
   };
 
@@ -573,41 +1426,362 @@ export class Platinum {
       this.request('GET', '/v1/webhooks', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
     /** PATCH /v1/webhooks/:id — pause/resume (enabled), change url or events. */
     update: async (id: string, patch: { enabled?: boolean; url?: string; events?: string[] }): Promise<Record<string, unknown>> =>
-      this.request('PATCH', `/v1/webhooks/${id}`, patch),
+      this.request('PATCH', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}`, patch),
     delete: async (id: string): Promise<void> => {
-      await this.request('DELETE', `/v1/webhooks/${id}`);
+      await this.request('DELETE', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}`);
     },
     /** POST /v1/webhooks/:id/test — synthetic `ping` through the real
      *  delivery path (HMAC + reachability). Poll deliveries() for the result. */
     test: async (id: string): Promise<{ delivery_id: string; status: string }> =>
-      this.request('POST', `/v1/webhooks/${id}/test`, {}),
+      this.request('POST', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/test`, {}),
     deliveries: async (id: string, opts?: { status?: 'pending' | 'success' | 'failed' | 'dead_letter'; limit?: number; offset?: number }): Promise<{ rows: Array<Record<string, unknown>>; total: number; has_more: boolean }> =>
-      this.request('GET', `/v1/webhooks/${id}/deliveries`, undefined, { query: { status: opts?.status, limit: opts?.limit, offset: opts?.offset } }),
+      this.request('GET', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/deliveries`, undefined, { query: { status: opts?.status, limit: opts?.limit, offset: opts?.offset } }),
     /** POST /v1/webhooks/:id/deliveries/:dlvId/retry — retry a failed or
      *  dead-lettered delivery now, with a fresh attempt budget. */
     retryDelivery: async (id: string, deliveryId: string): Promise<Record<string, unknown>> =>
-      this.request('POST', `/v1/webhooks/${id}/deliveries/${deliveryId}/retry`, {}),
+      this.request('POST', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/deliveries/${resourceIdSegment(deliveryId, 'delivery id')}/retry`, {}),
   };
 
-  /** Persistent volumes (feature-gated server-side — routes 404 when the
-   *  deployment has volumes disabled). Host-local, single-attach. */
+  /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
+   * object_fuse and JuiceFS are distinct Shared drivers. JuiceFS lifecycle
+   * mutations are durable asynchronous operations. Callers persist and supply
+   * their idempotency key before I/O; this SDK never mints a retry identity. */
   readonly volumes = {
-    /** POST /v1/volumes — allocate. Pass sandbox_id to pin to that sandbox's
-     *  host AND auto-attach when it's running (one call to mounted). */
-    create: async (spec?: { size_gb?: number; mount_path?: string; sandbox_id?: string; host_id?: string }): Promise<Record<string, unknown>> =>
-      this.request('POST', '/v1/volumes', spec ?? {}),
-    list: async (opts?: { includeDeleted?: boolean }): Promise<Array<Record<string, unknown>>> =>
-      this.request('GET', '/v1/volumes', undefined, { query: { include_deleted: opts?.includeDeleted ? 'true' : undefined } }),
-    get: async (id: string): Promise<Record<string, unknown>> =>
-      this.request('GET', `/v1/volumes/${id}`),
-    delete: async (id: string): Promise<Record<string, unknown>> =>
-      this.request('DELETE', `/v1/volumes/${id}`),
-    /** POST /v1/volumes/:id/attach — hot-attach to a RUNNING sandbox on the
-     *  same host (virtio-blk + guest mount, ~1 s). */
-    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string }): Promise<Record<string, unknown>> =>
-      this.request('POST', `/v1/volumes/${id}/attach`, { sandbox_id: sandboxId, ...(opts?.mountPath ? { mount_path: opts.mountPath } : {}) }),
-    detach: async (id: string): Promise<Record<string, unknown>> =>
-      this.request('POST', `/v1/volumes/${id}/detach`, {}),
+    create: async (spec: VolumeCreateSpec, opts?: VolumeIdempotencyOptions): Promise<Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation> =>
+      this.request('POST', '/v1/volumes', spec, { headers: volumeIdempotencyHeaders(opts) }),
+    list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
+      this.request('GET', '/v1/volumes', undefined, { query: {
+        include_deleted: opts?.includeDeleted ? 'true' : undefined,
+        include_deleting: opts?.includeDeleting ? 'true' : undefined,
+      } }),
+    get: async (id: string): Promise<Volume> =>
+      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`),
+    /** Case-insensitive exact lookup; unlike list(), this is not capped at 200 rows. */
+    getByName: async (name: string): Promise<Volume> =>
+      this.request('GET', '/v1/volumes/by-name', undefined, { query: { name } }),
+    /** Rename without moving the Local backing file or Shared object prefix. */
+    rename: async (id: string, name: string): Promise<VolumeRenameResponse> =>
+      this.request('PATCH', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, { name }),
+    /** Change a Shared Volume's admitted logical cap. Physical bytes are never
+     * deleted by resize; a JuiceFS cap below current usage blocks growth while
+     * preserving reads and deletes. */
+    resize: async (id: string, sizeGiB: number, opts?: VolumeIdempotencyOptions): Promise<{ id: string; size_gb: number } | JuicefsVolumeOperation> =>
+      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/resize`, { size_gb: sizeGiB }, { headers: volumeIdempotencyHeaders(opts) }),
+    delete: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeDeleteResponse | JuicefsVolumeOperation> =>
+      this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+    /** All simultaneous Shared Volume attachments. Local Volumes return at most one. */
+    attachments: async (id: string): Promise<VolumeAttachment[]> =>
+      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attachments`),
+    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode; idempotencyKey?: string }): Promise<VolumeAttachResponse | JuicefsVolumeOperation> =>
+      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attach`, {
+        sandbox_id: sandboxId,
+        ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
+        ...(opts?.subpath !== undefined ? { subpath: opts.subpath } : {}),
+        ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
+      }, { headers: volumeIdempotencyHeaders(opts) }),
+    /** Local Volume detach needs no selector. For a multi-attach Shared
+     * Volume, pass the exact sandbox + mountPath attachment selector. */
+    detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string; idempotencyKey?: string }): Promise<VolumeDetachResponse | JuicefsVolumeOperation> =>
+      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/detach`, {
+        ...(opts?.sandboxId !== undefined ? { sandbox_id: opts.sandboxId } : {}),
+        ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
+      }, { headers: volumeIdempotencyHeaders(opts) }),
+    /** Explicit snapshots are separate from sandbox snapshots. JuiceFS freezes
+     * mounted RW guests behind a lease-bound host RO barrier, clones, then
+     * proves every thaw before this durable operation completes. */
+    snapshots: {
+      create: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsCheckpointResponse> =>
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+      list: async (id: string): Promise<VolumeSnapshot[]> =>
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`),
+      /** JuiceFS restore is always fork-only: it returns a new target volume id
+       * and never overwrites the source. */
+      restore: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions & { name?: string }): Promise<VolumeSnapshot | JuicefsRestoreForkResponse> =>
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
+      delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
+        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+    },
+    /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
+    usage: {
+      reconcile: async (id: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsVolumeOperation> =>
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+    },
+    operations: {
+      get: async (id: string, opts?: { waitMs?: number }): Promise<JuicefsVolumeOperation> => {
+        const waitMs = opts?.waitMs;
+        if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
+          throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
+        }
+        return this.request('GET', `/v1/volume-operations/${resourceIdSegment(id, 'volume operation id')}`, undefined, { query: { wait_ms: waitMs } });
+      },
+      /** Poll until a terminal durable operation state or the caller’s bounded
+       * local deadline. A wait timeout never submits a second mutation. */
+      wait: async (id: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<JuicefsVolumeOperation> => {
+        const timeoutMs = opts?.timeoutMs ?? 60_000;
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
+          throw new ValidationError(0, undefined, 'timeoutMs must be an integer from 1 through 3600000', 'invalid_wait_timeout');
+        }
+        const deadline = Date.now() + timeoutMs;
+        let operation: JuicefsVolumeOperation | undefined;
+        while (Date.now() < deadline) {
+          if (opts?.signal?.aborted) throw new PlatinumConnectionError(undefined, `GET /v1/volume-operations/${id} aborted by caller`);
+          const remaining = deadline - Date.now();
+          operation = await this.request<JuicefsVolumeOperation>('GET', `/v1/volume-operations/${resourceIdSegment(id, 'volume operation id')}`, undefined, {
+            query: { wait_ms: Math.min(5_000, Math.max(0, remaining)) },
+            // The server long-poll is at most `remaining`, but the transport
+            // deadline must be too: a stalled socket must not turn a 1 s wait
+            // into this client's normal 60 s request timeout.
+            timeoutMs: Math.max(1, Math.min(this.timeoutMs, remaining)), signal: opts?.signal,
+          });
+          if (isManualRecoveryJuicefsOperation(operation)) throw new JuicefsManualRecoveryRequiredError(operation);
+          if (isTerminalJuicefsOperation(operation)) return operation;
+          const delay = Math.min(Math.max(operation.poll_after_ms ?? 500, 25), Math.max(25, deadline - Date.now()));
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        }
+        throw new PlatinumTimeoutError(undefined, `GET /v1/volume-operations/${id} did not reach a terminal state within ${timeoutMs}ms`);
+      },
+    },
+    /** Development-gated Git workspaces over a JuiceFS volume. The SDK never
+     * exposes a repository path, remote, credential, or host implementation
+     * detail: guests write ordinary files and host-side checkpoint/merge is
+     * requested through these durable public operations. */
+    git: {
+      projects: {
+        list: async (): Promise<JuicefsGitProject[]> =>
+          this.request('GET', '/v1/git-projects'),
+        workspaces: async (projectId: string): Promise<JuicefsGitWorkspace[]> =>
+          this.request('GET', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/workspaces`),
+        merges: async (projectId: string): Promise<JuicefsGitMerge[]> =>
+          this.request('GET', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/merges`),
+        usage: {
+          /** Reconcile the hidden canonical bare repository's separate hard
+           * quota. This is observe-only and returns a durable operation. */
+          reconcile: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectUsageResponse> =>
+            this.request('POST', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+        },
+        /** Purge a project only after all retained/active workspaces have
+         * been deleted. The host proves bare-repository absence and quota
+         * release before the durable project tombstone is published. */
+        delete: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectDeleteResponse> =>
+          this.request('DELETE', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+        merge: async (projectId: string, spec: { sourceBranch: string; targetBranch: string; expectedTarget?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitMergeResponse> =>
+          this.request('POST', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/merge`, {
+            source_branch: spec.sourceBranch,
+            target_branch: spec.targetBranch,
+            ...(spec.expectedTarget !== undefined ? { expected_target: spec.expectedTarget } : {}),
+            ...(spec.message !== undefined ? { message: spec.message } : {}),
+          }, { headers: volumeIdempotencyHeaders(opts) }),
+      },
+      workspaces: {
+        create: async (volumeId: string, spec: { projectId: string; sandboxId: string; branch?: string; baseCommit?: string | null; mountPath?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitWorkspaceCreateResponse> =>
+          this.request('POST', `/v1/volumes/${resourceIdSegment(volumeId, 'volume id')}/git/workspaces`, {
+            project_id: spec.projectId,
+            sandbox_id: spec.sandboxId,
+            ...(spec.branch !== undefined ? { branch: spec.branch } : {}),
+            ...(spec.baseCommit !== undefined ? { base_commit: spec.baseCommit } : {}),
+            ...(spec.mountPath !== undefined ? { mount_path: spec.mountPath } : {}),
+          }, { headers: volumeIdempotencyHeaders(opts) }),
+        get: async (workspaceId: string): Promise<JuicefsGitWorkspace> =>
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}`),
+        status: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/status`),
+        diff: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/diff`),
+        log: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/log`),
+        branches: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
+          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/branches`),
+        checkpoints: {
+          list: async (workspaceId: string): Promise<JuicefsGitCheckpoint[]> =>
+            this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/checkpoints`),
+          create: async (workspaceId: string, spec?: { expectedHead?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitCheckpointCreateResponse> =>
+            this.request('POST', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/checkpoints`, {
+              ...(spec?.expectedHead !== undefined ? { expected_head: spec.expectedHead } : {}),
+              ...(spec?.message !== undefined ? { message: spec.message } : {}),
+            }, { headers: volumeIdempotencyHeaders(opts) }),
+        },
+        restore: async (workspaceId: string, checkpointId: string, opts?: VolumeIdempotencyOptions & { expectedHead?: string | null }): Promise<JuicefsGitRestoreResponse> =>
+          this.request('POST', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/restore`, {
+            checkpoint_id: checkpointId,
+            ...(opts?.expectedHead !== undefined ? { expected_head: opts.expectedHead } : {}),
+          }, { headers: volumeIdempotencyHeaders(opts) }),
+        delete: async (workspaceId: string, opts?: VolumeIdempotencyOptions & { retentionDays?: number }): Promise<JuicefsGitWorkspaceDeleteResponse> =>
+          this.request('DELETE', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}`, opts?.retentionDays === undefined ? {} : { retention_days: opts.retentionDays }, { headers: volumeIdempotencyHeaders(opts) }),
+      },
+    },
+    files: {
+      /** Stream bytes directly through the control plane; it does not buffer
+       * the file in SDK memory. The byte length is inferred for byte-like
+       * bodies; pass `contentLength` for a ReadableStream. */
+      upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions): Promise<{ path: string; size_bytes: number }> =>
+        this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, {
+          rawBody: body,
+          query: { path },
+          headers: {
+            'content-length': String(sharedVolumeContentLength(body, opts?.contentLength)),
+            ...(opts?.contentType ? { 'content-type': opts.contentType } : {}),
+          },
+          signal: opts?.signal,
+          timeoutMs: opts?.timeoutMs ?? 300_000,
+        }),
+      /** Returns the raw streaming Response. Consume `response.body`; this is
+       * intentionally not a convenience `bytes()` call. */
+      download: async (id: string, path: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>
+        this.request<Response>('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/download`, undefined, {
+          query: { path }, rawResponse: true, signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 300_000,
+        }),
+      stat: async (id: string, path: string): Promise<{ path: string; size_bytes: number; etag?: string | null; content_type?: string | null; last_modified: string }> =>
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/stat`, undefined, { query: { path } }),
+      list: async (id: string, opts?: { path?: string; cursor?: string; limit?: number }): Promise<{ path: string; entries: SharedVolumeFileEntry[]; next_cursor: string | null }> =>
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, { query: { path: opts?.path, cursor: opts?.cursor, limit: opts?.limit } }),
+      mkdir: async (id: string, path: string): Promise<{ path: string; type: 'directory' }> =>
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/mkdir`, { path }),
+      delete: async (id: string, path: string, opts?: { recursive?: boolean }): Promise<{ path: string; deleted: number; recursive: boolean }> =>
+        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, { path, ...(opts?.recursive ? { recursive: true } : {}) }),
+      copy: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/copy`, { source_path: sourcePath, destination_path: destinationPath }),
+      /** Object-store move is copy+delete; it is explicitly non-atomic. */
+      move: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
+        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
+      presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> => {
+        if (spec.operation && spec.operation !== 'download') throw new Error('Shared Volume upload presigns are disabled; use files.upload()');
+        return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/presign`, {
+          path: spec.path, operation: 'download',
+          ...(spec.expiresIn !== undefined ? { expires_in: spec.expiresIn } : {}),
+          ...(spec.contentType !== undefined ? { content_type: spec.contentType } : {}),
+        });
+      },
+    },
+  };
+
+  /**
+   * Org secrets — a credential the sandbox can spend but never holds.
+   *
+   * The value goes in once and is never returned by any call at any scope.
+   * The host's egress proxy writes it into the headers named in `headers`,
+   * over HTTPS only, for the exact hostnames in `allow`. Plain HTTP is
+   * refused, not passed through unarmed.
+   *
+   *     const s = await client.secrets.create({
+   *       name: 'search-api', value: 'Bearer ' + process.env.SEARCH_API_KEY!,
+   *       allow: ['api.example.com'], headers: ['authorization'],
+   *     });
+   *     // attach at create — the egress it needs is derived and applied
+   *     // before the VM boots:
+   *     const sbx = await client.sandboxes.create({ template: 'pt-base', secrets: [s.name] });
+   *     // …or afterwards, declaratively:  await sbx.secrets.set([s.name]);
+   *
+   * Store the FINISHED header value, scheme prefix and all: the proxy writes
+   * `value` into the header verbatim. `authorization` wants `Bearer sk_…`;
+   * `x-api-key` wants the bare key.
+   *
+   * `allow` IS the security boundary: a sandbox can spend the credential
+   * against any host on that list, so only list hosts that consume it. See
+   * the secrets guide in the docs before widening one.
+   *
+   * Scopes: `secrets:read` on the reads, `secrets:write` on create/rotate/
+   * delete, `secrets:use` on bind/unbind. Editing `allow`/`headers`/`on_echo`
+   * needs write AND use — widening an allowlist is disclosure.
+   */
+  readonly secrets = {
+    /** POST /v1/secrets — store a credential. Returns metadata, never the value. */
+    create: async (spec: SecretSpec): Promise<Secret> => {
+      const body: Record<string, unknown> = {
+        name:    spec.name,
+        value:   spec.value,
+        allow:   checkAllow(spec.allow),
+        headers: spec.headers,
+      };
+      if (spec.description !== undefined) body.description = spec.description;
+      if (spec.on_echo !== undefined) body.on_echo = spec.on_echo;
+      return toSecret(await this.request('POST', '/v1/secrets', body));
+    },
+    /** GET /v1/secrets — one cursor page. Pass the returned `cursor` back for
+     *  the next one; a null cursor is the last page. */
+    list: async (opts?: { limit?: number; cursor?: string }): Promise<SecretPage> =>
+      toSecretPage(await this.request('GET', '/v1/secrets', undefined,
+        { query: { limit: opts?.limit, cursor: opts?.cursor } })),
+    /** GET /v1/secrets/:id — metadata plus this secret's live bindings. */
+    get: async (id: string): Promise<SecretDetail> => {
+      const raw = await this.request<Record<string, unknown>>('GET', `/v1/secrets/${secretPath(id)}`);
+      const bindings = Array.isArray(raw?.bindings) ? raw.bindings.map(toBinding) : [];
+      return { ...toSecret(raw), bindings };
+    },
+    /** PATCH /v1/secrets/:id — rename, edit the description, or change the
+     *  routing decision. Editing `allow`/`headers`/`on_echo` reseals the value
+     *  at a new generation and needs `secrets:use` on top of `secrets:write`;
+     *  `name`/`description` are plain metadata and need neither. */
+    update: async (id: string, patch: SecretPatch): Promise<Secret> => {
+      const body: Record<string, unknown> = {};
+      if (patch.name !== undefined) body.name = patch.name;
+      if (patch.description !== undefined) body.description = patch.description;
+      if (patch.allow !== undefined) body.allow = checkAllow(patch.allow);
+      if (patch.headers !== undefined) body.headers = patch.headers;
+      if (patch.on_echo !== undefined) body.on_echo = patch.on_echo;
+      return toSecret(await this.request('PATCH', `/v1/secrets/${secretPath(id)}`, body));
+    },
+    /** POST /v1/secrets/:id/versions — store a new value at gen+1. Bindings and
+     *  their placeholders are untouched, so every bound sandbox picks the new
+     *  value up without being recreated. */
+    rotate: async (id: string, value: string): Promise<Secret> =>
+      toSecret(await this.request('POST', `/v1/secrets/${secretPath(id)}/versions`, { value })),
+    /** DELETE /v1/secrets/:id — revoke every binding and erase the ciphertext. */
+    delete: async (id: string): Promise<SecretDeleted> => {
+      const r = await this.request<Record<string, unknown>>('DELETE', `/v1/secrets/${secretPath(id)}`);
+      return {
+        id: str(r?.id) || id, name: str(r?.name),
+        deleted: r?.deleted !== false, value_erased: r?.value_erased === true,
+      };
+    },
+    /** POST /v1/secrets/bindings — let one sandbox spend one secret. `secret`
+     *  is the secret's id or its name. Needs `secrets:use`.
+     *
+     *  Imperative, and keyed on a binding id you then have to keep. For a set
+     *  you can re-send — a deploy, a redeploy — prefer `sbx.secrets.set()`,
+     *  which diffs against what is attached and leaves unchanged entries alone.
+     *
+     *      await client.secrets.bind({ sandbox_id: sbx.id, secret: 'search-api', alias: 'search-api' });
+     */
+    bind: async (spec: {
+      sandbox_id: string;
+      secret: string;
+      /** Key this binding is addressed by. Give one of `alias` / `env_name`. */
+      alias?: string;
+      /** @deprecated The pre-`alias` spelling of the same field. Still accepted
+       *  everywhere, permanently — but new code should say `alias`. */
+      env_name?: string;
+    }): Promise<SecretBinding> => {
+      const alias = spec.alias ?? spec.env_name;
+      if (alias === undefined || alias === '') {
+        throw new PlatinumError(0, undefined,
+          'secrets.bind: give an alias — the key this binding is addressed by (e.g. { alias: "search-api" })',
+          'alias_required');
+      }
+      // Two spellings that DISAGREE is a mistake with two intentions in it, and
+      // honouring one silently attaches the credential under a key the caller
+      // will then fail to find. The API refuses it the same way.
+      if (spec.alias !== undefined && spec.env_name !== undefined && spec.alias !== spec.env_name) {
+        throw new PlatinumError(0, undefined,
+          'secrets.bind: alias and env_name are the same field and were given different values — send one of them',
+          'alias_conflict');
+      }
+      // BOTH spellings on the wire, always equal: the API reads either and
+      // refuses only a disagreement, so this one body is understood by a
+      // control plane that knows `alias` and by one that only knows `env_name`.
+      return toBinding(await this.request('POST', '/v1/secrets/bindings', {
+        sandbox_id: spec.sandbox_id, secret: spec.secret, alias, env_name: alias,
+      }));
+    },
+    /** DELETE /v1/secrets/bindings/:id — revoke one binding. The host zeroizes
+     *  the credential on its next lease.
+     *
+     *  CHECK `.warning` ON THE RESULT. It is set when the revoke landed but the
+     *  host rejected the re-pushed egress policy: the sandbox's requests to the
+     *  allowed hostname then fail closed until the policy is re-applied
+     *  (`sandboxes.setEgressPolicy` / a restart). A truthy `warning` means the
+     *  unbind was NOT a clean success. */
+    unbind: async (bindingId: string): Promise<SecretBinding> =>
+      toBinding(await this.request('DELETE', `/v1/secrets/bindings/${secretPath(bindingId)}`)),
   };
 
   readonly regions = {
@@ -638,6 +1812,7 @@ export interface SandboxInit {
 }
 
 export class Sandbox {
+  public readonly id: string;
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
   readonly warm: boolean;
   /** Display label set at create (or via .rename()), or null if none. */
@@ -649,11 +1824,27 @@ export class Sandbox {
   private _exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
   get exposed(): ReadonlyArray<{ port: number; url: string; token?: string; public: boolean }> { return this._exposed; }
 
-  constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
+  /** Managed processes on this sandbox — start something that keeps running
+   *  after the call returns, then read its output by absolute offset:
+   *
+   *      const p = await sbx.process.start({ cmd: ['npm','run','dev'], cwd: '/app' });
+   *      for await (const ev of p.stream()) …
+   *      await sbx.process.list();
+   *      const again = await sbx.process.get(p.handle);   // reconnect later
+   *
+   *  Unlike `exec()`, nothing is killed when the RPC returns. Assigned in the
+   *  constructor body rather than as a field initializer: parameter properties
+   *  (`client`, `id`) are not assigned until the body runs, so an initializer
+   *  would capture undefined for both. */
+  readonly process: SandboxProcesses;
+
+  constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
+    this.id = resourceIdSegment(id, 'sandbox id');
     this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
+    this.process = new SandboxProcesses(client, this.id);
   }
 
   /** Convenience: URL of an exposed port — whether from the inline `expose:` at
@@ -700,11 +1891,22 @@ export class Sandbox {
 
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
-  async fork():     Promise<ForkResult> { return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {}); }
-  /** Take a disk+memory snapshot. Optional scrub flags wipe secrets before
-   *  the memory image is taken (useful when the snapshot will be shared).
-   *  Note: snapshots capture DISK state — tmpfs paths like /tmp do not
-   *  survive into clones/restores. */
+  /** Fork requires an explicit volume policy when the source has attachments. */
+  async fork(opts?: { volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<ForkResult> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {});
+  }
+  /** Take a DISK snapshot. Optional scrub flags wipe secrets before the disk
+   *  image is taken (useful when the snapshot will be shared).
+   *
+   *  Snapshots capture disk state only. RAM and running processes are NOT
+   *  captured, so `clone()`/`restore()` cold-boot the snapshot disk and tmpfs
+   *  paths like /tmp come back empty. Memory state is preserved only across
+   *  `stop()`/`start()` (and their `pause()`/`resume()` aliases).
+   *
+   *  Even on that memory-preserving path, a nested hypervisor running inside
+   *  the sandbox (qemu/KVM, an Android emulator) must be cold-restarted after
+   *  a resume: its guest CPU state is not part of what gets restored, and
+   *  process-bound transports such as ADB will not recover on their own. */
   async snapshot(opts?: { scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean }): Promise<SnapshotResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/snapshot`, opts ?? {});
   }
@@ -755,9 +1957,9 @@ export class Sandbox {
 
   /** POST /:id/clone — boot a NEW sandbox from one of this sandbox's
    *  snapshots (latest when snapshotId is omitted). The source keeps running. */
-  async clone(opts?: { snapshotId?: string }): Promise<CloneResult> {
+  async clone(opts?: { snapshotId?: string; volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<CloneResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/clone`,
-      opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {});
+      { ...(opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {}), ...(opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {}) });
   }
 
   /** GET /:id/snapshots — snapshots taken of this sandbox (newest first). */
@@ -767,7 +1969,7 @@ export class Sandbox {
 
   /** DELETE /:id/snapshots/:snapId — free the snapshot row + on-host blob. */
   async deleteSnapshot(snapshotId: string): Promise<{ id: string; deleted: boolean }> {
-    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/snapshots/${snapshotId}`);
+    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/snapshots/${resourceIdSegment(snapshotId, 'sandbox snapshot id')}`);
   }
 
   /** POST /:id/restore — roll THIS sandbox back to a snapshot (latest when
@@ -833,7 +2035,7 @@ export class Sandbox {
     return res;
   }
   async unexpose(port: number): Promise<void> {
-    await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${port}`);
+    await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${portSegment(port)}`);
     this._exposed = this._exposed.filter((e) => e.port !== port);
   }
   /** POST /:id/expose/revoke — kill ONE leaked preview token without tearing
@@ -875,6 +2077,51 @@ export class Sandbox {
   async addSshKeys(keys: string[]): Promise<{ ok: boolean; count: number }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/ssh-keys`, { keys });
   }
+
+  // ── org secrets attached to THIS sandbox ──
+  //
+  // `client.secrets` is the org's credential inventory; this is the wiring on
+  // one box. Both are live and neither replaces the other — bind()/unbind()
+  // are keyed on a binding id, these are keyed on the alias you chose.
+  readonly secrets = {
+    /** GET /:id/secrets — what this box can spend, and whether it is live yet.
+     *
+     *  Descriptors only: no value, no placeholder, not even a redaction marker
+     *  standing in for one. Readable with a `sandbox:<id>` key, so an agent
+     *  INSIDE the box can find out whether its credential is armed and for
+     *  which host — the alternative is debugging a 503 with no information.
+     *
+     *      const s = await sbx.secrets.list();
+     *      if (s.state !== 'armed') …   // 'arming' → retry; 'unavailable' → fix something
+     */
+    list: async (): Promise<SandboxSecrets> =>
+      toSandboxSecrets(await this.client.request('GET', `/v1/sandboxes/${this.id}/secrets`)),
+
+    /** PUT /:id/secrets — make the attached set be EXACTLY this.
+     *
+     *  Declarative, so re-sending an unchanged set is genuinely a no-op: the
+     *  diff is computed on (secret, alias, header) server-side, in one
+     *  transaction, and an entry that did not change keeps its row rather than
+     *  being re-minted — which would disarm and re-arm every credential on the
+     *  box on every deploy. `set([])` detaches everything.
+     *
+     *      await sbx.secrets.set(['search-api', { secret: 'openai', header: 'authorization' }]);
+     *
+     *  Needs `secrets:use`; a `sandbox:<id>` key cannot do this, which is what
+     *  stops a box arming itself. */
+    set: async (secrets: readonly SecretAttach[]): Promise<SandboxSecrets> =>
+      toSandboxSecrets(await this.client.request('PUT', `/v1/sandboxes/${this.id}/secrets`,
+        { secrets: serializeAttachList(secrets) ?? [] })),
+
+    /** DELETE /:id/secrets/:alias — drop one, by the key you gave it.
+     *
+     *  CHECK `.warning` ON THE RESULT, exactly as with `secrets.unbind()`: the
+     *  revoke always lands, but a host that refuses the re-pushed egress policy
+     *  leaves this sandbox's requests to that hostname failing CLOSED. */
+    detach: async (alias: string): Promise<SandboxSecrets> =>
+      toSandboxSecrets(await this.client.request(
+        'DELETE', `/v1/sandboxes/${this.id}/secrets/${secretPath(alias)}`)),
+  };
 
   // ── observability ──
   /** GET /:id/metrics — allocated resources + live cpu/mem/disk utilisation
@@ -1122,3 +2369,9 @@ export type { BuildStep, BuildOpts, BuildResult } from './template.js';
 // `bun run gen`). Import these for exact request/response shapes straight off
 // the spec — e.g. `Schemas['SandboxState']`, `Schemas['ExecResult']`.
 export type { components as Schemas, paths as ApiPaths, operations as ApiOperations } from './generated/schema.js';
+
+export { manifestFromWrangler, parseJsonc } from './workers.js';
+export type { WranglerConfig, WorkerManifestInput } from './workers.js';
+export type Worker = { name: string; script_name: string | null; version: string | null; prefix?: string | null; cells: number | Array<{ id: string; state: string }> };
+export type WorkerVersion = { name: string; script_name: string; version: string; prefix: string; bytes: number };
+export type WorkerActivation = { name: string; script_name: string; version: string; cells: Array<{ id: string; state: string }>; restart_required: boolean };

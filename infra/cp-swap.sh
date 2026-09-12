@@ -17,6 +17,22 @@ set -euo pipefail
 
 STATE=/etc/platinum/cp-active
 UNIT=platinum-control-plane
+
+# ONE swap at a time, whoever asks for it.
+#
+# Until 2026-08-14 the only caller was deploy-bundle.sh, so serialization came
+# for free. The memory self-heal (infra/cp-handover.sh) is now a SECOND caller
+# that fires on its own schedule, and two concurrent swaps would read $STATE
+# before either wrote it — both picking the same "inactive" colour, one starting
+# it and the other stopping it, with the enable/disable bookkeeping interleaved.
+# The lock is held for the whole swap including the drain, so a deploy that
+# lands mid-handover waits rather than racing it.
+exec 9>/run/platinum-cp-swap.lock
+if ! flock -w 300 9; then
+  echo "✗ cp-swap: another swap has been running for >300s — refusing to race it"
+  exit 1
+fi
+
 mkdir -p /etc/platinum
 [ -f /etc/platinum/cp-blue.env ]  || echo 'PT_HEALTH_PORT=3001' > /etc/platinum/cp-blue.env
 [ -f /etc/platinum/cp-green.env ] || echo 'PT_HEALTH_PORT=3002' > /etc/platinum/cp-green.env
@@ -35,6 +51,54 @@ esac
 want=$(grep -oE '^PT_SOURCE_VERSION=.*' /etc/platinum.env | head -1 | cut -d= -f2- || true)
 [ -n "$want" ] || echo "▶ cp-swap: PT_SOURCE_VERSION not set — health gate will check status:ok only"
 echo "▶ cp-swap: ${cur:-<none>} -> $next  (want=${want:-<none>}, health=:$hp)"
+
+# ── DO NOT SWAP OUT FROM UNDER A RUNNING cas-gc SWEEP ────────────────────────
+#
+# The swap stops the old colour. Every leader-held job in it dies with it. Most
+# of them are loops that simply resume in the new colour on the next tick; the
+# CAS sweep is not. It is a single 5-9 hour pass over ~6.2M S3 objects that
+# CANNOT resume — killing it discards all of its work and defers the fleet's
+# only disk reclaim to the next daily run.
+#
+# It has been destroyed this way TWICE by its own operator:
+#
+#   2026-08-17 10:08  deploy at 10:08:11; lease last renewed 10:07:43
+#                     6h00m of sweep discarded
+#   2026-08-18 09:15  deploy at 09:15:13; sweep was mid-quarantine at 09:08:38
+#                     5h05m discarded, peak rss 1.74 GB (nowhere near failing)
+#
+# Both times the intended safeguard was "remember to check leader_lease first".
+# That safeguard has a 0% success rate, so it is now code.
+#
+# REFUSES rather than waits: a sweep runs 5-9 hours and a deploy is often the
+# fix for something urgent (2026-08-18's was a query burning 85% of the database).
+# Blocking for hours would be worse than the thing it prevents. Refusing makes
+# the cost visible and forces a deliberate choice; PT_ALLOW_SWEEP_INTERRUPT=1
+# takes it knowingly.
+#
+# FAILS OPEN on any DB trouble. If the lease cannot be read we proceed with a
+# warning: a deploy may be the fix for the database itself, and a guard that
+# blocks recovery is worse than the sweep it protects.
+if [ "${PT_ALLOW_SWEEP_INTERRUPT:-0}" != "1" ] && command -v psql >/dev/null 2>&1; then
+  db=$(grep -oE '^DATABASE_URL=.*' /etc/platinum.env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"' || true)
+  if [ -n "$db" ]; then
+    held=$(psql "$db" -X -t -A -v ON_ERROR_STOP=1 -c \
+      "SELECT to_char(acquired_at,'HH24:MI:SS')||' held '||
+              round(EXTRACT(EPOCH FROM (now()-acquired_at))/60)||'m, expires '||
+              to_char(expires_at,'HH24:MI:SS')
+         FROM leader_lease WHERE scope='cas-sweep' AND expires_at > now()" 2>/dev/null || true)
+    if [ -n "$held" ]; then
+      echo "✗ cp-swap: a cas-gc sweep is RUNNING and this swap would kill it."
+      echo "    lease: acquired $held"
+      echo "    The sweep cannot resume. Killing it discards the whole pass and"
+      echo "    defers the fleet's disk reclaim to the next daily run."
+      echo "    Deploy anyway (knowingly): PT_ALLOW_SWEEP_INTERRUPT=1 $0"
+      exit 1
+    fi
+  else
+    echo "▶ cp-swap: DATABASE_URL unreadable — cannot check for a live sweep, proceeding"
+  fi
+fi
 
 systemctl start "${UNIT}@${next}"
 
@@ -60,8 +124,19 @@ fi
 echo "✓ $next healthy on :$hp and serving :3000 (reusePort). Draining ${cur:-legacy}."
 
 # Drain the previous colored instance (if any).
+#
+# DISABLE as well as stop. `stop` ends the process now; `enable` is what decides
+# what comes back at BOOT, and every swap here enables the incoming color
+# without ever disabling the outgoing one. On a box that never reboots that is
+# invisible — and this one had not rebooted since 2026-06-18. When it finally
+# did (2026-08-08, a power-cycle to recover from an OOM-wedged node), BOTH
+# colors started: two CPs racing on the same :3000 via SO_REUSEPORT, holding two
+# full DB pools (2x16 client connections) against a database that had just been
+# raised off a 25-connection ceiling for exactly that reason, and two memory
+# footprints on a node that had just been killed for using too much.
 if [ -n "$cur" ]; then
   systemctl stop "${UNIT}@${cur}" || true
+  systemctl disable "${UNIT}@${cur}" >/dev/null 2>&1 || true
 fi
 # First-cutover: retire the legacy single-instance unit if it's still running.
 if systemctl is-active --quiet "${UNIT}.service" 2>/dev/null; then

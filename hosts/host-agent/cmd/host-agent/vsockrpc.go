@@ -37,6 +37,13 @@ import (
 	"time"
 )
 
+// execVsockDeadline backstops the framed-JSON RPC connection (exec and friends).
+// It MUST stay >= the largest timeout_ms the control plane will admit — that cap
+// is 300000 in apps/api/src/api/sandboxes.ts (ExecBody) and is what the OpenAPI
+// schema and docs/exec.md advertise. If this drops below that, execs in the gap
+// are accepted by the API and then killed here mid-flight.
+const execVsockDeadline = 305 * time.Second
+
 // startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
 // plane forward framed-JSON RPCs to a sandbox's vsock socket. It exists so
 // the CP can live on a separate machine — the unix socket only makes sense
@@ -170,7 +177,25 @@ func startVsockRPCProxy(addr string) {
 			return
 		}
 		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(60 * time.Second))
+		// Backstop only — the CP owns the per-request deadline (it aborts at
+		// the caller's timeout_ms + 2s). This just stops a wedged guest from
+		// pinning the connection forever.
+		//
+		// It was 60s, which silently overrode every longer exec: the API
+		// accepts timeout_ms up to 300000 (sandboxes.ts ExecBody), the OpenAPI
+		// schema, the MCP server and docs/exec.md all advertise 300s, and the
+		// guest honours whatever it is given — but this deadline cut the
+		// connection at 60s regardless. Every exec in the 60–300s band was
+		// admitted and then guaranteed to fail, and the 504 the CP returned
+		// quoted a deadline nothing had actually waited for. Worse, the guest
+		// kept running and completed the work; only its stdout/exit_code were
+		// destroyed, with no retention on this path.
+		//
+		// 305s = the advertised 300s cap + slack, so the backstop can only fire
+		// after the CP's own abort. The sibling file-read handler below has used
+		// 300s since it was written, and the PTY path sets no deadline at all,
+		// so a long-lived connection is well within what this process handles.
+		conn.SetDeadline(time.Now().Add(execVsockDeadline))
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return

@@ -40,3 +40,37 @@ test('the sampler only meters storage when the flag is on (and stopped only then
   expect(/billStorage \?\s*sql`IN \('running', 'stopping', 'stopped'\)`\s*:\s*sql`IN \('running', 'stopping'\)`/.test(BILL),
     'stopped billed only with the flag; stopping always billed').toBe(true);
 });
+
+// The fence above reads ONE file. The divisor is duplicated across four, and the
+// comment at userSpendLimits.ts claiming this test "fences every reader" was
+// simply false — a missing /3600 in any of the other three overstates storage by
+// 3600x just as effectively. Fence them all, by construction: any file that
+// mentions the storage size_class in SQL must divide it.
+test('EVERY file that reads the storage class in SQL divides it by 3600', () => {
+  const files = ['billing.ts', 'userSpendLimits.ts', 'api/admin.ts', 'server.ts'];
+  for (const rel of files) {
+    const src = readFileSync(join(import.meta.dir, rel), 'utf8');
+    // Tolerant of how the divisor is actually written across these files: a
+    // `3600.0` float literal and a `be.` table alias are both in live use, and a
+    // fence that only accepts one spelling reports bugs that are not there.
+    const undivided: string[] = [];
+    for (const m of src.matchAll(/size_class = 'storage'/g)) {
+      const window = src.slice(m.index ?? 0, (m.index ?? 0) + 160);
+      if (!/\/\s*3600(\.0)?\b/.test(window)) undivided.push(window.split('\n')[0].trim());
+    }
+    expect(undivided.length,
+      `${rel}: storage size_class read without a /3600 divisor — this overstates ` +
+      `storage revenue by 3600x. Offending: ${JSON.stringify(undivided)}`).toBe(0);
+  }
+});
+
+// After the meter extraction the arithmetic has exactly one home. If a future
+// edit reintroduces a second copy, the differential test in billingMeter.test.ts
+// stops being able to speak for the whole system, so pin the single definition.
+test('the meter owns the storage divisor exactly once', () => {
+  const meter = readFileSync(join(import.meta.dir, 'billingMeter.ts'), 'utf8');
+  expect(/prices\.storage \/ 3600/.test(meter), 'billingMeter must own the /3600').toBe(true);
+  const finalize = readFileSync(join(import.meta.dir, 'billingFinalize.ts'), 'utf8');
+  expect(/\* prices\.storage \/ 3600/.test(finalize),
+    'billingFinalize must call the meter, not re-derive the divisor').toBe(false);
+});

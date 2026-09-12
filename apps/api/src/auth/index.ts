@@ -51,9 +51,25 @@ const SECRET = process.env.PT_BAUTH_SECRET
 
 // Trusted origins — browser apps that may call /api/auth/* and receive
 // the session cookie. Add new dashboard hosts here.
-const TRUSTED_ORIGINS = [
+export const TRUSTED_ORIGINS = [
   'https://platinum.dev',
   'https://api.platinum.dev',
+  // Every platinum.dev subdomain, which is what makes PREVIEW deployments able
+  // to sign in. Better Auth ≥1.6 matches a pattern containing '*' via
+  // wildcardMatch (see auth/trusted-origins.mjs), so this is one entry rather
+  // than a list someone has to extend per preview.
+  //
+  // Scoped to OUR apex on purpose. The tempting fix when a preview shows
+  // "Invalid origin" is to trust the host it happens to be on — but a preview
+  // lives on a Vercel-assigned domain, and trusting that pattern would trust
+  // every app on it. A single '*' too far here hands any site on that domain a
+  // session cookie.
+  //
+  // NOTE this is necessary but not sufficient: PT_COOKIE_DOMAIN is
+  // '.platinum.dev', so a preview served from any OTHER apex cannot hold the
+  // session cookie no matter what is trusted here. Previews must be served
+  // from a platinum.dev subdomain.
+  'https://*.platinum.dev',
   'http://localhost:3000',
   'http://localhost:5173',
   ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
@@ -135,6 +151,10 @@ async function softDeleteOrganization(
     ON CONFLICT (org_id) DO UPDATE SET
       name       = EXCLUDED.name,
       email      = COALESCE(org_tombstones.email, EXCLUDED.email),
+      -- DESTROY(org-tombstone-upsert): org_tombstones, not sandboxes.
+      -- Double-dash, not slash-slash: this marker sits INSIDE the SQL string,
+      -- where a JS comment is a syntax error rather than a comment, and
+      -- 500s every POST /organization/delete. Backticks are unusable here too.
       deleted_at = now(),
       deleted_by = EXCLUDED.deleted_by,
       reason     = EXCLUDED.reason
@@ -399,7 +419,14 @@ export const auth = betterAuth({
             const slug = `${slugBase}-${ulid().slice(-6).toLowerCase()}`;
             const orgId = `org_${ulid()}`;
             const orgName = user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`;
-            await db.insert(schema.bauthOrganization).values({ id: orgId, name: orgName, slug });
+            // personal:true is recorded on the ROW, not inferred later. The
+            // sidebar used to detect personal orgs by slug shape
+            // (`<something>-<6 chars>`), but POST /orgs builds the SAME shape for
+            // a hand-made org, so every org a user created was mislabelled
+            // PERSONAL. A fact this cheap to store should never be guessed.
+            await db.insert(schema.bauthOrganization).values({
+              id: orgId, name: orgName, slug, metadata: { personal: true },
+            });
             await db.insert(schema.bauthMember).values({
               id: `mem_${ulid()}`,
               organizationId: orgId,

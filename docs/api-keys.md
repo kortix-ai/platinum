@@ -86,24 +86,55 @@ For local dev, `pt login` mints a key and stores it in your OS keychain. In CI, 
 
 ## Scope a key
 
-Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Four resources are scopeable, each matching its `/v1/<resource>` route group:
+Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Five resources are scopeable, each matching its `/v1/<resource>` route group:
 
-| Resource | Covers |
-|---|---|
-| `sandboxes` | Create and drive sandboxes — [sandboxes](sandboxes.md) |
-| `templates` | Build and version templates — [templates](templates.md) |
-| `volumes` | Persistent disks to mount — [volumes](volumes.md) |
-| `apps` | Long-running deployments |
+| Resource | Covers | Actions |
+|---|---|---|
+| `sandboxes` | Create and drive sandboxes — [sandboxes](sandboxes.md) | `read`, `write` |
+| `templates` | Build and version templates — [templates](templates.md) | `read`, `write` |
+| `volumes` | Persistent disks to mount — [volumes](volumes.md) | `read`, `write` |
+| `apps` | Long-running deployments | `read`, `write` |
+| `secrets` | Organization secrets the egress proxy injects — [secrets](secrets.md) | `read`, `write`, `use` |
 
 | Scope token | Grants |
 |---|---|
 | `*` | Everything (the default) |
 | `<resource>:read` | Read-only (`GET`/`HEAD`) |
-| `<resource>:write` | Full access, implies read |
+| `<resource>:write` | Write, implies read |
+| `secrets:use` | Bind a secret to a sandbox |
 
-`<resource>` and `<resource>:*` are aliases for `:write`. Account-level routes — auth, billing, org, audit, key management — require `*`. The one exception is `GET /v1/auth/me`.
+`<resource>` and `<resource>:*` grant every action the resource lists. For `secrets` that includes `use`. Account-level routes — auth, billing, org, audit, key management — require `*`. The one exception is `GET /v1/auth/me`.
+
+A token naming an action its resource does not list is rejected at mint. `sandboxes:use` is an error.
 
 List the full scope model with `pt key scopes`.
+
+### The `secrets` scopes
+
+`secrets:write` does not grant `secrets:use`. The two are separate capabilities:
+
+| Scope | Holder can |
+|---|---|
+| `secrets:read` | List secrets and their metadata. Values are never returned. |
+| `secrets:write` | Create, rotate, and delete secrets. |
+| `secrets:use` | Bind a secret to a sandbox, so the proxy writes its value onto that sandbox's outbound requests. |
+
+**Warning:** anyone who can edit a secret's allowed hosts can read its value. They point the allowlist at a host they control, then drive the sandbox to make one request. Editing the allowed hosts or header names therefore requires `secrets:use` in addition to `secrets:write`.
+
+Neither the dashboard "Read-only" preset nor any one-click preset includes a `secrets` scope. Assemble secrets scopes under **Custom**.
+
+Organization secrets are not grantable over OAuth. Use an API key you mint yourself.
+
+### Service integrations
+
+A userless service key cannot manage organization secrets by default, including
+a legacy key with `*`. An operator must add the exact key id to
+`PT_SECRET_MANAGER_API_KEY_IDS` on the control plane. The key must also grant
+both `secrets:write` and `secrets:use`.
+
+This two-part gate lets a server create, rotate, bind, and revoke protected
+credentials without granting that authority to every legacy full-access key.
+Key rotation requires adding the replacement id before removing the old id.
 
 ## Scope a key to one sandbox
 
@@ -142,7 +173,7 @@ The key grants these, and nothing more:
 | Any call on a direct child of it | Allowed |
 | Create a sandbox | Allowed, as a child of the scoped sandbox |
 | Any call on another sandbox | 403 `sandbox_out_of_scope` |
-| Templates, volumes, apps | 403 — add those scopes separately |
+| Templates, volumes, apps, secrets | 403 — add those scopes separately |
 
 **Warning:** the scope covers one level. A grandchild is out of scope.
 

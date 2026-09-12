@@ -75,7 +75,7 @@ describe('DefaultSandboxManager.resolve', () => {
     expect(m.count('POST', CREATE)).toBe(0); // NO create
   });
 
-  it('creates ONE ephemeral cpu1/ram512/disk2 box tagged mcp_default when none exists', async () => {
+  it('creates ONE cpu1/ram512/disk2 box tagged mcp_default when none exists', async () => {
     const m = routeMock([
       { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
       readyPtBase,
@@ -87,7 +87,6 @@ describe('DefaultSandboxManager.resolve', () => {
 
     const create = m.calls.find((c) => c.method === 'POST' && c.path === CREATE);
     const body = create!.body as any;
-    expect(body.type).toBe('ephemeral');
     expect(body.cpu).toBe(1);
     // 512 = the resolved pt-base template's defaultRamMb.
     expect(body.ram_mb).toBe(512);

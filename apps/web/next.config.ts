@@ -46,6 +46,12 @@ const nextConfig: NextConfig = {
       { source: "/_admin/", destination: "/admin" },
       { source: "/_admin/:path*", destination: "/admin/:path*" },
 
+      // /osx → public/osx.html. Deliberately NOT an app/ route: the page is a
+      // single hand-written HTML 4.01 document that has to run in browsers
+      // older than every framework on this repo, so it must be served verbatim
+      // with no React, no hydration script and no bundle attached to it.
+      { source: "/osx", destination: "/osx.html" },
+
       { source: "/api/:path*", destination: `${API_ORIGIN}/api/:path*` },
       { source: "/internal/:path*", destination: `${API_ORIGIN}/internal/:path*` },
       { source: "/v1/:path*", destination: `${API_ORIGIN}/v1/:path*` },

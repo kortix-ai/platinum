@@ -30,6 +30,7 @@ import { eq } from 'drizzle-orm';
 import { sha256Hex } from '../crypto';
 import { encryptJson, decryptJson } from '../secrets';
 import type { AuthCtx } from '../auth';
+import { audit } from '../audit';
 
 // Per-kind credential schemas — strict so a typo in a key name fails at POST
 // time, not silently inside the provider script.
@@ -92,6 +93,8 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       secretsEnc: encryptJson(creds),
       createdBy: auth?.userId ?? auth?.apiKeyId ?? 'admin',
     });
+    await audit(c, 'provider.created', { resourceType: 'provider', resourceId: id,
+      metadata: { kind: body.kind, name: body.name } });
     return c.json({ id, kind: body.kind, name: body.name }, 201);
   })
 
@@ -100,6 +103,8 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const r = await db.delete(cloudProviders).where(eq(cloudProviders.id, id)).returning({ id: cloudProviders.id });
     if (!r.length) return c.json({ error: 'not found' }, 404);
+    await audit(c, 'provider.deleted', { resourceType: 'provider', resourceId: id,
+      metadata: {} });
     return c.json({ ok: true, id });
   })
 
@@ -172,6 +177,8 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try { envelope = JSON.parse(last); }
     catch { return c.json({ error: 'provider script did not emit JSON', tail: stdout.slice(-500) }, 500); }
 
+    await audit(c, 'provider.host_provisioned', { resourceType: 'provider', resourceId: p.id,
+      metadata: { kind: p.kind, region, sku: body.sku } });
     return c.json({
       provider_id: p.id,
       bootstrap_token_id: btId,

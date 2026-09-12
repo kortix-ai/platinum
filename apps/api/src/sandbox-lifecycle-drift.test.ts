@@ -15,6 +15,11 @@ import { join } from 'node:path';
 const SANDBOXES = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
 const HOSTS = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
 const RECON = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+const startRoute = () => {
+  const start = SANDBOXES.indexOf("post('/:id/start'");
+  const end = SANDBOXES.indexOf("post('/:id/resize'", start);
+  return SANDBOXES.slice(start, end > start ? end : start + 14000);
+};
 
 // ── Fix #1: unarchive-on-start keys on archive_s3_key, not state==='archived' ──
 
@@ -25,7 +30,7 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
   // and did a local-snap start → 'read stop-meta: no such file').
   const i = SANDBOXES.indexOf("post('/:id/start'");
   expect(i, "/start route must exist").toBeGreaterThan(-1);
-  const seg = SANDBOXES.slice(i, i + 11000);
+  const seg = startRoute();
   expect(/const needsUnarchive =\s*!!sbx\.archiveS3Key/.test(seg),
     'needsUnarchive must gate on sbx.archiveS3Key').toBe(true);
   expect(/needsUnarchive[\s\S]*sbx\.state === 'archived'[\s\S]*sbx\.state === 'failed-start'/.test(seg),
@@ -35,8 +40,7 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
 });
 
 test('#1 /start still prefers the original host + chains a start after unarchive', () => {
-  const i = SANDBOXES.indexOf("post('/:id/start'");
-  const seg = SANDBOXES.slice(i, i + 11000);
+  const seg = startRoute();
   // original-host preference: reschedule only when the orig host is not alive.
   expect(seg.includes('const origAlive'), 'keeps original-host preference').toBe(true);
   // chains start: enqueues sandbox.unarchive, then a sandbox.start after.
@@ -51,11 +55,7 @@ test('#1 /start carries snap_refs so a missing local stop-snap self-heals from S
   // Even when NOT unarchiving, a plain /start on a box whose local stop-snap was
   // reaped must let the host fetch CAS chunks from S3 (same self-heal /resume had),
   // instead of hitting 'read stop-meta: ENOENT' → failed-start.
-  const i = SANDBOXES.indexOf("post('/:id/start'");
-  // Window must reach the FINAL enqueue (past the long unarchive comment blocks +
-  // the aggregate-pool re-check + capacity reserve). Grew when the org resource-pool
-  // gate was added to /start (2026-07-23); delta to the start payload ~9.6k chars.
-  const seg = SANDBOXES.slice(i, i + 11000);
+  const seg = startRoute();
   expect(/const startSnapRefs =[\s\S]*snapRefsRootfsKey/.test(seg),
     '/start must build snapRefs from snap_refs columns').toBe(true);
   expect(/op: 'sandbox\.start',[\s\S]*startSnapRefs \? \{ snapRefs: startSnapRefs \}/.test(seg),
@@ -96,10 +96,11 @@ test('#2 reconciler converges both drift signatures', () => {
   // is state<>'deleted', not a fixed live-state list.
   expect(/SET state = 'deleted'[\s\S]*deleted_at IS NOT NULL[\s\S]*state <> 'deleted'/.test(seg),
     "converges deleted_at + any non-'deleted' state → deleted").toBe(true);
-  // Must not race a legitimate in-flight DELETE: skip only when a pending/
-  // in_progress sandbox.delete exists (not any op).
-  expect(/NOT EXISTS[\s\S]*op = 'sandbox\.delete'[\s\S]*status IN \('pending', 'in_progress'\)/.test(seg),
-    'race-guard keys on a pending/in_progress sandbox.delete only').toBe(true);
+  // Any unfinished same-sandbox command still owns on-disk state. Publishing a
+  // second delete beside a live backup/create only recreates the destructive
+  // race; the command visibility timeout bounds a genuinely stuck command.
+  expect(/NOT EXISTS[\s\S]*hc\.sandbox_id = s\.id[\s\S]*hc\.finished_at IS NULL/.test(seg),
+    'race-guard waits for every unfinished same-sandbox command').toBe(true);
   expect(seg.includes("op: 'sandbox.delete'"), 're-enqueues host delete to purge on-disk homes').toBe(true);
   // archive_s3_key set + failed-start → archived.
   expect(/archive_s3_key IS NOT NULL[\s\S]*state = 'failed-start'[\s\S]*SET state = 'archived'/.test(seg)
@@ -118,8 +119,8 @@ test('#4 auto-stop / auto-archive / auto-delete all filter deleted_at IS NULL', 
   // auto-stop: a deleted-but-'running' row must not receive a spurious sandbox.stop.
   // The auto-stop query lives in enforceIdleStop() (extracted for fence-testing);
   // key on `auto_stop_minutes > 0` — the predicate that uniquely marks it — rather
-  // than the generic `SET state='stopping'` (the negative-balance reaper + the
-  // idle hard cap share that opener).
+  // than the generic `SET state='stopping'` (the negative-balance reaper shares
+  // that opener).
   const stop = RECON.indexOf('auto_stop_minutes > 0');
   expect(stop, 'auto-stop UPDATE must exist').toBeGreaterThan(-1);
   const stopSeg = RECON.slice(stop - 200, stop + 200);
@@ -138,8 +139,13 @@ test('#4 auto-stop / auto-archive / auto-delete all filter deleted_at IS NULL', 
   expect(archSeg.includes('deleted_at IS NULL'), 'auto-archive must filter deleted_at IS NULL').toBe(true);
   expect(archSeg.includes("state = 'stopped'"), 'this is the auto-archive query').toBe(true);
 
-  const del = RECON.indexOf("SET deleted_at = NOW(), state = 'deleted'\n     WHERE state = 'archived'");
+  // auto-delete: same treatment, for the same reason auto-archive above got it.
+  // This sweep is now per-host bounded too, so its eligibility predicates moved
+  // into a CTE and the SET no longer sits adjacent to the WHERE. Key on
+  // `auto_delete_days > 0` — the predicate that uniquely marks the query.
+  const del = RECON.indexOf('auto_delete_days > 0');
   expect(del, 'auto-delete UPDATE must exist').toBeGreaterThan(-1);
-  const delSeg = RECON.slice(del, del + 600);
+  const delSeg = RECON.slice(del - 400, del + 600);
   expect(delSeg.includes('deleted_at IS NULL'), 'auto-delete must filter deleted_at IS NULL (no double-stamp)').toBe(true);
+  expect(delSeg.includes("state = 'archived'"), 'this is the auto-delete query').toBe(true);
 });

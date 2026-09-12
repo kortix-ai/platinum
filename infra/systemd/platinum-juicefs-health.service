@@ -1,0 +1,23 @@
+[Unit]
+Description=Platinum Development JuiceFS mount and cache health check
+After=platinum-juicefs-mount.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=-/etc/platinum/juicefs.env
+ExecStart=/opt/platinum/infra/scripts/juicefs-health.sh
+TimeoutStartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectProc=invisible
+ProtectSystem=strict
+# `/var/log/platinum` is created by nothing in this repo, and a missing
+# ReadWritePaths entry is a hard 226/NAMESPACE failure — every one of these
+# units refused to start on a fresh host. Nothing here writes there either
+# (PT_JUICEFS_LOG_DIR lives under /var/lib/platinum), so mark it optional
+# rather than inventing a directory.
+ReadWritePaths=/var/lib/platinum -/var/log/platinum /etc/platinum

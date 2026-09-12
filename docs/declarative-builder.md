@@ -99,6 +99,7 @@ Every step returns the builder, so calls chain. TS is camelCase, Python is snake
 | `.pipInstall(pkgs)` / `.pip_install` | `RUN pip install …` | `.pipInstall(["pandas"])` |
 | `.npmInstall(pkgs)` / `.npm_install` | `RUN npm install -g …` | `.npmInstall(["typescript"])` |
 | `.aptInstall(pkgs)` / `.apt_install` | `RUN apt-get install -y …` | `.aptInstall(["curl"])` |
+| `.containerRuntime()` / `.container_runtime()` | full guest kernel module tree | `.containerRuntime()` |
 | `.env(key, value)` | `ENV` | `.env("LOG_LEVEL", "info")` |
 | `.workdir(path)` | `WORKDIR` | `.workdir("/app")` |
 | `.user(user)` | `USER` | `.user("app")` |
@@ -107,6 +108,17 @@ Every step returns the builder, so calls chain. TS is camelCase, Python is snake
 | `.readyCmd(cmd)` / `.ready_cmd` | readiness check — see note | `.readyCmd("curl -fsS localhost:8000/health")` |
 
 `copy` inlines a local file into the spec, up to 256 KiB. For larger files, write them after create with the [filesystem API](filesystem.md), or use a build context (see [Templates](templates.md)).
+
+Use `containerRuntime()` or `container_runtime()` only when the sandbox must run dockerd or Podman. It
+adds the complete module tree for the Platinum guest kernel. The default
+runtime profile includes only the transport modules required by Platinum and
+keeps the template smaller.
+
+The equivalent REST step is:
+
+```json
+{ "op": "kernel_modules", "profile": "container" }
+```
 
 `readyCmd` does not gate boot. A sandbox turns `running` when it boots, not when your app is ready. To wait for your app, poll its health endpoint via [exec](exec.md).
 

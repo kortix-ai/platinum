@@ -41,12 +41,21 @@ mock.module('../hostCommandPolicy', () => ({
 mock.module('../audit', () => ({
   auditRaw: async () => undefined,
   ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
+  audit:     async () => undefined,
 }));
 
 // drizzle-orm helpers used at import time — no-ops; the stubbed db ignores them.
+//
+// This list must cover every helper named by anything `./admin` pulls in
+// transitively, not just what this file uses. A partial stub does not fall back
+// to the real module: an import of a name that is missing here is a hard
+// `SyntaxError: Export named 'x' not found`, and the whole file fails to load
+// with zero tests run. Adding an import to a module in admin's dependency graph
+// (scheduler.ts reaching for `isNull` is what last broke it) means adding the
+// name here too.
 mock.module('drizzle-orm', () => ({
-  sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { raw: (s: string) => s }),
-  eq: () => ({}), and: () => ({}),
+  sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { raw: (s: string) => s, join: () => '' }),
+  eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
 }));
 
 const { adminRoute } = await import('./admin');

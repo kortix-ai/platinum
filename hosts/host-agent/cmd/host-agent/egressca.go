@@ -28,6 +28,7 @@ package main
 // to downgrade the connection the guest thinks it has.
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -40,7 +41,9 @@ import (
 	"log"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -48,9 +51,18 @@ import (
 const (
 	caCertFile = "egress-ca.crt"
 	caKeyFile  = "egress-ca.key"
+	// Durable proof that the matching public authority was installed in this
+	// sandbox's disk. It survives an agent restart and stop→start, so those
+	// paths do not needlessly run update-ca-certificates again.
+	caGuestReadyFile = "egress-ca.guest-ready"
 	// guestCAPath is where the certificate lands inside the guest. Also the
 	// value of NODE_EXTRA_CA_CERTS, so it must stay stable.
-	guestCAPath = "/usr/local/share/ca-certificates/pt-egress.crt"
+	guestCAPath = "/etc/pt-egress-ca.crt"
+	// guestCABundlePath contains the image's ordinary public roots plus the
+	// per-sandbox authority. Python, curl and OpenSSL need the combined file:
+	// pointing them at the Platinum root alone would break every direct TLS
+	// connection that the per-destination proxy deliberately splices.
+	guestCABundlePath = "/etc/pt-egress-ca-bundle.crt"
 	// caMarker identifies our block when appending to a distro CA bundle, so a
 	// re-apply is idempotent instead of appending a duplicate every time.
 	caMarker = "# platinum-egress-ca"
@@ -71,6 +83,11 @@ type sandboxCA struct {
 var (
 	caMu    sync.Mutex
 	caCache = map[string]*sandboxCA{} // sandboxID → CA
+	// guestCAPrepared records the exact authority written into the current
+	// boot overlay before CH starts. It is only a readiness optimization; the
+	// durable certificate remains in the overlay and the private key remains
+	// host-only in the jail.
+	guestCAPrepared = map[string]string{} // sandboxID → CA serial
 )
 
 // loadOrCreateSandboxCA returns the sandbox's authority, generating it on first
@@ -181,7 +198,153 @@ func parseCA(sandboxID string, certPEM, keyPEM []byte) (*sandboxCA, error) {
 func forgetSandboxCA(sandboxID string) {
 	caMu.Lock()
 	delete(caCache, sandboxID)
+	delete(guestCAPrepared, sandboxID)
 	caMu.Unlock()
+	_ = os.Remove(filepath.Join(dataRoot, "vms", sandboxID, caGuestReadyFile))
+}
+
+// releaseSandboxCAHandle is the TAP-teardown form: drop private material from
+// this process, but keep the durable "this exact public CA reached the guest"
+// marker beside a stopped sandbox's disk. stop→start preserves that jail and
+// authority, so deleting the marker would force a redundant live guest install
+// on every resume. Delete/archive still remove the whole jail; a live policy
+// that stops needing a CA uses forgetSandboxCA above and removes the marker.
+func releaseSandboxCAHandle(sandboxID string) {
+	caMu.Lock()
+	delete(caCache, sandboxID)
+	delete(guestCAPrepared, sandboxID)
+	caMu.Unlock()
+}
+
+func recordGuestCAReady(sandboxID string, ca *sandboxCA) error {
+	if ca == nil || ca.cert == nil {
+		return fmt.Errorf("missing CA")
+	}
+	serial := ca.cert.SerialNumber.String()
+	path := filepath.Join(dataRoot, "vms", sandboxID, caGuestReadyFile)
+	if err := os.WriteFile(path, []byte(serial+"\n"), 0o600); err != nil {
+		return err
+	}
+	caMu.Lock()
+	guestCAPrepared[sandboxID] = serial
+	caMu.Unlock()
+	return nil
+}
+
+// prepareCAInOverlay installs public trust material into the freshly cloned
+// ext4 while it is still offline. This keeps CA setup ahead of the image
+// entrypoint without paying a guaranteed-failing vsock dial before CH exists.
+//
+// Only the public certificate and a combined public-root bundle cross into the
+// guest. The signing key never leaves <jail>/egress-ca.key.
+func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]string, error) {
+	certStage := filepath.Join(jailDir, "egress-ca.guest")
+	if err := os.WriteFile(certStage, ca.pemCert, 0o644); err != nil {
+		return nil, fmt.Errorf("stage guest CA: %w", err)
+	}
+	defer os.Remove(certStage)
+	if err := replaceFileInExt4(overlayPath, guestCAPath, certStage, 0o100644); err != nil {
+		return nil, fmt.Errorf("inject guest CA: %w", err)
+	}
+	if got, err := ext4FileSize(overlayPath, guestCAPath); err != nil || got != int64(len(ca.pemCert)) {
+		return nil, fmt.Errorf("verify guest CA: size=%d want=%d err=%v", got, len(ca.pemCert), err)
+	}
+
+	// Read, extend and write a COPY of the image bundle. Never mutate the
+	// image's canonical bundle: direct/spliced destinations must retain their
+	// normal public-root behavior, and removing a transform must be reversible.
+	bundleStage := filepath.Join(jailDir, "egress-ca.bundle")
+	defer os.Remove(bundleStage)
+	var source string
+	for _, candidate := range []string{
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/ssl/cert.pem",
+	} {
+		_ = os.Remove(bundleStage)
+		cmd := exec.Command("debugfs", "-R", "dump "+candidate+" "+bundleStage, overlayPath)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			if fi, statErr := os.Stat(bundleStage); statErr == nil && fi.Size() > 0 {
+				if candidateBytes, readErr := os.ReadFile(bundleStage); readErr == nil &&
+					bytes.Contains(candidateBytes, []byte("-----BEGIN CERTIFICATE-----")) {
+					source = candidate
+					break
+				}
+			}
+		} else {
+			_ = out // debugfs diagnostics are noisy for expected missing candidates
+		}
+	}
+	// NO BUNDLE IN THE IMAGE IS NOT A FAILURE.
+	//
+	// This used to hard-fail, and on 2026-08-09 it killed sandbox.create for a
+	// tenant whose template was built FROM ubuntu:22.04 — which ships no
+	// ca-certificates package, so none of the three candidates above exist
+	// (verified: all three MISSING in the official image). The customer saw
+	//
+	//   [failed_start] prepare create-time guest trust:
+	//   no supported CA bundle in guest image
+	//
+	// Refusing was backwards. We are here because the sandbox has egress
+	// transforms, which means ALL of its TLS terminates on our proxy and is
+	// re-signed by the CA we just injected. The image had no public roots to
+	// preserve, so a bundle containing only our CA loses nothing and is the
+	// difference between the guest's HTTPS working and the sandbox not booting.
+	//
+	// An image WITH a bundle keeps the old behaviour exactly: its roots first,
+	// ours appended behind the marker.
+	var base []byte
+	if source == "" {
+		source = "(none — image ships no CA bundle)"
+	} else {
+		b, err := os.ReadFile(bundleStage)
+		if err != nil {
+			return nil, fmt.Errorf("read staged guest CA bundle: %w", err)
+		}
+		base = b
+	}
+	combined := bytes.NewBuffer(combineCABundle(base, ca.pemCert))
+	if err := os.WriteFile(bundleStage, combined.Bytes(), 0o644); err != nil {
+		return nil, fmt.Errorf("stage combined guest CA bundle: %w", err)
+	}
+	if err := replaceFileInExt4(overlayPath, guestCABundlePath, bundleStage, 0o100644); err != nil {
+		return nil, fmt.Errorf("inject combined guest CA bundle: %w", err)
+	}
+	if got, err := ext4FileSize(overlayPath, guestCABundlePath); err != nil || got != int64(combined.Len()) {
+		return nil, fmt.Errorf("verify combined guest CA bundle: size=%d want=%d err=%v", got, combined.Len(), err)
+	}
+
+	if err := recordGuestCAReady(ca.sandboxID, ca); err != nil {
+		return nil, fmt.Errorf("record prepared guest CA: %w", err)
+	}
+	log.Printf("[egress-ca] %s: public trust prepared offline from %s", ca.sandboxID, source)
+	return map[string]string{
+		"NODE_EXTRA_CA_CERTS": guestCAPath,
+		"REQUESTS_CA_BUNDLE":  guestCABundlePath,
+		"SSL_CERT_FILE":       guestCABundlePath,
+		"CURL_CA_BUNDLE":      guestCABundlePath,
+	}, nil
+}
+
+func caPreparedForBoot(sandboxID string, ca *sandboxCA) bool {
+	if ca == nil || ca.cert == nil {
+		return false
+	}
+	serial := ca.cert.SerialNumber.String()
+	caMu.Lock()
+	ready := guestCAPrepared[sandboxID] == serial
+	caMu.Unlock()
+	if ready {
+		return true
+	}
+	b, err := os.ReadFile(filepath.Join(dataRoot, "vms", sandboxID, caGuestReadyFile))
+	if err != nil || strings.TrimSpace(string(b)) != serial {
+		return false
+	}
+	caMu.Lock()
+	guestCAPrepared[sandboxID] = serial
+	caMu.Unlock()
+	return true
 }
 
 // leafFor mints (and caches) a server certificate for one hostname.
@@ -279,6 +442,9 @@ printf 'ok %s' "$BUNDLE"`
 	if err != nil {
 		return fmt.Errorf("install CA in guest: %w", err)
 	}
+	if err := recordGuestCAReady(sandboxID, ca); err != nil {
+		return fmt.Errorf("record installed guest CA: %w", err)
+	}
 	log.Printf("[egress-ca] %s: trust store updated (%v)", sandboxID, out)
 	return nil
 }
@@ -290,6 +456,7 @@ printf 'ok %s' "$BUNDLE"`
 func removeCAFromGuest(sandboxID string) {
 	script := `set +e
 rm -f ` + guestCAPath + ` /etc/pki/ca-trust/source/anchors/pt-egress.crt /etc/profile.d/pt-egress-ca.sh
+rm -f /usr/local/share/ca-certificates/pt-egress.crt
 for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
   [ -f "$b" ] || continue
   grep -qF '` + caMarker + `' "$b" || continue
@@ -297,6 +464,13 @@ for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /et
 done
 command -v update-ca-certificates >/dev/null 2>&1 && update-ca-certificates --fresh >/dev/null 2>&1
 command -v update-ca-trust >/dev/null 2>&1 && update-ca-trust extract >/dev/null 2>&1
+# Processes created with a secret policy keep SSL_CERT_FILE pointing at the
+# combined-copy path for their lifetime. Preserve that path with ordinary
+# public roots after detaching the secret; deleting it would break unrelated
+# HTTPS in an otherwise healthy, still-running sandbox.
+for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+  if [ -s "$b" ]; then cp "$b" ` + guestCABundlePath + `; break; fi
+done
 for f in /etc/pt-env /etc/environment; do
   [ -f "$f" ] && sed -i '/^NODE_EXTRA_CA_CERTS=/d;/^REQUESTS_CA_BUNDLE=/d;/^SSL_CERT_FILE=/d;/^CURL_CA_BUNDLE=/d' "$f"
 done
@@ -304,4 +478,30 @@ printf 'ok'`
 	if _, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second); err != nil {
 		log.Printf("[egress-ca] %s: WARN could not remove CA from guest: %v", sandboxID, err)
 	}
+}
+
+// combineCABundle builds the guest's trust bundle: the image's own roots (if it
+// had any) followed by our egress CA behind caMarker.
+//
+// Pure and separate so the empty-base case is testable without an ext4 image, a
+// debugfs, or a running guest. That case is the whole point: it used to be an
+// error return, and it broke sandbox.create for every template built from a
+// minimal base like ubuntu:22.04, which ships no ca-certificates at all.
+//
+// The marker is what makes the append reversible — removing a transform strips
+// from the marker on, so the image's original roots survive round-tripping.
+func combineCABundle(base, pemCert []byte) []byte {
+	var out bytes.Buffer
+	out.Write(base)
+	// Only pad when there is something to pad. A missing newline between the
+	// last existing root and our marker would splice two PEM blocks into one
+	// unparseable record, and OpenSSL stops reading the bundle at that point —
+	// silently dropping every root after it.
+	if len(base) > 0 && base[len(base)-1] != '\n' {
+		out.WriteByte('\n')
+	}
+	out.WriteString(caMarker)
+	out.WriteByte('\n')
+	out.Write(pemCert)
+	return out.Bytes()
 }

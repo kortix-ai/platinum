@@ -19,6 +19,27 @@ import { renderInviteEmail } from './email/templates/invite';
 export const INVITE_PENDING_CAP_PER_ORG = 100;
 export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * What makes an invite LIVE for a given recipient: addressed to their email,
+ * still pending, not expired, and for an org they haven't already joined (a
+ * stale pending row shouldn't nag someone who got in via a link).
+ *
+ * Extracted because two endpoints answer from it — the received list and the
+ * received count — and a count that disagrees with its own list is worse than
+ * no count at all: the dashboard badge would advertise invitations the panel
+ * then fails to show.
+ */
+export function receivedInvitesPredicate(userEmail: string, userId: string) {
+  return sql`
+    lower(i.email) = ${userEmail.toLowerCase()}
+    AND i.status = 'pending'
+    AND i.expires_at > now()
+    AND NOT EXISTS (
+      SELECT 1 FROM bauth_member m
+       WHERE m.organization_id = i.organization_id
+         AND m.user_id = ${userId})`;
+}
+
 export type CreateInviteInput = {
   orgId: string;
   email: string;   // caller must lowercase + trim (both callers already do via zod)

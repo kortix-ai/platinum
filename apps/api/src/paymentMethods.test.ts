@@ -307,6 +307,36 @@ test('claim reports a card the org ALREADY had, measured before the row is colla
   expect(res.card?.id).toBe('pm_row1');
 });
 
+test('claim does NOT call a card "already added" when the row is the webhook\'s own write', async () => {
+  // The setup-mode checkout.session.completed handler captures the same session
+  // and almost always lands before the browser returns, so by claim time a row
+  // for THIS pm_ id already exists. Counting it made every first-time add on an
+  // org with zero cards report "This payment method was already added."
+  // Same handle => same card => not a re-add.
+  state.handlers = [
+    { match: 'AND fingerprint =', rows: [ROW] },
+    { match: 'INSERT INTO billing_payment_methods', rows: [ROW] },
+  ];
+  state.siRetrieve = async (id: string) => ({ id, customer: 'cus_1', payment_method: { id: 'pm_stripe1', type: 'card', card: { brand: 'visa', last4: '4242', fingerprint: 'fp_visa' } } });
+  const res = await claimCardFromSetupSession({ id: 'cs_1', mode: 'setup', metadata: { org_id: 'org_a' }, setup_intent: 'si_1' });
+  expect(res.alreadyOnFile).toBe(false);
+  expect(res.card?.id).toBe('pm_row1');
+});
+
+test('claim is idempotent: a refresh of the return page still reports the card as new', async () => {
+  // Same shape as the webhook race, but the duplicate is the FIRST claim rather
+  // than the webhook. Re-claiming must not flip the answer either.
+  state.handlers = [
+    { match: 'AND fingerprint =', rows: [ROW] },
+    { match: 'INSERT INTO billing_payment_methods', rows: [ROW] },
+  ];
+  state.siRetrieve = async (id: string) => ({ id, customer: 'cus_1', payment_method: { id: 'pm_stripe1', type: 'card', card: { brand: 'visa', last4: '4242', fingerprint: 'fp_visa' } } });
+  const first = await claimCardFromSetupSession({ id: 'cs_1', mode: 'setup', metadata: { org_id: 'org_a' }, setup_intent: 'si_1' });
+  const again = await claimCardFromSetupSession({ id: 'cs_1', mode: 'setup', metadata: { org_id: 'org_a' }, setup_intent: 'si_1' });
+  expect(first.alreadyOnFile).toBe(false);
+  expect(again.alreadyOnFile).toBe(false);
+});
+
 test('claim reports a genuinely NEW card as new', async () => {
   state.handlers = [{ match: 'INSERT INTO billing_payment_methods', rows: [ROW] }];
   state.siRetrieve = async (id: string) => ({ id, customer: 'cus_1', payment_method: { id: 'pm_stripe1', type: 'card', card: { brand: 'visa', last4: '4242', fingerprint: 'fp_visa' } } });

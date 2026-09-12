@@ -45,34 +45,278 @@ export function isBuildOp(op?: string | null): boolean {
 // Reads BOTH the wrapped errorMessage ("podman build: exit status 1") and the last
 // 32 KiB of buildLogs (which carries the real failing line — the dispatcher packs it
 // into result.buildLogs on failure), because the real cause lives in the logs.
+/**
+ * The builder ECHOES each Dockerfile instruction before running it:
+ *
+ *   STEP 8/39: RUN case "$(uname -m)" in x86_64) ... ;; *) echo "unsupported uv
+ *   architecture: $(uname -m)" >&2; exit 1 ;; esac
+ *
+ * That is SOURCE, not output — the `*)` arm above never ran, the architecture
+ * was fine, and the build went on for another 31 steps. But the denylist below
+ * substring-matches the whole log, so `/unsupported .* arch/` hit the echoed
+ * text and marked the build terminal.
+ *
+ * Measured on prod 2026-08-05: a Kortix build hung 45 minutes on an apt stall
+ * reaching archive.ubuntu.com — textbook transient, exactly what the retry
+ * exists for — and was never retried because its own Dockerfile contained a
+ * defensive error string. Any Dockerfile that says "no space left on device",
+ * "permission denied" or "unsupported architecture" in an echo, a comment or a
+ * guard clause silently makes its builds non-retryable.
+ *
+ * So strip the echoed instructions before matching. A REAL deterministic failure
+ * appears in the builder's own output or the error message, never only inside
+ * the text of a command that was about to run.
+ */
+function stripEchoedDockerfile(logs: string): string {
+  return logs
+    .split('\n')
+    .filter((line) => !/^STEP\s+\d+\/\d+:/i.test(line.trimStart()))
+    .join('\n');
+}
+
+/**
+ * The denylist, as DATA rather than a wall of `||`.
+ *
+ * Every entry carries a `sample`: the canonical text that must match it. That is
+ * not documentation — buildRetry.test.ts iterates this array and, for each entry,
+ * asserts BOTH directions:
+ *
+ *   - the sample inside an ECHOED Dockerfile instruction  -> NOT terminal
+ *   - the sample in real builder OUTPUT                   -> terminal
+ *
+ * So a pattern added later is fenced automatically. That matters because this
+ * denylist matches USER-CONTROLLED TEXT — a build log contains the customer's own
+ * Dockerfile, their package manager's chatter, their filenames — and on
+ * 2026-08-05 exactly that bit us: `/unsupported .* arch/` matched the string
+ * "unsupported uv architecture" inside an echoed `case` arm that never ran, and a
+ * build that had merely stalled on apt was marked non-retryable.
+ *
+ * Adding an entry without a sample fails to compile; adding one whose sample is
+ * matchable from echoed source fails the test. Neither can be forgotten.
+ */
+export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string }> = [
+  { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test' },
+  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|repository name must be lowercase/, sample: 'invalid reference format' },
+  { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted' },
+  { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device' },
+  { name: 'git_auth', re: /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/, sample: 'repository not found' },
+  { name: 'missing_copy_source', re: /copier: stat:[^\n]*no such file or directory/, sample: 'copier: stat: /x/y: no such file or directory' },
+  { name: 'dockerfile_syntax', re: /dockerfile parse error|unknown instruction|unknown flag:/, sample: 'dockerfile parse error' },
+  { name: 'base_image_unusable', re: /did not resolve to an alias|unsupported image-specific operation on artifact/, sample: 'did not resolve to an alias' },
+  { name: 'esm_missing_export', re: /does not provide an export named/, sample: "does not provide an export named 'getOAuthApiKey'" },
+  { name: 'pip_no_record', re: /record file not found/, sample: 'record file not found' },
+  // A RUN step in the TENANT'S Dockerfile exiting 127/126 is command-not-found /
+  // not-executable: re-running the identical Dockerfile fails identically, so
+  // retrying only delays their feedback. 2026-08-07: `RUN pnpm install` on
+  // node:22-bookworm-slim (no pnpm) was classified transient, retried, and the
+  // template then sat in 'building' until the 10-minute stall reaper terminalized
+  // it — the tenant waited 20 minutes for "command not found", and it raised a
+  // production Error alert on the way out.
+  //
+  // Matched on the BUILDER'S OWN error line, never on bare "not found", which
+  // appears constantly in ordinary package-manager chatter.
+  { name: 'run_step_not_found', re: /while running runtime: exit status 12[67]\b/, sample: 'while running runtime: exit status 127' },
+];
+
+/**
+ * Did the build fail because the TENANT'S OWN command failed, rather than
+ * because our infrastructure could not run it?
+ *
+ * The builder prints exactly one line when a RUN step exits non-zero:
+ *
+ *   Error: building at STEP "RUN ...": while running runtime: exit status 127
+ *
+ * That is the tenant's command, in the tenant's Dockerfile, exiting non-zero.
+ * It is normal traffic, not an incident — and on 2026-08-07 it was recorded as
+ * severity='error', which feeds host_error_spike ("a host emitted 8 error
+ * events in 5m — host melting down") and recurring_failure. Eight retries of one
+ * broken Dockerfile would have paged us claiming a host was melting down.
+ *
+ * The complement matters just as much: podman exiting 125 means it could not
+ * CREATE the build container at all — our host config — and MUST stay an error.
+ * That is precisely how the missing unqualified-search-registries surfaced the
+ * same day (#499).
+ *
+ * Echoed Dockerfile instructions are stripped first, for the 2026-08-05 reason:
+ * the builder echoes each STEP before running it, so a customer's own guard
+ * clause containing this text is their source, not our output.
+ *
+ * ONE definition, used by both the host-event severity (api/hosts.ts) and the
+ * build_failed alert query (scripts/alert-cron.ts). They are asserted to agree
+ * in buildRetry.test.ts — two copies of this rule would drift.
+ */
+/**
+ * The host refused to resume a sandbox because its guest address is taken.
+ *
+ * The host is AUTHORITATIVE here and the control plane is not: the CP decides
+ * whether to re-place a box by looking for a live neighbour on the same host in
+ * its OWN rows, and those can disagree with the machine. On 2026-08-07 the CP
+ * believed 10.42.1.5 belonged to a sandbox on ams-1 while the VM actually
+ * holding it was running on ams-3 — so the CP saw no conflict, sent the resume
+ * to a host that could not serve it, and turned a recoverable placement problem
+ * into a hard failed-start plus a production Error page.
+ *
+ * The refusal itself is correct and must stay: a duplicate guest IP is the
+ * 2026-08-05 outage, where DNS resolves, TCP dies, and the user reads it as "no
+ * internet". What was wrong is the CP's reaction to it.
+ *
+ * Both refusal wordings are matched — "held by sandbox X" (a tracked VM) and
+ * "already reserved on this host" (an untracked occupant) — because the
+ * distinction is about what the HOST could name, not about what the CP should
+ * do. Either way this host cannot serve this box and another one can.
+ */
+export function isGuestIpConflict(errorMessage?: string | null): boolean {
+  return /refusing to double-allocate/.test(errorMessage ?? '');
+}
+
+/**
+ * The integrity gate refused an UNFROZEN backup capture — a torn instant of a
+ * moving filesystem (the guest agent predates fs_freeze, or the clone outran
+ * the freeze window), where the next attempt re-rolls the dice. Every observed
+ * refusal on 2026-08-21/22 was followed by a clean upload within ~2 minutes,
+ * while each one paged as an error.
+ *
+ * Benign for SEVERITY only, never for retry: unlike isBenignCommandFailure's
+ * subject-already-gone races, the retry here is the heal and must run. The
+ * host stamps the prefix (unfrozenCaptureRefusalPrefix, template_patch.go)
+ * only when it KNOWS the capture was unfrozen — a frozen capture tripping the
+ * gate keeps its own wording and stays a real error. If refusals stop healing,
+ * the staleBackups alert pages within its window, so coverage is not lost.
+ */
+export function isSelfHealingCaptureRefusal(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.backup'
+    && (errorMessage ?? '').startsWith('backup rootfs integrity gate (unfrozen capture, retrying): ');
+}
+
+export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
+
+/**
+ * The tenant's INPUTS were unusable: an image we are not allowed to pull, a tag
+ * that does not exist, a git repo we cannot read.
+ *
+ * 2026-08-08: two builds referencing docker.io/kortix/kortix-sandbox:selfhost-local
+ * failed with "requested access to the resource is denied" — a private or absent
+ * tag — and paged us. Nothing on our side was wrong: the registries fix from
+ * #499 worked, the short name resolved, and Docker Hub answered. We simply are
+ * not entitled to that image, and no amount of operator attention changes that.
+ *
+ * Deliberately NOT the whole bad_image_ref pattern. "did not resolve to an alias"
+ * lives in base_image_unusable and means OUR host is missing
+ * unqualified-search-registries — that is the #499 outage and it must keep
+ * paging loudly. The distinction is who can fix it: the tenant owns their image
+ * reference and their credentials; we own the host's registry configuration.
+ */
+const TENANT_INPUT_UNUSABLE =
+  /requested access to the resource is denied|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
+
+export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
+  const logs = stripEchoedDockerfile(buildLogs ?? '');
+  const both = `${errorMessage ?? ''}\n${logs}`;
+  // Their RUN step exited non-zero, or their image/repo reference was unusable.
+  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both);
+}
+
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
-  const s = `${errorMessage ?? ''}\n${buildLogs ?? ''}`.toLowerCase();
-  return (
-    // Rootfs built but won't boot. The host ALREADY retries the boot internally
-    // (bootTestAttempts in boottest.go) before declaring this, so it's almost always
-    // a real rootfs defect — rebuilding the whole image to re-boot-test is wasteful.
-    /failed boot test|\[boot-test\] failed/.test(s) ||
-    // Malformed / non-existent / unauthorized image reference — a user typo or a bad
-    // pin (e.g. "python:3-13:slim" → invalid reference format). A rerun can't fix it.
-    /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|repository name must be lowercase/.test(s) ||
-    // Deterministic Dockerfile/permission bug: a non-root USER rm-ing a root-owned file
-    // in sticky /tmp is EPERM every time (the 2026-07-24 rm-EPERM bucket); a tripped
-    // arch guard is deterministic too.
-    /operation not permitted|unsupported architecture|unsupported .* arch/.test(s) ||
-    // Disk full: the SAME host will fail the rerun immediately — this needs operator
-    // GC or a different host, not a blind retry against the same full disk.
-    /no space left on device|enospc/.test(s) ||
-    // The SOURCE REPO doesn't exist / won't authenticate. Measured on prod
-    // 2026-07-25: every one of the 10 git-clone build failures in 14 days was
-    // `remote: Repository not found.` from the warm-repo bake step cloning the
-    // caller's own git endpoint. A missing repo is missing on attempt 3 too, so
-    // the denylist default (retry) burned ~20 extra builds — 6-9 minutes of
-    // build capacity each — and delayed the real signal by two more attempts.
-    // Deliberately anchored on git's own wording so a NETWORK blip against the
-    // same endpoint ("Could not resolve host", "Connection timed out", 503)
-    // still retries: those are transient, a 404 is not.
-    /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/.test(s)
-  );
+  const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
+  return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));
+}
+
+/**
+ * Is this failed command a BENIGN RACE rather than something an operator should
+ * be paged about?
+ *
+ * A backup is scheduled only for a sandbox that is `running` and not deleted
+ * (reconciler.ts §backup: `WHERE state='running' AND deleted_at IS NULL`), but
+ * the host executes it moments later — and the box may have been stopped or
+ * deleted in between. The host then correctly answers "not running on this
+ * host". Nothing is broken: the backup simply has nothing to copy, and the next
+ * cycle skips the row entirely because it is no longer running.
+ *
+ * Measured on prod over 7 days: 26 such failures, and of the sandboxes involved
+ * 20 were `deleted` and 5 `stopped` by the time the command ran. So 25 of 26
+ * were this race — each one raising a Better Stack error. That is the same
+ * disease as the always-on "stuck" badge: an alert that fires on healthy
+ * behaviour trains people to ignore the channel.
+ *
+ * Deliberately NARROW. It matches the backup/stop-shaped "not running" answer
+ * only. A failed exec, a failed archive, or a build failure stays an error —
+ * those mean a user's request did not happen. This one means a scheduled
+ * background copy found its subject already gone, which is the expected end of
+ * a sandbox's life.
+ */
+export function isBenignCommandFailure(op?: string | null, errorMessage?: string | null): boolean {
+  if (!op || !errorMessage) return false;
+  const msg = errorMessage.toLowerCase();
+
+  // A CREATE whose sandbox was DELETED while it was still building.
+  //
+  // create is asynchronous on the host: clone the rootfs, grow it, boot CH. A
+  // user (or a test, or an SDK doing create-then-cancel) can DELETE inside that
+  // window, and delete removes the jail directory. The next step then fails on a
+  // path that no longer exists:
+  //
+  //   grow rootfs resize2fs 40G: open: No such file or directory while opening
+  //   /var/platinum/data/vms/sbx_.../rootfs.ext4
+  //
+  // Nothing is broken — the sandbox was deliberately destroyed and the work was
+  // correctly abandoned. Observed on prod 2026-08-05: three creates deleted
+  // within ONE SECOND each raised a failed_start plus a cmd_failed page. Same
+  // disease as the backup race below: an alert that fires on healthy behaviour
+  // trains people to ignore the channel.
+  //
+  // Narrow on purpose — it must name the vanished JAIL PATH. A resize2fs that
+  // fails for any other reason (ENOSPC, a corrupt fs) is still a real failure
+  // that cost a user their sandbox.
+  if (op === 'sandbox.create' || op === 'sandbox.restore_clone' || op === 'sandbox.fork') {
+    if (/no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg)) return true;
+  }
+
+  // VERSION SKEW during a deploy: the CP asked an un-rolled host for an op it
+  // does not implement yet.
+  //
+  // The CP deploys automatically and hosts roll manually, so the CP legitimately
+  // LEADS the fleet ("CP↔host-agent are kept backward-compatible across a
+  // deploy, so the CP can lead the hosts safely" — deploy-cp.yml). A brand-new
+  // op is the one thing that breaks that: the old agent answers
+  // `unknown op: <name>` and any pass that re-enqueues turns a missing
+  // optimisation into a failure storm. PROD 2026-08-06: template.materialize
+  // shipped in the CP before the host roll and produced ~40 failed commands
+  // every 5 minutes, paging continuously, while nothing was actually wrong.
+  //
+  // Scoped to OPTIMISATION ops on purpose. template.materialize only pre-warms
+  // something the create path would otherwise do inline, so a host that cannot
+  // do it yet is slower, not broken — no user request failed. An unknown op on
+  // a user-facing path would still be a real error, and stays one.
+  if (op === 'template.materialize' && /unknown op/.test(msg)) return true;
+
+  // Only the background-copy ops: a user never waits on these.
+  // EGRESS POLICY loses the same race as backup, for the same reason.
+  //
+  // The CP enqueues sandbox.egress_policy against a box it just saw running; the
+  // host executes moments later and the box has stopped, moved, or been deleted
+  // in between. The host answers correctly — "not running on this host" — and
+  // nothing is broken: the policy is re-applied from the stored metadata on the
+  // next start (see the note above applyEgressPolicyToTap, which exists because
+  // teardownTAP drops the per-sandbox nft chain).
+  //
+  // 2026-08-12: this raised BOTH a captureErr page and a cmd_failed host event
+  // for a single stopped sandbox. The backup arm of this predicate had covered
+  // the identical message since it was written; egress_policy simply was not in
+  // the list, so the same race paged on one op and was silent on the other.
+  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy') return false;
+  return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
+}
+
+/**
+ * The host refused a delete because another command still owns that sandbox.
+ * This is expected safety behaviour, but it is intentionally NOT part of
+ * isBenignCommandFailure: callers use that predicate to suppress retries for a
+ * subject that has already gone away. A deferred delete still needs delivery
+ * after the earlier command drains; this function is observability-only.
+ */
+export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.delete'
+    && /deferred: another command is still executing/i.test(errorMessage ?? '');
 }
 
 // What a template's build_logs column must contain after a build COMPLETES.

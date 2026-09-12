@@ -1,15 +1,20 @@
 import { test, expect, describe } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
   type Metrics, type Config,
 } from './alert-cron';
 
 const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
-  denialWindowMin: 10, denialCountThreshold: 1, webhookUrl: '',
+  denialWindowMin: 10, denialCountThreshold: 1,
+  ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
+  buildWindowMin: 30, buildFailThreshold: 1,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -62,10 +67,71 @@ describe('evaluate', () => {
     expect(a[0].severity).toBe('critical');
   });
 
-  // 2026-07-27: two real creates were refused `no capacity` (a deploy drain
-  // blanked host heartbeats past the scheduler's freshness gate) on a fleet at
-  // 12% CPU. Every existing check watches infrastructure, so all eight read
-  // healthy and the USER reported the outage to us. These lock the gap shut.
+  // 2026-07-28: fleet placement capacity walked to zero and 71 customers were
+  // refused with no earlier page. 2026-07-29: the per-host version of this
+  // check cried wolf on a HEALTHY fleet — template locality deliberately packs
+  // one host toward the reserve while another sat at 38% with 39 free slots.
+  // Fleet SLOTS is the number that actually precedes refusals.
+  test('fleet slots below warn threshold warns BEFORE anyone is refused', () => {
+    const a = evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('fleet_capacity_low');
+    expect(a[0].severity).toBe('warning');
+  });
+
+  test('fleet slots below crit threshold is critical', () => {
+    const a = evaluate({ ...zero, fleetSlots: cfg.fleetSlotsCrit - 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('fleet_capacity_low');
+    expect(a[0].severity).toBe('critical');
+  });
+
+  test('one packed host with fleet headroom elsewhere stays SILENT (2026-07-29 wolf-cry)', () => {
+    // 39 slots free on the other host — exactly the scenario the old per-host
+    // check paged on. Healthy fleet: no alert.
+    expect(evaluate({ ...zero, fleetSlots: 39 }, cfg)).toHaveLength(0);
+  });
+
+  test('at the warn threshold exactly stays silent (strict less-than)', () => {
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn }, cfg)).toHaveLength(0);
+  });
+
+  test('a FAILED fleet-slots check (Infinity default) never fires a false capacity alert', () => {
+    expect(evaluate({ ...zero, fleetSlots: Number.POSITIVE_INFINITY }, cfg)).toHaveLength(0);
+  });
+
+  // 2026-07-29, twenty minutes after the fleet-slots check shipped: the
+  // ephemeral-sandbox sawtooth dipped 35 → 11 → 31 slots and the dip paged.
+  // A real exhaustion PERSISTS (07-28 stayed depleted for hours) — the breach
+  // must survive consecutive ticks before it is worth a human's attention.
+  test('a 1-tick dip below warn stays SILENT (the 07-29 sawtooth)', () => {
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg, 1)).toHaveLength(0);
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg, 2)).toHaveLength(0);
+  });
+
+  test('a breach persisting fleetBreachTicks ticks fires', () => {
+    const a = evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg, cfg.fleetBreachTicks);
+    expect(a).toHaveLength(1);
+    expect(a[0].severity).toBe('warning');
+  });
+
+  test('critical tier is persistence-gated too (user_denied covers instant exhaustion)', () => {
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsCrit - 1 }, cfg, 2)).toHaveLength(0);
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsCrit - 1 }, cfg, 3)[0].severity).toBe('critical');
+  });
+
+  test('dev/staging (fleetCheckEnabled=false) never pages capacity — toy fleets read 0 slots', () => {
+    const devCfg = { ...cfg, fleetCheckEnabled: false };
+    expect(evaluate({ ...zero, fleetSlots: 0 }, devCfg, 99)).toHaveLength(0);
+  });
+
+  test('readConfig enables the fleet check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).fleetCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).fleetCheckEnabled).toBe(false);
+    expect(readConfig({}).fleetCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_FLEET_FORCE: '1' }).fleetCheckEnabled).toBe(true);
+  });
+
   test('a SINGLE refused user request is critical', () => {
     const a = evaluate({ ...zero, userFacingDenials: 1 }, cfg);
     expect(a).toHaveLength(1);
@@ -87,6 +153,70 @@ describe('evaluate', () => {
     const a = evaluate({ ...zero, userFacingDenials: 2 }, cfg);
     expect(a.map(x => x.key)).toEqual(['user_denied']);
     expect(a[0].message).toContain('REFUSED');
+  });
+
+  // ── 2026-08-12: the platform destroyed recoverable customer data, silently ──
+  //
+  // The reconciler deleted sbx_01KZP370WDB8DGYNAQM1B875VR at 09:31:34 while it
+  // held a completed 4.87 GB backup. Every check in this file stayed green,
+  // because nothing was unhealthy — the platform was working exactly as written.
+  // A customer told us thirty hours later.
+  describe('restorable data destroyed by the platform', () => {
+    test('ONE occurrence pages — this is not a threshold situation', () => {
+      // Six occurrences in the twelve days the ledger has existed, and the
+      // incident that prompted this was a single sandbox. Any "2 or more"
+      // version of this check would have stayed silent for it.
+      expect(evaluate({ ...zero, restorableDestroyed: 0 }, cfg)).toHaveLength(0);
+      const a = evaluate({ ...zero, restorableDestroyed: 1 }, cfg);
+      expect(a.map(x => x.key)).toEqual(['restorable_destroyed']);
+      expect(a[0].severity).toBe('critical');
+      expect(a[0].count).toBe(1);
+    });
+
+    test('the message states exactly what was measured, and the deadline', () => {
+      // This repo's recurring alert defect is a page that measures something
+      // ADJACENT to what it names, leaving the reader to go and find out what
+      // actually happened. Everything needed to act is in the text: how many,
+      // which sandbox and org, the recorded cause, that a completed backup
+      // existed, how to put it back, and when that stops being possible.
+      const detail = 'sbx_01KZP370WDB8DGYNAQM1B875VR (org_01KVE121TXMT2H3JW4RAETZ3FV, reconcile: stuck starting, guest dead)';
+      const m = evaluate({ ...zero, restorableDestroyed: 1 }, cfg, Number.MAX_SAFE_INTEGER, '', detail)[0].message;
+      expect(m, 'how many').toContain('1 sandbox(es)');
+      expect(m, 'that WE did it, not a user').toContain('DESTROYED BY THE PLATFORM');
+      expect(m, 'that a completed backup existed').toContain('COMPLETED backup');
+      expect(m, 'which sandbox').toContain('sbx_01KZP370WDB8DGYNAQM1B875VR');
+      expect(m, 'which org').toContain('org_01KVE121TXMT2H3JW4RAETZ3FV');
+      expect(m, 'the recorded cause').toContain('reconcile: stuck starting, guest dead');
+      expect(m, 'how to undo it').toContain('/restore-from-backup');
+      expect(m, 'that recovery expires').toContain('90 days');
+    });
+
+    test('with no detail the page still says what happened', () => {
+      // The detail query is a separate check and can degrade on its own; the
+      // count must never page as a bare number with no explanation.
+      const m = evaluate({ ...zero, restorableDestroyed: 2 }, cfg)[0].message;
+      expect(m).toContain('2 sandbox(es)');
+      expect(m).toContain('detail unavailable');
+    });
+
+    test('it fires with every other metric healthy', () => {
+      // The reason it exists. Hosts fine, queues empty, disk fine — and we just
+      // deleted a customer's restorable sandbox.
+      expect(evaluate({ ...zero, restorableDestroyed: 1 }, cfg).map(x => x.key))
+        .toEqual(['restorable_destroyed']);
+    });
+
+    test('a second occurrence is WORSE and re-pages; the same one does not', () => {
+      // The re-notify gate is what keeps a one-per-hour reminder from becoming a
+      // two-minute drumbeat, and what makes a NEW destruction news immediately.
+      const first = evaluate({ ...zero, restorableDestroyed: 1 }, cfg);
+      const s1 = decideDeliveries(first, {}, 1_000_000);
+      expect(s1.send.map(a => a.key)).toEqual(['restorable_destroyed']);
+      const same = decideDeliveries(first, s1.next, 1_060_000);
+      expect(same.send, 'the same destruction is not new information').toEqual([]);
+      const more = decideDeliveries(evaluate({ ...zero, restorableDestroyed: 2 }, cfg), s1.next, 1_120_000);
+      expect(more.send.map(a => a.key), 'a second sandbox destroyed IS').toEqual(['restorable_destroyed']);
+    });
   });
 });
 
@@ -113,9 +243,31 @@ describe('formatPayload', () => {
 // next scripted outcome: 'ok' → [{n:0}], 'fail' → reject, 'empty' → [], or an
 // explicit row array.
 type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
+
+// The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
+// gather()' below, so this cannot rot without a test going red.
+const CHECK_KEYS = [
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
+  'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
+  'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
+  // The post-cutover billing watch. Each degenerates to one indexed app_config
+  // lookup while no coverage boundary is set, so they cost nothing on a fleet
+  // that has not cut over and cannot fire before one exists.
+  'cutoverUncoveredRows', 'cutoverStraddling', 'segmentInvariantBreaches',
+  // The writer fence. Like the three above it degenerates to one indexed lookup
+  // while no coverage boundary is set, so it costs nothing on a fleet that has
+  // not cut over and cannot fire before one exists.
+  'writerFenceHits',
+  'fenceMissing',
+] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
+    // See makeKeyedSql: `sql` is a tagged template AND a callable value-list
+    // builder. Not modelling the second form makes every query that uses it
+    // reject, which reads as a DB failure the test never intended.
+    if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
     calls.push(strings.join('?').replace(/\s+/g, ' ').trim());
     const o = calls.length <= script.length ? script[calls.length - 1] : fallback;
     if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
@@ -126,6 +278,46 @@ function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   fn.calls = calls;
   return fn;
 }
+
+// Scripting `sql` by POSITION was a live trap: gather()'s Nth call is its Nth
+// check, so inserting a check (as the 2026-08-07 cordon/disk split did) shifted
+// every later value onto the wrong metric. That fails loudly only if a total is
+// also asserted — otherwise the suite happily keeps passing while checking the
+// wrong things.
+//
+// This binds outcomes to check NAMES instead. `probes` serves the 'select 1'
+// calls (which are not checks and are order-sensitive by nature); everything
+// else is matched against the key of the check being issued, so checks may be
+// added or reordered freely.
+function makeKeyedSql(opts: { probes?: Outcome[]; checks?: Record<string, Outcome>; fallback?: Outcome }) {
+  const { probes = [], checks = {}, fallback = 'ok' } = opts;
+  const calls: string[] = [];
+  let probeN = 0, checkN = 0;
+  const serve = (o: Outcome) => {
+    if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
+    if (o === 'empty') return Promise.resolve([]);
+    if (o === 'ok') return Promise.resolve([{ n: 0 }]);
+    return Promise.resolve(o.rows);
+  };
+  const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
+    // postgres.js `sql` is ALSO callable: sql(array) builds a value list, and
+    // gather() uses it for the host-health kind filter. Called that way there is
+    // no TemplateStringsArray — model it, or every query using it throws and the
+    // whole check array fails for a reason that has nothing to do with the test.
+    if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
+    const q = strings.join('?').replace(/\s+/g, ' ').trim();
+    calls.push(q);
+    if (q === 'select 1') return serve(probes[probeN++] ?? 'ok');
+    const key = CHECK_KEYS[checkN++];
+    // An unknown key means CHECK_KEYS drifted from gather() — fail loudly rather
+    // than silently serving the fallback for a check nobody scripted.
+    if (key === undefined) return Promise.reject(new Error(`unscripted check #${checkN}`));
+    return serve(checks[key] ?? fallback);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
 const noSleep = async () => {};
 
 describe('probeDb / probeDbWithRetry', () => {
@@ -157,15 +349,27 @@ describe('probeDb / probeDbWithRetry', () => {
 });
 
 describe('gather', () => {
+  test('CHECK_KEYS matches gather() exactly — the keyed mock depends on it', async () => {
+    const g = await gather(makeSql([], 'ok'), cfg);
+    expect(g.keys).toEqual([...CHECK_KEYS]);
+  });
+
   test('reports which checks failed without killing the run', async () => {
-    // Order mirrors the checks array in gather(); userFacingDenials is last.
-    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 7 }] }]);
+    const sql = makeKeyedSql({ checks: {
+      stuckProvisioning: 'fail',
+      fleetSlots: { rows: [{ n: 2 }] },
+      cordonedOrDiskCrit: { rows: [{ n: 4 }] },
+      failedBuilds: { rows: [{ n: 3 }] },
+      userFacingDenials: { rows: [{ n: 7 }] },
+    } });
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(9);
+    expect(g.total).toBe(CHECK_KEYS.length);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
     expect(g.metrics.userFacingDenials).toBe(7);
+    expect(g.metrics.fleetSlots).toBe(2);
+    expect(g.metrics.failedBuilds).toBe(3);
   });
 
   test('a fulfilled-but-empty rowset marks the key failed instead of throwing', async () => {
@@ -173,6 +377,252 @@ describe('gather', () => {
     const g = await gather(sql, cfg);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
+  });
+});
+
+describe('all hosts silent at once is the CP, not the fleet', () => {
+  // 2026-08-07 21:15: all 3 ready hosts read as silent for exactly ONE tick and
+  // were back at 0 two minutes later. Their agents never stopped — every
+  // heartbeat was 3-4s old with 46 VMs running. Six minutes earlier the CP had
+  // logged "canceling statement due to statement timeout". The shared component
+  // stalled, every last_heartbeat aged together, and the page said "host down or
+  // not polling" about three healthy machines.
+  const base: Metrics = { ...zero };
+
+  test('ALL ready hosts silent → blames the control plane, not the hosts', () => {
+    const a = evaluate({ ...base, silentHosts: 3, readyHosts: 3 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['cp_cannot_see_fleet']);
+    expect(a[0].message).toContain('control-plane or database');
+    // It must NOT tell someone three hosts are down.
+    expect(a[0].message).not.toContain('host down or not polling');
+  });
+
+  test('SOME hosts silent is still a real host alert', () => {
+    // The discrimination has to be narrow: one dead host in a fleet of three is
+    // exactly what this check exists to catch.
+    const a = evaluate({ ...base, silentHosts: 1, readyHosts: 3 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['host_silent']);
+    expect(a[0].message).toContain('host down or not polling');
+  });
+
+  test('a SINGLE-host fleet going silent is still that host', () => {
+    // With one host, "all of them" and "that one" are the same set, and the
+    // host is the likelier culprit. Guarded by readyHosts > 1.
+    const a = evaluate({ ...base, silentHosts: 1, readyHosts: 1 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['host_silent']);
+  });
+
+  test('a broken readyHosts check cannot suppress the host alert', () => {
+    // readyHosts defaults to 0 when its query fails. That must degrade to the
+    // ORIGINAL alert, never to silence.
+    const a = evaluate({ ...base, silentHosts: 2, readyHosts: 0 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['host_silent']);
+  });
+});
+
+describe('re-notify gate — no alert may page twice for the same thing', () => {
+  // 2026-08-07, twice in one day:
+  //   - a cordon on 51.159.221.6 re-paged every ~2 min for over a DAY
+  //   - three builds failed at 14:01 and the identical critical was delivered
+  //     every tick until the 30m window rolled off
+  // Both were true. Neither repeat carried information the first did not. This
+  // gate is the backstop that makes it structurally impossible, for every alert
+  // key including ones that do not exist yet.
+  const A = (key: string, count = 1) => ({ key, severity: 'critical', count, message: key } as any);
+  const T0 = 1_000_000;
+
+  test('first sighting is delivered', () => {
+    const { send, next } = decideDeliveries([A('build_failed', 3)], {}, T0);
+    expect(send.map((a) => a.key)).toEqual(['build_failed']);
+    expect(next.build_failed).toMatchObject({ at: T0, count: 3, severity: 'critical' });
+  });
+
+  test('the SAME alert, unchanged, is never delivered again', () => {
+    let state = decideDeliveries([A('build_failed', 3)], {}, T0).next;
+    // 15 ticks across the 30-minute window — the exact shape of today's noise.
+    for (let i = 1; i <= 15; i++) {
+      const r = decideDeliveries([A('build_failed', 3)], state, T0 + i * 120_000);
+      expect(r.send, `tick ${i} must be silent`).toHaveLength(0);
+      state = r.next;
+    }
+  });
+
+  test('but ESCALATION always pages — 3 failures becoming 40 is new information', () => {
+    const state = decideDeliveries([A('build_failed', 3)], {}, T0).next;
+    const r = decideDeliveries([A('build_failed', 40)], state, T0 + 120_000);
+    expect(r.send.map((a) => a.count)).toEqual([40]);
+  });
+
+  test('a problem nobody fixed still nags, hourly rather than every 2 minutes', () => {
+    const state = decideDeliveries([A('host_cordoned')], {}, T0).next;
+    expect(decideDeliveries([A('host_cordoned')], state, T0 + 59 * 60_000).send).toHaveLength(0);
+    expect(decideDeliveries([A('host_cordoned')], state, T0 + 60 * 60_000).send).toHaveLength(1);
+  });
+
+  test('the reminder clock runs from the ANNOUNCEMENT, not the last tick', () => {
+    // Carrying the previous record forward unchanged is load-bearing: stamping
+    // `at` on every quiet tick would push the deadline forward for ever and the
+    // hourly reminder would never arrive.
+    let state = decideDeliveries([A('x')], {}, T0).next;
+    for (let i = 1; i <= 20; i++) state = decideDeliveries([A('x')], state, T0 + i * 120_000).next;
+    expect(state.x.at).toBe(T0);
+  });
+
+  test('ESCALATION always pages, even when the count goes DOWN', () => {
+    // The gate I shipped on 2026-08-07 compared counts only. fleet_capacity_low
+    // is INVERTED and fleetSlotsCrit(4) < fleetSlotsWarn(12), so every
+    // warning→critical transition carried a LOWER count and the critical was
+    // held for a full hour. The warning-before-refusal became a page after it.
+    const warn = { key: 'fleet_capacity_low', severity: 'warning', count: 3, message: 'w' } as any;
+    const crit = { key: 'fleet_capacity_low', severity: 'critical', count: 1, message: 'c' } as any;
+    const state = decideDeliveries([warn], {}, T0).next;
+    const r = decideDeliveries([crit], state, T0 + 120_000);
+    expect(r.send.map((a) => a.severity), 'a critical must never be held behind a warning').toEqual(['critical']);
+    expect(r.next.fleet_capacity_low.at, 'and the hourly clock restarts at the escalation').toBe(T0 + 120_000);
+  });
+
+  test('but a DE-escalation is not treated as news', () => {
+    const crit = { key: 'x', severity: 'critical', count: 5, message: 'c' } as any;
+    const warn = { key: 'x', severity: 'warning', count: 1, message: 'w' } as any;
+    const state = decideDeliveries([crit], {}, T0).next;
+    expect(decideDeliveries([warn], state, T0 + 120_000).send).toHaveLength(0);
+  });
+
+  test('a de-escalation cannot be replayed as an escalation on the next tick', () => {
+    // The held branch must carry the severity forward; dropping it would let
+    // critical → warning → warning read as an escalation and re-page.
+    const crit = { key: 'x', severity: 'critical', count: 5, message: 'c' } as any;
+    const warn = { key: 'x', severity: 'warning', count: 1, message: 'w' } as any;
+    let st = decideDeliveries([crit], {}, T0).next;
+    st = decideDeliveries([warn], st, T0 + 120_000).next;
+    expect(decideDeliveries([warn], st, T0 + 240_000).send).toHaveLength(0);
+  });
+
+  test('RECOVERING capacity does not re-page as though it were deteriorating', () => {
+    // The other half of the inverted-metric bug. With the raw slot number as
+    // `count`, 3 slots → 8 slots reads as "the count went UP, so it got worse"
+    // and re-delivers "headroom is down to 8" — and because the message embeds
+    // the slot number, Better Stack opens a DISTINCT issue per jog instead of
+    // grouping. Normalising to a deficit is what makes "worse" mean worse.
+    const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+      fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+    const at = (slots: number) => evaluate({ ...zero, fleetSlots: slots }, cfg, Number.MAX_SAFE_INTEGER)
+      .filter((a) => a.key === 'fleet_capacity_low');
+
+    // Settle at 3 slots (critical), then recover to 8 and 10 — both still under
+    // the warn line, so the alert keeps firing, but nothing got worse.
+    let st = decideDeliveries(at(3), {}, T0).next;
+    const r8 = decideDeliveries(at(8), st, T0 + 120_000);
+    expect(r8.send, 'recovering 3 → 8 slots is not new information').toHaveLength(0);
+    st = r8.next;
+    const r10 = decideDeliveries(at(10), st, T0 + 240_000);
+    expect(r10.send, 'recovering 8 → 10 slots is not new information either').toHaveLength(0);
+  });
+
+  test('THE REAL TRACE: 11,10,9,8,6,3,2 slots must not go silent at the bottom', () => {
+    // Run the actual evaluate() so the count normalisation is exercised end to
+    // end, not just decideDeliveries in isolation.
+    const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+      fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+    let state: any = {};
+    const delivered: Array<{ slots: number; severity: string }> = [];
+    let t = T0;
+    for (const slots of [11, 10, 9, 8, 6, 3, 2]) {
+      const alerts = evaluate({ ...zero, fleetSlots: slots }, cfg, Number.MAX_SAFE_INTEGER)
+        .filter((a) => a.key === 'fleet_capacity_low');
+      const r = decideDeliveries(alerts, state, t);
+      state = r.next;
+      for (const a of r.send) delivered.push({ slots, severity: a.severity });
+      t += 120_000;
+    }
+    // Deteriorating capacity must keep paging, and the crossing into critical
+    // must be among them — that is the whole purpose of the check.
+    expect(delivered.some((d) => d.severity === 'critical'),
+      'the fleet running out of capacity must page as critical').toBe(true);
+    expect(delivered.length, 'a monotonic slide must not deliver only its first tick').toBeGreaterThan(1);
+  });
+
+  test('a resolved-then-recurring problem is news again', () => {
+    const state = decideDeliveries([A('host_silent')], {}, T0).next;
+    const cleared = decideDeliveries([], state, T0 + 120_000).next;   // stopped firing → record dropped
+    expect(cleared.host_silent).toBeUndefined();
+    expect(decideDeliveries([A('host_silent')], cleared, T0 + 240_000).send).toHaveLength(1);
+  });
+
+  test('keys are independent — a held alert never masks a different one', () => {
+    const state = decideDeliveries([A('build_failed')], {}, T0).next;
+    const r = decideDeliveries([A('build_failed'), A('stuck_provisioning')], state, T0 + 120_000);
+    expect(r.send.map((a) => a.key)).toEqual(['stuck_provisioning']);
+  });
+
+  test('db_unreachable is NEVER gated — its state store is the thing that is down', async () => {
+    const posts: any[] = [];
+    for (let i = 0; i < 3; i++) {
+      // A fresh client per cycle: the scripted probe outcomes are consumed, and
+      // the real cron is a new process every 2 minutes anyway.
+      const sql = makeKeyedSql({ probes: ['fail', 'fail', 'fail'], fallback: 'fail' });
+      await run(sql, { ...cfg, webhookUrl: 'https://hook' },
+        { post: async (u: string, p: any) => { posts.push(p); }, now: () => new Date('2026-08-07T00:00:00Z'),
+          host: () => 'cp-1', sleep: noSleep });
+    }
+    expect(posts).toHaveLength(3);
+    expect(posts.every((p) => p.alerts[0].key === 'db_unreachable')).toBe(true);
+  });
+
+  test('EVERY alert key evaluate() can emit is covered by the gate', () => {
+    // A new check added later gets this for free — the gate sits at the single
+    // delivery choke point, so there is no path around it. This test fails if
+    // someone reintroduces one.
+    const src = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    const body = src.slice(src.indexOf('export async function run('));
+    const deliveries = body.split('\n').filter((l: string) =>
+      l.includes('deps.post(') || l.includes('deps.raise('));
+    expect(deliveries.length, 'delivery sites found').toBeGreaterThan(0);
+    // The gate must run before any of them.
+    expect(body.indexOf('decideDeliveries(')).toBeGreaterThan(-1);
+    for (const site of deliveries) {
+      expect(body.indexOf('decideDeliveries('), `gate must precede: ${site.trim()}`)
+        .toBeLessThan(body.indexOf(site));
+    }
+  });
+});
+
+describe('cordon announce-once', () => {
+  // A cordon is latched: it persists until something clears it, and for
+  // host_reset/probation that something is a person. 51.159.221.6 re-paged
+  // every ~2 minutes for over a day. These pin the two halves of the rule:
+  // stamp after a delivered cordon page, and NEVER stamp otherwise.
+  const cordonAlert = { key: 'host_cordoned', severity: 'critical', count: 1, message: 'x' } as any;
+  const stamped = (sql: any) => sql.calls.filter((q: string) => q.includes('cordonAlertedAt') && q.startsWith('UPDATE'));
+
+  test('a DELIVERED cordon page stamps the marker exactly once', async () => {
+    const sql = makeKeyedSql({ checks: { cordonedOrDiskCrit: { rows: [{ n: 1 }] }, fleetSlots: { rows: [{ n: 39 }] } } });
+    const posts: any[] = [];
+    await run(sql, { ...cfg, webhookUrl: 'https://hook' },
+      { post: async (u: string, p: any) => { posts.push({ u, p }); }, now: () => new Date('2026-08-07T00:00:00Z'),
+        host: () => 'cp-1', sleep: noSleep });
+    expect(posts).toHaveLength(1);
+    expect(stamped(sql)).toHaveLength(1);
+  });
+
+  test('an UNDELIVERED cordon page stamps NOTHING — silence is never bought by a failure', async () => {
+    const sql = makeKeyedSql({ checks: { cordonedOrDiskCrit: { rows: [{ n: 1 }] }, fleetSlots: { rows: [{ n: 39 }] } } });
+    await expect(run(sql, { ...cfg, webhookUrl: 'https://hook' },
+      { post: async () => { throw new Error('webhook POST 404'); }, now: () => new Date('2026-08-07T00:00:00Z'),
+        host: () => 'cp-1', sleep: noSleep })).rejects.toThrow();
+    expect(stamped(sql)).toHaveLength(0);
+  });
+
+  test('a run with NO cordon alert never stamps', async () => {
+    const sql = makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] }, silentHosts: { rows: [{ n: 2 }] } } });
+    const posts: any[] = [];
+    await run(sql, { ...cfg, webhookUrl: 'https://hook' },
+      { post: async (u: string, p: any) => { posts.push({ u, p }); }, now: () => new Date('2026-08-07T00:00:00Z'),
+        host: () => 'cp-1', sleep: noSleep });
+    expect(posts).toHaveLength(1);                       // host_silent did fire
+    expect(stamped(sql)).toHaveLength(0);                // but nothing was cordoned
   });
 });
 
@@ -200,7 +650,10 @@ describe('run', () => {
   });
 
   test('all-clear stays silent', async () => {
-    const sql = makeSql([], 'ok');
+    // fleetSlots is INVERTED — its healthy value is a big number, so the 'ok'
+    // fallback of n:0 would mean a fleet with zero placement capacity and would
+    // rightly fire. Named, so it stays correct wherever the check sits.
+    const sql = makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } });
     const { posts, deps: d } = deps();
     expect(await run(sql, webhookCfg, d)).toHaveLength(0);
     expect(posts).toHaveLength(0);
@@ -218,8 +671,11 @@ describe('run', () => {
   });
 
   test('a partial check failure with a live DB still reports the real breaches', async () => {
-    // probe ok, first check fails, silentHosts returns 2, rest ok, re-probe ok.
-    const sql = makeSql(['ok', 'fail', { rows: [{ n: 2 }] }], 'ok');
+    const sql = makeKeyedSql({ checks: {
+      stuckProvisioning: 'fail',
+      silentHosts: { rows: [{ n: 2 }] },
+      fleetSlots: { rows: [{ n: 39 }] },
+    } });
     const { posts, deps: d } = deps();
     const alerts = await run(sql, webhookCfg, d);
     expect(alerts.map(a => a.key)).toEqual(['host_silent']);
@@ -359,5 +815,214 @@ describe('Better Stack delivery', () => {
       now: () => new Date(0), host: () => 'cp', sleep: noSleep,
     });
     expect(posts).toHaveLength(1);
+  });
+});
+
+
+// ── Customer build failures must page ────────────────────────────────────────
+//
+// 2026-07-29: a customer's template build failed three times over ~27 minutes on
+// a Dockerfile heredoc buildah 1.33 cannot parse. Every host was healthy, no
+// command was stuck, no queue was backed up — so all ten existing checks read
+// green and nothing paged. We learned about it when the customer wrote
+// "why.. all fails users complain wtf". That is the gap this closes.
+
+describe('the connection-leak threshold tracks the connection ARCHITECTURE', () => {
+  // 2026-08-12: prod moved from PlanetScale's transaction pooler (:6432) to a
+  // DIRECT connection (:5432), because the pooler was routing a majority of
+  // write transactions to a read-only backend — 2,000 SQLSTATE 25006 errors.
+  //
+  // Pooled, our 8+8 pool multiplexed onto ~5 server backends. Direct, every
+  // client connection IS a backend, so the same healthy pool shows as 16 — and
+  // the old `>= 16` threshold fired on the new steady state within two hours.
+  // Measured at the time: 16 ours / 28 total / 100 max, and ZERO idle
+  // connections older than 5 minutes, which is what an actual leak looks like.
+  const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+    fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+  const leakAt = (n: number) => evaluate({ ...zero, ourDbConns: n }, cfg, Number.MAX_SAFE_INTEGER)
+    .filter((a) => a.key === 'db_conn_leak');
+
+  test('THE FALSE POSITIVE: a healthy direct pool (16) does not page', () => {
+    expect(leakAt(16).length).toBe(0);
+  });
+
+  test('a blue-green swap (~32) does not page', () => {
+    expect(leakAt(32).length).toBe(0);
+  });
+
+  test('a genuinely leaked colour still pages', () => {
+    expect(leakAt(34).length).toBe(1);
+    expect(leakAt(60).length).toBe(1);
+  });
+
+  test('it stays critical, and fires well before the server is exhausted at 100', () => {
+    expect(leakAt(34)[0].severity).toBe('critical');
+  });
+});
+
+describe('failed builds', () => {
+  const m = (over: Partial<Metrics> = {}): Metrics => ({
+    stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+    fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0,
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, ...over,
+  });
+
+  test('ONE failed build pages — a build that reached failed already spent its retries', () => {
+    const a = evaluate(m({ failedBuilds: 1 }), cfg);
+    expect(a.map(x => x.key)).toContain('build_failed');
+    expect(a.find(x => x.key === 'build_failed')!.severity).toBe('critical');
+  });
+
+  test('the message points at where the reason actually is', () => {
+    // The customer-visible error is just "build failed"; the operator needs to
+    // be sent to build_logs or the page is as useless as the error was.
+    const a = evaluate(m({ failedBuilds: 2 }), cfg);
+    expect(a.find(x => x.key === 'build_failed')!.message).toContain('build_logs');
+  });
+
+  test('no failed builds, no page', () => {
+    expect(evaluate(m(), cfg).map(x => x.key)).not.toContain('build_failed');
+  });
+});
+
+// The literal `cfg` above must carry every key readConfig produces. When
+// failedBuilds was added, cfg lacked buildFailThreshold, so `1 >= undefined`
+// was false and the new check quietly evaluated to nothing — green tests for a
+// dead alert. That is the same failure mode as the ramTightHosts cast bug: the
+// test passed because it was not really exercising the thing.
+test('the test config covers every key readConfig produces', () => {
+  const missing = Object.keys(readConfig({})).filter(k => !(k in cfg));
+  expect(missing).toEqual([]);
+});
+
+// ── The CP-froze fingerprint ────────────────────────────────────────────────
+// On 2026-08-08 the control plane wedged at 19:02:34 and NOTHING paged for
+// thirteen minutes — a customer found it. Every host-side check stayed green,
+// correctly: the hosts were fine. The thing that was broken was the CP, and
+// nothing watched that. status_samples is written by the CP's own 1-minute
+// sampler, so its age is a direct liveness signal for the process.
+import { evaluate as evalCp } from './alert-cron';
+
+const cpBase = (over: Partial<Record<string, number>> = {}) => ({
+  stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0,
+  ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0,
+  recurringFailure: 0, readyHosts: 3, hostVmLoss: 0, userFacingDenials: 0,
+  fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, cpSamplerStaleSec: 0, ...over,
+}) as any;
+
+test('THE INCIDENT: a wedged CP pages even though every host is healthy', () => {
+  // 19:02:34 → 19:15:25 was 771s of silence with all three hosts fine.
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 771 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).toContain('cp_sampler_stale');
+});
+
+test('a normal sample cadence is silent', () => {
+  for (const age of [0, 30, 61, 120]) {
+    const keys = evalCp(cpBase({ cpSamplerStaleSec: age }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+      .map((a: any) => a.key);
+    expect(keys).not.toContain('cp_sampler_stale');
+  }
+});
+
+test('one missed sample or a blue-green swap does NOT page', () => {
+  // The sampler runs every 60s and a swap blips it. Paging on a single miss is
+  // how a channel gets muted — 179s is still under the three-sample threshold.
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 179 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).not.toContain('cp_sampler_stale');
+});
+
+test('the boundary is three missed samples', () => {
+  const at = (n: number) => evalCp(cpBase({ cpSamplerStaleSec: n }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key).includes('cp_sampler_stale');
+  expect(at(179)).toBe(false);
+  expect(at(180)).toBe(true);
+});
+
+test('a fresh install with no samples is not an incident', () => {
+  // The query returns 0 for an empty table; that must read as healthy, not as
+  // "infinitely stale".
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 0 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).not.toContain('cp_sampler_stale');
+});
+
+test('it names the CP, not the fleet — the 2026-08-08 misdiagnosis', () => {
+  // A night was lost reading host_silent as "the hosts died". The message has
+  // to say the hosts are fine and point at the CP.
+  const a = evalCp(cpBase({ cpSamplerStaleSec: 771 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .find((x: any) => x.key === 'cp_sampler_stale')!;
+  expect(a.message).toMatch(/NOT the fleet/);
+  expect(a.message).toMatch(/pool|mem/);
+  expect(a.severity).toBe('critical');
+});
+
+// ── running sandboxes with no recent off-host copy (2026-08-13) ─────────────
+
+describe('backup_stale', () => {
+  test('ONE unprotected sandbox pages, and pages critical', () => {
+    // Not a threshold-of-N check. The count is how many customers lose their
+    // work the next time a host hard-resets, and the fleet does that every 7-10
+    // days. Everything else on this page is recoverable; this is not.
+    expect(evaluate({ ...zero, staleBackups: 0 }, cfg).map(a => a.key)).not.toContain('backup_stale');
+    const a = evaluate({ ...zero, staleBackups: 1 }, cfg).find(x => x.key === 'backup_stale')!;
+    expect(a.severity).toBe('critical');
+    expect(a.count).toBe(1);
+  });
+
+  test('the page distinguishes itself from the backup deficit and NAMES the sandboxes', () => {
+    // A responder who reads "backups are behind" will close it: backups ARE
+    // behind, permanently and by design (measured demand 27-37/h per host vs
+    // 14.6-33.7/h achieved). The message has to say this is not that.
+    //
+    // And it has to name the rows rather than hand over a query. PROD
+    // 2026-08-16: ten firings, none naming anything. The two real sandboxes
+    // behind the 13:33:56Z page (18.3 h and 17.5 h unprotected) had STOPPED by
+    // 13:35 — two minutes later. The shipped SELECT also filters
+    // state='running' AS IT IS NOW, so running it late returns nothing and a
+    // TRUE page reads as a false one. A correct alert nobody can act on gets
+    // learned as noise, which is how the eleventh one gets ignored too.
+    const detail = 'sbx_01M03DFTGJ (host_64C8, 18.3h since last backup), sbx_01M03BCXMS (host_64C8, 17.5h since last backup)';
+    const a = evaluate({ ...zero, staleBackups: 2 }, cfg, undefined, '', '', detail)
+      .find(x => x.key === 'backup_stale')!;
+    expect(a.message).toMatch(/not the backup deficit/i);
+    expect(a.message).toContain(detail);
+    expect(a.message).not.toMatch(/SELECT id, host_id/); // no stale-by-design query
+  });
+
+  test('a detail query that failed degrades to a usable page, not a lie', () => {
+    // gather() returns '' for a check that failed or returned a malformed row.
+    // The page must still fire — the exposure is real whether or not we could
+    // name it — and must say the names are missing rather than print an empty
+    // list that reads as "nothing is affected".
+    const a = evaluate({ ...zero, staleBackups: 3 }, cfg, undefined, '', '', '')
+      .find(x => x.key === 'backup_stale')!;
+    expect(a.severity).toBe('critical');
+    expect(a.count).toBe(3);
+    expect(a.message).toMatch(/detail unavailable/);
+  });
+
+  test('the detail query and the count share ONE predicate', () => {
+    // A body naming 3 boxes under a headline of 2 is worse than no body. The
+    // two queries are the same WHERE clause; assert they stay that way rather
+    // than trusting a comment.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    const pred = /state = 'running' AND deleted_at IS NULL\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
+    const hits = src.match(pred) ?? [];
+    if (hits.length !== 2) {
+      throw new Error(`expected the staleBackups count and staleBackupDetail to share one predicate, found ${hits.length} copies — they have drifted`);
+    }
+  });
+
+  test('MUTANT: the threshold is not an env knob', () => {
+    // Every other number here is readConfig()-tunable. This one is derived from
+    // measured achieved throughput, and a threshold you can tune from the
+    // environment is a threshold that gets tuned until it stops firing.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    expect(src).not.toMatch(/PT_ALERT_BACKUP_STALE/);
+    expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
+    expect(BACKUP_STALE_MIN).toBe(360);
   });
 });

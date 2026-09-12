@@ -177,34 +177,67 @@ func microarchFor(vendor, model string) string {
 			return "sapphirerapids"
 		}
 	case "amd":
-		switch {
-		case strings.Contains(model, "epyc 70") && strings.Contains(model, "1"):
+		return epycMicroarch(model)
+	}
+	return ""
+}
+
+// epycMicroarch maps an EPYC model string to its GENERATION.
+//
+// The previous implementation matched on prefixes like "epyc 70" and "epyc 90".
+// No shipping EPYC SKU is numbered that way — they are 7251/7402/7443P/8434P/
+// 9354 — so those branches were unreachable, and the only live branch bucketed
+// by the first two digits ("epyc74xx"), which merges Rome 7452 with Milan 7443P.
+// Two different microarchitectures in one bucket is worse than no bucket at all:
+// the scheduler would call them interchangeable and CH's restore would fail at
+// VCPU init on a CPUID subset check. Meanwhile our entire production fleet
+// (EPYC 8434P, Siena) matched nothing and reported "" — so the compatibility
+// gate has been silently OFF everywhere.
+//
+// AMD encodes the generation in the SKU number, so decode that instead:
+//
+//	7xx1 Naples (Zen 1)    7251, 7351P, 7401P, 7551
+//	7xx2 Rome   (Zen 2)    7232P, 7302, 7402P, 7452, 7702      — no AVX-512
+//	7xx3 Milan  (Zen 3)    7313, 7443P, 7543, 7713             — no AVX-512
+//	8xxx Siena  (Zen 4c)   8024P, 8224P, 8324P, 8434P          — AVX-512
+//	9xx4 Genoa  (Zen 4)    9124, 9354, 9654                    — AVX-512
+//	9xx5 Turin  (Zen 5)    9135, 9355, 9755                    — AVX-512
+//
+// AVX-512 is called out because it is the feature most likely to make a restore
+// refuse: a guest that saw it on Zen 4 cannot be restored onto Zen 2/3.
+//
+// Anything unrecognised still returns "" — the safe legacy path (no cross-host
+// migration) rather than a guess that could pair incompatible silicon.
+func epycMicroarch(model string) string {
+	m := epycSkuRe.FindStringSubmatch(model)
+	if len(m) < 2 {
+		return ""
+	}
+	sku := m[1]
+	switch sku[0] {
+	case '8':
+		return "siena"
+	case '7':
+		switch sku[3] {
+		case '1':
 			return "naples"
-		case strings.Contains(model, "epyc 70") && strings.Contains(model, "2"):
+		case '2':
 			return "rome"
-		case strings.Contains(model, "epyc 70") && strings.Contains(model, "3"):
+		case '3':
 			return "milan"
-		case strings.Contains(model, "epyc 72") || strings.Contains(model, "epyc 74"):
-			// EPYC 72xx (low-end Naples-derived) and 74xx (Rome derivative
-			// in some Hetzner SKUs) live in their own buckets so a host
-			// running 7232P doesn't accidentally migrate to a 7402.
-			return strings.ToLower(extractEpycLine(model))
-		case strings.Contains(model, "epyc 90"):
+		}
+	case '9':
+		switch sku[3] {
+		case '4':
 			return "genoa"
+		case '5':
+			return "turin"
 		}
 	}
 	return ""
 }
 
-// epycLineRe captures the 4-digit SKU number from an EPYC model name
-// so we can bucket close cousins (e.g. all 72xx) together while keeping
-// distant cousins (72xx vs 74xx) apart.
-var epycLineRe = regexp.MustCompile(`epyc (\d{2})\d{2}`)
-
-func extractEpycLine(model string) string {
-	m := epycLineRe.FindStringSubmatch(model)
-	if len(m) >= 2 {
-		return "epyc" + m[1] + "xx"
-	}
-	return "epyc"
-}
+// epycSkuRe captures the full 4-digit EPYC SKU (7452, 8434, 9354) — the whole
+// number is needed because the FIRST digit selects the family and the LAST digit
+// selects the generation within it.
+var epycSkuRe = regexp.MustCompile(`epyc (\d{4})`)

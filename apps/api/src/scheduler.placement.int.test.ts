@@ -18,7 +18,9 @@ import { join } from 'node:path';
 import type postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { dbTest, intPg } from './test/integration';
+import { diskOverProvisionGate } from './scheduler';
 import { cfgNumber, effectiveConfig, K } from './config';
 
 const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
@@ -33,9 +35,20 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
+    // The MEASURED RAM backstop — the twin ram_alloc_ratio never had, and the
+    // reason the ratio could not be raised. Fail-OPEN (0) on purpose, unlike
+    // cpu%: the CP ships before the agents report the field, so a fail-closed
+    // default would refuse the entire fleet on deploy. Its behavioral proof runs
+    // the REAL rendered fragment in statusPlaceable.int.test.ts rather than the
+    // hand replica below, which deliberately has no second copy to drift.
+    [/COALESCE\(\(metadata->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
-    [/AND \$\{diskOverProvisionGate\(\)\}/, 'thin-provision over-provision guard (ENOSPC fix)'],
+    // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
+    // with empty parens broke the moment the incoming sandbox started being
+    // sized instead of charged a flat constant — the guard was still wired in.
+    [/AND \$\{diskOverProvisionGate\(/, 'thin-provision over-provision guard (ENOSPC fix)'],
+    [/\$\{hosts\.secretPolicyV\}\s*>=\s*\$\{minSecretPolicyV\}/, 'minimum secrets datapath version'],
   ];
   for (const [re, why] of need) expect(re.test(SRC), `scheduler.ts must keep: ${why}`).toBe(true);
 });
@@ -61,7 +74,10 @@ async function withTable(fn: (db: ReturnType<typeof drizzle>, pg: postgres.Sql, 
       id text, state text, region text, family text,
       cpu_total int, cpu_allocated int, ram_total_mb int, ram_allocated_mb int,
       disk_total_gb int, disk_allocated_gb int, gpu_total int, gpu_allocated int,
-      last_heartbeat timestamptz, proxy_reachable boolean, metadata jsonb)`);
+      last_heartbeat timestamptz, proxy_reachable boolean, metadata jsonb,
+      -- NOT NULL DEFAULT 0 in the real schema; defaulted here so the existing
+      -- rows in every other case behave like a host that predates the datapath.
+      secret_policy_v int DEFAULT 0)`);
     await fn(db, pg, T, id);
   } finally {
     await pg.unsafe(`DROP TABLE IF EXISTS ${T}`).catch(() => {});
@@ -71,7 +87,7 @@ async function withTable(fn: (db: ReturnType<typeof drizzle>, pg: postgres.Sql, 
 
 // EXACT candidate WHERE from scheduler.ts:98-122 (datacenters=['nl-ams'], no
 // exclude/family/snapshot prefs) against the throwaway table.
-function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[]) {
+function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[], minSecretPolicyV = 0) {
   return sql`
     SELECT id FROM ${id}
     WHERE state = 'ready'
@@ -83,6 +99,7 @@ function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[]) {
       AND extract(epoch from now() - last_heartbeat) < 30
       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${REFUSE}
       AND COALESCE(proxy_reachable, true)
+      AND secret_policy_v >= ${minSecretPolicyV}
     ORDER BY id`;
 }
 
@@ -150,11 +167,16 @@ dbTest('template-locality outranks an equally-idle host (deterministic boost bea
 
 // ── OVER-PROVISION GUARD (thin-provision ENOSPC fix) ─────────────────────────
 // Behavioral proof of the diskOverProvisionGate projection against real Postgres.
-// The production gate correlates a count(*) over `sandboxes` to the candidate
-// host; here we bind that count to a synthetic `live` column on the throwaway
-// table so we exercise the SAME arithmetic + fail-open semantics without a real
-// sandboxes table. Formula: (live + 1) × 40 GiB ≤ 0.85 × fsTotalBytes, COALESCE
-// to TRUE when fsTotalBytes is absent (NULLIF → NULL RHS).
+//
+// This used to re-type the formula as a local `sql` literal. That copy is exactly
+// how the guard's own tests drifted: when the gate moved from count(*) × a flat
+// 40 GiB to SUM(GREATEST(template size, disk_gb)), the copy kept asserting the
+// deleted arithmetic and kept passing, while the unit fence went red.
+//
+// So we now execute THE REAL FRAGMENT: render diskOverProvisionGate() and re-point
+// its table names at throwaway tables. There is no second copy of the formula to
+// drift, and every assertion below is a property the gate must hold no matter how
+// it is written.
 const WORST = 40 * 1024 * 1024 * 1024;   // WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
 const FRAC = 0.85;                        // DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
 const GIB = 1024 * 1024 * 1024;
@@ -166,39 +188,71 @@ test('over-provision guard constants match the scheduler source', () => {
   expect(SRC.includes('DISK_OVERCOMMIT_SAFE_FRAC = 0.85')).toBe(true);
 });
 
-dbTest('over-provision guard refuses a committed host, passes one with room, fails open on missing disk metric', async () => {
+dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case for an unsized template, and fails open', async () => {
   const pg = intPg(2);
-  const db = drizzle(pg);
-  const T = `_pt_sched_ovp_${process.pid}_${Math.floor(performance.now())}`;
-  const id = sql.identifier(T);
-  // fsTotal 6.8 TB (the prod host .121 disk). At 40 GiB worst-case per box and
-  // 0.85 headroom, the ceiling is floor(0.85 * 6800 / 40) ~= 144 committed boxes.
+  const sfx = `${process.pid}_${Math.floor(performance.now())}`;
+  const H = `_pt_ovp_hosts_${sfx}`, S = `_pt_ovp_sbx_${sfx}`, T = `_pt_ovp_tpl_${sfx}`;
+  // THE REAL PREDICATE, re-pointed at throwaway tables. No hand-copied formula.
+  const q = new PgDialect().sqlToQuery(diskOverProvisionGate());
+  const pred = q.sql
+    .replaceAll('"sandboxes"', `"${S}"`)
+    .replaceAll('"templates"', `"${T}"`)
+    .replaceAll('"hosts"', `"${H}"`);
+  // If the fragment ever names a table we did not re-point (a rename, a schema
+  // qualifier), this test would quietly run against the LIVE sandboxes/hosts rows
+  // and assert nonsense. Fail loudly instead.
+  for (const real of ['"sandboxes"', '"templates"', '"hosts"'])
+    expect(pred, `re-point missed ${real} — the test would read the LIVE table`).not.toContain(real);
+  // fsTotal 6.8 TB (the prod host .121 disk) → safe budget 0.85 × 6800 = 5780 GiB,
+  // minus the 40 GiB reserved for the box being placed = 5740 GiB for live boxes.
   const fsTotal = Math.round(6800 * GIB);
-  // Replica of diskOverProvisionGate: (live + 1) worst-case rootfs vs safe disk.
-  const guard = sql`
-    COALESCE(
-      ((live + 1) * ${WORST}::float) <= ${FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
-      true)`;
+  const withDisk = JSON.stringify({ diskUsage: { fsTotalBytes: fsTotal } });
+  const boxes = (host: string, n: number, tpl: string, diskGb: number, state = 'running') =>
+    `INSERT INTO "${S}" (id, host_id, template_id, disk_gb, state, deleted_at)
+     SELECT '${host}-' || g, '${host}', '${tpl}', ${diskGb}, '${state}', NULL
+       FROM generate_series(1, ${n}) g`;
   try {
-    await pg.unsafe(`CREATE TABLE ${T} (id text, live int, metadata jsonb)`);
-    const withDisk = JSON.stringify({ diskUsage: { fsTotalBytes: fsTotal } });
-    await db.execute(sql`INSERT INTO ${id} (id, live, metadata) VALUES
-      ('room',        10,  ${withDisk}::jsonb),
-      ('at_ceiling',  143, ${withDisk}::jsonb),
-      ('overcommit',  200, ${withDisk}::jsonb),
-      ('no_metric',   500, '{}'::jsonb)`);
-    // room:       11*40 GiB = 440 GiB  << 5780 GiB safe -> PASS
-    // at_ceiling: 144*40 GiB = 5760 GiB < 5780 GiB       -> PASS (just under)
-    // overcommit: 201*40 GiB = 8040 GiB > 5780 GiB       -> REFUSE
-    // no_metric:  huge count but NO fsTotalBytes         -> FAIL-OPEN (pass)
-    const got = (await db.execute(sql`SELECT id FROM ${id} WHERE ${guard} ORDER BY id`)) as any[];
-    const pass = got.map((x) => x.id).sort();
-    // The over-committed host is the ONLY one refused; the metadata-gap host is
-    // NOT refused (a missing metric must never exclude a host from the fleet).
-    expect(pass).toEqual(['at_ceiling', 'no_metric', 'room']);
-    expect(pass).not.toContain('overcommit');
+    await pg.unsafe(`CREATE TABLE "${H}" (id text primary key, metadata jsonb)`);
+    await pg.unsafe(`CREATE TABLE "${T}" (id text primary key, total_size_bytes bigint)`);
+    await pg.unsafe(`CREATE TABLE "${S}" (id text, host_id text, template_id text,
+                     disk_gb int, state text, deleted_at timestamptz)`);
+    // 'thin' = an 8 GiB template, 'fat' = FATTER than the 40 GiB worst case,
+    // 'unsized' = a legacy row with no manifest.
+    await pg.unsafe(`INSERT INTO "${T}" (id, total_size_bytes) VALUES
+      ('thin', ${8 * GIB}), ('fat', ${60 * GIB}), ('unsized', NULL)`);
+    await pg.unsafe(`INSERT INTO "${H}" (id, metadata) VALUES
+      ('empty', '${withDisk}'), ('thin_fleet', '${withDisk}'), ('fat_fleet', '${withDisk}'),
+      ('legacy', '${withDisk}'), ('big_disk', '${withDisk}'), ('stopped_only', '${withDisk}'),
+      ('no_metric', '{}')`);
+
+    // thin_fleet: 200 × GREATEST(8, 10) GiB = 2000 GiB  <= 5740 -> PASS.
+    //   The OLD count(*) form charged 201 × 40 = 8040 GiB and REFUSED this host.
+    //   This is the entire point of the change: real headroom, wrongly refused.
+    await pg.unsafe(boxes('thin_fleet', 200, 'thin', 10));
+    // fat_fleet: 100 × 60 GiB = 6000 GiB > 5740 -> REFUSE.
+    //   The OLD form charged 101 × 40 = 4040 GiB and PASSED it — straight to the
+    //   ENOSPC this guard exists to prevent. The new form must not regress that.
+    await pg.unsafe(boxes('fat_fleet', 100, 'fat', 10));
+    // legacy: 200 unsized templates -> 40 GiB each = 8000 GiB -> REFUSE.
+    //   Load-bearing: GREATEST IGNORES NULLs, so dropping the COALESCE would
+    //   charge only disk_gb (200 × 10 = 2000) and let this host through.
+    await pg.unsafe(boxes('legacy', 200, 'unsized', 10));
+    // big_disk: thin template but 200 GiB requested -> disk_gb arm wins,
+    // 40 × 200 = 8000 GiB -> REFUSE. Template-size-only accounting would charge
+    // 40 × 8 = 320 GiB and pass.
+    await pg.unsafe(boxes('big_disk', 40, 'thin', 200));
+    // stopped_only: 500 fat boxes that have released their rootfs -> project 0.
+    await pg.unsafe(boxes('stopped_only', 500, 'fat', 10, 'stopped'));
+    // no_metric: a genuinely over-committed fleet, but no fsTotalBytes -> FAIL-OPEN.
+    await pg.unsafe(boxes('no_metric', 500, 'fat', 10));
+
+    const got = await pg.unsafe(`SELECT id FROM "${H}" WHERE ${pred} ORDER BY id`, q.params as any[]);
+    // 'empty' also proves SUM-over-zero-rows projects 0, not NULL: a NULL would
+    // COALESCE the whole predicate to true and fail open on EVERY host.
+    expect(got.map((x: any) => x.id).sort())
+      .toEqual(['empty', 'no_metric', 'stopped_only', 'thin_fleet']);
   } finally {
-    await pg.unsafe(`DROP TABLE IF EXISTS ${T}`).catch(() => {});
+    for (const t of [S, T, H]) await pg.unsafe(`DROP TABLE IF EXISTS "${t}"`).catch(() => {});
     await pg.end();
   }
 });
@@ -206,9 +260,73 @@ dbTest('over-provision guard refuses a committed host, passes one with room, fai
 // The reserve is only as good as its config plumbing: no DB row must yield the
 // code default, and the registry bounds must keep an operator from setting a
 // value that would either disable the reserve silently or starve the fleet.
+//
+// The max was 1.0 while nothing measured real memory: the knob could only ever
+// RESERVE. It is now 1.5, so it can OVERCOMMIT — derived from residency measured
+// on prod 2026-08-13/14 (cold guests 16.7% resident, restored 100.1%, 40.2% of
+// boots restore) against the 90 refuse; see the config.ts block. The bound and
+// the measured gate are pinned together in hostHealthGate.test.ts.
 test('overcommit.ram_alloc_ratio defaults to the replica literal and stays bounded', () => {
   expect(cfgNumber(K.RAM_ALLOC_RATIO)).toBe(RAM_RATIO);   // defs-map fallback, no DB row
   const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;
   expect(def.source).toBe('default');
-  expect([def.min, def.max]).toEqual([0.5, 1.0]);         // 2.0 / 0 are rejected by isValid
+  expect([def.min, def.max]).toEqual([0.5, 1.5]);         // 1.6 / 0 are rejected by isValid
+});
+
+// ── secrets datapath floor ───────────────────────────────────────────────────
+//
+// The source guard above only proves the clause is PRESENT. This proves it
+// selects: a sandbox carrying a live org-secret binding must never be placed on
+// a host that cannot substitute the credential.
+//
+// That host is not otherwise distinguishable. It is ready, fresh, idle,
+// reachable, in-region and has capacity — every other gate admits it. It fails
+// on one thing: its agent predates the secrets datapath (or was rolled back, or
+// came up without anti-spoof enforcing), so it advertises secret_policy_v = 0.
+// Placed there, it would apply the derived transform rule verbatim and put the
+// literal `pt_secret_…` placeholder on the tenant's real outbound request.
+dbTest('a host that cannot carry secrets is excluded ONLY when the sandbox needs one', async () => {
+  await withTable(async (db, _pg, _T, id) => {
+    const common = "'ready','nl-ams','',240,0,386303,0,5935,0,0,0, now(), true, '{\"cpu_used_pct\":5}'::jsonb";
+    await db.execute(sql`INSERT INTO ${id} (${sql.raw(COLS)}, secret_policy_v) VALUES
+      ('capable',   ${sql.raw(common)}, 1),
+      ('incapable', ${sql.raw(common)}, 0)`);
+
+    // No binding on the sandbox → floor 0 → BOTH hosts stay placeable. The gate
+    // must not quietly shrink the pool for the sandboxes that carry no secret,
+    // which is nearly all of them.
+    const none = (await db.execute(placeable(id, ['nl-ams'], 0))) as any[];
+    expect(none.map((x) => x.id)).toEqual(['capable', 'incapable']);
+
+    // A live binding → floor 1 → only the capable host survives.
+    const needs = (await db.execute(placeable(id, ['nl-ams'], 1))) as any[];
+    expect(needs.map((x) => x.id)).toEqual(['capable']);
+  });
+});
+
+dbTest('a credential-bearing sandbox is placed NOWHERE rather than on an incapable host', async () => {
+  await withTable(async (db, _pg, _T, id) => {
+    // The whole fleet is un-upgraded. Refusing to place is the required outcome:
+    // booting it somewhere it cannot be armed is how the placeholder reaches the
+    // wire. "No capacity" is the correct, safe answer here.
+    const common = "'ready','nl-ams','',240,0,386303,0,5935,0,0,0, now(), true, '{\"cpu_used_pct\":5}'::jsonb";
+    await db.execute(sql`INSERT INTO ${id} (${sql.raw(COLS)}, secret_policy_v) VALUES
+      ('old_a', ${sql.raw(common)}, 0),
+      ('old_b', ${sql.raw(common)}, 0)`);
+
+    expect(((await db.execute(placeable(id, ['nl-ams'], 1))) as any[]).length).toBe(0);
+    // …and the same fleet still takes every ordinary sandbox.
+    expect(((await db.execute(placeable(id, ['nl-ams'], 0))) as any[]).length).toBe(2);
+  });
+});
+
+// The floor is enforced on the ALLOCATING statement too, not just the candidate
+// SELECT. A gate on the read alone loses the race it exists to prevent: two
+// concurrent placements can both read a capable host, and the UPDATE is what
+// actually commits a sandbox to it. scheduler.ts must carry the clause in every
+// place it names a host — the candidate CTE, the allocate UPDATE, scheduleOnHost
+// and reserveCapacity — so a rolled-back host cannot be claimed by any route.
+test('the secrets floor is on every host-selecting statement, not just the candidate read', () => {
+  const occurrences = SRC.match(/\$\{hosts\.secretPolicyV\}\s*>=\s*\$\{minSecretPolicyV\}/g) ?? [];
+  expect(occurrences.length).toBeGreaterThanOrEqual(4);
 });

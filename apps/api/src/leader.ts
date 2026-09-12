@@ -110,6 +110,16 @@ export function createLeader(scope: string): Leader {
   const tick = async () => {
     let won: boolean;
     try {
+      // A read-only backend is retried inside the db client itself
+      // (db/readOnlyRetry.ts), so this claim no longer wraps its own retry —
+      // stacking the two would give 4x4 attempts and stall the lease tick.
+      //
+      // Why it matters here specifically: on 2026-08-04 a PlanetScale pooler
+      // window pinned a fraction of backends read-only for ~15 minutes. Every
+      // claim that landed on one threw, the catch below kept the old role, and
+      // the lease drifted toward expiry while the DB was perfectly writable on
+      // the next connection. Losing the lease stops EVERY leader-only pass —
+      // auto-stop, backups, drain, rebalance.
       won = await claim();
     } catch (e: any) {
       // DB blip: keep the current role rather than flap. If we were leader, no

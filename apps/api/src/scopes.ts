@@ -4,36 +4,91 @@
 //
 // Scope grammar (stored as a jsonb string[] on api_keys.scopes):
 //   '*'              — full access to everything (the default; every legacy key)
-//   '<resource>'     — full read+write on one resource (alias of '<resource>:*')
-//   '<resource>:*'   — full read+write on one resource
+//   '<resource>'     — every action the resource declares (alias of '<resource>:*')
+//   '<resource>:*'   — every action the resource declares
 //   '<resource>:read'  — read-only  (GET/HEAD)
 //   '<resource>:write' — write (implies read)
+//   '<resource>:use'   — exercise the resource's value without reading or
+//                        editing it. Declared ONLY by `secrets`, and implied by
+//                        NOTHING except '*' and 'secrets:*' (see ACTION_SATISFIED_BY).
 //
 // A resource maps 1:1 to a top-level /v1 route group. Only these groups are
 // scope-gated; account-level routes (auth, billing, org, admin, audit) require
 // full access ('*'). Enforcement lives in server.ts via scopeAllows()/requiredScope().
 
-export type ScopeAction = 'read' | 'write';
+export type ScopeAction = 'read' | 'write' | 'use';
+
+// Which scope-action TOKENS satisfy a required action. This is the whole
+// implication lattice and the only place it exists.
+//
+//   read  ← read, write     (write ⊇ read — unchanged, every existing key relies on it)
+//   write ← write
+//   use   ← use             (write does NOT imply use)
+//
+// `secrets:write` must not confer `secrets:use`: write edits the secret's
+// metadata, use ships the plaintext onto an outbound request. They are
+// different capabilities held by different principals. Before this table the
+// check was `if (scopes.includes(`${resource}:write`)) return true` with no
+// reference to `action` at all — a comment saying "write implies read" over
+// code that implied everything, which would have handed `secrets:use` to every
+// write holder on day one.
+const ACTION_SATISFIED_BY: Record<ScopeAction, readonly ScopeAction[]> = {
+  read: ['read', 'write'],
+  write: ['write'],
+  use: ['use'],
+};
 
 // The scopeable resources — each is a mounted /v1/<resource> route group.
 // Keep in lockstep with server.ts route mounts. `label`/`blurb` feed the UI so
 // the create-key drawer never hardcodes copy that can drift from the backend.
+//
+// `actions` is the resource's grammar: a token naming an action the resource
+// does not declare is REJECTED at mint (`sandboxes:use` is not a thing) and can
+// never be satisfied at check time. `presetable: false` keeps a resource out of
+// the auto-derived one-click presets below — see SCOPE_PRESETS.
 export const SCOPE_RESOURCES = [
-  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.' },
-  { key: 'templates', label: 'Templates', blurb: 'Build and version images.' },
-  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.' },
-  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.' },
+  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.',  actions: ['read', 'write'],        presetable: true },
+  { key: 'templates', label: 'Templates', blurb: 'Build and version images.',    actions: ['read', 'write'],        presetable: true },
+  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.',   actions: ['read', 'write'],        presetable: true },
+  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'],        presetable: true },
+  // Organization secrets. `use` = bind a secret to a sandbox, i.e. authorize the
+  // egress proxy to write the plaintext onto that sandbox's outbound requests.
+  // It is deliberately NOT reachable from `secrets:write`, and deliberately not
+  // offered as a one-click preset: it is the only scope whose misuse discloses a
+  // credential, and the disclosure is not recoverable by revoking the key.
+  { key: 'secrets',   label: 'Secrets',   blurb: 'Org credentials the proxy injects.', actions: ['read', 'write', 'use'], presetable: false },
 ] as const;
 
 export type ResourceKey = (typeof SCOPE_RESOURCES)[number]['key'];
 const RESOURCE_KEYS = new Set<string>(SCOPE_RESOURCES.map((r) => r.key));
+const RESOURCE_ACTIONS = new Map<string, readonly string[]>(
+  SCOPE_RESOURCES.map((r) => [r.key, r.actions as readonly string[]]),
+);
+
+// Does this resource declare this action at all? Everything that could widen a
+// token — `<resource>:*`, the `sandbox:<id>` short-circuit, a future route
+// override — is filtered through this, so an action a resource never declared
+// cannot be reached by any partial grant, however it is spelled.
+function resourceDeclares(resource: string, action: ScopeAction): boolean {
+  return RESOURCE_ACTIONS.get(resource)?.includes(action) ?? false;
+}
 
 // Permission PRESETS the UI offers. `Full Access` and per-resource presets emit
 // a single-token scope set; `Restricted` is UI-only (the user assembles tokens).
+//
+// DELIBERATE: the per-resource and Read-only presets are derived from
+// SCOPE_RESOURCES, so a new resource joins them by merely existing. That is the
+// right default for CRUD resources and the wrong default for `secrets` — it
+// would mint a one-click `secrets:*` button (which carries `use`, i.e. credential
+// disclosure) and quietly widen every "Read-only" key to the secret inventory.
+// `presetable: false` opts a resource out of BOTH; secrets must be assembled
+// deliberately in the Custom matrix. Adding a resource is still a decision:
+// pick a value for `presetable` and this list follows it.
+const PRESETABLE = SCOPE_RESOURCES.filter((r) => r.presetable);
 export const SCOPE_PRESETS = [
   { key: 'full', label: 'Full access', scopes: ['*'], blurb: 'Read and write on everything.' },
-  { key: 'read', label: 'Read-only', scopes: SCOPE_RESOURCES.map((r) => `${r.key}:read`), blurb: 'Read every resource, change nothing.' },
-  ...SCOPE_RESOURCES.map((r) => ({
+  { key: 'read', label: 'Read-only', scopes: PRESETABLE.map((r) => `${r.key}:read`), blurb: 'Read every resource except secrets, change nothing.' },
+  ...PRESETABLE.map((r) => ({
     key: r.key, label: r.label, scopes: [`${r.key}:*`], blurb: `Read and write ${r.label.toLowerCase()} only.`,
   })),
 ] as const;
@@ -65,11 +120,22 @@ export function normalizeScopes(input: string[]): string[] {
     if (s === '*') return ['*'];
     // privileged host scopes are minted elsewhere (hosts.ts /register), never here
     if (s === 'host' || s === 'host:*') { out.add(s); continue; }
-    const [res, act] = s.split(':');
+    const parts = s.split(':');
+    // Refuse a third component rather than silently dropping it: 'secrets:use:x'
+    // must not quietly normalize to 'secrets:use'. Nothing legitimate has two
+    // colons — `sandbox:<id>` was already matched and returned above, and a
+    // sandbox id cannot contain ':'.
+    if (parts.length > 2) throw new Error(`invalid scope "${s}" — expected <resource> or <resource>:<action>`);
+    const [res, act] = parts;
     if (!RESOURCE_KEYS.has(res)) throw new Error(`unknown scope resource "${res}" (allowed: ${[...RESOURCE_KEYS].join(', ')})`);
     if (act === undefined || act === '*') { out.add(`${res}:*`); continue; }
-    if (act === 'read' || act === 'write') { out.add(`${res}:${act}`); continue; }
-    throw new Error(`invalid scope action "${act}" in "${s}" (allowed: read, write, *)`);
+    // Per-resource grammar, not a global one: `secrets:use` is valid and
+    // `sandboxes:use` is not. A key minted with an action its resource never
+    // declared would be a token that reads as a capability and grants nothing —
+    // or worse, one that a later resource silently starts honouring.
+    const allowed = RESOURCE_ACTIONS.get(res)!;
+    if (allowed.includes(act)) { out.add(`${res}:${act}`); continue; }
+    throw new Error(`invalid scope action "${act}" for resource "${res}" (allowed: ${allowed.join(', ')}, *)`);
   }
   if (out.size === 0) return ['*'];
   return [...out];
@@ -83,15 +149,60 @@ export function pathToResource(path: string): ResourceKey | null {
   return seg && RESOURCE_KEYS.has(seg) ? (seg as ResourceKey) : null;
 }
 
+// Is this path unsafe to GRADE — i.e. could this middleware and Hono's router
+// disagree about which route it names?
+//
+// They read different strings. The gate reads `new URL(c.req.url).pathname`
+// (raw, but with dot segments resolved by the WHATWG URL parser); Hono's router
+// reads its own `getPath`, which percent-DEcodes and does not resolve dot
+// segments. Reproduced against hono 4.12: `/v1/sandboxes/sbx_A/%73ecrets` is
+// routed to the `/secrets` handler while the gate's regex sees `%73ecrets`,
+// misses, and grades the request as plain `sandboxes:write`. One percent-escape
+// turns every per-route override — `/terminal`, and now every `secrets:*`
+// override — into a suggestion.
+//
+// DECISION: reject outright rather than decode-then-match. Decoding makes this
+// gate's correctness depend on reproducing another component's decoder exactly,
+// forever: `%2F` is not decoded by Hono but IS a separator to some proxies,
+// double-encoding (`%2573`) survives one pass, and the WHATWG parser re-encodes
+// characters Hono would leave alone. Refusing `%` needs no such claim — with no
+// `%` and no dot segment in the raw path, the gate's string and the router's
+// string are identical by construction, which is the property we actually need.
+// Mirrors hostConfinement.ts's `suspicious()`, which refuses `%` for exactly
+// this reason. Nothing legitimate is lost: every /v1 path segment is an opaque
+// id (`sbx_`/`tpl_`/`vol_` + ULID) or a fixed literal, and user-controlled text
+// (file paths, names, globs) travels in the query string or the body.
+export function suspiciousScopePath(path: string): boolean {
+  return path.includes('%') || path.split('/').some((s) => s === '.' || s === '..');
+}
+
 // The scope a request requires: read for GET/HEAD, write for anything mutating.
 // Per-route overrides handle non-CRUD verbs whose HTTP method understates the
 // capability. The terminal WS upgrade is a GET but grants an interactive PTY
 // shell — a write-class capability — so it must require write. This keeps the
 // two enforcement points consistent: this table AND the WS upgrade guard in
 // server.ts (which short-circuits before this middleware ever runs).
+//
+// Every override here is only as strong as the caller refusing a path the
+// router would read differently — see suspiciousScopePath above.
+//
+// This table answers with ONE action, so a route that needs two (per the design:
+// editing a secret's `allow[]`/`headers[]` is disclosure, and requires
+// `secrets:use` IN ADDITION to `secrets:write`) cannot be expressed here. The
+// second check belongs in the handler, which is also the only place that can see
+// which fields the body touches — call scopeAllows(scopes, 'secrets', 'use')
+// there. Do not try to encode it as a path override.
 export function requiredScope(method: string, path: string): { resource: ResourceKey | null; action: ScopeAction } {
   const resource = pathToResource(path);
   if (resource === 'sandboxes' && /\/terminal$/.test(path)) return { resource, action: 'write' };
+  // Binding a secret to a sandbox arms the egress proxy to write the plaintext
+  // onto that sandbox's requests. It is a POST/DELETE, so the generic rule below
+  // would grade it `secrets:write` — the exact conflation this scope exists to
+  // prevent. Listing bindings (GET) stays a read.
+  if (resource === 'secrets' && /^\/v1\/secrets\/bindings(?:\/|$)/.test(path)
+      && (method === 'POST' || method === 'DELETE')) {
+    return { resource, action: 'use' };
+  }
   const action: ScopeAction = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
   return { resource, action };
 }
@@ -107,26 +218,34 @@ export function terminalScopeAllowed(auth: { role?: string | null; scopes?: stri
   // Host credentials never get a shell, regardless of scopes. Checked FIRST
   // because the "unscoped ⇒ full access" branch below is a falsy-bypass: it
   // would hand a PTY to any credential whose scopes happen to be absent.
-  if (auth.role === 'host') return false;
+  if (auth.role === 'host' || auth.role === 'cache') return false;
   if (auth.role === 'admin') return true;
   if (!Array.isArray(auth.scopes)) return true;              // unscoped = full access
   return scopeAllows(auth.scopes, 'sandboxes', 'write');     // handles '*' and write⊇read
 }
 
-// Does this scope set permit <resource>:<action>? '*' allows all; a write scope
-// implies read. `resource === null` (account-level route) requires '*'.
+// Does this scope set permit <resource>:<action>? '*' allows all; the rest of
+// the lattice is ACTION_SATISFIED_BY. `resource === null` (account-level route)
+// requires '*'.
 export function scopeAllows(scopes: string[], resource: ResourceKey | null, action: ScopeAction): boolean {
   if (scopes.includes('*')) return true;
   if (!resource) return false;
+  // Fail closed on an action this resource never declared. Placed above every
+  // widening branch below, so `sandboxes:use` cannot be answered `true` by the
+  // `sandbox:<id>` short-circuit or by `sandboxes:*`. ('*' stays total on
+  // purpose: it is defined as full access to everything.)
+  if (!resourceDeclares(resource, action)) return false;
   // A `sandbox:<id>` key passes the sandboxes ROUTE gate, and is then confined
   // to its own sandbox + children by the object-level check in server.ts. Two
   // gates on purpose: this one is path-shaped and knows nothing about rows, so
   // it must never be the only thing standing between a scoped key and another
-  // tenant's box. It grants NOTHING outside `sandboxes` — templates, volumes
-  // and apps still require their own tokens.
+  // tenant's box. It grants NOTHING outside `sandboxes` — templates, volumes,
+  // apps and secrets still require their own tokens. In particular the agent
+  // credential injected INTO a sandbox never gains `secrets:use` from being a
+  // sandbox key, which is what keeps a box from arming itself.
   if (resource === 'sandboxes' && scopes.some((s) => s.startsWith('sandbox:'))) return true;
+  // '<resource>' / '<resource>:*' grant every action the resource declares —
+  // including `use`. That is why they are not offered as a preset for secrets.
   if (scopes.includes(resource) || scopes.includes(`${resource}:*`)) return true;
-  if (scopes.includes(`${resource}:write`)) return true;     // write implies read
-  if (action === 'read' && scopes.includes(`${resource}:read`)) return true;
-  return false;
+  return ACTION_SATISFIED_BY[action].some((granted) => scopes.includes(`${resource}:${granted}`));
 }

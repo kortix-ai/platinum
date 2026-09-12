@@ -35,7 +35,8 @@
     "dev": "bun src/main.ts",
     "build": "tsup",
     "build:bin": "bun build --compile --target=bun-linux-x64 src/main.ts --outfile=dist/pt-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/main.ts --outfile=dist/pt-darwin-arm64",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

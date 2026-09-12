@@ -88,10 +88,27 @@ export async function waitForCommand(
   cmdId: string,
   timeoutMs: number,
   pollMs: number = 50,
+  // The handle to poll ON. Defaults to the shared pool, which is right for
+  // every caller that waits with no transaction open.
+  //
+  // A caller that IS inside a transaction MUST pass its own `tx`, and the
+  // reason is a deadlock rather than a style preference: the transaction has
+  // one connection checked out for its whole life, and polling the pool here
+  // asks for a SECOND one while the first is still held. Once as many of those
+  // waits are in flight as the pool has connections, every connection is owned
+  // by a transaction that cannot finish without acquiring another — a circular
+  // wait that no statement_timeout can break, because between polls no
+  // statement is running. It takes out every handler on that pool, not just
+  // the one that started it.
+  //
+  // Polling on the caller's own connection is sound under READ COMMITTED (the
+  // default here): each statement takes a fresh snapshot, so the host's commit
+  // on host_commands is visible from inside the open transaction.
+  handle: { select: typeof db.select } = db,
 ): Promise<typeof hostCommands.$inferSelect | null> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+    const [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
     if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
     await Bun.sleep(pollMs);
   }

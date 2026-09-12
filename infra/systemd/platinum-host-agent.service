@@ -11,6 +11,28 @@ Type=simple
 # KillMode=process so a host-agent restart doesn't take down the cloud-hypervisor
 # child processes (each sandbox VM). recoverRunningVMs() on startup rediscovers
 # any CH that survived.
+#
+# DO NOT "fix" the 2026-08-13 ams-3 orphan by setting KillMode=control-group.
+# That roll left pid 1854753 (host-agent) and pid 1853772 (cp) alive after the
+# unit stopped, and the surviving agent held the singleton flock for 10m22s.
+# Two measurements say control-group is the wrong lever:
+#
+#   1. It would not have helped. The survivor was the MAIN pid, which
+#      KillMode=process already signals — journal shows systemd SIGKILLing
+#      1854753 twice (19:23:35, 19:26:35) and then "Processes still around after
+#      final SIGKILL". The process was in an uninterruptible ioctl(FICLONERANGE);
+#      D state ignores SIGKILL no matter which processes systemd aims it at.
+#      The fix is the drain in infra/deploy-hosts.sh: do not start the stop.
+#   2. It is conditionally lethal. On all three prod hosts today every CH lives
+#      in /pt.slice/pt-vms.slice/pt-vm-<id>.scope and this unit's cgroup holds
+#      exactly one pid (measured 2026-08-13 via /proc/<pid>/cgroup on ams-1/2/3),
+#      so control-group would spare them. But launchCH falls back to a bare
+#      exec.Command when systemd-run is missing or pt-vms.slice is not loaded
+#      (cgroup.go), and then CH inherits THIS cgroup — the agent even logs
+#      "CH inherits system.slice/platinum-host-agent.service". On such a host
+#      control-group turns every agent restart into a customer-VM kill, and the
+#      hosts it would happen on are precisely the degraded ones nobody is
+#      watching.
 KillMode=process
 
 # Per-host env. Written by /install.sh from the bootstrap token, layout:
@@ -25,6 +47,19 @@ KillMode=process
 #   PT_S3_SECRET_KEY=…
 #   PT_S3_REGION=fr-par
 #   PT_S3_PREFIX=prod
+#   PT_VOLUME_S3_ENDPOINT=…                  (optional, Shared Volumes only)
+#   PT_VOLUME_S3_REGION=…
+#   PT_VOLUME_S3_BUCKET=…
+#   PT_VOLUME_S3_PREFIX=…                    (must not overlap CAS prefix)
+#   PT_VOLUME_S3_ACCESS_KEY=…
+#   PT_VOLUME_S3_SECRET_KEY=…
+#   PT_L2_ISOLATION=enforce                  (audit|enforce, default audit)
+#     Layer-2 anti-spoof on the sandbox bridge. In `audit` it reports and does
+#     not drop, so a guest can forge another guest's source address. The egress
+#     proxy identifies tenants BY SOURCE ADDRESS and by nothing else, so a host
+#     left in `audit` will not arm org secrets at all — every request needing a
+#     credential is refused rather than risk writing one onto a forged request.
+#     Set `enforce` on any host that should carry secrets.
 #   PT_VSOCK_RPC_LISTEN=:18048               (optional, split-box deploy only)
 #   PT_VSOCK_RPC_TLS_CERT=/etc/platinum/host-vsock.crt
 #   PT_VSOCK_RPC_TLS_KEY=/etc/platinum/host-vsock.key
@@ -34,6 +69,28 @@ KillMode=process
 # (the second one wins if both exist).
 EnvironmentFile=-/etc/platinum/host.env
 EnvironmentFile=-/etc/platinum/host.env
+EnvironmentFile=-/etc/platinum/juicefs.env
+
+# ── Plaintext-never-hits-disk ───────────────────────────────────────────────
+# The egress proxy holds decrypted secret values in process memory in order to
+# write them onto the wire. Two kernel paths would otherwise spill that memory
+# to persistent storage, where it outlives the process and lands in backups:
+#
+#   LimitCORE=0     — a crash (or an operator's `kill -ABRT`) writes a core dump
+#                     containing every live secret. RLIMIT_CORE=0 makes the
+#                     kernel skip the dump entirely.
+#   MemorySwapMax=0 — anonymous pages holding plaintext must never be written to
+#                     swap. Requires cgroup v2 (Ubuntu 22.04+ default).
+#
+# Scope note: cloud-hypervisor and virtiofsd are spawned as transient scopes
+# under pt-vms.slice (cmd/host-agent/cgroup.go), so neither limit reaches guest
+# RAM on a correctly provisioned host. On a host where pt-vms.slice is absent
+# the isolation self-disables and CH inherits this cgroup, so guest memory would
+# stop swapping too — such hosts are already cordoned out of new placement by
+# cgroupIsolationCordon (apps/api/src/api/cgroupIsolation.ts), which bounds the
+# blast radius to already-degraded hardware.
+LimitCORE=0
+MemorySwapMax=0
 
 ExecStart=/usr/local/bin/host-agent
 Restart=always

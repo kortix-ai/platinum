@@ -1,0 +1,1 @@
+ALTER TABLE "hosts" ADD COLUMN "cas_trash_v" integer DEFAULT 0 NOT NULL;

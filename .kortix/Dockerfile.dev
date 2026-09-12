@@ -1,0 +1,65 @@
+# Platinum dev sandbox — pre-bakes the toolchain for the Platinum repo.
+# Debian base (the Kortix runtime layer, auto-appended below this file, needs apt).
+# Do NOT set ENTRYPOINT / EXPOSE here — the runtime layer owns those.
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV COREPACK_INTEGRITY_KEYS=0
+
+# Build/runtime system deps for Go + TS + Rust + native addons
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl git build-essential python3 pkg-config xz-utils unzip \
+        # Go toolchain for host agent compilation
+        golang-go \
+        # rust toolchain for potential future needs
+        # (add rustc/cargo when needed)
+    && rm -rf /var/lib/apt/lists/*
+
+# GitHub CLI (pinned, arch-aware)
+ARG GH_VERSION=2.96.0
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+        amd64) gharch=amd64 ;; \
+        arm64) gharch=arm64 ;; \
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gharch}.tar.gz" -o /tmp/gh.tar.gz; \
+    tar -xzf /tmp/gh.tar.gz -C /tmp; \
+    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${gharch}/bin/gh" /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${gharch}"; \
+    gh --version
+
+# Node 22 + Bun + pnpm
+ARG NODE_VERSION=22.11.0
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+        amd64) nodearch=x64 ;; \
+        arm64) nodearch=arm64 ;; \
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${nodearch}.tar.xz" -o /tmp/node.tar.xz; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
+    rm /tmp/node.tar.xz; \
+    npm install -g --no-audit --no-fund pnpm@8.11.0; \
+    rm -f /usr/local/bin/pnpm; \
+    printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/node /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs "$@"' > /usr/local/bin/pnpm; \
+    chmod 0755 /usr/local/bin/pnpm; \
+    node --version; npm --version; pnpm --version
+
+# Bun (the Platinum control plane runs on Bun)
+RUN curl -fsSL https://bun.sh/install | bash; \
+    ln -sf /root/.bun/bin/bun /usr/local/bin/bun; \
+    bun --version
+
+# Shared pnpm content-addressable store
+ENV PNPM_STORE_DIR=/opt/pnpm-store
+RUN printf 'store-dir=/opt/pnpm-store\n' > /usr/local/etc/npmrc \
+    && mkdir -p /opt/pnpm-store
+
+# Dotenv Armor
+RUN curl -sfS https://dotenvx.sh/armor | sh && dotenvx-armor --version
+
+WORKDIR /workspace
