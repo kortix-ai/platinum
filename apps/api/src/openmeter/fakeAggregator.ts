@@ -58,6 +58,19 @@ export type FakeAggregatorOptions = {
   /** Default delay for a `{ kind: 'timeout' }` script entry that does not name
    *  its own delayMs. */
   defaultTimeoutDelayMs?: number;
+  /** Refuse any request carrying more than this many events with 413.
+   *
+   * A REAL size limit rather than a one-shot script entry, because the failure
+   * that matters is the persistent one: a 413 that recurs for the same bytes
+   * is what turns "release the batch and re-claim it" into an unchanged loop,
+   * and a queued script entry is consumed after one request so it can never
+   * reproduce that. With this set, a batch is refused until the exporter has
+   * split it small enough -- which is the whole behaviour under test. */
+  maxEvents?: number;
+  /** Refuse any request whose body exceeds this many bytes with 413. Models a
+   *  single oversized event: no amount of splitting makes it acceptable, so it
+   *  must end up quarantined alone while its siblings deliver. */
+  maxBytes?: number;
 };
 
 export interface FakeAggregator {
@@ -123,6 +136,8 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 export async function startFakeAggregator(opts: FakeAggregatorOptions = {}): Promise<FakeAggregator> {
   const validate = opts.validate ?? true;
   const defaultTimeoutDelayMs = opts.defaultTimeoutDelayMs ?? DEFAULT_TIMEOUT_DELAY_MS;
+  const maxEvents = opts.maxEvents ?? Infinity;
+  const maxBytes = opts.maxBytes ?? Infinity;
 
   const queue: ScriptedResponse[] = [];
   const requestLog: ReceivedRequest[] = [];
@@ -213,6 +228,17 @@ export async function startFakeAggregator(opts: FakeAggregatorOptions = {}): Pro
     if (script) { await respondScripted(req, res, script, events); return; }
 
     if (malformed) { writeStatus(res, 400, 'invalid json'); return; }
+    // Size limits are checked BEFORE validation, matching a real peer: a body
+    // that is refused for its size is never parsed far enough to be judged on
+    // its content.
+    if (events.length > maxEvents) {
+      writeStatus(res, 413, `payload too large: ${events.length} events exceeds ${maxEvents}`);
+      return;
+    }
+    if (Buffer.byteLength(body, 'utf8') > maxBytes) {
+      writeStatus(res, 413, `payload too large: ${Buffer.byteLength(body, 'utf8')} bytes exceeds ${maxBytes}`);
+      return;
+    }
     if (validate) {
       const bad = events.map(eventError).find((e) => e !== null);
       if (bad) { writeStatus(res, 400, `invalid event: ${bad}`); return; }

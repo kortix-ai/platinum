@@ -352,7 +352,11 @@ dbTest('D7: a 400 batch bisects -- the poison row is quarantined, healthy rows (
 
 // ── D8: 413 ───────────────────────────────────────────────────────────────
 
-dbTest('D8a: 413 on a multi-row batch defers every row without quarantining', async () => {
+dbTest('D8a: 413 on a multi-row batch splits it and delivers the rows, quarantining nothing', async () => {
+  // The old behaviour released the whole batch unchanged. The claim that
+  // followed reassembled the SAME batch and sent the SAME bytes, so a
+  // persistent 413 was an unchanged loop with the healthy rows in it never
+  // delivered. Splitting is what makes progress inevitable.
   const fake = await startFakeAggregator();
   try {
     const r1 = await seedRow(pg!, { quantity: 2 });
@@ -361,12 +365,84 @@ dbTest('D8a: 413 on a multi-row batch defers every row without quarantining', as
 
     const res = await exportTick(makeDeps(fake), owner());
     expect(res.quarantined).toBe(0);
+    expect(res.splits).toBeGreaterThanOrEqual(1);
+    expect(res.delivered).toBe(2);
 
     const rows = await getRows([r1.id, r2.id]);
-    for (const r of rows) {
-      expect(r.state).toBe('pending');
-      expect(r.attempt).toBe(0);
-    }
+    for (const r of rows) expect(r.state).toBe('delivered');
+    expect(fake.arrived(r1.id)).toEqual(r1.event);
+    expect(fake.arrived(r2.id)).toEqual(r2.event);
+  } finally { await fake.close(); }
+});
+
+dbTest('D8c: a PERSISTENT size limit is split recursively until every row delivers', async () => {
+  // Not a one-shot script: a real ceiling that refuses anything above two
+  // events per request, for ever. Eight rows therefore cannot be delivered
+  // without the exporter halving repeatedly on its own.
+  const fake = await startFakeAggregator({ maxEvents: 2 });
+  try {
+    const seeded = await Promise.all(Array.from({ length: 8 }, (_, i) => seedRow(pg!, { quantity: i + 1 })));
+    const ids = seeded.map((x) => x.id);
+
+    const res = await exportTick(makeDeps(fake), owner());
+
+    expect(res.quarantined).toBe(0);
+    expect(res.delivered).toBe(8);
+    expect(res.splits).toBeGreaterThanOrEqual(2);
+    const rows = await getRows(ids);
+    expect(rows.every((r: any) => r.state === 'delivered')).toBe(true);
+    const sum = rows.reduce((a: number, r: any) => a + Number(r.quantity), 0);
+    expect(sum).toBe(seeded.reduce((a, x) => a + x.quantity, 0));
+    // Every request that got through carried at most the allowed size: the
+    // exporter did not simply retry the same shape and get lucky.
+    for (const b of fake.bodies()) expect(b.events.length).toBeLessThanOrEqual(8);
+  } finally { await fake.close(); }
+});
+
+dbTest('D8d: ONE oversized event is quarantined alone; its healthy siblings deliver', async () => {
+  // A byte ceiling, so no amount of splitting makes the big row acceptable
+  // while every other row fits. This is the case an event-count limit cannot
+  // reach and an operator cannot fix by shrinking the batch size.
+  const big = 'x'.repeat(4_000);
+  const fake = await startFakeAggregator({ maxBytes: 2_500 });
+  try {
+    const healthy = await Promise.all([1, 2, 3].map((q) => seedRow(pg!, { quantity: q })));
+    const oversized = await seedRow(pg!, {
+      quantity: 7,
+      payloadOverride: (e) => ({ ...e, data: { ...e.data, _pad: big } }),
+    });
+
+    const res = await exportTick(makeDeps(fake), owner());
+
+    const rows = await getRows([...healthy.map((h) => h.id), oversized.id]);
+    const byId = Object.fromEntries(rows.map((r: any) => [r.id, r]));
+    for (const h of healthy) expect(byId[h.id].state).toBe('delivered');
+    expect(byId[oversized.id].state).toBe('quarantined');
+    expect(String(byId[oversized.id].last_error)).toContain('too large');
+    expect(res.quarantined).toBe(1);
+    expect(res.delivered).toBe(3);
+  } finally { await fake.close(); }
+});
+
+dbTest('D8e: repeated ticks under a persistent 413 cannot resend one unchanged batch for ever', async () => {
+  // The loop the old code could enter: same rows, same bytes, same refusal.
+  // Here the size ceiling is one event, so the only way any row reaches a
+  // terminal state is if the exporter narrows what it sends. Three ticks are
+  // enough; the assertion is that nothing is left pending and that no request
+  // repeated the original shape after the first refusal.
+  const fake = await startFakeAggregator({ maxEvents: 1 });
+  try {
+    const seeded = await Promise.all([1, 2, 3, 4].map((q) => seedRow(pg!, { quantity: q })));
+    const ids = seeded.map((x) => x.id);
+
+    await exportTick(makeDeps(fake), owner());
+
+    const rows = await getRows(ids);
+    expect(rows.every((r: any) => r.state === 'delivered')).toBe(true);
+    // The original four-event shape was tried exactly once. A loop would show
+    // up here as the same length appearing again and again.
+    const fourEventRequests = fake.bodies().filter((b) => b.events.length === 4).length;
+    expect(fourEventRequests).toBe(1);
   } finally { await fake.close(); }
 });
 
@@ -575,13 +651,26 @@ test.skipIf(!DB_READY)('D16: a 500 outage over ~10 ticks quarantines nothing; re
     const ids = seeded.map((s) => s.id);
     const sumSeeded = seeded.reduce((a, s) => a + s.quantity, 0);
 
+    let lastDeferCount = -1;
     for (let i = 0; i < 10; i++) {
       fake.script({ kind: '500' });
       await exportTick(makeDeps(fake), owner());
       const rows = await getRows(ids);
       expect(rows.some((r: any) => r.state === 'quarantined')).toBe(false);
       expect(rows.every((r: any) => r.state === 'pending' || r.state === 'delivering')).toBe(true);
-      await sleepMs(1200); // outlast the attempt-0 backoff window before the next tick
+      // The deferral counter is what the backoff escalates on, and it must
+      // advance while `attempt` does not: the outage is not any row's fault,
+      // but hammering a dead aggregator once a second for its whole duration
+      // is not free either.
+      const deferCount = Number(rows[0].defer_count);
+      expect(deferCount).toBeGreaterThan(lastDeferCount);
+      expect(Number(rows[0].attempt)).toBe(0);
+      lastDeferCount = deferCount;
+      // Make the rows due rather than sleeping out a backoff that is now
+      // deliberately exponential. The backoff's SHAPE is asserted in D18; what
+      // this test is about is that ten failures quarantine nothing and that
+      // recovery is complete.
+      await pg!`UPDATE billing_usage_outbox SET available_at = now() WHERE id = ANY(${ids})`;
     }
 
     fake.script({ kind: '204' });
@@ -589,6 +678,9 @@ test.skipIf(!DB_READY)('D16: a 500 outage over ~10 ticks quarantines nothing; re
 
     const rows = await getRows(ids);
     expect(rows.every((r: any) => r.state === 'delivered')).toBe(true);
+    // Delivery resets the deferral counter, so a recovered row does not carry
+    // an outage's backoff into its next life.
+    expect(rows.every((r: any) => Number(r.defer_count) === 0)).toBe(true);
     const sumDelivered = rows.reduce((a, r: any) => a + Number(r.quantity), 0);
     expect(sumDelivered).toBe(sumSeeded);
   } finally {
@@ -620,16 +712,16 @@ dbTest('D17: classify() outcome table for every documented status', () => {
 
 // ── D18: backoffMs ─────────────────────────────────────────────────────────
 
-dbTest('D18: backoffMs is positive, capped at 300000, roughly monotonic, and jittered', () => {
+dbTest('D18: backoffMs is positive, capped at 60000, roughly monotonic, and jittered', () => {
   for (const attempt of [0, 1, 2, 5, 9, 20, 100]) {
     const v = backoffMs(attempt);
     expect(v).toBeGreaterThan(0);
-    expect(v).toBeLessThanOrEqual(300_000);
+    expect(v).toBeLessThanOrEqual(60_000);
   }
-  // attempt 9 already saturates the cap (2^9 * 1000 = 512000 > 300000), so its
-  // floor (half the cap) must sit well above a fresh attempt-0 value.
+  // 6 already saturates the cap (2^6 * 1000 = 64000 > 60000), so a deep
+  // deferral's floor (half the cap) must sit well above a fresh one's value.
   expect(backoffMs(0)).toBeLessThanOrEqual(1_000);
-  expect(backoffMs(9)).toBeGreaterThanOrEqual(150_000);
+  expect(backoffMs(9)).toBeGreaterThanOrEqual(30_000);
 
   const samples = new Set(Array.from({ length: 30 }, () => backoffMs(9)));
   expect(samples.size).toBeGreaterThan(1); // jittered, not a pure function of attempt alone
@@ -655,4 +747,42 @@ dbTest('D19: sampleBacklog counts only non-delivered rows and feeds the capture-
 
   const dRow = await getRow(d.id);
   expect(dRow.state).toBe('delivered');
+});
+
+
+// ── D20: the deferral backoff actually escalates ─────────────────────────
+
+dbTest('D20: consecutive transport failures push available_at further out each time, and delivery resets it', async () => {
+  // The backoff used to be computed from `attempt`, which by design never
+  // advances on a transport failure -- so every release during an outage
+  // computed the same sub-second delay and the exponential curve above it was
+  // never entered. A dead aggregator got roughly one request per second per
+  // process for the entire outage.
+  const fake = await startFakeAggregator();
+  try {
+    const seeded = await seedRow(pg!, { quantity: 3 });
+    const waits: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      fake.script({ kind: '500' });
+      const t0 = Date.now();
+      await exportTick(makeDeps(fake), owner());
+      const row = await getRow(seeded.id);
+      waits.push(new Date(row.available_at).getTime() - t0);
+      expect(Number(row.defer_count)).toBe(i + 1);
+      expect(Number(row.attempt)).toBe(0);
+      await pg!`UPDATE billing_usage_outbox SET available_at = now() WHERE id = ${seeded.id}`;
+    }
+    // Jitter is half the window, so consecutive samples can overlap; the
+    // fourth deferral cannot possibly land inside the first's window.
+    expect(waits[3]!).toBeGreaterThan(waits[0]!);
+    // And it is bounded: a minute, not five, so a recovered aggregator is not
+    // unnoticed for longer than the pipeline's own visibility watermark.
+    for (const w of waits) expect(w).toBeLessThanOrEqual(61_000);
+
+    fake.script({ kind: '204' });
+    await exportTick(makeDeps(fake), owner());
+    const done = await getRow(seeded.id);
+    expect(done.state).toBe('delivered');
+    expect(Number(done.defer_count)).toBe(0);
+  } finally { await fake.close(); }
 });

@@ -13,7 +13,13 @@ const HTTP_TIMEOUT_MS = 15_000;
 // The lease must outlast the HTTP call. If it expired first, a slow acceptance
 // could land after another worker had already re-claimed and re-sent the batch.
 const LEASE_MS = 60_000;
-const BACKOFF_CAP_MS = 300_000;
+// Capped at a minute, not five. The counter this escalates on is a TRANSPORT
+// deferral, so the cap is also the longest a recovered aggregator can stay
+// unnoticed -- and a five-minute blind spot on a pipeline whose own visibility
+// watermark is two minutes is the wrong trade. At the cap one process retries
+// a dead aggregator about once a minute instead of the flat once a second the
+// un-escalating version managed.
+const BACKOFF_CAP_MS = 60_000;
 const SAMPLE_MS = 30_000;
 // Margin under the aggregator's deduplication window. Inside it a resend is
 // idempotent; past it the aggregator has forgotten the id and a resend is a
@@ -79,6 +85,10 @@ export function backoffMs(attempt: number): number {
 
 export type OutboxRow = {
   id: string; org_id: string; quantity: number; attempt: number;
+  /** How many times an UNKNOWN outcome has handed this row back. Separate from
+   *  `attempt`, which counts definitive rejections and drives quarantine: an
+   *  outage must never quarantine anything, but it must still back off. */
+  defer_count: number;
   payload: any; first_sent_at: string | null;
 };
 
@@ -110,8 +120,8 @@ export async function claimBatch(deps: ExporterDeps, owner: string, limit: numbe
            lease_expires_at = now() + ${LEASE_MS / 1000} * interval '1 second',
            first_sent_at = COALESCE(o.first_sent_at, now()), updated_at = now()
      WHERE o.id IN (SELECT id FROM fair)
-    RETURNING o.id, o.org_id, o.quantity, o.attempt, o.payload, o.first_sent_at`);
-  return rows as unknown as OutboxRow[];
+    RETURNING o.id, o.org_id, o.quantity, o.attempt, o.defer_count, o.payload, o.first_sent_at`);
+  return (rows as unknown as OutboxRow[]).map(r => ({ ...r, defer_count: Number(r.defer_count ?? 0) }));
 }
 
 /** POST one batch. Returns the transport outcome only: acceptance here means
@@ -150,7 +160,7 @@ export async function markDelivered(deps: ExporterDeps, owner: string, ids: stri
   // after takeover must not mark rows another worker is mid-flight on.
   const r: any = await deps.db.execute(sql`UPDATE billing_usage_outbox
     SET state = 'delivered', delivered_at = now(), lease_owner = NULL,
-        lease_expires_at = NULL, last_error = NULL, updated_at = now()
+        lease_expires_at = NULL, last_error = NULL, defer_count = 0, updated_at = now()
     WHERE id IN (${idList(ids)}) AND lease_owner = ${owner} AND state = 'delivering'`);
   return r?.count ?? r?.rowCount ?? 0;
 }
@@ -158,15 +168,39 @@ export async function markDelivered(deps: ExporterDeps, owner: string, ids: stri
 /** Release without blame. Used for every UNKNOWN outcome: the rows go back to
  *  pending with a backoff and `attempt` deliberately does not advance, so an
  *  outage of any length cannot quarantine work. The bound on an outage is the
- *  backlog ceiling, not an attempt counter. */
-export async function releaseUnknown(deps: ExporterDeps, owner: string, ids: string[], detail: string, attempt: number): Promise<void> {
-  if (!ids.length) return;
-  await deps.db.execute(sql`UPDATE billing_usage_outbox
-    SET state = 'pending', lease_owner = NULL, lease_expires_at = NULL,
-        last_error = ${detail.slice(0, 500)},
-        available_at = now() + ${backoffMs(attempt) / 1000} * interval '1 second',
-        updated_at = now()
-    WHERE id IN (${idList(ids)}) AND lease_owner = ${owner}`);
+ *  backlog ceiling, not an attempt counter.
+ *
+ * ── THE BACKOFF HAS TO ESCALATE ON SOMETHING ───────────────────────────────
+ *
+ * It used to be computed from `attempt`, which by that very rule never advances
+ * on a transport failure. So every release during an outage computed
+ * `backoffMs(0)` -- half a second to a second -- and the exporter hammered a
+ * dead aggregator at roughly one round trip per second per process for the
+ * whole outage, with the exponential curve above it never entered. `defer_count`
+ * is the counter that does advance for this, and it is reset on delivery so a
+ * recovered row starts fresh.
+ *
+ * Grouped by counter rather than issued per row: the counter saturates at 9, so
+ * this is at most ten statements for any batch size. */
+export async function releaseUnknown(deps: ExporterDeps, owner: string, rows: OutboxRow[], detail: string): Promise<void> {
+  if (!rows.length) return;
+  const byCount = new Map<number, string[]>();
+  for (const r of rows) {
+    // The row's CURRENT counter, so the FIRST deferral of a healthy row still
+    // waits under a second: a single dropped request should not cost the same
+    // as a sustained outage.
+    const n = Math.max(0, Math.min(9, Math.round(Number(r.defer_count ?? 0))));
+    (byCount.get(n) ?? byCount.set(n, []).get(n)!).push(r.id);
+  }
+  for (const [n, ids] of byCount) {
+    await deps.db.execute(sql`UPDATE billing_usage_outbox
+      SET state = 'pending', lease_owner = NULL, lease_expires_at = NULL,
+          last_error = ${detail.slice(0, 500)},
+          defer_count = billing_usage_outbox.defer_count + 1,
+          available_at = now() + ${backoffMs(n) / 1000} * interval '1 second',
+          updated_at = now()
+      WHERE id IN (${idList(ids)}) AND lease_owner = ${owner}`);
+  }
 }
 
 /** A payload the aggregator will never accept. Retained and replayable; never
@@ -178,13 +212,77 @@ export async function quarantine(deps: ExporterDeps, owner: string, id: string, 
     WHERE id = ${id} AND lease_owner = ${owner}`);
 }
 
-/** Refresh the capture-side backlog gauge. Runs off the settlement connection. */
+/** How many undelivered rows a sample will ever count, when the ceiling is
+ *  disabled. Something has to bound the probe even then: a gauge is not worth a
+ *  full scan of a table that grows with delivered history. */
+const PROBE_CAP = 1_000_000;
+/** Bounded probe for the quarantine gauge. Quarantine is a human-resolved
+ *  state; past this many rows the exact number stops changing the answer. */
+const QUARANTINE_PROBE_CAP = 10_000;
+
+export type BacklogSample = {
+  /** Undelivered rows, or the probe cap when the real number is at least that. */
+  pending: number;
+  /** True when `pending` is a floor rather than the exact count. */
+  capped: boolean;
+  /** Quarantined rows, same floor rule at its own cap. */
+  quarantined: number;
+  quarantineCapped: boolean;
+  /** Age of the oldest undelivered row in seconds; 0 when there is none. */
+  oldestPendingSec: number;
+  /** How long the probe itself took. Measured, because the whole point of
+   *  bounding it is that every process pays this on its own timer. */
+  sampleMs: number;
+};
+
+/** Refresh THIS PROCESS's backlog gauge. Never runs on the settlement
+ *  connection and never inside the settlement transaction.
+ *
+ * ── WHY IT IS A LIMITED SUBQUERY AND NOT A COUNT ───────────────────────────
+ *
+ * `count(*) WHERE state <> 'delivered'` has to visit every row that matches,
+ * and with delivered rows retained the planner has no partial index to reach
+ * for -- so the cost of the gauge grew with the history of the table rather
+ * than with the backlog it measures. Under the partial index on exactly that
+ * predicate the scan is index-only over undelivered rows alone, and the LIMIT
+ * stops it at the only number the ceiling decision needs: whether there are at
+ * least `ceiling` of them. In steady state that is a handful of index entries.
+ * The cost is therefore bounded by the operator's own ceiling, which is the
+ * one number they can reason about.
+ *
+ * The oldest-row age is a separate statement on purpose: taken over the capped
+ * subset it would be the oldest of an arbitrary million rows rather than the
+ * oldest overall, and would under-report exactly when the backlog is deepest.
+ * Ordered on the same partial index, it is one seek. */
 export async function sampleBacklog(deps: ExporterDeps): Promise<number> {
-  const [row]: any = await deps.db.execute(sql`SELECT count(*)::bigint AS n
-    FROM billing_usage_outbox WHERE state <> 'delivered'`) as any[];
-  const n = Number(row?.n ?? 0);
-  setBacklogEstimate(n);
-  return n;
+  return (await sampleBacklogDetailed(deps)).pending;
+}
+
+export async function sampleBacklogDetailed(deps: ExporterDeps): Promise<BacklogSample> {
+  const started = deps.now();
+  const ceiling = Math.max(0, Math.round(cfgNumber(K.USAGE_EXPORT_MAX_BACKLOG)));
+  const cap = ceiling > 0 ? Math.min(PROBE_CAP, ceiling) + 1 : PROBE_CAP;
+  const [row]: any = await deps.db.execute(sql`SELECT count(*)::bigint AS n FROM (
+      SELECT 1 FROM billing_usage_outbox WHERE state <> 'delivered' LIMIT ${cap}
+    ) t`) as any[];
+  const pending = Number(row?.n ?? 0);
+  const [qrow]: any = await deps.db.execute(sql`SELECT count(*)::bigint AS n FROM (
+      SELECT 1 FROM billing_usage_outbox WHERE state = 'quarantined' LIMIT ${QUARANTINE_PROBE_CAP + 1}
+    ) t`) as any[];
+  const quarantined = Number(qrow?.n ?? 0);
+  const [orow]: any = await deps.db.execute(sql`SELECT
+      COALESCE(EXTRACT(EPOCH FROM (now() - created_at)), 0)::bigint AS oldest
+      FROM billing_usage_outbox WHERE state <> 'delivered'
+      ORDER BY created_at ASC LIMIT 1`) as any[];
+  setBacklogEstimate(pending, deps.now());
+  return {
+    pending,
+    capped: pending >= cap,
+    quarantined: Math.min(quarantined, QUARANTINE_PROBE_CAP),
+    quarantineCapped: quarantined > QUARANTINE_PROBE_CAP,
+    oldestPendingSec: Number(orow?.oldest ?? 0),
+    sampleMs: deps.now() - started,
+  };
 }
 
 export function beyondDedupWindow(deps: ExporterDeps, row: OutboxRow): boolean {
@@ -193,63 +291,174 @@ export function beyondDedupWindow(deps: ExporterDeps, row: OutboxRow): boolean {
   return age > deps.dedupWindowMs() - DEDUP_MARGIN_MS;
 }
 
-export type TickResult = { claimed: number; delivered: number; quarantined: number; deferred: number; throttledMs: number };
+export type TickResult = {
+  claimed: number; delivered: number; quarantined: number; deferred: number; throttledMs: number;
+  /** Drain rounds executed in this tick. */
+  rounds: number;
+  /** HTTP requests issued, INCLUDING the extra ones a split costs. The ratio of
+   *  requests to delivered rows is what an operator needs to see when a poison
+   *  event or an oversized batch starts costing the aggregator real traffic. */
+  requests: number;
+  /** Batch splits performed: 413s and definitive rejections bisected. */
+  splits: number;
+  /** True when the tick stopped because it ran out of work rather than because
+   *  it ran out of budget. A tick that never drains is a tick that is falling
+   *  behind, and that distinction is invisible from throughput alone. */
+  drained: boolean;
+};
 
-/** One delivery pass. */
+const emptyTick = (): TickResult => ({ claimed: 0, delivered: 0, quarantined: 0, deferred: 0,
+  throttledMs: 0, rounds: 0, requests: 0, splits: 0, drained: true });
+
+/** How long one tick may keep draining. Bounded so the loop cannot starve the
+ *  sampler that shares its thread, and so a shutdown is not waiting on an
+ *  unbounded drain. */
+const DRAIN_BUDGET_MS = 10_000;
+/** Hard round cap, independent of the clock: a fake or a local aggregator can
+ *  answer fast enough that the time budget alone would let one tick run for
+ *  millions of rows without ever yielding. */
+const MAX_ROUNDS = 200;
+
+type Ctx = {
+  deps: ExporterDeps; owner: string; out: TickResult;
+  /** Set once the aggregator asks the whole exporter to slow down. Everything
+   *  still held after that is handed back untouched rather than sent. */
+  throttledMs: number;
+};
+
+/** Deliver one group of leased rows, splitting it when the aggregator refuses
+ *  the group as a whole.
+ *
+ * ── WHY THIS RECURSES ──────────────────────────────────────────────────────
+ *
+ * A 413 on a multi-row batch used to release the batch unchanged. The claim
+ * that follows is the same query with the same ordering and the same limit, so
+ * it reassembles the same batch, sends the same bytes, and is refused again --
+ * for ever, with the healthy events in that batch never delivered and nothing
+ * in the diagnostics distinguishing it from an outage. The batch size is
+ * configuration, so an operator could shrink it by hand, but a single event
+ * larger than the aggregator's limit is not fixable that way at all.
+ *
+ * Splitting is what makes progress inevitable: every refusal halves the group,
+ * so after at most log2(batch) refusals the group is one row, and one row that
+ * is still refused is quarantined. Healthy siblings ride down the other half of
+ * the split and deliver. The same shape handles a definitive rejection -- one
+ * malformed event fails the whole batch on the pinned release -- in log2(n)
+ * requests instead of the n it used to take one at a time.
+ *
+ * Safe to resend a half: ids are stable and ingest is deduplicated, so a row
+ * that was already stored by the refused attempt is not counted twice. */
+async function deliverGroup(ctx: Ctx, rows: OutboxRow[]): Promise<void> {
+  if (!rows.length) return;
+  const { deps, owner, out } = ctx;
+  const ids = rows.map(r => r.id);
+
+  // Already throttled somewhere else in this tick. Hand the rest back without
+  // sending: the aggregator asked for less traffic, and splitting a group would
+  // produce more.
+  if (ctx.throttledMs > 0) {
+    await releaseUnknown(deps, owner, rows, 'throttled');
+    out.deferred += rows.length;
+    return;
+  }
+
+  const res = await sendBatch(deps, rows.map(r => r.payload));
+  out.requests++;
+
+  if (res.kind === 'accepted') { out.delivered += await markDelivered(deps, owner, ids); return; }
+
+  if (res.kind === 'throttled') {
+    await releaseUnknown(deps, owner, rows, 'throttled');
+    ctx.throttledMs = Math.max(ctx.throttledMs, res.retryAfterMs);
+    out.throttledMs = ctx.throttledMs;
+    out.deferred += rows.length;
+    return;
+  }
+
+  if (res.kind === 'unauthorized') {
+    // An operator configuration error, not the rows' fault. Nothing is split
+    // and nothing burns a rejection while credentials are wrong.
+    await releaseUnknown(deps, owner, rows, `unauthorized ${res.status}`);
+    out.deferred += rows.length;
+    return;
+  }
+
+  if (res.kind === 'unknown') {
+    await releaseUnknown(deps, owner, rows, res.detail);
+    out.deferred += rows.length;
+    return;
+  }
+
+  // DEFINITIVE: too_large, or a rejection the aggregator will repeat for these
+  // exact bytes. One row is the base case and is the only thing quarantine may
+  // ever be applied to, so nothing healthy can be quarantined for sharing a
+  // batch with something that is not.
+  const reason = res.kind === 'too_large' ? 'payload too large' : res.detail;
+  if (rows.length === 1) { await quarantine(deps, owner, rows[0]!.id, reason); out.quarantined++; return; }
+
+  out.splits++;
+  const mid = Math.floor(rows.length / 2);
+  await deliverGroup(ctx, rows.slice(0, mid));
+  await deliverGroup(ctx, rows.slice(mid));
+}
+
+/** One delivery pass: claim, deliver, repeat until the work or the budget runs
+ *  out.
+ *
+ * ── WHY A TICK DRAINS INSTEAD OF DELIVERING ONE BATCH ──────────────────────
+ *
+ * One batch per 2-second tick is a hard ceiling of batch_size/2 events per
+ * second per process regardless of how fast the aggregator answers -- 50/s at
+ * the shipped defaults, before a single millisecond of HTTP latency. That is a
+ * throughput number chosen by a sleep, not by anything about the workload or
+ * the aggregator, and a backlog built during an outage could not drain faster
+ * than it was created.
+ *
+ * Draining keeps the existing safety properties because none of them came from
+ * the sleep: claims are `FOR UPDATE SKIP LOCKED` under a lease, so parallel
+ * rounds and parallel processes take disjoint rows; acknowledgement stays
+ * conditional on still holding the lease; an unknown outcome still replays; and
+ * a 429 still stops the WHOLE exporter rather than one batch, because the
+ * aggregator asked the exporter to slow down and not any row to wait. Tenant
+ * fairness is a property of the claim query, which is unchanged, and it is
+ * evaluated afresh every round.
+ *
+ * `concurrency` sends several disjoint batches at once. It is 1 by default:
+ * raising it raises the aggregator's request rate as well as throughput, and
+ * that is an operator's decision about someone else's service. */
 export async function exportTick(deps: ExporterDeps, owner: string): Promise<TickResult> {
-  const out: TickResult = { claimed: 0, delivered: 0, quarantined: 0, deferred: 0, throttledMs: 0 };
+  const out = emptyTick();
   if (!cfgBool(K.USAGE_EXPORT_DELIVERY_ENABLED)) return out;
   const limit = Math.max(1, Math.round(cfgNumber(K.USAGE_EXPORT_BATCH_SIZE)));
-  const rows = await claimBatch(deps, owner, limit);
-  out.claimed = rows.length;
-  if (!rows.length) return out;
+  const concurrency = Math.max(1, Math.round(cfgNumber(K.USAGE_EXPORT_CONCURRENCY)));
+  const ctx: Ctx = { deps, owner, out, throttledMs: 0 };
+  const deadline = deps.now() + DRAIN_BUDGET_MS;
 
-  // Hold back anything whose first send is old enough that a resend would no
-  // longer be deduplicated. Sending it would silently double the aggregate.
-  const stale = rows.filter(r => beyondDedupWindow(deps, r));
-  for (const r of stale) { await quarantine(deps, owner, r.id, 'dedup_window_exceeded'); out.quarantined++; }
-  const live = rows.filter(r => !beyondDedupWindow(deps, r));
-  if (!live.length) return out;
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const groups = await Promise.all(
+      Array.from({ length: concurrency }, () => claimBatch(deps, owner, limit)));
+    const claimed = groups.reduce((n, g) => n + g.length, 0);
+    if (claimed === 0) { out.drained = true; return out; }
+    out.claimed += claimed;
+    out.rounds++;
 
-  const res = await sendBatch(deps, live.map(r => r.payload));
-  if (res.kind === 'accepted') {
-    out.delivered = await markDelivered(deps, owner, live.map(r => r.id));
-    return out;
-  }
-  if (res.kind === 'throttled') {
-    await releaseUnknown(deps, owner, live.map(r => r.id), 'throttled', 0);
-    out.throttledMs = res.retryAfterMs; out.deferred = live.length; return out;
-  }
-  if (res.kind === 'unauthorized') {
-    // An operator configuration error, not the rows' fault. Leave every row
-    // untouched so nothing burns attempts while credentials are wrong.
-    await releaseUnknown(deps, owner, live.map(r => r.id), `unauthorized ${res.status}`, 0);
-    out.deferred = live.length; return out;
-  }
-  if (res.kind === 'unknown') {
-    for (const r of live) await releaseUnknown(deps, owner, [r.id], res.detail, r.attempt);
-    out.deferred = live.length; return out;
-  }
-  if (res.kind === 'too_large') {
-    if (live.length === 1) { await quarantine(deps, owner, live[0]!.id, 'payload too large'); out.quarantined++; return out; }
-    await releaseUnknown(deps, owner, live.map(r => r.id), 'batch too large', 0);
-    out.deferred = live.length; return out;
-  }
+    // Hold back anything whose first send is old enough that a resend would no
+    // longer be deduplicated. Sending it would silently double the aggregate.
+    const live: OutboxRow[][] = [];
+    for (const g of groups) {
+      const stale = g.filter(r => beyondDedupWindow(deps, r));
+      for (const r of stale) { await quarantine(deps, owner, r.id, 'dedup_window_exceeded'); out.quarantined++; }
+      live.push(g.filter(r => !beyondDedupWindow(deps, r)));
+    }
 
-  // Definitive batch rejection with no itemisation. Verified against the pinned
-  // release: one malformed event fails the whole batch and nothing in it is
-  // stored. Bisecting by resending singly is what stops one poison row from
-  // blocking every healthy tenant that shared its batch. Safe to resend because
-  // ids are stable and ingest is deduplicated.
-  if (live.length === 1) {
-    await quarantine(deps, owner, live[0]!.id, res.detail);
-    out.quarantined++; return out;
+    await Promise.all(live.map(g => deliverGroup(ctx, g)));
+
+    if (ctx.throttledMs > 0) { out.drained = false; return out; }
+    // A short round means the queue is empty enough that another claim would
+    // return nothing; stop rather than pay for a round trip to learn that.
+    if (claimed < limit * concurrency) { out.drained = true; return out; }
+    if (deps.now() >= deadline) { out.drained = false; return out; }
   }
-  for (const r of live) {
-    const single = await sendBatch(deps, [r.payload]);
-    if (single.kind === 'accepted') { out.delivered += await markDelivered(deps, owner, [r.id]); }
-    else if (single.kind === 'rejected') { await quarantine(deps, owner, r.id, single.detail); out.quarantined++; }
-    else { await releaseUnknown(deps, owner, [r.id], 'bisect: ' + JSON.stringify(single), r.attempt); out.deferred++; }
-  }
+  out.drained = false;
   return out;
 }
