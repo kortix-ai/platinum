@@ -103,6 +103,11 @@ export type ReconcileDeps = {
   meterSlug: (meter: UsageMeter) => string;
   environment: string;
   now: () => number;
+  /** How far behind now a period must be before it is compared. Defaults to
+   *  VISIBILITY_WATERMARK_MS; the scheduler passes the operator's configured
+   *  settlement delay so the sweep and the per-period verdict cannot disagree
+   *  about what "settled" means. */
+  watermarkMs?: number;
 };
 
 /** Compare one (organization, meter, period).
@@ -122,11 +127,22 @@ export async function reconcilePeriod(deps: ReconcileDeps, orgId: string, meter:
       FROM ${usageWindow(Date.parse(periodStart), Date.parse(periodEnd))} u
      WHERE u.org_id = ${orgId} AND u.event_type = 'sandbox.requests'`) as any[];
 
+  // Outbox PLUS the rollup retention folded old delivered rows into. Reading
+  // the table alone would make every pruned period report a mismatch against
+  // its own history -- retention manufacturing the discrepancy reconciliation
+  // exists to find. The two can never overlap: a row is inserted into the
+  // rollup by the same statement that deletes it from the outbox.
   const [capturedRow]: any = await deps.db.execute(sql`
     SELECT COALESCE(SUM(quantity), 0)::bigint AS q,
            COALESCE(SUM(quantity) FILTER (WHERE state <> 'delivered'), 0)::bigint AS undelivered,
            COUNT(*) FILTER (WHERE state = 'quarantined')::bigint AS quarantined
       FROM billing_usage_outbox
+     WHERE org_id = ${orgId} AND meter = ${meter}
+       AND usage_ts >= ${periodStart}::timestamptz AND usage_ts < ${periodEnd}::timestamptz`) as any[];
+
+  const [rollupRow]: any = await deps.db.execute(sql`
+    SELECT COALESCE(SUM(delivered_quantity), 0)::bigint AS q
+      FROM billing_usage_export_rollup
      WHERE org_id = ${orgId} AND meter = ${meter}
        AND usage_ts >= ${periodStart}::timestamptz AND usage_ts < ${periodEnd}::timestamptz`) as any[];
 
@@ -142,7 +158,7 @@ export async function reconcilePeriod(deps: ReconcileDeps, orgId: string, meter:
   });
 
   const nativeQuantity = Number(nativeRow?.q ?? 0);
-  const capturedQuantity = Number(capturedRow?.q ?? 0);
+  const capturedQuantity = Number(capturedRow?.q ?? 0) + Number(rollupRow?.q ?? 0);
   const undelivered = Number(capturedRow?.undelivered ?? 0);
   const quarantined = Number(capturedRow?.quarantined ?? 0);
   const shedQuantity = Number(gapRow?.q ?? 0);
@@ -153,7 +169,7 @@ export async function reconcilePeriod(deps: ReconcileDeps, orgId: string, meter:
     // numbers, so a period can never be reported as matching on the strength of
     // usage that was never captured.
     shedQuantity > 0 ? 'gap'
-    : !periodIsSettled(periodEnd, deps.now()) ? 'pending'
+    : !periodIsSettled(periodEnd, deps.now(), deps.watermarkMs ?? VISIBILITY_WATERMARK_MS) ? 'pending'
     : undelivered > 0 ? 'pending'
     : nativeQuantity === capturedQuantity && capturedQuantity === remoteQuantity ? 'match'
     : 'mismatch';

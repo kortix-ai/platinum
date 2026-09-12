@@ -25,13 +25,39 @@ export type CaptureMode = 'off' | 'capture' | 'shed';
 //
 // A stale estimate deliberately fails TOWARD capture. Overshooting the budget by
 // one refresh interval is recoverable; silently losing coverage is not.
+//
+// ── THE CEILING IS PER PROCESS BECAUSE THE SAMPLE IS PER PROCESS ────────────
+//
+// This state is module memory, which means it is exactly one control-plane
+// process's opinion. That is only safe if EVERY process that settles keeps its
+// own opinion up to date. It previously was not: the sampler ran inside the
+// leader-gated delivery loop, so a follower -- and during a blue-green swap both
+// halves of the fleet, and after any leader change the new follower -- never
+// called this at all. `backlogEstimate` stayed null there for the life of the
+// process, `shedding` stayed false, and the ceiling that exists to stop the
+// outbox growing without bound was enforced only on the one process that happens
+// to hold the lease. Every other process kept inserting.
+//
+// The fix is not a shared value: a shared value has to be published by someone,
+// and "someone" is a leader again, with a staleness window across exactly the
+// handovers that broke it. Instead the sampler is started unconditionally in
+// every process (runtime.ts `startBacklogSampler`, wired outside
+// `globalLeader.runAsLeader` in server.ts), and the probe it runs is bounded by
+// the ceiling so that N processes sampling costs N bounded index reads rather
+// than N table scans. No process depends on another's liveness, so a leader
+// change and a blue-green overlap are not special cases -- there is nothing to
+// hand over.
 
 let backlogEstimate: number | null = null;
+let backlogSampledAt = 0;
 let shedding = false;
 
-/** Feed the cached estimate. Called by the exporter's sampler, off-transaction. */
-export function setBacklogEstimate(pending: number): void {
+/** Feed the cached estimate. Called by this process's own backlog sampler,
+ *  off-transaction. `at` is injectable so a test can age a sample without
+ *  sleeping. */
+export function setBacklogEstimate(pending: number, at: number = Date.now()): void {
   backlogEstimate = pending;
+  backlogSampledAt = at;
   const ceiling = Math.max(0, Math.round(cfgNumber(K.USAGE_EXPORT_MAX_BACKLOG)));
   if (ceiling <= 0) { shedding = false; return; }
   // Hysteresis. A single threshold flaps on and off around the ceiling and
@@ -46,9 +72,17 @@ export function setBacklogEstimate(pending: number): void {
 
 export function backlogShedding(): boolean { return shedding; }
 export function backlogPending(): number | null { return backlogEstimate; }
+/** When this process last sampled, epoch ms; 0 when it never has. Exposed so
+ *  the diagnostics can show a sampler that has stopped, which is the failure
+ *  that makes the ceiling silently stop applying in THIS process. */
+export function backlogSampledAtMs(): number { return backlogSampledAt; }
+/** Age of this process's own sample, or null when it has never taken one. */
+export function backlogSampleAgeMs(now: number = Date.now()): number | null {
+  return backlogSampledAt === 0 ? null : Math.max(0, now - backlogSampledAt);
+}
 
 /** Test seam: reset module state between cases. */
-export function __resetCaptureStateForTest(): void { backlogEstimate = null; shedding = false; }
+export function __resetCaptureStateForTest(): void { backlogEstimate = null; backlogSampledAt = 0; shedding = false; }
 
 /** Decide once, before opening the transaction.
  *

@@ -48,14 +48,98 @@ describe('shadow export source guards', () => {
     expect(found).toEqual([]);
   });
 
-  test('metrics are fleet totals and carry no per-tenant label', () => {
+  test('the gauge block is fleet totals and carries no per-tenant field', () => {
     // A metric labelled by organization, user or sandbox is unbounded
     // cardinality and publishes the customer list into the metrics backend.
+    //
+    // THE ANCHORS ARE ASSERTED FIRST, and that is the point. This slice used to
+    // end at a string that no longer appeared in the file, so `indexOf` returned
+    // -1, the slice ran to the end of the module, and the guard was reading the
+    // reconciliation log line -- a guard that silently changes what it inspects
+    // when the file is edited is the same failure mode it exists to catch.
     const runtime = stripComments(read('runtime.ts'));
-    const gaugeBlock = runtime.slice(runtime.indexOf('const gauges'), runtime.indexOf('export const usageExportDiagnostics'));
+    const from = runtime.indexOf('const gauges = {');
+    const to = runtime.indexOf('export function usageExportDiagnostics');
+    expect(from).toBeGreaterThanOrEqual(0);
+    expect(to).toBeGreaterThan(from);
+    const gaugeBlock = runtime.slice(from, to);
     for (const label of ['org', 'user', 'sandbox', 'tenant', 'customer']) {
       expect(gaugeBlock.toLowerCase()).not.toContain(label);
     }
+  });
+
+  test('every exported usage-export metric line uses a fixed, non-tenant label set', () => {
+    // The guard above inspects the source of the gauges. This one inspects what
+    // is actually SERVED, which is the thing an operator's metrics backend
+    // stores -- and it is the only place a label can be introduced.
+    const server = readFileSync(join(DIR, '..', 'server.ts'), 'utf8');
+    const lines = server.split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('`platinum_usage_export_'));
+    // If the metrics ever stop being emitted at all, this guard must fail
+    // rather than pass vacuously.
+    expect(lines.length).toBeGreaterThan(10);
+    // Closed set. A new label name has to be added here deliberately, and a
+    // reviewer then has to say out loud that its values are bounded.
+    const ALLOWED: Record<string, string[]> = {
+      state: ['pending', 'quarantined'],
+      gate: ['capture', 'delivery', 'reconcile'],
+      part: ['sampler', 'exporter'],
+      outcome: ['delivered', 'quarantined', 'attempted', 'failed', 'pruned', 'errors'],
+      status: ['match', 'mismatch', 'gap', 'pending'],
+    };
+    for (const line of lines) {
+      // Anchored on the metric NAME, so `${...}` interpolations further along
+      // the line are not mistaken for a label set.
+      const labels = line.match(/^`platinum_usage_export_[a-z_]+\{([^}]*)\}/);
+      if (!labels) continue;
+      for (const pair of labels[1]!.split(',')) {
+        const m = pair.match(/^\s*([a-z_]+)\s*=\s*"([^"]*)"\s*$/);
+        expect(m).not.toBeNull();
+        const [, name, value] = m!;
+        expect(Object.keys(ALLOWED)).toContain(name!);
+        expect(ALLOWED[name!]).toContain(value!);
+      }
+    }
+  });
+
+  test('the reconciliation sweep keeps identifiers out of its counters', () => {
+    // Organization ids DO belong in the sweep's diagnostics and in its log
+    // line: an operator cannot act on "one period disagrees" without knowing
+    // which. What they must never reach is a metric. The totals structure is
+    // therefore a closed four-key record, asserted here so widening it to a
+    // per-organization map becomes a deliberate, visible edit.
+    const sweep = stripComments(read('reconcileSweep.ts'));
+    const totalsType = sweep.slice(sweep.indexOf('export type SweepResult'), sweep.indexOf('export type SweepConfig'));
+    expect(totalsType).toContain('totals: Record<ParityStatus, number>');
+    expect(totalsType).not.toMatch(/Record<\s*string\s*,/);
+  });
+
+  test('retention can never delete an undelivered or quarantined row', () => {
+    // The one statement that removes rows must be anchored on the delivered
+    // state. A predicate that widened -- or a second DELETE that did not carry
+    // it -- would turn retention into silent usage loss, which is the exact
+    // failure the whole integration exists to detect.
+    const retention = stripComments(read('retention.ts'));
+    const deletes = retention.match(/DELETE\s+FROM\s+billing_usage_outbox/gi) ?? [];
+    expect(deletes.length).toBe(1);
+    expect(retention).toContain("WHERE state = 'delivered'");
+    for (const forbidden of ["state = 'pending'", "state = 'delivering'", "state = 'quarantined'"]) {
+      expect(retention).not.toContain(forbidden);
+    }
+  });
+
+  test('the ceiling sampler is started outside the leader block', () => {
+    // The backlog ceiling is enforced from module memory in whichever process
+    // is settling. Started under the leader it protects only the leader, and
+    // every follower -- and both halves of a blue-green swap -- capture with no
+    // ceiling at all.
+    const server = readFileSync(join(DIR, '..', 'server.ts'), 'utf8');
+    const call = server.indexOf('startBacklogSampler(');
+    const leaderBlock = server.indexOf('globalLeader.runAsLeader(');
+    expect(call).toBeGreaterThanOrEqual(0);
+    expect(leaderBlock).toBeGreaterThanOrEqual(0);
+    expect(call).toBeLessThan(leaderBlock);
   });
 
   test('capture issues at most one statement per settlement, in each mode', () => {
