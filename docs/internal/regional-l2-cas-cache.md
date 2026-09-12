@@ -11,6 +11,10 @@
 > This document specifies the L2 component. It is not the complete instant-resume
 > design. See [Instant cold resume architecture](instant-cold-resume.md) for the
 > bounded full-replica, demand-hydration, and eager-fallback plan.
+>
+> For standing a node up on a box whose disks all carry the OS — the ordinary
+> bare-metal case — see
+> [Enrolling a cache node on an md array](cache-node-array-enrollment-runbook.md).
 
 ## 1. Decision
 
@@ -489,6 +493,56 @@ Add:
 These endpoints manage Platinum registration only. They do not purchase, delete, or
 resize provider resources.
 
+### 11.5 Managed enrollment
+
+The registration endpoints above assume the operator already knows the node's private
+endpoint and cache capacity when the token is minted. That assumption is what forced the
+first cache node to be installed by hand: the values cannot be known before the machine
+has been inspected, so the operator had to prepare a mount, read the machine's addresses,
+and only then mint. Managed enrollment removes that ordering constraint without giving
+the control plane any outbound reach.
+
+The control plane never connects to a cache node. The box pulls, exactly as a compute
+host does:
+
+1. A token may be minted in discovery mode, with neither endpoint nor capacity.
+2. The installer reports a read-only hardware inventory (block devices addressed by
+   stable identifier, their signatures and holders, and the machine's addresses) and then
+   hands the remainder of the flow to a systemd oneshot, so the operator's session may
+   end.
+3. An administrator selects the data disk and private address in the admin surface. That
+   approval is the moment endpoint and capacity are bound, and it is audited.
+4. The oneshot applies the approved plan and registers.
+
+Approval, not registration, is where topology is claimed. The endpoint advisory locks and
+the uniqueness probes therefore run in the approval transaction rather than at mint. The
+register-time equality check between the attested and recorded topology is unchanged and
+must stay: under managed enrollment the two agree by construction on the happy path, which
+is a property of that path and not a reason to stop checking. A node that registers
+against a token with no approved plan is refused.
+
+This ordering is a security property, not a convenience. An enrollment token that could
+name its own endpoint would let a stolen token place an attacker-controlled address into
+regional topology, and compute hosts push encoded CAS objects to topology endpoints. The
+token therefore never chooses; an administrator does.
+
+Disk preparation is the one destructive act in the flow, and the plan may only select a
+device, never unlock one. The installer refuses, with no control-plane-suppliable
+override, any device that is mounted, carries the running system, has holders, belongs to
+a volume manager or array, lacks a stable serial, or bears an existing filesystem or
+partition signature. Reuse of a non-blank disk requires a local flag and the device serial
+typed at the machine's own terminal. The worst outcome available to a compromised control
+plane is therefore the formatting of a blank disk.
+
+Transport trust is pinned rather than delegated. A node self-signs a leaf for its approved
+address and reports the SHA-256 of its SubjectPublicKeyInfo; the control plane distributes
+that pin per endpoint in the existing heartbeat topology, and hosts verify it instead of a
+certificate chain. This removes the per-host certificate authority file without
+introducing a fleet-wide issuing key: a compromised node can impersonate itself and
+nothing else. An endpoint that arrives without a well-formed pin is rejected when the
+topology is parsed; there is deliberately no path by which a missing pin becomes ordinary
+chain verification.
+
 ## 12. Authentication and security
 
 Enrollment consumes a one-time `ctok` and returns a distinct node-scoped control-plane
@@ -604,6 +658,22 @@ service by draining or disabling its nodes; a region with no ready, fresh node
 receives an empty topology and hosts immediately bypass L2.
 
 Canary enablement must support an explicit host-ID allowlist before region-wide use.
+
+That allowlist is a control-plane column on the host row, not an environment variable.
+An environment gate can only be changed by reaching the machine, which makes a canary a
+fleet-wide SSH exercise and makes an emergency stop as slow as the slowest box. The
+column is authoritative and is never derived from anything a host reports, because the
+heartbeat merges host-asserted JSON into host metadata and a host echoing a stale value
+could otherwise re-enable itself.
+
+A host whose flag is off receives a topology with an empty endpoint list rather than no
+topology field at all. An empty list clears the host's cache client on the next beat; an
+absent field leaves the previous configuration live until its grant expires, which is the
+wrong behaviour for a stop control.
+
+The host-side environment flag survives as a local veto. The control plane grants; the
+machine may still refuse. This keeps a single compromised or mistaken control plane from
+switching the storage path of a host whose operator has explicitly opted out.
 
 ## 16. Observability
 

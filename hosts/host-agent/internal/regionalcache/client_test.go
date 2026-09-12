@@ -3,7 +3,9 @@ package regionalcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -380,7 +382,11 @@ func TestRejectedBackgroundFillsCannotOpenHealthyReadCircuit(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(time.Second)
-	for c.Snapshot().FillErrors < 3 && time.Now().Before(deadline) {
+	for time.Now().Before(deadline) {
+		m := c.Snapshot()
+		if m.FillErrors+m.FillsSuppressed >= 3 {
+			break
+		}
 		time.Sleep(time.Millisecond)
 	}
 	if _, err := c.Get(context.Background(), testSHA); err != nil {
@@ -391,6 +397,158 @@ func TestRejectedBackgroundFillsCannotOpenHealthyReadCircuit(t *testing.T) {
 	}
 	if puts.Load() != 1 {
 		t.Fatalf("write suppression allowed %d failed PUTs, want one", puts.Load())
+	}
+	// One attempt failed; the rest were never offered. Those are different
+	// events and are counted separately.
+	if m := c.Snapshot(); m.FillErrors != 1 || m.FillsSuppressed != 2 {
+		t.Fatalf("metrics=%+v, want 1 attempted failure and 2 suppressed", m)
+	}
+}
+
+func TestSlotRefusalOpensOnlyBriefFillWindow(t *testing.T) {
+	// An admission refusal is the node saying "not right now", and it answers
+	// with Retry-After: 1. The suppression window must match that promise
+	// rather than the much longer capacity window.
+	if defaultFillRefusalOpenFor != time.Second {
+		t.Fatalf("admission suppression window = %s, want the node's Retry-After: 1", defaultFillRefusalOpenFor)
+	}
+	if defaultFillRefusalOpenFor >= defaultFillOpenFor {
+		t.Fatalf("admission window %s is not shorter than the capacity window %s", defaultFillRefusalOpenFor, defaultFillOpenFor)
+	}
+	var puts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		puts.Add(1)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		FillTimeout: time.Second, MaxBlobBytes: 64,
+	})
+	if err := c.PutProducer(context.Background(), testSHA, []byte("fill")); err == nil {
+		t.Fatal("refused producer fill returned success")
+	}
+	if err := c.PutProducer(context.Background(), strings.Repeat("b", 64), []byte("fill-2")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("fill inside the refusal window = %v, want ErrUnavailable", err)
+	}
+	if puts.Load() != 1 {
+		t.Fatalf("network PUTs during the refusal window = %d, want 1", puts.Load())
+	}
+	// The window is jittered, so wait out the longest one it can produce.
+	time.Sleep(longestJitteredWindow(defaultFillRefusalOpenFor) + 100*time.Millisecond)
+	if err := c.PutProducer(context.Background(), strings.Repeat("c", 64), []byte("fill-3")); errors.Is(err, ErrUnavailable) {
+		t.Fatal("fill was still suppressed after the brief refusal window elapsed")
+	}
+	if puts.Load() != 2 {
+		t.Fatalf("network PUTs after the refusal window = %d, want 2", puts.Load())
+	}
+	if m := c.Snapshot(); m.FillErrors != 2 || m.FillsSuppressed != 1 || m.FillsStored != 0 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
+
+func TestCapacityRefusalOpensFullFillWindow(t *testing.T) {
+	// 507 means the disk is full: no other chunk will fare better, so back off
+	// for the whole window on the very first refusal.
+	if defaultFillOpenFor != 30*time.Second {
+		t.Fatalf("capacity suppression window = %s, want 30s", defaultFillOpenFor)
+	}
+	var puts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		puts.Add(1)
+		http.Error(w, "cache capacity exhausted", http.StatusInsufficientStorage)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		FillTimeout: time.Second, MaxBlobBytes: 64,
+	})
+	if err := c.PutProducer(context.Background(), testSHA, []byte("fill")); err == nil {
+		t.Fatal("full node returned success")
+	}
+	time.Sleep(longestJitteredWindow(defaultFillRefusalOpenFor) + 100*time.Millisecond)
+	if err := c.PutProducer(context.Background(), strings.Repeat("b", 64), []byte("fill-2")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("fill after a capacity refusal = %v, want the long window's ErrUnavailable", err)
+	}
+	if puts.Load() != 1 {
+		t.Fatalf("network PUTs after a capacity refusal = %d, want 1", puts.Load())
+	}
+	if m := c.Snapshot(); m.FillErrors != 1 || m.FillsSuppressed != 1 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
+
+// blockingFillServer answers the first `failures` PUTs by never responding, so
+// the client's own fill budget produces a real transport-class failure, then
+// serves every later PUT normally.
+func blockingFillServer(t *testing.T, failures int64) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	puts := &atomic.Int64{}
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if puts.Add(1) <= failures {
+			select {
+			case <-block:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(func() {
+		close(block)
+		srv.Close()
+	})
+	return srv, puts
+}
+
+func TestSingleTransportFailureDoesNotOpenFillWindow(t *testing.T) {
+	srv, puts := blockingFillServer(t, 1)
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		FillTimeout: 50 * time.Millisecond, MaxBlobBytes: 64, OpenAfter: 3,
+	})
+	if err := c.PutProducer(context.Background(), testSHA, []byte("fill")); err == nil {
+		t.Fatal("timed-out producer fill returned success")
+	}
+	if err := c.PutProducer(context.Background(), strings.Repeat("b", 64), []byte("fill-2")); err != nil {
+		t.Fatalf("one transport failure suppressed the next fill: %v", err)
+	}
+	if puts.Load() != 2 {
+		t.Fatalf("network PUTs=%d, want both attempted", puts.Load())
+	}
+	if m := c.Snapshot(); m.FillErrors != 1 || m.FillsStored != 1 || m.FillsSuppressed != 0 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
+
+func TestFillWindowOpensAfterConsecutiveFailures(t *testing.T) {
+	const openAfter = 3
+	srv, puts := blockingFillServer(t, openAfter)
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		FillTimeout: 50 * time.Millisecond, MaxBlobBytes: 64, OpenAfter: openAfter,
+	})
+	for i := 0; i < openAfter; i++ {
+		sha := strings.Repeat(string(rune('a'+i)), 64)
+		if err := c.PutProducer(context.Background(), sha, []byte("fill")); err == nil {
+			t.Fatalf("fill %d returned success", i)
+		}
+	}
+	if puts.Load() != openAfter {
+		t.Fatalf("network PUTs=%d, want every failure attempted", puts.Load())
+	}
+	err := c.PutProducer(context.Background(), strings.Repeat("f", 64), []byte("fill"))
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("fill after %d consecutive failures = %v, want ErrUnavailable", openAfter, err)
+	}
+	if puts.Load() != openAfter {
+		t.Fatalf("suppressed fill still reached the network: PUTs=%d", puts.Load())
+	}
+	// The suppressed call is not an endpoint failure: it never happened.
+	if m := c.Snapshot(); m.FillErrors != openAfter || m.FillsSuppressed != 1 {
+		t.Fatalf("metrics=%+v", m)
 	}
 }
 
@@ -433,8 +591,9 @@ func TestProducerFillIsSynchronousAndWriteFailureDoesNotOpenReadCircuit(t *testi
 		t.Fatal("rejected producer fill returned success")
 	}
 
-	// The write-only suppression window skips another producer PUT without a
-	// second network timeout, while the healthy foreground read remains usable.
+	// A capacity refusal (507) is the one class that stands the endpoint down
+	// on its first occurrence: the next producer PUT is skipped without a
+	// second network round trip, while the healthy foreground read stays usable.
 	if err := c.PutProducer(context.Background(), strings.Repeat("b", 64), []byte("fill-2")); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("suppressed producer fill error = %v, want ErrUnavailable", err)
 	}
@@ -443,6 +602,46 @@ func TestProducerFillIsSynchronousAndWriteFailureDoesNotOpenReadCircuit(t *testi
 	}
 	if puts.Load() != 1 || gets.Load() != 1 {
 		t.Fatalf("puts=%d gets=%d, want 1/1", puts.Load(), gets.Load())
+	}
+	if m := c.Snapshot(); m.FillErrors != 1 || m.FillsSuppressed != 1 {
+		t.Fatalf("metrics=%+v, want one attempted failure and one suppressed", m)
+	}
+}
+
+func TestProducerFillUsesFillTimeoutNotRequestTimeout(t *testing.T) {
+	// One node, one latency: 300 ms is beyond the foreground read budget and
+	// well inside the fill budget. The read is meant to give up and fall
+	// through to S3; the write has no fallback and must be allowed to land.
+	const serverLatency = 300 * time.Millisecond
+	var puts, gets atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(serverLatency)
+		switch r.Method {
+		case http.MethodPut:
+			puts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			gets.Add(1)
+			_, _ = io.WriteString(w, "ok")
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		RequestTimeout: 200 * time.Millisecond, FillTimeout: 2 * time.Second,
+		MaxBlobBytes: 64,
+	})
+	if err := c.PutProducer(context.Background(), testSHA, []byte("fill")); err != nil {
+		t.Fatalf("producer fill inside the write budget failed: %v", err)
+	}
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("foreground read beyond the read budget returned success")
+	}
+	if puts.Load() != 1 || gets.Load() != 0 {
+		t.Fatalf("puts=%d gets(completed)=%d, want 1/0", puts.Load(), gets.Load())
+	}
+	if m := c.Snapshot(); m.FillsStored != 1 || m.FillErrors != 0 {
+		t.Fatalf("metrics=%+v", m)
 	}
 }
 
@@ -503,6 +702,101 @@ func TestPerEndpointReadAdmissionPreventsBurstOversubscription(t *testing.T) {
 	}
 }
 
+// Reads have been admission-bounded per endpoint since the beginning; producer
+// writes were not, so one host's upload workers (PT_CAS_PARALLELISM is 64) could
+// hold 64 concurrent writes against a single node while its reads were limited
+// to eight. A fill that loses the slot is dropped rather than queued: the bytes
+// are already authoritative in S3 and the read path refills L2 on the first miss.
+func TestPerEndpointProducerWriteAdmissionBoundsFillsAndCountsThemSuppressed(t *testing.T) {
+	const limit = 2
+	var active, peak atomic.Int64
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := active.Add(1)
+		defer active.Add(-1)
+		for previous := peak.Load(); current > previous && !peak.CompareAndSwap(previous, current); previous = peak.Load() {
+		}
+		entered <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(srv.Close)
+	var leaders sync.WaitGroup
+	leaderErrs := make(chan error, limit)
+	// Parked handlers must be let go before httptest.Server.Close, including on
+	// a Fatal, or the failure turns into a hang.
+	t.Cleanup(func() {
+		releaseOnce()
+		leaders.Wait()
+	})
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		MaxConcurrentProducerWritesPerEndpoint: limit,
+		FillTimeout:                            10 * time.Second, MaxBlobBytes: 64,
+	})
+
+	for i := 0; i < limit; i++ {
+		sha := testSHAFor(i)
+		leaders.Add(1)
+		go func() {
+			defer leaders.Done()
+			leaderErrs <- c.PutProducer(context.Background(), sha, []byte("parked"))
+		}()
+	}
+	for i := 0; i < limit; i++ {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("admitted producer fills did not reach the node")
+		}
+	}
+
+	const overflow = 6
+	for i := 0; i < overflow; i++ {
+		if err := c.PutProducer(context.Background(), testSHAFor(limit+i), []byte("over-limit")); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("over-limit fill %d error=%v, want the suppression sentinel", i, err)
+		}
+	}
+	if got := peak.Load(); got != limit {
+		t.Fatalf("peak concurrent writes at the node=%d, want the configured %d", got, limit)
+	}
+	// Never offered is not the same as offered and refused; the endpoint did
+	// nothing wrong and its health must not record a failure.
+	if m := c.Snapshot(); m.FillsSuppressed != overflow || m.FillErrors != 0 {
+		t.Fatalf("metrics=%+v, want %d suppressed and no errors", m, overflow)
+	}
+	releaseOnce()
+	leaders.Wait()
+	close(leaderErrs)
+	for err := range leaderErrs {
+		if err != nil {
+			t.Fatalf("admitted producer fill failed: %v", err)
+		}
+	}
+	if m := c.Snapshot(); m.FillsStored != limit || m.FillErrors != 0 {
+		t.Fatalf("metrics=%+v, want %d stored", m, limit)
+	}
+}
+
+// testSHAFor builds distinct, well-formed lowercase-hex chunk ids. Repeating a
+// letter is the obvious way to do it and silently produces invalid ids past 'f'.
+func testSHAFor(n int) string { return fmt.Sprintf("%064x", n+1) }
+
+func TestProducerWriteAdmissionDefaultsToTheReadBound(t *testing.T) {
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: "http://127.0.0.1:8082"}}, BearerToken: "secret"})
+	if got := cap(c.endpoints[0].writes); got != defaultProducerWritesPerEndpoint {
+		t.Fatalf("default per-endpoint write bound=%d, want %d", got, defaultProducerWritesPerEndpoint)
+	}
+	if _, err := NewClient(Config{
+		Endpoints: []Endpoint{{URL: "http://127.0.0.1:8082"}}, BearerToken: "secret",
+		MaxConcurrentProducerWritesPerEndpoint: 1025,
+	}); err == nil {
+		t.Fatal("an unbounded per-endpoint write concurrency was accepted")
+	}
+}
+
 func TestHalfOpenBurstAdmitsExactlyOneProbe(t *testing.T) {
 	var calls atomic.Int64
 	probeEntered := make(chan struct{})
@@ -550,6 +844,95 @@ func TestHalfOpenBurstAdmitsExactlyOneProbe(t *testing.T) {
 	}
 	if skips := c.Snapshot().CircuitSkips; skips != callers-1 {
 		t.Fatalf("circuit skips=%d, want %d", skips, callers-1)
+	}
+}
+
+func shortestJitteredWindow(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * (1 - windowJitterFraction))
+}
+
+func longestJitteredWindow(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * (1 + windowJitterFraction))
+}
+
+// A fixed suppression window makes every host in the region back off for the
+// same interval and come back at the same instant, so the node refuses the whole
+// wall again and the sawtooth sharpens with every host added. Spreading each
+// window per client is what breaks the lockstep.
+func TestSuppressionWindowsAreJittered(t *testing.T) {
+	window := newWindowJitter(rand.NewSource(1))
+	const draws = 200
+	seen := make(map[time.Duration]struct{}, draws)
+	for i := 0; i < draws; i++ {
+		for _, base := range []time.Duration{defaultFillRefusalOpenFor, defaultFillOpenFor, defaultOpenFor} {
+			got := window(base)
+			if got < shortestJitteredWindow(base) || got > longestJitteredWindow(base) {
+				t.Fatalf("window(%s)=%s, outside the +/-%.0f%% band", base, got, windowJitterFraction*100)
+			}
+			if base == defaultFillOpenFor {
+				seen[got] = struct{}{}
+			}
+		}
+	}
+	// Lockstep is the failure mode; identical draws would reproduce it exactly.
+	if len(seen) < draws/2 {
+		t.Fatalf("only %d distinct windows in %d draws — the fleet would still retry together", len(seen), draws)
+	}
+	if got := window(0); got != 0 {
+		t.Fatalf("window(0)=%s, want a disabled window left disabled", got)
+	}
+
+	// Deterministic for a pinned source, so a test can reason about a schedule.
+	a, b := newWindowJitter(rand.NewSource(7)), newWindowJitter(rand.NewSource(7))
+	for i := 0; i < 8; i++ {
+		if x, y := a(defaultFillOpenFor), b(defaultFillOpenFor); x != y {
+			t.Fatalf("injected source is not deterministic: %s != %s", x, y)
+		}
+	}
+	// And per client: two clients must not share a schedule.
+	c := newWindowJitter(rand.NewSource(8))
+	if x, y := newWindowJitter(rand.NewSource(7))(defaultFillOpenFor), c(defaultFillOpenFor); x == y {
+		t.Fatalf("two differently seeded clients drew the identical window %s", x)
+	}
+}
+
+func TestRefusalAndReadCircuitWindowsLandInsideTheJitterBand(t *testing.T) {
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer refusing.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: refusing.URL}}, BearerToken: "secret",
+		FillTimeout: time.Second, MaxBlobBytes: 64,
+		OpenAfter: 1, OpenFor: time.Minute,
+		jitterSource: rand.NewSource(20260819),
+	})
+	ep := c.endpoints[0]
+
+	started := time.Now()
+	if err := c.PutProducer(context.Background(), testSHA, []byte("fill")); err == nil {
+		t.Fatal("refused producer fill returned success")
+	}
+	ep.mu.Lock()
+	fillOpen := ep.fillOpenUntil.Sub(started)
+	ep.mu.Unlock()
+	if fillOpen < shortestJitteredWindow(defaultFillRefusalOpenFor) || fillOpen > longestJitteredWindow(defaultFillRefusalOpenFor) {
+		t.Fatalf("admission suppression window=%s, want inside the band around %s", fillOpen, defaultFillRefusalOpenFor)
+	}
+
+	started = time.Now()
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("failing read returned success")
+	}
+	ep.mu.Lock()
+	readOpen := ep.openUntil.Sub(started)
+	ep.mu.Unlock()
+	if readOpen < shortestJitteredWindow(time.Minute) || readOpen > longestJitteredWindow(time.Minute) {
+		t.Fatalf("read circuit window=%s, want inside the band around 1m", readOpen)
 	}
 }
 

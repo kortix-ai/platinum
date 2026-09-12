@@ -58,12 +58,32 @@ const ALLOWED: Route[] = [
   // either line here is not a soft failure — the global middleware 403s it and
   // the feature is silently dead in production.
   'POST /internal/hosts/:hostId/sealing-key',
+  // The host edge's auto-resume: a request for a STOPPED sandbox's preview URL
+  // wakes it. The edge authenticates with the host's own key, so this is the
+  // one /v1 route a host credential may reach — and the handler admits it only
+  // for a sandbox placed on that very host (see /:id/resume). Measured on dev
+  // 2026-09-05: without it every auto-resume died after a 30 s poll as a 404.
+  'POST /v1/sandboxes/:id/resume',
+  // The same edge, polling the sandbox it just woke until state=running and an
+  // internal_ip is present (apps/edge routeViaCP). Handler-pinned to the
+  // host's own sandboxes; without this the wake was fired and never observed
+  // (dev 2026-09-05: resume → 200, VM resumed in 778 ms, edge 404 at 30 s).
+  'GET /v1/sandboxes/:id',
   'POST /internal/hosts/:hostId/secrets/lease',
   // Restart recovery: the canonical egress policy for the sandboxes this host
   // just recovered from disk. Omitting this line 403s the recovery call, which
   // does NOT fail loudly — the host leaves every recovered sandbox marked
   // unhydrated and every substituting request for it fails closed, forever.
   'POST /internal/hosts/:hostId/egress-policies',
+  // Quota-aware Shared Volume writer protocol. These remain additionally
+  // bound to the caller's own host id and attachment/capability generation.
+  'POST /internal/hosts/:hostId/shared-volume-rw/open',
+  'POST /internal/hosts/:hostId/shared-volume-rw/activate',
+  'POST /internal/hosts/:hostId/shared-volume-rw/reserve',
+  'POST /internal/hosts/:hostId/shared-volume-rw/commit',
+  'POST /internal/hosts/:hostId/shared-volume-rw/abort',
+  'POST /internal/hosts/:hostId/shared-volume-rw/recover',
+  'POST /internal/hosts/:hostId/shared-volume-rw/close',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
 ].map((spec) => {

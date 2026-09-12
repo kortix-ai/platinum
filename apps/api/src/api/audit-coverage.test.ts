@@ -48,7 +48,27 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
+  // Attachment lifecycle and quota mutation protocol for the root-only
+  // Shared Volume write gateway. These are host-key-authenticated data-plane
+  // calls, not user actions. Per-operation identity and outcome are retained in
+  // shared_volume_rw_attachments / shared_volume_mutation_reservations, while
+  // aggregate outcomes are exported as gateway metrics. Emitting a human audit
+  // row per file or multipart part would drown the audit log just like command
+  // polling and direct file I/O.
+  'hosts.ts:POST:/:id/shared-volume-rw/open': 'machine data plane — durable attachment row and gateway metrics',
+  'hosts.ts:POST:/:id/shared-volume-rw/activate': 'machine data plane — durable attachment row and gateway metrics',
+  'hosts.ts:POST:/:id/shared-volume-rw/reserve': 'machine data plane — durable reservation row and gateway metrics',
+  'hosts.ts:POST:/:id/shared-volume-rw/commit': 'machine data plane — durable reservation row and gateway metrics',
+  'hosts.ts:POST:/:id/shared-volume-rw/abort': 'machine data plane — durable reservation row and gateway metrics',
+  'hosts.ts:POST:/:id/shared-volume-rw/recover': 'machine data plane — read-only recovery of durable reservation rows',
+  'hosts.ts:POST:/:id/shared-volume-rw/close': 'machine data plane — durable attachment row and gateway metrics',
   'cacheNodes.ts:POST:/:id/heartbeat': 'machine channel — every 5s per cache node; state and counters are retained on cache_nodes',
+  // Enrollment install-progress breadcrumbs, ticked once per stage as the
+  // box's oneshot works through the install (inventory -> disk prep -> TLS ->
+  // register) — a machine channel bearing the one-time ctok, not a user
+  // actor. One audit row per tick would bury the log for a stage list that's
+  // already fully retained on cache_node_bootstrap_tokens.install_stage.
+  'cacheNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on cache_node_bootstrap_tokens.install_stage',
   // POST only because it carries a batch of ids in the body. It reads the
   // canonical egress policy for sandboxes the calling host already runs and
   // mutates nothing; a row per recovery batch would bury the log for a

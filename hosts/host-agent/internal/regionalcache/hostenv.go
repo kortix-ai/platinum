@@ -86,35 +86,81 @@ func NewHostClientFromEnv(getenv func(string) string) (*Client, error) {
 	})
 }
 
-// NewHostManagerFromEnv preserves the legacy static endpoint/token as a
-// fallback, but also permits discovery-only mode (enabled with neither static
-// endpoint nor token). A half-configured static fallback remains an error.
+// NewHostManagerFromEnv builds the regional cache Manager. It never returns a
+// nil Manager. That used to be exactly what PT_REGIONAL_CACHE_ENABLED=1
+// gated: nil unless explicitly on, which froze the nil-vs-non-nil decision at
+// boot. A control-plane flag flip therefore did nothing on a host that had
+// already booted with it off, so enabling L2 fleet-wide meant SSHing every
+// compute host one at a time. A Manager with no static client and no dynamic
+// client returns ErrDisabled from every call (GetVerified/Put/PutProducer
+// below), which the CAS materializer already treats as an ordinary
+// fall-through to S3 — so handing this Manager to every host regardless of
+// local config is safe by construction. L2 is now granted per host per
+// heartbeat by the control plane (hosts.regional_cache_enabled; empty
+// endpoints means off), not by this env var.
+//
+// PT_REGIONAL_CACHE_ENABLED keeps exactly one job: an explicit 0/false is a
+// LOCAL VETO the control plane can never override (Manager.VetoDynamic).
+// Unset behaves like on for discovery purposes; it only still matters at "1"
+// for opting into the legacy static endpoint/token fallback below, which
+// keeps the same accidental-activation bar (both PT_REGIONAL_CACHE_ENABLED
+// and PT_REGIONAL_CACHE_LEGACY_STATIC set) it always had. A half-configured
+// static fallback remains an error.
 func NewHostManagerFromEnv(getenv func(string) string) (*Manager, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	enabled, err := parseExplicitEnabled(getenv(hostEnabledEnv))
-	if err != nil || !enabled {
+	vetoed, err := parseLocalCacheVeto(getenv(hostEnabledEnv))
+	if err != nil {
 		return nil, err
 	}
-	hasEndpoints := strings.TrimSpace(getenv(hostEndpointsEnv)) != ""
-	hasToken := strings.TrimSpace(getenv(hostTokenFileEnv)) != ""
-	if hasEndpoints != hasToken {
-		return nil, fmt.Errorf("%s and %s must be set together for static fallback", hostEndpointsEnv, hostTokenFileEnv)
+	explicitlyOn, err := parseExplicitEnabled(getenv(hostEnabledEnv))
+	if err != nil {
+		return nil, err
 	}
-	var static *Client
-	if hasEndpoints {
-		static, err = NewHostClientFromEnv(getenv)
-		if err != nil {
-			return nil, err
+	if explicitlyOn {
+		hasEndpoints := strings.TrimSpace(getenv(hostEndpointsEnv)) != ""
+		hasToken := strings.TrimSpace(getenv(hostTokenFileEnv)) != ""
+		if hasEndpoints != hasToken {
+			return nil, fmt.Errorf("%s and %s must be set together for static fallback", hostEndpointsEnv, hostTokenFileEnv)
 		}
-	} else if strings.TrimSpace(getenv(hostTokenValueEnv)) != "" {
-		return nil, fmt.Errorf("%s is forbidden; use signed discovery or %s", hostTokenValueEnv, hostTokenFileEnv)
+		if hasEndpoints {
+			static, err := NewHostClientFromEnv(getenv)
+			if err != nil {
+				return nil, err
+			}
+			// Legacy static mode is explicit, deliberate operator
+			// configuration; it never combines with a local veto (there is
+			// nothing dynamic in it to veto), and NewStaticManager already
+			// refuses signed discovery outright regardless.
+			return NewStaticManager(static), nil
+		}
+		if strings.TrimSpace(getenv(hostTokenValueEnv)) != "" {
+			return nil, fmt.Errorf("%s is forbidden; use signed discovery or %s", hostTokenValueEnv, hostTokenFileEnv)
+		}
 	}
-	if static != nil {
-		return NewStaticManager(static), nil
+	manager := NewManager(nil)
+	if vetoed {
+		manager.VetoDynamic()
 	}
-	return NewManager(nil), nil
+	return manager, nil
+}
+
+// parseLocalCacheVeto extends parseExplicitEnabled's boolean parsing to
+// distinguish "never configured" from "explicitly turned off". Those used to
+// mean the same thing, because enablement was a boot-time env gate; now only
+// an explicit 0/false is meaningful, and it means something different: a
+// standing local veto over whatever the control plane later grants, not
+// "the feature doesn't exist on this host".
+func parseLocalCacheVeto(raw string) (vetoed bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "true":
+		return false, nil
+	case "0", "false":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be one of 1, true, 0, or false", hostEnabledEnv)
+	}
 }
 
 // DynamicHTTPConfig reuses the validated static TLS/CA/mTLS transport policy
@@ -137,6 +183,81 @@ func ValidateDynamicEndpoints(endpoints []Endpoint) error {
 		}
 	}
 	return nil
+}
+
+// DynamicWireEndpoint is the heartbeat wire shape for one region cache node:
+// URL, relative weight, and the SPKI pin set the control plane recorded when
+// the node registered (a set, not a single pin, so a rotation can ship
+// old+new together and not race this host's 5s topology cache). Kept
+// distinct from Endpoint because pins arrive as hex on the wire and must be
+// decoded to fixed-size binary before anything downstream can compare them
+// at constant time.
+type DynamicWireEndpoint struct {
+	URL    string
+	Weight float64
+	Pins   []string
+}
+
+// ParseDynamicEndpoints converts heartbeat-reported endpoints into validated
+// Endpoint values, in the same spirit as parseWeightedEndpoints above: parse
+// once, reject with a specific per-entry reason, never carry a half-valid
+// entry forward hoping something downstream catches it.
+//
+// Every endpoint over the network must carry at least one well-formed SPKI
+// pin. A missing, empty, or malformed pin REJECTS that endpoint here, at
+// parse time — it never becomes "no pin", which would silently fall back to
+// default certificate verification. That fallback is the exact failure this
+// design exists to close off, so there is deliberately no code path in here
+// that can produce an Endpoint with an https URL and zero Pins.
+//
+// The one exception is plain HTTP, and only because
+// validateHostEndpointTransport (called first, below) already restricts
+// http:// to loopback: there is no TLS handshake on that path to pin
+// against. That restriction is what keeps this from being abusable — a
+// compromised control plane cannot dodge pinning on a real network endpoint
+// by relabeling its scheme, because loopback-only for http:// was already
+// enforced before pinning existed.
+func ParseDynamicEndpoints(raw []DynamicWireEndpoint) ([]Endpoint, error) {
+	endpoints := make([]Endpoint, 0, len(raw))
+	for i, entry := range raw {
+		if err := validateHostEndpointTransport(entry.URL); err != nil {
+			return nil, fmt.Errorf("endpoint %d: %w", i+1, err)
+		}
+		plainHTTP := strings.HasPrefix(strings.TrimSpace(entry.URL), "http://")
+		pins, err := parseDynamicPins(entry.Pins, plainHTTP)
+		if err != nil {
+			return nil, fmt.Errorf("endpoint %d: %w", i+1, err)
+		}
+		weight := entry.Weight
+		if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+			weight = 1
+		}
+		endpoints = append(endpoints, Endpoint{URL: entry.URL, Weight: weight, Pins: pins})
+	}
+	return endpoints, nil
+}
+
+func parseDynamicPins(raw []string, plainHTTP bool) ([]SPKIPin, error) {
+	if len(raw) == 0 {
+		if plainHTTP {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("spki pin is required for a network cache endpoint")
+	}
+	pins := make([]SPKIPin, 0, len(raw))
+	seen := make(map[SPKIPin]struct{}, len(raw))
+	for j, p := range raw {
+		pin, err := ParseSPKIPin(p)
+		if err != nil {
+			return nil, fmt.Errorf("pin %d: %w", j+1, err)
+		}
+		if _, dup := seen[pin]; dup {
+			return nil, fmt.Errorf("pin %d: duplicate pin", j+1)
+		}
+		seen[pin] = struct{}{}
+		pins = append(pins, pin)
+	}
+	return pins, nil
 }
 
 func parseExplicitEnabled(raw string) (bool, error) {

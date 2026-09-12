@@ -252,7 +252,14 @@ test('neverHeldData reads columns the destroying query actually selected', () =>
     // enclosing function rather than the marker window, which a long query outruns.
     const upto = src.split('\n').slice(0, site.line).join('\n');
     const fnStart = Math.max(upto.lastIndexOf('\nasync function '), upto.lastIndexOf('\nexport async function '));
-    const body = upto.slice(fnStart < 0 ? 0 : fnStart);
+    let body = upto.slice(fnStart < 0 ? 0 : fnStart);
+    // Stuck-transition selection is factored into a production helper so the
+    // DB replay can invoke the exact query without sweeping unrelated rows.
+    // Follow that helper here: the delete still consumes its selected row.
+    if (body.includes('selectStuckTransitionRows()')) {
+      const sel = src.indexOf('export async function selectStuckTransitionRows');
+      body += src.slice(sel, src.indexOf('\n}', sel));
+    }
     for (const col of cols) {
       expect(body.includes(col),
         `${site.file}:${site.line} is gated on neverHeldData(), but its query never selects ${col}. ` +

@@ -35,11 +35,14 @@
 // with it does not belong outside this transaction.
 
 import { db } from './db/client';
+import { planSegments, settlementsFromRows, parseBoundaryText, type OpenSegment } from './billingSegments';
+import { applySegmentPlans, closeOpenSegments } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, billingSinks, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
 import { useCredits } from './credits';
+import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
 
@@ -49,6 +52,46 @@ export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { MAX_SAMPLE_SECS, boundedSecs, num,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
+
+/**
+ * The stored compact-read boundary as a WRITER must compare it: rounded UP to a
+ * whole millisecond.
+ *
+ * The two sides of the split do not read C at the same precision. Postgres
+ * stores and compares it as timestamptz — MICROSECONDS — and that is what every
+ * reader tests `ts < C` and `settled_through >= C` against. A writer reads it
+ * through Date.parse, which stops at milliseconds. So a C carrying microseconds
+ * (`...127057`) reaches the planner as an EARLIER instant (`...127`), and the two
+ * then disagree about every settlement landing inside C's own millisecond: the
+ * reader puts `...127000` below the boundary, the planner puts it at or above.
+ * The planner extends a segment across C instead of cutting it, and the seconds
+ * below C are counted as raw rows AND inside the segment, in every report from
+ * then on. The mirror case is a spurious cut, which is merely untidy.
+ *
+ * Rounding up is the reader's own rule expressed on the grid the settlements
+ * live on: every instant a planner compares is a whole millisecond, and for such
+ * a t, `t >= C` iff `t >= ceil(C)`. performCutover stamps C on that grid, where
+ * ceil is the identity — this is what makes a boundary stamped by an OLDER
+ * build, microseconds and all, safe to settle against.
+ *
+ * HERE RATHER THAN IN billingCutover, which is where the boundary is placed and
+ * where it would read better: this module must not import that one. The flush's
+ * unit fence replaces './config' with a stub, and billingCutover imports the
+ * real module, so a transitive edge from here fails at import time with
+ * "Export named 'CUTOVER_ACTOR_PREFIX' not found" before a test can run.
+ *
+ * parseBoundaryText still owns the refusal: an unreadable boundary must throw
+ * rather than read as absent, and that reasoning is unchanged here.
+ */
+export function writerBoundaryMs(raw: unknown): number | null {
+  const ms = parseBoundaryText(raw);
+  if (ms == null) return null;
+  // Date.parse has already discarded the digits that decide this, so the
+  // sub-millisecond part is taken from the TEXT: fractional-seconds digits past
+  // the third, any of them nonzero.
+  const frac = /\.(\d+)/.exec(String(raw));
+  return frac && /[1-9]/.test(frac[1].slice(3)) ? ms + 1 : ms;
+}
 
 /** Compute is billable only while the guest is actually up. */
 const COMPUTE_STATES = new Set(['running', 'stopping']);
@@ -125,6 +168,7 @@ export function livePrices(): SamplePrices {
     cpu: Math.round(cfgNumber(K.CPU_PRICE)),
     ram: Math.round(cfgNumber(K.RAM_PRICE)),
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
+    requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
   };
 }
 
@@ -245,12 +289,86 @@ export type FinalizeResult = {
   debited: boolean;
   /** The business key the debit was claimed under; null when nothing was owed. */
   idempotencyKey: string | null;
+  /**
+   * true == this flush settled NOTHING on purpose and the interval is still
+   * owed and still claimable. Distinct from billed=false, which is also what a
+   * lost race and a closed-out sandbox return: those have nothing left to bill.
+   */
+  deferred: boolean;
 };
 
 const NONE: FinalizeResult = {
   billed: false, micros: 0, computeSecs: 0, storageSecs: 0,
-  debitedMicros: 0, debited: false, idempotencyKey: null,
+  debitedMicros: 0, debited: false, idempotencyKey: null, deferred: false,
 };
+
+const DEFERRED: FinalizeResult = { ...NONE, deferred: true };
+
+// ── settlements that were LOST, counted where they happen ─────────────────
+//
+// Two distinct failures, counted apart because they need different actions: a
+// DEFERRAL means the ledger dedup guard is not enforcing and the fix is to apply
+// the hand migration lane; a FAILURE means the settlement itself threw. Both
+// leave a residual owed that nothing will come back for, so a number that only
+// ever climbs is the honest way to surface a loss this code cannot prevent.
+//
+// THEY LIVE HERE, not in reconciler.ts where they started, because a deferral is
+// a property of this function and can happen at EVERY one of its call sites —
+// the stop flush and the delete flush in api/, the resize flush, the migrate
+// claim flush — not only at the reconciler transitions that were the first to
+// look. The route files must not import reconciler.ts to reach a counter: that
+// is the fleet loop, it imports api/ modules itself, and pulling it (and its
+// import graph) into a request path inverts the dependency — api/hosts.ts even
+// dynamic-imports THIS module to keep it off the hot path. The primitive every
+// site already calls is the one home they all share. reconciler.ts re-exports
+// transitionSettlementLosses, so server.ts's /metrics and the metric name are
+// untouched.
+let deferredSettlements = 0;
+let failedSettlements = 0;
+export function transitionSettlementLosses(): { deferred: number; failed: number } {
+  return { deferred: deferredSettlements, failed: failedSettlements };
+}
+
+/**
+ * Record a DEFERRED settlement. Every caller of finalizeInterval must call this
+ * when the result says `deferred`, and none of them may treat it as ordinary.
+ *
+ * A DEFERRAL IS NOT A SETTLEMENT, and at five of the six call sites it used to
+ * pass in complete silence — the site logged only on `billed`, so "nothing was
+ * metered because the money path has no replay protection" and "there was
+ * nothing left to bill" looked identical from the outside.
+ *
+ * finalizeInterval defers when the ledger dedup guard is not enforcing: it
+ * writes nothing and leaves the watermark where it was, so the interval is still
+ * owed. But the work around it goes ahead regardless — a stop, a delete, a
+ * migration or a convergence cannot wait on billing, or a row wedged in a
+ * transient state costs far more than the residual is worth. A later explicit
+ * flush can still settle the interval from this watermark, even after restart;
+ * the sampler will not recover it because its started_at clamp skips the old
+ * seconds. Nothing schedules that explicit retry today.
+ *
+ * KNOWN GAP, stated rather than papered over: nothing durably records the
+ * transition facts (the original end instant, shape and attribution) for a later
+ * retry. Building that is a queue with its own delivery semantics on the money
+ * path, and it is not smuggled in here — it would also resolve prices and
+ * enforcement at replay time rather than at the interval it is paying for. What
+ * this does is make the loss LOUD and countable instead of invisible, so the
+ * condition that causes it (a missing dedup index) is fixed in minutes rather
+ * than discovered in a reconciliation months later.
+ */
+export function noteDeferredSettlement(sandboxId: string, label: string): void {
+  deferredSettlements++;
+  console.error(`[billing] ${label} flush DEFERRED for ${sandboxId} — the ledger dedup guard is not `
+    + 'enforcing, so this interval was not settled and stays owed until the next start re-stamps '
+    + 'started_at. Apply the hand migration lane and re-check GET /internal/admin/billing/cutover');
+}
+
+/**
+ * Count a settlement that THREW. The caller keeps its own log line (each site
+ * says what it was doing and what the failure costs); only the counter is
+ * shared, so /metrics reports one number per failure kind fleet-wide.
+ */
+export function noteFailedSettlement(): void { failedSettlements++; }
 
 /**
  * Bill one sandbox's outstanding interval and optionally close it out forever.
@@ -299,7 +417,69 @@ export async function finalizeInterval(args: {
   // Resolved BEFORE the transaction opens — see debitEnabledFor.
   const enforced = await debitEnabledFor(spec.orgId, args.flags);
 
+  // REFUSE TO SETTLE WITHOUT REPLAY PROTECTION, the same way the Stripe webhook
+  // does. The debit below claims its ledger row with a targetless ON CONFLICT DO
+  // NOTHING, so credit_ledger_idempotency_key_key is the only thing standing
+  // between a replayed flush and a second charge — and that index is built ONLY
+  // by the hand-applied migration lane, so a `db:migrate`-only database has the
+  // column and no unique key at all. This path never asked before, which left
+  // the guard covering Stripe and promotions while the flush (one of the two
+  // largest movers of money here) ran unprotected.
+  //
+  // Deferring, NOT dropping: nothing is metered, no watermark moves, no
+  // finalized_at is stamped, so the interval is still owed and the next flush —
+  // or the reconciler's close-out sweep — bills it once the index is repaired.
+  // Asked only when a debit is actually owed, so an unenforced org (most of the
+  // fleet, and every dev database) still meters normally.
+  if (enforced && !(await ledgerDedupReady())) {
+    console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the ledger dedup guard is NOT ` +
+                  'enforcing, so a replayed debit would charge twice; nothing is metered, the watermark is ' +
+                  'NOT advanced and this interval remains billable. ' +
+                  'Apply apps/api/migrations/2026-07-25-credit-ledger-indexes.sql');
+    return DEFERRED;
+  }
+
   const run = async (tx: any): Promise<FinalizeResult> => {
+    // ONE snapshot for the WHOLE settlement, resolved before anything consults
+    // it. Not a tidiness point: resolving the mode twice lets a single
+    // settlement observe two generations of the config -- an old accumulator
+    // answer when it reads the open segments and a new rows answer when it
+    // writes -- and that interval advances the watermark while landing in
+    // neither sink. billingWriteMode.test.ts asserts the call count for exactly
+    // this reason, and caught it when the segment read added a second one.
+    const cachedSinks = billingSinks();
+    // Take the shared generation lock before the watermark lock.  The resume
+    // transition takes its exclusive counterpart first, so an old generation
+    // cannot claim after the transition commits and the two paths cannot invert
+    // their lock order.
+    const generation = await lockBillingConfig(tx, 'try-shared');
+    if (!generation) return DEFERRED;
+    // A lifecycle flush can replan from the authoritative mode because it has
+    // not yet read an anchor. Do not discard a stop interval merely because a
+    // different control-plane cache has not refreshed.
+    const mode = generation.mode;
+    if (mode !== 'disabled' && mode !== 'events' && mode !== 'dual' && mode !== 'accumulators') {
+      console.error(`[billing] refusing flush: invalid locked billing.write_mode ${JSON.stringify(mode)}`);
+      return DEFERRED;
+    }
+    const sinks = {
+      ...cachedSinks,
+      mode: mode as typeof cachedSinks.mode,
+      metering: mode !== 'disabled',
+      rows: mode === 'events' || mode === 'dual',
+      accumulators: mode === 'dual' || mode === 'accumulators',
+    };
+    // Disabled flushes settle nothing and must not wait on a watermark while
+    // holding the shared generation lock; that would delay the exclusive resume
+    // operation behind an interval it is about to deliberately forfeit.
+    if (!sinks.metering) return NONE;
+    const resumeMs = generation.resumeAt === '' ? null : Date.parse(generation.resumeAt);
+    if (generation.resumeAt !== '' && !Number.isFinite(resumeMs)) {
+      console.error('[billing] refusing flush: billing.resume_at is invalid; watermark is untouched');
+      return DEFERRED;
+    }
+    // The boundary is read below, AFTER the watermark row lock — see there.
+    let boundaryMs: number | null = null;
     // Read the watermark under a row lock. FOR UPDATE here is belt-and-braces on
     // top of the CAS below: it serializes two terminal flushes racing each other
     // (double DELETE, reaper vs user stop) so the loser sees the advanced value.
@@ -308,13 +488,66 @@ export async function finalizeInterval(args: {
     // back to the column silently never matches and every interval is dropped as a
     // lost race. Comparing the DB's own text to itself is exact by construction.
     const [wm] = await tx.execute(sql`
-      SELECT billed_through, storage_billed_through, finalized_at,
+      SELECT billed_through, storage_billed_through, finalized_at, open_ver,
              billed_through::text         AS billed_txt,
              storage_billed_through::text AS storage_txt
         FROM sandbox_billing_watermark
        WHERE sandbox_id = ${spec.sandboxId}
        FOR UPDATE
     `) as any[];
+
+    // The open segments, read AFTER the FOR UPDATE above and therefore behind the
+    // same row lock. The sampler needs open_ver in its compare-and-swap to fence
+    // this read; the flush does not, because holding the watermark row lock from
+    // the SELECT to the UPDATE serialises it against every other biller by
+    // itself. That is also why a separate statement is safe here and would not
+    // be in the sampler.
+    const openSegs: OpenSegment[] = [];
+    // The flush holds this row's lock from the SELECT through the UPDATE, so the
+    // fence is belt-and-braces against the sampler -- but it is NOT redundant
+    // against the CUTOVER, which bumps open_ver on every watermark without
+    // touching billed_through. Without it a flush that read its anchors before
+    // the cutover still wins afterwards and settles against a boundary that
+    // moved underneath it.
+    const observedOpenVer = Number((wm as any)?.open_ver ?? 0);
+
+    // THE SANDBOX ITSELF MUST STILL EXIST — refuse to debit a ghost.
+    //
+    // sandbox_billing_watermark carries NO foreign key to `sandboxes`, on
+    // purpose: usage is a financial record and has to outlive the row it
+    // describes (see the table comment in db/schema.ts, and the org/user columns
+    // that exist so usage can be attributed without that join). The price of it
+    // is a watermark that stays open and claimable after the row is hard-deleted
+    // — purgeSoftDeletedSandboxes at 30 days, and the failed-start TTL purge,
+    // neither of which touches this table. A live database had four such orphans.
+    //
+    // Nothing else in this function would notice. Every anchor it bills from is
+    // read from the WATERMARK, and the shape and attribution come from the
+    // CALLER's spec, so a stale id — a retry, a queued job, a replayed host
+    // command, a sweep over this table — settles an interval and DEBITS an org
+    // for a sandbox that no longer exists. There was no check anywhere.
+    //
+    // Read inside the settlement transaction and after the watermark's FOR
+    // UPDATE. This refuses an id that was already purged before this read. It
+    // does not lock the sandbox row: a concurrent purge can commit afterwards,
+    // and this settlement then linearizes before that purge as historical
+    // accounting. Placed BEFORE the create-the-missing-watermark branch below,
+    // which would otherwise mint a fresh orphan anchor for a sandbox that is
+    // already gone.
+    //
+    // NONE, not a throw: callers must not start failing for a sandbox that
+    // legitimately disappeared (a delete flush that throws wedges the delete).
+    // Logged at error level because a ghost flush means something upstream is
+    // still holding an id past its row, and that is worth finding.
+    const [alive] = await tx.execute(sql`
+      SELECT 1 AS ok FROM sandboxes WHERE id = ${spec.sandboxId}`) as any[];
+    if (!alive) {
+      console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the sandboxes row is GONE `
+        + '(hard-purged), so this flush would debit an org for a sandbox that no longer exists. Nothing is '
+        + 'metered and the watermark is untouched; the reconciler close-out stamps orphan watermarks '
+        + 'finalized. Something is still holding this id — find it.');
+      return NONE;
+    }
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
@@ -332,10 +565,57 @@ export async function finalizeInterval(args: {
     // Already closed out. A racing sampler or a second delete must bill nothing.
     if (wm.finalized_at) return NONE;
 
-    const computeBaseMs = new Date(wm.billed_through).getTime();
-    const storageBaseMs = wm.storage_billed_through
+    if (sinks.accumulators) {
+      // THE BOUNDARY, READ FROM THE DATABASE AND FROM INSIDE THE ROW LOCK.
+      //
+      // From the database, never the config cache, because loadConfig keeps the
+      // last-known map when a refresh fails: a process with a wedged refresh
+      // would otherwise hold a stale boundary indefinitely and extend a segment
+      // across one it has never heard of. The flush is the likelier offender of
+      // the two writers — it runs on whichever process served the request, not
+      // on the single sampler leader.
+      //
+      // And AFTER the FOR UPDATE above, not before it, which is where this read
+      // used to sit. A cutover committing between the two statements gave a
+      // settlement that goes on to WIN its compare-and-swap but was planned with
+      // no boundary at all, so it extends a segment straight across C and its
+      // lower half is counted as raw rows and inside the segment both. Nothing
+      // errors and the money is right, so only a windowed read shows it. The
+      // boundary's lead time made that window unlikely, not impossible; holding
+      // the same lock for the boundary and for the claim makes it unreachable.
+      const [b] = await tx.execute(sql`
+        SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as any[];
+      boundaryMs = writerBoundaryMs(b?.txt);
+      const rowsSeg = await tx.execute(sql`
+        SELECT id, bill_state, cpu, ram_mb, disk_gb,
+               cpu_price_micros, ram_price_micros, storage_price_micros,
+               period_start::text AS period_start, settled_through::text AS settled_through
+          FROM billing_usage_segments
+         WHERE sandbox_id = ${spec.sandboxId} AND ended_at IS NULL`) as any[];
+      for (const g of rowsSeg) {
+        if (g.bill_state !== 'compute' && g.bill_state !== 'storage') continue;
+        openSegs.push({
+          id: String(g.id), kind: g.bill_state,
+          cpu: g.cpu == null ? null : Number(g.cpu),
+          ramMb: g.ram_mb == null ? null : Number(g.ram_mb),
+          diskGb: g.disk_gb == null ? null : Number(g.disk_gb),
+          cpuPriceMicros: g.cpu_price_micros == null ? null : Number(g.cpu_price_micros),
+          ramPriceMicros: g.ram_price_micros == null ? null : Number(g.ram_price_micros),
+          storagePriceMicros: g.storage_price_micros == null ? null : Number(g.storage_price_micros),
+          periodStartMs: new Date(g.period_start).getTime(),
+          settledThroughMs: new Date(g.settled_through).getTime(),
+        });
+      }
+    }
+
+    const rawComputeBaseMs = new Date(wm.billed_through).getTime();
+    const rawStorageBaseMs = wm.storage_billed_through
       ? new Date(wm.storage_billed_through).getTime()
-      : computeBaseMs;
+      : rawComputeBaseMs;
+    // Floor arithmetic at the persisted epoch but preserve the original anchor
+    // text in the claim below. An old endAt simply produces no post-resume bill.
+    const computeBaseMs = resumeMs == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, resumeMs);
+    const storageBaseMs = resumeMs == null ? rawStorageBaseMs : Math.max(rawStorageBaseMs, resumeMs);
 
     const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs) : 0;
     const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs) : 0;
@@ -356,15 +636,10 @@ export async function finalizeInterval(args: {
     // the accumulators never saw, and the two representations would silently
     // diverge the first time any sandbox stopped — which is every sandbox.
     const rows = buildRows(spec, { computeSecs, storageSecs, prices });
-    // ONE snapshot, threaded into insertRows below. Re-reading the mode inside
-    // insertRows lets a single settlement observe two different generations of
-    // the config — an old accumulator answer and a new rows answer — and that
-    // interval advances the watermark while landing in neither sink.
-    const sinks = billingSinks();
     // A stop or delete must not try to settle anything while metering is off.
-    // Returning NONE leaves the watermark untouched, which is exactly what the
-    // re-enable path relies on: it re-anchors every live sandbox to the moment
-    // billing came back, so a disabled period is never retro-billed.
+    // Returning NONE leaves the watermark untouched. The resume epoch floors
+    // the next successful settlement, so this disabled interval is never
+    // retro-billed.
     if (!sinks.metering) return NONE;
     const accWrite = sinks.accumulators;
     const d = accWrite ? deltaFor(rows) : ZERO_DELTA;
@@ -376,7 +651,12 @@ export async function finalizeInterval(args: {
              life_ram_gib_secs     = life_ram_gib_secs     + ${d.ramGibSecs},
              life_storage_gib_secs = life_storage_gib_secs + ${d.storageGibSecs},
              life_sample_count     = life_sample_count     + 1,
-             open_ver              = open_ver              + 1,` : sql``;
+             open_ver              = open_ver              + 1,
+             -- clock_timestamp(), NOT now() -- see the same stamp in
+             -- billing.ts. A transaction-constant stamp makes a second
+             -- settlement of one watermark in one transaction look exactly like
+             -- a build that cannot stamp at all, and the fence refuses it.
+             seg_writer_at         = clock_timestamp(),` : sql``;
     const claimed = await tx.execute(sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
@@ -389,11 +669,19 @@ export async function finalizeInterval(args: {
              updated_at = now()
        WHERE sandbox_id = ${spec.sandboxId}
          AND billed_through = ${String(wm.billed_txt)}::timestamptz
-         AND finalized_at IS NULL
-       RETURNING sandbox_id
+         AND finalized_at IS NULL${accWrite ? sql` AND open_ver = ${observedOpenVer}` : sql``}
+       RETURNING sandbox_id, open_ver
     `) as any[];
     // Lost the race. Roll back rather than write rows against a stale interval.
     if (claimed.length === 0) return NONE;
+
+    // An events-mode resume still has to close a segment opened by a prior dual
+    // generation. The ordinary segment planner is inactive in events mode, and
+    // the shared generation lock excludes a concurrent transition while this
+    // winner closes it.
+    if (!accWrite && resumeMs != null && (rawComputeBaseMs < resumeMs || rawStorageBaseMs < resumeMs)) {
+      await closeOpenSegments(tx, 'reanchor', { sandboxIds: [spec.sandboxId] });
+    }
 
     // One period literal for this settlement, shared by the accrual upsert and
     // the debit update. ISO text plus an explicit cast: a Date bound through
@@ -401,6 +689,69 @@ export async function finalizeInterval(args: {
     const period = new Date(periodStartMs(endAt.getTime())).toISOString();
     await insertRows(tx, rows, endAt, sinks.rows);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
+
+    if (accWrite) {
+      // A terminal flush closes BOTH resources: after finalized_at is stamped no
+      // further interval is ever billed for this sandbox, so a segment left open
+      // would sit there for good, read as still accruing by every windowed
+      // reader (which uses settled_through as the effective end) and block the
+      // partial unique index if the sandbox id were ever reused.
+      //
+      // A stop flush closes compute only. Storage keeps accruing: a stopped
+      // rootfs still occupies NVMe, which is the whole reason the two watermarks
+      // are separate.
+      const billable = terminal
+        ? { compute: false, storage: false }
+        : { compute: !computeUntil, storage: billStorage && num(spec.diskGb) > 0 };
+      const plan = planSegments({
+        sandboxId: spec.sandboxId,
+        orgId: spec.orgId,
+        userId: spec.userId ?? null,
+        open: openSegs,
+        settlements: settlementsFromRows({
+          rows,
+          // Both bases are the watermarks observed above. The flush has no
+          // started_at clamp of its own: computeUntil already decides whether
+          // compute is billed at all.
+          computeFromMs: computeBaseMs, computeSecs,
+          storageFromMs: storageBaseMs, storageSecs,
+          toMs: endMs,
+          shape: { cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb },
+          prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
+        }),
+        billable,
+        newOpenVer: Number(claimed[0]?.open_ver ?? 0),
+        // Resolved once, from the same config generation as `sinks` above. A
+        // delayed flush -- one whose endAt was captured before the cutover but
+        // which settles after it -- must not extend a segment across the
+        // boundary, or its seconds are counted as raw rows AND inside the
+        // segment.
+        boundaryMs,
+      });
+      // The terminal close is stamped with 'delete' rather than the planner's
+      // 'stop'/'flag', because which of the two it would have said is an
+      // accident of which resource stopped first and the question a reader
+      // actually asks of a closed segment is whether the sandbox is gone.
+      if (terminal) for (const c of plan.close) c.reason = 'delete';
+      await applySegmentPlans(tx, [plan]);
+
+      // SETTLE, THEN CLOSE. The plan above folds this flush's final seconds into
+      // the segment -- which is right, those seconds were billed -- but the
+      // planner only closes a resource that produced NO settlement. A stop
+      // flush produces one and then compute stops for good, so without this the
+      // compute segment would be left open across the stop, keep its slot in the
+      // partial unique index, and read as still accruing to every windowed
+      // reader (which takes settled_through as the effective end). The same
+      // applies to both resources on a terminal flush.
+      //
+      // Idempotent by construction: it closes only rows that are still open, so
+      // when the planner already closed them this matches nothing.
+      const done = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
+      if (done.length > 0) {
+        await closeOpenSegments(tx, terminal ? 'delete' : 'stop',
+          { sandboxIds: [spec.sandboxId], kinds: done });
+      }
+    }
 
     // Period accrual, same transaction, winners only (we hold the claim).
     if (accWrite && micros > 0) {
@@ -431,20 +782,34 @@ export async function finalizeInterval(args: {
 
     // Settle, in this transaction. The claim above is the promise that these
     // seconds are paid for; if the debit cannot be written, the claim must not
-    // survive either, or the interval is lost forever (the next start re-stamps
-    // started_at, so no later sampler can pick it up).
+    // survive either, or the interval is lost. A later explicit flush can still
+    // retry it, but the sampler will not pick it up after a restart.
     const key = usageIdempotencyKey(spec.sandboxId, String(wm.billed_txt), String(wm.storage_txt ?? wm.billed_txt));
     let debitedMicros = 0;
     if (enforced && Math.round(micros) > 0) {
-      await useCredits({
+      const res = await useCredits({
         orgId: spec.orgId,
         amountMicros: micros,
         idempotencyKey: key,
         description: 'sandbox usage',
-        metadata: { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush' },
+        // `period` is the accrual period this debit pays for, which is derived
+        // from endAt and NOT from when the row is written: a sandbox that stops
+        // at 23:59 on the last day of a month can be finalized after midnight,
+        // so created_at would put the debit in the wrong period. The reconciler
+        // matches on this key; without it, correct billing across a month
+        // boundary reads as `ledger_mismatch`.
+        metadata: { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush', period },
         tx,
       });
-      debitedMicros = Math.round(micros);
+      // ONLY WHAT ACTUALLY MOVED. A replay of this interval's key applies
+      // nothing, so reporting it as debited would both overstate the charge to
+      // the caller and — through debited_micros below — leave the column
+      // permanently ahead of the ledger it is supposed to equal.
+      if (!res.applied) {
+        console.warn(`[billing] debit already applied, not charging again sandbox=${spec.sandboxId} key=${key} ` +
+                     `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
+      }
+      debitedMicros = res.applied ? Math.round(micros) : 0;
       // The cash column, in the SAME transaction as the debit it records.
       //
       // Without this the flush charged real money and left debited_micros
@@ -453,7 +818,7 @@ export async function finalizeInterval(args: {
       // the first one onward — and the reconciler that gates the cutover would
       // have been comparing against a number that was wrong by construction.
       // The sampler has always done this; only the flush was missing it.
-      if (accWrite) {
+      if (accWrite && debitedMicros > 0) {
         await tx.execute(sql`
           UPDATE billing_usage_period_org
              SET debited_micros = debited_micros + ${debitedMicros}, updated_at = now()
@@ -465,6 +830,7 @@ export async function finalizeInterval(args: {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros, debited: debitedMicros > 0,
       idempotencyKey: micros > 0 ? key : null,
+      deferred: false,
     };
   };
 

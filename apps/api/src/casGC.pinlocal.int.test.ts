@@ -22,14 +22,16 @@
 // The S3 sweep must keep protecting archived entries regardless: there S3 is
 // the backing store and a wrong delete is permanent loss.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, beforeAll, afterAll, describe, test } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { liveManifestKeys } from './casGC';
+import { liveManifestKeys, localGcHostId } from './casGC';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let hostId = '';
+let replicaHostId = '';
+let unrelatedHostId = '';
 let tplId = '';
 let orgId = '';
 const sbxIds: string[] = [];
@@ -54,6 +56,8 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   hostId = await makeHost(pg, { state: 'ready' });
+  replicaHostId = await makeHost(pg, { state: 'ready' });
+  unrelatedHostId = await makeHost(pg, { state: 'ready' });
   tplId = await makeTemplate(pg);
   orgId = await makeOrg(pg);
   // makeTemplate leaves manifest_s3_key null, which excludes it from the live
@@ -69,7 +73,9 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
   }
   if (tplId) await pg`DELETE FROM templates WHERE id = ${tplId}`;
-  if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  for (const id of [hostId, replicaHostId, unrelatedHostId]) {
+    if (id) await pg`DELETE FROM hosts WHERE id = ${id}`;
+  }
   if (orgId) await cleanupOrg(pg, orgId);
   await pg.end();
 });
@@ -112,6 +118,84 @@ describe('pinLocal: only archived sandboxes stop pinning host chunks', () => {
       expect(mine.length, `${s} should list 2 manifests`).toBe(2);
       expect(mine.every((m) => m.pinLocal), `${s} must pin locally`).toBe(true);
     }
+  });
+});
+
+describe('pinLocal: an identified host pins only snapshots it can serve', () => {
+  dbTest('the sandbox current host pins running, stopped, and archiving snapshots', async () => {
+    for (const state of ['running', 'stopped', 'archiving']) {
+      const id = await snapped(state);
+      const mine = forSbx(await liveManifestKeys(hostId), id);
+      expect(mine, `${state} current-host manifests`).toHaveLength(2);
+      expect(mine.every((m) => m.pinLocal), `${state} must pin on its current host`).toBe(true);
+    }
+  });
+
+  dbTest('a current-version replica host pins the snapshot', async () => {
+    const id = await snapped('stopped');
+    await pg!`UPDATE sandboxes SET snap_version = 7 WHERE id = ${id}`;
+    await pg!`INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version)
+              VALUES (${id}, ${replicaHostId}, 7)`;
+    const mine = forSbx(await liveManifestKeys(replicaHostId), id);
+    expect(mine).toHaveLength(2);
+    expect(mine.every((m) => m.pinLocal)).toBe(true);
+  });
+
+  dbTest('a stale replica row does not pin the current snapshot', async () => {
+    const id = await snapped('stopped');
+    await pg!`UPDATE sandboxes SET snap_version = 8 WHERE id = ${id}`;
+    await pg!`INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version)
+              VALUES (${id}, ${replicaHostId}, 7)`;
+    const mine = forSbx(await liveManifestKeys(replicaHostId), id);
+    expect(mine).toHaveLength(2);
+    expect(mine.every((m) => m.pinLocal === false)).toBe(true);
+  });
+
+  dbTest('an unrelated host does not pin running, stopped, or archiving snapshots', async () => {
+    for (const state of ['running', 'stopped', 'archiving']) {
+      const id = await snapped(state);
+      const mine = forSbx(await liveManifestKeys(unrelatedHostId), id);
+      expect(mine, `${state} unrelated-host manifests`).toHaveLength(2);
+      expect(mine.every((m) => m.pinLocal === false), `${state} must not pin on an unrelated host`).toBe(true);
+    }
+  });
+
+  dbTest('archived snapshots never pin, even on the current or replica host', async () => {
+    const id = await snapped('archived');
+    await pg!`UPDATE sandboxes SET snap_version = 9 WHERE id = ${id}`;
+    await pg!`INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version)
+              VALUES (${id}, ${replicaHostId}, 9)`;
+    for (const requestingHost of [hostId, replicaHostId]) {
+      const mine = forSbx(await liveManifestKeys(requestingHost), id);
+      expect(mine).toHaveLength(2);
+      expect(mine.every((m) => m.pinLocal === false)).toBe(true);
+    }
+  });
+
+  dbTest('unknown host identity retains the conservative legacy pin set', async () => {
+    const ids = await Promise.all(['running', 'stopped', 'archiving'].map((state) => snapped(state)));
+    for (const unknown of [undefined, null, '', '   ']) {
+      const all = await liveManifestKeys(unknown);
+      for (const id of ids) {
+        const mine = forSbx(all, id);
+        expect(mine).toHaveLength(2);
+        expect(mine.every((m) => m.pinLocal)).toBe(true);
+      }
+    }
+  });
+});
+
+describe('request host identity is accepted only from authenticated host context', () => {
+  test('bound host auth supplies the local GC identity', () => {
+    expect(localGcHostId({ role: 'host', hostId: ' host_1 ', hostIdSource: 'binding' })).toBe('host_1');
+  });
+
+  test('admin, legacy-name, bootstrap/unbound host, and blank identities stay conservative', () => {
+    expect(localGcHostId({ role: 'admin', hostId: 'host_1', hostIdSource: 'binding' })).toBeNull();
+    expect(localGcHostId({ role: 'host', hostId: 'host_1', hostIdSource: 'legacy-name' })).toBeNull();
+    expect(localGcHostId({ role: 'host' })).toBeNull();
+    expect(localGcHostId({ role: 'host', hostId: '   ', hostIdSource: 'binding' })).toBeNull();
+    expect(localGcHostId(undefined)).toBeNull();
   });
 });
 

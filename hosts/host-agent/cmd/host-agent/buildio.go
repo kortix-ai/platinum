@@ -1460,7 +1460,8 @@ func maybeSudo(argv []string) []string {
 // and would put background stop work back in a position to hold every slot.
 var cloneGate = newHeavyGate(4, 3)
 
-// backupPauseGate serializes the PAUSE window of sandbox backups on this host.
+// backupPauseGate serializes the reflink-and-integrity window of sandbox backups
+// on this host.
 //
 // Sized from measurement, like cloneGate: one reflink of a 60 GiB rootfs costs
 // ~6s in isolation, but four concurrent backups produced 28-51s pauses on prod
@@ -1468,8 +1469,8 @@ var cloneGate = newHeavyGate(4, 3)
 // answering nothing. Serial, because backups are hourly background maintenance
 // whose queueing costs nobody anything.
 //
-// Covers pause→reflink→resume only. The tar+zstd+S3 upload that follows runs
-// for minutes with the VM running and must NOT hold this slot.
+// Covers reflink→offline fsck only. The tar+zstd+S3 upload that follows runs for
+// minutes with the VM running and must NOT hold this slot.
 var backupPauseGate = make(chan struct{}, 1)
 
 // ── the aggregate reflink bound ──────────────────────────────────────────────
@@ -1583,6 +1584,19 @@ var errReflinkBusy = errors.New("host reflink capacity exhausted")
 // 244,982 / 495,676 ms, which reads as a filesystem doing wildly variable work
 // and is actually one number of work under wildly variable queue.
 func runReflink(what string, background bool, argv ...string) (out []byte, queuedMs, workMs int64, err error) {
+	return runReflinkAdmitted(what, background, nil, argv...)
+}
+
+// runReflinkAdmitted is runReflink with a hook fired once the host's reflink
+// slot is HELD and immediately before the copy starts.
+//
+// The backup's filesystem freeze needs exactly that instant and no earlier. A
+// freeze taken before the gate would spend its whole deadline queueing — under
+// contention this host has recorded 200.8 s of queue on a single backup — and
+// the guest would be blocked from writing for all of it, having gained nothing:
+// the image is only at risk during the copy. Nothing else needs the hook, so it
+// stays nil for every other caller and the gate logic has one implementation.
+func runReflinkAdmitted(what string, background bool, onAdmit func(), argv ...string) (out []byte, queuedMs, workMs int64, err error) {
 	tq := time.Now()
 	if !reflinkGate.acquireWithin(background, reflinkMaxWait) {
 		inUse, bgInUse, fgWaiting := reflinkGate.stats()
@@ -1594,6 +1608,9 @@ func runReflink(what string, background bool, argv ...string) (out []byte, queue
 	}
 	defer reflinkGate.release(background)
 	queuedMs = time.Since(tq).Milliseconds()
+	if onAdmit != nil {
+		onAdmit()
+	}
 	t0 := time.Now()
 	out, err = exec.Command(argv[0], argv[1:]...).CombinedOutput()
 	workMs = time.Since(t0).Milliseconds()

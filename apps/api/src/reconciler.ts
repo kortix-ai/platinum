@@ -30,31 +30,143 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
-import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
-import { sql, eq, and, type SQL } from 'drizzle-orm';
+import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsGitProjects, juicefsGitWorkspaces, juicefsGitCheckpoints, juicefsGitMerges } from './db/schema';
+import { sql, eq, and, or, inArray, isNull, type SQL } from 'drizzle-orm';
+import { ulid } from 'ulid';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
+import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
+import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
+import { findVolumeMountPathCollision } from './volumeMountPaths';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
+import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeEnabledOrgIds, billingSinks } from './config';
 import { auditRaw } from './audit';
-import { finalizeInterval, isComputeState } from './billingFinalize';
+import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
+// Re-exported, not redefined: the counters moved to billingFinalize.ts so every
+// call site of the flush can reach them (see the comment there), and server.ts's
+// /metrics keeps importing the same name from the same module it always has.
+export { transitionSettlementLosses } from './billingFinalize';
+import { closeOpenSegments } from './billingSegmentWriter';
+import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE } from './destruction';
+import { openSharedVolumeStorage } from './sharedVolumeStorage';
+import {
+  dispatchPendingSharedVolumeAttachments,
+  moveSharedVolumeAttachmentsToHost,
+  repairLegacySharedVolumeReplayAttachments,
+  sharedVolumeAttachmentManifest,
+} from './sharedVolumeAttachmentDispatch';
+import { revokeOrphanedOpeningSharedVolumeGateways } from './sharedVolumeWriteGateway';
+import { dispatchPendingJuicefsAttachments, reconcileJuicefsEmergencyWriteLock, reconcileJuicefsManualAttachTransportFences, MANUAL_ATTACH_TRANSPORT_FENCE_ERROR, lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
+import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
+import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
+import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefsBootstrap, hostSupportsJuicefsSnapshots, juicefsBootstrapHostSqlGate, juicefsHostSqlGate, juicefsSnapshotHostSqlGate } from './juicefsHostCapability';
+import { getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, juicefsHostStageOperationId } from './juicefsVolumeOperations';
+import { markJuicefsEvidenceCleanupConfirmed, reconcileJuicefsUsageEvidenceOutbox, recordVerifiedJuicefsUsageEvidence } from './juicefsUsageEvidence';
+import { markJuicefsGitEvidenceCleanupConfirmed, reconcileJuicefsGitUsageEvidenceOutbox, recordVerifiedJuicefsGitUsageEvidence } from './juicefsGitUsageEvidence';
+import { lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
+import { advanceJuicefsFilesystemRecoveryReattach, advanceJuicefsFilesystemRecoveryRootFencing, dispatchPendingJuicefsFilesystemRecoveryIncidentAcks, dispatchPendingJuicefsGitProjectQuotaRecovery, dispatchPendingJuicefsQuotaRecovery, dispatchPendingJuicefsRootRecoveryAcks, finalizeJuicefsFilesystemRecoveryEpoch, releaseQuotaRecoveryAttachmentLeases } from './juicefsQuotaRecovery';
+
+/**
+ * Settle the interval a reconciler transition just ended.
+ *
+ * Every pass in this file that moves a sandbox out of a COMPUTE state — the
+ * phantom reaper, the stuck-'stopping' converge, the host-loss failover — used
+ * to write the new state and stop there. The residual since the last 60 s sample
+ * was simply lost, and lost permanently: the sampler floors the compute base at
+ * started_at, which the next /start re-stamps, so no later cycle can ever reach
+ * those seconds again. The deleted-watermark close-out (§3.53) is not a net for
+ * this either — it only ever looks at rows with deleted_at set, and none of
+ * these transitions tombstones anything.
+ *
+ * `endAt` and `computeUntil` are the caller's CAPTURED transition facts, from
+ * the same statement that wrote the state. Re-reading them here is the over-bill
+ * finalizeInterval was written to make impossible.
+ *
+ * Never terminal: every state these passes converge to is recoverable, so the
+ * watermark stays open. Re-settling is safe regardless — the compare-and-swap
+ * means a second call over an already-settled interval writes nothing.
+ */
+async function settleTransition(args: {
+  id: string; orgId: string; userId: string | null;
+  cpu: number; ramMb: number; diskGb: number;
+  endAt: Date; computeUntil: boolean; label: string;
+  /**
+   * Platform inventory. `pool:true` is the one and only row the sampler
+   * excludes, by exactly this predicate (billing.ts candidate query:
+   * `(s.metadata->>'pool')::text IS DISTINCT FROM 'true'`), so a pool VM's
+   * watermark has never moved and a flush here would book its whole life.
+   */
+  pool?: boolean;
+  /** An open transaction to settle inside, so the claim and its bill are one commit. */
+  tx?: any;
+}): Promise<void> {
+  // Two skips, and they do NOT share a justification — the earlier wording said
+  // the sampler excluded both, and it does not:
+  //   pool:true      — genuinely invisible to the sampler (the predicate above),
+  //                    so its watermark still sits at creation and one flush
+  //                    would bill the whole life of the box in a single row.
+  //   BUILDER_ORG_ID — SAMPLED, like any other org. The candidate query filters
+  //                    on `pool` and nothing else, so a builder-org VM that is
+  //                    not marked pool:true is metered on the normal 60 s
+  //                    cadence and its watermark does advance. Skipping it here
+  //                    therefore drops only the residual since the last sample,
+  //                    which is accepted because the org is our own — not
+  //                    because the sampler had already excluded it.
+  if (args.pool || args.orgId === BUILDER_ORG_ID) return;
+  try {
+    const res = await finalizeInterval({
+      spec: { sandboxId: args.id, orgId: args.orgId, userId: args.userId,
+              cpu: args.cpu, ramMb: args.ramMb, diskGb: args.diskGb },
+      endAt: args.endAt,
+      computeUntil: args.computeUntil,
+      terminal: false,
+      tx: args.tx,
+    });
+    // A deferral is a lost interval, not an ordinary "nothing to bill" — see
+    // noteDeferredSettlement, which every call site of the flush now shares.
+    if (res.deferred) {
+      noteDeferredSettlement(args.id, args.label);
+    } else if (res.billed) {
+      console.log(`[billing] ${args.label} flush ${args.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
+                  `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
+    }
+  } catch (e: any) {
+    noteFailedSettlement();
+    // Logged, never rethrown. A convergence that cannot be billed must still
+    // converge — a row wedged in a transient state accrues far more than the
+    // residual is worth. The savepoint rolled the claim back, so the interval
+    // stays claimable, but nothing else will come for it: say so loudly.
+    console.error(`[billing] ${args.label} flush FAILED for ${args.id} — residual unbilled: ${e?.message ?? e}`);
+  }
+}
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
+// Object storage deletion is intentionally bounded. A control-plane reaper
+// must never turn one tenant's huge prefix into an unbounded request or hold
+// the 10-second fleet reconciliation loop hostage.
+export const SHARED_VOLUME_REAP_OBJECTS_PER_PAGE = 100;
+export const SHARED_VOLUME_REAP_VOLUMES_PER_PASS = 2;
+let sharedVolumeReapRunning = false;
+let sharedVolumeUsageReconcileRunning = false;
+let lastSharedVolumeUsageReconcileAt = 0;
+const SHARED_UPLOAD_STALE_MS = 60 * 60_000;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
 // whatever it was doing as unrecoverable and fail it over. Intentionally longer
@@ -78,6 +190,27 @@ const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 // be lost are the newest ones. The steady-state interval is a tuning knob; the
 // first copy is a durability floor, so it is deliberately not the same number.
 export const FIRST_BACKUP_AFTER_MIN = 3;
+
+// The ceiling on how long a FAILED backup keeps its sandbox out of the claim.
+//
+// THE INCIDENT (prod, 2026-08-29). sbx_01M12R2XWZNZSJHTTF09Y279D1 produced 475
+// failed sandbox.backup commands across 1,425 attempts in 9.4 hours — a fresh
+// chain roughly every 64 seconds — and 1,428 Better Stack pages with it. Nothing
+// was wrong with the claim's arithmetic: last_backup_at is stamped ONLY on a
+// 'done' completion, so a sandbox whose backup fails for a REASON THAT WILL NOT
+// GO AWAY never advances that timestamp and is therefore due on every single
+// cycle, forever. The retry budget bounds one chain (max_attempts=3); it does
+// nothing about the next chain 64 seconds later.
+//
+// So a terminally-failed backup chain now consumes the interval it failed in,
+// capped here. A sandbox on the default 60-minute interval retries in an hour
+// instead of in a minute; a sandbox on a 24-hour interval retries in 6 hours
+// rather than waiting a day, because the failure may well have been transient
+// and durability is the thing this whole subsystem exists for. 360 min is the
+// compromise: long enough that a permanently-broken box costs ~4 chains a day
+// instead of ~1,350, short enough that a genuine outage's recovery is measured
+// in hours, not days.
+export const BACKUP_FAILURE_BACKOFF_MAX_MIN = 360;
 
 // How many backups may be IN FLIGHT on one host before this cycle stops adding
 // more. Equal to the host-agent's archiveGate capacity (hosts/host-agent/cmd/
@@ -135,7 +268,7 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  * Claim the sandboxes due for a backup this cycle, flipping them to
  * backup_state='pending' so the next cycle can't claim them twice.
  *
- * Four rules beyond "is it due", two of which are ONE fact asked twice:
+ * Five rules beyond "is it due", two of which are ONE fact asked twice:
  *   • at most ONE NEW claim per host per cycle (DISTINCT ON (host_id)) — backups
  *     are tar+S3 and starting 25 at once saturates the NIC (2026-07-21 storm).
  *   • this SANDBOX has no backup in flight. That exclusion used to read
@@ -155,6 +288,18 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  *     callback nor a stuck command can wedge a sandbox, or a whole host, out of
  *     backups. Starvation is impossible by construction, not by a reaper that
  *     also has to work.
+ *   • a backup chain that recently EXHAUSTED ITS RETRY BUDGET backs this sandbox
+ *     off for the interval it failed in (capped at
+ *     BACKUP_FAILURE_BACKOFF_MAX_MIN). last_backup_at moves only on 'done', so
+ *     without this a permanently-failing sandbox is permanently due: 475 failed
+ *     commands / 1,425 attempts in 9.4 h and 1,428 pages from ONE box on prod,
+ *     2026-08-29. Like the in-flight window it is a fact that expires on its own
+ *     — finished_at is written once and never refreshed — so no state has to be
+ *     cleared for a healthy sandbox to resume. attempts >= max_attempts is what
+ *     keeps it off the failures the platform does NOT call failures: a benign
+ *     one (the auto-stop race, "not running on this host") is finalized on
+ *     attempt 1 by design and must never cost a stopped-then-restarted sandbox
+ *     its first off-host copy.
  *   • never-backed-up sandboxes are claimed FIRST. The old ordering sorted on
  *     COALESCE(last_backup_at, created_at), which ranks a sandbox that has NO
  *     copy anywhere (recent created_at) BELOW one that already has an hour-old
@@ -191,6 +336,14 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
         FROM ${sandboxes} s
        WHERE state = 'running'
          AND backup_interval_min > 0
+         -- Only runtimes that declare the snapshot capability.
+         -- backup_interval_min defaults to 60 for EVERY sandbox, so without
+         -- this the sweep backs up any runtime that exists -- including a cell,
+         -- which declares snapshot:false and has the API gate /snapshots and
+         -- /archive on exactly that. An automatic VM-image backup is that
+         -- capability model being contradicted by a cron, and it duplicates,
+         -- hourly and per sandbox, state LTX already replicates to orgs/<org>/.
+         AND s.runtime IN (${sql.join(BACKUP_ELIGIBLE_RUNTIMES.map(r => sql`${r}`), sql`, `)})
          AND NOT EXISTS (SELECT 1 FROM live l WHERE l.sandbox_id = s.id)
          AND host_id IS NOT NULL
          AND COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0)
@@ -202,10 +355,134 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
                    THEN created_at     < NOW() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN})
                    ELSE last_backup_at < NOW() - (backup_interval_min || ' minutes')::INTERVAL
               END)
+         -- A backup chain that EXHAUSTED ITS RETRY BUDGET consumes the interval
+         -- it failed in, capped at BACKUP_FAILURE_BACKOFF_MAX_MIN. A failure the
+         -- retry machinery itself declined to retry is not one — see the
+         -- attempts/max_attempts note below.
+         --
+         -- last_backup_at only advances on a 'done' completion, so a sandbox
+         -- whose backup fails for a reason that will not go away is due on
+         -- EVERY cycle for ever. Prod 2026-08-29,
+         -- sbx_01M12R2XWZNZSJHTTF09Y279D1: 475 failed sandbox.backup commands
+         -- over 1,425 attempts in 9.4 h (one chain per ~64 s) and 1,428 pages.
+         -- max_attempts bounds a chain; it says nothing about the next chain a
+         -- minute later. This is the only thing between the two.
+         --
+         -- IT EXPIRES BY ITSELF, which is the requirement LIVE_BACKUP_CMDS
+         -- (hostCommandPolicy.ts) states at length and the reason backup_state
+         -- was removed as a claim gate: a fact that stays true until someone
+         -- remembers to clear it IS the wedge, and the next clearer can be
+         -- forgotten exactly as the last one was. There is no new column and no
+         -- clearer here. finished_at on a failed row is written ONCE — by the
+         -- finalize in api/hosts.ts or by the visibility reaper (§3.1) — and is
+         -- never refreshed, so the exclusion decays monotonically from the
+         -- instant it is created and cannot be extended by anything. A chain
+         -- that stops failing writes a 'done' row instead, last_backup_at
+         -- advances, and this predicate stops mattering at all.
+         --
+         -- Fail-open in both directions: the 7-day host_commands purge can only
+         -- SHORTEN a backoff (a deleted row excludes nothing), and the window is
+         -- LEAST(interval, cap) so it can never exceed the interval the sandbox
+         -- already agreed to wait.
+         --
+         -- NOT EXISTS, never "id NOT IN (…)": sandbox_id is nullable, and one
+         -- NULL makes NOT IN answer NULL for every row — the claim would match
+         -- nothing at all, fleet-wide. See the caller note on LIVE_BACKUP_CMDS.
+         --
+         -- LIVE_BACKUP_CMDS is deliberately NOT changed to carry this. It is
+         -- shared with the manual POST /:id/backup claim site — a user who
+         -- explicitly asks for a backup must never be refused because an
+         -- automatic one failed — and with the per-host in-flight count, where a
+         -- finished command must stop occupying an archiveGate slot immediately.
+         --
+         -- WHICH FAILURES COUNT, AND WHY THE TEST IS THE RETRY COUNTER.
+         --
+         -- status='failed' alone is far too wide, because this platform
+         -- deliberately routes non-failures through that same terminal status.
+         -- The expensive one is the auto-stop race: backup_interval_min=60 and
+         -- the auto-stop reaper at 60 min collide deterministically, the host
+         -- answers "not running on this host", and api/hosts.ts files that as
+         -- backup_state='none' — "not a backup failure — the box is simply no
+         -- longer running". Prod over 7 days: 26 such failures, 25 of them
+         -- against a box already stopped or deleted. Backing THOSE off would
+         -- mean a sandbox that stopped and restarted goes up to a whole interval
+         -- (6 h at the cap) with no off-host copy and never reaches
+         -- FIRST_BACKUP_AFTER_MIN — the node-2 data-loss shape, reintroduced by
+         -- the fix for a paging storm.
+         --
+         -- attempts vs max_attempts separates the two with no new state and no
+         -- text matching, because the retry machinery ALREADY encodes the
+         -- distinction on this very row:
+         --
+         --   • isBenignCommandFailure (buildRetry.ts), consulted at
+         --     api/hosts.ts §complete, SHORT-CIRCUITS the retry — "there is
+         --     nothing a retry can do except send the host another no-op". A
+         --     benign backup failure therefore finalizes on attempt 1 of 3.
+         --   • every other failure reaches status='failed' only by running out
+         --     of budget: the completion path retries while
+         --     attempts+1 < max_attempts, and the visibility reaper (§3.1)
+         --     re-enqueues on exactly the same test before its sibling UPDATE
+         --     marks the survivor failed with attempts+1.
+         --
+         -- The benign short-circuit is the ONLY early-terminal path a
+         -- sandbox.backup has (it is not a build op, so the classified
+         -- build-terminal arm cannot fire, and the orphan sweep at §3 only
+         -- touches commands whose sandbox is already deleted — rows this claim
+         -- excludes anyway). So attempts >= max_attempts IS "the system tried
+         -- everything it knows and the copy still does not exist".
+         --
+         -- The incident matches it exactly: 1,425 attempts across 475 commands
+         -- on 2026-08-29 is 3.0 attempts per chain — every single one of them
+         -- exhausted. Nothing this predicate needs to catch is lost.
+         --
+         -- ONE MECHANISM, NOT A DENYLIST, and deliberately not a second one.
+         -- The unfrozen-capture refusal (isSelfHealingCaptureRefusal, whose
+         -- observed 2026-08-21/22 cases uploaded clean on retry within ~2
+         -- minutes) and errReflinkBusy ("saturated, not broken ... retry
+         -- elsewhere") both KEEP their retry budget on purpose, so they only
+         -- ever produce a row this clause sees after failing three times in a
+         -- row — which is no longer the self-healing case and is worth an
+         -- interval's pause either way, especially for a saturated host where
+         -- re-queueing adds queue to the thing that is queue-bound. Matching
+         -- their message text here would mean a copy of the host's exact wording
+         -- living inside a SQL template literal that no compiler checks, going
+         -- stale the day the host rewords it, and the failure mode of that drift
+         -- is silent. The host-side isDeferredNotFailed is sandbox.delete-only
+         -- and cannot reach this op; isSubjectGoneFailure is the host's mirror
+         -- of the same "not running" wording the benign short-circuit above
+         -- already handles. One rule covers all of them.
+         --
+         -- THIS IS NOT backup_state-AS-A-GATE COMING BACK — read the
+         -- LIVE_BACKUP_CMDS note (hostCommandPolicy.ts) in full. What wedged 12
+         -- running prod sandboxes out of backup for up to 4.81 days was an
+         -- exclusion keyed on a COLUMN WITH NO CLOCK ON IT, cleared by exactly
+         -- one code path, so one lost completion excluded a sandbox for ever.
+         -- Neither half of this clause is that. attempts/max_attempts live on
+         -- the same immutable failed row as finished_at, are never touched again
+         -- once it is terminal, and are not a status anything has to reset; and
+         -- the TIME clause, not the counter, is still the only thing that
+         -- decides when the exclusion ENDS. The counter can only ever NARROW the
+         -- excluded set — it cannot exclude a row the interval was not already
+         -- excluding — so the worst it can do is back a failing box off LESS.
+         AND NOT EXISTS (
+           SELECT 1 FROM ${hostCommands} f
+            WHERE f.sandbox_id = s.id
+              AND f.op = 'sandbox.backup'
+              AND f.status = 'failed'
+              AND f.attempts >= f.max_attempts
+              AND f.finished_at > NOW() - make_interval(
+                    mins => LEAST(s.backup_interval_min, ${BACKUP_FAILURE_BACKOFF_MAX_MIN}))
+         )
        ORDER BY host_id, (last_backup_at IS NOT NULL), COALESCE(last_backup_at, created_at) ASC
     )
+    -- The due CTE is a statement snapshot. A user DELETE can commit after that scan
+    -- but before this UPDATE obtains the row lock; re-check the terminal fence
+    -- here so PostgreSQL's EvalPlanQual sees the committed tombstone rather
+    -- than publishing a backup command from the stale candidate list.
     UPDATE ${sandboxes} SET backup_state = 'pending'
      WHERE id IN (SELECT id FROM due)
+       AND state = 'running'
+       AND deleted_at IS NULL
     RETURNING id, host_id
   `);
   return rows as any[];
@@ -236,6 +513,26 @@ const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','
 // lifecycle command is a stop has no start in existence to be stuck in.
 // See reconcileStuckTransitions for the 2026-08-12 deletion this encodes.
 export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.restore']);
+
+// A transition claim is committed before its host command is inserted.  During
+// that narrow hand-off, the latest terminal lifecycle command can still be the
+// stop that preceded the claim.  Do not use last_activity_at (guest traffic can
+// move it) or started_at (it is the actual-boot/billing anchor): this timestamp
+// is written atomically with every start-like claim and nowhere else.
+// The longest pre-command branch fetches stop-snap refs inline (45s). Keep
+// enough margin for that legitimate hand-off; anything beyond this is an
+// abandoned claim that the reconciler must recover.
+export const START_CLAIM_GRACE_MS = 90_000;
+
+export function shouldRevertStartWithoutCommand(row: {
+  state: unknown;
+  cmd_op: unknown;
+  claim_fresh: unknown;
+}): boolean {
+  const startLike = row.state === 'starting' || row.state === 'resuming';
+  return startLike && !START_OPS.has(String(row.cmd_op))
+    && row.claim_fresh !== true;
+}
 
 // ── PROOF, NOT SUSPICION ────────────────────────────────────────────────────
 // #606 ("a host going quiet must not schedule the destruction of intact customer
@@ -453,6 +750,2377 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
   }
   if (s3Keys.length) void reapS3Keys(s3Keys);
   return { purged: (reapedSbxs as any[]).length, held: heldN };
+}
+
+/**
+ * Reap tombstoned Shared Volume data a bounded page at a time.
+ *
+ * The database tombstone is the source of truth: a CP crash or an S3 outage
+ * leaves the row observable and eligible for the next pass. `removeVolumePage`
+ * always lists from the isolated prefix again, so partial deletes are safe to
+ * retry without persisting an invalidated S3 continuation token.
+ */
+export async function reapDeletedSharedVolumes(): Promise<void> {
+  if (sharedVolumeReapRunning) return;
+  sharedVolumeReapRunning = true;
+  try {
+    const namespaceFingerprint = configuredSharedVolumeFingerprint();
+    const candidates = await db.execute(sql`
+      SELECT v.id, v.org_id, v.storage_config_fingerprint
+        FROM ${volumes} v
+       WHERE v.driver = 'object_fuse'
+         AND v.deleted_at IS NOT NULL
+         AND v.deletion_completed_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM ${volumeAttachments} a
+            WHERE a.volume_id = v.id
+              AND a.detached_at IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM volume_write_leases w
+            WHERE w.volume_id = v.id
+              AND w.expires_at > NOW()
+         )
+       ORDER BY v.deletion_started_at NULLS FIRST, v.deleted_at
+       LIMIT ${SHARED_VOLUME_REAP_VOLUMES_PER_PASS}
+    `) as Array<{ id: string; org_id: string; storage_config_fingerprint: string | null }>;
+
+    for (const volume of candidates) {
+      if (!namespaceFingerprint || volume.storage_config_fingerprint !== namespaceFingerprint) {
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume storage configuration does not match the volume namespace'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+        continue;
+      }
+      const store = openSharedVolumeStorage(volume.org_id, volume.id);
+      if (!store) {
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume object storage is unavailable'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+        continue;
+      }
+      try {
+        // Snapshot generations live beneath the same stable volume namespace.
+        // Reap them with data; otherwise a deleted volume leaks immutable
+        // objects forever after the FK cascade removes its DB snapshots.
+        const result = await store.removeVolumePage(SHARED_VOLUME_REAP_OBJECTS_PER_PAGE);
+        if (result.remaining) {
+          // Progress is observable via a cleared error while the tombstone
+          // remains in state=deleted. A later cycle starts the next page.
+          await db.execute(sql`
+            UPDATE ${volumes}
+               SET deletion_error = NULL
+             WHERE id = ${volume.id}
+               AND deletion_completed_at IS NULL
+          `);
+        } else {
+          await db.transaction(async (tx) => {
+            // Provider deletion is the quota-release point. Keep snapshot rows
+            // charged until the volume namespace is confirmed empty, then make
+            // the snapshot tombstones and parent completion atomic.
+            // DESTROY(shared-volume-parent-reap-snapshots): the owning volume is
+            // already user-tombstoned and removeVolumePage just proved its
+            // complete provider namespace (live data plus generations) empty.
+            await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date() }).where(and(
+              eq(volumeSnapshots.volumeId, volume.id),
+              sql`${volumeSnapshots.deletedAt} IS NULL`,
+            ));
+            await tx.execute(sql`
+              UPDATE ${volumes}
+                 SET deletion_completed_at = NOW(), deletion_error = NULL
+               WHERE id = ${volume.id}
+                 AND deletion_completed_at IS NULL
+            `);
+          });
+          console.log(`[reconciler] reaped shared volume ${volume.id}`);
+        }
+      } catch {
+        // Do not surface provider text: it can disclose endpoint/bucket
+        // topology. The stable message is enough for users/operators to see
+        // that deletion is pending and will be retried.
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume object deletion failed; retrying'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+      }
+    }
+    // Direct PUT stages outside the live object before atomic copy. If the CP
+    // dies between those steps, remove the orphan after an hour. This scans the
+    // one dedicated global staging prefix—not tenant data or snapshots.
+    const [anyShared] = await db.select({ id: volumes.id, orgId: volumes.orgId })
+      .from(volumes).where(eq(volumes.driver, 'object_fuse')).limit(1);
+    if (anyShared) {
+      const store = openSharedVolumeStorage(anyShared.orgId, anyShared.id);
+      if (store) await store.reapStaleUploads(new Date(Date.now() - SHARED_UPLOAD_STALE_MS));
+    }
+  } catch (error: any) {
+    console.warn(`[reconciler] shared-volume reaper failed: ${error?.message ?? 'unknown error'}`);
+  } finally {
+    sharedVolumeReapRunning = false;
+  }
+}
+
+/** Compare DB quota accounting with physical object-store bytes. Positive
+ * unexplained drift is repaired conservatively and can trip the global write
+ * lock. This runs out-of-band so provider latency cannot stall fleet health. */
+export async function reconcileSharedVolumeUsage(): Promise<void> {
+  if (sharedVolumeUsageReconcileRunning) return;
+  sharedVolumeUsageReconcileRunning = true;
+  try {
+    const orgRows = await selectSharedVolumeUsageOrgIds();
+    const threshold = cfgNumber(K.SHARED_VOLUME_RECONCILE_DRIFT_GIB) * 1024 ** 3;
+    for (const { org_id: orgId } of orgRows) {
+      try {
+        const rows = await db.select().from(volumes).where(and(
+          eq(volumes.orgId, orgId), eq(volumes.driver, 'object_fuse'),
+          sql`${volumes.deletionCompletedAt} IS NULL`,
+        ));
+        let actualBytes = 0;
+        let capBreach = false;
+        const limits = sharedVolumeLimits(orgId);
+        for (const volume of rows) {
+          const activeWriter = await db.execute(sql`
+            SELECT 1
+              FROM shared_volume_rw_capabilities c
+             WHERE c.volume_id = ${volume.id}
+               AND c.state IN ('open', 'closing')
+             LIMIT 1
+          `) as Array<{ '?column?': number }>;
+          // A provider list can race a mounted commit. Never overwrite the
+          // ledger's exact delta with a stale projection while the RW epoch is
+          // live; the next idle pass repairs any residual drift.
+          if (activeWriter.length) continue;
+          const store = openSharedVolumeStorage(orgId, volume.id);
+          if (!store) throw new Error('shared volume object storage unavailable');
+          const [actual, live] = await Promise.all([store.physicalUsage(), store.usage()]);
+          actualBytes += actual.sizeBytes;
+          if (live.sizeBytes > Math.min(volume.sizeGb, limits.sharedVolumeMaxSizeGiB) * 1024 ** 3) capBreach = true;
+          // Repair the authoritative live-prefix projection. Snapshot and
+          // staged bytes remain separately accounted by their rows/reservations.
+          await db.update(volumes).set({ usageBytes: live.sizeBytes, objectCount: live.objectCount, usageUpdatedAt: new Date() }).where(eq(volumes.id, volume.id));
+        }
+        const accounted = await db.execute(sql`
+          SELECT
+            COALESCE((SELECT SUM(usage_bytes) FROM volumes WHERE org_id = ${orgId} AND driver = 'object_fuse' AND deletion_completed_at IS NULL), 0)::bigint
+            + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots WHERE org_id = ${orgId} AND driver = 'object_fuse' AND deleted_at IS NULL), 0)::bigint
+            + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations
+                         WHERE org_id = ${orgId}
+                           AND ((durable AND state IN ('active', 'ambiguous'))
+                             OR (NOT durable AND state = 'active' AND expires_at > NOW()))), 0)::bigint AS bytes
+        `) as Array<{ bytes: string | number }>;
+        const accountedBytes = Number(accounted[0]?.bytes ?? 0);
+        const driftBytes = actualBytes - accountedBytes;
+        await db.insert(sharedVolumeUsageReconciliation).values({ orgId, accountedBytes, actualBytes, driftBytes, checkedAt: new Date(), error: null })
+          .onConflictDoUpdate({ target: sharedVolumeUsageReconciliation.orgId, set: { accountedBytes, actualBytes, driftBytes, checkedAt: new Date(), error: null } });
+        const aggregateBreach = actualBytes > limits.sharedVolumeMaxTotalGiB * 1024 ** 3;
+        if ((driftBytes > threshold || capBreach || aggregateBreach) && !cfgBool(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK)) {
+          await setConfig(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK, true, 'shared-volume-reconciler');
+          await auditRaw({ orgId, action: 'shared_volume.emergency_write_lock', actorType: 'system', resourceType: 'shared_volume_quota', metadata: { accounted_bytes: accountedBytes, actual_bytes: actualBytes, drift_bytes: driftBytes } }, { sync: true });
+          console.error(`[reconciler] Shared Volume drift ${driftBytes} bytes for org ${orgId}; emergency write lock enabled`);
+        }
+      } catch (error: any) {
+        await db.insert(sharedVolumeUsageReconciliation).values({ orgId, checkedAt: new Date(), error: 'reconciliation failed' })
+          .onConflictDoUpdate({ target: sharedVolumeUsageReconciliation.orgId, set: { checkedAt: new Date(), error: 'reconciliation failed' } });
+        console.warn(`[reconciler] Shared Volume usage reconciliation failed for org ${orgId}: ${error?.message ?? error}`);
+      }
+    }
+  } finally {
+    sharedVolumeUsageReconcileRunning = false;
+  }
+}
+
+/** Select a bounded, durable round-robin batch for provider reconciliation.
+ * Organizations without a recorded check run first; after each attempted
+ * reconciliation updates checked_at, the oldest checked organizations rotate
+ * to the front on the next pass. org_id makes equal timestamps deterministic. */
+export async function selectSharedVolumeUsageOrgIds(limit = 200): Promise<Array<{ org_id: string }>> {
+  return await db.execute(sql`
+    SELECT v.org_id
+      FROM ${volumes} v
+      LEFT JOIN ${sharedVolumeUsageReconciliation} r ON r.org_id = v.org_id
+     WHERE v.driver = 'object_fuse' AND v.deletion_completed_at IS NULL
+     GROUP BY v.org_id, r.checked_at
+     ORDER BY r.checked_at ASC NULLS FIRST, v.org_id ASC
+     LIMIT ${limit}
+  `) as Array<{ org_id: string }>;
+}
+
+/**
+ * Converge Shared Volume attachment rows from terminal host commands.
+ *
+ * The request path can return 202 after its bounded wait, but the command may
+ * complete immediately after. Matching the persisted attachment id carried in
+ * the host payload makes recovery independent of the original HTTP worker.
+ */
+export async function reconcileSharedVolumeAttachments(): Promise<void> {
+  const revokedOpenings = await revokeOrphanedOpeningSharedVolumeGateways();
+  if (revokedOpenings) console.warn(`[reconciler] revoked ${revokedOpenings} terminal zero-operation Shared Volume gateway opening(s)`);
+  // Rolling repair for rows written by the pre-replay state machine. Those
+  // rows advertised `attached` plus this exact error after a failed start, so
+  // neither terminal-command reconciliation nor the pending dispatcher could
+  // ever see them. Keep the repair exact, host-fenced, and bounded so unrelated
+  // attachment errors and one tenant's large attachment set cannot monopolize
+  // the fleet reconciliation cycle.
+  const repairedReplay = await repairLegacySharedVolumeReplayAttachments(db);
+  const attached = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'attached',
+           attached_at = COALESCE(a.attached_at, NOW()),
+           updated_at = NOW(),
+           error = NULL
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'pending'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_attach'
+       AND c.status = 'done'
+    RETURNING a.id
+  `);
+  const failedAttach = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'failed',
+           error = COALESCE(c.error_message, 'shared attach failed'),
+           detached_at = NOW(),
+           updated_at = NOW()
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'pending'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_attach'
+       AND c.status = 'failed'
+    RETURNING a.id
+  `);
+  const detached = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'detached', detached_at = NOW(), updated_at = NOW(), error = NULL
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'detaching'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_detach'
+       AND c.status = 'done'
+    RETURNING a.id
+  `);
+  const failedDetach = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'attached',
+           error = COALESCE(c.error_message, 'shared detach failed'),
+           updated_at = NOW()
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.operation_command_id = c.id
+       AND a.host_id = c.host_id
+       AND a.state = 'detaching'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_detach'
+       AND c.status = 'failed'
+    RETURNING a.id
+  `);
+  const total = (attached as any[]).length + (failedAttach as any[]).length + (detached as any[]).length + (failedDetach as any[]).length;
+  // Local hot-attach/detach uses the same persisted attachment id. The HTTP
+  // request may return 202 before the host completes, so the reconciler must
+  // converge both the history row and the legacy Local Volume projection or a
+  // late success can leave a mounted disk looking available (and deletable).
+  const localTerminal = await db.execute(sql`
+    SELECT a.id AS attachment_id,
+           a.volume_id,
+           a.sandbox_id,
+           a.state AS attachment_state,
+           c.id AS command_id,
+           c.op,
+           c.status,
+           c.error_message,
+           c.result
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v ON v.id = a.volume_id AND v.type = 'local'
+      JOIN ${hostCommands} c ON c.payload->>'attachmentId' = a.id
+                            AND a.operation_command_id = c.id
+                            AND a.host_id = c.host_id
+     WHERE a.detached_at IS NULL
+       AND a.state IN ('pending', 'detaching')
+       AND c.op IN ('volume.attach', 'volume.detach')
+       AND c.status IN ('done', 'failed')
+     ORDER BY c.finished_at ASC
+     LIMIT 200
+  `) as Array<{
+    attachment_id: string;
+    volume_id: string;
+    sandbox_id: string;
+    attachment_state: string;
+    command_id: string;
+    op: string;
+    status: string;
+    error_message: string | null;
+    result: Record<string, unknown> | null;
+  }>;
+  for (const row of localTerminal) {
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM ${volumes} WHERE id = ${row.volume_id} FOR UPDATE`);
+      const locked = await tx.select({
+        state: volumeAttachments.state,
+        operationCommandId: volumeAttachments.operationCommandId,
+      }).from(volumeAttachments).where(eq(volumeAttachments.id, row.attachment_id)).for('update');
+      if (locked[0]?.state !== row.attachment_state || locked[0]?.operationCommandId !== row.command_id) return;
+      if (row.op === 'volume.attach' && row.attachment_state === 'pending') {
+        if (row.status === 'done') {
+          await tx.update(volumes).set({
+            state: 'attached',
+            attachedTo: row.sandbox_id,
+            attachedDevicePath: typeof row.result?.device_path === 'string' ? row.result.device_path : null,
+            attachedAt: new Date(),
+          }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'attaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'pending')));
+        } else {
+          await tx.update(volumes).set({ state: 'available', attachedTo: null, attachedDevicePath: null, attachedAt: null }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'attaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'failed', error: row.error_message ?? 'local attach failed', detachedAt: new Date(), updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'pending')));
+        }
+      } else if (row.op === 'volume.detach' && row.attachment_state === 'detaching') {
+        if (row.status === 'done') {
+          await tx.update(volumes).set({ state: 'available', attachedTo: null, attachedDevicePath: null, attachedAt: null }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'detaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching')));
+        } else {
+          await tx.update(volumes).set({ state: 'attached' }).where(and(eq(volumes.id, row.volume_id), eq(volumes.state, 'detaching'), eq(volumes.attachedTo, row.sandbox_id)));
+          await tx.update(volumeAttachments).set({ state: 'attached', error: row.error_message ?? 'local detach failed', updatedAt: new Date() }).where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching')));
+        }
+      }
+    });
+  }
+  const reconciledTotal = total + localTerminal.length + repairedReplay.length;
+  if (reconciledTotal) console.log(`[reconciler] reconciled ${reconciledTotal} volume attachment(s)`);
+
+  // A lifecycle completion is only the fast handoff. CP restarts, command
+  // completion retries and a host move can all leave a valid desired row with
+  // no command. Dispatch a bounded batch every cycle; row locks plus host-local
+  // unfinished-command dedupe keep this idempotent across blue/green overlap.
+  const dispatched = await dispatchPendingSharedVolumeAttachments();
+  if (dispatched) console.log(`[reconciler] dispatched ${dispatched} pending shared-volume attachment(s)`);
+}
+
+/** Permit only completion evidence the CP understands. Host command results
+ * are otherwise an untrusted boundary and must never be copied into durable
+ * rows or audit metadata. */
+export function safeJuicefsCompletionResult(row: {
+  kind: string; org_id?: string; volume_id: string | null; target_volume_id: string | null;
+  attachment_id: string | null; snapshot_id: string | null; git_workspace_id?: string | null; git_project_id?: string | null; result: Record<string, unknown> | null;
+  payload?: Record<string, unknown> | null;
+  expected?: Record<string, unknown> | null;
+  commandOp?: string;
+}): Record<string, unknown> | null {
+  const r = row.result ?? {};
+  const p = row.expected ?? row.payload ?? {};
+  const nonNegativeInt = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  const expectedNumber = (field: string) => p[field] ?? (field === 'quotaBytes' && nonNegativeInt(p.sizeGb) ? (p.sizeGb as number) * 1024 ** 3 : undefined);
+  const expectedInt = (field: string, value: unknown) => nonNegativeInt(value) && (expectedNumber(field) === undefined || expectedNumber(field) === value);
+  const generationMatches = (value: unknown) => p.volumeGeneration === undefined || String(value) === String(p.volumeGeneration);
+  // Restore is deliberately a two-stage parent operation. Its first host
+  // receipt creates the *target* `/live` quota, while the parent operation
+  // still identifies the immutable source volume/snapshot. Never accept that
+  // stage through the ordinary source-volume predicate: a status replay after
+  // a lost create response must prove the target ID, target generation and
+  // target hard-quota readback before it may advance to clone.
+  const restoreTargetInt = (field: 'targetQuotaBytes' | 'targetInodeQuota' | 'targetGeneration', value: unknown) =>
+    nonNegativeInt(value) && nonNegativeInt(p[field]) && value === p[field];
+  // A volume generation alone cannot distinguish a delayed detach/quiesce
+  // receipt from a later desired export of the same attachment. Every
+  // attachment lifecycle completion therefore proves its positive epoch too.
+  const attachmentEpochMatches = (value: unknown) => Number.isSafeInteger(p.attachEpoch)
+    && (p.attachEpoch as number) > 0 && value === p.attachEpoch;
+  const hash = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{40,64}$/i.test(value);
+  const gitIdentity = () => r.workspaceId === row.git_workspace_id && r.projectId === row.git_project_id && r.workspaceId === p.workspaceId && r.projectId === p.projectId;
+  if (row.kind === 'create' && r.volumeId === row.volume_id && expectedInt('quotaBytes', r.quotaBytes) && expectedInt('inodeQuota', r.inodeQuota) && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, quotaBytes: r.quotaBytes, inodeQuota: r.inodeQuota, volumeGeneration: r.volumeGeneration as number };
+  if (row.kind === 'resize' && r.volumeId === row.volume_id && expectedInt('quotaBytes', r.quotaBytes) && expectedInt('inodeQuota', r.inodeQuota) && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, quotaBytes: r.quotaBytes, inodeQuota: r.inodeQuota, volumeGeneration: r.volumeGeneration as number };
+  if (row.kind === 'restore' && row.commandOp === 'volume.juicefs_create'
+    && r.volumeId === row.target_volume_id
+    && restoreTargetInt('targetQuotaBytes', r.quotaBytes)
+    && restoreTargetInt('targetInodeQuota', r.inodeQuota)
+    && restoreTargetInt('targetGeneration', r.volumeGeneration)) {
+    return { volumeId: r.volumeId, quotaBytes: r.quotaBytes, inodeQuota: r.inodeQuota, volumeGeneration: r.volumeGeneration as number };
+  }
+  if (row.kind === 'attach' && (row.commandOp === 'volume.juicefs_root_recovery_attach' || row.commandOp === 'volume.juicefs_recovery_attach')
+    && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id && r.organizationId === row.org_id
+    && r.guestVerified === true && r.recoveryAttached === true
+    && r.incidentId === p.quotaRepairIncidentId && r.quotaRepairLeaseId === p.quotaRepairLeaseId
+    && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) {
+    return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, guestVerified: true, recoveryAttached: true };
+  }
+  if (row.kind === 'attach' && row.commandOp !== 'volume.juicefs_root_recovery_attach' && row.commandOp !== 'volume.juicefs_recovery_attach'
+    && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id && r.guestVerified === true
+    && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) {
+    return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, guestVerified: true };
+  }
+  if (row.kind === 'detach' && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id && r.detached === true && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, detached: true };
+  // Checkpoint writer fencing is intentionally not the emergency quiesce
+  // protocol.  It freezes the still-mounted guest filesystem and turns only
+  // the host bind export read-only; no attachment state or desired epoch is
+  // consumed.  The lease is repeated in both stages so a delayed receipt
+  // cannot thaw a later checkpoint's writer.
+  const checkpointLeaseMatches = (value: unknown) => typeof p.checkpointLeaseId === 'string'
+    && p.checkpointLeaseId.length > 0 && value === p.checkpointLeaseId;
+  if (row.kind === 'quiesce' && row.commandOp === 'volume.juicefs_checkpoint_quiesce'
+    && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id
+    && r.quiesced === true && checkpointLeaseMatches(r.checkpointLeaseId)
+    && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) {
+    return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, checkpointLeaseId: r.checkpointLeaseId, quiesced: true };
+  }
+  if (row.kind === 'quiesce' && row.commandOp === 'volume.juicefs_checkpoint_resume'
+    && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id
+    && r.resumed === true && checkpointLeaseMatches(r.checkpointLeaseId)
+    && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) {
+    return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, checkpointLeaseId: r.checkpointLeaseId, resumed: true };
+  }
+  if (row.kind === 'quiesce' && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id && r.detached === true && r.quiesced === true && generationMatches(r.volumeGeneration) && attachmentEpochMatches(r.attachEpoch)) return { attachmentId: r.attachmentId, volumeId: r.volumeId, attachEpoch: r.attachEpoch, detached: true, quiesced: true };
+  if (row.kind === 'checkpoint' && r.volumeId === row.volume_id && r.snapshotId === row.snapshot_id && r.published === true && nonNegativeInt(r.sourceGeneration) && r.sourceGeneration === p.sourceGeneration && nonNegativeInt(r.logicalBytes) && nonNegativeInt(r.inodes) && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, snapshotId: r.snapshotId, sourceGeneration: r.sourceGeneration, logicalBytes: r.logicalBytes, inodes: r.inodes, published: true };
+  if (row.kind === 'snapshot_delete' && r.volumeId === row.volume_id && r.snapshotId === row.snapshot_id && r.deleted === true && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, snapshotId: r.snapshotId, deleted: true };
+  if (row.kind === 'delete' && r.volumeId === row.volume_id && r.deleted === true && generationMatches(r.volumeGeneration)) return { volumeId: r.volumeId, deleted: true };
+  if (row.kind === 'usage' && r.volumeId === row.volume_id && nonNegativeInt(r.logicalBytes) && nonNegativeInt(r.inodes) && nonNegativeInt(r.quotaBytes) && nonNegativeInt(r.inodeQuota) && generationMatches(r.volumeGeneration)) return { logicalBytes: r.logicalBytes, inodes: r.inodes, quotaBytes: r.quotaBytes, inodeQuota: r.inodeQuota };
+  if (row.commandOp === 'volume.juicefs_root_recovery_conservative_init'
+    && row.kind === 'quota_repair' && r.resourceId === row.volume_id
+    && r.incidentId === p.quotaRepairIncidentId && r.quotaRepairLeaseId === p.quotaRepairLeaseId
+    && r.initialized === true) {
+    return { resourceId: r.resourceId, incidentId: r.incidentId, quotaRepairLeaseId: r.quotaRepairLeaseId, initialized: true };
+  }
+  if (row.kind === 'quota_repair'
+    && r.volumeId === row.volume_id && r.organizationId === row.org_id
+    && expectedInt('quotaBytes', r.quotaBytes) && expectedInt('inodeQuota', r.inodeQuota)
+    && generationMatches(r.volumeGeneration)
+    && r.repaired === true && nonNegativeInt(r.logicalBytes) && nonNegativeInt(r.logicalInodes)
+    && r.quotaRepairLeaseId === p.quotaRepairLeaseId
+    && r.quotaRepairIncidentId === p.quotaRepairIncidentId
+    && String(r.agentGeneration) === String(p.agentGeneration)
+    && String(r.previousRootGeneration) === String(p.previousRootGeneration)
+    && String(r.rootGeneration) === String(p.rootGeneration)
+    && (row.commandOp !== 'volume.juicefs_quota_repair_ack' || r.acknowledged === true)) {
+    return {
+      volumeId: r.volumeId, organizationId: r.organizationId, volumeGeneration: r.volumeGeneration,
+      quotaBytes: r.quotaBytes, inodeQuota: r.inodeQuota, logicalBytes: r.logicalBytes, logicalInodes: r.logicalInodes,
+      repaired: true, acknowledged: r.acknowledged === true,
+      quotaRepairLeaseId: r.quotaRepairLeaseId, quotaRepairIncidentId: r.quotaRepairIncidentId,
+      agentGeneration: r.agentGeneration, previousRootGeneration: r.previousRootGeneration, rootGeneration: r.rootGeneration,
+    };
+  }
+  if (row.kind === 'root_recovery_ack'
+    && r.attachmentId === row.attachment_id && r.volumeId === row.volume_id
+    && generationMatches(r.volumeGeneration) && r.acknowledged === true
+    && r.oldAttachEpoch === p.oldAttachEpoch && r.newAttachEpoch === p.newAttachEpoch
+    && String(r.incidentId) === String(p.incidentId)
+    && String(r.previousRootGeneration) === String(p.previousRootGeneration)
+    && String(r.rootGeneration) === String(p.rootGeneration)) {
+    return {
+      attachmentId: r.attachmentId, volumeId: r.volumeId, volumeGeneration: r.volumeGeneration,
+      oldAttachEpoch: r.oldAttachEpoch, newAttachEpoch: r.newAttachEpoch, acknowledged: true,
+      incidentId: r.incidentId, previousRootGeneration: r.previousRootGeneration, rootGeneration: r.rootGeneration,
+    };
+  }
+  if (row.kind === 'restore' && r.sourceVolumeId === row.volume_id && r.targetVolumeId === row.target_volume_id && r.snapshotId === row.snapshot_id && r.verified === true && nonNegativeInt(r.targetGeneration) && r.targetGeneration === p.volumeGeneration) return { sourceVolumeId: r.sourceVolumeId, targetVolumeId: r.targetVolumeId, snapshotId: r.snapshotId, targetGeneration: r.targetGeneration, verified: true };
+  if (row.kind === 'bootstrap' && typeof r.filesystemUuid === 'string' && /^[0-9a-f-]{8,128}$/i.test(r.filesystemUuid)
+    && typeof r.bootstrapConfigFingerprint === 'string' && /^[0-9a-f]{64}$/.test(r.bootstrapConfigFingerprint)
+    && typeof r.configFingerprint === 'string' && /^[0-9a-f]{64}$/.test(r.configFingerprint)
+    && typeof r.storageIdentityHash === 'string' && /^[0-9a-f]{64}$/.test(r.storageIdentityHash)) {
+    return {
+      filesystemUuid: r.filesystemUuid.toLowerCase(), bootstrapConfigFingerprint: r.bootstrapConfigFingerprint,
+      configFingerprint: r.configFingerprint, storageIdentityHash: r.storageIdentityHash,
+    };
+  }
+  if (row.kind === 'git_workspace_create' && gitIdentity() && r.volumeId === row.volume_id && r.sandboxId === p.sandboxId && r.branch === p.branch && (r.baseCommit === null || r.baseCommit === undefined || hash(r.baseCommit)) && (r.headCommit === '' || r.headCommit === undefined || hash(r.headCommit))) return { workspaceId: r.workspaceId, projectId: r.projectId, volumeId: r.volumeId, sandboxId: r.sandboxId, branch: r.branch, baseCommit: r.baseCommit ?? null, headCommit: r.headCommit ?? null };
+  if (row.kind === 'git_checkpoint' && gitIdentity() && r.checkpointId === p.checkpointId && r.conflicted === true) return { workspaceId: r.workspaceId, projectId: r.projectId, checkpointId: r.checkpointId, conflicted: true };
+  if (row.kind === 'git_checkpoint' && gitIdentity() && r.checkpointId === p.checkpointId && r.branch === p.branch && hash(r.commit) && hash(r.tree)) return { workspaceId: r.workspaceId, projectId: r.projectId, checkpointId: r.checkpointId, branch: r.branch, commit: r.commit, tree: r.tree };
+  if (row.kind === 'git_restore' && gitIdentity() && r.checkpointId === p.checkpointId && r.conflicted === true) return { workspaceId: r.workspaceId, projectId: r.projectId, checkpointId: r.checkpointId, conflicted: true };
+  if (row.kind === 'git_restore' && gitIdentity() && r.checkpointId === p.checkpointId && r.branch === p.branch && r.restored === true && hash(r.commit) && hash(r.tree)) return { workspaceId: r.workspaceId, projectId: r.projectId, checkpointId: r.checkpointId, branch: r.branch, commit: r.commit, tree: r.tree, restored: true };
+  if (row.kind === 'git_workspace_delete' && gitIdentity() && p.purge === true && r.deleted === true) return { workspaceId: r.workspaceId, projectId: r.projectId, deleted: true };
+  if (row.kind === 'git_workspace_delete' && gitIdentity() && (p.purge === false || p.purge === undefined) && r.retained === true) return { workspaceId: r.workspaceId, projectId: r.projectId, retained: true };
+  if (row.kind === 'git_project_usage' && r.projectId === row.git_project_id && r.projectId === p.projectId
+    && expectedInt('projectQuotaBytes', r.projectQuotaBytes) && expectedInt('projectInodeQuota', r.projectInodeQuota)
+    && nonNegativeInt(r.projectLogicalBytes) && nonNegativeInt(r.projectLogicalInodes)) {
+    return {
+      projectId: r.projectId, projectLogicalBytes: r.projectLogicalBytes, projectLogicalInodes: r.projectLogicalInodes,
+      projectQuotaBytes: r.projectQuotaBytes, projectInodeQuota: r.projectInodeQuota,
+    };
+  }
+  if (row.commandOp === 'volume.juicefs_root_recovery_conservative_init'
+    && row.kind === 'git_project_quota_repair' && r.resourceId === row.git_project_id
+    && r.incidentId === p.quotaRepairIncidentId && r.quotaRepairLeaseId === p.quotaRepairLeaseId
+    && r.initialized === true) {
+    return { resourceId: r.resourceId, incidentId: r.incidentId, quotaRepairLeaseId: r.quotaRepairLeaseId, initialized: true };
+  }
+  if (row.kind === 'git_project_quota_repair' && r.projectId === row.git_project_id && r.organizationId === row.org_id
+    && r.projectId === p.projectId && expectedInt('projectQuotaBytes', r.projectQuotaBytes)
+    && expectedInt('projectInodeQuota', r.projectInodeQuota) && nonNegativeInt(r.projectLogicalBytes)
+    && nonNegativeInt(r.projectLogicalInodes) && r.repaired === true
+    && r.quotaRepairIncidentId === p.quotaRepairIncidentId && r.quotaRepairLeaseId === p.quotaRepairLeaseId
+    && (row.commandOp !== 'volume.juicefs_git_project_quota_repair_ack' || r.acknowledged === true)) {
+    return {
+      projectId: r.projectId, organizationId: r.organizationId,
+      projectQuotaBytes: r.projectQuotaBytes, projectInodeQuota: r.projectInodeQuota,
+      projectLogicalBytes: r.projectLogicalBytes, projectLogicalInodes: r.projectLogicalInodes,
+      repaired: true, acknowledged: r.acknowledged === true,
+      quotaRepairIncidentId: r.quotaRepairIncidentId, quotaRepairLeaseId: r.quotaRepairLeaseId,
+    };
+  }
+  if (row.kind === 'git_project_delete' && r.projectId === row.git_project_id && r.projectId === p.projectId
+    && r.deleted === true && r.quotaReleased === true) {
+    return { projectId: r.projectId, deleted: true, quotaReleased: true };
+  }
+  if (row.kind === 'git_merge' && r.projectId === row.git_project_id && r.projectId === p.projectId && r.mergeId === p.mergeId && r.sourceBranch === p.sourceBranch && r.targetBranch === p.targetBranch && r.conflicted === true) return { projectId: r.projectId, mergeId: r.mergeId, sourceBranch: r.sourceBranch, targetBranch: r.targetBranch, conflicted: true };
+  if (row.kind === 'git_merge' && r.projectId === row.git_project_id && r.projectId === p.projectId && r.mergeId === p.mergeId && r.sourceBranch === p.sourceBranch && r.targetBranch === p.targetBranch && r.merged === true && hash(r.commit) && hash(r.tree)) return { projectId: r.projectId, mergeId: r.mergeId, sourceBranch: r.sourceBranch, targetBranch: r.targetBranch, commit: r.commit, tree: r.tree, merged: true };
+  return null;
+}
+
+type JuicefsCompletionEvidence = {
+  done: boolean;
+  ambiguous: boolean;
+  manualRequired: boolean;
+  manualResolution: 'bootstrap_identity' | 'attachment_transport' | 'namespace_mutation' | 'git_workspace' | 'usage_evidence' | null;
+  result: Record<string, unknown> | null;
+  commandOp: string;
+};
+
+const juicefsManualResolution = new Set([
+  'bootstrap_identity', 'attachment_transport', 'namespace_mutation',
+  'git_workspace', 'usage_evidence',
+] as const);
+
+const juicefsReceiptCommandOps = new Set([
+  'volume.juicefs_bootstrap', 'volume.juicefs_create', 'volume.juicefs_resize',
+  'volume.juicefs_attach', 'volume.juicefs_detach', 'volume.juicefs_quiesce',
+  'volume.juicefs_root_recovery_attach',
+  'volume.juicefs_recovery_attach',
+  'volume.juicefs_checkpoint_quiesce', 'volume.juicefs_checkpoint_resume',
+  'volume.juicefs_quota_repair', 'volume.juicefs_quota_repair_ack',
+  'volume.juicefs_root_recovery_conservative_init',
+  'volume.juicefs_root_recovery_ack',
+  'volume.juicefs_delete', 'volume.juicefs_usage', 'volume.juicefs_snapshot',
+  'volume.juicefs_snapshot_delete', 'volume.juicefs_restore',
+  'volume.juicefs_git_workspace_create', 'volume.juicefs_git_checkpoint',
+  'volume.juicefs_git_restore', 'volume.juicefs_git_workspace_delete',
+  'volume.juicefs_git_merge', 'volume.juicefs_git_project_usage', 'volume.juicefs_git_project_delete',
+  'volume.juicefs_git_project_quota_repair', 'volume.juicefs_git_project_quota_repair_ack',
+]);
+
+/** A status command is a read-only receipt lookup, never a second destructive
+ * lifecycle attempt. Its outer envelope is fenced to the operation id/kind;
+ * only its small nested per-kind result reaches the existing validator. */
+export function juicefsCompletionEvidence(row: {
+  id: string; kind: string; org_id: string; volume_id: string | null;
+  target_volume_id: string | null; attachment_id: string | null; snapshot_id: string | null;
+  git_workspace_id?: string | null; git_project_id?: string | null;
+  expected: Record<string, unknown> | null; payload?: Record<string, unknown> | null; command_op: string; command_status: string;
+  result: Record<string, unknown> | null;
+}): JuicefsCompletionEvidence {
+  if (row.command_op !== 'volume.juicefs_status') {
+    return { done: row.command_status === 'done', ambiguous: row.command_status !== 'done' && row.command_status !== 'failed', manualRequired: false, manualResolution: null, result: row.result, commandOp: row.command_op };
+  }
+  const receipt = row.result ?? {};
+  // A staged restore has a stable public parent operation, but distinct host
+  // receipts for its create and clone phases.  The host validates receipt
+  // identity strictly, so status must query/accept the exact stage identity.
+  const expectedHostOperationId = typeof row.payload?.operationId === 'string'
+    ? row.payload.operationId : row.id;
+  // The restore parent intentionally runs a `create` receipt followed by a
+  // `restore` receipt.  Every other parent maps one-to-one to a host kind.
+  const expectedReceiptKind = receipt.commandOp === 'volume.juicefs_root_recovery_conservative_init'
+    ? 'root_recovery_conservative_init'
+    : receipt.commandOp === 'volume.juicefs_root_recovery_attach'
+      ? 'root_recovery_attach'
+      : receipt.commandOp === 'volume.juicefs_recovery_attach'
+        ? 'recovery_attach'
+    : receipt.commandOp === 'volume.juicefs_checkpoint_quiesce'
+      ? 'checkpoint_quiesce'
+      : receipt.commandOp === 'volume.juicefs_checkpoint_resume'
+        ? 'checkpoint_resume'
+    : row.kind === 'restore' && receipt.commandOp === 'volume.juicefs_create'
+      ? 'create' : row.kind;
+  if (row.command_status !== 'done'
+    || receipt.operationId !== expectedHostOperationId || receipt.kind !== expectedReceiptKind
+    || typeof receipt.state !== 'string') {
+    return { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp: row.command_op };
+  }
+  const commandOp = typeof receipt.commandOp === 'string' ? receipt.commandOp : '';
+  const receiptMatchesOperation = () => {
+    const expectedGeneration = row.expected?.volumeGeneration;
+    const restoreCreateStage = row.kind === 'restore' && commandOp === 'volume.juicefs_create';
+    if (restoreCreateStage) {
+      const targetGeneration = row.expected?.targetGeneration;
+      return receipt.organizationId === row.org_id
+        && receipt.volumeId === row.target_volume_id
+        // A create receipt has no source/target pair. If a future host adds a
+        // target field it must repeat this exact target, never the source.
+        && (receipt.targetVolumeId === undefined || receipt.targetVolumeId === row.target_volume_id)
+        && Number.isSafeInteger(targetGeneration)
+        && String(receipt.volumeGeneration) === String(targetGeneration);
+    }
+    const gitReceiptMatches = row.kind.startsWith('git_') && receipt.organizationId === row.org_id
+      && (row.git_workspace_id === undefined || row.git_workspace_id === null || receipt.workspaceId === row.git_workspace_id)
+      && (row.git_project_id === undefined || row.git_project_id === null || receipt.projectId === row.git_project_id);
+    const repairReceiptMatches = row.kind === 'quota_repair'
+      && receipt.organizationId === row.org_id && receipt.volumeId === row.volume_id
+      && String(receipt.volumeGeneration) === String(expectedGeneration)
+      && receipt.quotaRepairLeaseId === row.expected?.quotaRepairLeaseId
+      && receipt.quotaRepairIncidentId === row.expected?.quotaRepairIncidentId;
+    return row.kind === 'bootstrap' || gitReceiptMatches || repairReceiptMatches || (receipt.organizationId === row.org_id
+      && receipt.volumeId === row.volume_id
+      && (!row.attachment_id || receipt.attachmentId === row.attachment_id)
+      && (!row.snapshot_id || receipt.snapshotId === row.snapshot_id)
+      && (!row.target_volume_id || receipt.targetVolumeId === undefined || receipt.targetVolumeId === row.target_volume_id)
+      && (expectedGeneration === undefined || String(receipt.volumeGeneration) === String(expectedGeneration)));
+  };
+  // Host status has exhausted its bounded same-operation recovery but cannot
+  // prove a completion or absence. This is a durable operator fence, not a
+  // generic timeout: accept no nested output and only the fixed taxonomy.
+  if (receipt.state === 'manual_required') {
+    const resolution = typeof receipt.resolution === 'string' && juicefsManualResolution.has(receipt.resolution as any)
+      ? receipt.resolution as JuicefsCompletionEvidence['manualResolution'] : null;
+    if (!juicefsReceiptCommandOps.has(commandOp) || !resolution || receipt.result !== undefined || !receiptMatchesOperation()) {
+      return { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp: commandOp || row.command_op };
+    }
+    return { done: false, ambiguous: false, manualRequired: true, manualResolution: resolution, result: null, commandOp };
+  }
+  if (receipt.state === 'succeeded') {
+    const nested = receipt.result;
+    if (!juicefsReceiptCommandOps.has(commandOp)) {
+      return { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp: row.command_op };
+    }
+    // Receipt identity is fenced separately from the nested result. A host
+    // cannot substitute another org/volume/attachment/snapshot completion
+    // simply because its inner result happens to look structurally valid.
+    if (!receiptMatchesOperation()) {
+      return { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp };
+    }
+    return nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? { done: true, ambiguous: false, manualRequired: false, manualResolution: null, result: nested as Record<string, unknown>, commandOp }
+      : { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp };
+  }
+  // An explicit host-side failure is terminal evidence. Any non-terminal or
+  // unknown receipt keeps the original volume/attachment fence intact.
+  if (receipt.state === 'failed') return { done: false, ambiguous: false, manualRequired: false, manualResolution: null, result: null, commandOp: commandOp || row.command_op };
+  return { done: false, ambiguous: true, manualRequired: false, manualResolution: null, result: null, commandOp: commandOp || row.command_op };
+}
+
+/** A completion can touch a paired resource graph (for example Git checkpoint
+ * + workspace or snapshot + volume).  If any exact CAS misses, roll the whole
+ * transaction back before marking the host side effect manual in a separate
+ * transaction.  Updating the operation in the same transaction would commit
+ * the first half of a paired transition and leave the public graph lying about
+ * a host mutation that can no longer be proved. */
+class JuicefsLifecycleCompletionFence extends Error {
+  constructor(readonly fenceError: string, readonly hostEffectApplied: boolean) {
+    super(fenceError);
+    this.name = 'JuicefsLifecycleCompletionFence';
+  }
+}
+
+/**
+ * Durable JuiceFS command completion is intentionally separate from the
+ * legacy object-FUSE attachment reconciler. The operation's current command
+ * id is a generation fence: a delayed/replayed terminal command can only
+ * change rows while it is still the operation's desired command.
+ */
+export async function reconcileJuicefsVolumeOperations(): Promise<void> {
+  const terminal = await db.execute(sql`
+    SELECT o.id, o.kind, o.org_id, o.volume_id, o.target_volume_id, o.attachment_id,
+           o.snapshot_id, o.git_workspace_id, o.git_project_id, o.host_id, o.command_id, o.state,
+           c.op AS command_op, c.status AS command_status, c.finished_at AS command_finished_at,
+           o.expected, c.error_message, c.result, c.payload
+      FROM ${juicefsVolumeOperations} o
+      JOIN ${hostCommands} c ON c.id = o.command_id
+     WHERE o.state = 'dispatched'
+       -- retryable means host-side work crossed its side-effect boundary
+       -- but the durable host completion receipt could not be persisted or
+       -- returned. It is deliberately ambiguous, not a terminal failure.
+       AND c.status IN ('done', 'failed', 'timeout', 'cancelled', 'retryable')
+     ORDER BY c.finished_at ASC NULLS LAST, o.created_at ASC
+     LIMIT 100
+  `) as Array<{
+    id: string; kind: string; org_id: string; volume_id: string | null; target_volume_id: string | null;
+    attachment_id: string | null; snapshot_id: string | null; git_workspace_id: string | null; git_project_id: string | null; host_id: string | null;
+    command_id: string; command_op: string; command_status: string;
+    expected: Record<string, unknown> | null; error_message: string | null; result: Record<string, unknown> | null; payload: Record<string, unknown> | null;
+    command_finished_at: Date | string | null;
+  }>;
+  for (const row of terminal) {
+    // A transactional enqueue is intentionally silent: notifying a long-poll
+    // before its command row commits loses the wake against an empty claim.
+    // Register only the exact restore stage that won its parent CAS; callbacks
+    // are invoked only after the surrounding transaction has returned.
+    const postCommitCallbacks: Array<() => void> = [];
+    let transactionCommitted = false;
+    try {
+      await db.transaction(async (tx) => {
+      // Completion shares public admission's canonical resource-first order.
+      // A lost response can race its exact retry; locking the operation first
+      // would otherwise create an operation<->resource deadlock.
+      await lockJuicefsVolumeOrgInTransaction(tx, row.org_id);
+      const volumeIds = [...new Set([row.volume_id, row.target_volume_id].filter((id): id is string => Boolean(id)))].sort();
+      if (volumeIds.length) await tx.select({ id: volumes.id }).from(volumes)
+        .where(inArray(volumes.id, volumeIds)).orderBy(sql`${volumes.id} ASC`).for('update');
+      if (row.attachment_id) await tx.select({ id: volumeAttachments.id }).from(volumeAttachments)
+        .where(eq(volumeAttachments.id, row.attachment_id)).for('update');
+      if (row.snapshot_id) await tx.select({ id: volumeSnapshots.id }).from(volumeSnapshots)
+        .where(eq(volumeSnapshots.id, row.snapshot_id)).for('update');
+      if (row.git_workspace_id) await tx.select({ id: juicefsGitWorkspaces.id }).from(juicefsGitWorkspaces)
+        .where(eq(juicefsGitWorkspaces.id, row.git_workspace_id)).for('update');
+      // Git checkpoints are a separate resource from VolumeSnapshots. Their
+      // IDs live in the immutable host expectation, not snapshot_id, so lock
+      // them before the operation just as restore/checkpoint admission does.
+      const gitCheckpointId = row.kind === 'git_checkpoint' || row.kind === 'git_restore'
+        ? (typeof row.expected?.checkpointId === 'string' ? row.expected.checkpointId : null)
+        : null;
+      if (gitCheckpointId) await tx.select({ id: juicefsGitCheckpoints.id }).from(juicefsGitCheckpoints)
+        .where(and(eq(juicefsGitCheckpoints.id, gitCheckpointId), eq(juicefsGitCheckpoints.orgId, row.org_id))).for('update');
+      if (row.git_project_id) await tx.select({ id: juicefsGitProjects.id }).from(juicefsGitProjects)
+        .where(eq(juicefsGitProjects.id, row.git_project_id)).for('update');
+      const [op] = await tx.select().from(juicefsVolumeOperations)
+        .where(eq(juicefsVolumeOperations.id, row.id)).limit(1).for('update');
+      if (!op || op.state !== 'dispatched' || op.commandId !== row.command_id) return;
+      const evidence = juicefsCompletionEvidence(row);
+      const done = evidence.done;
+      const ambiguous = evidence.ambiguous;
+      const manualRequired = evidence.manualRequired;
+      const commandOp = evidence.commandOp;
+      const safeResult = done ? safeJuicefsCompletionResult({ ...row, commandOp, result: evidence.result }) : null;
+      const finish = async (state: 'succeeded' | 'failed', error: string | null, result: Record<string, unknown> | null) => {
+        await tx.update(juicefsVolumeOperations).set({
+          state, error, result, completedAt: new Date(), updatedAt: new Date(),
+        }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
+      };
+      // A host may have made an irreversible namespace mutation while a
+      // concurrent lifecycle transition changed the CP row. Do not report
+      // success (or a harmless terminal failure) when the exact resource fence
+      // no longer applies: retain the operation as a manual-recovery fence so
+      // a later cleanup cannot assume an unproven namespace state.
+      const fenceLifecycleCompletion = (error: string): never => {
+        // `done` means the host presented a structurally valid, fenced
+        // completion. If CP's corresponding row CAS is now zero, treating it
+        // as a normal failure would reopen an applied hard quota, mount,
+        // format, or bare-repo purge. The outer transaction deliberately rolls
+        // back and records a resource-specific manual fence separately.
+        throw new JuicefsLifecycleCompletionFence(error, done);
+      };
+      // Host error text is untrusted transport output. Persist only a stable
+      // taxonomy; paths, URLs, credentials and filenames never cross here.
+      const failure = 'juicefs_host_command_failed';
+
+      if (manualRequired) {
+        await tx.update(juicefsVolumeOperations).set({
+          state: 'uncertain',
+          error: 'host completion requires manual recovery',
+          manualRequiredAt: new Date(),
+          manualResolution: evidence.manualResolution,
+          updatedAt: new Date(),
+        }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
+        if (row.kind === 'quota_repair' && row.volume_id) {
+          await tx.update(volumes).set({ writeLocked: true, juicefsQuotaRecoveryState: 'manual_required' })
+            .where(and(eq(volumes.id, row.volume_id), eq(volumes.juicefsQuotaRecoveryOperationId, row.id)));
+        }
+        if (row.kind === 'git_project_quota_repair' && row.git_project_id) {
+          await tx.update(juicefsGitProjects).set({ quotaRepairState: 'manual_required', updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.quotaRepairOperationId, row.id)));
+        }
+        return;
+      }
+
+      // A visibility timeout/cancellation means only that the CP did not get
+      // a trustworthy completion. The host may have mounted, formatted, or
+      // cloned after the response was lost. Preserve every resource fence and
+      // make recovery explicit; never turn uncertainty into a rollback.
+      if (ambiguous) {
+        await tx.update(juicefsVolumeOperations).set({ state: 'uncertain', error: 'host completion is ambiguous; awaiting same-operation verification', updatedAt: new Date() })
+          .where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
+        return;
+      }
+      if (done && !safeResult) {
+        await tx.update(juicefsVolumeOperations).set({ state: 'uncertain', error: 'invalid or mismatched JuiceFS completion evidence', updatedAt: new Date() })
+          .where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
+        return;
+      }
+
+      if (row.kind === 'quota_repair' && row.volume_id) {
+        const expected = row.expected ?? {};
+        const expectedGeneration = Number(expected.volumeGeneration);
+        const expectedQuotaBytes = Number(expected.quotaBytes);
+        const expectedInodeQuota = Number(expected.inodeQuota);
+        const incidentId = typeof expected.quotaRepairIncidentId === 'string' ? expected.quotaRepairIncidentId : '';
+        const repairLeaseId = typeof expected.quotaRepairLeaseId === 'string' ? expected.quotaRepairLeaseId : '';
+        const sourceHostId = typeof expected.sourceHostId === 'string' ? expected.sourceHostId : row.host_id ?? '';
+        const validFence = Number.isSafeInteger(expectedGeneration) && expectedGeneration > 0
+          && Number.isSafeInteger(expectedQuotaBytes) && expectedQuotaBytes >= 1024 ** 3
+          && Number.isSafeInteger(expectedInodeQuota) && expectedInodeQuota > 0
+          && incidentId.length > 0 && repairLeaseId.length > 0 && sourceHostId === row.host_id;
+        const markManual = async (error: string) => {
+          await tx.update(volumes).set({ writeLocked: true, juicefsQuotaRecoveryState: 'manual_required' }).where(and(
+            eq(volumes.id, row.volume_id!), eq(volumes.juicefsQuotaRecoveryOperationId, row.id),
+          ));
+          await tx.update(juicefsVolumeOperations).set({
+            state: 'uncertain', error, manualRequiredAt: new Date(), manualResolution: 'namespace_mutation', updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
+        };
+        if (!validFence || !done) {
+          await markManual(!validFence ? 'quota recovery completion is missing its immutable repair fence' : 'quota repair requires manual recovery after host failure');
+          return;
+        }
+        const isInit = commandOp === 'volume.juicefs_root_recovery_conservative_init';
+        const isAck = commandOp === 'volume.juicefs_quota_repair_ack';
+        const isRepair = commandOp === 'volume.juicefs_quota_repair';
+        if (!isInit && !isAck && !isRepair) { await markManual('quota recovery completion has an unexpected host command stage'); return; }
+        if (isInit) {
+          const initializationStageOperationId = juicefsHostStageOperationId(row.id, 'conservative-init');
+          if (typeof row.payload?.operationId !== 'string' || row.payload.operationId !== initializationStageOperationId
+            || safeResult!.resourceId !== row.volume_id || safeResult!.initialized !== true) {
+            await markManual('conservative quota recovery initialization does not match its exact stage identity');
+            return;
+          }
+          const initialized = await tx.update(juicefsVolumeOperations).set({
+            state: 'pending', commandId: null,
+            result: { conservativeInit: true, incidentId, quotaRepairLeaseId: repairLeaseId },
+            error: null, updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')))
+            .returning({ id: juicefsVolumeOperations.id });
+          if (initialized.length !== 1) await markManual('conservative quota recovery initialization could not bind its parent fence');
+          return;
+        }
+        if (isRepair) {
+          const repairStageOperationId = juicefsHostStageOperationId(row.id, 'repair');
+          if (typeof row.payload?.operationId !== 'string' || row.payload.operationId !== repairStageOperationId) {
+            await markManual('quota repair receipt does not match the repair stage identity');
+            return;
+          }
+          const applied = await tx.update(volumes).set({
+            usageBytes: Number(safeResult!.logicalBytes), usageInodes: Number(safeResult!.logicalInodes),
+            // Keep the sample delta separate from hard-quota drift.  This is
+            // evaluated by PostgreSQL, not by JS: subtracting a Drizzle SQL
+            // expression from a number coerces neither side safely.
+            usageDriftBytes: sql`${Number(safeResult!.logicalBytes)} - ${volumes.usageBytes}`,
+            usageDriftInodes: sql`${Number(safeResult!.logicalInodes)} - ${volumes.usageInodes}`,
+            quotaDriftBytes: 0, quotaDriftInodes: 0,
+            usageUpdatedAt: new Date(), usageReconciledAt: new Date(),
+          }).where(and(
+            eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'), eq(volumes.generation, expectedGeneration),
+            eq(volumes.sizeGb, expectedQuotaBytes / (1024 ** 3)), eq(volumes.inodeQuota, expectedInodeQuota),
+            eq(volumes.writeLocked, true), eq(volumes.juicefsQuotaRecoveryState, 'repairing'),
+            eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryHostId, sourceHostId),
+            eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId), eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId),
+          )).returning({ id: volumes.id });
+          if (!applied.length) { await markManual('quota repair evidence no longer matches the active volume recovery fence'); return; }
+          // Persist the strict repair fact in the parent before the separate
+          // host acknowledgement may clear its local root-client fence.
+          const ackStageOperationId = juicefsHostStageOperationId(row.id, 'ack');
+          const ackCommandId = await enqueueHostCommand({ hostId: sourceHostId, sandboxId: null, op: 'volume.juicefs_quota_repair_ack', payload: {
+            operationId: ackStageOperationId, repairOperationId: repairStageOperationId,
+            volumeId: row.volume_id, organizationId: row.org_id, volumeGeneration: expectedGeneration,
+            quotaBytes: expectedQuotaBytes, inodeQuota: expectedInodeQuota,
+            namespaceFingerprint: expected.namespaceFingerprint,
+            quotaRepairLeaseId: repairLeaseId, quotaRepairIncidentId: incidentId,
+          } }, tx);
+          const advanced = await tx.update(juicefsVolumeOperations).set({
+            commandId: ackCommandId, state: 'dispatched', attempt: sql`${juicefsVolumeOperations.attempt} + 1`,
+            result: safeResult, error: null, updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
+          if (!advanced.length) { await markManual('quota repair acknowledgement could not bind its durable parent operation'); return; }
+          wakeHost(sourceHostId);
+          return;
+        }
+        if (safeResult!.acknowledged !== true) { await markManual('quota recovery acknowledgement result is not affirmative'); return; }
+        const activeWriters = await tx.select({ id: volumeAttachments.id }).from(volumeAttachments).where(and(
+          eq(volumeAttachments.volumeId, row.volume_id), eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.mode, 'rw'),
+          eq(volumeAttachments.quotaRepairLeaseId, repairLeaseId),
+          sql`(${volumeAttachments.state} IN ('attached', 'detaching') OR (${volumeAttachments.state} = 'pending' AND ${volumeAttachments.operationCommandId} IS NOT NULL))`,
+        )).limit(1).for('update');
+        if (activeWriters.length) { await markManual('quota repair acknowledgement found an unproven RW writer'); return; }
+        // The host ACK proves this volume's strict repair but does not release
+        // any RW desired export yet. A filesystem root loss also fences hidden
+        // Git bare-repository writes; the global coordinator advances all
+        // children together only after every project ACK has converged.
+        const applied = await tx.update(volumes).set({ juicefsQuotaRecoveryState: 'acknowledged' }).where(and(
+          eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'), eq(volumes.generation, expectedGeneration),
+          eq(volumes.writeLocked, true), eq(volumes.juicefsQuotaRecoveryState, 'repairing'),
+          eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryHostId, sourceHostId),
+          eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId), eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId),
+        )).returning({ id: volumes.id });
+        if (!applied.length) { await markManual('quota recovery acknowledgement no longer matches the active volume fence'); return; }
+        const released = await tx.update(juicefsVolumeOperations).set({
+          state: 'pending', commandId: null, result: safeResult, error: null, updatedAt: new Date(),
+        }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
+        if (!released.length) { await markManual('quota recovery acknowledgement could not enter global reattach barrier'); }
+        return;
+      }
+
+      if (row.kind === 'root_recovery_ack' && row.attachment_id && row.volume_id) {
+        const expected = row.expected ?? {};
+        const oldAttachEpoch = Number(expected.oldAttachEpoch);
+        const newAttachEpoch = Number(expected.newAttachEpoch);
+        const generation = Number(expected.volumeGeneration);
+        const sourceHostId = typeof expected.sourceHostId === 'string' ? expected.sourceHostId : '';
+        if (!done || !Number.isSafeInteger(oldAttachEpoch) || !Number.isSafeInteger(newAttachEpoch) || newAttachEpoch <= oldAttachEpoch
+          || !Number.isSafeInteger(generation) || generation <= 0 || !sourceHostId || sourceHostId !== row.host_id) {
+          await fenceLifecycleCompletion('root recovery acknowledgement lacks its exact old/new epoch fence');
+          return;
+        }
+        const applied = await tx.update(volumeAttachments).set({ error: null, updatedAt: new Date() }).where(and(
+          eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.volumeId, row.volume_id),
+          eq(volumeAttachments.hostId, sourceHostId), eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.mode, 'ro'),
+          eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt), isNull(volumeAttachments.operationCommandId),
+          eq(volumeAttachments.attachEpoch, newAttachEpoch),
+        )).returning({ id: volumeAttachments.id });
+        if (applied.length !== 1) { await fenceLifecycleCompletion('root recovery acknowledgement no longer matches its desired RO attachment epoch'); return; }
+        await finish('succeeded', null, safeResult);
+        return;
+      }
+
+      if (row.kind === 'git_project_quota_repair' && row.git_project_id) {
+        const expected = row.expected ?? {};
+        const incidentId = typeof expected.quotaRepairIncidentId === 'string' ? expected.quotaRepairIncidentId : '';
+        const repairLeaseId = typeof expected.quotaRepairLeaseId === 'string' ? expected.quotaRepairLeaseId : '';
+        const sourceHostId = typeof expected.sourceHostId === 'string' ? expected.sourceHostId : row.host_id ?? '';
+        const namespaceFingerprint = typeof expected.namespaceFingerprint === 'string' ? expected.namespaceFingerprint : '';
+        const projectQuotaBytes = Number(expected.projectQuotaBytes);
+        const projectInodeQuota = Number(expected.projectInodeQuota);
+        const validFence = incidentId.length > 0 && repairLeaseId.length > 0 && sourceHostId === row.host_id
+          && /^[0-9a-f]{64}$/.test(namespaceFingerprint)
+          && Number.isSafeInteger(projectQuotaBytes) && projectQuotaBytes > 0
+          && Number.isSafeInteger(projectInodeQuota) && projectInodeQuota > 0;
+        const markProjectManual = async (error: string) => {
+          await tx.update(juicefsGitProjects).set({ quotaRepairState: 'manual_required', updatedAt: new Date() }).where(and(
+            eq(juicefsGitProjects.id, row.git_project_id!), eq(juicefsGitProjects.orgId, row.org_id),
+            eq(juicefsGitProjects.quotaRepairOperationId, row.id), eq(juicefsGitProjects.quotaRepairIncidentId, incidentId),
+            eq(juicefsGitProjects.quotaRepairLeaseId, repairLeaseId),
+          ));
+          await tx.update(juicefsVolumeOperations).set({
+            state: 'uncertain', error, manualRequiredAt: new Date(), manualResolution: 'namespace_mutation', updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
+        };
+        if (!done || !validFence) {
+          await markProjectManual(!validFence ? 'Git project repair completion is missing its immutable recovery fence' : 'Git project repair requires manual recovery after host failure');
+          return;
+        }
+        const isInit = commandOp === 'volume.juicefs_root_recovery_conservative_init';
+        const isRepair = commandOp === 'volume.juicefs_git_project_quota_repair';
+        const isAck = commandOp === 'volume.juicefs_git_project_quota_repair_ack';
+        if (!isInit && !isRepair && !isAck) { await markProjectManual('Git project repair completion has an unexpected host command stage'); return; }
+        if (isInit) {
+          const initializationStageOperationId = juicefsHostStageOperationId(row.id, 'conservative-init');
+          if (typeof row.payload?.operationId !== 'string' || row.payload.operationId !== initializationStageOperationId
+            || safeResult!.resourceId !== row.git_project_id || safeResult!.initialized !== true) {
+            await markProjectManual('conservative Git project initialization does not match its exact stage identity');
+            return;
+          }
+          const initialized = await tx.update(juicefsVolumeOperations).set({
+            state: 'pending', commandId: null,
+            result: { conservativeInit: true, incidentId, quotaRepairLeaseId: repairLeaseId },
+            error: null, updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')))
+            .returning({ id: juicefsVolumeOperations.id });
+          if (initialized.length !== 1) await markProjectManual('conservative Git project initialization could not bind its parent fence');
+          return;
+        }
+        const commonFence = and(
+          eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), isNull(juicefsGitProjects.deletedAt),
+          eq(juicefsGitProjects.quotaRepairIncidentId, incidentId), eq(juicefsGitProjects.quotaRepairLeaseId, repairLeaseId),
+          eq(juicefsGitProjects.quotaRepairOperationId, row.id), eq(juicefsGitProjects.quotaRepairHostId, sourceHostId),
+          eq(juicefsGitProjects.quotaBytes, projectQuotaBytes), eq(juicefsGitProjects.inodeQuota, projectInodeQuota),
+        );
+        if (isRepair) {
+          const repairStageOperationId = juicefsHostStageOperationId(row.id, 'repair');
+          if (typeof row.payload?.operationId !== 'string' || row.payload.operationId !== repairStageOperationId) {
+            await markProjectManual('Git project repair receipt does not match the repair stage identity');
+            return;
+          }
+          const applied = await tx.update(juicefsGitProjects).set({
+            logicalBytes: Number(safeResult!.projectLogicalBytes), logicalInodes: Number(safeResult!.projectLogicalInodes),
+            usageDriftBytes: Number(safeResult!.projectLogicalBytes) - projectQuotaBytes,
+            usageDriftInodes: Number(safeResult!.projectLogicalInodes) - projectInodeQuota,
+            usageReconciledAt: new Date(), updatedAt: new Date(),
+          }).where(and(commonFence, eq(juicefsGitProjects.quotaRepairState, 'repairing'))).returning({ id: juicefsGitProjects.id });
+          if (applied.length !== 1) { await markProjectManual('Git project repair evidence no longer matches the active project fence'); return; }
+          const ackStageOperationId = juicefsHostStageOperationId(row.id, 'ack');
+          const ackCommandId = await enqueueHostCommand({ hostId: sourceHostId, sandboxId: null, op: 'volume.juicefs_git_project_quota_repair_ack', payload: {
+            operationId: ackStageOperationId, repairOperationId: repairStageOperationId,
+            projectId: row.git_project_id, organizationId: row.org_id,
+            projectQuotaBytes, projectInodeQuota, namespaceFingerprint,
+            quotaRepairIncidentId: incidentId, quotaRepairLeaseId: repairLeaseId,
+          } }, tx);
+          const advanced = await tx.update(juicefsVolumeOperations).set({
+            commandId: ackCommandId, state: 'dispatched', attempt: sql`${juicefsVolumeOperations.attempt} + 1`,
+            result: safeResult, error: null, updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
+          if (advanced.length !== 1) { await markProjectManual('Git project repair acknowledgement could not bind its durable parent operation'); return; }
+          wakeHost(sourceHostId);
+          return;
+        }
+        if (safeResult!.acknowledged !== true) { await markProjectManual('Git project repair acknowledgement result is not affirmative'); return; }
+        const acknowledged = await tx.update(juicefsGitProjects).set({ quotaRepairState: 'acknowledged', updatedAt: new Date() })
+          .where(and(commonFence, eq(juicefsGitProjects.quotaRepairState, 'repairing'))).returning({ id: juicefsGitProjects.id });
+        if (acknowledged.length !== 1) { await markProjectManual('Git project recovery acknowledgement no longer matches the active project fence'); return; }
+        const released = await tx.update(juicefsVolumeOperations).set({ state: 'pending', commandId: null, result: safeResult, error: null, updatedAt: new Date() })
+          .where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
+        if (released.length !== 1) await markProjectManual('Git project acknowledgement could not enter global reattach barrier');
+        return;
+      }
+
+      if (row.kind === 'bootstrap') {
+        // `evidence.result` is the nested receipt when status replay proved a
+        // lost response.  Reading c.result directly would instead consume the
+        // outer status envelope, permanently stranding a successful format in
+        // `formatting`.  Keep this branch on the same allowlisted result as
+        // every other lifecycle operation.
+        const filesystemUuid = typeof safeResult?.filesystemUuid === 'string' ? safeResult.filesystemUuid.toLowerCase() : '';
+        const bootstrapConfigFingerprint = typeof safeResult?.bootstrapConfigFingerprint === 'string' ? safeResult.bootstrapConfigFingerprint : '';
+        const configFingerprint = typeof safeResult?.configFingerprint === 'string' ? safeResult.configFingerprint : '';
+        const storageIdentityHash = typeof safeResult?.storageIdentityHash === 'string' ? safeResult.storageIdentityHash : '';
+        const leaseId = typeof row.payload?.leaseId === 'string' ? row.payload.leaseId : '';
+        if (done && /^[0-9a-f-]{8,128}$/.test(filesystemUuid) && /^[0-9a-f]{64}$/.test(bootstrapConfigFingerprint) && /^[0-9a-f]{64}$/.test(configFingerprint) && /^[0-9a-f]{64}$/.test(storageIdentityHash) && leaseId) {
+          const updated = await tx.update(juicefsFilesystemBootstraps).set({ state: 'ready', filesystemUuid, configFingerprint, storageIdentityHash, leaseId: null, leaseExpiresAt: null, completedAt: new Date(), updatedAt: new Date(), error: null })
+            .where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!), eq(juicefsFilesystemBootstraps.state, 'formatting'), eq(juicefsFilesystemBootstraps.leaseId, leaseId), eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapConfigFingerprint))).returning({ namespace: juicefsFilesystemBootstraps.namespace });
+          if (updated.length) await finish('succeeded', null, { filesystemUuid, bootstrapConfigFingerprint, configFingerprint, storageIdentityHash });
+          else await fenceLifecycleCompletion('bootstrap completion did not match the active lease owner/identity');
+        } else {
+          if (done) await fenceLifecycleCompletion('bootstrap completion returned an invalid identity after host side effect');
+          await tx.update(juicefsFilesystemBootstraps).set({ state: 'failed', leaseId: null, leaseExpiresAt: null, error: done ? 'invalid bootstrap identity result' : failure, updatedAt: new Date() }).where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!)));
+          await finish('failed', done ? 'invalid bootstrap identity result' : failure, null);
+        }
+        return;
+      }
+
+      // Git lifecycle results contain only stable IDs, branch names and Git
+      // object hashes. A force-with-lease/merge conflict is a successful,
+      // non-destructive product outcome: retain it as explicit state rather
+      // than collapsing it into an untrusted host error string.
+      if (row.kind === 'git_project_usage' && row.git_project_id) {
+        if (done) {
+          const projectQuotaBytes = Number(safeResult!.projectQuotaBytes);
+          const projectInodeQuota = Number(safeResult!.projectInodeQuota);
+          const projectLogicalBytes = Number(safeResult!.projectLogicalBytes);
+          const projectLogicalInodes = Number(safeResult!.projectLogicalInodes);
+          const values = [projectQuotaBytes, projectInodeQuota, projectLogicalBytes, projectLogicalInodes];
+          if (!values.every((value) => Number.isSafeInteger(value) && value >= 0) || projectQuotaBytes <= 0 || projectInodeQuota <= 0) {
+            await finish('failed', 'invalid_git_project_usage_evidence', null);
+            return;
+          }
+          const applied = await tx.update(juicefsGitProjects).set({
+            logicalBytes: projectLogicalBytes,
+            logicalInodes: projectLogicalInodes,
+            usageDriftBytes: projectLogicalBytes - projectQuotaBytes,
+            usageDriftInodes: projectLogicalInodes - projectInodeQuota,
+            usageReconciledAt: new Date(),
+            usageOperationId: null,
+            updatedAt: new Date(),
+          }).where(and(
+            eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id),
+            eq(juicefsGitProjects.usageOperationId, row.id),
+            eq(juicefsGitProjects.quotaBytes, projectQuotaBytes), eq(juicefsGitProjects.inodeQuota, projectInodeQuota),
+            isNull(juicefsGitProjects.deletedAt),
+          )).returning({ id: juicefsGitProjects.id });
+          if (!applied.length) {
+            await finish('failed', 'git_project_usage_completion_no_longer_matches_fence', null);
+            return;
+          }
+          const observed = row.command_finished_at ? new Date(row.command_finished_at) : new Date();
+          const evidenceWrite = await recordVerifiedJuicefsGitUsageEvidence(tx, {
+            orgId: row.org_id, projectId: row.git_project_id, sourceOperationId: row.id,
+            observedAt: Number.isFinite(observed.getTime()) ? observed : new Date(),
+            logicalBytes: projectLogicalBytes, logicalInodes: projectLogicalInodes,
+            declaredQuotaBytes: projectQuotaBytes, declaredQuotaInodes: projectInodeQuota,
+            usageDriftBytes: projectLogicalBytes - projectQuotaBytes,
+            usageDriftInodes: projectLogicalInodes - projectInodeQuota,
+          });
+          // This should be unreachable after strict result validation. Throw
+          // so the transaction rolls back rather than presenting a verified
+          // project reading with a silently missing enabled evidence sample.
+          if (evidenceWrite.kind === 'invalid') throw new Error('invalid_git_project_usage_evidence');
+        } else {
+          await tx.update(juicefsGitProjects).set({ usageOperationId: null, updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), eq(juicefsGitProjects.usageOperationId, row.id)));
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'git_workspace_create' && row.git_workspace_id && row.git_project_id) {
+        if (done) {
+          const workspaceApplied = await tx.update(juicefsGitWorkspaces).set({ state: 'ready', baseCommit: (safeResult!.baseCommit as string | null) ?? null, headCommit: (safeResult!.headCommit as string | null) ?? null, lastOperationId: row.id, lastError: null, updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'creating'))).returning({ id: juicefsGitWorkspaces.id });
+          if (workspaceApplied.length !== 1) { await fenceLifecycleCompletion('git workspace create completion no longer matches its creating workspace fence'); return; }
+          // The first independently-owned workspace is created from the
+          // canonical `main` baseline. Record that verified commit as the
+          // project default rather than ever deriving a default branch/commit
+          // from a sandbox-specific branch name.
+          const projectApplied = await tx.update(juicefsGitProjects).set({ state: 'ready', defaultCommit: (safeResult!.headCommit as string | null) ?? null, updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), eq(juicefsGitProjects.state, 'creating'))).returning({ id: juicefsGitProjects.id });
+          // A project already ready before this workspace is a normal later
+          // workspace create; only the creating->ready bootstrap transition is
+          // paired with the workspace's first host receipt.
+          if (!projectApplied.length) {
+            const [project] = await tx.select({ state: juicefsGitProjects.state, deletedAt: juicefsGitProjects.deletedAt }).from(juicefsGitProjects)
+              .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id))).limit(1).for('update');
+            if (!project || project.deletedAt || project.state !== 'ready') { await fenceLifecycleCompletion('git workspace create completion no longer matches its project bootstrap fence'); return; }
+          }
+        } else {
+          const workspaceApplied = await tx.update(juicefsGitWorkspaces).set({ state: 'failed', lastError: failure, lastOperationId: row.id, updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'creating'))).returning({ id: juicefsGitWorkspaces.id });
+          if (workspaceApplied.length !== 1) { await fenceLifecycleCompletion('git workspace create failure no longer matches its creating workspace fence'); return; }
+          // The first workspace owns canonical bare-repository initialization.
+          // A *terminal* host failure is positive no-effect evidence; leave a
+          // clear failed project rather than stranding it as `creating` and
+          // permanently consuming project-count/quota admission. Failed
+          // workspaces can then be fenced through normal delete/purge, and a
+          // subsequent first-workspace create may explicitly retry only after
+          // that cleanup has completed.
+          const projectApplied = await tx.update(juicefsGitProjects).set({ state: 'failed', updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), eq(juicefsGitProjects.state, 'creating'))).returning({ id: juicefsGitProjects.id });
+          if (!projectApplied.length) {
+            const [project] = await tx.select({ state: juicefsGitProjects.state, deletedAt: juicefsGitProjects.deletedAt }).from(juicefsGitProjects)
+              .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id))).limit(1).for('update');
+            if (!project || project.deletedAt || project.state !== 'ready') { await fenceLifecycleCompletion('git workspace create failure no longer matches its project fence'); return; }
+          }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'git_checkpoint' && row.git_workspace_id && row.git_project_id) {
+        const conflicted = done && safeResult!.conflicted === true;
+        if (done && !conflicted) {
+          const checkpointApplied = await tx.update(juicefsGitCheckpoints).set({ state: 'ready', commit: safeResult!.commit as string, tree: safeResult!.tree as string, completedAt: new Date() })
+            .where(and(eq(juicefsGitCheckpoints.operationId, row.id), eq(juicefsGitCheckpoints.orgId, row.org_id), eq(juicefsGitCheckpoints.state, 'creating'))).returning({ id: juicefsGitCheckpoints.id });
+          const workspaceApplied = await tx.update(juicefsGitWorkspaces).set({ state: 'ready', headCommit: safeResult!.commit as string, headTree: safeResult!.tree as string, lastCheckpointAt: new Date(), lastOperationId: row.id, lastError: null, conflictAt: null, updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'checkpointing'))).returning({ id: juicefsGitWorkspaces.id });
+          if (checkpointApplied.length !== 1 || workspaceApplied.length !== 1) { await fenceLifecycleCompletion('git checkpoint completion no longer matches its checkpoint/workspace fences'); return; }
+        } else if (conflicted) {
+          const checkpointApplied = await tx.update(juicefsGitCheckpoints).set({ state: 'failed', completedAt: new Date() })
+            .where(and(eq(juicefsGitCheckpoints.operationId, row.id), eq(juicefsGitCheckpoints.orgId, row.org_id), eq(juicefsGitCheckpoints.state, 'creating'))).returning({ id: juicefsGitCheckpoints.id });
+          const workspaceApplied = await tx.update(juicefsGitWorkspaces).set({ state: 'conflicted', lastOperationId: row.id, lastError: 'git_conflict', conflictAt: new Date(), updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'checkpointing'))).returning({ id: juicefsGitWorkspaces.id });
+          if (checkpointApplied.length !== 1 || workspaceApplied.length !== 1) { await fenceLifecycleCompletion('git checkpoint conflict no longer matches its checkpoint/workspace fences'); return; }
+        } else {
+          const checkpointApplied = await tx.update(juicefsGitCheckpoints).set({ state: 'failed', completedAt: new Date() })
+            .where(and(eq(juicefsGitCheckpoints.operationId, row.id), eq(juicefsGitCheckpoints.orgId, row.org_id), eq(juicefsGitCheckpoints.state, 'creating'))).returning({ id: juicefsGitCheckpoints.id });
+          const workspaceApplied = await tx.update(juicefsGitWorkspaces).set({ state: 'failed', lastOperationId: row.id, lastError: failure, updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'checkpointing'))).returning({ id: juicefsGitWorkspaces.id });
+          if (checkpointApplied.length !== 1 || workspaceApplied.length !== 1) { await fenceLifecycleCompletion('git checkpoint failure no longer matches its checkpoint/workspace fences'); return; }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'git_restore' && row.git_workspace_id && row.git_project_id) {
+        const conflicted = done && safeResult!.conflicted === true;
+        if (done && !conflicted) {
+          const workspaceApplied = await tx.update(juicefsGitWorkspaces).set({ state: 'ready', headCommit: safeResult!.commit as string, headTree: safeResult!.tree as string, lastOperationId: row.id, lastError: null, conflictAt: null, updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'restoring'))).returning({ id: juicefsGitWorkspaces.id });
+          const checkpointApplied = await tx.update(juicefsGitCheckpoints).set({ restoredAt: new Date() })
+            .where(and(eq(juicefsGitCheckpoints.id, safeResult!.checkpointId as string), eq(juicefsGitCheckpoints.workspaceId, row.git_workspace_id), eq(juicefsGitCheckpoints.orgId, row.org_id), eq(juicefsGitCheckpoints.state, 'ready'))).returning({ id: juicefsGitCheckpoints.id });
+          if (workspaceApplied.length !== 1 || checkpointApplied.length !== 1) { await fenceLifecycleCompletion('git restore completion no longer matches its workspace/checkpoint fences'); return; }
+        } else if (conflicted) {
+          const applied = await tx.update(juicefsGitWorkspaces).set({ state: 'conflicted', lastOperationId: row.id, lastError: 'git_conflict', conflictAt: new Date(), updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'restoring'))).returning({ id: juicefsGitWorkspaces.id });
+          if (applied.length !== 1) { await fenceLifecycleCompletion('git restore conflict no longer matches its workspace fence'); return; }
+        } else {
+          const applied = await tx.update(juicefsGitWorkspaces).set({ state: 'failed', lastOperationId: row.id, lastError: failure, updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'restoring'))).returning({ id: juicefsGitWorkspaces.id });
+          if (applied.length !== 1) { await fenceLifecycleCompletion('git restore failure no longer matches its workspace fence'); return; }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'git_workspace_delete' && row.git_workspace_id && row.git_project_id) {
+        // DESTROY(juicefs-git-workspace-delete)
+        const applied = done && safeResult!.deleted === true
+          ? await tx.update(juicefsGitWorkspaces).set({ state: 'deleted', deletedAt: new Date(), retentionUntil: null, lastOperationId: row.id, lastError: null, updatedAt: new Date() })
+            .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'deleting'))).returning({ id: juicefsGitWorkspaces.id })
+          : done
+            ? await tx.update(juicefsGitWorkspaces).set({ state: 'retained', lastOperationId: row.id, lastError: null, updatedAt: new Date() })
+              .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'deleting'))).returning({ id: juicefsGitWorkspaces.id })
+            : await tx.update(juicefsGitWorkspaces).set({ state: 'failed', lastOperationId: row.id, lastError: failure, updatedAt: new Date() })
+              .where(and(eq(juicefsGitWorkspaces.id, row.git_workspace_id), eq(juicefsGitWorkspaces.orgId, row.org_id), eq(juicefsGitWorkspaces.state, 'deleting'))).returning({ id: juicefsGitWorkspaces.id });
+        if (applied.length !== 1) { await fenceLifecycleCompletion('git workspace delete completion no longer matches its deleting workspace fence'); return; }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'git_project_delete' && row.git_project_id) {
+        if (done && safeResult!.deleted === true && safeResult!.quotaReleased === true) {
+          // DESTROY(juicefs-git-project-delete)
+          const applied = await tx.update(juicefsGitProjects).set({
+            state: 'deleted', deletedAt: new Date(), usageOperationId: null,
+            // A host purge result is absence/quota-release evidence, not a
+            // new usage measurement. Zero is retained only on the tombstone
+            // after that exact proof; cache/object allocation is never read.
+            logicalBytes: 0, logicalInodes: 0, usageDriftBytes: 0, usageDriftInodes: 0,
+            updatedAt: new Date(),
+          }).where(and(
+            eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id),
+            eq(juicefsGitProjects.state, 'deleting'), isNull(juicefsGitProjects.deletedAt),
+          )).returning({ id: juicefsGitProjects.id });
+          if (!applied.length) {
+            await fenceLifecycleCompletion('git project delete completion no longer matches its deletion fence');
+            return;
+          }
+          await markJuicefsGitEvidenceCleanupConfirmed(tx, { orgId: row.org_id, projectId: row.git_project_id });
+          await finish('succeeded', null, safeResult);
+        } else {
+          // A proven host failure is retryable through a new public key. Do
+          // not tombstone or release admission until the absence receipt is
+          // accepted; terminal failure keeps historical evidence available.
+          const applied = await tx.update(juicefsGitProjects).set({ state: 'failed', updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), eq(juicefsGitProjects.state, 'deleting'), isNull(juicefsGitProjects.deletedAt))).returning({ id: juicefsGitProjects.id });
+          if (!applied.length) { await fenceLifecycleCompletion('git project delete failure no longer matches its deletion fence'); return; }
+          await finish('failed', failure, null);
+        }
+        return;
+      }
+      if (row.kind === 'git_merge' && row.git_project_id) {
+        const conflicted = done && safeResult!.conflicted === true;
+        if (done && !conflicted) {
+          const mergeApplied = await tx.update(juicefsGitMerges).set({ state: 'ready', commit: safeResult!.commit as string, tree: safeResult!.tree as string, completedAt: new Date() })
+            .where(and(eq(juicefsGitMerges.operationId, row.id), eq(juicefsGitMerges.orgId, row.org_id), eq(juicefsGitMerges.state, 'creating'))).returning({ id: juicefsGitMerges.id });
+          const projectApplied = await tx.update(juicefsGitProjects).set({ state: 'ready', updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), isNull(juicefsGitProjects.deletedAt))).returning({ id: juicefsGitProjects.id });
+          if (mergeApplied.length !== 1 || projectApplied.length !== 1) { await fenceLifecycleCompletion('git merge completion no longer matches its merge/project fences'); return; }
+          // Project.defaultCommit tracks only the canonical default ref. A
+          // successful feature/release-branch merge must not overwrite it.
+          const targetBranch = safeResult!.targetBranch as string;
+          if (typeof targetBranch === 'string') await tx.update(juicefsGitProjects).set({ defaultCommit: safeResult!.commit as string, updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), eq(juicefsGitProjects.defaultBranch, targetBranch), isNull(juicefsGitProjects.deletedAt)));
+        } else if (conflicted) {
+          const mergeApplied = await tx.update(juicefsGitMerges).set({ state: 'conflicted', conflictCode: 'git_conflict', completedAt: new Date() })
+            .where(and(eq(juicefsGitMerges.operationId, row.id), eq(juicefsGitMerges.orgId, row.org_id), eq(juicefsGitMerges.state, 'creating'))).returning({ id: juicefsGitMerges.id });
+          const projectApplied = await tx.update(juicefsGitProjects).set({ state: 'conflicted', updatedAt: new Date() })
+            .where(and(eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), isNull(juicefsGitProjects.deletedAt))).returning({ id: juicefsGitProjects.id });
+          if (mergeApplied.length !== 1 || projectApplied.length !== 1) { await fenceLifecycleCompletion('git merge conflict no longer matches its merge/project fences'); return; }
+        } else {
+          const mergeApplied = await tx.update(juicefsGitMerges).set({ state: 'failed', conflictCode: failure, completedAt: new Date() })
+            .where(and(eq(juicefsGitMerges.operationId, row.id), eq(juicefsGitMerges.orgId, row.org_id), eq(juicefsGitMerges.state, 'creating'))).returning({ id: juicefsGitMerges.id });
+          if (mergeApplied.length !== 1) { await fenceLifecycleCompletion('git merge failure no longer matches its merge fence'); return; }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+
+      if (row.kind === 'create' && row.volume_id) {
+        const expectedGeneration = Number(row.expected?.volumeGeneration);
+        const applied = Number.isSafeInteger(expectedGeneration) && expectedGeneration > 0
+          ? await tx.update(volumes).set(done
+            ? { state: 'available' }
+            : { state: 'failed', deletionError: failure })
+            .where(and(
+              eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+              eq(volumes.state, 'pending'), eq(volumes.generation, expectedGeneration),
+              isNull(volumes.deletedAt), isNull(volumes.deletionStartedAt),
+            )).returning({ id: volumes.id })
+          : [];
+        if (!applied.length) {
+          await fenceLifecycleCompletion('create completion no longer matches its pending volume fence');
+          return;
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'resize' && row.volume_id) {
+        if (done) {
+          const expectedCurrentQuotaBytes = Number(row.expected?.currentQuotaBytes);
+          const expectedCurrentInodeQuota = Number(row.expected?.currentInodeQuota);
+          const requestedQuotaBytes = Number(safeResult!.quotaBytes);
+          const requestedInodeQuota = Number(safeResult!.inodeQuota);
+          // Do not let a delayed successful receipt overwrite a declaration
+          // that no longer matches the quota it was admitted from. Normal
+          // routes serialize with volumes.juicefs_resize_operation_id; this
+          // extra compare-and-apply fence protects rolling binaries/manual
+          // recovery as well. A mismatch is surfaced as a failed operation
+          // and the next read-only usage reconcile reports physical drift.
+          const fenceValid = [expectedCurrentQuotaBytes, expectedCurrentInodeQuota, requestedQuotaBytes, requestedInodeQuota]
+            .every((value) => Number.isSafeInteger(value) && value >= 0)
+            && expectedCurrentQuotaBytes % (1024 ** 3) === 0;
+          const applied = fenceValid ? await tx.update(volumes).set({
+            sizeGb: requestedQuotaBytes / (1024 ** 3), inodeQuota: requestedInodeQuota,
+            usageReconciledAt: new Date(), juicefsResizeOperationId: null,
+          }).where(and(
+            eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+            eq(volumes.juicefsResizeOperationId, row.id),
+            eq(volumes.sizeGb, expectedCurrentQuotaBytes / (1024 ** 3)),
+            eq(volumes.inodeQuota, expectedCurrentInodeQuota),
+          )).returning({ id: volumes.id }) : [];
+          if (!applied.length) {
+            await fenceLifecycleCompletion('resize completion no longer matches its admitted quota fence; reconcile usage before retrying');
+            return;
+          }
+        } else {
+          await tx.update(volumes).set({ juicefsResizeOperationId: null })
+            .where(and(eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'), eq(volumes.juicefsResizeOperationId, row.id)));
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'attach' && row.attachment_id) {
+        const expectedAttachEpoch = Number(row.expected?.attachEpoch);
+        if (!Number.isSafeInteger(expectedAttachEpoch) || expectedAttachEpoch <= 0) {
+          await finish('failed', 'attach operation is missing its required attachment epoch', null);
+          return;
+        }
+        if (done) {
+          const applied = await tx.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), error: null, updatedAt: new Date() })
+            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'pending'), sql`${volumeAttachments.detachedAt} IS NULL`,
+              eq(volumeAttachments.attachEpoch, expectedAttachEpoch))).returning({ id: volumeAttachments.id });
+          // A newer checkpoint release/relocation has already minted a new
+          // desired attach session. Never let this old receipt mark that row
+          // attached, even though the host completion itself was valid for its
+          // original operation ID.
+          if (!applied.length) {
+            await fenceLifecycleCompletion(MANUAL_ATTACH_TRANSPORT_FENCE_ERROR);
+            return;
+          }
+        } else {
+          await tx.update(volumeAttachments).set({ state: 'failed', detachedAt: new Date(), error: failure, updatedAt: new Date() })
+            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'pending'), eq(volumeAttachments.attachEpoch, expectedAttachEpoch), sql`${volumeAttachments.detachedAt} IS NULL`));
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'detach' && row.attachment_id) {
+        const expectedAttachEpoch = Number(row.expected?.attachEpoch);
+        if (!Number.isSafeInteger(expectedAttachEpoch) || expectedAttachEpoch <= 0) {
+          await finish('failed', 'detach operation is missing its required attachment epoch', null);
+          return;
+        }
+        if (done) {
+          const applied = await tx.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), error: null, updatedAt: new Date() })
+            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching'), eq(volumeAttachments.attachEpoch, expectedAttachEpoch), sql`${volumeAttachments.detachedAt} IS NULL`)).returning({ id: volumeAttachments.id });
+          if (!applied.length) { await fenceLifecycleCompletion('detach completion no longer matches its attachment fence'); return; }
+        } else {
+          const applied = await tx.update(volumeAttachments).set({ state: 'attached', error: failure, updatedAt: new Date() })
+            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching'), eq(volumeAttachments.attachEpoch, expectedAttachEpoch), sql`${volumeAttachments.detachedAt} IS NULL`)).returning({ id: volumeAttachments.id });
+          if (!applied.length) { await fenceLifecycleCompletion('detach failure no longer matches its attachment fence'); return; }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'quiesce' && row.attachment_id) {
+        const expectedAttachEpoch = Number(row.expected?.attachEpoch);
+        if (!Number.isSafeInteger(expectedAttachEpoch) || expectedAttachEpoch <= 0) {
+          await finish('failed', 'quiesce operation is missing its required attachment epoch', null);
+          return;
+        }
+        const checkpointStage = typeof row.expected?.checkpointStage === 'string' ? row.expected.checkpointStage : null;
+        const checkpointLeaseId = typeof row.expected?.checkpointLeaseId === 'string' ? row.expected.checkpointLeaseId : null;
+        if (checkpointStage === 'quiesce' || checkpointStage === 'resume') {
+          const expectedCommand = checkpointStage === 'quiesce'
+            ? 'volume.juicefs_checkpoint_quiesce' : 'volume.juicefs_checkpoint_resume';
+          if (!checkpointLeaseId || commandOp !== expectedCommand) {
+            await fenceLifecycleCompletion('checkpoint writer barrier completion has an invalid stage identity');
+            return;
+          }
+          // The guest path stays mounted throughout checkpointing.  A proven
+          // quiesce leaves the desired attachment attached while the host
+          // holds its bind export RO; a proven resume merely clears the child
+          // command fence.  Any ambiguous/manual outcome is handled above and
+          // intentionally leaves both the guest and checkpoint parent fenced.
+          const applied = await tx.update(volumeAttachments).set({
+            state: 'attached', operationCommandId: null,
+            error: done ? null : failure, updatedAt: new Date(),
+          }).where(and(
+            eq(volumeAttachments.id, row.attachment_id),
+            eq(volumeAttachments.operationCommandId, row.command_id),
+            eq(volumeAttachments.state, 'attached'),
+            eq(volumeAttachments.checkpointLeaseId, checkpointLeaseId),
+            eq(volumeAttachments.attachEpoch, expectedAttachEpoch),
+            sql`${volumeAttachments.detachedAt} IS NULL`,
+          )).returning({ id: volumeAttachments.id });
+          if (applied.length !== 1) {
+            await fenceLifecycleCompletion('checkpoint writer barrier completion no longer matches its attachment fence');
+            return;
+          }
+          await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+          return;
+        }
+        const quotaRepairLeaseId = typeof row.expected?.quotaRepairLeaseId === 'string' ? row.expected.quotaRepairLeaseId : null;
+        if (done) {
+          const applied = await tx.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), error: null, updatedAt: new Date() })
+            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching'), eq(volumeAttachments.attachEpoch, expectedAttachEpoch), sql`${volumeAttachments.detachedAt} IS NULL`,
+              quotaRepairLeaseId ? eq(volumeAttachments.quotaRepairLeaseId, quotaRepairLeaseId) : sql`true`)).returning({ id: volumeAttachments.id });
+          if (!applied.length) { await fenceLifecycleCompletion('quiesce completion no longer matches its attachment fence'); return; }
+        } else {
+          // A terminal host failure is not a successful emergency lock. Keep
+          // the mount visible as attached so Admin reports it outstanding; a
+          // later bounded pass may obtain a fresh, exact-compatible receipt.
+          const applied = await tx.update(volumeAttachments).set({ state: 'attached', error: failure, updatedAt: new Date() })
+            .where(and(eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.operationCommandId, row.command_id), eq(volumeAttachments.state, 'detaching'), eq(volumeAttachments.attachEpoch, expectedAttachEpoch), sql`${volumeAttachments.detachedAt} IS NULL`,
+              quotaRepairLeaseId ? eq(volumeAttachments.quotaRepairLeaseId, quotaRepairLeaseId) : sql`true`)).returning({ id: volumeAttachments.id });
+          if (!applied.length) { await fenceLifecycleCompletion('quiesce failure no longer matches its attachment fence'); return; }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'checkpoint' && row.volume_id && row.snapshot_id) {
+        // A clone receipt alone is not permission to resume writers.  Keep
+        // snapshot and volume fences intact, persist the clone outcome, then
+        // let the dispatcher obtain a positive thaw receipt for every frozen
+        // attachment.  It is safe to fail the clone only *after* that same
+        // resume barrier; a partial thaw is never treated as a terminal
+        // checkpoint result.
+        const staged = await tx.update(juicefsVolumeOperations).set({
+          state: 'pending', commandId: null,
+          error: done ? null : failure,
+          result: done
+            ? { ...safeResult!, checkpointCloneOutcome: 'succeeded' }
+            : { checkpointCloneOutcome: 'failed', checkpointFailure: failure },
+          updatedAt: new Date(),
+        }).where(and(
+          eq(juicefsVolumeOperations.id, row.id),
+          eq(juicefsVolumeOperations.commandId, row.command_id),
+          eq(juicefsVolumeOperations.state, 'dispatched'),
+        )).returning({ id: juicefsVolumeOperations.id });
+        if (staged.length !== 1) {
+          await fenceLifecycleCompletion('checkpoint clone completion no longer matches its parent command fence');
+        }
+        return;
+      }
+      if (row.kind === 'restore' && row.volume_id && row.target_volume_id && row.snapshot_id) {
+        const expectedTargetGeneration = Number(row.expected?.targetGeneration ?? row.expected?.volumeGeneration);
+        if (!Number.isSafeInteger(expectedTargetGeneration) || expectedTargetGeneration <= 0) {
+          await fenceLifecycleCompletion('restore operation is missing its target generation fence');
+          return;
+        }
+        if (commandOp === 'volume.juicefs_create') {
+          if (!done) {
+            const applied = await tx.update(volumes).set({ state: 'failed', deletionError: failure })
+              .where(and(
+                eq(volumes.id, row.target_volume_id), eq(volumes.driver, 'juicefs'),
+                eq(volumes.state, 'restoring'), eq(volumes.generation, expectedTargetGeneration),
+                isNull(volumes.deletedAt), isNull(volumes.deletionStartedAt),
+              )).returning({ id: volumes.id });
+            if (!applied.length) {
+              await fenceLifecycleCompletion('restore create failure no longer matches its target volume fence');
+              return;
+            }
+            await finish('failed', failure, null);
+            return;
+          }
+          const [target] = await tx.select().from(volumes).where(and(
+            eq(volumes.id, row.target_volume_id), eq(volumes.driver, 'juicefs'),
+            eq(volumes.state, 'restoring'), eq(volumes.generation, expectedTargetGeneration),
+            isNull(volumes.deletedAt), isNull(volumes.deletionStartedAt),
+          )).limit(1).for('update');
+          const [sourceSnapshot] = await tx.select({ sourceGeneration: volumeSnapshots.sourceGeneration, state: volumeSnapshots.state })
+            .from(volumeSnapshots).where(and(eq(volumeSnapshots.id, row.snapshot_id), eq(volumeSnapshots.volumeId, row.volume_id), eq(volumeSnapshots.driver, 'juicefs'))).limit(1).for('update');
+          const expectedSourceGeneration = Number(row.expected?.sourceGeneration);
+          if (!target || !sourceSnapshot || sourceSnapshot.state !== 'ready'
+            || !Number.isSafeInteger(expectedSourceGeneration) || expectedSourceGeneration !== sourceSnapshot.sourceGeneration
+            || !row.host_id || !target.inodeQuota || !target.storageConfigFingerprint) {
+            await fenceLifecycleCompletion('restore target lost its fenced state before clone dispatch');
+            return;
+          }
+          const commandId = await enqueueHostCommand({
+            hostId: row.host_id, sandboxId: null, op: 'volume.juicefs_restore',
+            payload: {
+              volumeId: row.volume_id, sourceVolumeId: row.volume_id, targetVolumeId: row.target_volume_id,
+              snapshotId: row.snapshot_id, organizationId: target.orgId,
+              quotaBytes: target.sizeGb * 1024 ** 3, inodeQuota: target.inodeQuota,
+              targetQuotaBytes: target.sizeGb * 1024 ** 3, targetInodeQuota: target.inodeQuota,
+              volumeGeneration: target.generation, targetGeneration: target.generation, namespaceFingerprint: target.storageConfigFingerprint,
+              checkpointLeaseId: row.id, operationId: juicefsHostStageOperationId(row.id, 'restore'),
+            },
+          }, tx);
+          const advanced = await tx.update(juicefsVolumeOperations).set({ commandId, attempt: op.attempt + 1, updatedAt: new Date() })
+            .where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')))
+            .returning({ id: juicefsVolumeOperations.id });
+          if (!advanced.length) await fenceLifecycleCompletion('restore create completion could not advance its exact clone stage');
+          postCommitCallbacks.push(() => wakeHost(row.host_id!));
+          return;
+        }
+        if (commandOp === 'volume.juicefs_restore') {
+          if (done) {
+            const applied = await tx.update(volumes).set({ state: 'available', generation: sql`${volumes.generation} + 1`, deletionError: null })
+              .where(and(
+                eq(volumes.id, row.target_volume_id), eq(volumes.driver, 'juicefs'),
+                eq(volumes.state, 'restoring'), eq(volumes.generation, expectedTargetGeneration),
+                isNull(volumes.deletedAt), isNull(volumes.deletionStartedAt),
+              )).returning({ id: volumes.id });
+            if (!applied.length) {
+              await fenceLifecycleCompletion('restore completion no longer matches its target volume fence');
+              return;
+            }
+            const snapshotApplied = await tx.update(volumeSnapshots).set({ restoreVolumeId: row.target_volume_id })
+              .where(and(
+                eq(volumeSnapshots.id, row.snapshot_id), eq(volumeSnapshots.volumeId, row.volume_id),
+                eq(volumeSnapshots.driver, 'juicefs'), eq(volumeSnapshots.state, 'ready'),
+              )).returning({ id: volumeSnapshots.id });
+            if (!snapshotApplied.length) {
+              await fenceLifecycleCompletion('restore completion no longer matches its source checkpoint fence');
+              return;
+            }
+            await finish('succeeded', null, safeResult);
+          } else {
+            const applied = await tx.update(volumes).set({ state: 'failed', deletionError: failure })
+              .where(and(
+                eq(volumes.id, row.target_volume_id), eq(volumes.driver, 'juicefs'),
+                eq(volumes.state, 'restoring'), eq(volumes.generation, expectedTargetGeneration),
+                isNull(volumes.deletedAt), isNull(volumes.deletionStartedAt),
+              )).returning({ id: volumes.id });
+            if (!applied.length) {
+              await fenceLifecycleCompletion('restore failure no longer matches its target volume fence');
+              return;
+            }
+            await finish('failed', failure, null);
+          }
+          return;
+        }
+      }
+      if (row.kind === 'snapshot_delete' && row.volume_id && row.snapshot_id) {
+        if (done) {
+          // DESTROY(juicefs-snapshot-delete)
+          const applied = await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date(), error: null, reservedBytes: 0, reservedInodes: 0, stagingCleanupAfter: null })
+            .where(and(eq(volumeSnapshots.id, row.snapshot_id), eq(volumeSnapshots.volumeId, row.volume_id), eq(volumeSnapshots.driver, 'juicefs'), eq(volumeSnapshots.state, 'deleting'), isNull(volumeSnapshots.deletedAt))).returning({ id: volumeSnapshots.id });
+          if (applied.length !== 1) { await fenceLifecycleCompletion('snapshot delete completion no longer matches its deletion fence'); return; }
+        } else {
+          // A terminal host failure is evidence that deletion did *not* reach
+          // a verified absence proof. It must become retryable (manual or
+          // retention), never remain an opaque `deleting` tombstone forever.
+          const applied = await tx.update(volumeSnapshots).set({ state: 'failed', error: failure, stagingCleanupAfter: new Date() })
+            .where(and(eq(volumeSnapshots.id, row.snapshot_id), eq(volumeSnapshots.driver, 'juicefs'), eq(volumeSnapshots.state, 'deleting'))).returning({ id: volumeSnapshots.id });
+          if (applied.length !== 1) { await fenceLifecycleCompletion('snapshot delete failure no longer matches its deletion fence'); return; }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'delete' && row.volume_id) {
+        const expectedGeneration = Number(row.expected?.volumeGeneration);
+        if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration <= 0) {
+          await fenceLifecycleCompletion('delete operation is missing its volume generation fence');
+          return;
+        }
+        if (done) {
+          // DESTROY(juicefs-volume-delete)
+          const applied = await tx.update(volumes).set({ state: 'deleted', deletedAt: new Date(), deletionCompletedAt: new Date(), deletionError: null })
+            .where(and(
+              eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+              eq(volumes.state, 'deleting'), eq(volumes.generation, expectedGeneration),
+              isNull(volumes.deletedAt),
+            )).returning({ id: volumes.id });
+          if (!applied.length) {
+            await fenceLifecycleCompletion('delete completion no longer matches its active deletion fence');
+            return;
+          }
+          // Keep historical evidence, but record that deletion was proven by
+          // the strict host tombstone before any later retention cleanup.
+          await markJuicefsEvidenceCleanupConfirmed(tx, { orgId: row.org_id, volumeId: row.volume_id });
+        }
+        else {
+          // `delete` is also the fenced cleanup path for a volume whose
+          // create/restore previously failed. Preserve that state on a proven
+          // delete failure instead of accidentally advertising it as a usable
+          // live namespace.
+          const priorState = row.expected?.priorState === 'failed' ? 'failed' : 'available';
+          const applied = await tx.update(volumes).set({ state: priorState, deletionError: failure, deletionStartedAt: null })
+            .where(and(
+              eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+              eq(volumes.state, 'deleting'), eq(volumes.generation, expectedGeneration),
+              isNull(volumes.deletedAt),
+            )).returning({ id: volumes.id });
+          if (!applied.length) {
+            await fenceLifecycleCompletion('delete failure no longer matches its active deletion fence');
+            return;
+          }
+        }
+        await finish(done ? 'succeeded' : 'failed', done ? null : failure, done ? safeResult : null);
+        return;
+      }
+      if (row.kind === 'usage' && row.volume_id) {
+        const logicalBytes = Number(safeResult?.logicalBytes);
+        const inodes = Number(safeResult?.inodes);
+        const quotaBytes = Number(safeResult?.quotaBytes);
+        const inodeQuota = Number(safeResult?.inodeQuota);
+        if (done && [logicalBytes, inodes, quotaBytes, inodeQuota].every((v) => Number.isSafeInteger(v) && v >= 0)) {
+          const [prior] = await tx.select({
+            orgId: volumes.orgId, generation: volumes.generation, usageBytes: volumes.usageBytes,
+            usageInodes: volumes.usageInodes, sizeGb: volumes.sizeGb, inodeQuota: volumes.inodeQuota,
+            juicefsUsageOperationId: volumes.juicefsUsageOperationId,
+          }).from(volumes).where(eq(volumes.id, row.volume_id)).limit(1).for('update');
+          const declaredQuotaBytes = Number(prior?.sizeGb ?? 0) * 1024 ** 3;
+          const declaredQuotaInodes = Number(prior?.inodeQuota ?? 0);
+          const usageDriftBytes = logicalBytes - Number(prior?.usageBytes ?? 0);
+          const usageDriftInodes = inodes - Number(prior?.usageInodes ?? 0);
+          const quotaDriftBytes = quotaBytes - declaredQuotaBytes;
+          const quotaDriftInodes = inodeQuota - declaredQuotaInodes;
+          // Do not overwrite the declared inode policy from a host sample.
+          // Usage-sample delta and hard-quota drift are intentionally separate:
+          // a full cache/object store says nothing about either dimension.
+          const expectedGeneration = Number(row.expected?.volumeGeneration);
+          const applied = await tx.update(volumes).set({
+            usageBytes: logicalBytes, usageInodes: inodes,
+            usageDriftBytes,
+            usageDriftInodes,
+            quotaDriftBytes,
+            quotaDriftInodes,
+            usageReconciledAt: new Date(), usageUpdatedAt: new Date(), juicefsUsageOperationId: null,
+          })
+            .where(and(
+              eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+              eq(volumes.juicefsUsageOperationId, row.id),
+              eq(volumes.generation, expectedGeneration),
+              eq(volumes.sizeGb, declaredQuotaBytes / (1024 ** 3)),
+              eq(volumes.inodeQuota, declaredQuotaInodes),
+            )).returning({ id: volumes.id });
+          if (!applied.length) {
+            // This may be an out-of-order status/resize completion. Clear only
+            // this exact fence so the next bounded reconcile can measure the
+            // current live generation; never clear a newer operation's claim.
+            await tx.update(volumes).set({ juicefsUsageOperationId: null })
+              .where(and(
+                eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+                eq(volumes.juicefsUsageOperationId, row.id),
+              ));
+            await finish('failed', 'usage completion no longer matches its admitted reconciliation fence', null);
+            return;
+          }
+          // This is strictly observe-only and has its own default-off gate.
+          // A sample can only use the already-validated quota/status result,
+          // current declared limits, and ready metadata-clone evidence.
+          await recordVerifiedJuicefsUsageEvidence(tx, {
+            orgId: prior?.orgId ?? row.org_id,
+            volumeId: row.volume_id,
+            sourceOperationId: row.id,
+            volumeGeneration: Number(prior?.generation ?? 0),
+            observedAt: row.command_finished_at ? new Date(row.command_finished_at) : new Date(),
+            liveLogicalBytes: logicalBytes,
+            liveLogicalInodes: inodes,
+            declaredQuotaBytes,
+            declaredQuotaInodes,
+            usageDriftBytes,
+            usageDriftInodes,
+            quotaDriftBytes,
+            quotaDriftInodes,
+          });
+          await finish('succeeded', null, { logicalBytes, inodes, quotaBytes, inodeQuota });
+        } else {
+          await tx.update(volumes).set({ juicefsUsageOperationId: null })
+            .where(and(eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'), eq(volumes.juicefsUsageOperationId, row.id)));
+          await finish('failed', done ? 'invalid JuiceFS usage result' : failure, null);
+        }
+        return;
+      }
+      // Unknown/incomplete lifecycle kinds never mutate resources. Mark the
+      // operation terminal so it is visible and cannot spin forever.
+      await finish(done ? 'failed' : 'failed', done ? 'unsupported JuiceFS completion' : failure, null);
+      });
+      transactionCommitted = true;
+    } catch (error) {
+      if (!(error instanceof JuicefsLifecycleCompletionFence)) throw error;
+      // This is intentionally outside the failed completion transaction. It
+      // preserves every preceding resource fence/lease while exposing the
+      // unprovable host side effect as a terminal operator action.
+      await db.transaction(async (tx) => {
+        await lockJuicefsVolumeOrgInTransaction(tx, row.org_id);
+        // A successful host effect whose exact CP transition missed must
+        // quarantine the affected logical resource before the parent is made
+        // visible as manual. Each mutation is deliberately conservative and
+        // scoped by immutable org/resource identity; no newer attachment or
+        // bootstrap lease is overwritten merely to make this row look tidy.
+        if (error.hostEffectApplied && row.kind === 'resize' && row.volume_id) {
+          await tx.update(volumes).set({ writeLocked: true }).where(and(
+            eq(volumes.id, row.volume_id), eq(volumes.orgId, row.org_id), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+          ));
+        }
+        if (error.hostEffectApplied && row.kind === 'attach' && row.volume_id) {
+          await tx.update(volumes).set({ writeLocked: true }).where(and(
+            eq(volumes.id, row.volume_id), eq(volumes.orgId, row.org_id), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+          ));
+          if (row.attachment_id) await tx.update(volumeAttachments).set({
+            error: 'successful attachment completion requires manual transport recovery', updatedAt: new Date(),
+          }).where(and(
+            eq(volumeAttachments.id, row.attachment_id), eq(volumeAttachments.volumeId, row.volume_id),
+            eq(volumeAttachments.operationCommandId, row.command_id),
+          ));
+        }
+        if (error.hostEffectApplied && row.kind === 'git_project_delete' && row.git_project_id) {
+          await tx.update(juicefsGitProjects).set({ state: 'failed', updatedAt: new Date() }).where(and(
+            eq(juicefsGitProjects.id, row.git_project_id), eq(juicefsGitProjects.orgId, row.org_id), isNull(juicefsGitProjects.deletedAt),
+          ));
+        }
+        if (error.hostEffectApplied && row.kind === 'bootstrap') {
+          const bootstrapFingerprint = typeof row.expected?.bootstrapConfigFingerprint === 'string'
+            ? row.expected.bootstrapConfigFingerprint : null;
+          if (bootstrapFingerprint) await tx.update(juicefsFilesystemBootstraps).set({
+            state: 'failed', error: 'successful bootstrap completion requires manual identity verification', updatedAt: new Date(),
+          }).where(and(
+            eq(juicefsFilesystemBootstraps.namespace, 'development'),
+            eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapFingerprint),
+          ));
+        }
+        await tx.update(juicefsVolumeOperations).set({
+          state: 'uncertain', error: error.fenceError,
+          manualRequiredAt: new Date(), manualResolution: row.kind === 'attach' ? 'attachment_transport' : 'namespace_mutation',
+          updatedAt: new Date(),
+        }).where(and(
+          eq(juicefsVolumeOperations.id, row.id),
+          eq(juicefsVolumeOperations.commandId, row.command_id),
+          eq(juicefsVolumeOperations.state, 'dispatched'),
+        ));
+      });
+    }
+    if (transactionCommitted) for (const postCommit of postCommitCallbacks) postCommit();
+  }
+  if (terminal.length) console.log(`[reconciler] reconciled ${terminal.length} JuiceFS operation command(s)`);
+}
+
+/** Reissue the same stable operation only after its prior completion became
+ * ambiguous. Host commands are idempotent by operation ID; a new command ID is
+ * the next fence, never a speculative resource operation. */
+export async function replayUncertainJuicefsOperations(): Promise<void> {
+  const rows = await db.execute(sql`
+    SELECT o.id, o.kind, o.attachment_id, o.host_id, o.command_id, c.op, c.payload, c.sandbox_id
+      FROM ${juicefsVolumeOperations} o JOIN ${hostCommands} c ON c.id = o.command_id
+     WHERE o.state = 'uncertain' AND o.manual_required_at IS NULL
+       AND o.updated_at < NOW() - INTERVAL '15 seconds'
+     ORDER BY o.updated_at LIMIT 25
+  `) as Array<{ id: string; kind: string; attachment_id: string | null; host_id: string | null; command_id: string; op: string; payload: Record<string, unknown>; sandbox_id: string | null }>;
+  for (const row of rows) if (row.host_id) await db.transaction(async (tx) => {
+    const [op] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, row.id)).limit(1).for('update');
+    if (!op || op.state !== 'uncertain' || op.commandId !== row.command_id) return;
+    let attachmentEpoch: number | null = null;
+    // A checkpoint writer barrier never detaches: dispatch requires an
+    // `attached` attachment and both stages leave it attached. Restricting the
+    // replay to pending/detaching therefore skipped every retryable quiesce or
+    // resume child, so its checkpoint parent stayed `pending` with no manual
+    // flag and nothing ever re-drove it. The exact fence is unchanged --
+    // `operationCommandId === row.command_id` and the attach epoch below still
+    // pin this one command -- so accepting `attached` for exactly these two
+    // stages widens nothing beyond the child that was already stranded.
+    const checkpointStage = (op.expected as { checkpointStage?: unknown } | null)?.checkpointStage;
+    const checkpointBarrier = op.kind === 'quiesce' && (checkpointStage === 'quiesce' || checkpointStage === 'resume');
+    const replayableStates: Array<'pending' | 'detaching' | 'attached'> = checkpointBarrier
+      ? ['pending', 'detaching', 'attached'] : ['pending', 'detaching'];
+    if (row.attachment_id) {
+      attachmentEpoch = Number((op.expected as { attachEpoch?: unknown } | null)?.attachEpoch);
+      if (!Number.isSafeInteger(attachmentEpoch) || attachmentEpoch <= 0) return;
+      const [attachment] = await tx.select({
+        hostId: volumeAttachments.hostId,
+        operationCommandId: volumeAttachments.operationCommandId,
+        attachEpoch: volumeAttachments.attachEpoch,
+        state: volumeAttachments.state,
+        detachedAt: volumeAttachments.detachedAt,
+      }).from(volumeAttachments).where(eq(volumeAttachments.id, row.attachment_id)).limit(1).for('update');
+      // The status command is allowed to resolve only the exact prior export.
+      // A late epoch-N receipt cannot move an epoch-N+1 relocation/checkpoint
+      // generation merely because both share the durable attachment ID.
+      if (!attachment || attachment.hostId !== row.host_id
+        || attachment.operationCommandId !== row.command_id
+        || attachment.attachEpoch !== attachmentEpoch
+        || attachment.detachedAt
+        || !(replayableStates as string[]).includes(attachment.state)) return;
+    }
+    // Never reissue create/attach/detach/delete/clone after a lost response.
+    // The host persists a per-operation receipt/tombstone; status is the only
+    // replay command and can prove absence for detach/delete without reviving
+    // an attachment or volume from ambiguous evidence.
+    const hostOperationId = typeof row.payload?.operationId === 'string' ? row.payload.operationId : row.id;
+    const commandId = await enqueueHostCommand({ hostId: row.host_id!, sandboxId: null, op: 'volume.juicefs_status', payload: { operationId: hostOperationId, kind: row.kind } }, tx);
+    const transitioned = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: op.attempt + 1, error: null, updatedAt: new Date() })
+      .where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.state, 'uncertain'), eq(juicefsVolumeOperations.commandId, row.command_id))).returning({ id: juicefsVolumeOperations.id });
+    if (!transitioned.length) return;
+    if (row.attachment_id) {
+      await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() })
+        .where(and(
+          eq(volumeAttachments.id, row.attachment_id),
+          eq(volumeAttachments.hostId, row.host_id!),
+          eq(volumeAttachments.operationCommandId, row.command_id),
+          eq(volumeAttachments.attachEpoch, attachmentEpoch!),
+          isNull(volumeAttachments.detachedAt), inArray(volumeAttachments.state, replayableStates),
+        ));
+    }
+    wakeHost(row.host_id!);
+  });
+}
+
+/**
+ * Bounded observe-mode usage reconciliation for ready JuiceFS volumes.  The
+ * per-volume `juicefsUsageOperationId` is the monotonic receipt fence: at
+ * most one host observation can be accepted at a time, so a delayed command
+ * cannot regress the projection or its evidence watermark. The time bucket
+ * only supplies a restart-stable internal idempotency key; it is not used to
+ * order host observations. Disabled evidence mode deliberately schedules
+ * nothing, avoiding hidden background filesystem work when the feature is
+ * off.
+ */
+export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number> {
+  const fingerprint = await readyJuicefsConfigFingerprint();
+  if (!fingerprint) return 0;
+  const [selectedHost] = await db.select().from(hosts).where(and(
+    eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(fingerprint),
+  )).orderBy(sql`${hosts.lastHeartbeat} DESC`).limit(1);
+  if (!selectedHost || !hostSupportsJuicefs(selectedHost, fingerprint)) return 0;
+  const candidates = await db.select().from(volumes).where(and(
+    eq(volumes.driver, 'juicefs'), eq(volumes.state, 'available'), isNull(volumes.deletedAt),
+    isNull(volumes.juicefsUsageOperationId),
+    sql`(${volumes.usageReconciledAt} IS NULL OR ${volumes.usageReconciledAt} < NOW() - INTERVAL '15 minutes')`,
+  )).orderBy(volumes.usageReconciledAt).limit(Math.min(Math.max(limit, 0), 50));
+  const bucket = Math.floor(Date.now() / (15 * 60_000));
+  let scheduled = 0;
+  for (const candidate of candidates) {
+    if (!juicefsBillingEvidenceEnabled(candidate.orgId) || candidate.storageConfigFingerprint !== fingerprint || !candidate.inodeQuota) continue;
+    const hostId = await db.transaction(async (tx) => {
+      await lockJuicefsVolumeOrgInTransaction(tx, candidate.orgId);
+      const [volume] = await tx.select().from(volumes).where(and(eq(volumes.id, candidate.id), eq(volumes.orgId, candidate.orgId))).limit(1).for('update');
+      if (!volume || volume.driver !== 'juicefs' || volume.state !== 'available' || volume.deletedAt || volume.deletionStartedAt
+        || volume.snapshottingAt || volume.writeLocked || volume.juicefsResizeOperationId
+        || volume.storageConfigFingerprint !== fingerprint || volume.juicefsUsageOperationId || !volume.inodeQuota
+        || (volume.usageReconciledAt && volume.usageReconciledAt > new Date(Date.now() - 15 * 60_000))) return null;
+      const activeIncoming = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+        or(eq(juicefsVolumeOperations.volumeId, volume.id), eq(juicefsVolumeOperations.targetVolumeId, volume.id)),
+        inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete']),
+        inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+      )).limit(1).for('update');
+      if (activeIncoming.length) return null;
+      const [host] = await tx.select().from(hosts).where(and(eq(hosts.id, selectedHost.id), eq(hosts.state, 'ready'),
+        sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(fingerprint))).limit(1).for('update');
+      if (!host || !hostSupportsJuicefs(host, fingerprint)) return null;
+      const clientRequest = { volumeId: volume.id, background: true };
+      const created = await getOrCreateJuicefsOperation(tx, {
+        orgId: volume.orgId, kind: 'usage', idempotencyKey: `system-usage:${volume.id}:${volume.generation}:${bucket}`,
+        request: clientRequest,
+        expected: { clientRequest, volumeId: volume.id, quotaBytes: volume.sizeGb * 1024 ** 3, inodeQuota: volume.inodeQuota, volumeGeneration: volume.generation },
+        volumeId: volume.id, hostId: host.id,
+      });
+      if (!created.created) return null;
+      const claimed = await tx.update(volumes).set({ juicefsUsageOperationId: created.row.id })
+        .where(and(eq(volumes.id, volume.id), isNull(volumes.juicefsUsageOperationId))).returning({ id: volumes.id });
+      if (!claimed.length) return null;
+      const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_usage', payload: {
+        operationId: created.row.id, volumeId: volume.id, organizationId: volume.orgId,
+        quotaBytes: volume.sizeGb * 1024 ** 3, inodeQuota: volume.inodeQuota,
+        volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
+      } }, tx);
+      await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() })
+        .where(and(eq(juicefsVolumeOperations.id, created.row.id), eq(juicefsVolumeOperations.state, 'pending')));
+      return host.id;
+    });
+    if (hostId) { scheduled++; wakeHost(hostId); }
+  }
+  return scheduled;
+}
+
+type JuicefsJoinResult = {
+  filesystemUuid: string;
+  bootstrapConfigFingerprint: string;
+  configFingerprint: string;
+  storageIdentityHash: string;
+};
+
+/** The join result intentionally contains only the already-durable filesystem
+ * UUID plus non-secret bootstrap/full fingerprints. A mount path, metadata
+ * URL and object-store coordinates are never accepted at this CP boundary. */
+export function safeJuicefsJoinResult(
+  result: Record<string, unknown> | null | undefined,
+  filesystemUuid: string,
+  bootstrapConfigFingerprint: string,
+  configFingerprint: string,
+  storageIdentityHash: string,
+): JuicefsJoinResult | null {
+  const value = result ?? {};
+  const uuid = typeof value.filesystemUuid === 'string' ? value.filesystemUuid.toLowerCase() : '';
+  const fingerprint = typeof value.bootstrapConfigFingerprint === 'string' ? value.bootstrapConfigFingerprint : '';
+  const fullFingerprint = typeof value.configFingerprint === 'string' ? value.configFingerprint : '';
+  const storageHash = typeof value.storageIdentityHash === 'string' ? value.storageIdentityHash : '';
+  if (uuid !== filesystemUuid.toLowerCase() || fingerprint !== bootstrapConfigFingerprint || fullFingerprint !== configFingerprint
+    || storageHash !== storageIdentityHash || !/^[0-9a-f]{64}$/.test(fullFingerprint) || !/^[0-9a-f]{64}$/.test(storageHash)) return null;
+  return { filesystemUuid: uuid, bootstrapConfigFingerprint: fingerprint, configFingerprint: fullFingerprint, storageIdentityHash: storageHash };
+}
+
+type JuicefsJoinCompletion =
+  | { kind: 'succeeded'; result: Record<string, unknown> }
+  | { kind: 'failed' }
+  | { kind: 'uncertain' };
+
+/** A join is its own durable desired state, not a tenant volume lifecycle
+ * operation. Its status receipt has the same operation-id fencing as volume
+ * status, but is deliberately narrower: no tenant ID or volume identifiers
+ * are meaningful for a host-only mount enrollment. */
+function juicefsJoinCompletion(
+  commandOp: string,
+  commandStatus: string,
+  result: Record<string, unknown> | null,
+  operationId: string,
+): JuicefsJoinCompletion {
+  if (commandOp !== 'volume.juicefs_status') {
+    if (commandStatus === 'done' && result && typeof result === 'object') return { kind: 'succeeded', result };
+    return commandStatus === 'failed' ? { kind: 'failed' } : { kind: 'uncertain' };
+  }
+  const receipt = result ?? {};
+  if (commandStatus !== 'done' || receipt.operationId !== operationId || receipt.kind !== 'join' || typeof receipt.state !== 'string') {
+    return { kind: 'uncertain' };
+  }
+  if (receipt.state === 'failed') return { kind: 'failed' };
+  if (receipt.state !== 'succeeded' || receipt.commandOp !== 'volume.juicefs_join' || !receipt.result || typeof receipt.result !== 'object' || Array.isArray(receipt.result)) {
+    return { kind: 'uncertain' };
+  }
+  return { kind: 'succeeded', result: receipt.result as Record<string, unknown> };
+}
+
+/**
+ * After the sole formatter records a ready identity, converge every fresh
+ * Development host through a *non-formatting* join. A fresh host begins v0;
+ * this dispatcher never treats that as a compatible mount, never sends the
+ * raw storage configuration, and never allows a join result to qualify the
+ * host until its next heartbeat advertises the exact scheduler fingerprint.
+ *
+ * `operation_id` is stable per namespace/host. A host restart, lost response,
+ * or later upgraded host therefore replays a join receipt instead of racing a
+ * second format or allocating a new filesystem identity.
+ */
+export async function reconcileJuicefsHostEnrollments(): Promise<void> {
+  // Default-off gates suppress all background mount enrollment. Existing
+  // desired state is preserved for a later explicit re-enable, but no host is
+  // mutated merely because the control plane restarted.
+  if (!juicefsVolumeEnabledOrgIds().length) return;
+
+  const [bootstrap] = await db.select({
+    state: juicefsFilesystemBootstraps.state,
+    filesystemUuid: juicefsFilesystemBootstraps.filesystemUuid,
+    bootstrapConfigFingerprint: juicefsFilesystemBootstraps.bootstrapConfigFingerprint,
+    configFingerprint: juicefsFilesystemBootstraps.configFingerprint,
+    storageIdentityHash: juicefsFilesystemBootstraps.storageIdentityHash,
+  }).from(juicefsFilesystemBootstraps)
+    .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+  if (!bootstrap || bootstrap.state !== 'ready' || !bootstrap.filesystemUuid || !bootstrap.configFingerprint || !bootstrap.storageIdentityHash) return;
+
+  const schedulerFingerprint = await readyJuicefsConfigFingerprint();
+  // A CP configuration mismatch cannot be repaired by a host join. Keep hosts
+  // v0/unschedulable and wait for the explicit configuration correction.
+  if (!schedulerFingerprint) return;
+
+  const candidates = await db.select({
+    id: hosts.id,
+    juicefsVolumeV: hosts.juicefsVolumeV,
+    juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+    juicefsBootstrapV: hosts.juicefsBootstrapV,
+    juicefsBootstrapConfigFingerprint: hosts.juicefsBootstrapConfigFingerprint,
+  }).from(hosts).where(and(
+    eq(hosts.state, 'ready'),
+    sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+    // A joined mount is already converged. A v0 host gets a join only after
+    // proving the same root-only carrier that was required for formatting.
+    or(
+      juicefsHostSqlGate(schedulerFingerprint),
+      juicefsBootstrapHostSqlGate(bootstrap.bootstrapConfigFingerprint),
+    ),
+  )).limit(100);
+
+  for (const host of candidates) {
+    await db.transaction(async (tx) => {
+      const mounted = hostSupportsJuicefs(host, schedulerFingerprint);
+      const carrier = hostSupportsJuicefsBootstrap(host, bootstrap.bootstrapConfigFingerprint);
+      if (!mounted && !carrier) return;
+      const existing = await tx.select().from(juicefsHostEnrollments).where(and(
+        eq(juicefsHostEnrollments.namespace, 'development'),
+        eq(juicefsHostEnrollments.hostId, host.id),
+      )).limit(1).for('update');
+      let enrollment = existing[0];
+      if (!enrollment) {
+        const [inserted] = await tx.insert(juicefsHostEnrollments).values({
+          namespace: 'development', hostId: host.id, operationId: `jfenroll_${ulid()}`,
+          state: 'pending', attempt: 0,
+        }).onConflictDoNothing().returning();
+        enrollment = inserted;
+        if (!enrollment) {
+          [enrollment] = await tx.select().from(juicefsHostEnrollments).where(and(
+            eq(juicefsHostEnrollments.namespace, 'development'),
+            eq(juicefsHostEnrollments.hostId, host.id),
+          )).limit(1).for('update');
+        }
+      }
+      if (!enrollment) return;
+
+      // A host can have joined while the CP was unavailable. Persist the
+      // desired enrollment as complete, but do not send it a redundant join
+      // command or treat that completion as a fresh formatter signal.
+      if (mounted) {
+        if (enrollment.state !== 'succeeded') {
+          await tx.update(juicefsHostEnrollments).set({
+            state: 'succeeded', commandId: null, error: null, completedAt: new Date(), updatedAt: new Date(),
+          }).where(and(
+            eq(juicefsHostEnrollments.namespace, 'development'),
+            eq(juicefsHostEnrollments.hostId, host.id),
+            inArray(juicefsHostEnrollments.state, ['pending', 'failed', 'uncertain']),
+          ));
+        }
+        return;
+      }
+
+      // A host agent restart may intentionally clear its capability. The
+      // successful desired enrollment remains reusable: rerun the same opaque
+      // operation id so the host re-verifies/mounts rather than reformatting.
+      if (enrollment.state === 'succeeded') {
+        if (hostSupportsJuicefs(host, schedulerFingerprint)) return;
+        const [reset] = await tx.update(juicefsHostEnrollments).set({
+          state: 'pending', commandId: null, error: null, completedAt: null, updatedAt: new Date(),
+        }).where(and(
+          eq(juicefsHostEnrollments.namespace, 'development'),
+          eq(juicefsHostEnrollments.hostId, host.id),
+          eq(juicefsHostEnrollments.state, 'succeeded'),
+        )).returning();
+        enrollment = reset ?? enrollment;
+      }
+
+      // A configuration fix can make a previously failed fresh host usable;
+      // avoid a tight loop while its root-only carrier is still wrong.
+      if (enrollment.state === 'failed') {
+        const ageMs = Date.now() - enrollment.updatedAt.getTime();
+        if (ageMs < 60_000) return;
+        const [reset] = await tx.update(juicefsHostEnrollments).set({
+          state: 'pending', commandId: null, error: null, completedAt: null, updatedAt: new Date(),
+        }).where(and(
+          eq(juicefsHostEnrollments.namespace, 'development'),
+          eq(juicefsHostEnrollments.hostId, host.id),
+          eq(juicefsHostEnrollments.state, 'failed'),
+        )).returning();
+        enrollment = reset ?? enrollment;
+      }
+      if (enrollment.state !== 'pending') return;
+
+      const commandId = await enqueueHostCommand({
+        hostId: host.id,
+        sandboxId: null,
+        op: 'volume.juicefs_join',
+        payload: {
+          operationId: enrollment.operationId,
+          filesystemUuid: bootstrap.filesystemUuid,
+          bootstrapFingerprint: bootstrap.bootstrapConfigFingerprint,
+          configFingerprint: bootstrap.configFingerprint,
+        },
+      }, tx);
+      await tx.update(juicefsHostEnrollments).set({
+        commandId, state: 'dispatched', attempt: enrollment.attempt + 1,
+        error: null, updatedAt: new Date(),
+      }).where(and(
+        eq(juicefsHostEnrollments.namespace, 'development'),
+        eq(juicefsHostEnrollments.hostId, host.id),
+        eq(juicefsHostEnrollments.operationId, enrollment.operationId),
+        eq(juicefsHostEnrollments.state, 'pending'),
+      ));
+      wakeHost(host.id);
+    });
+  }
+
+  const terminal = await db.execute(sql`
+    SELECT e.namespace, e.host_id, e.operation_id, e.command_id,
+           c.op AS command_op, c.status AS command_status, c.result
+      FROM ${juicefsHostEnrollments} e
+      JOIN ${hostCommands} c ON c.id = e.command_id
+     WHERE e.namespace = 'development' AND e.state = 'dispatched'
+       AND c.status IN ('done', 'failed', 'timeout', 'cancelled', 'retryable')
+     ORDER BY c.finished_at ASC NULLS LAST
+     LIMIT 100
+  `) as Array<{
+    namespace: string; host_id: string; operation_id: string; command_id: string;
+    command_op: string; command_status: string; result: Record<string, unknown> | null;
+  }>;
+  for (const row of terminal) {
+    await db.transaction(async (tx) => {
+      const [enrollment] = await tx.select().from(juicefsHostEnrollments).where(and(
+        eq(juicefsHostEnrollments.namespace, row.namespace),
+        eq(juicefsHostEnrollments.hostId, row.host_id),
+      )).limit(1).for('update');
+      if (!enrollment || enrollment.state !== 'dispatched' || enrollment.commandId !== row.command_id || enrollment.operationId !== row.operation_id) return;
+      const completion = juicefsJoinCompletion(row.command_op, row.command_status, row.result, row.operation_id);
+      if (completion.kind === 'uncertain') {
+        await tx.update(juicefsHostEnrollments).set({
+          state: 'uncertain', error: 'host join completion is ambiguous; awaiting same-operation verification', updatedAt: new Date(),
+        }).where(and(eq(juicefsHostEnrollments.namespace, row.namespace), eq(juicefsHostEnrollments.hostId, row.host_id), eq(juicefsHostEnrollments.commandId, row.command_id), eq(juicefsHostEnrollments.state, 'dispatched')));
+        return;
+      }
+      const joinResult = completion.kind === 'succeeded'
+        ? safeJuicefsJoinResult(completion.result, bootstrap.filesystemUuid!, bootstrap.bootstrapConfigFingerprint, bootstrap.configFingerprint!, bootstrap.storageIdentityHash!)
+        : null;
+      if (completion.kind === 'failed' || !joinResult) {
+        await tx.update(juicefsHostEnrollments).set({
+          state: 'failed', error: completion.kind === 'failed' ? 'juicefs_host_join_failed' : 'invalid JuiceFS join completion evidence', completedAt: new Date(), updatedAt: new Date(),
+        }).where(and(eq(juicefsHostEnrollments.namespace, row.namespace), eq(juicefsHostEnrollments.hostId, row.host_id), eq(juicefsHostEnrollments.commandId, row.command_id), eq(juicefsHostEnrollments.state, 'dispatched')));
+        return;
+      }
+      // A join receipt is host-authenticated through the same exact
+      // bootstrap/full fingerprints. Persist only its redacted hash so the
+      // Admin audit has an immediate host-side record before the next normal
+      // heartbeat; raw storage coordinates never cross this boundary.
+      await tx.update(hosts).set({ juicefsStorageIdentityHash: joinResult.storageIdentityHash })
+        .where(eq(hosts.id, row.host_id));
+      await tx.update(juicefsHostEnrollments).set({
+        state: 'succeeded', error: null, completedAt: new Date(), updatedAt: new Date(),
+      }).where(and(eq(juicefsHostEnrollments.namespace, row.namespace), eq(juicefsHostEnrollments.hostId, row.host_id), eq(juicefsHostEnrollments.commandId, row.command_id), eq(juicefsHostEnrollments.state, 'dispatched')));
+    });
+  }
+
+  const uncertain = await db.select().from(juicefsHostEnrollments).where(and(
+    eq(juicefsHostEnrollments.namespace, 'development'),
+    eq(juicefsHostEnrollments.state, 'uncertain'),
+    sql`${juicefsHostEnrollments.updatedAt} < NOW() - INTERVAL '15 seconds'`,
+  )).limit(100);
+  for (const enrollment of uncertain) {
+    await db.transaction(async (tx) => {
+      const [locked] = await tx.select().from(juicefsHostEnrollments).where(and(
+        eq(juicefsHostEnrollments.namespace, enrollment.namespace),
+        eq(juicefsHostEnrollments.hostId, enrollment.hostId),
+      )).limit(1).for('update');
+      if (!locked || locked.state !== 'uncertain' || locked.operationId !== enrollment.operationId) return;
+      const commandId = await enqueueHostCommand({
+        hostId: locked.hostId, sandboxId: null, op: 'volume.juicefs_status',
+        payload: { operationId: locked.operationId, kind: 'join' },
+      }, tx);
+      await tx.update(juicefsHostEnrollments).set({
+        commandId, state: 'dispatched', attempt: locked.attempt + 1, error: null, updatedAt: new Date(),
+      }).where(and(eq(juicefsHostEnrollments.namespace, locked.namespace), eq(juicefsHostEnrollments.hostId, locked.hostId), eq(juicefsHostEnrollments.state, 'uncertain'), eq(juicefsHostEnrollments.operationId, locked.operationId)));
+      wakeHost(locked.hostId);
+      });
+  }
+}
+
+/** Retention and interrupted-clone cleanup use the same immutable snapshot
+ * delete command. The target is derived from IDs by the host; CP never stores
+ * a hidden versions path. Reservations are released only after its verified
+ * terminal receipt, so a failed delete cannot make a referenced clone vanish
+ * from accounting. */
+export async function reconcileJuicefsSnapshotRetention(): Promise<void> {
+  // Retention is cleanup, not new-product admission. Disabling a grant or the
+  // global create surface must never strand an expired/failed hidden version
+  // (and its reservation) behind a gate that users can no longer re-enable.
+  // Namespace/host fingerprint checks below still fail closed before any host
+  // mutation; this only lets already-admitted artifacts converge to cleanup.
+  const fingerprint = await readyJuicefsConfigFingerprint();
+  if (!fingerprint) return;
+  // A global root-loss epoch owns all namespace mutations. Retention must not
+  // mint a fresh snapshot-delete parent that the epoch quite correctly fences;
+  // otherwise one due clone throws before the phase-two drain/fence pass runs
+  // and recovery starves every reconciler tick.
+  const [recoveryEpoch] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state })
+    .from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+  if (recoveryEpoch && recoveryEpoch.state !== 'completed') return;
+  const candidates = await db.execute(sql`
+    SELECT s.id AS snapshot_id, s.volume_id, s.org_id, s.state, s.staging_cleanup_after,
+           v.size_gb, v.inode_quota, v.generation, v.storage_config_fingerprint
+      FROM ${volumeSnapshots} s
+      JOIN ${volumes} v ON v.id = s.volume_id
+     WHERE s.driver = 'juicefs' AND s.deleted_at IS NULL
+       AND ((s.state = 'ready' AND s.retention_until IS NOT NULL AND s.retention_until <= NOW())
+         OR (s.state = 'failed' AND s.staging_cleanup_after IS NOT NULL AND s.staging_cleanup_after <= NOW()))
+     ORDER BY COALESCE(s.retention_until, s.staging_cleanup_after)
+     LIMIT 25
+  `) as Array<{
+    snapshot_id: string; volume_id: string; org_id: string; state: string;
+    size_gb: number; inode_quota: number | null; generation: number; storage_config_fingerprint: string | null;
+  }>;
+  for (const candidate of candidates) {
+    if (!candidate.inode_quota || candidate.storage_config_fingerprint !== fingerprint) continue;
+    const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint, juicefsSnapshotV: hosts.juicefsSnapshotV })
+      .from(hosts).where(and(eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsSnapshotHostSqlGate(fingerprint))).limit(1);
+    if (!host || !hostSupportsJuicefsSnapshots(host, fingerprint)) continue;
+    try { await db.transaction(async (tx) => {
+      await lockJuicefsVolumeOrgInTransaction(tx, candidate.org_id);
+      const [snapshot] = await tx.select().from(volumeSnapshots).where(eq(volumeSnapshots.id, candidate.snapshot_id)).limit(1).for('update');
+      const [volume] = await tx.select().from(volumes).where(eq(volumes.id, candidate.volume_id)).limit(1).for('update');
+      if (!snapshot || !volume || snapshot.driver !== 'juicefs' || !['ready', 'failed'].includes(snapshot.state) || snapshot.deletedAt
+        || volume.driver !== 'juicefs' || volume.storageConfigFingerprint !== fingerprint || volume.generation !== candidate.generation) return;
+      const due = (snapshot.state === 'ready' && snapshot.retentionUntil && snapshot.retentionUntil <= new Date())
+        || (snapshot.state === 'failed' && snapshot.stagingCleanupAfter && snapshot.stagingCleanupAfter <= new Date());
+      if (!due) return;
+      const activeRestore = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+        eq(juicefsVolumeOperations.orgId, volume.orgId),
+        eq(juicefsVolumeOperations.snapshotId, snapshot.id),
+        eq(juicefsVolumeOperations.kind, 'restore'),
+        inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+      )).limit(1);
+      if (activeRestore.length) return;
+      // Failed cleanup attempts use a distinct durable attempt key. The old
+      // terminal operation remains evidence; reusing it would return
+      // `created=false` forever and strand the hidden clone.
+      const retryRows = await tx.select({ count: sql<number>`count(*)::int` }).from(juicefsVolumeOperations).where(and(
+        eq(juicefsVolumeOperations.orgId, volume.orgId), eq(juicefsVolumeOperations.snapshotId, snapshot.id),
+        eq(juicefsVolumeOperations.kind, 'snapshot_delete'),
+      ));
+      const cleanupAttempt = Number(retryRows[0]?.count ?? 0) + 1;
+      const created = await getOrCreateJuicefsOperation(tx, {
+        orgId: volume.orgId, kind: 'snapshot_delete',
+        idempotencyKey: `${snapshot.state === 'ready' ? 'retention' : 'staging'}:${snapshot.id}:${cleanupAttempt}`,
+        request: { volumeId: volume.id, snapshotId: snapshot.id, volumeGeneration: volume.generation, cleanup: snapshot.state === 'failed' },
+        volumeId: volume.id, snapshotId: snapshot.id, hostId: host.id,
+      });
+      if (!created.created || created.row.state !== 'pending') return;
+      const commandId = await enqueueHostCommand({
+        hostId: host.id, sandboxId: null, op: 'volume.juicefs_snapshot_delete',
+        payload: {
+          volumeId: volume.id, organizationId: volume.orgId, quotaBytes: volume.sizeGb * 1024 ** 3,
+          inodeQuota: volume.inodeQuota, volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
+          snapshotId: snapshot.id, checkpointLeaseId: created.row.id, operationId: created.row.id,
+        },
+      }, tx);
+      await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() })
+        .where(eq(juicefsVolumeOperations.id, created.row.id));
+      await tx.update(volumeSnapshots).set({ state: 'deleting', error: null }).where(and(eq(volumeSnapshots.id, snapshot.id), inArray(volumeSnapshots.state, ['ready', 'failed'])));
+      wakeHost(host.id);
+    }); } catch (error) {
+      // An incident may commit after the preflight read. It is not a retention
+      // error and must never abort the recovery pass following this job.
+      if (error instanceof JuicefsFilesystemRecoveryFenceError) continue;
+      throw error;
+    }
+  }
+}
+
+/**
+ * Make interrupted snapshot operations observable without guessing that a
+ * partial multi-object restore is safe. Create can fail closed and release the
+ * live-data barrier; restore/delete retain it for an exact idempotent retry.
+ */
+export async function reconcileSharedVolumeSnapshotOperations(): Promise<void> {
+  const stale = await db.execute(sql`
+    SELECT id, snapshot_operation, snapshot_operation_id
+      FROM ${volumes}
+     WHERE driver = 'object_fuse'
+       AND deleted_at IS NULL
+       AND snapshotting_at < NOW() - INTERVAL '5 minutes'
+       AND snapshot_operation IS NOT NULL
+       AND snapshot_operation_id IS NOT NULL
+       AND snapshot_operation_error IS NULL
+     ORDER BY snapshotting_at
+     LIMIT 100
+  `) as Array<{ id: string; snapshot_operation: 'create' | 'restore' | 'delete'; snapshot_operation_id: string }>;
+
+  for (const candidate of stale) {
+    await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        SELECT snapshot_operation, snapshot_operation_id, snapshot_operation_error
+          FROM ${volumes}
+         WHERE id = ${candidate.id}
+           AND snapshotting_at < NOW() - INTERVAL '5 minutes'
+         FOR UPDATE
+      `) as Array<{
+        snapshot_operation: 'create' | 'restore' | 'delete' | null;
+        snapshot_operation_id: string | null;
+        snapshot_operation_error: string | null;
+      }>;
+      const row = rows[0];
+      if (!row || row.snapshot_operation_error !== null
+        || row.snapshot_operation !== candidate.snapshot_operation
+        || row.snapshot_operation_id !== candidate.snapshot_operation_id) return;
+
+      if (row.snapshot_operation === 'create') {
+        await tx.update(volumeSnapshots).set({
+          state: 'failed',
+          error: 'snapshot creation interrupted; create a new snapshot',
+        }).where(and(
+          eq(volumeSnapshots.id, row.snapshot_operation_id),
+          eq(volumeSnapshots.volumeId, candidate.id),
+          eq(volumeSnapshots.state, 'creating'),
+        ));
+        await tx.update(volumes).set({
+          snapshottingAt: null,
+          snapshotOperation: null,
+          snapshotOperationId: null,
+          snapshotOperationRunId: null,
+          snapshotOperationError: null,
+        }).where(eq(volumes.id, candidate.id));
+        return;
+      }
+
+      const operation = row.snapshot_operation === 'restore' ? 'restore' : 'deletion';
+      await tx.update(volumes).set({
+        snapshotOperationError: `${operation} interrupted; retry this exact snapshot before writing`,
+        snapshottingAt: new Date(),
+      }).where(eq(volumes.id, candidate.id));
+    });
+  }
+  if (stale.length) console.warn(`[reconciler] reconciled ${stale.length} interrupted shared-volume snapshot operation(s)`);
+}
+
+/** Converge asynchronous offline Local Volume snapshot host operations. */
+export async function reconcileLocalVolumeSnapshotOperations(): Promise<void> {
+  const terminal = await db.execute(sql`
+    SELECT v.id AS volume_id, v.snapshot_operation, v.snapshot_operation_id,
+           c.command_id, c.status, c.result
+      FROM ${volumes} v
+      JOIN LATERAL (
+        SELECT hc.id AS command_id, status, result
+          FROM ${hostCommands} hc
+         WHERE hc.payload->>'volumeId' = v.id
+           AND hc.payload->>'snapshotId' = v.snapshot_operation_id
+           AND hc.id = v.snapshot_operation_run_id
+           AND hc.op IN ('volume.local_snapshot', 'volume.local_restore', 'volume.local_snapshot_delete')
+           AND hc.status IN ('done', 'failed', 'timeout', 'cancelled')
+         ORDER BY hc.created_at DESC
+         LIMIT 1
+      ) c ON true
+     WHERE v.type = 'local'
+       AND v.deleted_at IS NULL
+       AND v.snapshot_operation IS NOT NULL
+       AND v.snapshot_operation_id IS NOT NULL
+     LIMIT 100
+  `) as Array<{
+    volume_id: string; snapshot_operation: 'create' | 'restore' | 'delete';
+    snapshot_operation_id: string; command_id: string; status: string;
+    result: Record<string, unknown> | null;
+  }>;
+
+  for (const candidate of terminal) {
+    await db.transaction(async (tx) => {
+      const locked = await tx.execute(sql`
+        SELECT snapshot_operation, snapshot_operation_id, snapshot_operation_run_id
+          FROM ${volumes}
+         WHERE id = ${candidate.volume_id}
+         FOR UPDATE
+      `) as Array<{ snapshot_operation: string | null; snapshot_operation_id: string | null; snapshot_operation_run_id: string | null }>;
+      if (locked[0]?.snapshot_operation !== candidate.snapshot_operation
+        || locked[0]?.snapshot_operation_id !== candidate.snapshot_operation_id
+        || locked[0]?.snapshot_operation_run_id !== candidate.command_id) return;
+
+      if (candidate.status === 'done') {
+        if (candidate.snapshot_operation === 'create') {
+          const size = Number(candidate.result?.sizeBytes ?? 0);
+          await tx.update(volumeSnapshots).set({
+            state: 'ready', sizeBytes: Number.isSafeInteger(size) && size >= 0 ? size : 0,
+            objectCount: 1, error: null, completedAt: new Date(),
+          }).where(and(
+            eq(volumeSnapshots.id, candidate.snapshot_operation_id),
+            eq(volumeSnapshots.volumeId, candidate.volume_id),
+          ));
+        } else if (candidate.snapshot_operation === 'delete') {
+          // DESTROY(local-volume-snapshot-generation-delete): this is the
+          // named offline Local Volume snapshot generation, not a sandbox.
+          await tx.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date(), error: null }).where(and(
+            eq(volumeSnapshots.id, candidate.snapshot_operation_id),
+            eq(volumeSnapshots.volumeId, candidate.volume_id),
+          ));
+        }
+        await tx.update(volumes).set({
+          snapshottingAt: null, snapshotOperation: null,
+          snapshotOperationId: null, snapshotOperationRunId: null, snapshotOperationError: null,
+        }).where(eq(volumes.id, candidate.volume_id));
+        return;
+      }
+
+      if (candidate.snapshot_operation === 'create') {
+        await tx.update(volumeSnapshots).set({
+          state: 'failed', error: 'offline Local Volume snapshot failed',
+        }).where(and(
+          eq(volumeSnapshots.id, candidate.snapshot_operation_id),
+          eq(volumeSnapshots.volumeId, candidate.volume_id),
+        ));
+        await tx.update(volumes).set({
+          snapshottingAt: null, snapshotOperation: null,
+          snapshotOperationId: null, snapshotOperationRunId: null, snapshotOperationError: null,
+        }).where(eq(volumes.id, candidate.volume_id));
+      } else {
+        await tx.update(volumes).set({
+          snapshottingAt: new Date(),
+          snapshotOperationError: `offline Local Volume snapshot ${candidate.snapshot_operation} failed; retry this exact snapshot`,
+        }).where(eq(volumes.id, candidate.volume_id));
+      }
+    });
+  }
+  if (terminal.length) console.log(`[reconciler] reconciled ${terminal.length} Local Volume snapshot operation(s)`);
 }
 
 export function startReconciler(): void {
@@ -882,6 +3550,28 @@ export async function cordonUnhealthyHosts(): Promise<void> {
   }
 }
 
+/** Release a Local Volume only after its sandbox is terminally deleted.
+ * `failed-start` remains restartable and therefore retains exclusive ownership
+ * of the host-local ext4 image. */
+export async function reconcileTerminalLocalVolumeLeases(client: any = db): Promise<string[]> {
+  // DESTROY(local-volume-lease-release) — the matched literal describes the
+  // already-deleted sandbox; this statement only releases a Local Volume row.
+  const rows = await client.execute(sql`
+    UPDATE ${volumes} v
+       SET attached_to = NULL,
+           state = 'available',
+           attached_device_path = NULL,
+           attached_at = NULL
+      FROM ${sandboxes} s
+     WHERE v.attached_to = s.id
+       AND v.type = 'local'
+       AND v.state = 'attached'
+       AND (s.deleted_at IS NOT NULL OR s.state = 'deleted')
+     RETURNING v.id
+  `) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
 async function cycle(): Promise<void> {
   // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
   // hide them and the scheduler skip them. We capture the transition as a
@@ -983,6 +3673,12 @@ async function cycle(): Promise<void> {
   //     functionally is, and a later /start re-unarchives from S3 (see sandboxes.ts).
   await reconcileDriftedTombstones();
 
+  // (f2) ORPHANED WARM REPLICAS. A sandbox_replicas row pins a multi-GB jaildir
+  // on a host that does not own the sandbox, and nothing ever removed one. On
+  // 2026-08-17 that was 1137 rows for archived sandboxes and 68 for deleted
+  // ones, holding ~3.9 TiB of the 5.4 TiB we had left before the 85% valve.
+  await reconcileOrphanedReplicas();
+
   // (g) DUPLICATE GUEST IP guard. Two live VMs on one host booted with the same
   // 10.42.x.y ARP-fight: DNS keeps working (a short UDP round trip to the
   // gateway) while every TCP connection dies, so it reads to the user as "my
@@ -1036,168 +3732,8 @@ async function cycle(): Promise<void> {
     RETURNING id`);
   if ((stuckMig as any[]).length) console.warn(`[reconciler] swept ${(stuckMig as any[]).length} stuck 'migrating' row(s) → stopped (orphaned mid-migrate)`);
 
-  // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
-  // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
-  // be recovered locally. Two paths:
-  //   (a) backup_s3_key NOT NULL → schedule onto a fresh host, queue
-  //       sandbox.restore_from_backup, flip state='restoring'. The user
-  //       sees a brief blip but their data survives (up to the last
-  //       sandbox.backup which is up to backup_interval_min stale).
-  //   (b) no backup → flip to failed-start with a clear error message so
-  //       the user/SDK can react. Release capacity. Detach volumes (the
-  //       volume-stranded sweep further down handles the volume side).
-  // Pool VMs are skipped — losing a warm-pool VM is fine, the pool refills.
-  // HOST_LOST_GRACE_MS (10 min, module-level const above) is intentionally
-  // longer than the 5 min "mark host lost" threshold so a brief network blip
-  // doesn't trigger a destructive failover.
-  // Refuse to restore from a backup older than this multiplier × the
-  // sandbox's configured backup_interval_min. A stale backup means the
-  // user's last N minutes of state are lost, AND the restore quietly
-  // succeeds — that's silent data corruption. Default 1.5 = restore is
-  // OK up to half-an-interval past schedule (covers normal queue latency
-  // and one missed cycle); past that we flip to failed-start with a clear
-  // message so the user/SDK can react.
-  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
-  const lostSbx = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.org_id, s.backup_s3_key, s.vsock_cid,
-           s.last_backup_at, s.backup_interval_min
-      FROM ${sandboxes} s
-      JOIN hosts h ON h.id = s.host_id
-     WHERE s.state IN ('running', 'starting', 'resuming')
-       AND s.deleted_at IS NULL
-       AND s.org_id <> ${BUILDER_ORG_ID}
-       AND h.state = 'lost'
-       AND ${regionScope(sql`h.region`)}
-       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
-     LIMIT 50
-  `);
-  for (const row of (lostSbx as any[])) {
-    const sbxId = row.id as string;
-    const hasBackup = !!row.backup_s3_key;
-    // Staleness gate: only fires when the sandbox is configured for periodic
-    // backups (backup_interval_min > 0). One-shot backups (interval = 0, set
-    // explicitly by the user) don't have a "staleness" concept — they were
-    // taken once on purpose. last_backup_at is only written when the host-
-    // agent reports the backup completed (hosts.ts:767), so it's a true
-    // "last-good" timestamp rather than "last attempted".
-    if (hasBackup && row.backup_interval_min && row.backup_interval_min > 0) {
-      const intervalMs = (row.backup_interval_min as number) * 60_000;
-      const lastBackup = row.last_backup_at ? new Date(row.last_backup_at as any).getTime() : 0;
-      const ageMs = Date.now() - lastBackup;
-      if (lastBackup === 0 || ageMs > intervalMs * BACKUP_STALE_MULTIPLIER) {
-        // Re-check last_backup_at INSIDE the UPDATE so a concurrent
-        // sandbox.backup completion (which writes last_backup_at = NOW())
-        // can't be clobbered by this stale read. If a backup landed between
-        // our SELECT and this UPDATE, the AND last_backup_at filter fails
-        // and the row is left alone — the next cycle will see fresh data
-        // and take the regular failover path.
-        //
-        // NO deleted_at — the same correction #606 made to the sibling branch
-        // below, which this one was missed by. "The backup is stale" is a fact
-        // about S3, not about the host: the rootfs is sitting on the unreachable
-        // machine, intact, and a stale backup is strictly MORE data than none.
-        // Tombstoning it deleted both copies the moment the host came back.
-        const upd = await db.execute(sql`
-          UPDATE ${sandboxes}
-             SET state = 'failed-start',
-                 error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
-                 stopped_at = NOW()
-           WHERE id = ${sbxId}
-             AND state IN ('running', 'starting', 'resuming')
-             AND deleted_at IS NULL
-             AND (
-               last_backup_at IS NULL
-               OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
-             )
-           RETURNING id
-        `);
-        if (!(upd as any[]).length) continue; // concurrent backup landed; let next cycle decide
-        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        const { recordHostEvent } = await import('./hostEvents');
-        recordHostEvent({
-          hostId: row.host_id,
-          sandboxId: sbxId,
-          kind: 'restore_stale_backup',
-          severity: 'error',
-          message: `refused failover: backup ${lastBackup ? Math.floor(ageMs / 60_000) + ' min stale' : 'never completed'}`,
-          context: { ageMs, intervalMin: row.backup_interval_min, lastBackupAt: row.last_backup_at },
-        });
-        console.log(`[reconciler] auto-failover ${sbxId}: backup too stale (${Math.floor(ageMs / 60_000)} min, interval ${row.backup_interval_min} min) — flipped to failed-start`);
-        continue;
-      }
-    }
-    if (hasBackup) {
-      // Try to schedule onto a fresh host (NOT the lost one). Skip if no
-      // capacity — we'll try again next cycle.
-      const { schedule } = await import('./scheduler');
-      const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-      const sched = await schedule({
-        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
-        // Keep the box IN its region — failover never crosses regions (S3 CAS +
-        // host-local volumes are region-local, so a cross-region restore 404s).
-        region: normalizeToPublicRegion(row.region) ?? undefined,
-        minSecretPolicyV,
-      });
-      if (!sched) {
-        console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
-        continue;
-      }
-      const { templates: tpl } = await import('./db/schema');
-      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-      if (!tplRow) {
-        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
-        continue;
-      }
-      // Release the old host's capacity FIRST (it's never coming back).
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      await db.update(sandboxes).set({
-        prevHostId: row.host_id,
-        hostId: sched.hostId,
-        vsockCid: sched.vsockCid,
-        internalIp: null,
-        state: 'restoring',
-        errorMessage: null,
-      }).where(eq(sandboxes.id, sbxId));
-      await enqueueHostCommand({
-        hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-        payload: {
-          sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-          cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-          kernelPath: (tplRow as any).kernelPath,
-        },
-      });
-      console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
-    } else {
-      // NO deletedAt. Marking it failed-start releases the capacity, which is
-      // the point; TOMBSTONING it schedules the destruction of data that is very
-      // probably still fine.
-      //
-      // "Unreachable for 10 minutes" is not "gone". A rack switch, a wedged
-      // host-agent (the D-state pileup class), or a partition all produce it
-      // while the machine and its Cloud Hypervisor processes keep running the
-      // customer's VM with the disk intact. deletedAt is what makes a row
-      // eligible for sandbox.delete AND puts it in reapDisk once it is 30 min
-      // old — so the moment the host came back, the one surviving copy of that
-      // customer's work was removed.
-      //
-      // And nothing walked it back: restorePhantomReaped() only matches
-      // 'reaped: VM not in host ownedSandboxes%', which this path never writes.
-      // A tombstone here was terminal.
-      //
-      // Leaving the row un-tombstoned costs an orphan jaildir IF the host is
-      // truly dead — and if it is truly dead, that disk is gone with it anyway.
-      // The asymmetry is the whole argument: unnecessary disk on a corpse, or a
-      // live customer's only copy.
-      await db.update(sandboxes).set({
-        state: 'failed-start',
-        errorMessage: 'host hardware unreachable > 10 min; no backup configured to restore '
-          + '(disk left INTACT on that host — recoverable if it returns)',
-      }).where(eq(sandboxes.id, sbxId));
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
-    }
-  }
+  // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
+  await reconcileLostHostSandboxes();
 
   // 1.51) A stop that could not snapshot leaves the sandbox unresumable while
   // reporting success (pause.go:427 and :443 both return nil). Recover from the
@@ -1209,6 +3745,8 @@ async function cycle(): Promise<void> {
   // 1.52) The other half of §1.5: a host that hard-resets and comes BACK never
   // becomes 'lost', so its sandboxes are phantom-reaped rather than failed over.
   // See restorePhantomReaped().
+  try { await recreateHostManagedReaped(); }
+  catch (e: any) { console.warn(`[reconciler] recreateHostManagedReaped: ${e?.message ?? e}`); }
   try { await restorePhantomReaped(); }
   catch (e: any) { console.warn(`[reconciler] phantom-restore err: ${e.message}`); }
 
@@ -1235,7 +3773,11 @@ async function cycle(): Promise<void> {
   // CH with SIGKILL — surfacing as `snapshot: signal: killed`. Observed
   // in e2e flow 34 against the kortix fixture.
   const candidates = await db.execute(sql`
-    SELECT s.id, s.internal_ip, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.org_id
+    SELECT s.id, s.internal_ip, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.org_id,
+           -- Billing attribution for the residual flush on the reap below. The
+           -- pool marker is read here rather than assumed from org_id: this pass
+           -- deliberately includes builder-org VMs, and they must not be billed.
+           s.created_by, (s.metadata->>'pool') AS pool
       FROM ${sandboxes} s
      WHERE s.state = 'running'
        AND s.internal_ip IS NOT NULL
@@ -1364,13 +3906,27 @@ async function cycle(): Promise<void> {
       // COALESCE(deleted_at, stopped_at). state='running' guard: a
       // concurrent /stop may have transitioned the row between the ping
       // and this write — don't clobber it back to failed-start.
-      await db.execute(sql`
+      const reaped = (await db.execute(sql`
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                error_message = 'reconcile: invm-agent unreachable',
                stopped_at = NOW()
          WHERE id = ${id} AND deleted_at IS NULL AND state = 'running'
-      `);
+        RETURNING id, stopped_at
+      `) as any[])[0];
+      // Bill what the reap ended, at the instant it ended. The state guard above
+      // is what makes computeUntil unconditionally true here: the row was
+      // 'running' when this statement matched it, and 'failed-start' is outside
+      // the sampler's candidate states, so this is the last chance to charge
+      // either compute or storage for that span.
+      if (reaped) {
+        await settleTransition({
+          id, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(reaped.stopped_at), computeUntil: true,
+          pool: String(row.pool ?? '') === 'true', label: 'phantom reap',
+        });
+      }
       if (row.host_id) {
         await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
         const { recordHostEvent } = await import('./hostEvents');
@@ -1549,41 +4105,75 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.3) Sweep orphan pending volumes — a POST /v1/volumes that crashed
-  // mid-create (CP killed, network drop) leaves a row in state='pending'
-  // with no path forward. The HTTP handler's defensive HARD-DELETE catches
-  // the common cases; this is the safety net for the rest. 5 min grace
-  // gives in-flight creates plenty of room (timeout is 30s).
-  const orphanVols = await db.execute(sql`
-    DELETE FROM ${volumes}
-     WHERE state = 'pending'
-       AND created_at < NOW() - INTERVAL '5 minutes'
-     RETURNING id
-  `);
-  if ((orphanVols as any[]).length) {
-    console.log(`[reconciler] swept ${(orphanVols as any[]).length} orphan pending volumes`);
+  // 3.3) Sweep orphan pending volumes. Extracted below so the exact predicate
+  // is testable and so a failure cannot cost the rest of the cycle.
+  await sweepOrphanPendingVolumes();
+
+  // Shared Volume deletion is explicitly asynchronous. The user-visible
+  // tombstone is committed by DELETE /v1/volumes/:id first; this bounded,
+  // idempotent pass eventually removes only that volume's isolated data
+  // namespace. It is deliberately detached from the control-loop await path:
+  // provider throttling must not delay host-loss/failover reconciliation.
+  void reapDeletedSharedVolumes();
+  if (Date.now() - lastSharedVolumeUsageReconcileAt >= 15 * 60_000) {
+    lastSharedVolumeUsageReconcileAt = Date.now();
+    void reconcileSharedVolumeUsage();
   }
 
-  // 3.4) Detach volumes whose attached-to sandbox is dead (deleted /
-  // failed-start). hosts.ts's complete handler should do this on the
-  // state transition, but if a CH-died sandbox skipped that path (e.g. the
-  // synthetic-death notification raced or got dropped) the volume gets
-  // stranded in state=attached, attachedTo=<dead sbx> — un-deletable,
-  // un-re-attachable. Reconcile every cycle so it self-heals within 10s.
-  const strandedVols = await db.execute(sql`
-    UPDATE ${volumes} v
-       SET attached_to = NULL,
-           state = 'available',
-           attached_device_path = NULL,
-           attached_at = NULL
-      FROM ${sandboxes} s
-     WHERE v.attached_to = s.id
-       AND v.state = 'attached'
-       AND (s.deleted_at IS NOT NULL OR s.state IN ('deleted', 'failed-start'))
-     RETURNING v.id
-  `);
-  if ((strandedVols as any[]).length) {
-    console.log(`[reconciler] freed ${(strandedVols as any[]).length} stranded volumes`);
+  // An attach/detach request intentionally stops waiting after the command's
+  // visibility budget. The host can still complete after that HTTP response,
+  // so command completion—not request timing—is the authority for attachment
+  // state. This also releases a retry lease only after a definitive failure.
+  await reconcileSharedVolumeAttachments();
+  await reconcileJuicefsVolumeOperations();
+  await replayUncertainJuicefsOperations();
+  await reconcileJuicefsHostEnrollments();
+  await reconcileJuicefsSnapshotRetention();
+  await reconcileJuicefsEmergencyWriteLock();
+  // An old attach can have succeeded physically after its CP epoch CAS lost.
+  // This runs separately from emergency locking because it targets the exact
+  // original host/epoch and never repurposes a later desired attachment.
+  await reconcileJuicefsManualAttachTransportFences();
+  // Phase two happens only after normal lifecycle reconciliation has had a
+  // chance to drain writes admitted before the root-loss incident. It then
+  // locks current roots and snapshots immutable repair identities.
+  await advanceJuicefsFilesystemRecoveryRootFencing();
+  // A v0 root-client incident owns the write fence before ordinary desired
+  // attachment replay. It may use its exact incident host even while normal
+  // scheduler capability is withdrawn.
+  await dispatchPendingJuicefsQuotaRecovery();
+  await dispatchPendingJuicefsGitProjectQuotaRecovery();
+  await dispatchPendingJuicefsRootRecoveryAcks();
+  await advanceJuicefsFilesystemRecoveryReattach();
+  await dispatchPendingJuicefsCheckpoints();
+  await dispatchPendingJuicefsAttachments();
+  // Do not clear a per-volume recovery fence here. The global epoch is the
+  // sole release authority after all volume and Git project reattaches prove
+  // their new epochs; clearing one child early would resume a live writer.
+  await dispatchPendingJuicefsFilesystemRecoveryIncidentAcks();
+  await finalizeJuicefsFilesystemRecoveryEpoch();
+  await dispatchPendingJuicefsGitWorkspaceCreates();
+  await reconcileJuicefsGitWorkspaceRetention();
+  await dispatchPendingJuicefsGitWorkspaceDeletes();
+  await reconcileScheduledJuicefsUsage();
+  await reconcileJuicefsGitProjectUsage();
+  await reconcileJuicefsUsageEvidenceOutbox();
+  await reconcileJuicefsGitUsageEvidenceOutbox();
+
+  // A CP process can disappear after admitting a multi-object generation
+  // operation. Recover the admission state without ever declaring a partial
+  // restore consistent or writable.
+  await reconcileSharedVolumeSnapshotOperations();
+  await reconcileLocalVolumeSnapshotOperations();
+
+  // 3.4) Release Local Volume leases only when their sandbox is terminally
+  // deleted. `failed-start` is recoverable: sandbox.start replays the same CH
+  // disk graph, so clearing its DB lease while that sandbox can resume lets a
+  // second VM acquire the same ext4 image. Cloud Hypervisor then rejects the
+  // second writer (or, without its lock, both guests would corrupt the disk).
+  const strandedVols = await reconcileTerminalLocalVolumeLeases(db);
+  if (strandedVols.length) {
+    console.log(`[reconciler] freed ${strandedVols.length} terminal Local Volume lease(s)`);
   }
 
   // 3.4b) Detach volumes whose attached sandbox MOVED to a different host. v1
@@ -1834,34 +4424,7 @@ async function cycle(): Promise<void> {
 
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
-
-  // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
-  // retention policy about the ARCHIVE; this purges a live S3 backup with it.
-  const delRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET deleted_at = NOW(), state = 'deleted'
-     WHERE state = 'archived'
-       AND deleted_at IS NULL
-       AND auto_delete_days > 0
-       AND COALESCE(stopped_at, created_at) < NOW() - (auto_delete_days || ' days')::INTERVAL
-     RETURNING id, host_id
-  `);
-  for (const row of (delRows as any[])) {
-    // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
-    // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
-    // host never got a sandbox.delete, so a large stateful stop-snap or any
-    // explicit snapshot blob leaked on host disk forever (root cause of the
-    // ~226 GB orphan-snapshot pileup on prod .121). Idempotent + host-side
-    // RemoveAll is ID-scoped, so re-enqueue on a redelivered cycle is safe.
-    if (row.host_id) {
-      await enqueueHostCommand({
-        destroys: 'reconciler-auto-delete-days',
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
-        payload: { sandboxId: row.id },
-      }).catch(() => {});
-    }
-    console.log(`[reconciler] auto-delete: ${row.id}`);
-  }
+  await enforceAutoDelete();
 
   // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
   // balance has been below zero longer than the grace window get their running
@@ -2342,11 +4905,66 @@ async function cycle(): Promise<void> {
     // at worst one duplicate backup command (the host serialises them on
     // archiveGate and both write the same S3 key), never a wedge.
     try {
-      await enqueueHostCommand({
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
-        payload: { sandboxId: row.id },
+      const queued = await db.transaction(async (tx) => {
+        const lockedSandbox = await tx.execute(sql`
+          SELECT id, host_id, state, deleted_at
+            FROM ${sandboxes}
+           WHERE id = ${row.id}
+           FOR UPDATE
+        `) as Array<{ id: string; host_id: string | null; state: string; deleted_at: Date | null }>;
+        const locked = lockedSandbox[0];
+        if (!locked || locked.deleted_at || locked.state !== 'running' || !locked.host_id) return null;
+        const busy = await tx.execute(sql`
+          SELECT 1
+           WHERE EXISTS (
+             SELECT 1 FROM ${volumeAttachments}
+              WHERE sandbox_id = ${row.id} AND detached_at IS NULL AND state <> 'attached'
+           ) OR EXISTS (
+             SELECT 1 FROM ${volumes}
+              WHERE attached_to = ${row.id} AND type = 'local' AND deleted_at IS NULL AND state <> 'attached'
+           ) OR EXISTS (
+             SELECT 1 FROM ${hostCommands}
+              WHERE sandbox_id = ${row.id} AND finished_at IS NULL
+                AND op IN ('volume.attach', 'volume.detach', 'volume.shared_attach', 'volume.shared_detach')
+           )
+        `) as Array<{ '?column?': number }>;
+        if (busy.length) {
+          // Defer rather than mark a backup failed. The next reconciler cycle
+          // will reclaim it once the attachment transition reaches a terminal
+          // state, preserving a point-in-time attachment manifest.
+          await tx.update(sandboxes).set({ backupState: null }).where(eq(sandboxes.id, row.id));
+          return null;
+        }
+        // Backups exclude volume bytes, but retain the exact attached metadata.
+        const [attachmentManifest] = await tx.execute(sql`
+          WITH attached AS (
+            SELECT a.volume_id AS "volumeId", v.type,
+                   COALESCE(v.driver, CASE WHEN v.type = 'local' THEN 'local' ELSE 'object_fuse' END) AS driver,
+                   a.mount_path AS "mountPath", a.subpath, a.mode
+              FROM ${volumeAttachments} a JOIN ${volumes} v ON v.id = a.volume_id
+             WHERE a.sandbox_id = ${row.id} AND a.detached_at IS NULL AND a.state = 'attached' AND v.deleted_at IS NULL
+            UNION ALL
+            -- Legacy local volumes can still be represented only by attached_to.
+            -- They have no attachment row from which to read a driver, but their
+            -- type is constrained to local so the canonical discriminator is local.
+            SELECT v.id, v.type, 'local' AS driver, COALESCE(v.mount_path, '/mnt/data'), '', 'rw'
+              FROM ${volumes} v
+             WHERE v.attached_to = ${row.id} AND v.type = 'local' AND v.state = 'attached' AND v.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM ${volumeAttachments} a WHERE a.volume_id=v.id AND a.sandbox_id=${row.id} AND a.detached_at IS NULL)
+          )
+          SELECT COALESCE(jsonb_agg(jsonb_build_object('volumeId', "volumeId", 'type', type, 'driver', driver, 'mountPath', "mountPath", 'subpath', subpath, 'mode', mode)), '[]'::jsonb) AS manifest
+            FROM attached
+        `) as Array<{ manifest: unknown }>;
+        await enqueueHostCommand({
+          hostId: locked.host_id, sandboxId: row.id, op: 'sandbox.backup',
+          payload: { sandboxId: row.id, volumeAttachmentManifest: attachmentManifest?.manifest ?? [] },
+        }, tx);
+        return locked.host_id;
       });
-      console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
+      if (queued) {
+        wakeHost(queued);
+        console.log(`[reconciler] backup queued: ${row.id} on ${queued}`);
+      }
     } catch (e: any) {
       console.warn(`[reconciler] backup enqueue failed for ${row.id} on ${row.host_id}: ${e?.message ?? e}`);
     }
@@ -2504,11 +5122,43 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // over: the least recently used sandbox is the one least likely to be resumed
   // mid-move (a resume during migration is the one user-visible risk here), and
   // it drains the stalest bytes off the full host first.
+  // THE SELECTION MUST MATCH WHAT MIGRATION CAN ACTUALLY DO.
+  //
+  // This asked only for rootfs+mem keys. migrateSandbox's S3 fast path needs
+  // hasCompleteImmutableResumeRefs() — generation, descriptor and sidecar too.
+  // A row with rootfs+mem but no descriptor is a LEGACY publisher's; migration
+  // recognises it, skips the wait, and falls through to the rsync fallback.
+  //
+  // On this fleet that fallback cannot work: host-agent runs as root and prod
+  // hosts refuse root login, so every attempt dies with
+  // "Permission denied (publickey)". The rebalancer catches, logs
+  // "failed (will retry)", and picks the SAME rows next cycle — forever.
+  //
+  // PROD 2026-08-17: two descriptor-less sandboxes, 46 failed sandbox.transfer
+  // commands in six minutes, ~14 s apart, paging failed_commands the whole time
+  // (10 → 26 → 38 in five-minute windows). Nothing was at risk — both stopped,
+  // both backed up — but the queue and the pager were being burned indefinitely
+  // by an OPTIONAL optimisation. The same shape burned 684 transfers on
+  // 2026-07-21.
+  //
+  // The class, again: a guard measuring something ADJACENT to what it protects.
+  // Selecting on "has S3 keys" is not the same question as "can be moved", and
+  // the two predicates drifted apart silently because a rebalance failure is
+  // deliberately non-escalating.
+  //
+  // These are the cheap NECESSARY conditions for complete immutable refs — the
+  // full check (generation-path consistency, /resume-v2.json suffix, bounded
+  // sizes) stays in hasCompleteImmutableResumeRefs, which migration still
+  // applies. Narrowing here can only skip rows that would have failed anyway;
+  // it can never block a sandbox that was movable.
   const movable = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
        AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
        AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+       AND snap_refs_descriptor_key IS NOT NULL AND snap_refs_sidecar_key IS NOT NULL
+       AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
+       AND COALESCE(snap_refs_generation, '') <> ''
      ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
      LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE}`) as any[];
 
@@ -2614,7 +5264,13 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
           terminal: true,
           flags,
         });
-        if (res.billed) {
+        // A deferral leaves the watermark OPEN, so this row comes back next
+        // cycle — but only while its deleted_at is still inside the window
+        // above, after which the stale sweep stamps it closed unbilled. Counted
+        // and said out loud like every other call site.
+        if (res.deferred) {
+          noteDeferredSettlement(r.id, 'close-out');
+        } else if (res.billed) {
           console.log(`[reconciler] close-out ${r.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                       `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
         }
@@ -2631,17 +5287,170 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
   // matches rows that are deleted AND still open.
   try {
-    await db.execute(sql`
-      UPDATE sandbox_billing_watermark w
-         SET finalized_at = now(), updated_at = now()
-        FROM ${sandboxes} s
-       WHERE s.id = w.sandbox_id
-         AND s.deleted_at IS NOT NULL
-         AND w.finalized_at IS NULL
-         AND (s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
-              OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
-    `);
+    // ONE snapshot for this whole stale close-out, not re-read per row: the
+    // set-based UPDATE below and the segment close it drives must agree on
+    // whether segments exist to close.
+    const accWrite = billingSinks().accumulators;
+    await db.transaction(async (tx) => {
+      const closed = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark w
+           SET finalized_at = now(), updated_at = now()
+          FROM ${sandboxes} s
+         WHERE s.id = w.sandbox_id
+           AND s.deleted_at IS NOT NULL
+           AND w.finalized_at IS NULL
+           AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+                 -- NOT WHEN THE FENCE IS WHY IT NEVER SETTLED.
+                 --
+                 -- This arm stamps finalized_at with no settlement in between, on
+                 -- the reasoning that a residual nobody could bill in 24 hours is
+                 -- not going to be billed. That reasoning fails for exactly one
+                 -- cause: the DATABASE refused the settlement. closeDeletedWatermarks
+                 -- runs on the reconciler leader and the lease carries no version
+                 -- predicate, so if the leader is a build with no segment writer
+                 -- every retry is fenced -- and then this sweep closes the row and
+                 -- the interval is forfeited for good. The fence is supposed to
+                 -- RETAIN the money until a compatible writer arrives; a deadline
+                 -- that expires it turns a refusal into a write-off.
+                 --
+                 -- So leave those rows open. They stay visible to the same
+                 -- close-out, they keep paging through the fence-hit alert, and a
+                 -- compatible leader settles them whenever it appears.
+                 AND NOT EXISTS (
+                   SELECT 1 FROM billing_writer_fence_hits f
+                    WHERE f.sandbox_id = w.sandbox_id
+                      AND f.terminal
+                      AND f.refused_at >= s.deleted_at))
+                -- Pool boxes are stamped closed deliberately and bill nothing, so
+                -- no interval can be forfeited here.
+                OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
+         RETURNING w.sandbox_id
+      `) as any as any[];
+      // These sandboxes are stamped finalized with no settlement in between —
+      // the fenced close-out this file runs on the fast path never ran for
+      // them, so any segment still open would sit there forever, read by a
+      // windowed usage query as still accruing right up to whenever that query
+      // happens to run. Closing them here with the terminal reason is the only
+      // thing that ever will.
+      if (accWrite && closed.length > 0) {
+        await closeOpenSegments(tx, 'delete', { sandboxIds: closed.map((row: any) => row.sandbox_id) });
+      }
+    });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
+
+  await closeOrphanWatermarks();
+}
+
+/**
+ * Stamp closed every watermark whose SANDBOX ROW IS GONE.
+ *
+ * The sweep above only ever sees rows it can join to `sandboxes`, so it cannot
+ * reach these: sandbox_billing_watermark has no foreign key (usage must outlive
+ * its sandbox — see the table comment in db/schema.ts), and both hard-delete
+ * paths, purgeSoftDeletedSandboxes at 30 days and the failed-start TTL purge,
+ * delete the sandbox and leave the watermark behind, open forever. A live
+ * database had four of them.
+ *
+ * An open orphan watermark is a standing claim on money: anything holding a
+ * stale id can hand it to finalizeInterval, which reads its anchors from this
+ * table alone. That flush now refuses (it checks the sandbox row inside the
+ * settlement transaction), and this closes the row out so nothing has to.
+ *
+ * STAMPED, NEVER DELETED. finalized_at is precisely "no further interval is ever
+ * billed for this sandbox" in this schema; the row itself carries the lifetime
+ * usage totals and the org/user attribution that the sandbox row no longer can,
+ * and deleting a financial record to tidy up a claim is not a trade this codebase
+ * makes anywhere else.
+ *
+ * Bounded per cycle exactly like the billing pass above — a sweep over a table
+ * with no join is the one that can run away on a backlog — and nothing is lost
+ * by the bound: an orphan that misses this cycle is still an orphan on the next.
+ *
+ * `only` scopes the sweep to specific ids. Test seam, the same one the flags DI
+ * gives the passes above: this is otherwise fleet-wide, and a suite that ran it
+ * unscoped against a shared dev database would stamp rows it does not own.
+ */
+export async function closeOrphanWatermarks(only?: readonly string[]): Promise<number> {
+  if (only && only.length === 0) return 0;
+  // Inlined, VALIDATED ids — drizzle binds a JS array as one text parameter,
+  // which Postgres rejects as a malformed array literal. Same lit() the segment
+  // writer and the cutover use.
+  const scope = only ? sql` AND w.sandbox_id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  try {
+    // ONE snapshot for the whole sweep, like the stale close above: the UPDATE
+    // and the segment close it drives must agree on whether segments exist.
+    const accWrite = billingSinks().accumulators;
+    return await db.transaction(async (tx) => {
+      const closed = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark
+           SET finalized_at = now(), updated_at = now()
+         WHERE sandbox_id IN (
+                 SELECT w.sandbox_id
+                   FROM sandbox_billing_watermark w
+                  WHERE w.finalized_at IS NULL
+                    -- Genuinely absent, not soft-deleted: a tombstoned sandbox
+                    -- still owes its residual and belongs to the billing pass
+                    -- above, which would never get to bill it if this closed it
+                    -- first.
+                    AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = w.sandbox_id)${scope}
+                  ORDER BY w.updated_at
+                  LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
+        RETURNING sandbox_id
+      `) as any as any[];
+      // Same reason as the stale close: no settlement ever closed these, so an
+      // open segment would be read as still accruing right up to whenever a
+      // windowed usage query happens to run. No open_ver bump (which the stale
+      // close also omits): the fence exists to make an IN-FLIGHT settlement lose
+      // its claim, and for a sandbox whose row is gone there can be none — the
+      // sampler's candidate query joins `sandboxes`, and the flush now refuses.
+      if (accWrite && closed.length > 0) {
+        await closeOpenSegments(tx, 'delete', { sandboxIds: closed.map((row: any) => row.sandbox_id) });
+      }
+      if (closed.length > 0) {
+        console.warn(`[reconciler] closed ${closed.length} ORPHAN watermark(s) whose sandbox row is gone — `
+          + 'they were still claimable and a flush handed one of these ids would have debited a ghost');
+      }
+      return closed.length;
+    });
+  } catch (e: any) {
+    console.warn(`[reconciler] orphan watermark close err: ${e.message}`);
+    return 0;
+  }
+}
+
+// Orphan pending-volume sweep — see the call site in cycle() step 3.3. A POST
+// /v1/volumes that crashed mid-create (CP killed, network drop) leaves a row
+// in state='pending' with no path forward. The HTTP handler's defensive
+// HARD-DELETE catches the common cases; this is the safety net for the rest,
+// and the 5 min grace gives in-flight creates plenty of room (timeout is 30s).
+//
+// Scoped to the driver this sweep actually owns. A Local volume is the only
+// one whose pending row has no other owner: an object-FUSE create lands
+// `available`, and a JuiceFS create writes its pending row together with a
+// durable operation row that references it ON DELETE RESTRICT. A JuiceFS
+// create whose host is slow therefore made this multi-row statement abort with
+// FK 23503 once the row aged past the grace, and because the statement was
+// inline and unguarded that abort threw out of cycle() and skipped every
+// JuiceFS reconcile, replay and dispatch pass below it — including the ones
+// that would have resolved the stuck row. Split out with its own try/catch so
+// no future constraint can cost the rest of the cycle for the same reason.
+export async function sweepOrphanPendingVolumes(): Promise<number> {
+  try {
+    const orphanVols = await db.execute(sql`
+      DELETE FROM ${volumes}
+       WHERE state = 'pending'
+         AND driver = 'local'
+         AND created_at < NOW() - INTERVAL '5 minutes'
+       RETURNING id
+    `) as Array<{ id: string }>;
+    if (orphanVols.length) {
+      console.log(`[reconciler] swept ${orphanVols.length} orphan pending volumes`);
+    }
+    return orphanVols.length;
+  } catch (e: any) {
+    console.warn(`[reconciler] orphan pending volume sweep err: ${e.message}`);
+    return 0;
+  }
 }
 
 // Negative-balance reaper — see the call site in cycle() step 3.52. Split out
@@ -2694,9 +5503,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
   // concurrent user /stop or auto-stop loses cleanly), then enqueue the stop.
   // ANY() takes an explicit text[] literal — binding a bare JS array throws
   // with this driver (same idiom as hosts.ts / scheduler.ts).
-  const rows = await db.execute(sql`
-    UPDATE ${sandboxes} SET state = 'stopping'
-     WHERE state = 'running'
+  const stopEligible = sql`
+         state = 'running'
        AND deleted_at IS NULL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
        AND org_id <> ${BUILDER_ORG_ID}
@@ -2710,18 +5518,17 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
             AND COALESCE(o.metadata->>'internal', '') <> 'true'
             ${scoped ? sql`AND ca.org_id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}
        )
-     RETURNING id, host_id, org_id
+  `;
+  const rows = await db.execute(sql`
+    SELECT id, host_id, org_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
   for (const row of (rows as any[])) {
-    // Per-row isolation: one dead/foreign host row must not abort the
-    // remaining stops (the state is already claimed either way; the host-agent
-    // reconciles a stopping row with no live command on its next sweep).
     try {
       if (row.host_id) {
-        await enqueueHostCommand({
-          hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-          payload: { sandboxId: row.id },
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
         });
+        if (!commandId) continue;
       }
     } catch (e: any) {
       console.warn(`[reconciler] credits-exhausted stop enqueue failed for ${row.id}: ${e.message}`);
@@ -2753,9 +5560,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
 // does NOT bump on conflict — otherwise an operator editing the reason would
 // silently hand the org a fresh grace window every time.
 export async function reapSuspendedOrgs(): Promise<void> {
-  const rows = await db.execute(sql`
-    UPDATE ${sandboxes} SET state = 'stopping'
-     WHERE state = 'running'
+  const stopEligible = sql`
+         state = 'running'
        AND deleted_at IS NULL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
        AND org_id <> ${BUILDER_ORG_ID}
@@ -2766,17 +5572,17 @@ export async function reapSuspendedOrgs(): Promise<void> {
             AND s.expires_at > now()
             AND s.suspended_at < NOW() - (s.cleanup_grace_hours || ' hours')::INTERVAL
        )
-     RETURNING id, host_id, org_id
+  `;
+  const rows = await db.execute(sql`
+    SELECT id, host_id, org_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
   for (const row of (rows as any[])) {
-    // Per-row isolation, same reasoning as the reaper above: one dead or foreign
-    // host row must not abort the remaining stops.
     try {
       if (row.host_id) {
-        await enqueueHostCommand({
-          hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-          payload: { sandboxId: row.id },
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
         });
+        if (!commandId) continue;
       }
     } catch (e: any) {
       console.warn(`[reconciler] suspension-cleanup stop enqueue failed for ${row.id}: ${e.message}`);
@@ -2844,24 +5650,24 @@ export async function enforceIdleStop(): Promise<void> {
   //      repeatedly-resumed-but-idle box stops one window after its LAST resume
   //      instead of running forever. COALESCE(started_at, created_at) covers
   //      legacy rows that never recorded a started_at.
-  const stopRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET state = 'stopping'
-     WHERE state = 'running'
+  const stopEligible = sql`
+         state = 'running'
        AND deleted_at IS NULL
        AND auto_stop_minutes > 0
        AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
        AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
        AND ${sandboxRegionScope()}
-     RETURNING id, host_id
+  `;
+  const stopRows = await db.execute(sql`
+    SELECT id, host_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
   for (const row of (stopRows as any[])) {
     if (!row.host_id) continue;
-    await enqueueHostCommand({
-      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-      payload: { sandboxId: row.id },
+    const commandId = await claimAndEnqueueSandboxStop(db, {
+      sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
     });
+    if (!commandId) continue;
     console.log(`[reconciler] auto-stop: ${row.id}`);
   }
 }
@@ -2942,12 +5748,12 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
       try {
         // Claim it the way /stop does, so a racing user action or a second
         // reconcile cycle is a no-op instead of a double stop.
-        const claimed = await db.execute(sql`
-          UPDATE ${sandboxes} SET state = 'stopping'
-           WHERE id = ${newest} AND state IN ('running', 'starting') AND deleted_at IS NULL
-          RETURNING id`);
-        if ((claimed as any[]).length) {
-          await enqueueHostCommand({ hostId: d.host_id as string, sandboxId: newest, op: 'sandbox.stop', payload: { sandboxId: newest } });
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: newest,
+          hostId: d.host_id as string,
+          fromStates: ['running', 'starting'],
+        });
+        if (commandId) {
           healed = true;
         }
       } catch (e: any) {
@@ -3036,8 +5842,14 @@ export async function reconcileDrainingHosts(): Promise<void> {
     `);
     for (const s of (due as any[])) {
       try {
-        await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, s.id as string));
-        await enqueueHostCommand({ hostId: dh.id, sandboxId: s.id as string, op: 'sandbox.stop', payload: { sandboxId: s.id } });
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: s.id as string,
+          hostId: dh.id,
+          extraWhere: sql`${sandboxes.hostId} = ${dh.id}
+            AND ${sandboxes.metadata}#>>'{maintenance,restartAfter}' ~ '^[0-9]+$'
+            AND (${sandboxes.metadata}#>>'{maintenance,restartAfter}')::bigint <= ${nowSec}`,
+        });
+        if (!commandId) continue;
         console.log(`[reconciler] drain ${dh.id}: maintenance deadline reached for ${s.id} — stopping to evacuate`);
       } catch (e: any) {
         console.warn(`[reconciler] drain ${dh.id}: ${s.id} deadline-stop failed: ${e.message}`);
@@ -3205,6 +6017,54 @@ async function reconcileProvisioningRows(): Promise<void> {
 // the gentle, bounded drain starts before the emergency that cannot help.
 const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
 
+// Max sandbox.delete rows the auto_delete_days sweep may have outstanding per
+// host. 4x the host's ?max=4 poll batch — see enforceAutoDelete for why an
+// unbounded sweep tombstones rows whose deletes then rot in the queue.
+const AUTO_DELETE_PER_HOST = 16;
+
+type RecoveryVolumeAttachment = {
+  volumeId: string;
+  type: 'local' | 'shared';
+  driver: 'local' | 'object_fuse' | 'juicefs';
+  mountPath: string;
+  subpath: string;
+  mode: 'rw' | 'ro';
+};
+
+// Backup manifests are historical JSON and therefore untrusted input. Automatic
+// recovery must never turn a corrupt row into a host command. This deliberately
+// accepts only the canonical shape emitted by sandbox backup capture.
+function recoveryVolumeManifest(value: unknown): RecoveryVolumeAttachment[] | null {
+  if (!Array.isArray(value)) return null;
+  const result: RecoveryVolumeAttachment[] = [];
+  const mounts = new Set<string>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') return null;
+    const entry = raw as Record<string, unknown>;
+    const driver = entry.driver ?? (entry.type === 'local' ? 'local' : 'object_fuse');
+    if (typeof entry.volumeId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(entry.volumeId)
+      || (entry.type !== 'local' && entry.type !== 'shared')
+      || (driver !== 'local' && driver !== 'object_fuse' && driver !== 'juicefs')
+      || (entry.type === 'local' && driver !== 'local')
+      || (entry.type === 'shared' && driver === 'local')
+      || typeof entry.mountPath !== 'string' || !entry.mountPath.startsWith('/')
+      || entry.mountPath.includes('//') || entry.mountPath.includes('\\')
+      || entry.mountPath.split('/').some((segment) => segment === '.' || segment === '..')
+      || typeof entry.subpath !== 'string' || entry.subpath.startsWith('/')
+      || entry.subpath.includes('//') || entry.subpath.includes('\\')
+      || entry.subpath.split('/').some((segment) => segment === '.' || segment === '..')
+      || (entry.mode !== 'rw' && entry.mode !== 'ro')
+      || findVolumeMountPathCollision(mounts, entry.mountPath) !== null) return null;
+    mounts.add(entry.mountPath);
+    result.push({ ...entry, driver } as RecoveryVolumeAttachment);
+  }
+  return result.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
+}
+
+function recoveryManifestsEqual(a: RecoveryVolumeAttachment[], b: RecoveryVolumeAttachment[]): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /** How long after the reap a phantom stays eligible for automatic restore. */
 const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 
@@ -3235,8 +6095,9 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
-           s.backup_s3_key, s.last_backup_at, s.backup_interval_min, s.stopped_at
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+           s.backup_s3_key, s.backup_volume_attachment_manifest,
+           s.last_backup_at, s.backup_interval_min, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -3263,6 +6124,15 @@ export async function restorePhantomReaped(): Promise<void> {
 
   for (const row of (rows as any[])) {
     const sbxId = row.id as string;
+    const backupManifest = recoveryVolumeManifest(row.backup_volume_attachment_manifest);
+    if (!backupManifest) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: corrupt volume attachment manifest — refusing automatic restore`);
+      continue;
+    }
+    if (backupManifest.some((entry) => entry.type === 'local')) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: Local Volume requires its original host — refusing automatic re-placement`);
+      continue;
+    }
     // Same staleness rule as §1.5. interval = 0 (one-shot backup) has no
     // staleness concept — that backup was taken deliberately, so honour it.
     if (row.backup_interval_min > 0) {
@@ -3276,6 +6146,8 @@ export async function restorePhantomReaped(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
     });
@@ -3289,34 +6161,58 @@ export async function restorePhantomReaped(): Promise<void> {
       console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
-    // Stamp the fence and claim the row in ONE statement, re-checking the state
-    // we selected on. Two CPs (or a cycle overlapping itself) would otherwise
-    // both schedule the same sandbox and race two restores onto two hosts.
-    const claimed = await db.execute(sql`
-      UPDATE ${sandboxes}
-         SET state = 'restoring',
-             prev_host_id = host_id,
-             host_id = ${sched.hostId},
-             vsock_cid = ${sched.vsockCid},
-             internal_ip = NULL,
-             error_message = NULL,
-             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())
-       WHERE id = ${sbxId}
-         AND state = 'failed-start'
-         AND deleted_at IS NULL
-      RETURNING id
-    `);
-    if (!(claimed as any[]).length) continue;   // someone else got it
-
-    await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-    await enqueueHostCommand({
-      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-      payload: {
-        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-        kernelPath: (tplRow as any).kernelPath,
-      },
-    });
+    let claimed = false;
+    try {
+      await db.transaction(async (tx) => {
+        await lockJuicefsAttachmentOrgsForSandbox(tx, sbxId);
+        const locked = await tx.execute(sql`
+          SELECT state, host_id, stopped_at, backup_volume_attachment_manifest
+            FROM ${sandboxes}
+           WHERE id = ${sbxId} AND deleted_at IS NULL
+           FOR UPDATE
+        `) as any[];
+        const current = locked[0];
+        const lockedManifest = recoveryVolumeManifest(current?.backup_volume_attachment_manifest);
+        if (!current || current.state !== 'failed-start'
+          || new Date(current.stopped_at).getTime() !== new Date(row.stopped_at).getTime()
+          || !lockedManifest || !recoveryManifestsEqual(lockedManifest, backupManifest)) return;
+        const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+        await moveJuicefsVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+        const liveManifest = recoveryVolumeManifest(await sharedVolumeAttachmentManifest(tx, sbxId));
+        if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+          throw new Error('current Shared Volume attachment set differs from the backup manifest');
+        }
+        if (current.host_id) {
+          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+        await tx.update(sandboxes).set({
+          state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
+          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
+          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
+        }).where(eq(sandboxes.id, sbxId));
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+          payload: {
+            sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            kernelPath: (tplRow as any).kernelPath,
+            volumeAttachmentManifest: backupManifest,
+            volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
+          },
+        }, tx);
+        claimed = true;
+      });
+    } catch (error: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] phantom-restore ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
+      continue;
+    }
+    if (!claimed) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      continue;
+    }
+    wakeHost(sched.hostId);
     const { recordHostEvent } = await import('./hostEvents');
     recordHostEvent({
       hostId: sched.hostId,
@@ -3329,6 +6225,125 @@ export async function restorePhantomReaped(): Promise<void> {
     console.log(`[reconciler] phantom-restore ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
   }
 }
+
+/**
+ * Host-loss recovery for runtimes whose storage the HOST manages.
+ *
+ * restorePhantomReaped above walks a reaped sandbox back by restoring its
+ * backup image, and requires `backup_s3_key IS NOT NULL`. A cell never has one:
+ * the automatic backup sweep is restricted to runtimes that declare `snapshot`,
+ * because a cell's rootfs is a cache and everything that matters is already
+ * replicated to orgs/<org>/. So a cell whose host died was never a candidate
+ * and stayed down until a human recreated it.
+ *
+ * Restoring an image would have been the wrong repair anyway. The right one is
+ * to boot the template again on another host and let the runtime read its own
+ * state back out of the bucket — which is what this does.
+ *
+ * SEPARATE from restorePhantomReaped ON PURPOSE, rather than a branch inside
+ * it. That function carries the Shared Volume manifest machinery (admission,
+ * supersession, manifest equality) which exists to keep a restored IMAGE
+ * consistent with the volumes it was captured against. None of it applies to a
+ * runtime that declares `volumes: false` and restores no image, and threading a
+ * second mode through it is how the microVM path acquires a bug it never asked
+ * for. Additive is a property worth having here.
+ *
+ * Every fence restorePhantomReaped uses is kept: the same recoverable marks,
+ * the same reap window, the same once-per-reap `autoRestoredAt` fence (a later
+ * reap re-arms it, because the fence is compared against the CURRENT
+ * stopped_at), and the same region scope.
+ */
+export async function recreateHostManagedReaped(): Promise<void> {
+  if (TEMPLATE_RECOVERABLE_RUNTIMES.length === 0) return;
+  const rows = await db.execute(sql`
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+           s.gpus, s.region, s.runtime, s.stopped_at
+      FROM ${sandboxes} s
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       -- NO backup requirement: that is the whole point. These runtimes never
+       -- have one, and do not need one.
+       AND s.runtime IN (${sql.join(TEMPLATE_RECOVERABLE_RUNTIMES.map(r => sql`${r}`), sql`, `)})
+       AND s.template_id IS NOT NULL
+       AND ${RECOVERABLE_MARKS_SQL}
+       AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
+       AND (s.metadata->>'autoRestoredAt' IS NULL
+            OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
+       AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+     LIMIT 20
+  `) as any[];
+  if (!rows.length) return;
+
+  const { schedule } = await import('./scheduler');
+  const { templates: tpl } = await import('./db/schema');
+
+  for (const row of rows) {
+    const sbxId = row.id as string;
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    // Re-place onto a host that can RUN this runtime, not merely fit it — the
+    // runner-kind gate is what keeps a cell off a host with no isolate runner.
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      runtime: row.runtime,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime} — will retry`);
+      continue;
+    }
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    try {
+      await db.transaction(async (tx) => {
+        const cur = await tx.execute(sql`
+          SELECT state, host_id, org_id FROM ${sandboxes}
+           WHERE id = ${sbxId} AND deleted_at IS NULL FOR UPDATE
+        `) as Array<{ state: string; host_id: string | null; org_id: string | null }>;
+        const current = cur[0];
+        // Re-check under the lock: the row may have been restored, deleted or
+        // re-reaped between the SELECT above and here.
+        if (!current || current.state !== 'failed-start') return;
+        if (current.host_id) {
+          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+        await tx.update(sandboxes).set({
+          state: 'provisioning', prevHostId: current.host_id, hostId: sched.hostId,
+          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
+          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
+        }).where(eq(sandboxes.id, sbxId));
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.create',
+          payload: {
+            sandboxId: sbxId,
+            cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            vsockCid: sched.vsockCid,
+            kernelPath: (tplRow as any).kernelPath ?? undefined,
+            rootfsPath: (tplRow as any).rootfsPath ?? undefined,
+            templateId: row.template_id,
+            envVars: {},
+            volumes: [],
+            // The two fields the host needs to mint this sandbox's storage
+            // identity. orgId comes from the ROW, never from anything a caller
+            // supplied, so nothing can move the prefix.
+            runtime: row.runtime,
+            orgId: current.org_id ?? row.org_id,
+          },
+        }, tx);
+      });
+      wakeHost(sched.hostId);
+      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${row.template_id}`);
+    } catch (error: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] recreate ${sbxId}: ${error?.message ?? error}`);
+    }
+  }
+}
+
 
 // Auto-archive sweep: stopped for auto_archive_days → queue sandbox.archive.
 // Extracted from cycle() for the same reason enforceIdleStop() was — the fence
@@ -3425,6 +6440,88 @@ export async function enforceAutoArchive(): Promise<void> {
   }
 }
 
+// Enforce auto_delete_days: an archived box past its retention window is
+// tombstoned and its on-disk homes purged.
+//
+// BOUNDED PER HOST, for the same reason enforceAutoArchive above is, and it is
+// worth spelling out because the failure mode is quieter here.
+//
+// The sweep used to be a single unbounded UPDATE — the only lifecycle sweep in
+// this cycle without a cap (auto-archive takes 4/host, reapNeverUsedTemplates 20,
+// the stuck-row scans 50 and 400). One org switching auto_delete_days off 0 makes
+// every archived row it has ever accumulated eligible in the SAME tick: measured
+// 2026-08-25 on kortix-dev, flipping that knob to 2 would have tombstoned 1,171
+// rows at once and queued 524/329/318 sandbox.delete commands against three hosts
+// holding one in-flight command each.
+//
+// That queue does not merely drain slowly, it rots. The host claims 4 per poll
+// (?max=4, hosts.ts), while the stuck-command reaper measures the visibility
+// window from COALESCE(picked_at, created_at) — created_at for a row still
+// pending. So a sandbox.delete that waits longer than its 120 s visibility is
+// reaped BEFORE the host ever sees it, and with maxAttempts 2 the tail of a
+// 500-deep queue burns both attempts and lands 'failed'. The rows are tombstoned
+// either way, so the disk those deletes were sent to reclaim is never reclaimed
+// and no longer has a live row pointing at it — the orphan-jaildir shape, arrived
+// at by a sweep that looked like it succeeded.
+//
+// 16/host = 4x the host's poll batch, so the host always has the next few polls
+// queued and the backlog is never deeper than four polls (~seconds) against a
+// 120 s window. A delete is a RemoveAll, not an S3 upload, so it can run wider
+// than the archive cap. Hardcoded (project rule: no slop env knobs); at the 10 s
+// cycle this drains ~96/host/min, so even a five-figure backlog is minutes, not a
+// storm. Oldest-archived first, so nothing starves behind newer rows.
+//
+// Host-less rows (host_id IS NULL) skip the cap: they enqueue no command, so
+// there is no queue to protect and no reason to slow-walk a pure DB tombstone.
+export async function enforceAutoDelete(): Promise<void> {
+  // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
+  // retention policy about the ARCHIVE; this purges a live S3 backup with it.
+  const delRows = await db.execute(sql`
+    WITH inflight AS (
+      SELECT host_id, COUNT(*) AS n
+        FROM ${hostCommands}
+       WHERE op = 'sandbox.delete'
+         AND status IN ('pending', 'in_progress')
+       GROUP BY host_id
+    ), eligible AS (
+      SELECT s.id, s.host_id,
+             ROW_NUMBER() OVER (
+               PARTITION BY s.host_id
+               ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
+             ) AS rn
+        FROM ${sandboxes} s
+       WHERE s.state = 'archived'
+         AND s.deleted_at IS NULL
+         AND s.auto_delete_days > 0
+         AND COALESCE(s.stopped_at, s.created_at) < NOW() - (s.auto_delete_days || ' days')::INTERVAL
+    )
+    UPDATE ${sandboxes} s
+       SET deleted_at = NOW(), state = 'deleted'
+      FROM eligible e
+      LEFT JOIN inflight i ON i.host_id = e.host_id
+     WHERE s.id = e.id
+       AND (e.host_id IS NULL
+            OR e.rn <= GREATEST(0, ${AUTO_DELETE_PER_HOST} - COALESCE(i.n, 0)))
+     RETURNING s.id, s.host_id
+  `);
+  for (const row of (delRows as any[])) {
+    // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
+    // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
+    // host never got a sandbox.delete, so a large stateful stop-snap or any
+    // explicit snapshot blob leaked on host disk forever (root cause of the
+    // ~226 GB orphan-snapshot pileup on prod .121). Idempotent + host-side
+    // RemoveAll is ID-scoped, so re-enqueue on a redelivered cycle is safe.
+    if (row.host_id) {
+      await enqueueHostCommand({
+        destroys: 'reconciler-auto-delete-days',
+        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
+        payload: { sandboxId: row.id },
+      }).catch(() => {});
+    }
+    console.log(`[reconciler] auto-delete: ${row.id}`);
+  }
+}
+
 // Reap templates that were built and then never once used.
 //
 // Nothing did this. sweepUnusedSnapshotTemplates evicts SNAPSHOT templates from
@@ -3472,7 +6569,10 @@ export async function reapNeverUsedTemplates(): Promise<void> {
   }
 }
 
-export async function reconcileStuckTransitions(): Promise<void> {
+// Exported for the integration replay of the pre-command hand-off. Production
+// calls this unscoped; the optional id only bounds the fixture's read.
+export async function selectStuckTransitionRows(sandboxId?: string): Promise<any[]> {
+  const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
     WITH latest AS (
       SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, finished_at
@@ -3481,7 +6581,11 @@ export async function reconcileStuckTransitions(): Promise<void> {
        ORDER BY sandbox_id, created_at DESC
     )
     SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
+           -- Billing attribution for the residual flush on the 'stopping' converge.
+           s.org_id, s.created_by, (s.metadata->>'pool') AS pool,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
+           (s.lifecycle_claimed_at IS NOT NULL
+             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
@@ -3496,7 +6600,36 @@ export async function reconcileStuckTransitions(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
+       ${onlySandbox}
   `) as any[];
+  return rows;
+}
+
+// Exported with the selection helper so the integration replay exercises the
+// exact production write, without running the reconciler over unrelated test
+// fixtures. true means the stale claim was reverted to stopped.
+export async function revertStaleStartWithoutCommand(row: any): Promise<boolean> {
+  if (!shouldRevertStartWithoutCommand(row)) return false;
+  const id: string = row.id;
+  const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
+  await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+  console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+  return true;
+}
+
+export async function reconcileStuckTransitions(sandboxId?: string): Promise<void> {
+  // Production calls this with no argument, over the whole fleet — that is the
+  // default and it is unchanged. `sandboxId` exists for the integration replay,
+  // because this pass does not merely observe: it converges rows to 'stopped'
+  // and BILLS the residual through settleTransition. A test that drives it
+  // unscoped therefore settles, and charges, every wedged row that happens to
+  // share the database — including sandboxes belonging to orgs the test never
+  // created. Scoping the read is the only thing that bounds the write.
+  // (The `selectStuckTransitionRows()` spelling of the fleet-wide call is also
+  // what destructivePaths.guard.test.ts follows to reach this pass's query and
+  // check the neverHeldData columns it selects; comments are stripped there, so
+  // the call itself has to carry it.)
+  const rows = await (sandboxId ? selectStuckTransitionRows(sandboxId) : selectStuckTransitionRows());
   for (const row of rows) {
     const id: string = row.id;
     // Freeing the resource and destroying the artifacts are two different acts,
@@ -3540,10 +6673,14 @@ export async function reconcileStuckTransitions(): Promise<void> {
     // is still alive. That drift is self-correcting (the row stays live to the
     // host, so nothing reaps it, and the next /stop or /start re-drives it) and it
     // is the cheap side of the trade this whole change is about.
-    if ((row.state === 'starting' || row.state === 'resuming') && !START_OPS.has(row.cmd_op)) {
-      const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
-      await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
-      console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+    // A start claim is intentionally made before capacity reservation and enqueue,
+    // so concurrent callers cannot both enter that expensive path.  The latest
+    // terminal command can still be an old stop during that short hand-off. Do
+    // not reopen a fresh claim: doing so admitted a second /start in production,
+    // and its CH then died on the first VM's rootfs lock. Enqueue failures roll
+    // the claim back themselves; this is only a bounded backstop for a genuinely
+    // abandoned claim.
+    if (await revertStaleStartWithoutCommand(row)) {
       continue;
     }
     // A FAILED start/resume command is AUTHORITATIVE: the boot didn't succeed, so
@@ -3603,7 +6740,23 @@ export async function reconcileStuckTransitions(): Promise<void> {
         }).catch(() => {});
         console.log(`[reconciler] stuck stopping (guest alive) → re-enqueued stop: ${id}`);
       } else {
-        await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW() WHERE id=${id} AND state='stopping'`);
+        const conv = (await db.execute(sql`
+          UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW()
+           WHERE id=${id} AND state='stopping'
+          RETURNING id, stopped_at`) as any[])[0];
+        // 'stopping' IS a compute state (billingFinalize's COMPUTE_STATES), and
+        // this is the running -> stopped transition for a box whose host never
+        // reported one — so it is the stop flush, and nothing else will run it.
+        // Prod has wedged rows here for ~11 h; converging them without a flush
+        // discarded every second since the last sample.
+        if (conv) {
+          await settleTransition({
+            id, orgId: row.org_id, userId: row.created_by ?? null,
+            cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+            endAt: new Date(conv.stopped_at), computeUntil: true,
+            pool: String(row.pool ?? '') === 'true', label: 'stuck-stopping converge',
+          });
+        }
         if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.log(`[reconciler] stuck stopping (guest dead) → stopped: ${id}`);
       }
@@ -3718,6 +6871,83 @@ export async function reconcileStuckArchive(): Promise<void> {
 // 'no api.sock'/'not running' cmd_failed) or booted with the wrong local bytes
 // (an archived-only box does a plain start → 'read stop-meta: no such file').
 // Idempotent, cheap, and narrowly scoped to the two proven drift signatures.
+// A warm replica outlives the thing it is a replica OF, and it is most of the disk.
+//
+// sandbox.warm_chunks materialises a sandbox's rootfs + guest RAM image into
+// vms/<id>/ on a host that does NOT own it, so a cross-host resume is a local
+// reflink instead of a ~190 s S3 fetch. The row it writes into sandbox_replicas
+// is what tells the heartbeat reaper "this jaildir is in use".
+//
+// Nothing ever deleted that row. Not archive, not delete, not the tombstone
+// sweep — the only DELETE against this table in the whole repo was in a test.
+// So the row, and the multi-GB directory it protects, survived forever.
+//
+// MEASURED on prod 2026-08-17:
+//
+//   .124: 1016 stop-snap memory images = 3236 GiB allocated, of which 857
+//         (3.0 TiB) belong to sandboxes the host does not own
+//   fleet: 1137 replica rows for ARCHIVED sandboxes, 68 for DELETED ones,
+//          pinning ~3.9 TiB — against 5.4 TiB of headroom to the 85% valve,
+//          i.e. 74% of everything we had left
+//
+// The reap query in hosts.ts now refuses to protect these, which stops the
+// bleeding and lets the host reclaim the directories. This sweep removes the
+// rows themselves, for two reasons that the reap fix alone does not cover:
+// the table would otherwise grow without bound, and a row claiming a warm copy
+// that has just been reaped is a LIE the cross-host resume picker would read —
+// it would route a resume to a host with no local copy and silently fall back
+// to the cold path it exists to avoid.
+//
+// Safe by the same argument the reaper uses: an archived sandbox's master copy
+// is in S3 and /start re-fetches it; a deleted one never resumes. Gated on
+// archive_s3_key actually existing, so a local-only archive keeps its replicas.
+export async function reconcileOrphanedReplicas(): Promise<void> {
+  const gone = await db.execute(sql`
+    DELETE FROM ${sandboxReplicas} r
+     USING ${sandboxes} s
+     WHERE s.id = r.sandbox_id
+       AND (s.deleted_at IS NOT NULL
+            OR (s.state = 'archived' AND s.archive_s3_key IS NOT NULL)
+            -- SUPERSEDED GENERATION. This is the reclamation hosts.ts's
+            -- snap-refs publish defers to us: "prior sandbox_replicas rows for
+            -- THIS sandbox at the prior snap_version remain but are filtered out
+            -- by the /resume scheduler's current-version join... safe reclamation
+            -- needs its own fenced lifecycle PR. This is why replica creation
+            -- defaults to disabled below."
+            --
+            -- The fence is that staleness is MONOTONIC and irreversible.
+            -- snap_version only ever moves forward (both the publish and the
+            -- "cleared" pointer-invalidation do snap_version + 1), and the sole
+            -- consumer — the cross-host resume scheduler in sandboxes.ts —
+            -- selects on "r.snap_version = (SELECT snap_version FROM sandboxes)".
+            -- So a row at a STRICTLY lower version can never be selected again,
+            -- which is exactly the selection-vs-reaping race that made deleting
+            -- these unsafe at publish time. Here there is nothing left to race.
+            --
+            -- Strictly "<", never "<>": a row somehow AHEAD of its sandbox means
+            -- a version went backwards, which is a bug to investigate, not disk
+            -- to reclaim. Leave it and let it show up.
+            --
+            -- Measured on prod 2026-08-26: all 21 surviving replica rows were
+            -- stale, holding 318 GB of peer-cached jaildirs (145G ams-1 /
+            -- 162G ams-2 / 11G ams-3) for boxes owned elsewhere. Six of them sat
+            -- on the box's OWN current host — the rebalancer migrates a stopped
+            -- box onto a host that already warm-cached it, and the now-redundant
+            -- replica row was never cleaned up. Those are safe too: the host
+            -- reaps a jaildir only when it is in neither the owned nor the
+            -- replica set, so ownership keeps the directory.
+            OR r.snap_version < s.snap_version)
+    RETURNING r.sandbox_id, r.host_id, r.snap_version, s.snap_version AS current_version,
+              (s.deleted_at IS NOT NULL OR s.state = 'archived') AS gone_row
+  `) as any[];
+  if (gone.length) {
+    const stale = gone.filter((g: any) => !g.gone_row).length;
+    console.log(`[reconciler] released ${gone.length} warm-replica claim(s) ` +
+      `(${gone.length - stale} archived/deleted, ${stale} superseded generation) — ` +
+      `their jaildirs are now reapable`);
+  }
+}
+
 async function reconcileDriftedTombstones(): Promise<void> {
   // deleted_at set but state is still a live/transitional one → finalize to
   // 'deleted' and re-enqueue the host delete so on-disk homes are purged. A
@@ -3730,11 +6960,11 @@ async function reconcileDriftedTombstones(): Promise<void> {
   // not race a legitimate in-flight DELETE (which stamps deleted_at + 'stopping'
   // and enqueues sandbox.delete): skip rows that still have a PENDING/IN_PROGRESS
   // host command, so the host's own completion gets first crack; we only converge
-  // once the in-flight DELETE has gone terminal. We key ONLY on a pending/
-  // in_progress sandbox.delete (the op a real DELETE enqueues); any OTHER
-  // in-flight op on a deleted row is moot (the box is gone) and must not block
-  // convergence — a stuck 'archiving' whose archive cmd never finalized would
-  // otherwise strand the tombstone forever.
+  // once all in-flight work on that sandbox has gone terminal. A live backup,
+  // create, or restore still owns its on-disk state; publishing a second delete
+  // while it runs only creates the same delete-vs-work race this pass is meant
+  // to converge. The command visibility reaper bounds a genuinely stuck row,
+  // so waiting is the safe direction.
   // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
   // tombstone, but it is the step that turns ANY tombstone — however wrongly
   // minted upstream — into an irreversible on-disk purge.
@@ -3745,8 +6975,8 @@ async function reconcileDriftedTombstones(): Promise<void> {
        AND s.state <> 'deleted'
        AND NOT EXISTS (
              SELECT 1 FROM ${hostCommands} hc
-              WHERE hc.sandbox_id = s.id AND hc.op = 'sandbox.delete'
-                AND hc.status IN ('pending', 'in_progress'))
+              WHERE hc.sandbox_id = s.id
+                AND hc.finished_at IS NULL)
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
     RETURNING s.id, s.host_id
@@ -3786,7 +7016,7 @@ async function reconcileDriftedTombstones(): Promise<void> {
 // PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
 // once exhausted, flip to terminal failed-start so the row stops occupying
 // scheduler capacity and surfaces clearly to the user.
-async function reconcileRestoringFailures(): Promise<void> {
+export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
     WITH latest AS (
@@ -3796,8 +7026,9 @@ async function reconcileRestoringFailures(): Promise<void> {
          AND op = 'sandbox.restore_from_backup'
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
-           s.template_id, s.backup_s3_key, s.metadata, l.error_message
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+           s.template_id, s.backup_s3_key, s.backup_volume_attachment_manifest,
+           s.metadata, l.error_message
       FROM ${sandboxes} s
       JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
@@ -3818,6 +7049,23 @@ async function reconcileRestoringFailures(): Promise<void> {
   const { templates: tpl } = await import('./db/schema');
 
   for (const row of (rows as any[])) {
+    const backupManifest = recoveryVolumeManifest(row.backup_volume_attachment_manifest);
+    if (!backupManifest || backupManifest.some((entry) => entry.type === 'local')) {
+      const reason = !backupManifest
+        ? 'backup volume attachment manifest is corrupt'
+        : 'Local Volume cannot be moved away from its original host during automatic restore retry';
+      await db.transaction(async (tx) => {
+        const ended = await tx.update(sandboxes).set({
+          state: 'failed-start', stoppedAt: new Date(),
+          errorMessage: `restore_from_backup stopped: ${reason}; backup kept for an explicit same-host recovery`,
+        }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'restoring'), eq(sandboxes.hostId, row.host_id)))
+          .returning({ id: sandboxes.id });
+        if (ended.length && row.host_id) {
+          await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+      });
+      continue;
+    }
     const md = (row.metadata ?? {}) as any;
     const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
     if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
@@ -3868,6 +7116,8 @@ async function reconcileRestoringFailures(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
@@ -3882,6 +7132,18 @@ async function reconcileRestoringFailures(): Promise<void> {
     // it; or a pending cmd on a host the row no longer references).
     try {
       await db.transaction(async (tx) => {
+        await lockJuicefsAttachmentOrgsForSandbox(tx, row.id);
+        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
+          .from(sandboxes).where(eq(sandboxes.id, row.id)).for('update');
+        if (!locked || locked.state !== 'restoring' || locked.hostId !== prevHostId) {
+          throw new Error('sandbox restore generation changed before retry admission');
+        }
+        const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, row.id, sched.hostId);
+        await moveJuicefsVolumeAttachmentsToHost(tx, row.id, sched.hostId);
+        const liveManifest = recoveryVolumeManifest(await sharedVolumeAttachmentManifest(tx, row.id));
+        if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+          throw new Error('current Shared Volume attachment set differs from the backup manifest');
+        }
         if (prevHostId) {
           await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
@@ -3900,6 +7162,9 @@ async function reconcileRestoringFailures(): Promise<void> {
             sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
             cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
+            volumeAttachmentManifest: backupManifest,
+            volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
           },
         }, tx);
       });
@@ -3907,6 +7172,7 @@ async function reconcileRestoringFailures(): Promise<void> {
       // enqueueHostCommand stays silent (the row is invisible until COMMIT). Signal here.
       wakeHost(sched.hostId);
     } catch (e: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
     }
@@ -3954,7 +7220,7 @@ async function reconcileRestoringFailures(): Promise<void> {
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
 const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
-async function reconcileFailedColdBoots(): Promise<void> {
+export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
   // Only rows whose LATEST creating cmd was a plain cold-boot create (not
@@ -3969,7 +7235,7 @@ async function reconcileFailedColdBoots(): Promise<void> {
          AND op IN ('sandbox.create','sandbox.restore_clone')
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
            s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            l.op AS cmd_op, l.error_message AS cmd_error
@@ -4029,6 +7295,8 @@ async function reconcileFailedColdBoots(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
@@ -4751,8 +8019,9 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
-           s.region, s.backup_s3_key, s.last_backup_at, s.backup_interval_min
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
+           s.region, s.backup_s3_key, s.backup_volume_attachment_manifest,
+           s.last_backup_at, s.backup_interval_min
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4772,6 +8041,17 @@ export async function restoreLostStopSnap(): Promise<void> {
 
   for (const row of (rows as any[])) {
     const sbxId = row.id as string;
+    const backupManifest = recoveryVolumeManifest(row.backup_volume_attachment_manifest);
+    if (!backupManifest) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: corrupt volume attachment manifest — refusing automatic restore`);
+      continue;
+    }
+    if (backupManifest.some((entry) => entry.type === 'local')) {
+      await db.update(sandboxes).set({
+        errorMessage: 'stop snapshot was lost; automatic backup restore was not attempted because a Local Volume is host-pinned. Use explicit same-host recovery.',
+      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start')));
+      continue;
+    }
     const intervalMin = Number(row.backup_interval_min ?? 0);
     const lastBackup = row.last_backup_at ? new Date(row.last_backup_at).getTime() : 0;
     const ageMs = Date.now() - lastBackup;
@@ -4797,6 +8077,8 @@ export async function restoreLostStopSnap(): Promise<void> {
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
     });
@@ -4809,31 +8091,388 @@ export async function restoreLostStopSnap(): Promise<void> {
       console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
-    // Guarded on state so a concurrent user action (a delete, or a manual
-    // restore that already ran) is never overwritten by this sweep.
-    const upd = await db.execute(sql`
-      UPDATE ${sandboxes}
-         SET state = 'restoring', error_message = NULL,
-             prev_host_id = host_id, host_id = ${sched.hostId},
-             vsock_cid = ${sched.vsockCid}, internal_ip = NULL
-       WHERE id = ${sbxId} AND state = 'failed-start' AND deleted_at IS NULL
-      RETURNING id
-    `);
-    if (!(upd as any[]).length) continue;
-
-    await enqueueHostCommand({
-      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
-      payload: {
-        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-        kernelPath: (tplRow as any).kernelPath,
-      },
-    });
+    let claimed = false;
+    try {
+      await db.transaction(async (tx) => {
+        await lockJuicefsAttachmentOrgsForSandbox(tx, sbxId);
+        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
+          .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
+        if (!locked || locked.state !== 'failed-start') return;
+        const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+        await moveJuicefsVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+        const liveManifest = recoveryVolumeManifest(await sharedVolumeAttachmentManifest(tx, sbxId));
+        if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+          throw new Error('current Shared Volume attachment set differs from the backup manifest');
+        }
+        if (locked.hostId) {
+          await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+        await tx.update(sandboxes).set({
+          state: 'restoring', errorMessage: null, prevHostId: locked.hostId,
+          hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null,
+        }).where(eq(sandboxes.id, sbxId));
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+          payload: {
+            sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            kernelPath: (tplRow as any).kernelPath,
+            volumeAttachmentManifest: backupManifest,
+            volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
+          },
+        }, tx);
+        claimed = true;
+      });
+    } catch (error: any) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
+      continue;
+    }
+    if (!claimed) {
+      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      continue;
+    }
+    wakeHost(sched.hostId);
     recordHostEvent({
       hostId: sched.hostId, sandboxId: sbxId, kind: 'restore_retry', severity: 'warn',
       message: `stop snapshot was lost; restored from a ${Math.floor(ageMs / 60_000)}-min-old backup`,
       context: { previousHost: row.host_id, backupAgeMin: Math.floor(ageMs / 60_000) },
     });
     console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old)`);
+  }
+}
+
+
+// §1.5 Host-loss auto-failover, extracted from cycle() so the settlement it
+// now performs can be driven directly by a test. Behaviour is unchanged: the
+// cycle calls it in the same place, and everything it touches was already
+// module scope.
+export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<void> {
+  // `sandboxId` is optional and defaults to fleet-wide: production (cycle(), §1.5)
+  // calls it with no argument and behaves exactly as before. It exists for the
+  // same reason selectStuckTransitionRows() takes one — every branch below
+  // settles an interval, i.e. WRITES BILLING ROWS, so an integration test that
+  // drives this pass unscoped bills every lost-host sandbox in the database,
+  // including other tenants'. The region predicate is not a scope: it is
+  // satisfied by any row in the CP's own region, which is where a shared dev
+  // database's foreign fixtures live too.
+  const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
+  // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
+  // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
+  // be recovered locally. Two paths:
+  //   (a) backup_s3_key NOT NULL → schedule onto a fresh host, queue
+  //       sandbox.restore_from_backup, flip state='restoring'. The user
+  //       sees a brief blip but their data survives (up to the last
+  //       sandbox.backup which is up to backup_interval_min stale).
+  //   (b) no backup → flip to failed-start with a clear error message so
+  //       the user/SDK can react. Release capacity. Detach volumes (the
+  //       volume-stranded sweep further down handles the volume side).
+  // Pool VMs are skipped — losing a warm-pool VM is fine, the pool refills.
+  // HOST_LOST_GRACE_MS (10 min, module-level const above) is intentionally
+  // longer than the 5 min "mark host lost" threshold so a brief network blip
+  // doesn't trigger a destructive failover.
+  // Refuse to restore from a backup older than this multiplier × the
+  // sandbox's configured backup_interval_min. A stale backup means the
+  // user's last N minutes of state are lost, AND the restore quietly
+  // succeeds — that's silent data corruption. Default 1.5 = restore is
+  // OK up to half-an-interval past schedule (covers normal queue latency
+  // and one missed cycle); past that we flip to failed-start with a clear
+  // message so the user/SDK can react.
+  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
+  const lostSbx = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+           -- created_by: billing attribution for the residual flush each branch
+           -- below now performs. Without it the per-user accumulators would be
+           -- blank for every host-loss settlement.
+           s.gpus, s.region, s.org_id, s.created_by, s.backup_s3_key, s.vsock_cid,
+           s.last_backup_at, s.backup_interval_min, s.backup_volume_attachment_manifest,
+           -- Which backend to re-place onto. schedule() gates the host on it.
+           s.runtime
+      FROM ${sandboxes} s
+      JOIN hosts h ON h.id = s.host_id
+     WHERE s.state IN ('running', 'starting', 'resuming')
+       AND s.deleted_at IS NULL
+       AND s.org_id <> ${BUILDER_ORG_ID}
+       AND h.state = 'lost'
+       AND ${regionScope(sql`h.region`)}
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+       ${onlySandbox}
+     LIMIT 50
+  `);
+  for (const row of (lostSbx as any[])) {
+    const sbxId = row.id as string;
+    const hasBackup = !!row.backup_s3_key;
+    // THE METER STOPS HERE, ON EVERY BRANCH BELOW.
+    //
+    // A lost host's sandboxes were still in a compute state when this pass found
+    // them, and no branch settled anything. With a backup the row went to
+    // 'restoring' and the residual — the whole silent window plus the 10 min
+    // grace, at RUNNING rates — was then dropped when the restore re-anchored
+    // it. Without one the row went to 'failed-start' with no stopped_at stamped
+    // at all, so a later DELETE computed endAt = new Date(0) and billed nothing
+    // whatsoever, not even the storage that rootfs is still occupying.
+    //
+    // OPEN PRODUCT QUESTION, deliberately not answered here: whether the silent
+    // window (last heartbeat -> detection) is billable at all. This settles at
+    // the DETECTION instant, which is the conservative plumbing choice — it
+    // stops the bleeding and stops a dead box billing indefinitely — but it does
+    // charge for minutes in which the guest may already have been gone. The
+    // alternative anchor is h.last_heartbeat. Changing endAt to the heartbeat
+    // would REDUCE what customers pay; nothing here should ever raise it. Pick
+    // one when product decides, and change only this instant.
+    const lostAt = new Date();
+    const backupManifest = hasBackup
+      ? recoveryVolumeManifest(row.backup_volume_attachment_manifest)
+      : [];
+    // A host heartbeat going silent is not a source power or storage fence. A
+    // partitioned source VM can continue writing a JuiceFS RW export while a
+    // replacement guest starts elsewhere.  Until a provider/power fence is
+    // persisted, automatic host-loss recovery deliberately leaves such
+    // sandboxes stopped and operator-visible rather than risking split-brain.
+    const heartbeatOnlyJuicefsRw = !!backupManifest
+      && backupManifest.some((entry) => entry.driver === 'juicefs' && entry.mode === 'rw');
+    if (hasBackup && (!backupManifest || backupManifest.some((entry) => entry.type === 'local') || heartbeatOnlyJuicefsRw)) {
+      const reason = !backupManifest
+        ? 'backup volume attachment manifest is missing or corrupt'
+        : heartbeatOnlyJuicefsRw
+          ? 'a live JuiceFS RW attachment has no source power/storage fence; automatic host-loss recovery is unsafe'
+          : 'a Local Volume is host-pinned and cannot be moved to a replacement host';
+      const upd = await db.execute(sql`
+        WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
+        UPDATE ${sandboxes}
+           SET state = 'failed-start', stopped_at = NOW(),
+               error_message = ${`automatic host-loss restore refused: ${reason}; original host disk and backup kept for explicit recovery`}
+         WHERE id = ${sbxId}
+           AND host_id = ${row.host_id}
+           AND state IN ('running', 'starting', 'resuming')
+           AND deleted_at IS NULL
+         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
+      `);
+      const refused = (upd as any[])[0];
+      if (refused) {
+        await settleTransition({
+          id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(refused.stopped_at),
+          computeUntil: isComputeState(refused.prev_state),
+          label: 'host-loss (restore refused)',
+        });
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: ${reason} — refusing automatic re-placement`);
+      }
+      continue;
+    }
+    // Staleness gate: only fires when the sandbox is configured for periodic
+    // backups (backup_interval_min > 0). One-shot backups (interval = 0, set
+    // explicitly by the user) don't have a "staleness" concept — they were
+    // taken once on purpose. last_backup_at is only written when the host-
+    // agent reports the backup completed (hosts.ts:767), so it's a true
+    // "last-good" timestamp rather than "last attempted".
+    if (hasBackup && row.backup_interval_min && row.backup_interval_min > 0) {
+      const intervalMs = (row.backup_interval_min as number) * 60_000;
+      const lastBackup = row.last_backup_at ? new Date(row.last_backup_at as any).getTime() : 0;
+      const ageMs = Date.now() - lastBackup;
+      if (lastBackup === 0 || ageMs > intervalMs * BACKUP_STALE_MULTIPLIER) {
+        // Re-check last_backup_at INSIDE the UPDATE so a concurrent
+        // sandbox.backup completion (which writes last_backup_at = NOW())
+        // can't be clobbered by this stale read. If a backup landed between
+        // our SELECT and this UPDATE, the AND last_backup_at filter fails
+        // and the row is left alone — the next cycle will see fresh data
+        // and take the regular failover path.
+        //
+        // NO deleted_at — the same correction #606 made to the sibling branch
+        // below, which this one was missed by. "The backup is stale" is a fact
+        // about S3, not about the host: the rootfs is sitting on the unreachable
+        // machine, intact, and a stale backup is strictly MORE data than none.
+        // Tombstoning it deleted both copies the moment the host came back.
+        const upd = await db.execute(sql`
+          WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
+          UPDATE ${sandboxes}
+             SET state = 'failed-start',
+                 error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
+                 stopped_at = NOW()
+           WHERE id = ${sbxId}
+             AND state IN ('running', 'starting', 'resuming')
+             AND deleted_at IS NULL
+             AND (
+               last_backup_at IS NULL
+               OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
+             )
+           RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
+        `);
+        const stale = (upd as any[])[0];
+        if (!stale) continue; // concurrent backup landed; let next cycle decide
+        await settleTransition({
+          id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(stale.stopped_at),
+          computeUntil: isComputeState(stale.prev_state),
+          label: 'host-loss (stale backup)',
+        });
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        const { recordHostEvent } = await import('./hostEvents');
+        recordHostEvent({
+          hostId: row.host_id,
+          sandboxId: sbxId,
+          kind: 'restore_stale_backup',
+          severity: 'error',
+          message: `refused failover: backup ${lastBackup ? Math.floor(ageMs / 60_000) + ' min stale' : 'never completed'}`,
+          context: { ageMs, intervalMin: row.backup_interval_min, lastBackupAt: row.last_backup_at },
+        });
+        console.log(`[reconciler] auto-failover ${sbxId}: backup too stale (${Math.floor(ageMs / 60_000)} min, interval ${row.backup_interval_min} min) — flipped to failed-start`);
+        continue;
+      }
+    }
+    if (hasBackup) {
+      // Try to schedule onto a fresh host (NOT the lost one). Skip if no
+      // capacity — we'll try again next cycle.
+      const { schedule } = await import('./scheduler');
+      const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+      const sched = await schedule({
+        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        // Re-place onto a host that can RUN this backend, not merely fit it.
+        runtime: row.runtime,
+        // Keep the box IN its region — failover never crosses regions (S3 CAS +
+        // host-local volumes are region-local, so a cross-region restore 404s).
+        region: normalizeToPublicRegion(row.region) ?? undefined,
+        minSecretPolicyV,
+      });
+      if (!sched) {
+        console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
+        continue;
+      }
+      const { templates: tpl } = await import('./db/schema');
+      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+      if (!tplRow) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
+        continue;
+      }
+      // Retarget the sandbox, its stable Shared attachment identities, and the
+      // restore command as one commit. A host-loss recovery cannot otherwise
+      // restore a guest on the target while attachment rows still point at the
+      // lost host (or duplicate them after the completion arrives).
+      let claimed = false;
+      try {
+        claimed = await db.transaction(async (tx) => {
+          await lockJuicefsAttachmentOrgsForSandbox(tx, sbxId);
+          const [locked] = await tx.select({
+            hostId: sandboxes.hostId,
+            state: sandboxes.state,
+            deletedAt: sandboxes.deletedAt,
+            backupVolumeAttachmentManifest: sandboxes.backupVolumeAttachmentManifest,
+          })
+            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
+          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
+          const lockedManifest = recoveryVolumeManifest(locked.backupVolumeAttachmentManifest);
+          if (!lockedManifest || !backupManifest || !recoveryManifestsEqual(lockedManifest, backupManifest)) {
+            throw new Error('backup volume attachment manifest changed before host-loss restore admission');
+          }
+          const supersededAttachmentIds = await moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+          await moveJuicefsVolumeAttachmentsToHost(tx, sbxId, sched.hostId);
+          const volumeAttachmentManifest = await sharedVolumeAttachmentManifest(tx, sbxId);
+          const liveManifest = recoveryVolumeManifest(volumeAttachmentManifest);
+          if (!liveManifest || !recoveryManifestsEqual(liveManifest, backupManifest)) {
+            throw new Error('current Shared Volume attachment set differs from the backup manifest');
+          }
+          await tx.update(sandboxes).set({
+            prevHostId: row.host_id,
+            hostId: sched.hostId,
+            vsockCid: sched.vsockCid,
+            internalIp: null,
+            state: 'restoring',
+            errorMessage: null,
+          }).where(eq(sandboxes.id, sbxId));
+          // Settle in THIS transaction, so the retarget and the bill for what
+          // ran before it commit together. `locked.state` was read FOR UPDATE
+          // and verified in running/starting/resuming, so it is the exact
+          // pre-transition state — the one fact a later re-read can no longer
+          // recover, since 'restoring' is not a compute state and the restore
+          // re-anchors started_at when the guest comes up on the new host.
+          await settleTransition({
+            id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+            cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+            endAt: lostAt, computeUntil: isComputeState(locked.state),
+            label: 'host-loss (failover)', tx,
+          });
+          await enqueueHostCommand({
+            hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+            payload: {
+              sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+              cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+              kernelPath: (tplRow as any).kernelPath,
+              volumeAttachmentManifest,
+              volumeAttachmentsPreAdmitted: true,
+              supersededAttachmentIds,
+            },
+          }, tx);
+          return true;
+        });
+      } catch (error: any) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.warn(`[reconciler] auto-failover ${sbxId}: attachment admission failed — ${error?.message ?? error}`);
+        continue;
+      }
+      if (!claimed) {
+        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        continue;
+      }
+      // The previous host is past its loss grace, so release only after the
+      // target claim committed. The target reservation belongs to the restore.
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      wakeHost(sched.hostId);
+      console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
+    } else {
+      // NO deletedAt. Marking it failed-start releases the capacity, which is
+      // the point; TOMBSTONING it schedules the destruction of data that is very
+      // probably still fine.
+      //
+      // "Unreachable for 10 minutes" is not "gone". A rack switch, a wedged
+      // host-agent (the D-state pileup class), or a partition all produce it
+      // while the machine and its Cloud Hypervisor processes keep running the
+      // customer's VM with the disk intact. deletedAt is what makes a row
+      // eligible for sandbox.delete AND puts it in reapDisk once it is 30 min
+      // old — so the moment the host came back, the one surviving copy of that
+      // customer's work was removed.
+      //
+      // And nothing walked it back: restorePhantomReaped() only matches
+      // 'reaped: VM not in host ownedSandboxes%', which this path never writes.
+      // A tombstone here was terminal.
+      //
+      // Leaving the row un-tombstoned costs an orphan jaildir IF the host is
+      // truly dead — and if it is truly dead, that disk is gone with it anyway.
+      // The asymmetry is the whole argument: unnecessary disk on a corpse, or a
+      // live customer's only copy.
+      // stopped_at IS stamped, unlike before. Both sibling branches above always
+      // did; this one did not, and the omission was load-bearing in the wrong
+      // direction: DELETE derives its terminal endAt from stopped_at, so a box
+      // that came through here and was later deleted settled at new Date(0) and
+      // was billed NOTHING — not the compute it had run, not the storage its
+      // rootfs still occupied. It only ever moves the retention clock
+      // (COALESCE(deleted_at, stopped_at, created_at)) FORWARD, so nothing is
+      // aged out sooner by it.
+      const lost = (await db.execute(sql`
+        WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
+        UPDATE ${sandboxes}
+           SET state = 'failed-start',
+               stopped_at = NOW(),
+               error_message = ${'host hardware unreachable > 10 min; no backup configured to restore '
+                 + '(disk left INTACT on that host — recoverable if it returns)'}
+         WHERE id = ${sbxId}
+        RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
+      `) as any[])[0];
+      if (lost) {
+        await settleTransition({
+          id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(lost.stopped_at),
+          computeUntil: isComputeState(lost.prev_state),
+          label: 'host-loss (no backup)',
+        });
+      }
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
+    }
   }
 }

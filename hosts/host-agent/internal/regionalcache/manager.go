@@ -2,6 +2,7 @@ package regionalcache
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -26,14 +27,69 @@ type Manager struct {
 	dynamic         *Client
 	dynamicExpires  time.Time
 	dynamicTopology string
+	dynamicVetoed   bool
 	static          *Client
 	staticOnly      bool
 	closed          bool
 	verifier        func(string, []byte) ([]byte, error)
 	retired         Metrics
+
+	// Producer-path deadness detector. On 2026-08-21 one prod host missed its
+	// private-network VLAN entirely: every producer fill failed instantly, the
+	// L2 cache silently served that host's chunks to nobody, and the only
+	// evidence was a counter in a per-upload log line nobody reads. A path
+	// that is 100% dead while a grant is active is an operator error (a
+	// missing route, a broken pin, a dead node), not background noise — it
+	// alerts ONCE per continuous breakage and re-arms on the first success.
+	// alertFn is captureErr in the host-agent; nil in tests and library use.
+	alertFn             func(error)
+	consecFillErrs      int64
+	producerPathAlerted bool
 }
 
+// producerDeadAfter is how many CONSECUTIVE failed producer fills declare the
+// path dead. One big memory manifest is ~2000 fills, so a fully-broken path
+// crosses this inside its first upload; a healthy path with a few-percent
+// error rate has a success long before 512 and keeps resetting.
+const producerDeadAfter = 512
+
 func NewManager(static *Client) *Manager { return &Manager{static: static} }
+
+// SetAlertFunc installs the callback the producer-deadness detector fires
+// through. Call once at wiring time, before the manager serves traffic.
+func (m *Manager) SetAlertFunc(fn func(error)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.alertFn = fn
+	m.mu.Unlock()
+}
+
+// noteProducerOutcome feeds the deadness detector. Counting lives here — above
+// the per-endpoint circuits — because suppressed fills (circuit already open)
+// are exactly what a dead path produces after its first window, and they must
+// keep counting toward deadness rather than reset or stall it.
+func (m *Manager) noteProducerOutcome(err error) {
+	var fire func(error)
+	m.mu.Lock()
+	if err == nil {
+		m.consecFillErrs = 0
+		m.producerPathAlerted = false
+	} else {
+		m.consecFillErrs++
+		if m.consecFillErrs >= producerDeadAfter && !m.producerPathAlerted && m.alertFn != nil {
+			m.producerPathAlerted = true
+			fire = m.alertFn
+		}
+	}
+	m.mu.Unlock()
+	if fire != nil {
+		// Fixed text on purpose: the alert text is the Better Stack
+		// fingerprint, so counts and endpoints ride in tags, never here.
+		fire(errors.New("regional cache producer path dead: every fill is failing while a grant is active — this host's chunks are not reaching the L2 cache (check the private-network route to the cache node, then the SPKI pin)"))
+	}
+}
 
 // NewStaticManager creates the explicitly opted-in legacy mode. It can never
 // adopt a CP-issued signed topology, which prevents static fleet credentials
@@ -42,12 +98,52 @@ func NewStaticManager(static *Client) *Manager {
 	return &Manager{static: static, staticOnly: true}
 }
 
+// VetoDynamic permanently blocks this Manager from ever adopting a
+// heartbeat-discovered topology, even one the control plane approves. It
+// exists for exactly one caller: an explicit local
+// PT_REGIONAL_CACHE_ENABLED=0/false. L2 enablement is now a control-plane
+// decision delivered every heartbeat instead of a boot-time env gate, but
+// the operator standing at the box still gets the last word — same as any
+// other local override of a control-plane instruction.
+func (m *Manager) VetoDynamic() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.dynamicVetoed = true
+	m.mu.Unlock()
+}
+
+// HasStaticCredentials reports whether this Manager was built from the
+// legacy static endpoint/token env configuration. It exists so callers can
+// tell "an operator explicitly wired up static credentials" (where a broken
+// TLS/CA file is that operator's own mistake and worth failing loud over)
+// apart from "the default always-on Manager, which was never asked to talk
+// to anything" (where the same broken leftover file must not brick boot).
+func (m *Manager) HasStaticCredentials() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.static != nil
+}
+
 func (m *Manager) Update(cfg DynamicConfig) error {
 	m.mu.RLock()
 	closed := m.closed
+	vetoed := m.dynamicVetoed
 	m.mu.RUnlock()
 	if closed {
 		return ErrDisabled
+	}
+	if vetoed {
+		// PT_REGIONAL_CACHE_ENABLED=0 is a standing local veto (see
+		// VetoDynamic); the control plane can propose all it wants, the box
+		// still gets the last word. Silently discarding rather than erroring
+		// keeps this quiet on every single 5s heartbeat instead of logging
+		// the same rejection forever.
+		return nil
 	}
 	if m.staticOnly {
 		return errors.New("regional cache: legacy static mode cannot accept signed discovery")
@@ -59,9 +155,19 @@ func (m *Manager) Update(cfg DynamicConfig) error {
 	if cfg.HostID == "" || !cfg.GrantExpiresAt.After(time.Now().Add(2*time.Second)) {
 		return errors.New("regional cache: dynamic grant is missing or too close to expiry")
 	}
+	// Trust material is part of topology, not a side channel refreshed for
+	// free alongside the bearer. Before this, the fingerprint was URL+weight
+	// only, so a changed pin set on an otherwise-unchanged endpoint list hit
+	// the "same topology" branch below and kept the OLD Client — meaning the
+	// OLD pinned Transport, meaning a rotated/compromised key would still be
+	// the one this host trusted until something else forced a rebuild.
 	topology := ""
 	for _, ep := range cfg.Endpoints {
-		topology += ep.URL + "\x00" + fmt.Sprintf("%g", ep.Weight) + "\x00"
+		topology += ep.URL + "\x00" + fmt.Sprintf("%g", ep.Weight)
+		for _, pin := range ep.Pins {
+			topology += "\x00" + hex.EncodeToString(pin[:])
+		}
+		topology += "\x1e" // endpoint separator, distinct from the pin/field one
 	}
 	// Grants rotate much more frequently than topology. Refresh the token and
 	// expiry in place so endpoint breaker state, counters, and fill workers
@@ -163,9 +269,13 @@ func (m *Manager) PutProducer(ctx context.Context, sha string, blob []byte) erro
 	c := m.selected()
 	m.mu.RUnlock()
 	if c == nil {
+		// No active grant: the CP turned L2 off for this host. Not a path
+		// failure, so it must not count toward deadness.
 		return ErrDisabled
 	}
-	return c.PutProducer(ctx, sha, blob)
+	err := c.PutProducer(ctx, sha, blob)
+	m.noteProducerOutcome(err)
+	return err
 }
 func (m *Manager) Snapshot() Metrics {
 	if m == nil {
@@ -209,7 +319,8 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsQueued: a.FillsQueued + b.FillsQueued, FillsCoalesced: a.FillsCoalesced + b.FillsCoalesced,
 		FillsStored:  a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
-		Corruptions: a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
+		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
+		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
 	}
 }
 func (m *Manager) Close() {

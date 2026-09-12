@@ -755,6 +755,10 @@ func TestStoreEvictsWhenExternalFilesystemPressureLeavesTooLittleTemporarySpace(
 		Root: t.TempDir(), CapacityBytes: 200, MaxObjectBytes: 40,
 		HighWatermark: .8, LowWatermark: .5,
 		DiskAvailableBytes: func(string) (int64, error) { return available.Load(), nil },
+		// The free-space floor is a fraction of the filesystem SIZE, so a test
+		// that fixes available bytes has to fix the size beside it: 2% of 1000
+		// is 20 bytes of headroom this store will not take.
+		DiskTotalBytes: func(string) (int64, error) { return 1_000, nil },
 	}, rawVerifier)
 	if err != nil {
 		t.Fatal(err)
@@ -787,6 +791,7 @@ func TestStoreDiskPressureFailureReleasesEveryReservation(t *testing.T) {
 		Root: t.TempDir(), CapacityBytes: 100, MaxObjectBytes: 40,
 		HighWatermark: .8, LowWatermark: .5,
 		DiskAvailableBytes: func(string) (int64, error) { return 0, nil },
+		DiskTotalBytes:     func(string) (int64, error) { return 1_000, nil },
 	}, rawVerifier)
 	if err != nil {
 		t.Fatal(err)
@@ -906,4 +911,162 @@ func mustStat(t *testing.T, path string) os.FileInfo {
 		t.Fatal(err)
 	}
 	return info
+}
+
+// A raise is pure headroom: the watermarks move, the heap does not. Anything
+// that evicted here would mean a capacity increase costs the node a
+// multi-hundred-gigabyte refill over the network to learn it has more room.
+func TestSetCapacityRaiseRecomputesWatermarksWithoutEviction(t *testing.T) {
+	s := newTestStore(t, 1000, 500, nil)
+	resident := bytes.Repeat([]byte("a"), 300)
+	if _, _, err := s.Put(context.Background(), storeTestSHA(resident), bytes.NewReader(resident)); err != nil {
+		t.Fatal(err)
+	}
+
+	// One publication parked mid-rename holds a real byte reservation, which
+	// is the only way a purely logical over-commit is reachable: eviction can
+	// always free indexed bytes, but it can never free bytes reserved by an
+	// in-flight PUT.
+	blocked := bytes.Repeat([]byte("b"), 450)
+	blockedSHA := storeTestSHA(blocked)
+	renameEntered := make(chan struct{})
+	releaseRename := make(chan struct{})
+	var once sync.Once
+	realRename := s.rename
+	s.rename = func(from, to string) error {
+		if filepath.Base(to) == blockedSHA {
+			once.Do(func() { close(renameEntered) })
+			<-releaseRename
+		}
+		return realRename(from, to)
+	}
+	blockedDone := make(chan error, 1)
+	go func() {
+		_, _, err := s.Put(context.Background(), blockedSHA, bytes.NewReader(blocked))
+		blockedDone <- err
+	}()
+	<-renameEntered
+
+	incoming := bytes.Repeat([]byte("c"), 400)
+	incomingSHA := storeTestSHA(incoming)
+	if _, _, err := s.Put(context.Background(), incomingSHA, bytes.NewReader(incoming)); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("Put beyond the 800-byte high watermark = %v, want capacity", err)
+	}
+	if stats := s.Stats(); stats.Evictions != 0 || stats.Entries != 1 || stats.UsedBytes != 300 {
+		t.Fatalf("refused Put disturbed the index: %+v", stats)
+	}
+
+	if err := s.SetCapacityBytes(4000); err != nil {
+		t.Fatal(err)
+	}
+	stats := s.Stats()
+	if stats.CapacityBytes != 4000 || stats.HighBytes != 3200 || stats.LowBytes != 2000 {
+		t.Fatalf("watermarks after raise = %+v", stats)
+	}
+	if stats.Evictions != 0 || stats.Entries != 1 || stats.UsedBytes != 300 {
+		t.Fatalf("raise evicted or reindexed: %+v", stats)
+	}
+
+	// The LRU picks the new watermark up on the very next reservation: no
+	// restart, no re-scan, no re-registration.
+	if created, _, err := s.Put(context.Background(), incomingSHA, bytes.NewReader(incoming)); err != nil || !created {
+		t.Fatalf("Put after raise = created=%v err=%v", created, err)
+	}
+	close(releaseRename)
+	if err := <-blockedDone; err != nil {
+		t.Fatalf("parked publication = %v", err)
+	}
+	if stats := s.Stats(); stats.Evictions != 0 || stats.Entries != 3 || stats.UsedBytes != 1150 {
+		t.Fatalf("stats after raise = %+v, want 3 entries / 1150 bytes / 0 evictions", stats)
+	}
+}
+
+func TestSetCapacityRejectsInvalid(t *testing.T) {
+	s := newTestStore(t, 1000, 500, nil)
+	if err := s.SetCapacityBytes(0); err == nil {
+		t.Fatal("zero capacity accepted")
+	}
+	if err := s.SetCapacityBytes(-1); err == nil {
+		t.Fatal("negative capacity accepted")
+	}
+	if err := s.SetCapacityBytes(MaxSupportedCapacityBytes + 1); !errors.Is(err, ErrStartupCapacity) {
+		t.Fatalf("capacity above the node limit = %v, want startup capacity", err)
+	}
+	// 600 * 0.8 = 480, which cannot hold one 500-byte object: the same
+	// invariant NewStore refuses to start with.
+	if err := s.SetCapacityBytes(600); err == nil || !strings.Contains(err.Error(), "high watermark") {
+		t.Fatalf("high watermark below one maximum object = %v", err)
+	}
+	if stats := s.Stats(); stats.CapacityBytes != 1000 || stats.HighBytes != 800 || stats.LowBytes != 500 {
+		t.Fatalf("rejected change mutated the store: %+v", stats)
+	}
+}
+
+// The last line of defence, and the only one that does not depend on any claim
+// about the filesystem being correct. Three designs tried to prove a cache was
+// pointed at storage it owned; this one assumes the proof failed and keeps the
+// damage to a degraded cache instead of a full filesystem.
+func TestStoreLeavesAFreeSpaceFloorOnEveryFilesystem(t *testing.T) {
+	// 2% of a 100 GiB filesystem is 2 GiB — below the 8 GiB absolute floor, so
+	// 8 GiB is what applies.
+	const total = 100 << 30
+	var available atomic.Int64
+	available.Store(9 << 30)
+	s, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 1 << 30, MaxObjectBytes: 1 << 20,
+		HighWatermark: .8, LowWatermark: .5,
+		DiskAvailableBytes: func(string) (int64, error) { return available.Load(), nil },
+		DiskTotalBytes:     func(string) (int64, error) { return total, nil },
+	}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.minFreeBytesLocked(); got != MinFreeAbsoluteBytes {
+		t.Fatalf("min free on a 100 GiB filesystem = %d, want the %d absolute floor", got, MinFreeAbsoluteBytes)
+	}
+
+	// A gigabyte of headroom above the floor: the write is accepted, and the
+	// cache's logical budget is nowhere near full.
+	body := bytes.Repeat([]byte("a"), 1<<20)
+	if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+		t.Fatalf("Put with a gigabyte above the floor = %v", err)
+	}
+
+	// Something else on the filesystem eats into the floor. The cache evicts
+	// its own entries toward it first — that is what it is for — and then
+	// refuses rather than taking the last of the filesystem.
+	available.Store(8 << 30)
+	next := bytes.Repeat([]byte("b"), 1<<20)
+	_, _, err = s.Put(context.Background(), storeTestSHA(next), bytes.NewReader(next))
+	if !errors.Is(err, ErrCapacity) {
+		t.Fatalf("Put at the free-space floor = %v, want capacity", err)
+	}
+	if !strings.Contains(err.Error(), "min_free") {
+		t.Fatalf("the refusal does not name the floor: %v", err)
+	}
+	if stats := s.Stats(); stats.Evictions == 0 {
+		t.Fatalf("the store refused without first evicting its own entries: %+v", stats)
+	}
+	// A refused write leaves nothing reserved behind it.
+	if stats := s.Stats(); stats.ReservedBytes != 0 || stats.PhysicalReservedBytes != 0 || stats.ReservedEntries != 0 {
+		t.Fatalf("reservations after a floor refusal = %+v", stats)
+	}
+
+	// 2% is what applies once the filesystem is big enough for it to be the
+	// larger of the two…
+	s.diskTotal = func(string) (int64, error) { return 1 << 40, nil }
+	if got, want := s.minFreeBytesLocked(), int64(1<<40)/MinFreeFilesystemDivisor; got != want {
+		t.Fatalf("min free on a 1 TiB filesystem = %d, want %d", got, want)
+	}
+	// …and a filesystem too small to spare 8 GiB gets the fraction instead, so
+	// a small store is degraded rather than unusable.
+	s.diskTotal = func(string) (int64, error) { return 4 << 30, nil }
+	if got, want := s.minFreeBytesLocked(), int64(4<<30)/MinFreeFilesystemDivisor; got != want {
+		t.Fatalf("min free on a 4 GiB filesystem = %d, want %d", got, want)
+	}
+	// A filesystem this store cannot measure is not one it should fill.
+	s.diskTotal = func(string) (int64, error) { return 0, errors.New("statfs refused") }
+	if got := s.minFreeBytesLocked(); got != MinFreeAbsoluteBytes {
+		t.Fatalf("min free with an unmeasurable filesystem = %d, want the absolute floor", got)
+	}
 }

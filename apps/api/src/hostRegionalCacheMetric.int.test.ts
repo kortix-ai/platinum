@@ -87,6 +87,17 @@ dbTest('negative, fractional, incomplete, and unsafe counters reject the whole h
   }
 });
 
+dbTest('fillsSuppressed is carried, and stays optional so an un-upgraded host still beats', async () => {
+  const withSuppressed = { ...counters, fillsSuppressed: 41 };
+  expect((await heartbeat(withSuppressed)).status).toBe(200);
+  expect((await metadata()).regionalCache).toEqual(withSuppressed);
+  // The other twelve counters are required. This one cannot be: a host that
+  // predates it would have every heartbeat rejected, and a host whose
+  // heartbeats are rejected is a host on its way to `lost`.
+  expect((await heartbeat(counters)).status).toBe(200);
+  expect((await metadata()).regionalCache).toEqual(counters);
+});
+
 dbTest('unknown sensitive-looking fields are stripped instead of entering metadata', async () => {
   expect((await heartbeat({
     ...counters,

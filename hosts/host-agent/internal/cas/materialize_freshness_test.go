@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -39,14 +40,31 @@ import (
 // The tests drive the real MaterializeFrom against a fake S3 endpoint and
 // assert on the BYTES that end up at rootfsPath, not on which branch ran.
 
-// fakeS3 is a minimal object store: GET and HEAD over an in-memory map, with
-// real ETags. Enough for minio-go to fetch a manifest and its chunks.
+// fakeS3 is a minimal object store: GET, HEAD, PUT and server-side COPY over an
+// in-memory map, with real ETags and per-object mtimes. Enough for minio-go to
+// fetch a manifest and its chunks, and enough to express the CAS-GC race: an
+// object's age is what the control-plane sweep classifies on, so a fake that
+// answers every Last-Modified with time.Now() cannot show a refresh doing
+// anything.
 type fakeS3 struct {
 	bucket string
 	mu     sync.Mutex
 	objs   map[string][]byte
+	// mtimes holds the Last-Modified served for a key. Absent means "now",
+	// which keeps every pre-existing test that never thought about age working
+	// exactly as before.
+	mtimes map[string]time.Time
 	gets   int
 	puts   int
+	copies int
+	// beforeCopy runs inside the copy handler before it looks at the source,
+	// which is the only place a test can inject "the sweep moved this object
+	// between the writer's HEAD and its refresh" — the race itself.
+	beforeCopy func(srcKey string)
+	// copyStatus, when non-zero, is returned for every server-side copy instead
+	// of performing it: the endpoint is answering, just not usefully. A refresh
+	// failing this way must be nothing more than a missed refresh.
+	copyStatus int
 
 	// Concurrency instrumentation for the fetch-budget tests. `delay` holds each
 	// chunk GET open long enough that overlapping requests actually overlap;
@@ -68,6 +86,32 @@ func (f *fakeS3) del(key string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.objs, key)
+	delete(f.mtimes, key)
+}
+
+// setMTime ages an object. Nothing else in the fake writes mtimes for keys the
+// test seeded directly, so this is how a test says "this chunk has been sitting
+// there long enough for the sweep to be interested in it".
+func (f *fakeS3) setMTime(key string, t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mtimes == nil {
+		f.mtimes = map[string]time.Time{}
+	}
+	f.mtimes[key] = t
+}
+
+func (f *fakeS3) mtime(key string) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.mtimeLocked(key)
+}
+
+func (f *fakeS3) mtimeLocked(key string) time.Time {
+	if t, ok := f.mtimes[key]; ok {
+		return t
+	}
+	return time.Now().UTC()
 }
 
 func (f *fakeS3) getCount() int {
@@ -89,19 +133,106 @@ func (f *fakeS3) putCount() int {
 	return f.puts
 }
 
+// copyCount is the number of server-side copies served. Distinct from putCount
+// on purpose: the whole claim of the dedup refresh is that it moves an mtime
+// WITHOUT re-sending a megabyte, so a test that cannot tell a copy from a PUT
+// cannot check the thing that matters.
+func (f *fakeS3) copyCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.copies
+}
+
+func (f *fakeS3) etagOf(key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	body, ok := f.objs[key]
+	if !ok {
+		return ""
+	}
+	sum := md5.Sum(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// serveCopy handles a PUT carrying x-amz-copy-source: a server-side copy.
+//
+// Two properties are modelled because the production code depends on both:
+//
+//  1. The destination's mtime becomes NOW. That is the entire mechanism of the
+//     dedup refresh — bumping LastModified out of the sweep's 48 h cutoff.
+//  2. The ETag is UNCHANGED, because the bytes are. Chunks are single-part 1 MiB
+//     PUTs, so ETag == content MD5, and a metadata-replacing copy re-writes
+//     metadata around identical bytes. The control plane's quarantineChunk
+//     refuses to delete a source whose at-rest ETag differs from the one its own
+//     copy returned, so a refresh that perturbed ETags would break a guard in a
+//     completely different process. The fake computes the ETag from the bytes it
+//     stores, so it cannot fake this agreement — it either holds or it does not.
+//
+// A missing source is a real 404/NoSuchKey, which is how the between-HEAD-and-
+// copy race is expressed.
+func (f *fakeS3) serveCopy(w http.ResponseWriter, dstKey, copySource string) {
+	src := strings.TrimPrefix(copySource, "/")
+	src = strings.TrimPrefix(src, f.bucket+"/")
+	if f.beforeCopy != nil {
+		f.beforeCopy(src)
+	}
+	if f.copyStatus != 0 {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(f.copyStatus)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>We encountered an internal error.</Message><Key>`+src+`</Key></Error>`)
+		return
+	}
+	f.mu.Lock()
+	body, ok := f.objs[src]
+	if ok {
+		f.objs[dstKey] = append([]byte(nil), body...)
+		if f.mtimes == nil {
+			f.mtimes = map[string]time.Time{}
+		}
+		f.mtimes[dstKey] = time.Now().UTC()
+		f.copies++
+	}
+	f.mu.Unlock()
+	if !ok {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>`+src+`</Key></Error>`)
+		return
+	}
+	sum := md5.Sum(body)
+	etag := hex.EncodeToString(sum[:])
+	w.Header().Set("ETag", `"`+etag+`"`)
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><LastModified>`+
+		time.Now().UTC().Format("2006-01-02T15:04:05.000Z")+`</LastModified><ETag>&#34;`+etag+`&#34;</ETag></CopyObjectResult>`)
+}
+
 // chunkPeakConcurrency is the high-water mark of simultaneous chunk GETs.
 func (f *fakeS3) chunkPeakConcurrency() int64 { return atomic.LoadInt64(&f.chunkPeak) }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(r.URL.Path, "/"+f.bucket+"/")
 	if r.Method == http.MethodPut {
+		// A PUT carrying x-amz-copy-source is a server-side copy, not an upload:
+		// no body crosses the wire and no data PUT is counted. Distinguishing
+		// them here is what lets a test assert "one copy, zero PUTs".
+		if src := r.Header.Get("x-amz-copy-source"); src != "" {
+			f.serveCopy(w, key, src)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		body = decodeAwsChunked(r, body)
 		f.mu.Lock()
 		f.objs[key] = append([]byte(nil), body...)
+		if f.mtimes == nil {
+			f.mtimes = map[string]time.Time{}
+		}
+		f.mtimes[key] = time.Now().UTC()
 		f.puts++
 		f.mu.Unlock()
 		sum := md5.Sum(body)
@@ -114,6 +245,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && r.Method == http.MethodGet {
 		f.gets++
 	}
+	mtime := f.mtimeLocked(key)
 	f.mu.Unlock()
 	if r.Method == http.MethodGet && strings.Contains(key, "/"+ChunkKeyPrefix+"/") {
 		n := atomic.AddInt64(&f.chunkInflight, 1)
@@ -139,7 +271,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sum := md5.Sum(body)
 	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+	w.Header().Set("Last-Modified", mtime.Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
@@ -701,4 +833,49 @@ func TestMaterializeRefetchReusesLocalChunkCache(t *testing.T) {
 	if n := r.fake.getCount(); n != 1 {
 		t.Errorf("warm-chunk re-materialize issued %d GETs, want exactly 1 (the manifest)", n)
 	}
+}
+
+// decodeAwsChunked strips the streaming-signature framing minio-go wraps a PUT
+// body in, so this fake stores what S3 would store: the payload.
+//
+// THE FLAKE THIS FIXES. Over plain HTTP with a known content length, minio-go
+// signs the body with `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, which interleaves
+// per-chunk headers of the form "<hex-len>;chunk-signature=<64 hex>\r\n" — 1,526
+// extra bytes on a 1 MiB chunk here. Storing that verbatim meant an object's
+// recorded bytes depended on WHEN it was uploaded, because each signature is
+// derived from the request timestamp and the preceding signature. Two PUTs of
+// byte-identical content therefore compared equal only while both landed inside
+// the same second, and differed across a second boundary — an ETag assertion
+// that passed locally, passed on the PR, and failed on main.
+//
+// Any test that seeds objects directly was unaffected, which is why this sat
+// unnoticed: only a test that PUTs the same content twice through the real
+// uploader and compares the results can see it.
+func decodeAwsChunked(r *http.Request, body []byte) []byte {
+	if !strings.Contains(r.Header.Get("Content-Encoding"), "aws-chunked") &&
+		!strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+		return body
+	}
+	out := make([]byte, 0, len(body))
+	for {
+		nl := bytes.Index(body, []byte("\r\n"))
+		if nl < 0 {
+			break
+		}
+		header := body[:nl]
+		if semi := bytes.IndexByte(header, ';'); semi >= 0 {
+			header = header[:semi]
+		}
+		n, err := strconv.ParseInt(string(header), 16, 64)
+		if err != nil || n < 0 || int64(len(body)) < int64(nl)+2+n {
+			break
+		}
+		if n == 0 { // terminating chunk
+			break
+		}
+		out = append(out, body[nl+2:int64(nl)+2+n]...)
+		body = body[int64(nl)+2+n:]
+		body = bytes.TrimPrefix(body, []byte("\r\n"))
+	}
+	return out
 }

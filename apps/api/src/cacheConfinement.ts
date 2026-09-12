@@ -5,6 +5,15 @@
 const ALLOWED = [
   { method: 'POST', segments: ['internal', 'cache-nodes', 'register'] },
   { method: 'POST', segments: ['internal', 'cache-nodes', ':nodeId', 'heartbeat'] },
+  // Managed onboarding: the same one-time ctok used for /register may also
+  // report inventory, poll for its plan, post install-progress stage ticks,
+  // and fetch the agent binary — all BEFORE /register is ever called. Every
+  // new route here has to be added or it 403s silently, which is exactly how
+  // PR #581 shipped dead.
+  { method: 'POST', segments: ['internal', 'cache-nodes', 'enrollment', 'inventory'] },
+  { method: 'GET', segments: ['internal', 'cache-nodes', 'enrollment', 'plan'] },
+  { method: 'POST', segments: ['internal', 'cache-nodes', 'enrollment', 'stage'] },
+  { method: 'GET', segments: ['internal', 'cache-nodes', 'enrollment', 'agent-binary'] },
 ] as const;
 
 function suspicious(path: string): boolean {

@@ -96,10 +96,11 @@ test('#2 reconciler converges both drift signatures', () => {
   // is state<>'deleted', not a fixed live-state list.
   expect(/SET state = 'deleted'[\s\S]*deleted_at IS NOT NULL[\s\S]*state <> 'deleted'/.test(seg),
     "converges deleted_at + any non-'deleted' state → deleted").toBe(true);
-  // Must not race a legitimate in-flight DELETE: skip only when a pending/
-  // in_progress sandbox.delete exists (not any op).
-  expect(/NOT EXISTS[\s\S]*op = 'sandbox\.delete'[\s\S]*status IN \('pending', 'in_progress'\)/.test(seg),
-    'race-guard keys on a pending/in_progress sandbox.delete only').toBe(true);
+  // Any unfinished same-sandbox command still owns on-disk state. Publishing a
+  // second delete beside a live backup/create only recreates the destructive
+  // race; the command visibility timeout bounds a genuinely stuck command.
+  expect(/NOT EXISTS[\s\S]*hc\.sandbox_id = s\.id[\s\S]*hc\.finished_at IS NULL/.test(seg),
+    'race-guard waits for every unfinished same-sandbox command').toBe(true);
   expect(seg.includes("op: 'sandbox.delete'"), 're-enqueues host delete to purge on-disk homes').toBe(true);
   // archive_s3_key set + failed-start → archived.
   expect(/archive_s3_key IS NOT NULL[\s\S]*state = 'failed-start'[\s\S]*SET state = 'archived'/.test(seg)
@@ -138,8 +139,13 @@ test('#4 auto-stop / auto-archive / auto-delete all filter deleted_at IS NULL', 
   expect(archSeg.includes('deleted_at IS NULL'), 'auto-archive must filter deleted_at IS NULL').toBe(true);
   expect(archSeg.includes("state = 'stopped'"), 'this is the auto-archive query').toBe(true);
 
-  const del = RECON.indexOf("SET deleted_at = NOW(), state = 'deleted'\n     WHERE state = 'archived'");
+  // auto-delete: same treatment, for the same reason auto-archive above got it.
+  // This sweep is now per-host bounded too, so its eligibility predicates moved
+  // into a CTE and the SET no longer sits adjacent to the WHERE. Key on
+  // `auto_delete_days > 0` — the predicate that uniquely marks the query.
+  const del = RECON.indexOf('auto_delete_days > 0');
   expect(del, 'auto-delete UPDATE must exist').toBeGreaterThan(-1);
-  const delSeg = RECON.slice(del, del + 600);
+  const delSeg = RECON.slice(del - 400, del + 600);
   expect(delSeg.includes('deleted_at IS NULL'), 'auto-delete must filter deleted_at IS NULL (no double-stamp)').toBe(true);
+  expect(delSeg.includes("state = 'archived'"), 'this is the auto-delete query').toBe(true);
 });

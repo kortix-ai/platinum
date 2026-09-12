@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewHostClientFromEnvDisabledIgnoresOtherSettings(t *testing.T) {
@@ -231,6 +232,142 @@ func TestNewHostClientFromEnvCustomCA(t *testing.T) {
 	}
 	if err := c.http.CheckRedirect(&http.Request{}, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatalf("redirect error = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+func TestParseDynamicEndpointsRequiresPinForNetworkEndpoint(t *testing.T) {
+	validPin := strings.Repeat("ab", 32)
+	otherPin := strings.Repeat("cd", 32)
+	tests := []struct {
+		name    string
+		entry   DynamicWireEndpoint
+		wantErr string
+	}{
+		{
+			name:    "https with no pin at all",
+			entry:   DynamicWireEndpoint{URL: "https://cache.internal:8082", Weight: 1},
+			wantErr: "spki pin is required",
+		},
+		{
+			name:    "https with an explicitly empty pin list",
+			entry:   DynamicWireEndpoint{URL: "https://cache.internal:8082", Weight: 1, Pins: []string{}},
+			wantErr: "spki pin is required",
+		},
+		{
+			name:    "https with a malformed pin",
+			entry:   DynamicWireEndpoint{URL: "https://cache.internal:8082", Weight: 1, Pins: []string{"not-hex"}},
+			wantErr: "pin 1",
+		},
+		{
+			name:    "https with a wrong-length pin",
+			entry:   DynamicWireEndpoint{URL: "https://cache.internal:8082", Weight: 1, Pins: []string{validPin[:32]}},
+			wantErr: "pin 1",
+		},
+		{
+			name:    "https with a duplicate pin in the set",
+			entry:   DynamicWireEndpoint{URL: "https://cache.internal:8082", Weight: 1, Pins: []string{validPin, validPin}},
+			wantErr: "duplicate pin",
+		},
+		{
+			name:  "https with one valid pin",
+			entry: DynamicWireEndpoint{URL: "https://cache.internal:8082", Weight: 1, Pins: []string{validPin}},
+		},
+		{
+			name:  "https with a rotation pin set",
+			entry: DynamicWireEndpoint{URL: "https://cache.internal:8082", Weight: 1, Pins: []string{validPin, otherPin}},
+		},
+		{
+			name:  "loopback http needs no pin",
+			entry: DynamicWireEndpoint{URL: "http://127.0.0.1:8082", Weight: 1},
+		},
+		{
+			name:    "non-loopback http is rejected regardless of pin",
+			entry:   DynamicWireEndpoint{URL: "http://10.0.0.1:8082", Weight: 1, Pins: []string{validPin}},
+			wantErr: "loopback",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoints, err := ParseDynamicEndpoints([]DynamicWireEndpoint{tt.entry})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(endpoints) != 1 || endpoints[0].URL != tt.entry.URL {
+				t.Fatalf("endpoints = %#v", endpoints)
+			}
+			if len(endpoints[0].Pins) != len(tt.entry.Pins) {
+				t.Fatalf("pins = %d, want %d", len(endpoints[0].Pins), len(tt.entry.Pins))
+			}
+		})
+	}
+}
+
+func TestParseDynamicEndpointsDefaultsNonPositiveWeight(t *testing.T) {
+	endpoints, err := ParseDynamicEndpoints([]DynamicWireEndpoint{
+		{URL: "http://127.0.0.1:8082", Weight: 0},
+		{URL: "http://127.0.0.1:8083", Weight: -5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range endpoints {
+		if ep.Weight != 1 {
+			t.Fatalf("endpoint %q weight = %g, want 1", ep.URL, ep.Weight)
+		}
+	}
+}
+
+// TestNewHostManagerFromEnvNeverReturnsNil is the load-bearing assertion for
+// the whole "L2 enablement is a control-plane decision" change: a Manager
+// must exist regardless of PT_REGIONAL_CACHE_ENABLED, so that a heartbeat
+// carrying hosts.regional_cache_enabled=true can actually turn L2 on without
+// an SSH session to flip a boot-time env var first.
+func TestNewHostManagerFromEnvNeverReturnsNil(t *testing.T) {
+	for _, raw := range []string{"", "0", "false", "1", "true"} {
+		t.Run("enabled="+raw, func(t *testing.T) {
+			m, err := NewHostManagerFromEnv(mapEnv(map[string]string{hostEnabledEnv: raw}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m == nil {
+				t.Fatal("Manager is nil")
+			}
+			t.Cleanup(m.Close)
+			if _, err := m.Get(context.Background(), strings.Repeat("a", 64)); !errors.Is(err, ErrDisabled) {
+				t.Fatalf("Get on a never-granted Manager = %v, want ErrDisabled", err)
+			}
+		})
+	}
+}
+
+// TestNewHostManagerFromEnvExplicitFalseVetoesControlPlaneGrant proves the
+// local-kill-switch half of the contract: PT_REGIONAL_CACHE_ENABLED=0 must
+// make every future Update() (i.e. every future heartbeat grant) a no-op,
+// regardless of how valid or well-signed that grant looks.
+func TestNewHostManagerFromEnvExplicitFalseVetoesControlPlaneGrant(t *testing.T) {
+	m, err := NewHostManagerFromEnv(mapEnv(map[string]string{hostEnabledEnv: "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("should never be reachable"))
+	}))
+	defer srv.Close()
+	if err := m.Update(DynamicConfig{
+		Endpoints: []Endpoint{{URL: srv.URL}}, Grant: "grant",
+		GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123",
+	}); err != nil {
+		t.Fatalf("vetoed Update should return nil, not error: %v", err)
+	}
+	if _, err := m.Get(context.Background(), strings.Repeat("a", 64)); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Get after a vetoed Update = %v, want ErrDisabled (grant must not have been adopted)", err)
 	}
 }
 

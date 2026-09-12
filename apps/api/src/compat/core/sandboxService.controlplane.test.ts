@@ -85,6 +85,21 @@ describe('forkSandbox', () => {
     expect(out.state).toBe('starting');    // native `resuming` → neutral starting
   });
 
+  it('passes an explicit volume policy through to the native fork', async () => {
+    resolveIds = ['sbx_ABC123', 'sbx_NEW'];
+    responses = [{ status: 201, body: FORK_RECEIPT }, { status: 200, body: row() }];
+    await svc.forkSandbox(auth, 'abc123', 'omit');
+    expect(calls[0]).toEqual({ method: 'POST', path: '/sbx_ABC123/fork', body: { volume_policy: 'omit' }, query: undefined });
+  });
+
+  it('returns an honest Daytona compatibility error for an unextended attached-volume fork', async () => {
+    resolveIds = ['sbx_ABC123'];
+    responses = [{ status: 400, body: { error: 'source sandbox has attached volumes; set volume_policy explicitly', code: 'volume_policy_required' } }];
+    await expect(svc.forkSandbox(auth, 'abc123')).rejects.toMatchObject({
+      status: 501, code: 'attached_volumes_unsupported',
+    });
+  });
+
   it('does NOT mask a non-404 on the follow-up read behind a zeroed sandbox', async () => {
     resolveIds = ['sbx_ABC123', 'sbx_NEW'];
     responses = [{ status: 201, body: FORK_RECEIPT }, { status: 402, body: { error: 'usage limit reached' } }];
@@ -151,7 +166,7 @@ describe('getMetrics', () => {
 });
 
 describe('createSandbox passthrough', () => {
-  it('forwards volume ids and the egress policy into the native create body', async () => {
+  it('forwards legacy volume ids, explicit attachments, and egress into native create', async () => {
     resolveIds = ['sbx_NEW'];
     responses = [{ status: 201, body: { id: 'sbx_NEW' } }, { status: 200, body: row() }];
     await svc.createSandbox(auth, {
@@ -159,12 +174,14 @@ describe('createSandbox passthrough', () => {
       network: { allow_out: ['api.example.com'], deny_out: ['0.0.0.0/0'] },
       allowInternetAccess: false,
       volumeIds: ['vol_1', 'vol_2'],
+      volumeAttachments: [{ volumeId: 'vol_shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'ro' }],
     });
     expect(calls[0].method).toBe('POST');
     expect(calls[0].path).toBe('/');
     expect(calls[0].body).toMatchObject({
       template: 'pt-base',
       volume_ids: ['vol_1', 'vol_2'],
+      volumes: [{ volume_id: 'vol_shared', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro' }],
       allow_internet_access: false,
       network: { allow_out: ['api.example.com'], deny_out: ['0.0.0.0/0'] },
     });

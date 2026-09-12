@@ -73,6 +73,23 @@ const encodedChunkCacheFallbackLogInterval = time.Minute
 // classify their own metrics without string matching.
 var ErrEncodedChunkCacheMiss = fs.ErrNotExist
 
+// ErrEncodedChunkCacheDisabled is the dependency-neutral counterpart for "this
+// host was never granted L2 at all" (regionalcache.ErrDisabled wraps the same
+// errors.ErrUnsupported). Same reasoning as ErrEncodedChunkCacheMiss above:
+// attribution needs to tell "never attempted" from "attempted and failed"
+// without importing the cache package.
+//
+// That said, matching errors.ErrUnsupported via errors.Is does not itself
+// prove "never granted L2": since Go 1.21, syscall.Errno.Is aliases
+// ENOTSUP/EOPNOTSUPP/ENOSYS onto errors.ErrUnsupported, so a genuine
+// transport error carrying one of those underneath (a url.Error/net.OpError/
+// os.SyscallError chain, or the stdlib's http.ErrNotSupported) would also
+// match and get classified as "disabled" instead of a real error. This is a
+// known, accepted imprecision in classifyL2Err (see its comment) rather than
+// a guarantee this sentinel upholds — it is attribution-only and practically
+// unreachable on a Linux TCP client in this path.
+var ErrEncodedChunkCacheDisabled = errors.ErrUnsupported
+
 // sleepBackoff waits before retry attempt n (n >= 1): ~100ms, ~300ms, with up
 // to 50% jitter subtracted so concurrent fetchers spread out instead of
 // re-bursting in lockstep. Returns ctx.Err() if the context ends first, so a
@@ -350,6 +367,7 @@ type chunkFetchJob struct {
 	done   chan struct{}
 	data   []byte
 	source ChunkSource
+	trace  fetchTrace
 	err    error
 }
 
@@ -434,7 +452,7 @@ func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string)
 // Materialize fetches a template from THIS host's configured bucket. Unchanged
 // entry point for every caller whose object lives in the local bucket.
 func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
-	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, "")
+	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, "", nil)
 }
 
 // MaterializePinned is the immutable-snapshot variant of Materialize. The
@@ -442,14 +460,39 @@ func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Ke
 // accidentally overwritten object at the right S3 key is rejected before any
 // of its chunk pointers are trusted.
 func (m *Materializer) MaterializePinned(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64, manifestSHA256 string) error {
-	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256)
+	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil)
 }
 
 // MaterializePinnedFrom combines an immutable manifest commitment with an
 // explicit source bucket. Stop snapshots can outlive a regional bucket change,
 // so resolving them against the target host's current bucket is incorrect.
 func (m *Materializer) MaterializePinnedFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, manifestSHA256 string) error {
-	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256)
+	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil)
+}
+
+// MaterializeRequest is the explicit form of a materialize call. Threaded
+// through instead of a context value: this package has no context-collector
+// seam anywhere else (house style is injected package vars, constructor
+// options, and struct fields overridable by tests — see statObject,
+// getChunkBlob), and a ctx collector would silently report nothing on the two
+// paths that never reach doMaterialize at all (the fresh-ETag return and the
+// per-path materialize singleflight below).
+type MaterializeRequest struct {
+	Bucket, TemplateID, ManifestS3Key, RootfsPath string
+	ExpectedSize                                  int64
+	ManifestSHA256                                string
+	// Stats is an optional out-param. Nil (the zero value) reproduces every
+	// existing call's behaviour exactly — this is the rollback story if
+	// attribution itself is ever suspected of a regression.
+	Stats *MaterializeStats
+}
+
+// MaterializeWith is MaterializePinnedFrom with attribution: identical
+// fetch/fallback/publication behaviour, plus an optional stats out-param
+// filled in once before returning. Existing callers are unaffected — this is
+// additive, not a replacement for the four methods above.
+func (m *Materializer) MaterializeWith(ctx context.Context, req MaterializeRequest) error {
+	return m.materializeFrom(ctx, req.Bucket, req.TemplateID, req.ManifestS3Key, req.RootfsPath, req.ExpectedSize, req.ManifestSHA256, req.Stats)
 }
 
 // MaterializeFrom is Materialize against an EXPLICIT bucket.
@@ -468,10 +511,18 @@ func (m *Materializer) MaterializePinnedFrom(ctx context.Context, bucket, templa
 // same foreign bucket, which is why the bucket is threaded through rather than
 // applied only to the manifest GET.
 func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
-	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "")
+	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "", nil)
 }
 
-func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string) error {
+func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats) error {
+	// Seed the out-param before any return can happen, including the
+	// validation and follower-wait failures below that never reach the
+	// later `*stats = ...` assignments. Without this, those paths leave
+	// stats at its zero value and emit outcome="" — a label outside the
+	// documented set — instead of a valid "failed".
+	if stats != nil {
+		*stats = MaterializeStats{Outcome: materializeOutcomeFailed}
+	}
 	if bucket == "" {
 		bucket = m.bucket
 	}
@@ -522,6 +573,9 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 			curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key)
 			switch {
 			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh:
+				if stats != nil {
+					*stats = MaterializeStats{Outcome: materializeOutcomeFresh}
+				}
 				return nil
 			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && !pinnedFresh:
 				// Keep the existing bytes until the pinned re-fetch succeeds. They are
@@ -595,9 +649,12 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		select {
 		case <-done:
 			if existing.identity == identity {
+				if stats != nil {
+					*stats = MaterializeStats{Outcome: materializeOutcomeCoalesced}
+				}
 				return existing.err
 			}
-			return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, expectedManifestSHA)
+			return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, expectedManifestSHA, stats)
 		case <-ctx.Done():
 			return fmt.Errorf("cas.materialize template=%s: follower ctx cancelled while waiting on first caller: %w", templateID, ctx.Err())
 		case <-t.C:
@@ -616,7 +673,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		job.wg.Done()
 	}()
 
-	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA)
+	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA, stats)
 	return job.err
 }
 
@@ -665,8 +722,19 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 var materializeInflight = make(chan struct{}, defaultParallelism)
 
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
-func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string) error {
+func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string, stats *MaterializeStats) error {
 	tStart := time.Now()
+
+	// Attribution accumulator for this one call. outcome starts pessimistic —
+	// every return path up to the final one is a failure — and the snapshot
+	// only runs if a caller asked for it (stats != nil is the whole cost).
+	c := &materializeCounters{}
+	outcome := materializeOutcomeFailed
+	defer func() {
+		if stats != nil {
+			*stats = c.snapshot(outcome, time.Since(tStart))
+		}
+	}()
 
 	// 1. Fetch + validate manifest.
 	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
@@ -692,6 +760,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	if err != nil {
 		return fmt.Errorf("cas.materialize manifest decode (%s): %w", manifestS3Key, err)
 	}
+	c.chunks = int64(manifest.ChunkCount)
 
 	// 2. Pre-flight disk space — refuse to start materialization if we
 	// can't fit it. Better to fail-start the sandbox now than leak a
@@ -774,13 +843,13 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// CompareAndSwap cannot panic for any error whatsoever and the invariant
 	// stops being something each new store site has to remember.
 	var firstErr atomic.Pointer[error]
-	var localHits, l2Hits, s3Hits, trashHits atomic.Int64
-	var bytesFetched atomic.Int64
 	// cloned vs copied is how an operator sees whether reflink is actually
 	// engaging on this host — a filesystem without reflink reports cloned=0
-	// and keeps working, so this is the only signal that the fast path is live.
-	// zeroed counts the chunks below that cost nothing at all.
-	var cloned, copied, zeroed atomic.Int64
+	// and keeps working, so this is the only signal that the fast path is
+	// live. zeroed counts the chunks below that cost nothing at all. These,
+	// and the per-tier hit/byte/latency counters further down, all live on
+	// `c` (attribution.go) rather than as loose locals, so their meaning is
+	// documented once instead of at every increment site.
 
 	// A chunk of pure zeros needs neither a clone nor a write: out was just
 	// created and truncated to TotalSize, so every byte of it already reads as
@@ -835,13 +904,24 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			// per-materialize: a slot comes back in milliseconds, so a queued
 			// worker's wait is bounded by the queue ahead of it and no
 			// materialize can ever be parked behind another's whole run.
+			//
+			// slot_wait is timed around this exact select, acquired or not: a
+			// zero chunk still passes through it (the zero check is below,
+			// not above), so it is counted like every other chunk rather than
+			// silently excluded from the phase it genuinely waited in.
+			slotStart := time.Now()
+			c.slotOcc.enter(slotStart)
 			select {
 			case materializeInflight <- struct{}{}:
 			case <-ctx.Done():
+				c.slotOcc.exit(time.Now())
 				e := ctx.Err()
 				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
+			slotAcquired := time.Now()
+			c.slotOcc.exit(slotAcquired)
+			c.slotWait.observe(slotAcquired.Sub(slotStart))
 			defer func() { <-materializeInflight }()
 			sha := manifest.Chunks[idx]
 			expectedLen := manifest.chunkSizeFor(idx)
@@ -856,7 +936,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				zeroSHA = zeroTail
 			}
 			if sha == zeroSHA {
-				zeroed.Add(1)
+				c.zeroed.Add(1)
 				return
 			}
 
@@ -871,30 +951,22 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			// implicit — cloning expectedLen from a shorter file fails, and a
 			// failure falls through to the read-and-verify path below.
 			if cloneChunkInto(out, LocalChunkPath(sha), int64(expectedLen), offset) == nil {
-				localHits.Add(1)
-				cloned.Add(1)
+				c.l1Clone.Add(1)
+				c.cloned.Add(1)
 				return
 			}
 
-			data, source, err := m.fetchChunk(ctx, bucket, sha, expectedLen, chunkPrefix)
+			fetchStart := time.Now()
+			c.fetchOcc.enter(fetchStart)
+			data, source, trace, err := m.fetchChunkTraced(ctx, bucket, sha, expectedLen, chunkPrefix)
+			fetchEnd := time.Now()
+			c.fetchOcc.exit(fetchEnd)
 			if err != nil {
 				e := fmt.Errorf("chunk %d (%s): %w", idx, sha, err)
 				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
-			switch source {
-			case ChunkSourceL2:
-				l2Hits.Add(1)
-				bytesFetched.Add(int64(len(data)))
-			case ChunkSourceS3:
-				s3Hits.Add(1)
-				bytesFetched.Add(int64(len(data)))
-			case ChunkSourceTrash:
-				trashHits.Add(1)
-				bytesFetched.Add(int64(len(data)))
-			default:
-				localHits.Add(1)
-			}
+			c.consume(source, trace, len(data), fetchEnd.Sub(fetchStart))
 
 			// An S3 fetch has just written the chunk to the local cache, so a
 			// clone can still succeed here and save the pwrite.
@@ -905,9 +977,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				return
 			}
 			if didClone {
-				cloned.Add(1)
+				c.cloned.Add(1)
 			} else {
-				copied.Add(1)
+				c.copied.Add(1)
 			}
 		}(i)
 	}
@@ -961,9 +1033,23 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d l2_hit=%d s3_hit=%d trash_hit=%d bytes_fetched=%d cloned=%d copied=%d zeroed=%d elapsed=%s path=%s",
-		templateID, manifest.ChunkCount, localHits.Load(), l2Hits.Load(), s3Hits.Load(), trashHits.Load(),
-		bytesFetched.Load(), cloned.Load(), copied.Load(), zeroed.Load(), dur, rootfsPath)
+	// One line per materialize, not one per chunk — a cold rootfs can carry
+	// tens of thousands of chunks, and this line is meant to be grepped
+	// across a fleet, not scrolled through. Everything after zeroed=... is
+	// additive tier attribution: l2_get/s3_get are attempts/hits-or-misses
+	// (as applicable)/timeouts/errors, fill is offered/accepted/declined/
+	// disabled, and slot_wait_ms/fetch_ms are wall-clock OCCUPIED time
+	// (union across concurrent workers), not a sum of per-chunk waits.
+	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d l2_hit=%d s3_hit=%d trash_hit=%d bytes_fetched=%d cloned=%d copied=%d zeroed=%d elapsed=%s path=%s "+
+		"l1_clone=%d l1_read=%d coalesced=%d l2_get=%d/%d/%d/%d/%d s3_get=%d/%d fill=%d/%d/%d/%d slot_wait_ms=%d fetch_ms=%d",
+		templateID, manifest.ChunkCount, c.localHits(), c.l2Hit.Load(), c.s3Hit.Load(), c.trashHit.Load(),
+		c.bytesFetched(), c.cloned.Load(), c.copied.Load(), c.zeroed.Load(), dur, rootfsPath,
+		c.l1Clone.Load(), c.l1Read.Load(), c.coalesced.Load(),
+		c.l2Attempts.Load(), c.l2Hit.Load(), c.l2Misses.Load(), c.l2Timeouts.Load(), c.l2Errors.Load(),
+		c.s3Attempts.Load(), c.s3Errors.Load(),
+		c.fillOffered.Load(), c.fillAccepted.Load(), c.fillDeclined.Load(), c.fillDisabled.Load(),
+		c.slotOcc.totalMS(), c.fetchOcc.totalMS())
+	outcome = materializeOutcomeMaterialized
 	return nil
 }
 
@@ -1042,6 +1128,16 @@ func chunkKeyPrefixFromManifest(manifestKey string) string {
 // encoded regional cache, then S3 with retries. Caches successful remote reads
 // to /var/platinum/data/cas-chunks/<2>/<sha> via atomic write-then-rename.
 func (m *Materializer) fetchChunk(ctx context.Context, bucket, sha string, expectedLen int, chunkPrefix string) ([]byte, ChunkSource, error) {
+	data, source, _, err := m.fetchChunkTraced(ctx, bucket, sha, expectedLen, chunkPrefix)
+	return data, source, err
+}
+
+// fetchChunkTraced is fetchChunk plus a fetchTrace describing exactly which
+// remote requests were made to produce the result — by this call if it led
+// the singleflight, or by whichever call did if this one coalesced onto it.
+// Fetch/fallback/publication behaviour is byte-identical to fetchChunk; the
+// trace is pure observation riding along the existing singleflight.
+func (m *Materializer) fetchChunkTraced(ctx context.Context, bucket, sha string, expectedLen int, chunkPrefix string) ([]byte, ChunkSource, fetchTrace, error) {
 	flightKey := fmt.Sprintf("%s:%d", sha, expectedLen)
 	m.chunkMu.Lock()
 	if job, ok := m.chunkInflight[flightKey]; ok {
@@ -1052,26 +1148,32 @@ func (m *Materializer) fetchChunk(ctx context.Context, bucket, sha string, expec
 			// live follower. Retry under the follower's context after the flight
 			// has been removed; all other outcomes are immutable and shareable.
 			if ctx.Err() == nil && (errors.Is(job.err, context.Canceled) || errors.Is(job.err, context.DeadlineExceeded)) {
-				return m.fetchChunk(ctx, bucket, sha, expectedLen, chunkPrefix)
+				return m.fetchChunkTraced(ctx, bucket, sha, expectedLen, chunkPrefix)
 			}
-			return job.data, job.source, job.err
+			// The channel close is the happens-before edge: job.trace was
+			// written by the leader before close(job.done), so this read
+			// after <-job.done is race-free without its own lock.
+			tr := job.trace
+			tr.coalesced = true
+			return job.data, job.source, tr, job.err
 		case <-ctx.Done():
-			return nil, ChunkSourceS3, ctx.Err()
+			return nil, ChunkSourceS3, fetchTrace{}, ctx.Err()
 		}
 	}
 	job := &chunkFetchJob{done: make(chan struct{})}
 	m.chunkInflight[flightKey] = job
 	m.chunkMu.Unlock()
 
-	job.data, job.source, job.err = m.fetchChunkLeader(ctx, bucket, sha, expectedLen, chunkPrefix)
+	job.data, job.source, job.trace, job.err = m.fetchChunkLeader(ctx, bucket, sha, expectedLen, chunkPrefix)
 	m.chunkMu.Lock()
 	delete(m.chunkInflight, flightKey)
 	close(job.done)
 	m.chunkMu.Unlock()
-	return job.data, job.source, job.err
+	return job.data, job.source, job.trace, job.err
 }
 
-func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string, expectedLen int, chunkPrefix string) ([]byte, ChunkSource, error) {
+func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string, expectedLen int, chunkPrefix string) ([]byte, ChunkSource, fetchTrace, error) {
+	var tr fetchTrace
 	localPath := LocalChunkPath(sha)
 
 	// Local cache hit. We trust the local file — it was sha-verified the
@@ -1080,7 +1182,8 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// concern not specific to chunked CAS.)
 	if data, err := os.ReadFile(localPath); err == nil {
 		if len(data) == expectedLen {
-			return data, ChunkSourceL1, nil
+			tr.l1Read = true
+			return data, ChunkSourceL1, tr, nil
 		}
 		// Length mismatch — local cache is corrupt. Fall through to S3
 		// and rewrite.
@@ -1093,6 +1196,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// verifier publishes to L1 only after the bytes prove they match `sha`, so a
 	// compromised or corrupt cache cannot poison the compute host's local cache.
 	if m.encodedChunkCache != nil {
+		l2Start := time.Now()
 		l2ctx, cancel := context.WithTimeout(ctx, m.encodedChunkCacheTimeout)
 		var blob, verifiedPlaintext []byte
 		var err error
@@ -1102,6 +1206,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			blob, err = m.encodedChunkCache.Get(l2ctx, sha)
 		}
 		cancel()
+		tr.l2Wait = time.Since(l2Start)
 		if err == nil {
 			var data []byte
 			var derr error
@@ -1111,12 +1216,17 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 				data, derr = m.decodeVerifyCache(blob, sha, expectedLen, localPath)
 			}
 			if derr == nil {
-				return data, ChunkSourceL2, nil
+				tr.l2 = l2Hit
+				return data, ChunkSourceL2, tr, nil
 			} else {
+				tr.l2 = l2Error
 				m.logEncodedChunkCacheFallback("verification", sha, derr)
 			}
-		} else if !errors.Is(err, ErrEncodedChunkCacheMiss) {
-			m.logEncodedChunkCacheFallback("unavailable", sha, err)
+		} else {
+			tr.l2 = classifyL2Err(err)
+			if !errors.Is(err, ErrEncodedChunkCacheMiss) {
+				m.logEncodedChunkCacheFallback("unavailable", sha, err)
+			}
 		}
 	}
 
@@ -1140,21 +1250,26 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	for attempt := 0; attempt < chunkFetchTries; attempt++ {
 		if attempt > 0 {
 			if err := sleepBackoff(ctx, attempt); err != nil {
-				return nil, ChunkSourceS3, fmt.Errorf("chunk fetch (key=%s) cancelled during backoff: %w", key, err)
+				return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) cancelled during backoff: %w", key, err)
 			}
 		}
+		attemptStart := time.Now()
 		blob, err := m.s3GetChunkBlob(ctx, bucket, key)
+		tr.s3Wait[attempt] = time.Since(attemptStart)
+		tr.s3Attempts++
 		if err != nil {
 			lastErr = err
+			tr.s3Errors++
 			continue
 		}
 		data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath)
 		if derr != nil {
 			lastErr = derr
+			tr.s3Errors++
 			continue
 		}
-		m.fillEncodedChunkCache(ctx, sha, blob)
-		return data, ChunkSourceS3, nil
+		tr.fill = m.fillEncodedChunkCache(ctx, sha, blob)
+		return data, ChunkSourceS3, tr, nil
 	}
 
 	// Quarantine fallback. The control-plane sweep no longer deletes an orphaned
@@ -1163,9 +1278,17 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// than permanent. The judgement CAN be wrong — the live set is computed
 	// before the delete phase, and a build or stop-snapshot that dedups onto a
 	// chunk mid-sweep publishes a manifest referencing something already on the
-	// way out. For the writer that is self-healing (its dedup HEAD misses and it
-	// re-uploads), but a reader holding such a manifest has nothing to re-upload
-	// from. Looking in the trash is what makes it whole.
+	// way out.
+	//
+	// This used to say the writer self-heals, "its dedup HEAD misses and it
+	// re-uploads". That only describes a writer whose HEAD lands AFTER the move.
+	// The common ordering is the other one: the writer HEAD-HITS a chunk already
+	// classified and about to move, skips its upload, and publishes a manifest
+	// owning nothing — and because a HEAD does not move LastModified, the 48 h
+	// freshness cutoff protected that re-reference not at all. Prod 2026-08-19:
+	// 27,866 of 27,875 quarantined-but-referenced SHAs had no live copy left; the
+	// "writer re-uploads" rescue reached 9 of them, 0.03%. This branch is not a
+	// belt beside a working brace. For half of prod's templates it IS the brace.
 	//
 	// Deliberately after the retry loop: this is the rare path, and a chunk that
 	// is merely slow to fetch must not be served from quarantine while the live
@@ -1175,6 +1298,20 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey); terr == nil {
 		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
 			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
+			// Put it back. Every precondition for doing so is already proven at
+			// this line and nowhere else: the chunk is REFERENCED (a live manifest
+			// is being materialized from it right now), and the bytes are VERIFIED
+			// (decodeVerifyCache just checked them against sha). The restored
+			// object lands with a fresh LastModified, so the sweep's 48 h window
+			// covers it from here on.
+			//
+			// Without this, a chunk that lost its live copy stays dependent on the
+			// trash FOREVER — every future spawn takes the same slow path, and the
+			// day anything reclaims chunks-trash/ they all become unbootable at
+			// once. With it, each residual race is a one-time event, and the
+			// existing 27,866-chunk backlog drains lazily as those templates get
+			// used.
+			restoreFromQuarantine(m.mc, bucket, trashKey, key, sha)
 			// Reported, not just logged. Reaching here proves the sweep's live
 			// set was wrong about a chunk somebody still needs, and the only
 			// reason this was survivable is that this host happens to run a
@@ -1182,9 +1319,14 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			// same event is a failed materialize with no explanation. It is
 			// also the one signal that tells an operator a sweep is
 			// misclassifying BEFORE the trash is ever reclaimed.
-			Report(fmt.Errorf("cas chunk %s served from quarantine — swept while still referenced", sha),
-				"cas-quarantine-hit", map[string]string{"sha": sha, "key": trashKey})
-			return data, ChunkSourceTrash, nil
+			//
+			// KEPT despite the restore above, deliberately. The restore repairs the
+			// damage; it does not make the sweep stop misclassifying. This alert's
+			// rate is the only measurement of whether the writer-side fix worked,
+			// and it must fall to zero on its own rather than be silenced.
+			reportQuarantineHit(sha, trashKey)
+			tr.trash = true
+			return data, ChunkSourceTrash, tr, nil
 		} else {
 			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
 			// Worse than the branch above: the chunk was found and is not
@@ -1193,7 +1335,61 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 				"cas-quarantine-corrupt", map[string]string{"sha": sha, "key": trashKey})
 		}
 	}
-	return nil, ChunkSourceS3, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+	return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+}
+
+// quarantineRestoreTimeout bounds one restore copy. Server-side, 1 MiB, no
+// payload crosses this host — generous enough that a throttled endpoint still
+// completes, short enough that a wedged one releases the slot.
+const quarantineRestoreTimeout = 30 * time.Second
+
+// quarantineRestoreSlots bounds how many restore copies this host has in flight.
+//
+// The fan-out is the reason: a memory manifest is 40,960 chunks, and a snapshot
+// taken across a bad sweep can have every one of them quarantined. Spawning a
+// goroutine per hit would answer a storage-side incident by opening forty
+// thousand connections to the storage that is already unhappy. Acquisition is
+// NON-BLOCKING — when the slots are full the restore is skipped rather than
+// queued, because it is pure repair: the caller already has its verified bytes,
+// and the next materialize of the same chunk gets another chance. A repair that
+// can wait must never be allowed to make the incident worse.
+var quarantineRestoreSlots = make(chan struct{}, 8)
+
+// restoreFromQuarantine copies a verified quarantined chunk back into the live
+// chunks/ namespace, server-side.
+//
+// STRICTLY BEST-EFFORT, and asynchronous for that reason: it runs after the
+// caller already holds verified bytes, so there is no outcome it can improve for
+// this materialize and no failure of it that should be visible to one. A spawn
+// must not pay a round-trip, let alone fail, for a repair. The detached context
+// is deliberate — the fetch's ctx is cancelled the moment the materialize
+// finishes, which is exactly when this work would otherwise be killed.
+//
+// Idempotent by construction: content-addressed key, identical bytes. Two hosts
+// restoring the same chunk concurrently write the same object.
+func restoreFromQuarantine(mc *minio.Client, bucket, trashKey, liveKey, sha string) {
+	if mc == nil {
+		return
+	}
+	select {
+	case quarantineRestoreSlots <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-quarantineRestoreSlots }()
+		ctx, cancel := context.WithTimeout(context.Background(), quarantineRestoreTimeout)
+		defer cancel()
+		if _, err := mc.CopyObject(ctx,
+			minio.CopyDestOptions{Bucket: bucket, Object: liveKey},
+			minio.CopySrcOptions{Bucket: bucket, Object: trashKey}); err != nil {
+			// Logged, not reported: reportQuarantineHit already raised the alert
+			// that matters, and a failed repair is not a second incident.
+			log.Printf("[cas] chunk %s could not be restored from quarantine to %s: %v", sha, liveKey, err)
+			return
+		}
+		log.Printf("[cas] chunk %s restored from quarantine to %s — the live copy is back", sha, liveKey)
+	}()
 }
 
 // acceptVerifiedCache completes the manifest-specific checks after the cache
@@ -1228,18 +1424,29 @@ func (m *Materializer) logEncodedChunkCacheFallback(kind, sha string, err error)
 // fillEncodedChunkCache is best-effort. Concrete caches should enqueue Put
 // quickly; the deadline is a final guard so a broken implementation can delay
 // a miss by at most the configured cache budget, never fail materialization.
-func (m *Materializer) fillEncodedChunkCache(ctx context.Context, sha string, blob []byte) {
+//
+// The returned fillOutcome is for attribution only — it does not change what
+// this function does, only what the caller can report about it. fillNone
+// means the fill was never offered (no cache configured); fillDisabled means
+// this host was never granted L2 and could not have taken the write; anything
+// else that isn't a clean accept is fillDeclined.
+func (m *Materializer) fillEncodedChunkCache(ctx context.Context, sha string, blob []byte) fillOutcome {
 	if m.encodedChunkCache == nil {
-		return
+		return fillNone
 	}
 	putCtx, cancel := context.WithTimeout(ctx, m.encodedChunkCacheTimeout)
 	defer cancel()
-	if err := m.encodedChunkCache.Put(putCtx, sha, blob); err != nil && !errors.Is(err, context.Canceled) {
+	err := m.encodedChunkCache.Put(putCtx, sha, blob)
+	if err != nil && !errors.Is(err, context.Canceled) {
 		// Reuse the outage limiter: a bounded client can reject thousands of
 		// fills during a burst, but that must remain one aggregate operational
 		// signal rather than one line per chunk.
 		m.logEncodedChunkCacheFallback("fill failed", sha, err)
 	}
+	if err == nil {
+		return fillAccepted
+	}
+	return classifyFillErr(err)
 }
 
 // decodeVerifyCache turns transport bytes into verified chunk data and populates

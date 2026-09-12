@@ -27,6 +27,7 @@ mock.module('../db/client', () => {
     execute: async () => [row],
     select: () => selectChain,
     insert: () => ({ values: async () => undefined, onConflictDoUpdate: () => ({}) }),
+    transaction: async (fn: (tx: any) => Promise<unknown>) => fn(db),
   };
   return { db, sql: {}, url: '' };
 });

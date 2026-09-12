@@ -72,7 +72,14 @@ func backupGateSrc(t *testing.T) string {
 		t.Fatal("backup clone gate is not acquired at all")
 	}
 	var out strings.Builder
-	for _, line := range strings.Split(s[i:minInt(i+2600, len(s))], "\n") {
+	// Keep the guard scoped to this command handler rather than a fixed byte
+	// window: the integrity gate intentionally grew beyond the old 2600-byte
+	// sample, which made this test report a fictional leaked slot.
+	end := strings.Index(s[i:], "\n\tcase \"sandbox.restore_from_backup\":")
+	if end < 0 {
+		t.Fatal("could not find the end of the sandbox.backup handler")
+	}
+	for _, line := range strings.Split(s[i:i+end], "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "//") {
 			continue
 		}

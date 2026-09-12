@@ -2,6 +2,7 @@ package regionalcache
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -92,6 +93,16 @@ func TestManagerRejectsUnsafeGrantAndUpdateAfterClose(t *testing.T) {
 	}
 	if err := manager.Update(DynamicConfig{}); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("empty update after close err=%v", err)
+	}
+}
+
+// TestErrDisabledIsDependencyNeutral pins ErrDisabled to the same
+// dependency-neutral shape as ErrMiss/fs.ErrNotExist: a caller that cannot
+// import this package (cas) must still be able to classify "never granted"
+// without string matching.
+func TestErrDisabledIsDependencyNeutral(t *testing.T) {
+	if !errors.Is(ErrDisabled, errors.ErrUnsupported) {
+		t.Fatalf("ErrDisabled = %v, want errors.Is(err, errors.ErrUnsupported)", ErrDisabled)
 	}
 }
 
@@ -245,6 +256,121 @@ func TestManagerConcurrentGetSwapClearAndClose(t *testing.T) {
 	wg.Wait()
 	if firstCalls.Load()+secondCalls.Load() == 0 {
 		t.Fatal("concurrent test issued no requests")
+	}
+}
+
+// TestManagerUpdateWithZeroEndpointsClearsDynamic covers the "endpoints: []"
+// wire path the control plane uses to turn L2 off for one host: an explicit
+// empty slice, not a missing field, and it must disable the dynamic client
+// on this very call rather than waiting for the grant to expire.
+func TestManagerUpdateWithZeroEndpointsClearsDynamic(t *testing.T) {
+	var calls atomic.Int64
+	srv := cacheMarkerServer("dynamic", &calls)
+	defer srv.Close()
+	manager := NewManager(nil)
+	t.Cleanup(manager.Close)
+
+	if err := manager.Update(DynamicConfig{
+		Endpoints: []Endpoint{{URL: srv.URL}}, Grant: "grant",
+		GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Get(context.Background(), testSHA); err != nil {
+		t.Fatalf("dynamic client not adopted: %v", err)
+	}
+
+	if err := manager.Update(DynamicConfig{Endpoints: nil, Grant: "grant-2", GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Get(context.Background(), testSHA); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Get after zero-endpoint update = %v, want ErrDisabled", err)
+	}
+}
+
+// TestManagerPinChangeWithUnchangedEndpointsSwapsClient is the direct
+// regression test for the bug the contract called out: Update used to
+// fingerprint topology by URL+weight only, so a changed pin on an otherwise
+// identical endpoint list hit the "same topology, refresh bearer in place"
+// branch and kept the OLD Client — meaning the OLD pinned Transport, meaning
+// a rotated (or attacker-controlled) key would still be trusted. Trust
+// material must be part of the fingerprint.
+func TestManagerPinChangeWithUnchangedEndpointsSwapsClient(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	correctPin := sha256Pin(t, srv)
+	wrongPin, err := ParseSPKIPin(strings.Repeat("33", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manager := NewManager(nil)
+	t.Cleanup(manager.Close)
+	cfg := DynamicConfig{
+		Endpoints: []Endpoint{{URL: srv.URL, Pins: []SPKIPin{wrongPin}}}, Grant: "grant-1",
+		GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123",
+	}
+	if err := manager.Update(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("Get succeeded with a pin that does not match the server's cert")
+	}
+
+	// Same URL, same weight, ONLY the pin changes. Without the fingerprint
+	// fix this hits the unchanged-topology fast path and keeps serving with
+	// the stale (wrong) pinned transport, so Get would still fail here.
+	cfg.Endpoints = []Endpoint{{URL: srv.URL, Pins: []SPKIPin{correctPin}}}
+	cfg.Grant = "grant-2"
+	if err := manager.Update(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Get(context.Background(), testSHA); err != nil {
+		t.Fatalf("Get after pin correction = %v, want success — the client was not rebuilt for the new pin", err)
+	}
+}
+
+func sha256Pin(t *testing.T, srv *httptest.Server) SPKIPin {
+	t.Helper()
+	cert := srv.Certificate()
+	if cert == nil {
+		t.Fatal("test server has no certificate")
+	}
+	return sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+}
+
+func TestManagerHasStaticCredentials(t *testing.T) {
+	if (*Manager)(nil).HasStaticCredentials() {
+		t.Fatal("nil manager reports static credentials")
+	}
+	discovery := NewManager(nil)
+	defer discovery.Close()
+	if discovery.HasStaticCredentials() {
+		t.Fatal("discovery-only manager reports static credentials")
+	}
+	static := NewManager(managerClient(t, "http://127.0.0.1:0", "tok"))
+	defer static.Close()
+	if !static.HasStaticCredentials() {
+		t.Fatal("manager built with a static client does not report it")
+	}
+}
+
+func TestManagerVetoDynamicIsPermanentAndSurvivesNilReceiver(t *testing.T) {
+	var nilManager *Manager
+	nilManager.VetoDynamic() // must not panic
+	manager := NewManager(nil)
+	t.Cleanup(manager.Close)
+	manager.VetoDynamic()
+	if err := manager.Update(DynamicConfig{
+		Endpoints: []Endpoint{{URL: "http://127.0.0.1:1"}}, Grant: "grant",
+		GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host",
+	}); err != nil {
+		t.Fatalf("vetoed Update returned an error instead of a silent no-op: %v", err)
+	}
+	if _, err := manager.Get(context.Background(), testSHA); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Get after vetoed Update = %v, want ErrDisabled", err)
 	}
 }
 

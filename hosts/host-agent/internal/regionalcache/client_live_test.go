@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -43,9 +44,16 @@ func liveClient(t *testing.T) (*regionalcache.Client, string, string) {
 	if strings.TrimSpace(cfg.Grant) == "" {
 		t.Fatal("live config has no signed grant")
 	}
+	// Carry the endpoint through from the signed topology rather than
+	// rebuilding it from its URL: the topology entry also carries the SPKI
+	// pins, and a rebuilt literal has none. An unpinned endpoint falls back to
+	// ordinary chain verification, so this test would quietly stop exercising
+	// the pinning path — and would pass against a node whose key had changed.
+	var selected regionalcache.Endpoint
 	found := false
 	for _, candidate := range cfg.Endpoints {
 		if candidate.URL == endpoint {
+			selected = candidate
 			found = true
 			break
 		}
@@ -53,8 +61,11 @@ func liveClient(t *testing.T) (*regionalcache.Client, string, string) {
 	if !found {
 		t.Fatalf("endpoint %q is absent from signed topology", endpoint)
 	}
+	if selected.Weight <= 0 {
+		selected.Weight = 1
+	}
 	client, err := regionalcache.NewClient(regionalcache.Config{
-		Endpoints:      []regionalcache.Endpoint{{URL: endpoint, Weight: 1}},
+		Endpoints:      []regionalcache.Endpoint{selected},
 		BearerToken:    cfg.Grant,
 		HostID:         liveHostID,
 		RequestTimeout: 200 * time.Millisecond,
@@ -132,7 +143,20 @@ func rawCacheRequest(t *testing.T, method, endpoint, sha, grant, hostID string, 
 	if method == http.MethodPut {
 		request.Header.Set("Content-Type", "application/octet-stream")
 	}
-	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+	// These are raw protocol probes of the node's AUTHORISATION behaviour
+	// (missing grant, wrong host binding, tampered signature, bad method), so
+	// they deliberately bypass certificate checking: a managed node presents a
+	// self-signed leaf that only the SPKI pin can validate, and pinning is
+	// already covered by the pinned Client above. Skipping verification here
+	// keeps this helper testing what it is named for instead of failing at the
+	// handshake. Test-only, and never a path the agent itself takes.
+	rawClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, //nolint:gosec // see comment
+		},
+	}
+	response, err := rawClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}

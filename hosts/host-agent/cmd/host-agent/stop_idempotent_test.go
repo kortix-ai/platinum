@@ -116,7 +116,14 @@ func TestStopTransientRecoveryRetries(t *testing.T) {
 	if i < 0 {
 		t.Fatalf("pauseAndSave not found")
 	}
-	seg := body[i : i+4000]
+	// Slice the whole function rather than a fixed byte window: the window was
+	// 4000 bytes, and a few added comment lines were enough to push the
+	// force-kill call out of it, which would have let this guard pass on code
+	// that no longer force-kills at all.
+	seg := body[i:]
+	if j := strings.Index(seg[1:], "\nfunc "); j >= 0 {
+		seg = seg[:j+1]
+	}
 	if !strings.Contains(seg, "attempt <= 3") {
 		t.Fatalf("pauseAndSave recovery must retry (3 attempts) before declaring a box unstoppable")
 	}
@@ -125,6 +132,14 @@ func TestStopTransientRecoveryRetries(t *testing.T) {
 	}
 	if !strings.Contains(seg, "forceKillWedgedCHFromDisk(sandboxID)") {
 		t.Fatalf("pauseAndSave must force-terminate (not hard-error) a genuinely wedged CH after retries")
+	}
+	// ...but "force-terminate, don't hard-error" holds only when the kill
+	// actually killed it. A hypervisor that outlives SIGKILL leaves the VM
+	// RUNNING, and reporting 'stopped' there is what frees a live VM's address
+	// into the pool. The force-kill's error must be propagated, not discarded.
+	if !strings.Contains(seg, "return killErr") {
+		t.Fatalf("pauseAndSave must return the force-kill's error when the hypervisor survived SIGKILL, " +
+			"instead of reporting a stop that did not happen")
 	}
 	// The genuinely-gone (no api.sock) path must still be the idempotent sentinel,
 	// not a force-kill — guard we didn't regress the errAlreadyStopped no-op.
@@ -143,5 +158,60 @@ func TestStopSentinelDistinctFromGenericError(t *testing.T) {
 	}
 	if errors.Is(errors.New("some other error"), errAlreadyStopped) {
 		t.Fatalf("unrelated errors must NOT match the sentinel")
+	}
+}
+
+func TestStopOwnershipAfterUploadWaitTreatsCompletedDuplicateAsAlreadyStopped(t *testing.T) {
+	const id = "sbx_duplicate_stop_wait"
+	expected := &vmEntry{epoch: 41}
+	vmsMu.Lock()
+	vms[id] = expected
+	delete(vms, id) // the first stop completed while this command waited
+	vmsMu.Unlock()
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		delete(vms, id)
+		vmsMu.Unlock()
+	})
+
+	err := validateStopOwnershipAfterWait(id, expected)
+	if !errors.Is(err, errAlreadyStopped) {
+		t.Fatalf("completed duplicate stop must be idempotent, got %v", err)
+	}
+}
+
+func TestStopOwnershipAfterUploadWaitNeverTargetsNewBoot(t *testing.T) {
+	const id = "sbx_superseded_stop_wait"
+	expected := &vmEntry{epoch: 41}
+	replacement := &vmEntry{epoch: 42}
+	vmsMu.Lock()
+	vms[id] = replacement
+	vmsMu.Unlock()
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		delete(vms, id)
+		vmsMu.Unlock()
+	})
+
+	err := validateStopOwnershipAfterWait(id, expected)
+	if !errors.Is(err, errStopSuperseded) {
+		t.Fatalf("stale stop must yield to the replacement boot, got %v", err)
+	}
+	if errors.Is(err, errAlreadyStopped) {
+		t.Fatalf("replacement boot must not be reported stopped: %v", err)
+	}
+}
+
+func TestStopOwnershipRevalidatedAfterUploadLock(t *testing.T) {
+	src, err := os.ReadFile("pause.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	lockAt := strings.Index(body, "mu.Lock()")
+	checkAt := strings.Index(body, "validateStopOwnershipAfterWait(sandboxID, v)")
+	quiesceAt := strings.Index(body, "quiesceSharedVolumesForPause(sandboxID, v)")
+	if lockAt < 0 || checkAt < lockAt || quiesceAt < checkAt {
+		t.Fatalf("stop ownership must be revalidated after the upload wait and before shared-volume/VM mutation (lock=%d check=%d quiesce=%d)", lockAt, checkAt, quiesceAt)
 	}
 }

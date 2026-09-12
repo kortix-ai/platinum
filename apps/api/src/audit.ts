@@ -214,6 +214,8 @@ export function ctxActor(c: any): {
 }
 
 export type AuditOpts = {
+  /** Owner-org override for internal admin operations on another org's resource. */
+  orgId?: string;
   resourceType?: string;
   resourceId?: string | null;
   status?: AuditStatus;
@@ -237,7 +239,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
     const metadata = { ...(opts.metadata ?? {}) };
     if (auth.impersonatedBy) metadata.impersonated_by = auth.impersonatedBy;
     await auditRaw({
-      orgId: auth.orgId,
+      orgId: opts.orgId ?? auth.orgId,
       apiKeyId: auth.apiKeyId,
       action,
       resourceType: opts.resourceType ?? null,

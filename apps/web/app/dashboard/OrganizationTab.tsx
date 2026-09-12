@@ -9,7 +9,9 @@
 // than the untyped JS primitives, and receives api/me/toast/confirm as props so
 // it stays decoupled from that file.
 
+import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useCallback, useEffect, useState } from 'react';
+import { Check, Copy } from 'lucide-react';
 import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
 import { PlanPanel } from './PlanPanel';
@@ -158,6 +160,44 @@ function saveSeenInvites(uid: string | undefined, ids: Set<string>) {
 }
 
 // ── small presentational helpers ───────────────────────────────────────────
+function OrganizationId({ id, toast }: { id: string; toast: OrgToast }) {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timeout = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timeout);
+  }, [copied]);
+
+  async function copyId() {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopied(true);
+    } catch {
+      toast.error('Could not copy organization ID. Select and copy it manually.');
+    }
+  }
+
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-zinc-400">
+      <span>Organization ID:</span>
+      <div className="flex min-w-0 max-w-full items-center gap-1">
+        <code className="min-w-0 break-all select-all">{id}</code>
+        <button
+          type="button"
+          className="btn-ghost shrink-0 p-1.5"
+          onClick={() => void copyId()}
+          aria-label="Copy organization ID"
+          title="Copy organization ID"
+        >
+          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+        </button>
+        <span role="status" className="text-[11px]">{copied ? 'Copied' : ''}</span>
+      </div>
+    </div>
+  );
+}
+
 function Card({ label, right, children }: {
   label?: string;
   right?: React.ReactNode;
@@ -268,7 +308,7 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
 
   return (
     <span className="flex items-center gap-1.5">
-      <select
+      <PlatinumSelect
         value={role}
         onChange={(e) => setRole(e.target.value)}
         aria-label="Invite role"
@@ -276,7 +316,7 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
       >
         <option value="member">member</option>
         <option value="admin">admin</option>
-      </select>
+      </PlatinumSelect>
       {/* clearable={false}: an expiry is required here — save() would build
           `new Date('T23:59:59.000Z')` from an empty value and throw on
           .toISOString(). Nothing else in this editor offers a "no expiry". */}
@@ -670,7 +710,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       title: 'Make this member an owner?',
       body: 'Owners can manage billing, members, and other owners. This is hard to undo.',
       confirmLabel: 'Make owner', danger: true,
-    })) { refreshMembers(); return; }   // refresh resets the <select> back
+    })) { refreshMembers(); return; }   // refresh resets the <PlatinumSelect> back
     try {
       await api.patch('/v1/auth/orgs/members/' + userId, { role });
       refreshMembers();
@@ -855,12 +895,12 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           active org live here. */}
       {showOrg && (
       <Card>
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
+        <div className="flex flex-col items-start justify-between gap-4 sm:flex-row">
+          <div className="min-w-0 max-w-full">
             <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">Active organization</div>
             {renaming ? (
               <form
-                className="flex items-center gap-2"
+                className="flex flex-wrap items-center gap-2"
                 onSubmit={(e) => { e.preventDefault(); void submitRename(); }}
               >
                 <input
@@ -878,14 +918,15 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 <button type="button" onClick={() => setRenaming(false)} className="btn-ghost text-[12px]">Cancel</button>
               </form>
             ) : (
-              <div className="flex items-center gap-2">
-                <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[16px] text-zinc-100 truncate max-w-full sm:max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
                 {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
                 {isOwner && activeOrg && (
                   <button onClick={startRename} className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200">rename</button>
                 )}
               </div>
             )}
+            {activeOrg && <OrganizationId key={activeOrg.id} id={activeOrg.id} toast={toast} />}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[10px] uppercase tracking-wider text-zinc-600">your access</span>
@@ -1029,7 +1070,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                       <div className="flex items-center justify-end gap-2">
                       {isOwner && !self
                         ? (
-                          <select
+                          <PlatinumSelect
                             value={m.role}
                             onChange={(e) => changeRole(m.userId, e.target.value)}
                             className="input !h-auto py-0 px-1 text-[11px]"
@@ -1037,7 +1078,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                             <option value="member">member</option>
                             <option value="admin">admin</option>
                             <option value="owner">owner</option>
-                          </select>
+                          </PlatinumSelect>
                         )
                         : <Chip accent={self}>{m.role}</Chip>}
                       {canManage && (

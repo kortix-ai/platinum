@@ -1,143 +1,252 @@
 ---
 icon: Database
 title: Volumes
-description: Persistent disks that outlive sandboxes. Create a volume once, attach it, and keep the data.
+description: Keep data between sandboxes with Local and Shared Volumes.
 ---
 
-A volume is a persistent disk that outlives any sandbox. A sandbox reads and writes an attached volume like a local directory. Use volumes for datasets, model weights, build caches, or application state that sandboxes reuse.
+A volume is persistent storage that outlives a sandbox. Use volumes for application data, datasets, model weights, and reusable files.
 
-Volumes are feature-gated per org. Manage them in the [dashboard](https://platinum.dev/dashboard#volumes) or through the API.
+Manage volumes in the [dashboard](https://platinum.dev/dashboard#volumes) or through the API.
 
-## Constraints
+## Choose a volume type
 
-- A volume attaches to one sandbox at a time.
-- A volume lives on one host. It attaches only to sandboxes on that host.
-- [Snapshots and backups](snapshots.md) do not capture volume data.
-- A volume is not replicated. If its host is lost, the volume is lost.
+| Type | Use it for | Sharing |
+|---|---|---|
+| **Local Volume** | Databases and application state that need fast disk access | One sandbox at a time, on the same host |
+| **Shared Volume** | Datasets, model weights, source files, and files used by several sandboxes | Read-only access from multiple sandboxes across hosts |
+
+Local Volumes stay on one host. Host loss also loses their data. Keep a separate backup of important files.
+
+Shared Volumes support at most one writable attachment when write access is available for your organization. Read-only attachments can coexist with that writer.
+
+The Shared Volumes created in this guide are not suitable for databases, SQLite, lockfiles, or package installations that require symlinks. They do not support file locking, hard links, atomic rename, or general random and append writes.
+
+[Sandbox snapshots and backups](snapshots.md) do not include volume contents. Use [volume snapshots](#volume-snapshots) to save volume data.
 
 ## Create a volume
 
-| Field | Type | Default | Notes |
-|---|---|---|---|
-| `size_gb` | int 1–500 | `1` | Fixed after create |
-| `mount_path` | string | `/mnt/data` | Mount point inside the sandbox |
-| `sandbox_id` | string | — | Place the volume on that sandbox's host; auto-attach if the sandbox runs |
+Choose a name and a volume type. Volume names must be unique within your organization, regardless of capitalization.
 
-The call is synchronous. It returns when the disk is ready. If create fails, the API removes the volume. There is nothing to poll or clean up.
+| Field | Default | Description |
+|---|---|---|
+| `name` | Required | Volume name |
+| `type` | `local` | `local` or `shared` |
+| `size_gb` | `1` | Capacity from 1–500 GiB, subject to your organization’s limits |
+| `mount_path` | `/mnt/data` | Default directory for a Local Volume inside the sandbox |
+| `sandbox_id` | — | Local only: create beside this sandbox and attach if it is running |
 
-A new volume returns in state `available`. Pass a `sandbox_id` for a running sandbox and it returns `attached`. Omit `sandbox_id` and the API picks the host.
+This example creates a Shared Volume for reusable files.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
 
-const vol = await client.volumes.create({ size_gb: 10, sandbox_id: "sbx_01K…" });
+const volume = await client.volumes.create({
+  name: "project-data", type: "shared", size_gb: 10,
+});
 ```
 ```python
 from platinum import Platinum
 client = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
 
-vol = client.volumes.create(size_gb=10, sandbox_id="sbx_01K…")
+volume = client.volumes.create("project-data", type="shared", size_gb=10)
 ```
 ```bash
-pt volume create --size 10
+pt volume create --name project-data --type shared --size 10
 ```
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/volumes" \
   -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"size_gb": 10, "mount_path": "/mnt/data", "sandbox_id": "sbx_01K…"}'
+  -H "Content-Type: application/json" \
+  -d '{"name":"project-data","type":"shared","size_gb":10}'
 ```
 
-## Attach at sandbox create
+Use `type: "local"` for a Local Volume. Set `sandbox_id` when you want to use it with an existing sandbox.
 
-Pass `volume_ids` at create. The scheduler places the sandbox on the volumes' host. Each volume mounts at its own `mount_path` during boot.
+## Attach when creating a sandbox
+
+Pass `volumes` with a volume ID and an absolute mount path. Use a different mount path for each volume.
+
+For a Shared Volume, set `mode` to `ro` for read-only access. Set `subpath` to expose only a relative directory within the volume.
 
 ```ts
-const vol = await client.volumes.create({ size_gb: 10 });
-const sbx = await client.sandboxes.create(
-  { template: "pt-base", volume_ids: [vol.id as string] },
-  { waitForRunning: true },
-);
+const sandbox = await client.sandboxes.create({
+  template: "pt-base",
+  volumes: [{ volume_id: "vol_…", mount_path: "/mnt/project", mode: "ro" }],
+}, { waitForRunning: true });
 ```
 ```python
-vol = client.volumes.create(size_gb=10)
-sbx = client.sandboxes.create(template="pt-base", volume_ids=[vol["id"]], wait_for_running=True)
+sandbox = client.sandboxes.create(
+    template="pt-base",
+    volumes=[{"volume_id": "vol_…", "mount_path": "/mnt/project", "mode": "ro"}],
+    wait_for_running=True,
+)
 ```
 ```bash
-# no CLI flag — use: pt api POST /v1/sandboxes -d '{"template":"pt-base","volume_ids":["vol_…"]}'
+pt sandbox create --template pt-base --volume 'vol_…:/mnt/project::ro'
 ```
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"template": "pt-base", "volume_ids": ["vol_…"]}'
+  -H "Content-Type: application/json" \
+  -d '{"template":"pt-base","volumes":[{"volume_id":"vol_…","mount_path":"/mnt/project","mode":"ro"}]}'
 ```
+
+For Local Volumes, use `mode: "rw"`. Platinum places the sandbox on the volume’s host.
 
 ## Attach to a running sandbox
 
-The sandbox must run on the volume's host. Attach returns when the volume is mounted.
-
-Attachments survive `stop` and `start`. The volume comes back mounted. When you delete the sandbox, the volume returns to `available` with data intact. A failed start also releases the volume.
+Use the sandbox ID and the directory where you want the volume mounted. A Local Volume requires a sandbox on the same host.
 
 ```ts
-await client.volumes.attach("vol_…", "sbx_01K…", { mountPath: "/mnt/cache" });
+await client.volumes.attach("vol_…", "sbx_…", {
+  mountPath: "/mnt/project", mode: "ro",
+});
 ```
 ```python
-client.volumes.attach("vol_…", "sbx_01K…", mount_path="/mnt/cache")
+client.volumes.attach("vol_…", "sbx_…", mount_path="/mnt/project", mode="ro")
 ```
 ```bash
-pt volume attach vol_… --sandbox sbx_01K… --mount-path /mnt/cache
+pt volume attach vol_… --sandbox sbx_… --mount-path /mnt/project --mode ro
 ```
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/attach" \
   -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"sandbox_id": "sbx_01K…", "mount_path": "/mnt/cache"}'
+  -H "Content-Type: application/json" \
+  -d '{"sandbox_id":"sbx_…","mount_path":"/mnt/project","mode":"ro"}'
 ```
 
-## Move data between sandboxes
+A `200` response means the attachment is ready. A `202` response means it is still in progress. Check the volume’s attachments before using the mounted directory.
 
-Detach the volume, then attach it to another sandbox on the same host. Detach flushes all writes to disk. The next attach sees exactly what the last writer left.
+Attachments survive sandbox stops and starts. Deleting a sandbox keeps the volume data.
 
-## List and get
+## Upload files to a Shared Volume
 
-Pass `includeDeleted` to include deleted volume records in the list.
+Use the file API when the volume is detached or mounted read-only. Uploads require a known content length; SDKs calculate it for byte and file bodies.
 
 ```ts
-const vols = await client.volumes.list();
-const one  = await client.volumes.get("vol_…");
-const all  = await client.volumes.list({ includeDeleted: true });
+await client.volumes.files.upload(
+  "vol_…", "datasets/train.jsonl",
+  new TextEncoder().encode('{"text":"example"}\n'),
+  { contentType: "application/jsonl" },
+);
 ```
 ```python
-vols = client.volumes.list()
-one  = client.volumes.get("vol_…")
-all_ = client.volumes.list(include_deleted=True)
+client.volumes.upload(
+    "vol_…", "datasets/train.jsonl", b'{"text":"example"}\n',
+    content_type="application/jsonl",
+)
+```
+```bash
+pt volume files upload vol_… ./train.jsonl --path datasets/train.jsonl
+```
+```curl
+curl -sS -X PUT "$PT_API_URL/v1/volumes/vol_…/files?path=datasets/train.jsonl" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/jsonl" \
+  --data-binary @train.jsonl
+```
+
+Direct uploads have a default request limit of 128 MiB. Split larger datasets into smaller files.
+
+A `409` response can mean another file operation is in progress. Wait for it to finish before retrying.
+
+Shared Volumes support temporary download links. Direct uploads through presigned links are not supported.
+
+## Volume snapshots
+
+Volume snapshots save volume data separately from sandbox snapshots. These examples apply to Local Volumes and the Shared Volumes created in this guide.
+
+Detach a Local Volume before creating or restoring its snapshot. For Shared Volumes, detach writable attachments before creating a snapshot.
+
+```ts
+const snapshot = await client.volumes.snapshots.create("vol_…");
+```
+```python
+snapshot = client.volumes.create_snapshot("vol_…")
+```
+```bash
+pt volume snapshots create vol_…
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/snapshots" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{}'
+```
+
+Shared snapshots support up to 10,000 files and directory entries. Long file paths can reduce this limit. Split larger datasets across volumes.
+
+### Restore a snapshot
+
+Restore replaces the volume’s current data. Save any changes you need before restoring. Detach all Shared Volume attachments before restoring.
+
+Use the ID of a ready snapshot.
+
+```ts
+await client.volumes.snapshots.restore("vol_…", "vsnap_…");
+```
+```python
+client.volumes.restore_snapshot("vol_…", "vsnap_…")
+```
+```bash
+pt volume snapshots restore vol_… vsnap_…
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/snapshots/vsnap_…/restore" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{}'
+```
+
+If a Shared Volume restore fails, retry the same snapshot before writing new files.
+
+## List volumes
+
+```ts
+const volumes = await client.volumes.list();
+const volume = await client.volumes.get("vol_…");
+```
+```python
+volumes = client.volumes.list()
+volume = client.volumes.get("vol_…")
 ```
 ```bash
 pt volume list
 pt volume get vol_…
 ```
 ```curl
-# routes are listed in /docs/api — or use the SDK or CLI
+curl -sS "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS "$PT_API_URL/v1/volumes/vol_…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-## Detach
+## Detach a volume
+
+Close files and leave the mounted directory before detaching. If the volume is busy, stop the processes using it and retry.
+
+For a Shared Volume, specify the sandbox and mount path to select an attachment.
 
 ```ts
-await client.volumes.detach("vol_…");
+await client.volumes.detach("vol_…", { sandboxId: "sbx_…", mountPath: "/mnt/project" });
 ```
 ```python
-client.volumes.detach("vol_…")
+client.volumes.detach("vol_…", sandbox_id="sbx_…", mount_path="/mnt/project")
 ```
 ```bash
-pt volume detach vol_…
+pt volume detach vol_… --sandbox sbx_… --mount-path /mnt/project
 ```
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/detach" \
-  -H "Authorization: Bearer $PT_TOKEN" -d '{}'
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"sandbox_id":"sbx_…","mount_path":"/mnt/project"}'
 ```
 
-## Delete
+After detaching, you can attach the volume to another sandbox. Local Volumes still require the same host.
 
-Delete removes the data for good. The record stays for `include_deleted` listings, but the data is not recoverable. Delete fails while the volume is attached — detach first.
+## Delete a volume
+
+Deleting a volume permanently removes its data. Detach all attachments first. Delete Local Volume snapshots before deleting their volume.
+
+Deleting a Shared Volume also deletes its snapshots. Shared deletion can continue in the background; the volume remains in `deleting` state until it finishes.
 
 ```ts
 await client.volumes.delete("vol_…");
@@ -149,5 +258,21 @@ client.volumes.delete("vol_…")
 pt volume rm vol_…
 ```
 ```curl
-# route is listed in /docs/api — or use the SDK or CLI
+curl -sS -X DELETE "$PT_API_URL/v1/volumes/vol_…" \
+  -H "Authorization: Bearer $PT_TOKEN"
 ```
+
+## Limits and errors
+
+Your organization’s limits determine volume capacity, volume count, snapshots, and attachments per sandbox.
+
+| Response | What to do |
+|---|---|
+| `403` | Check whether your organization has access to the requested volume operation. |
+| `409` | Check attachment state, ongoing operations, or your volume count before retrying. |
+| `413` | Reduce the requested size or upload size. Check your remaining capacity. |
+| `429` | Wait before retrying; you have reached a request rate limit. |
+
+A quota rejection on a writable Shared Volume can appear as a filesystem input/output error during write or sync.
+
+Recursive directory deletion supports up to 10,000 entries per request. Delete smaller subdirectories if you reach this limit.

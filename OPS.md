@@ -148,6 +148,40 @@ Upgrade enrolled nodes with `infra/deploy-cache-nodes.sh`. The script preserves
 identity, TLS, the memory-limit drop-in, and cached data, then gates readiness and the
 exact binary SHA. Initial installation uses `install-cache-node.sh` once.
 
+### 3.2.1 An enrollment that never reaches ready
+
+Managed enrollment runs in two phases. Phase one is the pasted command and is read-only.
+Phase two is `platinum-cache-enroll.service`, a oneshot that polls the control plane for
+the approved disk plan and then applies it. A node stuck short of `ready` is almost always
+phase two, so look there first:
+
+```sh
+sudo systemctl status platinum-cache-enroll --no-pager --full
+sudo journalctl -u platinum-cache-enroll --since=-30m --no-pager
+```
+
+Read the stage the panel is showing before touching the box; it names the step that
+stalled. Common outcomes:
+
+- `awaiting disk choice` — nothing is wrong. Nobody has approved a disk in the panel yet.
+- The unit exited after a 401 or 403. The enrollment token expired or was revoked. Tokens
+  are single-use and time-boxed; re-mint in the panel and paste again. There is nothing to
+  clean up on the box, because phase one writes no state beyond the token file and the
+  unit.
+- `refused: <device> changed since inventory`. The plan is pinned to a device fingerprint
+  and the disk no longer matches. Re-run inventory and approve a fresh plan rather than
+  forcing it.
+- A refusal naming an existing filesystem or partition signature. This is the guard doing
+  its job. Confirm the disk really is disposable, then re-run with
+  `--allow-wipe-signatures` and type the serial at the box's terminal. Never work around
+  this from the control plane; nothing in the plan can unlock it, by design.
+
+The enrollment token lives at `/etc/platinum/cache-enroll-token` (0600) until the node
+registers. If you abandon an enrollment, remove that file and
+`systemctl disable --now platinum-cache-enroll`, then delete the pending row in the panel.
+Registration is the last networked step, so an abandoned enrollment leaves no registry row
+and no minted credential.
+
 ---
 
 ## 4. Knob inventory

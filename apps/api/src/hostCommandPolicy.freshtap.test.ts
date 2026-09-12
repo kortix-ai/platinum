@@ -360,8 +360,14 @@ describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
     const found = new Set<string>();
     for (const file of sources()) {
       const src = readFileSync(file, 'utf8');
-      for (let i = src.indexOf('enqueueHostCommand('); i !== -1; i = src.indexOf('enqueueHostCommand(', i + 1)) {
-        const m = /\bop:\s*([^\n]+)/.exec(src.slice(i, i + 900));
+      // Require an object literal after the call. A bare import or mention in a
+      // comment can otherwise consume an unrelated `op:` or `mode: 'rw'` from
+      // the next few hundred bytes and manufacture a host command that does not
+      // exist. Calls through a computed object were already intentionally
+      // skipped below because their operation was classified when first queued.
+      for (const call of src.matchAll(/enqueueHostCommand\s*\(\s*\{/g)) {
+        const i = call.index ?? 0;
+        const m = /\bop:\s*([^,\n]+)/.exec(src.slice(i, i + 900));
         if (!m) continue;
         // Handles `op: 'x'` and the ternary form `op: cond ? 'a' : 'b'`.
         // A computed op (`op: row.op as string`) yields no literal and is

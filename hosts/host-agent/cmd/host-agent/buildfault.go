@@ -43,6 +43,51 @@ func isDeferredNotFailed(op, errMsg string) bool {
 	return op == "sandbox.delete" && strings.Contains(errMsg, "deferred: another command is still executing")
 }
 
+// isSubjectGoneFailure mirrors the CP's isBenignCommandFailure backup arm: a
+// scheduled background copy whose sandbox was stopped or deleted between
+// enqueue and execution. The host answers "not running on this host", which is
+// the expected end of a sandbox's life, and the CP has filed exactly this as
+// cmd_failed_benign/warn since 2026-08-07 — but the PAGE is raised here, and
+// with no mirror the noisy side kept winning (2026-08-22 00:33: a customer
+// stopped their own box, the queued backup found it gone, an operator was
+// paged for it). Same disagreement-and-mirror shape as isTenantBuildInputFault
+// above. Narrow like the CP's rule: only the background-copy ops a user never
+// waits on; a failed exec or archive still pages.
+func isSubjectGoneFailure(op, errMsg string) bool {
+	if op != "sandbox.backup" && op != "sandbox.egress_policy" {
+		return false
+	}
+	return strings.Contains(errMsg, "not running on this host")
+}
+
+// isGuestIPConflictRefusal mirrors the CP's isGuestIpConflict (buildRetry.ts):
+// THIS host cannot serve THIS box because the guest address its memory snapshot
+// is pinned to is taken here, and another host can.
+//
+// The refusal itself is reclaimGuestIP doing its job and must never be softened
+// — a duplicate guest IP is the 2026-08-05 outage, where the two VMs ARP-fight,
+// DNS resolves over short UDP to the gateway, TCP dies, and the user reads it as
+// "no internet" with nothing marked failed. What is wrong is only who hears it.
+//
+// The control plane has filed this as start_replace_needed/warn and
+// cmd_failed_benign/warn since #649, and its comment states the case outright:
+// "A page here is a false positive by construction — nobody woken by it can do
+// anything a retry does not." The CP leaves the box 'stopped' so the next start
+// re-places it, with its memory image intact, on a host where the address is
+// free. Nothing is lost and nobody needs to act.
+//
+// But the page is raised HERE, and the host had no mirror — so on 2026-09-02 a
+// resume refusal produced a clean pair of warn events on the CP and a production
+// Error page from the host for the same failure, the same disagreement that
+// isTenantBuildInputFault and isSubjectGoneFailure above already exist to settle.
+//
+// Anchored on the CP's own substring so the two cannot drift: all three refusal
+// wordings in reclaimGuestIP (a live holder, a tracked sandbox holder, and an
+// untracked occupant) end in it, and it appears nowhere else.
+func isGuestIPConflictRefusal(errMsg string) bool {
+	return strings.Contains(errMsg, "refusing to double-allocate")
+}
+
 func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	if !strings.HasPrefix(op, "template.build") {
 		return false

@@ -1,6 +1,6 @@
 {
-  "id": "300d1eb7-262b-4982-8b74-963e2e4eaf8b",
-  "prevId": "3d03eb6f-7233-4306-86c9-8cd962dfd416",
+  "id": "608ddf9c-47a4-4cd2-a784-e1d7f25ecce0",
+  "prevId": "aa4bd10a-737c-408e-b40c-89bf33a2358d",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -56,6 +56,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "cache_node_id": {
+          "name": "cache_node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -95,6 +101,22 @@
           ],
           "isUnique": false,
           "where": "\"api_keys\".\"host_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "api_keys_cache_node_id_idx": {
+          "name": "api_keys_cache_node_id_idx",
+          "columns": [
+            {
+              "expression": "cache_node_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"api_keys\".\"cache_node_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -139,7 +161,12 @@
         }
       },
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "api_keys_one_machine_binding_ck": {
+          "name": "api_keys_one_machine_binding_ck",
+          "value": "not (\"api_keys\".\"host_id\" is not null and \"api_keys\".\"cache_node_id\" is not null)"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.app_config": {
@@ -2469,6 +2496,358 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.cache_node_bootstrap_tokens": {
+      "name": "cache_node_bootstrap_tokens",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "token_hash": {
+          "name": "token_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "node_id": {
+          "name": "node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "label": {
+          "name": "label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "endpoint": {
+          "name": "endpoint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "capacity_bytes": {
+          "name": "capacity_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "weight": {
+          "name": "weight",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 100
+        },
+        "created_by": {
+          "name": "created_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "used_at": {
+          "name": "used_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_by_cache_node_id": {
+          "name": "used_by_cache_node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "inventory": {
+          "name": "inventory",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "inventory_reported_at": {
+          "name": "inventory_reported_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "inventory_source_ip": {
+          "name": "inventory_source_ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "install_stage": {
+          "name": "install_stage",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "install_stage_at": {
+          "name": "install_stage_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "install_failed": {
+          "name": "install_failed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "plan": {
+          "name": "plan",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "plan_approved_at": {
+          "name": "plan_approved_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "plan_approved_by": {
+          "name": "plan_approved_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "cache_node_bootstrap_tokens_unused_idx": {
+          "name": "cache_node_bootstrap_tokens_unused_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"cache_node_bootstrap_tokens\".\"used_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "cache_node_bootstrap_tokens_node_id_idx": {
+          "name": "cache_node_bootstrap_tokens_node_id_idx",
+          "columns": [
+            {
+              "expression": "node_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "cache_node_bootstrap_tokens_token_hash_key": {
+          "name": "cache_node_bootstrap_tokens_token_hash_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "token_hash"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "cache_node_bootstrap_capacity_range_ck": {
+          "name": "cache_node_bootstrap_capacity_range_ck",
+          "value": "\"cache_node_bootstrap_tokens\".\"capacity_bytes\" between 1 and 32000000000000"
+        },
+        "cache_node_bootstrap_weight_range_ck": {
+          "name": "cache_node_bootstrap_weight_range_ck",
+          "value": "\"cache_node_bootstrap_tokens\".\"weight\" between 1 and 10000"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.cache_nodes": {
+      "name": "cache_nodes",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "label": {
+          "name": "label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "endpoint": {
+          "name": "endpoint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'registering'"
+        },
+        "capacity_bytes": {
+          "name": "capacity_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "used_bytes": {
+          "name": "used_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "weight": {
+          "name": "weight",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 100
+        },
+        "last_heartbeat": {
+          "name": "last_heartbeat",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agent_version": {
+          "name": "agent_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "cache_nodes_region_state_idx": {
+          "name": "cache_nodes_region_state_idx",
+          "columns": [
+            {
+              "expression": "region",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "cache_nodes_endpoint_key": {
+          "name": "cache_nodes_endpoint_key",
+          "columns": [
+            {
+              "expression": "endpoint",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "cache_nodes_capacity_range_ck": {
+          "name": "cache_nodes_capacity_range_ck",
+          "value": "\"cache_nodes\".\"capacity_bytes\" between 1 and 32000000000000"
+        },
+        "cache_nodes_used_nonnegative_ck": {
+          "name": "cache_nodes_used_nonnegative_ck",
+          "value": "\"cache_nodes\".\"used_bytes\" >= 0"
+        },
+        "cache_nodes_used_within_capacity_ck": {
+          "name": "cache_nodes_used_within_capacity_ck",
+          "value": "\"cache_nodes\".\"used_bytes\" <= \"cache_nodes\".\"capacity_bytes\""
+        },
+        "cache_nodes_weight_range_ck": {
+          "name": "cache_nodes_weight_range_ck",
+          "value": "\"cache_nodes\".\"weight\" between 1 and 10000"
+        },
+        "cache_nodes_state_ck": {
+          "name": "cache_nodes_state_ck",
+          "value": "\"cache_nodes\".\"state\" in ('registering','ready','draining','disabled')"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.cloud_providers": {
       "name": "cloud_providers",
       "schema": "",
@@ -3470,6 +3849,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "regional_cache_enabled": {
+          "name": "regional_cache_enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         },
         "created_at": {
           "name": "created_at",
@@ -5090,6 +5476,36 @@
         },
         "snap_refs_sidecar_key": {
           "name": "snap_refs_sidecar_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_refs_sidecar_size": {
+          "name": "snap_refs_sidecar_size",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_refs_descriptor_key": {
+          "name": "snap_refs_descriptor_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_refs_descriptor_etag": {
+          "name": "snap_refs_descriptor_etag",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_refs_generation": {
+          "name": "snap_refs_generation",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_capture_token": {
+          "name": "snap_capture_token",
           "type": "text",
           "primaryKey": false,
           "notNull": false
