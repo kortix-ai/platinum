@@ -3376,22 +3376,116 @@ if (import.meta.main) {
 // (localhost) that also reports its source version, so the deploy can confirm
 // the NEW color is serving + DB-reachable before draining the old one.
 const healthPort = parseInt(process.env.PT_HEALTH_PORT ?? '0');
+
+/**
+ * Identity of THIS process, echoed by the health listener and checked back.
+ *
+ * "Per-instance" is the entire purpose of this listener — it exists because a
+ * probe to the shared :3000 hits a random colour and so cannot gate a specific
+ * one. A per-instance listener that is not per-instance is worse than none: it
+ * reports on a process the prober did not ask about, and it does so silently.
+ */
+const HEALTH_INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+
+/**
+ * Refuse to start rather than answer for somebody else.
+ *
+ * TWO WAYS THIS LISTENER STOPS BEING PER-INSTANCE, and both were reachable.
+ *
+ *   SAME PORT AS THE API. The main listener sets SO_REUSEPORT so the blue and
+ *   green colours can share it. Point PT_HEALTH_PORT at a port another instance
+ *   is serving the API on and the two co-bind, and the kernel then hands each
+ *   new connection to one of them at random: roughly half of all requests to
+ *   EVERY route come back `{"status":"ok"}` in about a millisecond. A half-dead
+ *   deployment looks perfectly healthy to a prober and to half of real traffic.
+ *
+ *   SAME PORT AS ANOTHER INSTANCE'S HEALTH LISTENER. Same outcome, and the
+ *   blue-green gate is the thing it fools: cp-swap.sh polls until it sees
+ *   status:ok with the wanted version, so it only has to be answered by the
+ *   RIGHT instance once out of thirty tries to declare the wrong one healthy.
+ *
+ * So: this listener never sets reusePort, it refuses a port the API is on, and
+ * after binding it asks itself who answered. If the reply is not this process,
+ * the port is shared and the instance exits rather than serve a lie. Under
+ * systemd Restart=always that is a visible crash-loop, and cp-swap.sh's gate
+ * fails and keeps the old colour — both of which are what a misconfiguration
+ * should look like.
+ */
 if (healthPort > 0) {
-  Bun.serve({
-    port: healthPort,
-    hostname: '127.0.0.1',
-    async fetch() {
-      const version = {
-        version: SOURCE_VERSION,
-        sourceVersion: SOURCE_VERSION,
-        sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED),
-      };
-      try { await sql`select 1`; }
-      catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
-      return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
-    },
-  });
-  console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort}`);
+  if (healthPort === port) {
+    console.error(
+      `[control-plane] FATAL: PT_HEALTH_PORT=${healthPort} is the same as the API port. The API ` +
+      `listener sets SO_REUSEPORT, so the two would co-bind and roughly half of all requests to ` +
+      `every route would be answered by the health handler. Give each colour its own health port.`,
+    );
+    process.exit(1);
+  }
+  try {
+    Bun.serve({
+      port: healthPort,
+      hostname: '127.0.0.1',
+      // EXPLICIT, not merely the default. The whole value of this listener is
+      // that exactly one process answers on it; inheriting that from a default
+      // is how it would be lost to an unrelated change.
+      reusePort: false,
+      async fetch() {
+        const version = {
+          version: SOURCE_VERSION,
+          sourceVersion: SOURCE_VERSION,
+          sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED),
+          // Echoed so a prober — cp-swap.sh, or this process itself below — can
+          // tell WHICH instance answered, not merely that something did.
+          instanceId: HEALTH_INSTANCE_ID,
+          pid: process.pid,
+        };
+        try { await sql`select 1`; }
+        catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
+        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
+      },
+    });
+  } catch (e: any) {
+    // EADDRINUSE here is the GOOD case — the kernel refused the collision for
+    // us. Say what it means rather than leaving an opaque stack in the journal.
+    console.error(
+      `[control-plane] FATAL: could not bind the per-instance health port 127.0.0.1:${healthPort} ` +
+      `(${e?.message ?? e}). Another process already owns it. Each control-plane colour needs its ` +
+      `own PT_HEALTH_PORT; a shared one makes the blue-green gate report on the wrong instance.`,
+    );
+    process.exit(1);
+  }
+  console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort} (instance ${HEALTH_INSTANCE_ID})`);
+  // WHO ANSWERED? A successful bind does not prove exclusivity — SO_REUSEPORT
+  // set by the OTHER socket is enough to make two binds succeed on some paths,
+  // and that is the case that produces no error at all. Ask, and refuse if the
+  // answer is somebody else.
+  void (async () => {
+    for (let i = 0; i < 5; i++) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${healthPort}/`, {
+          signal: AbortSignal.timeout(2_000),
+        });
+        const body = await r.json() as { instanceId?: string; pid?: number };
+        if (body?.instanceId === HEALTH_INSTANCE_ID) return;    // ours, exclusively
+        console.error(
+          `[control-plane] FATAL: the per-instance health port ${healthPort} is SHARED — a probe of ` +
+          `our own health port was answered by instance ${body?.instanceId ?? '<unknown>'} ` +
+          `(pid ${body?.pid ?? '?'}), not by this process (${HEALTH_INSTANCE_ID}, pid ${process.pid}). ` +
+          `Requests to this port are being split between processes at random, so it cannot gate a ` +
+          `deploy and cannot be trusted by a monitor. Give each colour its own PT_HEALTH_PORT.`,
+        );
+        process.exit(1);
+      } catch {
+        // A transient failure on our own loopback is not evidence of a
+        // collision. Retry a few times; only a reply from somebody ELSE is
+        // grounds to refuse.
+        await Bun.sleep(200);
+      }
+    }
+    console.warn(
+      `[control-plane] could not verify exclusive ownership of health port ${healthPort} — ` +
+      'the listener is bound but a self-probe never answered.',
+    );
+  })();
 }
 
 // Graceful shutdown. Without this a `systemctl restart platinum-control-plane`
