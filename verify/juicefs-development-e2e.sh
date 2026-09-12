@@ -860,6 +860,30 @@ require_sha "$sha_reader_b"
 [[ "$(guest_exec "$sandbox_b" 'sha256sum /mnt/juicefs-rw-b/a.txt | awk "{print \$1}"')" == "$sha_a" ]] || die 'cross-host close/reopen checksum mismatch B<-A'
 guest_exec "$sandbox_a" 'set -eu; printf rename > /mnt/juicefs-rw-a/rename.staging; mv -f /mnt/juicefs-rw-a/rename.staging /mnt/juicefs-rw-a/rename.final; test ! -e /mnt/juicefs-rw-a/rename.staging; test -s /mnt/juicefs-rw-a/rename.final' >/dev/null
 
+# install_fcntl_probe / try_fcntl: a non-blocking POSIX byte-range lock attempt
+# that reports which way it went. All four lock cells need it, and nesting a
+# heredoc inside a command substitution is a readability trap, so the probe is
+# written into the guest once and then just invoked. LOCK_NB rather than a
+# timeout: a lock that is not carried is granted instantly, and one that is
+# carried is refused instantly, so there is nothing to wait for.
+install_fcntl_probe() {
+  guest_exec "$1" 'set -eu; cat > /tmp/pt-try-fcntl.py <<"PY"
+import fcntl, sys
+handle = open(sys.argv[1], "a+", encoding="utf-8")
+try:
+    fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    print("blocked")
+else:
+    print("acquired")
+PY
+test -s /tmp/pt-try-fcntl.py' >/dev/null || die "could not install the fcntl probe in $1"
+}
+
+try_fcntl() {
+  guest_exec "$1" "python3 /tmp/pt-try-fcntl.py $2"
+}
+
 # Cross-host advisory locking: THE CONTRACT IS THAT THERE IS NONE.
 #
 # Measured on two hosts, 2026-09-02. Taken directly on the JuiceFS mount,
@@ -890,6 +914,31 @@ sleep 2; test -e /mnt/juicefs-rw-a/flock.held' >/dev/null \
 [[ "$(guest_exec "$sandbox_b" 'set -eu
 if flock -w 3 -x /mnt/juicefs-rw-b/flock.lock -c true; then echo acquired; else echo blocked; fi')" == acquired ]] \
   || die 'cross-host guest flock now EXCLUDES: the export appears to carry guest locks. That is an improvement — update docs/juicefs-client-parity.md and this step together.'
+# The same negative contract for POSIX byte-range locks. flock(2) and
+# fcntl(F_SETLK) are different layers and the guest kernel decides each of them
+# separately, so proving one says nothing about the other -- and the fcntl
+# counter handoff below asserts VISIBILITY, never exclusion, so it would pass
+# either way. This is the missing cell: a holder that is proven to hold, and a
+# peer on the other host that is expected to be granted anyway.
+guest_exec "$sandbox_a" 'set -eu; rm -f /mnt/juicefs-rw-a/fcntl.held
+cat > /tmp/hold-fcntl.py <<"PY"
+import fcntl, sys, time
+handle = open(sys.argv[1], "w+", encoding="utf-8")
+fcntl.lockf(handle, fcntl.LOCK_EX)
+open(sys.argv[2], "w", encoding="utf-8").close()
+time.sleep(15)
+PY
+setsid python3 /tmp/hold-fcntl.py /mnt/juicefs-rw-a/fcntl.excl.lock /mnt/juicefs-rw-a/fcntl.held </dev/null >/dev/null 2>&1 &
+sleep 2; test -e /mnt/juicefs-rw-a/fcntl.held' >/dev/null \
+  || die 'cross-host fcntl fixture never took the lock, so the observation below would be vacuous'
+install_fcntl_probe "$sandbox_a"
+install_fcntl_probe "$sandbox_b"
+# The holding guest must refuse itself first, or "the peer was granted" proves
+# nothing about where the lock stopped travelling.
+[[ "$(try_fcntl "$sandbox_a" /mnt/juicefs-rw-a/fcntl.excl.lock)" == blocked ]] \
+  || die 'the fcntl holder does not even exclude its own guest, so the cross-guest observation would be vacuous'
+[[ "$(try_fcntl "$sandbox_b" /mnt/juicefs-rw-b/fcntl.excl.lock)" == acquired ]] \
+  || die 'cross-host guest fcntl now EXCLUDES: the export appears to carry guest POSIX locks. That is an improvement — update docs/juicefs-client-parity.md and this step together.'
 guest_exec "$sandbox_a" 'set -eu; python3 - <<"PY"
 import fcntl, time
 with open("/mnt/juicefs-rw-a/fcntl.counter", "w+") as f:
@@ -947,6 +996,25 @@ sleep 2; test -e /mnt/juicefs-rw-b/same-host-flock.held' >/dev/null \
 [[ "$(guest_exec "$sandbox_ro" 'set -eu
 if flock -w 3 -x /mnt/juicefs-rw-b-peer/same-host-flock.lock -c true; then echo acquired; else echo blocked; fi')" == acquired ]] \
   || die 'same-host guest flock now EXCLUDES — update docs/juicefs-client-parity.md and this step together.'
+# The fourth cell: POSIX byte-range locks between two guests on ONE host. Same
+# reasoning as the cross-host fcntl step -- the guest kernel decides flock(2) and
+# fcntl(F_SETLK) separately, so neither cell stands in for the other.
+guest_exec "$sandbox_b" 'set -eu; rm -f /mnt/juicefs-rw-b/same-host-fcntl.held
+cat > /tmp/hold-fcntl.py <<"PY"
+import fcntl, sys, time
+handle = open(sys.argv[1], "w+", encoding="utf-8")
+fcntl.lockf(handle, fcntl.LOCK_EX)
+open(sys.argv[2], "w", encoding="utf-8").close()
+time.sleep(12)
+PY
+setsid python3 /tmp/hold-fcntl.py /mnt/juicefs-rw-b/same-host-fcntl.lock /mnt/juicefs-rw-b/same-host-fcntl.held </dev/null >/dev/null 2>&1 &
+sleep 2; test -e /mnt/juicefs-rw-b/same-host-fcntl.held' >/dev/null \
+  || die 'same-host fcntl fixture never took the lock'
+install_fcntl_probe "$sandbox_ro"
+[[ "$(try_fcntl "$sandbox_b" /mnt/juicefs-rw-b/same-host-fcntl.lock)" == blocked ]] \
+  || die 'the same-host fcntl holder does not even exclude its own guest, so the peer observation would be vacuous'
+[[ "$(try_fcntl "$sandbox_ro" /mnt/juicefs-rw-b-peer/same-host-fcntl.lock)" == acquired ]] \
+  || die 'same-host guest fcntl now EXCLUDES — update docs/juicefs-client-parity.md and this step together.'
 detach_fixture "$volume_id" "$sandbox_ro" /mnt/juicefs-rw-b-peer "$run_id-same-host-rw-detach-peer"
 attach_and_wait "$volume_id" "$sandbox_ro" /mnt/juicefs-ro ro "$run_id-same-host-ro-reattach"
 guest_exec "$sandbox_ro" 'set -eu; test -r /mnt/juicefs-ro/same-host-b.txt; test -r /mnt/juicefs-ro/same-host-peer.txt' >/dev/null
