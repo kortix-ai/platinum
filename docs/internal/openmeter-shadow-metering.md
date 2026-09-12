@@ -215,9 +215,9 @@ with local CPU.
 | 16 000 streams, 300 s | 2 385 600 | 2 385 600 | 2 385 600 | 39 677 | 0 |
 | 1 500 streams, 200 s | 596 100 | 596 100 | 596 100 | 6 026 | 0 |
 
-Across the whole campaign ClickHouse held **356 654 events under 356 654
-distinct ids**: nothing was delivered twice, including under three concurrent
-exporters.
+Across the whole campaign — every phase, every outage, every restart, and three
+concurrent exporters draining one outbox — ClickHouse held **551 547 events
+under 551 547 distinct ids**. Nothing was stored twice.
 
 ### Where the load actually lands
 
@@ -258,9 +258,9 @@ aggregator's own totals.
 | --- | --- | --- | --- | --- | --- |
 | openmeter API | 0 | 0 | no | first delivery 1.9 s after restore, 30 000 rows drained in 31 s | exact |
 | sink worker | **30 000** | 0 | no | nothing to recover; visible 37 s later | exact |
-| kafka | 0 | 0 | no | first delivery 26 s after restore, drained in 150 s | **see below** |
-| clickhouse | **30 000** | 0 | no | nothing to recover | **see below** |
-| redis | **30 000** | 0 | no | nothing to recover | **see below** |
+| kafka | 0 | 0 | no | first delivery 26 s after restore, drained in 150 s | exact, after a sink restart |
+| clickhouse | **30 000** | 0 | no | nothing to recover | exact, after a sink restart |
+| redis | **30 000** | 0 | no | nothing to recover | exact, after a sink restart |
 
 Two things generalise from that table.
 
@@ -289,8 +289,11 @@ the exporter kept reporting success. The last three rows of the table above are
 all that one wedge.
 
 Recovery is an operator action — `docker compose -p ptom-shadow restart
-sink-worker` — after which lag drained at roughly 540 events/s and the totals
-converged. Nothing in the aggregator's own health surface would have raised it.
+sink-worker` — after which lag drained at roughly 540 events/s, reached zero,
+and **all five cases then reported exact parity: 90 000 against 90 000**.
+Nothing was lost; it was unqueryable for 20 minutes while every health signal
+the aggregator publishes said otherwise. Nothing in that health surface would
+have raised it.
 The reconciliation sweep and its freshness gauge are the only signals that would
 have, which is the concrete reason Phase 1 ships them rather than leaving
 reconciliation unscheduled.
