@@ -64,7 +64,7 @@ import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageWindow, compactReadFrom } from './usageSource';
-import { isOverLimit, spendGateDiagnostics } from './spendLimits';
+import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
@@ -2422,6 +2422,29 @@ app.get('/metrics', async (c) => {
     `platinum_spend_gate_failopen_total{scope="org",reason="period"} ${orgGate.staleOpenedByPeriod}`,
     `platinum_spend_gate_failopen_total{scope="user",reason="age"} ${userGate.staleOpenedByAge}`,
     `platinum_spend_gate_failopen_total{scope="user",reason="period"} ${userGate.staleOpenedByPeriod}`,
+    // WHY the gate is about to go stale, not just that it has. Each organization
+    // in the sweep costs one month-to-date aggregate over its own
+    // billing_events rows, so the sweep gets slower every day of the month and
+    // resets on the 1st — measured ~0.59 µs/row (1k rows 0.9 ms, 611k rows
+    // 359 ms). Watch the total against platinum_spend_sweep_budget_ms: when it
+    // crosses, verdicts start ageing out and the gate fails OPEN, which is
+    // enforcement silently stopping. The structural fix is fewer rows (the
+    // compact usage segments behind billing.compact_read_from), not a faster
+    // query — the rows genuinely have to be summed.
+    `# HELP platinum_spend_sweep_ms Wall time of the last spend-limit sweep. Grows with month-to-date rows.`,
+    `# TYPE platinum_spend_sweep_ms gauge`,
+    `platinum_spend_sweep_ms ${spendSweepStats()?.totalMs ?? -1}`,
+    `# HELP platinum_spend_sweep_orgs Organizations evaluated in the last sweep.`,
+    `# TYPE platinum_spend_sweep_orgs gauge`,
+    `platinum_spend_sweep_orgs ${spendSweepStats()?.orgs ?? -1}`,
+    `# HELP platinum_spend_sweep_org_ms Per-organization cost in the last sweep, by quantile.`,
+    `# TYPE platinum_spend_sweep_org_ms gauge`,
+    `platinum_spend_sweep_org_ms{q="median"} ${spendSweepStats()?.medianMs ?? -1}`,
+    `platinum_spend_sweep_org_ms{q="p95"} ${spendSweepStats()?.p95Ms ?? -1}`,
+    `platinum_spend_sweep_org_ms{q="max"} ${spendSweepStats()?.slowestOrgMs ?? -1}`,
+    `# HELP platinum_spend_sweep_budget_ms Sweep duration at which cp.spendlimits.sweep_slow is raised, derived from the gate's max verdict age.`,
+    `# TYPE platinum_spend_sweep_budget_ms gauge`,
+    `platinum_spend_sweep_budget_ms ${SPEND_SWEEP_BUDGET_MS}`,
     `# HELP platinum_billing_ledger_guard 1 when every uniqueness key the money path claims through is enforcing. 0 means grants and debits are NOT idempotent. -1 means the guard has not been probed yet.`,
     `# TYPE platinum_billing_ledger_guard gauge`,
     `platinum_billing_ledger_guard ${guard === null ? -1 : guard.ok ? 1 : 0}`,
