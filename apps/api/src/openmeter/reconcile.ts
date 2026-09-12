@@ -12,7 +12,7 @@
 // total.
 
 import { sql } from 'drizzle-orm';
-import { usageEvents } from '../usageSource';
+import { usageWindow } from '../usageSource';
 import { exportSubject, type UsageMeter } from './contract';
 
 /** Parity is not a boolean.
@@ -113,10 +113,14 @@ export type ReconcileDeps = {
 export async function reconcilePeriod(deps: ReconcileDeps, orgId: string, meter: UsageMeter,
   periodStart: string, periodEnd: string): Promise<PeriodParity> {
 
+  // The canonical union already bounds itself to the window it was built with,
+  // so the caller must not re-apply a `ts` predicate: `usageWindow` is the seam
+  // that decides which representation answers for that interval, and a second
+  // predicate on the outside would silently disagree with it.
   const [nativeRow]: any = await deps.db.execute(sql`
-    SELECT COALESCE(SUM(quantity), 0)::bigint AS q FROM ${usageEvents} u
-     WHERE u.org_id = ${orgId} AND u.event_type = 'sandbox.requests'
-       AND u.ts >= ${periodStart}::timestamptz AND u.ts < ${periodEnd}::timestamptz`) as any[];
+    SELECT COALESCE(SUM(quantity), 0)::bigint AS q
+      FROM ${usageWindow(Date.parse(periodStart), Date.parse(periodEnd))} u
+     WHERE u.org_id = ${orgId} AND u.event_type = 'sandbox.requests'`) as any[];
 
   const [capturedRow]: any = await deps.db.execute(sql`
     SELECT COALESCE(SUM(quantity), 0)::bigint AS q,
@@ -175,9 +179,9 @@ async function missingEventIds(deps: ReconcileDeps, orgId: string, meter: UsageM
 /** Organizations with any native request usage in the period. Drives a sweep. */
 export async function orgsWithUsage(deps: ReconcileDeps, periodStart: string, periodEnd: string): Promise<string[]> {
   const rows: any = await deps.db.execute(sql`
-    SELECT DISTINCT u.org_id FROM ${usageEvents} u
-     WHERE u.event_type = 'sandbox.requests'
-       AND u.ts >= ${periodStart}::timestamptz AND u.ts < ${periodEnd}::timestamptz`);
+    SELECT DISTINCT u.org_id
+      FROM ${usageWindow(Date.parse(periodStart), Date.parse(periodEnd))} u
+     WHERE u.event_type = 'sandbox.requests'`);
   return (rows as any[]).map(r => r.org_id);
 }
 

@@ -262,6 +262,18 @@ export async function addCredits(args: AddCreditsArgs): Promise<{ applied: boole
   return { applied: res.applied, balanceMicros: res.balanceMicros };
 }
 
+export interface UseCreditsResult {
+  /**
+   * false == this exact key was ALREADY applied (or the amount rounded to zero);
+   * no ledger row was written and the balance did NOT move.
+   *
+   * A settlement MUST branch on this before it touches any counter that claims
+   * to mirror the ledger. See the type doc below.
+   */
+  applied: boolean;
+  balanceMicros: number;
+}
+
 /**
  * Debit an org for metered usage. `idempotencyKey` is required so a replayed
  * cycle (or a human replaying an un-applied debit from the warn log) collapses
@@ -271,6 +283,19 @@ export async function addCredits(args: AddCreditsArgs): Promise<{ applied: boole
  * That is what makes "metered" and "charged" the same event rather than two
  * hopeful steps: there is no window in which usage is recorded, the watermark
  * has advanced past it, and the money was never taken.
+ *
+ * WHY THIS RETURNS `applied` AND NOT JUST THE BALANCE. The claim INSERT dedups
+ * on the idempotency key, so a replayed debit correctly moves NOTHING — but the
+ * old signature (a bare balance) could not say so, and every settlement path
+ * therefore added the amount to billing_usage_period_org.debited_micros
+ * unconditionally. That column is the CASH TRUTH: it is what makes
+ * reconcileAccruals an exact equality against credit_ledger rather than a
+ * tolerance. One deduped debit inflates it, and the reconciler then reports
+ * `ledger_mismatch` on billing that is actually correct — or, worse, buries a
+ * real over-debit in that noise, on the very report that gates the enforcement
+ * rollout. Dedup being rare today (the watermark compare-and-swap makes these
+ * keys unique in practice) is exactly what makes it a latent corruption rather
+ * than a visible one.
  */
 export async function useCredits(args: {
   orgId: string;
@@ -279,12 +304,16 @@ export async function useCredits(args: {
   description?: string;
   metadata?: Record<string, unknown>;
   tx?: CreditExecutor;
-}): Promise<number> {
+}): Promise<UseCreditsResult> {
   // Sub-µ$ amounts round to a zero-value row, which applyCreditAdjustment
   // refuses outright. Report the balance instead of throwing — and never open a
-  // second connection while the caller holds a transaction open.
+  // second connection while the caller holds a transaction open. Nothing was
+  // written, so this is applied=false for the same reason a replay is.
   if (!(Math.round(args.amountMicros) > 0)) {
-    return args.tx ? await getBalance(args.tx, args.orgId) : (await getAccount(args.orgId)).balanceMicros;
+    const balanceMicros = args.tx
+      ? await getBalance(args.tx, args.orgId)
+      : (await getAccount(args.orgId)).balanceMicros;
+    return { applied: false, balanceMicros };
   }
   const res = await applyCreditAdjustment({
     orgId: args.orgId,
@@ -296,7 +325,7 @@ export async function useCredits(args: {
     metadata: args.metadata,
     tx: args.tx,
   });
-  return res.balanceMicros;
+  return { applied: res.applied, balanceMicros: res.balanceMicros };
 }
 
 // Recent ledger rows for an org (newest first). Surfaces type/reason/external_ref

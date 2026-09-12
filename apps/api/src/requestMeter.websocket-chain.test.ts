@@ -5,6 +5,16 @@ import { afterAll, expect, test } from 'bun:test';
 import { makeWsProxyHandlers, prepareWsProxy, type WsProxyData } from '../../edge/src/wsProxy';
 import { openSandboxProxyUpstream, closeSandboxProxyUpstream, forwardSandboxProxyMessage, type SandboxProxyWSData } from './sandboxProxy';
 import { pendingRequests } from './requestMeter';
+import { __setConfigLoadedForTest } from './config';
+
+// THE PRECONDITION THIS FILE NEEDS STATED. The request meter admits nothing
+// until the configuration has been read once — capturing against an unloaded
+// cache would freeze OUR default price and OUR default write mode into a
+// receipt, permanently. server.ts awaits loadConfig() before it serves, so a
+// real request always arrives after that; this file builds its own servers and
+// never boots the control plane, so it declares the precondition instead of
+// inheriting it. Nothing else about the chain under test involves config.
+__setConfigLoadedForTest(true);
 
 const guest = Bun.serve<{ path: string }>({
   hostname: '127.0.0.1', port: 0,

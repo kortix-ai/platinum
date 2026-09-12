@@ -3,7 +3,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { bumpRequests, flushRequestUsage, pendingRequests } from './requestMeter';
-import { setConfig, K } from './config';
+import { setConfig, loadConfig, K } from './config';
 import { getSandboxUsage, getOrgUsageSeries } from './billing';
 
 // A REQUEST IS BILLED ONCE. Counted at the proxy, flushed by the sampler as a
@@ -11,11 +11,15 @@ import { getSandboxUsage, getOrgUsageSeries } from './billing';
 // the sandbox's usage — and a second flush must not bill the same requests.
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', templateId = '', sbxId = '';
+let billingConfigSnapshot: any[] = [];
 const rows = async () => pg!`SELECT quantity, unit_price_micros, size_class, event_type FROM billing_events WHERE sandbox_id = ${sbxId} ORDER BY ts`;
 
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
+  billingConfigSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
+                                     FROM app_config
+                                    WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})`;
   orgId = await makeOrg(pg); templateId = await makeTemplate(pg);
   sbxId = await makeSandbox(pg, { orgId, templateId }, { runtime: 'cell', state: 'running' });
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.int');
@@ -29,6 +33,12 @@ afterAll(async () => {
   await pg`DELETE FROM sandboxes WHERE org_id = ${orgId}`;
   await pg`DELETE FROM templates WHERE id = ${templateId}`;
   await cleanupOrg(pg, orgId);
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})`;
+  for (const row of billingConfigSnapshot) {
+    await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+             VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+  }
+  await loadConfig();
   await pg.end();
 });
 

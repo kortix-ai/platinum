@@ -1,5 +1,5 @@
 {
-  "id": "31e1cb53-32d8-4fe3-a948-bbd8ecd819d6",
+  "id": "cf60011c-d40c-4110-9392-063cbdce5048",
   "prevId": "2de8c11d-7bb4-40bb-8a96-2f77590cf581",
   "version": "7",
   "dialect": "postgresql",
@@ -2189,276 +2189,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.billing_usage_outbox": {
-      "name": "billing_usage_outbox",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "schema_version": {
-          "name": "schema_version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "meter": {
-          "name": "meter",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "sandbox_id": {
-          "name": "sandbox_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "usage_ts": {
-          "name": "usage_ts",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "quantity": {
-          "name": "quantity",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "unit": {
-          "name": "unit",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "settlement_ref": {
-          "name": "settlement_ref",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "settlement_from": {
-          "name": "settlement_from",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "settlement_to": {
-          "name": "settlement_to",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "payload": {
-          "name": "payload",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "attempt": {
-          "name": "attempt",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "last_error": {
-          "name": "last_error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "available_at": {
-          "name": "available_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "lease_owner": {
-          "name": "lease_owner",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "lease_expires_at": {
-          "name": "lease_expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "delivered_at": {
-          "name": "delivered_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "billing_usage_outbox_delivery_idx": {
-          "name": "billing_usage_outbox_delivery_idx",
-          "columns": [
-            {
-              "expression": "state",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "available_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "billing_usage_outbox_org_delivery_idx": {
-          "name": "billing_usage_outbox_org_delivery_idx",
-          "columns": [
-            {
-              "expression": "state",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "available_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "billing_usage_outbox_lease_idx": {
-          "name": "billing_usage_outbox_lease_idx",
-          "columns": [
-            {
-              "expression": "state",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "lease_expires_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "billing_usage_outbox_reconcile_idx": {
-          "name": "billing_usage_outbox_reconcile_idx",
-          "columns": [
-            {
-              "expression": "org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "meter",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "usage_ts",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "billing_usage_outbox_state_ck": {
-          "name": "billing_usage_outbox_state_ck",
-          "value": "\"billing_usage_outbox\".\"state\" in ('pending', 'delivering', 'delivered', 'quarantined')"
-        },
-        "billing_usage_outbox_attempt_ck": {
-          "name": "billing_usage_outbox_attempt_ck",
-          "value": "\"billing_usage_outbox\".\"attempt\" >= 0"
-        },
-        "billing_usage_outbox_quantity_ck": {
-          "name": "billing_usage_outbox_quantity_ck",
-          "value": "\"billing_usage_outbox\".\"quantity\" > 0"
-        },
-        "billing_usage_outbox_settlement_ck": {
-          "name": "billing_usage_outbox_settlement_ck",
-          "value": "\"billing_usage_outbox\".\"settlement_from\" >= 0 and \"billing_usage_outbox\".\"settlement_to\" > \"billing_usage_outbox\".\"settlement_from\" and \"billing_usage_outbox\".\"quantity\" = \"billing_usage_outbox\".\"settlement_to\" - \"billing_usage_outbox\".\"settlement_from\""
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.billing_usage_period_org": {
       "name": "billing_usage_period_org",
       "schema": "",
@@ -2671,6 +2401,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "period_start": {
+          "name": "period_start",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
         "bill_state": {
           "name": "bill_state",
           "type": "text",
@@ -2748,6 +2484,19 @@
           "notNull": true,
           "default": 0
         },
+        "settled_through": {
+          "name": "settled_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settle_count": {
+          "name": "settle_count",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "close_reason": {
           "name": "close_reason",
           "type": "text",
@@ -2811,8 +2560,8 @@
           "method": "btree",
           "with": {}
         },
-        "billing_usage_segments_org_time_idx": {
-          "name": "billing_usage_segments_org_time_idx",
+        "billing_usage_segments_org_end_idx": {
+          "name": "billing_usage_segments_org_end_idx",
           "columns": [
             {
               "expression": "org_id",
@@ -2821,10 +2570,10 @@
               "nulls": "last"
             },
             {
-              "expression": "started_at",
+              "expression": "ended_at",
               "isExpression": false,
-              "asc": false,
-              "nulls": "first"
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
@@ -2832,11 +2581,101 @@
           "method": "btree",
           "with": {}
         },
-        "billing_usage_segments_open_uniq": {
-          "name": "billing_usage_segments_open_uniq",
+        "billing_usage_segments_sbx_end_idx": {
+          "name": "billing_usage_segments_sbx_end_idx",
           "columns": [
             {
               "expression": "sandbox_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "ended_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_end_idx": {
+          "name": "billing_usage_segments_end_idx",
+          "columns": [
+            {
+              "expression": "ended_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_org_period_idx": {
+          "name": "billing_usage_segments_org_period_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "period_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_user_period_idx": {
+          "name": "billing_usage_segments_user_period_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "period_start",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "billing_usage_segments_open_res_uniq": {
+          "name": "billing_usage_segments_open_res_uniq",
+          "columns": [
+            {
+              "expression": "sandbox_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "bill_state",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2867,7 +2706,20 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "billing_usage_segments_sane_chk": {
+          "name": "billing_usage_segments_sane_chk",
+          "value": "\n    \"billing_usage_segments\".\"cpu_secs\" >= 0 AND \"billing_usage_segments\".\"ram_gib_secs\" >= 0 AND \"billing_usage_segments\".\"storage_gib_secs\" >= 0\n    AND \"billing_usage_segments\".\"billed_secs\" >= 0 AND \"billing_usage_segments\".\"settle_count\" >= 0\n    AND \"billing_usage_segments\".\"bill_state\" IN ('compute', 'storage')\n    AND \"billing_usage_segments\".\"settled_through\" >= \"billing_usage_segments\".\"started_at\""
+        },
+        "billing_usage_segments_close_aligned_chk": {
+          "name": "billing_usage_segments_close_aligned_chk",
+          "value": "\"billing_usage_segments\".\"ended_at\" IS NULL OR \"billing_usage_segments\".\"ended_at\" = \"billing_usage_segments\".\"settled_through\""
+        },
+        "billing_usage_segments_billed_span_chk": {
+          "name": "billing_usage_segments_billed_span_chk",
+          "value": "\"billing_usage_segments\".\"billed_secs\" <= EXTRACT(EPOCH FROM (\"billing_usage_segments\".\"settled_through\" - \"billing_usage_segments\".\"started_at\"))"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.cache_node_bootstrap_tokens": {
@@ -8320,6 +8172,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "seg_writer_at": {
+          "name": "seg_writer_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},

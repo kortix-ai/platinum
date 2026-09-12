@@ -7,6 +7,16 @@
 // listens first.
 import { test, expect } from 'bun:test';
 
+// THE PRECONDITION THIS FILE NEEDS STATED. The request meter admits nothing
+// until the configuration has been read once — capturing against an unloaded
+// cache would freeze OUR default price and OUR default write mode into a
+// receipt, permanently. server.ts awaits loadConfig() before it serves, so a
+// real upgrade always arrives after that; this file drives the proxy directly
+// and never boots the control plane, so it declares the precondition rather
+// than inheriting it. Nothing else here involves config.
+import { __setConfigLoadedForTest } from './config';
+__setConfigLoadedForTest(true);
+
 const edge = Bun.serve<{ drop?: boolean }>({
   port: 0, hostname: '127.0.0.1',
   fetch(req, srv) {

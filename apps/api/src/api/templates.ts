@@ -581,7 +581,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const scope = adminCrossOrg
       ? sqlExpr`true`
       : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
-    const where = nameFilter ? sqlExpr`${scope} AND name = ${nameFilter}` : scope;
+    // Deprecated rows are internal audit records, including soft-deleted templates.
+    // Filter before pagination and reuse the predicate for the total count.
+    const visible = sqlExpr`${scope} AND state <> 'deprecated'`;
+    const where = nameFilter ? sqlExpr`${visible} AND name = ${nameFilter}` : visible;
     // EXCLUDE the multi-KB build_logs blob from the list view. Each row was
     // shipping ~31 KiB of buildLogs that the dashboard's <Templates/> grid
     // never reads — only the (per-template) GET /:id detail page does.
