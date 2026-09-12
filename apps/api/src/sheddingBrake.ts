@@ -10,13 +10,23 @@
 // successful requests — did not OOM, because nothing was churning. The control
 // was inverted: the faster it shed, the faster it died.
 //
+// WHAT THE BRAKE IS AND IS NOT CREDITED WITH. A later paired experiment
+// ablated it: with PT_SHED_DELAY_MS=0, and again with PT_SPAWN_TX_MAX=0 and
+// platinum_shed_braked_total at 0 so the brake never fired, the control plane
+// survived the same load anyway. What removed that collapse was the deferred
+// capacity recompute unwedging the create pool — no wedge, no auth-lane
+// saturation, no refusal storm. The brake is not what prevents an OOM, and at
+// about 1,536 offered concurrency both arms are killed identically with it
+// actively engaged. What it measurably delivers is roughly a third fewer shed
+// 503s and a Retry-After a client can act on.
+//
 // So the shed is not free any more. Three things, in order of how much they do:
 //
-//   1. A DELAY before the refusal. This is the whole fix. It converts an
-//      unbounded retry rate into a bounded one without needing the client to
-//      cooperate: a client that retries instantly still cannot exceed
-//      1/DELAY per connection. Jittered, because a fixed delay re-synchronises
-//      every retrying client into one wavefront.
+//   1. A DELAY before the refusal. This is the load-bearing part of the brake.
+//      It converts an unbounded retry rate into a bounded one without needing
+//      the client to cooperate: a client that retries instantly still cannot
+//      exceed 1/DELAY per connection. Jittered, because a fixed delay
+//      re-synchronises every retrying client into one wavefront.
 //
 //   2. A BOUND ON THE DELAYED SET. A delay holds the request object, its URL and
 //      its socket alive for the duration, so an unbounded number of delayed
