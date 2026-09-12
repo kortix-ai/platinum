@@ -1,0 +1,121 @@
+name: Repair Host Placement Configuration
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Fleet environment
+        type: choice
+        options: [Development, Staging, Production]
+        default: Development
+        required: true
+      host:
+        description: Host public IP
+        required: true
+      region:
+        description: Persisted host region
+        required: true
+      zone:
+        description: Persisted host zone
+        required: true
+
+concurrency:
+  group: repair-host-placement-${{ inputs.environment }}-${{ inputs.host }}
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
+    steps:
+      - name: Validate target and configure SSH
+        env:
+          HOST_INPUT: ${{ inputs.host }}
+          REGION_INPUT: ${{ inputs.region }}
+          ZONE_INPUT: ${{ inputs.zone }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+        run: |
+          python3 - "$HOST_INPUT" <<'PY'
+          import ipaddress
+          import sys
+          ipaddress.ip_address(sys.argv[1])
+          PY
+          [[ "$REGION_INPUT" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || {
+            echo "::error::region must contain lowercase letters, numbers, and interior hyphens"; exit 1;
+          }
+          [[ "$ZONE_INPUT" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || {
+            echo "::error::zone must contain lowercase letters, numbers, and interior hyphens"; exit 1;
+          }
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || {
+            echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1;
+          }
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
+          chmod 600 ~/.ssh/deploy
+          cat > ~/.ssh/config <<'EOF'
+          Host *
+            User ubuntu
+            IdentityFile ~/.ssh/deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+          chmod 600 ~/.ssh/config
+          ssh-keyscan -T 10 -t ed25519 "$HOST_INPUT" 2>/dev/null > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh -o ConnectTimeout=10 "$HOST_INPUT" true
+
+      - name: Restore placement configuration and restart the agent
+        env:
+          HOST_INPUT: ${{ inputs.host }}
+          REGION_INPUT: ${{ inputs.region }}
+          ZONE_INPUT: ${{ inputs.zone }}
+        run: |
+          ssh "$HOST_INPUT" sudo env REGION_INPUT="$REGION_INPUT" ZONE_INPUT="$ZONE_INPUT" python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path('/etc/platinum/host.env')
+          stat = path.stat()
+          values = {'REGION': os.environ['REGION_INPUT'], 'ZONE': os.environ['ZONE_INPUT']}
+          lines = path.read_text().splitlines()
+          seen = set()
+          output = []
+          for line in lines:
+              key = line.split('=', 1)[0] if '=' in line else ''
+              if key in values:
+                  output.append(f'{key}={values[key]}')
+                  seen.add(key)
+              else:
+                  output.append(line)
+          for key in ('REGION', 'ZONE'):
+              if key not in seen:
+                  output.append(f'{key}={values[key]}')
+          temporary = path.with_name(f'.{path.name}.placement-repair')
+          temporary.write_text('\n'.join(output) + '\n')
+          os.chmod(temporary, stat.st_mode)
+          os.chown(temporary, stat.st_uid, stat.st_gid)
+          os.replace(temporary, path)
+          PY
+
+          ssh "$HOST_INPUT" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          sudo systemctl reset-failed platinum-host-agent
+          sudo systemctl restart platinum-host-agent
+          for _ in $(seq 1 60); do
+            sudo systemctl is-active --quiet platinum-host-agent && break
+            sleep 1
+          done
+          if ! sudo systemctl is-active --quiet platinum-host-agent; then
+            sudo systemctl show platinum-host-agent -p ActiveState -p SubState -p Result -p ExecMainStatus
+            sudo journalctl -u platinum-host-agent -o cat -n 20 --no-pager
+            exit 1
+          fi
+          sudo grep -E '^(REGION|ZONE)=' /etc/platinum/host.env
+          if sudo journalctl -u platinum-host-agent --since '2 minutes ago' -o cat --no-pager \
+            | grep -q 'REGION and ZONE must be set'; then
+            echo 'host agent still reports missing placement configuration'
+            exit 1
+          fi
+          REMOTE

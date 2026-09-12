@@ -35,6 +35,13 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
+    // The MEASURED RAM backstop — the twin ram_alloc_ratio never had, and the
+    // reason the ratio could not be raised. Fail-OPEN (0) on purpose, unlike
+    // cpu%: the CP ships before the agents report the field, so a fail-closed
+    // default would refuse the entire fleet on deploy. Its behavioral proof runs
+    // the REAL rendered fragment in statusPlaceable.int.test.ts rather than the
+    // hand replica below, which deliberately has no second copy to drift.
+    [/COALESCE\(\(metadata->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
     // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
@@ -253,11 +260,17 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
 // The reserve is only as good as its config plumbing: no DB row must yield the
 // code default, and the registry bounds must keep an operator from setting a
 // value that would either disable the reserve silently or starve the fleet.
+//
+// The max was 1.0 while nothing measured real memory: the knob could only ever
+// RESERVE. It is now 1.5, so it can OVERCOMMIT — derived from residency measured
+// on prod 2026-08-13/14 (cold guests 16.7% resident, restored 100.1%, 40.2% of
+// boots restore) against the 90 refuse; see the config.ts block. The bound and
+// the measured gate are pinned together in hostHealthGate.test.ts.
 test('overcommit.ram_alloc_ratio defaults to the replica literal and stays bounded', () => {
   expect(cfgNumber(K.RAM_ALLOC_RATIO)).toBe(RAM_RATIO);   // defs-map fallback, no DB row
   const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;
   expect(def.source).toBe('default');
-  expect([def.min, def.max]).toEqual([0.5, 1.0]);         // 2.0 / 0 are rejected by isValid
+  expect([def.min, def.max]).toEqual([0.5, 1.5]);         // 1.6 / 0 are rejected by isValid
 });
 
 // ── secrets datapath floor ───────────────────────────────────────────────────

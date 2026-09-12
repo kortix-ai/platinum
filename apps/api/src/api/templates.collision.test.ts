@@ -29,6 +29,7 @@ mock.module('../db/client', () => {
     execute: async () => [{ count: 0, id: 'host_test', region: 'fr-par', state: 'ready' }],
     select: () => selectChain,
     insert: () => ({ values: async () => undefined, onConflictDoUpdate: () => ({}) }),
+    transaction: async (fn: (tx: any) => Promise<unknown>) => fn(db),
   };
   return { db, sql: {}, url: '' };
 });

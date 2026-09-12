@@ -1,7 +1,7 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { isReadOnlyDbError } from '../dbErrors';
+import { withReadOnlyRetry } from './readOnlyRetry';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -28,11 +28,13 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //                       purpose) and bounds a repeat to ~2 minutes instead of
 //                       ~30. At a ~15-connection pool that is ~7 reconnects a
 //                       minute, which the pooler absorbs.
-//                       This is a MITIGATION, not the fix: the real fix is to
-//                       detect SQLSTATE 25006 and evict that connection
-//                       immediately (research/multiregion/01-two-region-
-//                       architecture.md, Phase 0.1), which also stops a second
-//                       CP from split-braining on leader.ts:115-121.
+//                       This is a MITIGATION, and it only ever addressed the
+//                       per-CONNECTION shape. 2026-08-11 was per-TRANSACTION:
+//                       the pooler routed individual transactions to a read-only
+//                       backend, so no connection lifetime could help. The fix
+//                       for that is db/readOnlyRetry.ts, which retries SQLSTATE
+//                       25006 onto a different backend. max_lifetime stays at
+//                       120 for its original plan-cache purpose.
 //   connect_timeout:5  — fail fast on DB unreachable; CP returns 503 instead
 //                        of hanging Bun's event loop.
 //   statement_timeout  — per-session runaway-query cap. Set SERVER-SIDE
@@ -136,6 +138,9 @@ function poolerHost(u: string): string {
  */
 const _limit = await probeServerConnLimit();
 const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+// Account for the independently cancellable request-meter connection without
+// changing the configured capacity of other control loops.
+const controlBudget = controlMaxRequested + 1;
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -149,7 +154,7 @@ if (_limit) {
   // during a blue-green swap.
   const HEADROOM = 4;
   const free = _limit.usable - _limit.others - HEADROOM;
-  const budget = Math.max(2, free - controlMaxRequested);
+  const budget = Math.max(2, free - controlBudget);
 
   // THROUGH A TRANSACTION POOLER, A CLIENT CONNECTION IS NOT A SERVER BACKEND.
   //
@@ -181,12 +186,12 @@ if (_limit) {
   // its job. The clamp stays exactly as it was for a direct connection.
   const pooled = isTransactionPooler(url);
   poolMax = decidePoolSize({
-    requested: poolRequested, controlRequested: controlMaxRequested,
+    requested: poolRequested, controlRequested: controlBudget,
     usable: _limit.usable, others: _limit.others, pooled, headroom: HEADROOM,
   });
   if (pooled) {
     console.log(
-      `[db] pool ${poolRequested}+${controlMaxRequested}ctl kept: connected via a TRANSACTION POOLER ` +
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl+1meter kept: connected via a TRANSACTION POOLER ` +
       `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
       `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
       `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
@@ -203,13 +208,31 @@ if (_limit) {
       `(prod incident 2026-08-04)`);
     poolMax = budget;
   } else {
-    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl of ${_limit.usable} usable ` +
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl+1meter of ${_limit.usable} usable ` +
       `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
 const baseOpts = {
   idle_timeout: 30,
-  max_lifetime: 120,
+  // 1800 (30 min) — RESTORED to its original plan-cache value on 2026-08-13.
+  //
+  // It was cut to 120 as a MITIGATION for a POOLER failure: behind
+  // PlanetScale's pooler, a connection could land on a read-only backend and
+  // stay poisoned, and nothing evicts a poisoned connection — so max_lifetime
+  // was the only bound on the blast radius. #615 moved prod to the DIRECT
+  // endpoint (:5432). There is no pooler, so there is no poisoned connection to
+  // bound, and the mitigation now buys nothing.
+  //
+  // It was not free. 120s recycles a ~16-connection pool ~8 times a minute
+  // forever, and that churn fragments the allocator: prod reached rss 5.58 GB
+  // against heapUsed 0.72 GB — 93% of the 6 GB cgroup limit — roughly every 12
+  // hours, paging cp.memory.pressure and needing a restart that dropped it to
+  // 0.12 GB. Live objects were never the problem; the ~4.8 GB gap is freed
+  // pages the allocator has not returned.
+  //
+  // If prod is ever pointed back at :6432, this must go back to 120 — the
+  // mitigation is correct for that world and only that world.
+  max_lifetime: 1800,
   connect_timeout: 5,
   // PlanetScale/PSBouncer (transaction pooler) can't reuse server-side prepared
   // statements across pooled connections — disable them. Harmless on a direct
@@ -257,50 +280,25 @@ if (poolMax < POOL_FLOOR) {
     .catch(() => { /* the console line above is the floor */ });
 }
 
-export const sql = postgres(url, {
+// EVERY query — raw tagged template, drizzle statement, or transaction — leaves
+// through withReadOnlyRetry, so a pooler that hands us a read-only backend is
+// retried onto a different one instead of surfacing as a 503 (incident
+// 2026-08-11; see db/readOnlyRetry.ts). Wrapped BEFORE drizzle() is built on it
+// so the ORM inherits it rather than needing its own pass.
+export const sql = withReadOnlyRetry(postgres(url, {
   ...baseOpts,
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-});
+}));
 export const db = drizzle(sql, { schema });
 
-/**
- * Run a WRITE that must survive a read-only pooler backend.
- *
- * WHY THIS EXISTS — measured on prod 2026-08-04. PlanetScale put part of the
- * pooler into a read-only state. Direct writes succeeded 40/40 and user-facing
- * creates worked throughout, yet a fraction of pooled backends stayed pinned to
- * a node refusing writes and produced ~31 failures per minute across the
- * reconciler, seed-baker, leader lease, billing, host-health and secrets — for
- * fifteen minutes, across a CP restart, because the poison is per-BACKEND and a
- * client reconnect does not move it.
- *
- * The asymmetry is the whole point: retrying works. A read-only error aborts the
- * transaction server-side, so nothing partial was written and the operation is
- * safe to run again; the next attempt is very likely handed a different backend,
- * which writes fine. Without this, each caller either dies or skips a cycle and
- * the fleet limps until the provider finishes moving.
- *
- * Only for read-only failures. A connection drop, a constraint violation or a
- * bug must surface immediately — retrying those hides real problems.
- */
-export async function withWriteRetry<T>(fn: () => Promise<T>, attempts = 4): Promise<T> {
-  let last: unknown;
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await fn();
-    } catch (e) {
-      last = e;
-      if (!isReadOnlyDbError(e)) throw e;
-      // Small backoff: long enough for the pool to hand out a different backend,
-      // short enough that a 10s reconcile cycle still completes inside its tick.
-      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 50 * (i + 1)));
-    }
-  }
-  throw last;
-}
+// withWriteRetry() USED TO LIVE HERE. It did exactly what readOnlyRetry.ts now
+// does, but callers had to remember to wrap — and by 2026-08-11 it guarded ONE
+// of the 306 write statements in this codebase. The retry is now unconditional
+// at the client, so there is nothing left to opt into and no second, weaker path
+// for a future write to pick by accident.
 
 // Dedicated pool for the timer-driven control loops (reconciler, leader lease,
 // host reachability probe). Request handlers must NEVER use it.
@@ -317,13 +315,17 @@ export async function withWriteRetry<T>(fn: () => Promise<T>, attempts = 4): Pro
 // set as the request pool (shared baseOpts so the two cannot drift) with a
 // distinct application_name so pg_stat_activity shows the split.
 const controlMax = controlMaxRequested;
-export const sqlControl = postgres(url, {
+// Same read-only retry as the request pool. The control loops are where a
+// misrouted write hurts most and shows least: on 2026-08-11 the status sampler
+// stopped writing for 186s and the only symptom anyone saw was the
+// cp_sampler_stale page, with no indication a write had been refused.
+export const sqlControl = withReadOnlyRetry(postgres(url, {
   ...baseOpts,
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
   } as any,
-});
+}));
 export const dbControl = drizzle(sqlControl, { schema });
 
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under
@@ -365,7 +367,7 @@ async function assertPoolFitsServer(): Promise<void> {
     const reserved = Number(row?.reserved ?? 0);
     if (!maxConn) return;
     const usable = maxConn - reserved;
-    const ours = poolMax + controlMax;
+    const ours = poolMax + controlBudget; // includes the request-settlement slot
     // Leave room for the OTHER consumers that share this database: each host's
     // edge proxy, replication, the provider's exporter/pooler/Patroni, and any
     // second CP during a blue-green swap (both colours are briefly live).
@@ -373,11 +375,11 @@ async function assertPoolFitsServer(): Promise<void> {
     if (ours > budget) {
       console.error(
         `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
-        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax}) but the server allows ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax} + request-settlement=1) but the server allows ` +
         `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
         `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
         `"cannot execute INSERT in a read-only transaction" on every write — not as ` +
-        `a connection error. Set PT_DB_POOL_MAX<=${Math.max(2, budget - controlMax)}. ` +
+        `a connection error. Set PT_DB_POOL_MAX<=${Math.max(2, budget - controlBudget)}. ` +
         `(prod incident 2026-08-04)`);
     } else {
       console.log(`[db] pool budget ok: ${ours} of ${usable} usable (server max_connections=${maxConn})`);

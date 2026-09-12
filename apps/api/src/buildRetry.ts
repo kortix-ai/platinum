@@ -169,6 +169,25 @@ export function isGuestIpConflict(errorMessage?: string | null): boolean {
   return /refusing to double-allocate/.test(errorMessage ?? '');
 }
 
+/**
+ * The integrity gate refused an UNFROZEN backup capture — a torn instant of a
+ * moving filesystem (the guest agent predates fs_freeze, or the clone outran
+ * the freeze window), where the next attempt re-rolls the dice. Every observed
+ * refusal on 2026-08-21/22 was followed by a clean upload within ~2 minutes,
+ * while each one paged as an error.
+ *
+ * Benign for SEVERITY only, never for retry: unlike isBenignCommandFailure's
+ * subject-already-gone races, the retry here is the heal and must run. The
+ * host stamps the prefix (unfrozenCaptureRefusalPrefix, template_patch.go)
+ * only when it KNOWS the capture was unfrozen — a frozen capture tripping the
+ * gate keeps its own wording and stays a real error. If refusals stop healing,
+ * the staleBackups alert pages within its window, so coverage is not lost.
+ */
+export function isSelfHealingCaptureRefusal(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.backup'
+    && (errorMessage ?? '').startsWith('backup rootfs integrity gate (unfrozen capture, retrying): ');
+}
+
 export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
 
 /**
@@ -271,8 +290,33 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'template.materialize' && /unknown op/.test(msg)) return true;
 
   // Only the background-copy ops: a user never waits on these.
-  if (op !== 'sandbox.backup') return false;
+  // EGRESS POLICY loses the same race as backup, for the same reason.
+  //
+  // The CP enqueues sandbox.egress_policy against a box it just saw running; the
+  // host executes moments later and the box has stopped, moved, or been deleted
+  // in between. The host answers correctly — "not running on this host" — and
+  // nothing is broken: the policy is re-applied from the stored metadata on the
+  // next start (see the note above applyEgressPolicyToTap, which exists because
+  // teardownTAP drops the per-sandbox nft chain).
+  //
+  // 2026-08-12: this raised BOTH a captureErr page and a cmd_failed host event
+  // for a single stopped sandbox. The backup arm of this predicate had covered
+  // the identical message since it was written; egress_policy simply was not in
+  // the list, so the same race paged on one op and was silent on the other.
+  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
+}
+
+/**
+ * The host refused a delete because another command still owns that sandbox.
+ * This is expected safety behaviour, but it is intentionally NOT part of
+ * isBenignCommandFailure: callers use that predicate to suppress retries for a
+ * subject that has already gone away. A deferred delete still needs delivery
+ * after the earlier command drains; this function is observability-only.
+ */
+export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.delete'
+    && /deferred: another command is still executing/i.test(errorMessage ?? '');
 }
 
 // What a template's build_logs column must contain after a build COMPLETES.

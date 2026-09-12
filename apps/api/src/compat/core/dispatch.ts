@@ -34,15 +34,15 @@ dispatcher.use('*', async (c, next) => {
   await next();
 });
 
-// 1b) Host-credential confinement. The vendor-compat surface is reached
+// 1b) Machine-credential confinement. The vendor-compat surface is reached
 //     through its own hostname/prefix rather than the /v1 authMiddleware, so
 //     the confinement check there does not cover it. No host-agent call ever
 //     lands here, so a blanket deny is correct — and necessary, because the
 //     scope guard immediately below bypasses on a non-array `scopes`.
 dispatcher.use('*', async (c, next) => {
   const auth = c.get('auth');
-  if (auth?.role === 'host') {
-    return c.json({ error: 'forbidden', code: 'host_credential_confined' }, 403);
+  if (auth?.role === 'host' || auth?.role === 'cache') {
+    return c.json({ error: 'forbidden', code: 'machine_credential_confined' }, 403);
   }
   await next();
 });

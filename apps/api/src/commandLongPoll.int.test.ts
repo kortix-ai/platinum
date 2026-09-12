@@ -18,7 +18,9 @@
 // bypassed entirely — that is the case that actually ships during a blue-green swap,
 // when the other colour enqueues and our waiter never hears about it.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, beforeAll, afterAll, describe, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
@@ -27,6 +29,7 @@ import { wakeHost, waitForWork, resetWaiters } from './commandWake';
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', tplId = '', hostId = '', sbxId = '';
 const cmdIds: string[] = [];
+const HOSTS_ROUTE = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
 
 /**
  * The production claim query, verbatim from api/hosts.ts. Long-polling changed WHEN this
@@ -35,13 +38,21 @@ const cmdIds: string[] = [];
 async function claim(host: string, max = 4): Promise<any[]> {
   return await pg!.unsafe(`
     WITH picked AS (
-      SELECT id FROM host_commands
-       WHERE host_id = $1 AND finished_at IS NULL AND (
-         status = 'pending'
-         OR (status = 'in_progress' AND acked_at IS NULL
-             AND picked_at < now() - interval '3 seconds')
+      SELECT hc.id FROM host_commands hc
+       WHERE hc.host_id = $1 AND hc.finished_at IS NULL AND (
+         hc.status = 'pending'
+         OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
+             AND hc.picked_at < now() - interval '3 seconds')
        )
-       ORDER BY created_at ASC
+       AND (hc.sandbox_id IS NULL OR NOT EXISTS (
+         SELECT 1 FROM host_commands barrier
+          WHERE barrier.host_id = hc.host_id
+            AND barrier.sandbox_id = hc.sandbox_id
+            AND barrier.finished_at IS NULL
+            AND (barrier.created_at, barrier.id) < (hc.created_at, hc.id)
+            AND (hc.op = 'sandbox.delete' OR barrier.op = 'sandbox.delete')
+       ))
+       ORDER BY hc.created_at ASC
        LIMIT ${max}
        FOR UPDATE SKIP LOCKED
     )
@@ -199,6 +210,52 @@ describe('the claim itself is unchanged', () => {
     expect((await claim(other)).map((r: any) => r.id)).not.toContain(id);
     await pg!`DELETE FROM hosts WHERE id = ${other}`;
   });
+});
+
+describe('sandbox.delete is a causal fence', () => {
+  dbTest('one poll delivers a pending backup before its delete, then delete becomes claimable', async () => {
+    const fence = `sbx_delete_fence_${Date.now()}`;
+    const backup = `cmd_fence_backup_${Date.now()}`;
+    const del = `cmd_fence_delete_${Date.now()}`;
+    cmdIds.push(backup, del);
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              VALUES (${backup}, ${hostId}, ${fence}, 'sandbox.backup', ${pg!.json({ sandboxId: fence })},
+                      'pending', now() - interval '2 seconds')`;
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              VALUES (${del}, ${hostId}, ${fence}, 'sandbox.delete', ${pg!.json({ sandboxId: fence })},
+                      'pending', now())`;
+
+    const first = await claim(hostId);
+    expect(first.map((r: any) => r.id)).toContain(backup);
+    expect(first.map((r: any) => r.id)).not.toContain(del);
+    await pg!`UPDATE host_commands SET status='done', finished_at=now() WHERE id=${backup}`;
+    expect((await claim(hostId)).map((r: any) => r.id)).toContain(del);
+  });
+
+  dbTest('only the oldest pending delete for a sandbox is claimed', async () => {
+    const fence = `sbx_delete_order_${Date.now()}`;
+    const first = `cmd_fence_first_${Date.now()}`;
+    const second = `cmd_fence_second_${Date.now()}`;
+    cmdIds.push(first, second);
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              VALUES (${first}, ${hostId}, ${fence}, 'sandbox.delete', ${pg!.json({ sandboxId: fence })},
+                      'pending', now() - interval '2 seconds')`;
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              VALUES (${second}, ${hostId}, ${fence}, 'sandbox.delete', ${pg!.json({ sandboxId: fence })},
+                      'pending', now())`;
+
+    const rows = await claim(hostId);
+    expect(rows.map((r: any) => r.id)).toContain(first);
+    expect(rows.map((r: any) => r.id)).not.toContain(second);
+  });
+});
+
+test('the production poll query keeps the delete fence', () => {
+  const start = HOSTS_ROUTE.indexOf(".post('/:id/commands/poll'");
+  const body = HOSTS_ROUTE.slice(start, start + 4_000);
+  expect(start).toBeGreaterThan(-1);
+  expect(body).toMatch(/hc\.op = 'sandbox\.delete'[\s\S]*barrier\.op = 'sandbox\.delete'/);
+  expect(body).toMatch(/\(barrier\.created_at, barrier\.id\) < \(hc\.created_at, hc\.id\)/);
 });
 
 describe('visibility: a wakeup is only emitted when the row is COMMITTED', () => {

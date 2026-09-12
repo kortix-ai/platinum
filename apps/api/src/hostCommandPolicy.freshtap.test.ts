@@ -216,14 +216,20 @@ describe('every fresh-TAP op carries the stored policy', () => {
 });
 
 describe('no-TAP ops are left alone', () => {
+  // sandbox.stop/pause DO read the sandbox row, for an unrelated reason: their
+  // visibility timeout is derived from the guest's ramMb so the reconciler cannot
+  // reap a host that is legitimately inside the UFFD prefault wait (see
+  // hostCommandPolicy.stopVisibility.test.ts). That read is not the egress replay
+  // and must not become it — the payload assertion below still applies to them.
+  const READS_SANDBOX_ROW = new Set(['sandbox.stop', 'sandbox.pause']);
   for (const op of ['sandbox.stop', 'sandbox.delete', 'sandbox.exec', 'sandbox.snapshot',
                     'sandbox.archive', 'sandbox.unarchive', 'sandbox.backup', 'sandbox.egress_policy']) {
     test(op, async () => {
       await enqueue(op);
       expect('egress' in enqueued.payload).toBe(false);
-      // No sandbox lookup either: sandbox.exec is a hot path and must not grow
+      // No EGRESS lookup either: sandbox.exec is a hot path and must not grow
       // a query per call.
-      expect(lookups).toBe(0);
+      expect(lookups).toBe(READS_SANDBOX_ROW.has(op) ? 1 : 0);
     });
   }
 
@@ -354,8 +360,14 @@ describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
     const found = new Set<string>();
     for (const file of sources()) {
       const src = readFileSync(file, 'utf8');
-      for (let i = src.indexOf('enqueueHostCommand('); i !== -1; i = src.indexOf('enqueueHostCommand(', i + 1)) {
-        const m = /\bop:\s*([^\n]+)/.exec(src.slice(i, i + 900));
+      // Require an object literal after the call. A bare import or mention in a
+      // comment can otherwise consume an unrelated `op:` or `mode: 'rw'` from
+      // the next few hundred bytes and manufacture a host command that does not
+      // exist. Calls through a computed object were already intentionally
+      // skipped below because their operation was classified when first queued.
+      for (const call of src.matchAll(/enqueueHostCommand\s*\(\s*\{/g)) {
+        const i = call.index ?? 0;
+        const m = /\bop:\s*([^,\n]+)/.exec(src.slice(i, i + 900));
         if (!m) continue;
         // Handles `op: 'x'` and the ternary form `op: cond ? 'a' : 'b'`.
         // A computed op (`op: row.op as string`) yields no literal and is

@@ -92,9 +92,18 @@ dbTest('THE PROD CASE: the RAM-freer host wins, even though it is busier on CPU'
   const A = await host({ ramAllocMb: 151_552, cpuUsedPct: 2.7 });
   const B = await host({ ramAllocMb: 103_424, cpuUsedPct: 24.8 });
   // Weight ratio here is ~1.32:1 in B's favour (p(B)≈0.57), so this is asserted
-  // over enough draws that noise cannot flip it: at n=150 the gap is ~21 wins
-  // with sd≈6. Asserting a tight per-run share instead would be a coin-flip.
-  const won = await lottery(150);
+  // over enough draws that noise cannot flip it.
+  //
+  // n was 150 on the strength of "the gap is ~21 wins with sd≈6" — but sd≈6 is
+  // the sd of ONE COUNT, and the assertion is on the DIFFERENCE. Every draw B
+  // wins is one A loses, so the gap moves by two: sd(gap) = 2*sqrt(n*p*q) ≈ 12,
+  // putting a tie only 1.7 sd away. That is a ~4% failure rate, and it duly
+  // failed CI on 2026-08-08 at exactly 75/75 — blocking an unrelated PR, which
+  // is how a flaky test does its real damage.
+  //
+  // Same arithmetic done right: gap = 0.14n, sd(gap) = 2*sqrt(0.245n) ≈ 0.99*sqrt(n),
+  // so n=700 puts a tie 3.7 sd away (~1 in 10,000) and still runs in ~1.5s.
+  const won = await lottery(700);
   expect((won[B] ?? 0)).toBeGreaterThan(won[A] ?? 0);
 });
 

@@ -218,7 +218,7 @@ export function terminalScopeAllowed(auth: { role?: string | null; scopes?: stri
   // Host credentials never get a shell, regardless of scopes. Checked FIRST
   // because the "unscoped ⇒ full access" branch below is a falsy-bypass: it
   // would hand a PTY to any credential whose scopes happen to be absent.
-  if (auth.role === 'host') return false;
+  if (auth.role === 'host' || auth.role === 'cache') return false;
   if (auth.role === 'admin') return true;
   if (!Array.isArray(auth.scopes)) return true;              // unscoped = full access
   return scopeAllows(auth.scopes, 'sandboxes', 'write');     // handles '*' and write⊇read

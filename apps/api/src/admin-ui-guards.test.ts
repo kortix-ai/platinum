@@ -41,3 +41,106 @@ test('web apiFetch keeps flood guards (dedup + circuit breaker)', () => {
   expect(webNext.includes('_apiInflight'), 'apiFetch must dedup in-flight GETs (_apiInflight) to cap floods').toBe(true);
   expect(webNext.includes('_apiBackoffUntil'), 'apiFetch must have a circuit breaker (_apiBackoffUntil) that backs off on 429/403/503').toBe(true);
 });
+
+// Class 4 (caught in review, 2026-08-09): a clamped window must never be
+// labelled with the window that was REQUESTED. /admin/profitability.json caps
+// its window server-side (four aggregations over the raw billing_events table),
+// so a UI offering "30d" and printing "30d" would present seven days of revenue
+// as thirty — a confidently wrong number, which is the one thing a finance panel
+// must not produce. The label has to come from the server's echoed window_hours.
+test('profitability labels the window the server SERVED, not the one requested', () => {
+  expect(webNext.includes('data?.window_hours'),
+    'winLabel must derive from the served window (data.window_hours), not the requested hours').toBe(true);
+  expect(/winLabel\s*=\s*hours\s*===/.test(webNext),
+    'winLabel must not be computed from the requested `hours` — it is clamped server-side').toBe(false);
+});
+
+test('profitability offers no window the server will clamp', () => {
+  // The server caps at 24*7 = 168h. Any larger option is a silent lie.
+  const seg = webNext.match(/seg\(\[(\[\d+, '[^']*'\](?:,\s*)?)+\], hours, setHours\)/);
+  expect(seg, 'profitability window selector not found').toBeTruthy();
+  const offered = [...(seg?.[0] ?? '').matchAll(/\[(\d+),/g)].map((m) => Number(m[1]));
+  expect(offered.length, 'expected at least two window options').toBeGreaterThan(1);
+  for (const h of offered) {
+    expect(h, `window option ${h}h exceeds the server cap of 168h and would be clamped`).toBeLessThanOrEqual(168);
+  }
+});
+
+// Class 5: the pager's next button must follow has_more (an over-fetch on the
+// server), never the total. A capped total cannot answer "is there another
+// page", and deriving it from one made the button live forever.
+test('pager treats a missing/capped total as unknown rather than as zero pages', () => {
+  expect(webNext.includes('const known = total !== null'),
+    'Pager must handle a null total (filtered requests compute none)').toBe(true);
+  expect(/pages\s*=\s*known && totalExact/.test(webNext),
+    'Pager must only claim a page count when the total is known AND exact').toBe(true);
+});
+
+// Class 6 (deploy-safety, 2026-08-09): the admin panel ships on a different
+// pipeline from the API, so a tab held open across a control-plane roll runs the
+// OLD bundle against the NEW API. Two invariants keep that survivable.
+//
+// (a) The server must never put `null` in `total`. The deployed bundle renders
+//     `total.toLocaleString()` guarded only by `total === 0`, and apps/web has
+//     NO error boundary — no error.tsx, no global-error.tsx, no
+//     componentDidCatch — so one null throws during render and Next's root
+//     handler replaces the whole document. Typing one character into the audit
+//     search box would white-screen the panel.
+test('boundedCount never returns a null total (old admin bundles throw on it)', () => {
+  const api = readFileSync(join(import.meta.dir, 'api/admin.ts'), 'utf8');
+  const fn = api.slice(api.indexOf('export async function boundedCount'));
+  const body = fn.slice(0, fn.indexOf('\n}\n') + 3);
+  expect(body.length, 'boundedCount not found').toBeGreaterThan(0);
+  expect(/total:\s*null/.test(body),
+    'boundedCount must not return total:null — an admin bundle from before this change ' +
+    'renders total.toLocaleString() and apps/web has no error boundary').toBe(false);
+  expect(body.includes('atLeast'),
+    'boundedCount must fall back to an `atLeast` floor instead of null').toBe(true);
+});
+
+// (b) Every Pager call site must pass `rows`, or an empty list reads
+//     "1–50 of 0" instead of "no rows". The component defends against this too,
+//     but the prop is what makes the range end honest on a short final page.
+test('every Pager call site passes rows', () => {
+  const sites = [...webNext.matchAll(/<\$\{Pager\}[\s\S]{0,400}?\/>/g)].map((m) => m[0]);
+  expect(sites.length, 'expected several Pager call sites').toBeGreaterThan(3);
+  const missing = sites.filter((s) => !/\brows=/.test(s));
+  expect(missing.length,
+    `${missing.length} Pager call site(s) omit rows= — an empty list will render "1-50 of 0" ` +
+    `instead of "no rows". First: ${missing[0]?.slice(0, 90)}`).toBe(0);
+});
+
+test('expensive substring searches never poll automatically', () => {
+  expect(webNext.includes("{ limit, offset, q: dq }, dq ? 0 : 30000"),
+    'audit substring searches must load once instead of rescanning on a timer').toBe(true);
+  expect(webNext.includes('dq ? 0 : 5000'),
+    'filtered command searches must load once instead of rescanning on a timer').toBe(true);
+});
+
+test('pager renders a zero-row page as empty at every offset', () => {
+  expect(webNext.includes('const empty = onPage === 0 ||'),
+    'a stale nonzero offset with zero rows must not render an inverted range').toBe(true);
+});
+
+// The measured RAM gate's read surface. When placement is refused on memory the
+// admin panel is where an operator looks, and two things there are easy to get
+// wrong in ways nothing else catches:
+//
+//   - a missing metric rendered as 0%. Every host reports nothing until its
+//     agent rolls, and "0% used" reads as an idle host — the exact misreading
+//     the MemAvailable-based metric was chosen to avoid.
+//   - a hardcoded 90 for the refuse line. overcommit.host_ram_refuse_pct is
+//     live-tunable, so a literal here goes wrong the first time it is retuned
+//     and the bar stops meaning "the scheduler is refusing this host".
+test('admin surfaces measured host memory against the LIVE refuse threshold', () => {
+  expect(webNext.includes('h.memUsedPct'), 'the capacity host bars must read memUsedPct').toBe(true);
+  expect(webNext.includes('h.metadata?.mem_used_pct'), 'the host card must read mem_used_pct').toBe(true);
+  // NULL renders as n/a, never as a 0% bar.
+  expect(/const realMem = typeof h\.memUsedPct === 'number' \? h\.memUsedPct : null/.test(webNext),
+    'an unreported memUsedPct must become null, not 0').toBe(true);
+  // The threshold comes from the server (cluster.mem_refuse_pct), not a literal.
+  expect(webNext.includes('memRefusePct=${cc.mem_refuse_pct}'),
+    'the refuse threshold must be plumbed from capacity.json, not hardcoded').toBe(true);
+  expect(/realMem >= memRefusePct/.test(webNext),
+    'the "refused" state must compare against the live threshold').toBe(true);
+});

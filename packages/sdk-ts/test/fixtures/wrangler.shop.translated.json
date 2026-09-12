@@ -1,0 +1,38 @@
+{
+  "name": "shop",
+  "main": "entry.js",
+  "compatibility_date": "2025-01-01",
+  "vars": {
+    "SHOP_NAME": "platinum-shop",
+    "__PLATINUM_BINDINGS": "{\"kv\":[{\"binding\":\"SESSIONS\",\"namespace\":\"sessions-ns\"}],\"r2\":[{\"binding\":\"MEDIA\",\"bucket\":\"r2test\"}],\"queues\":{\"producers\":[{\"binding\":\"ORDERS\",\"queue\":\"orders\"}],\"consumers\":[{\"queue\":\"orders\",\"maxBatchSize\":5,\"maxBatchTimeout\":5,\"maxRetries\":3,\"retryDelaySeconds\":0}]},\"token\":\"5dee4861-2962-4e16-a003-12164bbe0d7b\"}"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "shop",
+      "database_id": "shop-db"
+    }
+  ],
+  "services": [
+    {
+      "binding": "__PT_SELF",
+      "service": "shop"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "__PT_STORE",
+        "class_name": "PlatinumStore"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "platinum-store-v1",
+      "new_sqlite_classes": [
+        "PlatinumStore"
+      ]
+    }
+  ]
+}

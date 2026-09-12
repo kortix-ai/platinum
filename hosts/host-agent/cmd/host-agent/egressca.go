@@ -275,21 +275,35 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 			_ = out // debugfs diagnostics are noisy for expected missing candidates
 		}
 	}
+	// NO BUNDLE IN THE IMAGE IS NOT A FAILURE.
+	//
+	// This used to hard-fail, and on 2026-08-09 it killed sandbox.create for a
+	// tenant whose template was built FROM ubuntu:22.04 — which ships no
+	// ca-certificates package, so none of the three candidates above exist
+	// (verified: all three MISSING in the official image). The customer saw
+	//
+	//   [failed_start] prepare create-time guest trust:
+	//   no supported CA bundle in guest image
+	//
+	// Refusing was backwards. We are here because the sandbox has egress
+	// transforms, which means ALL of its TLS terminates on our proxy and is
+	// re-signed by the CA we just injected. The image had no public roots to
+	// preserve, so a bundle containing only our CA loses nothing and is the
+	// difference between the guest's HTTPS working and the sandbox not booting.
+	//
+	// An image WITH a bundle keeps the old behaviour exactly: its roots first,
+	// ours appended behind the marker.
+	var base []byte
 	if source == "" {
-		return nil, fmt.Errorf("no supported CA bundle in guest image")
+		source = "(none — image ships no CA bundle)"
+	} else {
+		b, err := os.ReadFile(bundleStage)
+		if err != nil {
+			return nil, fmt.Errorf("read staged guest CA bundle: %w", err)
+		}
+		base = b
 	}
-	base, err := os.ReadFile(bundleStage)
-	if err != nil {
-		return nil, fmt.Errorf("read staged guest CA bundle: %w", err)
-	}
-	var combined bytes.Buffer
-	combined.Write(base)
-	if len(base) > 0 && base[len(base)-1] != '\n' {
-		combined.WriteByte('\n')
-	}
-	combined.WriteString(caMarker)
-	combined.WriteByte('\n')
-	combined.Write(ca.pemCert)
+	combined := bytes.NewBuffer(combineCABundle(base, ca.pemCert))
 	if err := os.WriteFile(bundleStage, combined.Bytes(), 0o644); err != nil {
 		return nil, fmt.Errorf("stage combined guest CA bundle: %w", err)
 	}
@@ -464,4 +478,30 @@ printf 'ok'`
 	if _, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second); err != nil {
 		log.Printf("[egress-ca] %s: WARN could not remove CA from guest: %v", sandboxID, err)
 	}
+}
+
+// combineCABundle builds the guest's trust bundle: the image's own roots (if it
+// had any) followed by our egress CA behind caMarker.
+//
+// Pure and separate so the empty-base case is testable without an ext4 image, a
+// debugfs, or a running guest. That case is the whole point: it used to be an
+// error return, and it broke sandbox.create for every template built from a
+// minimal base like ubuntu:22.04, which ships no ca-certificates at all.
+//
+// The marker is what makes the append reversible — removing a transform strips
+// from the marker on, so the image's original roots survive round-tripping.
+func combineCABundle(base, pemCert []byte) []byte {
+	var out bytes.Buffer
+	out.Write(base)
+	// Only pad when there is something to pad. A missing newline between the
+	// last existing root and our marker would splice two PEM blocks into one
+	// unparseable record, and OpenSSL stops reading the bundle at that point —
+	// silently dropping every root after it.
+	if len(base) > 0 && base[len(base)-1] != '\n' {
+		out.WriteByte('\n')
+	}
+	out.WriteString(caMarker)
+	out.WriteByte('\n')
+	out.Write(pemCert)
+	return out.Bytes()
 }

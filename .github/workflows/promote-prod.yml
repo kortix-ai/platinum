@@ -18,6 +18,11 @@ on:
         description: "staging commit to promote (blank = current staging HEAD)"
         required: false
         type: string
+      allow_sweep_interrupt:
+        description: "Knowingly interrupt an active Production CAS sweep so this urgent release can deploy"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: promote-prod
@@ -75,7 +80,11 @@ jobs:
           # ref=prod → the Production GitHub Environment and rolls those nodes.
           target="$(git rev-parse HEAD)"
           dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          gh workflow run deploy-cp.yml --ref prod
+          if [ "${{ inputs.allow_sweep_interrupt }}" = true ]; then
+            echo "::warning::The exact Production deploy may interrupt an active CAS sweep"
+          fi
+          gh workflow run deploy-cp.yml --ref prod \
+            -f allow_sweep_interrupt="${{ inputs.allow_sweep_interrupt }}"
 
           # Tie the promotion result to the exact downstream deploy. A green
           # promotion therefore proves tests, migrations, blue-green rollout,

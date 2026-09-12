@@ -1,3 +1,6 @@
+import { reserveRequest } from './requestMeter';
+import type { RequestReservation } from './requestBuffer';
+import { createBackpressuredWriter } from './socketWrite';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
 // The point of running this on the CP is so that:
@@ -62,6 +65,12 @@ export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 // Where each sandbox host's edge-proxy lives. The default `:80` matches the
 // systemd unit. Override only if you remap.
 const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
+// Set by the host edge on every response it generates itself (apps/edge/src/verdict.ts).
+export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
+/** Positive edge protocol proof required before HTTP request metering. */
+export const EDGE_SERVED_HEADER = 'x-pt-edge-served';
+let ambiguousLegacyEdgeResponses = 0;
+export const sandboxProxyMeteringDiagnostics = () => ({ ambiguousLegacyEdgeResponses });
 
 export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
@@ -146,17 +155,26 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   // collision can form. Making `slug` globally unique is the real fix, but that
   // is an index change that has to be reconciled against any rows already
   // colliding, so it belongs in its own expand-only migration.
-  const rows = await sql`
-    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-           s.internal_ip AS internal_ip, s.org_id AS org_id,
-           s.exposed_ports AS exposed_ports, s.metadata AS metadata,
-           s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
-      FROM apps a
-      JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
-      LEFT JOIN hosts h ON h.id = s.host_id
-     WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
-     LIMIT 2
-  `;
+  let rows: any;
+  try {
+    rows = await sql`
+      SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
+             s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
+             s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
+        FROM apps a
+        JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+        LEFT JOIN hosts h ON h.id = s.host_id
+        LEFT JOIN bauth_organization o ON o.id = s.org_id
+       WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
+       LIMIT 2
+    `;
+  } catch (e) {
+    // Same last-known-good fallback as sandbox routes: an app URL is the
+    // public face of a customer's deployment, and a DB stall must not 500 it.
+    return serveStaleRoute(key, c, e);
+  }
   // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
   // claimant that can actually SERVE counts as a claimant. Without it, an org
   // whose sandbox was deleted still holds a row here — its app row outlives the
@@ -176,7 +194,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
-    orgId: r.org_id,
+    orgId: r.org_id, userId: r.user_id ?? null, internalOrg: r.internal_org === true,
     // Force the app's fixed port + mark it public (apps are public by default).
     exposedPorts: [Number(r.app_port)],
     exposures: { [String(r.app_port)]: { public: true, has_token: false } },
@@ -199,39 +217,116 @@ export function matchProxyHost(hostHeader: string): boolean {
 // req when the cache flushes.
 type RouteRow = {
   sbxId: string; publicIp: string | null; state: string | null;
-  internalIp: string | null; orgId: string;
+  internalIp: string | null; orgId: string; userId: string | null;
+  internalOrg: boolean;
   exposedPorts: number[]; exposures: Record<string, { public: boolean; has_token: boolean }>;
   deleted: boolean;
 };
 const routeCache = new Map<string, { row: RouteRow | null; until: number }>();
-const ROUTE_CACHE_TTL_MS = 1000;
+export const ROUTE_CACHE_TTL_MS = 1000;
 
-async function lookupRoute(shortId: string): Promise<RouteRow | null> {
+/**
+ * How long a route stays usable AFTER its TTL when the database cannot answer.
+ *
+ * 2026-08-08: the CP's DB pool starved, and this lookup — which stands in front
+ * of every byte of proxied sandbox traffic — threw the raw driver error:
+ *
+ *     write CONNECT_TIMEOUT undefined:undefined   (lookupRoute, sandboxProxy.ts)
+ *
+ * Kortix's ingress resolution runs through here, so a database that could not
+ * answer for 13 minutes took the DATA path down with the control path. Traffic
+ * to a healthy, running VM stopped at 19:03:20; the session was reported as
+ * "whole session bricked, doesn't heal". The VM was fine the entire time.
+ *
+ * A route is (sandbox → host IP): it changes only when a sandbox is created,
+ * moved or deleted. Serving a minutes-old one during an outage is almost always
+ * correct, and is unambiguously better than serving nothing. Ten minutes covers
+ * every stall we have measured (longest 13 min, and the last 3 of those the CP
+ * was already dead) while staying far short of any plausible re-placement.
+ *
+ * Deliberately NOT unbounded: a stale route for a sandbox that has since been
+ * deleted would keep proxying to whatever now owns that IP.
+ */
+export const ROUTE_STALE_MAX_MS = 10 * 60_000;
+
+/** Raised only when the DB is unreachable AND nothing usable is cached. */
+export class RouteUnavailableError extends Error {}
+
+/**
+ * Last-known-good fallback for a failed route lookup.
+ *
+ * Fails CLOSED on the one case that matters: a cached `null` ("no such
+ * sandbox") is never resurrected into a route, and an entry older than
+ * ROUTE_STALE_MAX_MS is refused outright.
+ */
+export function serveStaleRoute(
+  key: string,
+  cached: { row: RouteRow | null; until: number } | undefined,
+  err: unknown,
+): RouteRow | null {
+  const ageMs = cached ? Date.now() - (cached.until - ROUTE_CACHE_TTL_MS) : Infinity;
+  if (cached && ageMs <= ROUTE_STALE_MAX_MS) {
+    // Loud but not per-request: this is a degraded mode, and the operator needs
+    // to know the data path is running on cache while the DB is down.
+    console.warn(`[proxy] route ${key}: DB unreachable (${(err as any)?.message ?? err}) — serving ` +
+      `last-known route from ${Math.round(ageMs / 1000)}s ago. Sandbox traffic continues; ` +
+      `placement changes will not be seen until the database answers.`);
+    return cached.row;
+  }
+  throw new RouteUnavailableError(String((err as any)?.message ?? err));
+}
+
+/**
+ * 503 for "we cannot resolve this route right now", as distinct from the 404
+ * that means "this sandbox does not exist". Conflating them is what told users
+ * their working sandbox was gone.
+ */
+function routeUnavailable(err: unknown): Response {
+  console.error(`[proxy] route lookup unavailable: ${(err as any)?.message ?? err}`);
+  return new Response(`<!doctype html><meta charset=utf-8><title>503</title>
+<body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
+  <h1 style="color:#fff">503</h1>
+  <p>This sandbox is temporarily unreachable. It has not been stopped or deleted.</p>
+  <p style="color:#666;font-size:12px">route-lookup-unavailable — retrying shortly should work</p>
+</body>`, {
+    status: 503,
+    headers: { 'content-type': 'text/html; charset=utf-8', 'retry-after': '2' },
+  });
+}
+
+async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Promise<RouteRow | null> {
   const now = Date.now();
   const c = routeCache.get(shortId);
-  if (c && c.until > now) return c.row;
+  if (c && c.until > now && !opts.fresh) return c.row;
 
   // Raw SQL — one query, joins a nullable FK, drizzle inference would just
   // add noise. Pull everything the host edge needs so we can hint-forward
   // and skip the host-side Postgres roundtrip.
   const full = 'sbx_' + shortId;
-  const rows = await sql`
-    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-           s.internal_ip AS internal_ip, s.org_id AS org_id,
-           s.exposed_ports AS exposed_ports, s.metadata AS metadata,
-           s.deleted_at AS deleted_at
-      FROM sandboxes s
-      LEFT JOIN hosts h ON h.id = s.host_id
-     WHERE lower(s.id) = lower(${full})
-     LIMIT 1
-  `;
+  let rows: any;
+  try {
+    rows = await sql`
+      SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
+             s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
+             s.deleted_at AS deleted_at
+        FROM sandboxes s
+        LEFT JOIN hosts h ON h.id = s.host_id
+        LEFT JOIN bauth_organization o ON o.id = s.org_id
+       WHERE lower(s.id) = lower(${full})
+       LIMIT 1
+    `;
+  } catch (e) {
+    return serveStaleRoute(shortId, c, e);
+  }
   const r = rows[0] as any;
   const row: RouteRow | null = r ? {
     sbxId: r.sbx_id,
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
-    orgId: r.org_id,
+    orgId: r.org_id, userId: r.user_id ?? null, internalOrg: r.internal_org === true,
     exposedPorts: r.exposed_ports ?? [],
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
@@ -315,6 +410,10 @@ const HOP_BY_HOP = new Set([
 export type SandboxProxyWSData = {
   kind: 'sandbox-proxy';
   upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
+  sbxId: string;                // metered once the edge accepts the upgrade (src/requestMeter.ts)
+  orgId: string;
+  userId: string | null;
+  internalOrg?: boolean;
   upstreamHeaders: Record<string, string>;
   // Buffered client→upstream messages that arrive before the upstream WS
   // handshake completes. Drained in upstream's `onopen`. `pendingBytes`
@@ -367,7 +466,13 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   const parsed = appHost ? null : matchSandboxHost(incomingHost);
   if (!appHost && !parsed) return { kind: 'response', response: notFound('host-format') };
 
-  const route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  let route: RouteRow | null;
+  try {
+    route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  } catch (e) {
+    if (!(e instanceof RouteUnavailableError)) throw e;
+    return { kind: 'response', response: routeUnavailable(e) };
+  }
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
@@ -423,6 +528,10 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
     data: {
       kind: 'sandbox-proxy',
       upstreamUrl,
+      sbxId: route.sbxId,
+      orgId: route.orgId,
+      userId: route.userId,
+      internalOrg: route.internalOrg,
       upstreamHeaders: fwd,
       pendingFromClient: [],
       pendingBytes: 0,
@@ -442,6 +551,23 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
  */
 export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
   const data = ws.data;
+  // Reserve before the WebSocket constructor initiates its TCP handshake. A
+  // refused reservation is an explicit overload response, never a connection
+  // we later cannot account for. `finish` is idempotent because onerror and
+  // onclose can arrive in either order.
+  let reservation: RequestReservation;
+  try {
+    reservation = reserveRequest(data.sbxId, data.orgId, data.userId, !!data.internalOrg);
+  } catch (e: any) {
+    try { ws.close(1013, 'request meter overloaded'); } catch {}
+    return;
+  }
+  let finished = false;
+  const finish = (served: boolean) => {
+    if (finished) return;
+    finished = true;
+    if (served) reservation.served(); else reservation.release();
+  };
   // Synchronous WebSocket ctor failure (bad URL, refused TCP) would otherwise
   // crash the CP — catch + close the client cleanly with 1011.
   let upstream: WebSocket;
@@ -449,6 +575,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     upstream = new WebSocket(data.upstreamUrl, { headers: data.upstreamHeaders } as any);
   } catch (e: any) {
     console.log(`[sbx-proxy-ws] upstream ctor failed: ${e?.message ?? e}`);
+    finish(false);
     try { ws.close(1011, 'upstream unavailable'); } catch {}
     return;
   }
@@ -456,6 +583,9 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   data.upstream = upstream;
 
   upstream.onopen = () => {
+    // The edge accepted the upgrade: one WebSocket connection is one request,
+    // as on Cloudflare. A rejected upgrade never opens and is never counted.
+    finish(true);
     for (const msg of data.pendingFromClient) {
       try { upstream.send(msg as any); } catch {}
     }
@@ -469,11 +599,32 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     } catch {}
   };
   upstream.onclose = (e: CloseEvent) => {
-    try { ws.close(e.code || 1000, e.reason || ''); } catch {}
+    finish(false);
+    const c = relayedClose(e.code, e.reason);
+    try { ws.close(c.code, c.reason); } catch {}
   };
   upstream.onerror = () => {
+    finish(false);
     try { ws.close(1011, 'upstream error'); } catch {}
   };
+}
+
+/**
+ * What the proxy sends the client when the edge-side socket closed with `code`.
+ *
+ * 1005/1006 may not be carried by a frame, and a Bun server's close(1001)
+ * reaches the client as 1000 (measured 2026-09-05) — so a guest that died, or
+ * a Durable Object that went away (celld closes its sockets with 1001), looked
+ * to the client like a normal hang-up. Relayed as codes that survive the hop:
+ * 1006 → 1011, 1005 → 1011, 1001 → 1012, each naming the original. Mirrors
+ * apps/edge/src/wsProxy.ts relayedClose(); sandboxProxy.relay.test.ts holds
+ * the two tables together.
+ */
+export function relayedClose(code: number | undefined, reason: string | undefined): { code: number; reason: string } {
+  if (code === 1006) return { code: 1011, reason: `upstream connection lost (1006${reason ? ': ' + reason : ''})` };
+  if (code === 1005 || !code) return { code: 1011, reason: 'upstream closed without a status (1005)' };
+  if (code === 1001) return { code: 1012, reason: `upstream going away (1001${reason ? ': ' + reason : ''})` };
+  return { code, reason: reason || '' };
 }
 
 export function forwardSandboxProxyMessage(
@@ -514,7 +665,13 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   const parsed = appHost ? null : matchSandboxHost(incomingHost);
   if (!appHost && !parsed) return notFound('host-format');
 
-  const route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  let route: RouteRow | null;
+  try {
+    route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  } catch (e) {
+    if (!(e instanceof RouteUnavailableError)) throw e;
+    return routeUnavailable(e);
+  }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   // The route lookups above hit Postgres before we dial. A client that gave
@@ -522,6 +679,11 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // never fires for one of those, so bail here rather than opening a fresh
   // upstream socket for a caller that is gone.
   if (signal?.aborted)    return notFound('client-aborted', 499);
+  // NOT counted here. The meter moves once the edge has answered and only when
+  // the edge did not turn the request away itself — see EDGE_VERDICT_HEADER
+  // below. Counting before the dial billed customers for traffic that never
+  // reached their sandbox: CT-log scanners probe a new preview hostname within
+  // seconds of certificate issuance (56 rejected probes in 75 s on dev).
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
   // also handles auto-resume on inbound HTTP. We just route.
 
@@ -594,13 +756,31 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   reqText += '\r\n';
   const reqBytes = new TextEncoder().encode(reqText);
 
-  return forwardOverTcp({
-    hostname: route.publicIp!,
-    port: EDGE_PORT,
-    reqBytes,
-    reqBodyBytes,
-    signal,
-  });
+  // Reserve before any upstream contact. Capacity failures are visible to the
+  // caller and do not create a served-but-untracked request. The reservation
+  // is released for edge verdicts, refused dials, client aborts, and every
+  // other non-guest outcome; `served` wins exactly once when guest headers
+  // arrive below.
+  let reservation: RequestReservation;
+  try {
+    reservation = reserveRequest(route.sbxId, route.orgId, route.userId, route.internalOrg);
+  } catch (e: any) {
+    return new Response('Sandbox request meter is temporarily overloaded.', {
+      status: 503, headers: { 'retry-after': '1', 'content-type': 'text/plain; charset=utf-8' },
+    });
+  }
+  try {
+    return await forwardOverTcp({
+      hostname: route.publicIp!,
+      port: EDGE_PORT,
+      onServed: () => reservation.served(),
+      reqBytes,
+      reqBodyBytes,
+      signal,
+    });
+  } finally {
+    reservation.release();
+  }
 }
 
 /**
@@ -618,6 +798,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
  * host CPU load: the timer itself was the slop. Do not re-add one.
  */
 export function forwardOverTcp(opts: {
+  /** Called once guest response headers arrive. Edge verdicts are never served. */
+  onServed?: () => void;
   hostname: string;
   port: number;
   reqBytes: Uint8Array;
@@ -628,6 +810,9 @@ export function forwardOverTcp(opts: {
   // Already-aborted signals never fire an `abort` event, so check before we
   // dial rather than opening a socket nobody will ever close.
   if (signal?.aborted) return Promise.resolve(notFound('client-aborted', 499));
+  // Preamble + body, drained across `drain` events so a body larger than the
+  // socket send buffer is not silently truncated (see socketWrite.ts).
+  const writer = createBackpressuredWriter([reqBytes, reqBodyBytes]);
   return new Promise<Response>((resolve) => {
     let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let headerBuf = new Uint8Array(0);
@@ -746,6 +931,11 @@ export function forwardOverTcp(opts: {
       });
       headersDone = true;
       resolved = true;
+      // Only a current edge can prove a guest answered. Old edges have no marker:
+      // preserve their response but never bill an ambiguous reply (including a
+      // genuine guest 502). The edge strips guest-forged markers before stamping.
+      if (respHeaders.get(EDGE_SERVED_HEADER) === '1') opts.onServed?.();
+      else if (!respHeaders.has(EDGE_VERDICT_HEADER)) ambiguousLegacyEdgeResponses++;
       resolve(new Response(body, { status, headers: respHeaders }));
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {
@@ -781,8 +971,17 @@ export function forwardOverTcp(opts: {
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
           if (dead) { try { s.end(); } catch {} return; }
-          s.write(reqBytes);
-          if (reqBodyBytes) s.write(reqBodyBytes);
+          // Bun's socket.write() SHORT-WRITES once the kernel send buffer fills
+          // and drops the rest silently. A single write() truncated every body
+          // past the send buffer (~64 KiB–1 MiB per net.ipv4.tcp_wmem), so the
+          // upstream hung on the missing Content-Length bytes and the request
+          // 502'd at the proxy budget — every file upload above that size. Drain
+          // the request across `drain` events instead. See socketWrite.ts.
+          writer.pump((b) => s.write(b));
+        },
+        drain(s) {
+          if (dead) return;
+          writer.pump((b) => s.write(b));
         },
         data(_s, chunk) {
           // Post-teardown packet. Enqueuing into a dead controller would throw
@@ -878,4 +1077,18 @@ function indexOfCRLF(buf: Uint8Array): number {
     if (buf[i] === 0x0d && buf[i + 1] === 0x0a) return i;
   }
   return -1;
+}
+
+/**
+ * Does a preview hostname name a sandbox that exists? For Caddy's on-demand
+ * TLS permission endpoint (src/tlsAsk.ts): the route cache and the same lookup
+ * the proxy itself uses, so the answer cannot drift from what would be served.
+ */
+export async function sandboxHostServable(hostHeader: string): Promise<boolean> {
+  const m = matchSandboxHost(hostHeader);
+  if (!m) return false;
+  // Fresh, not from the route cache: issuance is rare and a stale row let a
+  // sandbox deleted seconds earlier keep earning certificates (measured on dev).
+  const row = await lookupRoute(m.shortId, { fresh: true });
+  return !!row && !row.deleted;
 }

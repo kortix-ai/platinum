@@ -226,6 +226,20 @@ Three faces of one upstream defect family, all reproduced in vivo:
    confirmed complete and degrades that stop to disk-only — data intact,
    next start is a cold boot, never a braindead guest. On hosts whose CH
    confirms prefault completion, stop→start keeps full memory semantics.
+
+   How long the gate waits scales with the guest, because prefault drains
+   the memory image at roughly 70–140 MB/s: `45s + 30s/GiB`, capped at
+   900s (768 MiB → 67s, 8 GiB → 285s, 32 GiB → 900s). A guest of unknown
+   size takes the cap. `PT_PREFAULT_WAIT_MAX_S` can lower that ceiling and
+   is clamped so it cannot raise it — the control plane sizes
+   `sandbox.stop`'s visibility timeout from the same formula, and a host
+   allowed to outwait it would have its healthy stop reaped as a crash.
+
+   When the wait does expire the RAM is discarded, and that is reported
+   rather than assumed: the host logs it, reports it to the error tracker,
+   and posts a `prefault_ram_discarded` host event against the sandbox.
+   Note this is **not** `stop_without_snapshot` — the sandbox resumes
+   normally and only its in-guest process state is lost.
 3. **virtio-blk flush wedge after a live `ch-remote snapshot`** — the
    snapshotted-and-resumed guest's `sync` hangs forever. Second reason
    snapshots exclude memory.

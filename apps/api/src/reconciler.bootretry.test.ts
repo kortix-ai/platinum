@@ -37,6 +37,36 @@ test('boot-retry only re-homes host-transient boot-liveness failures', () => {
     'the retry loop must test the error against the gate before retrying').toBe(true);
 });
 
+// The gate is a regex in module scope, so evaluate the REAL literal rather than
+// grepping for a phrase — a substring test passes against a regex that has been
+// broken by an unescaped character.
+test('boot-retry classifies host-saturation as retryable and data errors as terminal', () => {
+  const m = SRC.match(/const BOOT_RETRYABLE_RE = (\/.*\/i);/);
+  expect(m, 'BOOT_RETRYABLE_RE must be a single-line regex literal this test can evaluate').not.toBe(null);
+  const body = m![1].slice(1, -2);
+  const re = new RegExp(body, 'i');
+
+  // A host-agent that REFUSES a spawn clone because its disk is saturated is
+  // making a statement about the host, and the retry excludes that host. Before
+  // 2026-08-14 there was no refusal at all: the clone queued, and one create
+  // waited 1,274.6 s on prod ams-3 and then SUCCEEDED, which is why nobody knew.
+  expect(re.test(
+    'host reflink capacity exhausted: spawn sbx_01ABC waited 1m0s for one of the ' +
+    "host's 2 reflink slots (2 in flight, 1 background, 3 foreground queued)"
+  ), 'a refused spawn clone must re-home onto a host that is not saturated').toBe(true);
+
+  expect(re.test("in-VM agent didn't respond within 30s")).toBe(true);
+
+  // Still terminal: nothing about these gets better on another host.
+  for (const terminal of [
+    'template materialize failed: no such manifest',
+    'clone rootfs (reflink then copy): exit status 1: cp: cannot stat',
+    'disk quota exceeded',
+  ]) {
+    expect(re.test(terminal), `"${terminal}" must NOT be retried elsewhere`).toBe(false);
+  }
+});
+
 test('boot-retry excludes hosts that already failed the boot', () => {
   expect(RETRY.includes('bootFailedHosts'),
     'failed hosts must be tracked so the retry lands on a DIFFERENT host').toBe(true);

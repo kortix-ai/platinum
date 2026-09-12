@@ -1,6 +1,6 @@
-// Idle-stop fence — auto-stop predicate + hard-idle cap, against the real DB.
+// Idle-stop fence — the public auto_stop_minutes contract, against the real DB.
 //
-// These pin the two bugs the sweep found on prod:
+// These pin two production regressions:
 //
 //   1. AUTO-STOP RAN-FOREVER: a box with auto_stop_minutes set that keeps being
 //      resumed (auto-resume-on-preview, a live-migration) had its started_at
@@ -11,9 +11,10 @@
 //      grace floor). Prod proof: sbx_01KXH8R0 (auto_stop=60, last_activity 93h,
 //      started_at 1h) ran for days.
 //
-//   2. HARD CAP: a box with auto_stop_minutes = 0 has NO auto-stop and would run
-//      idle forever. The 7-day hard cap force-stops it regardless — EXCEPT boxes
-//      flagged metadata.persistent=true (the canary pair, app VMs).
+//   2. DISABLED DID NOT MEAN DISABLED: the API documents 0 as "never make this
+//      transition", but a second 7-day sweep stopped those boxes anyway. A
+//      caller cannot safely run a persistent service when an undocumented
+//      metadata flag is required to make the documented lifecycle value work.
 //
 // We call enforceIdleStop() (the real reconciler function running the real SQL)
 // and assert on the resulting sandbox state. DB-gated: skips when no DATABASE_URL.
@@ -22,7 +23,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
-import { enforceIdleStop, IDLE_HARD_CAP_DAYS } from './reconciler';
+import { enforceIdleStop } from './reconciler';
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
@@ -103,56 +104,36 @@ dbTest('auto-stop does NOT stop a box with recent user activity', async () => {
   expect(await state()).toBe('running');
 });
 
-// auto_stop disabled → auto-stop step never touches it (hard cap handles it).
-dbTest('auto-stop does NOT stop a box with auto_stop_minutes = 0', async () => {
-  await reset({ autoStopMin: 0, lastActivityAgoMs: 2 * HOUR, startedAgoMs: 2 * HOUR });
-  await enforceIdleStop();
-  expect(await state()).toBe('running');
-});
-
-// ── Fix 2: hard-idle cap ─────────────────────────────────────────────────────
-
-// The never-pile-up guarantee: auto_stop=0 + idle past the cap → force-stopped.
-dbTest('hard cap STOPS an auto_stop=0 box idle past the cap', async () => {
-  await reset({
-    autoStopMin: 0,
-    lastActivityAgoMs: (IDLE_HARD_CAP_DAYS + 2) * DAY,
-    startedAgoMs: (IDLE_HARD_CAP_DAYS + 2) * DAY,
-    createdAgoMs: (IDLE_HARD_CAP_DAYS + 3) * DAY,
-  });
-  await enforceIdleStop();
-  expect(await state()).toBe('stopping');
-});
-
-// NULL last_activity (never touched) + old created/started → still caught.
-dbTest('hard cap STOPS an auto_stop=0 box with NULL last_activity but old created/started', async () => {
-  await reset({
-    autoStopMin: 0,
-    lastActivityAgoMs: null,
-    startedAgoMs: (IDLE_HARD_CAP_DAYS + 1) * DAY,
-    createdAgoMs: (IDLE_HARD_CAP_DAYS + 5) * DAY,
-  });
-  await enforceIdleStop();
-  expect(await state()).toBe('stopping');
-});
-
-// Persistent opt-out (canary / app VM): idle for weeks but flagged → NEVER stop.
-dbTest('hard cap does NOT stop a metadata.persistent=true box (canary/app escape hatch)', async () => {
+// The public contract is absolute: 0 means disabled, not "disabled for seven
+// days unless metadata.persistent=true". Use a 40-day idle box so restoring the
+// old hard-cap query makes this fail.
+dbTest('auto-stop NEVER stops a box with auto_stop_minutes = 0', async () => {
   await reset({
     autoStopMin: 0,
     lastActivityAgoMs: 40 * DAY,
     startedAgoMs: 40 * DAY,
     createdAgoMs: 41 * DAY,
-    metadata: { persistent: true },
   });
   await enforceIdleStop();
   expect(await state()).toBe('running');
 });
 
-// Warm-pool seed excluded too.
-dbTest('hard cap does NOT stop a metadata.pool=true warm-pool box', async () => {
+// Legacy rows can have NULL last_activity_at. The disable contract still holds.
+dbTest('auto-stop NEVER stops a disabled legacy row with NULL last_activity_at', async () => {
   await reset({
     autoStopMin: 0,
+    lastActivityAgoMs: null,
+    startedAgoMs: 40 * DAY,
+    createdAgoMs: 41 * DAY,
+  });
+  await enforceIdleStop();
+  expect(await state()).toBe('running');
+});
+
+// Warm-pool rows remain excluded from an enabled auto-stop timer.
+dbTest('auto-stop does NOT stop a metadata.pool=true warm-pool box', async () => {
+  await reset({
+    autoStopMin: 60,
     lastActivityAgoMs: 40 * DAY,
     startedAgoMs: 40 * DAY,
     createdAgoMs: 41 * DAY,
@@ -160,33 +141,4 @@ dbTest('hard cap does NOT stop a metadata.pool=true warm-pool box', async () => 
   });
   await enforceIdleStop();
   expect(await state()).toBe('running');
-});
-
-// Under the cap → survives (a box active within the last week is not a pileup).
-dbTest('hard cap does NOT stop an auto_stop=0 box idle under the cap', async () => {
-  await reset({
-    autoStopMin: 0,
-    lastActivityAgoMs: (IDLE_HARD_CAP_DAYS - 2) * DAY,
-    startedAgoMs: (IDLE_HARD_CAP_DAYS - 2) * DAY,
-    createdAgoMs: (IDLE_HARD_CAP_DAYS - 1) * DAY,
-  });
-  await enforceIdleStop();
-  expect(await state()).toBe('running');
-});
-
-// The cap emits a host_event so operators see WHY the box stopped.
-dbTest('hard cap emits an idle_hard_cap_stop host_event', async () => {
-  await pg!`DELETE FROM host_events WHERE sandbox_id = ${SBX}`;
-  await reset({
-    autoStopMin: 0,
-    lastActivityAgoMs: (IDLE_HARD_CAP_DAYS + 2) * DAY,
-    startedAgoMs: (IDLE_HARD_CAP_DAYS + 2) * DAY,
-    createdAgoMs: (IDLE_HARD_CAP_DAYS + 3) * DAY,
-  });
-  await enforceIdleStop();
-  // recordHostEvent is fire-and-forget; give the async insert a beat.
-  await new Promise((r) => setTimeout(r, 250));
-  const ev = await pg!`SELECT kind, severity FROM host_events WHERE sandbox_id = ${SBX} AND kind = 'idle_hard_cap_stop'`;
-  expect(ev.length).toBeGreaterThan(0);
-  expect(ev[0]!.severity).toBe('warn');
 });

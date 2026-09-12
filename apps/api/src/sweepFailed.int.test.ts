@@ -197,7 +197,14 @@ dbTest('the admin branch that dropped the org filter cannot return', () => {
   expect(handler).not.toMatch(/role\s*===\s*'admin'\s*\n?\s*\?/);
   expect(handler).toContain('sweepFailedSandboxes');
 
+  // The restorability guard has to be BOTH defined and applied. It used to be a
+  // local const here, so one file carried both halves; it now lives in
+  // destruction.ts so every destructive path reaches for the same one (a local
+  // copy protecting one function is precisely how 08-01 became 08-12). Assert
+  // each half where it actually lives rather than dropping the definition check.
   const src = readFileSync(join(import.meta.dir, 'sweepFailed.ts'), 'utf8');
-  expect(src).toContain("backup_state = 'completed'");   // restorability guard
+  expect(src).toContain("from './destruction'");         // the ONE predicate...
   expect(src).toContain('NOT ${RESTORABLE}');            // ...actually applied
+  const shared = readFileSync(join(import.meta.dir, 'destruction.ts'), 'utf8');
+  expect(shared).toContain("backup_state = 'completed'"); // ...and still real
 });

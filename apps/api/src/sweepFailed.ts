@@ -30,6 +30,12 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+// THE predicate. It used to be defined right here, and eleven days later the
+// reconciler destroyed a customer sandbox holding a completed 4.87 GB backup
+// because a local const protects exactly one function. It now lives in ONE
+// place that every destructive path is required to reach for — see
+// destruction.ts and destructivePaths.guard.test.ts.
+import { RESTORABLE } from './destruction';
 
 export type SweepResult = {
   /** Rows tombstoned. */
@@ -37,17 +43,6 @@ export type SweepResult = {
   /** Rows deliberately left alone because a restore would bring them back. */
   kept: { id: string; org_id: string; reason: string }[];
 };
-
-/**
- * A sandbox is RESTORABLE when a completed backup object is recorded for it.
- * Both halves matter: backup_s3_key is written when a backup is enqueued, but
- * only backup_state='completed' means the object finished uploading, and
- * restore-from-backup on a half-written key fails.
- *
- * This is the same pair /:id/restore-from-backup itself keys off, so "the sweep
- * kept it" and "restore would work" cannot disagree.
- */
-const RESTORABLE = sql`(backup_s3_key IS NOT NULL AND backup_state = 'completed')`;
 
 /**
  * Tombstone failed-start sandboxes.
@@ -76,6 +71,8 @@ export async function sweepFailedSandboxes(
        AND ${RESTORABLE}
   `);
 
+  // DESTROY(sweep-failed-start): guarded by `AND NOT RESTORABLE` — this is the
+  // 2026-08-01 fix. See destruction.ts.
   const sweptRows = await db.execute(sql`
     UPDATE sandboxes SET deleted_at = NOW(), state = 'deleted'
      WHERE state = 'failed-start' AND deleted_at IS NULL

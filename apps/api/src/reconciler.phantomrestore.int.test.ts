@@ -71,7 +71,14 @@ function eligibilitySql(): string {
   const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
   const q = fn.slice(fn.indexOf('SELECT s.id'), fn.indexOf('LIMIT 20'));
+  // RECOVERABLE_MARKS_SQL is inlined from source too (2026-08-13): the mark gate
+  // stopped being one literal string when every automation path that now stops
+  // short of destroying had to land in this walk-back. Read, never re-typed —
+  // a copy here would let the shipped list grow past what this file tests.
+  const marks = src.slice(src.indexOf('const RECOVERABLE_MARKS_SQL'));
+  const marksSql = marks.slice(marks.indexOf('sql`') + 4, marks.indexOf('`;'));
   return q
+    .replace(/\$\{RECOVERABLE_MARKS_SQL\}/g, marksSql)
     .replace(/\$\{sandboxes\}/g, 'sandboxes')
     .replace(/AND EXISTS \(SELECT 1 FROM \$\{hosts\}[\s\S]*?\)\n/, '')
     .replace(/\$\{PHANTOM_RESTORE_WINDOW_MS \/ 1000\}/, '3600');
@@ -182,5 +189,6 @@ dbTest('restorePhantomReaped is called from the reconciler cycle', () => {
   // The claim must re-check the state it selected on, or two CPs restore the
   // same sandbox onto two hosts.
   const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
-  expect(fn.slice(0, fn.indexOf('\n}\n'))).toContain("AND state = 'failed-start'");
+  const claim = fn.slice(fn.indexOf('const locked ='), fn.indexOf('const supersededAttachmentIds'));
+  expect(claim).toContain("current.state !== 'failed-start'");
 });

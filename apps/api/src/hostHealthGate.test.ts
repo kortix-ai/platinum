@@ -3,13 +3,16 @@
 // boot guests, but the scheduler kept placing on it because the only refuse
 // signal was cpu_used_pct (66.8% < 85%). These guardrails must never regress:
 //   - the placement gate refuses on disk / load-per-core / cordon, not just cpu%
-//   - the reconciler cordons a host that can't boot guests (slow boots) or is
+//   - the reconciler cordons a host where boots are not finishing, or that is
 //     disk-critical, via a metadata flag (NOT state='draining'), and self-heals.
+//     ("can't boot guests" was retired from that alert on 2026-08-13 — it named
+//     a cause the CP has no signal for; see the message tests below.)
 import { test, expect } from 'bun:test';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostHealthGate, diskOverProvisionGate } from './scheduler';
+import { cfgNumber, effectiveConfig, K } from './config';
 
 const render = (frag: any) => new PgDialect().sqlToQuery(frag).sql;
 
@@ -34,6 +37,162 @@ test('scheduler hostHealthGate refuses on disk + load + cordon (not just cpu%)',
   // Fail-OPEN on the new signals: a missing metric COALESCEs to a passing value,
   // so a metadata gap can never refuse the whole fleet (0 <= 90, 0 <= load cap).
   expect(s).toContain('COALESCE');
+});
+
+// The MEASURED RAM backstop. RAM was the only resource with an accounting
+// ceiling (ram_alloc_ratio) and nothing watching the real number — CPU has the
+// pair (cpu_alloc_ratio + host_cpu_refuse_pct) and disk has the pair
+// (disk_allocated_gb + the 90% fsAvail floor). That asymmetry is why the RAM
+// ratio could never be raised: past the ratio there was no observation at all.
+test('hostHealthGate refuses on MEASURED memory, fail-open on the un-rolled fleet', () => {
+  const s = render(hostHealthGate());
+  expect(s).toContain("metadata->>'mem_used_pct'");
+  // FAIL-OPEN at 0 — NOT fail-closed at 100 like cpu_used_pct. The CP ships
+  // before the hosts roll, so on day one EVERY host omits this key; a
+  // fail-closed COALESCE would refuse the entire fleet on deploy. This exact
+  // literal is the whole safety property, so assert the rendered form.
+  expect(s).toContain("COALESCE((metadata->>'mem_used_pct')::float, 0)");
+  expect(s).not.toContain("COALESCE((metadata->>'mem_used_pct')::float, 100)");
+  // Operator-tunable like the cpu twin (bound param, not a literal) so the
+  // threshold moves via admin config with no redeploy.
+  const params = new PgDialect().sqlToQuery(hostHealthGate()).params;
+  expect(params).toContain(cfgNumber(K.RAM_REFUSE_PCT));
+  expect(cfgNumber(K.RAM_REFUSE_PCT)).toBe(90);
+  const def = effectiveConfig().find((d) => d.key === K.RAM_REFUSE_PCT)!;
+  expect([def.min, def.max]).toEqual([1, 100]);   // same bounds as the cpu twin
+});
+
+// THE COUPLING. ram_alloc_ratio may exceed 1.0 — i.e. SELL MORE GUEST RAM THAN
+// THE HOST HAS — only while something measures real memory and refuses
+// placement on it. Measured on prod 2026-08-13/14: a cold-booted guest is 16.7%
+// resident (35,821 MB of 215,040 MB declared, 76 guests) but a RESTORED one is
+// 100.1% (32,800 MB of 32,768 MB, 7 guests), so overcommit is only ever backed
+// by the current cold/restore mix — a property no accounting ceiling can see and
+// only the measured gate can observe. Delete the gate and the ratio must go back
+// to a pure reserve in the same commit; that is what this test enforces.
+test('ram_alloc_ratio can express overcommit, and only while the measured gate exists', () => {
+  const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;
+  expect(def.max).toBe(1.5);            // > 1.0 ⇒ overcommittable
+  expect(def.min).toBe(0.5);
+  // The BOUND moved, the fleet did not: raising the ceiling must never be a
+  // silent capacity change. 0.8 stays until an operator ramps it deliberately.
+  expect(def.default).toBe(0.8);
+  expect(cfgNumber(K.RAM_ALLOC_RATIO)).toBe(0.8);
+  if ((def.max ?? 0) > 1.0) {
+    const s = render(hostHealthGate());
+    expect(s, 'overcommit without a measured RAM refuse is unshippable').toContain("metadata->>'mem_used_pct'");
+    // …and on the shared knob, not a frozen literal: an operator who ramps the
+    // ratio must be able to tighten the refuse in the same admin panel.
+    const params = new PgDialect().sqlToQuery(hostHealthGate()).params;
+    expect(params).toContain(cfgNumber(K.RAM_REFUSE_PCT));
+  }
+});
+
+// The measured RAM refuse is deliberately NOT on the pinned-host paths, and that
+// is a decision rather than an oversight: scheduleOnHost and reserveCapacity
+// back /start, /resize, /clone and /fork of a box that ALREADY lives on the
+// host, and /start has no migrate fallback — refusing there turns host memory
+// pressure into a 503 on an existing customer sandbox. Same call ram_alloc_ratio
+// already made (see the "Raw ceiling on purpose" comments). Fenced here so a
+// later "consistency" cleanup has to argue with it first.
+test('the measured RAM refuse gates NEW placement only, never the pinned-host paths', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
+  const code = SRC.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  // Exactly one USE, inside hostHealthGate — every consumer inherits it from
+  // there (candidate WHERE, /status), so there is no second copy to drift.
+  expect((code.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
+  const gate = code.slice(code.indexOf('export const hostHealthGate'), code.indexOf('const WORST_CASE_ROOTFS_BYTES'));
+  expect(gate).toContain('hostRamRefusePct()');
+  // …and no hand-inlined copy on the pinned-host UPDATEs, the way cpu% has one.
+  const onHost = code.slice(code.indexOf('export async function scheduleOnHost'), code.indexOf('export async function releaseCapacity'));
+  expect(onHost.includes('mem_used_pct')).toBe(false);           // scheduleOnHost + reserveCapacity
+  expect(onHost.includes('hostCpuRefusePct()')).toBe(true);      // the cpu twin IS there — proves the slice is real
+});
+
+// Same contract as the load1 test below, for the memory key. This is the bug
+// class that let the load gate sit inert for months: a predicate reading a key
+// no writer sets is unconditionally true and looks perfectly healthy.
+test('the memory key the gate reads is the key the heartbeat writes', () => {
+  const readKey = render(hostHealthGate()).match(/metadata->>'([a-zA-Z0-9_]*mem[a-zA-Z0-9_]*)'/i)?.[1];
+  expect(readKey).toBeTruthy();
+  const hostsSrc = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const code = hostsSrc.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  expect(code).toContain(`md.${readKey}`);
+  // …and the heartbeat must actually ACCEPT the field: a Zod schema that drops
+  // memUsedPct would leave the assignment above permanently unreachable.
+  expect(code).toContain('memUsedPct: z.number()');
+  expect(code).toContain('body.memUsedPct !== undefined ||');   // the metadata-branch presence gate
+});
+
+// THE ROLLBACK TRAP. hostMemMetric.int.test.ts proves this end-to-end against a
+// real heartbeat and a real DB, and that is the test that matters — but it SKIPS
+// when no Postgres is reachable, which is every laptop. This is the always-on
+// backstop for the one line it cannot afford to lose.
+//
+// Every other assignment in that metadata block only ever writes, so a metric
+// that STOPS being reported keeps its last value forever. Freshness does not
+// catch it: a rolled-BACK agent still sends cpuUsedPct, so the branch is still
+// entered and last_heartbeat still refreshes. A host that spiked to 92% and was
+// then rolled back would be refused by the gate permanently, with a green
+// dashboard and no code path able to clear it.
+test('a mem_used_pct that stops being reported is DELETED, not frozen', () => {
+  const hostsSrc = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const lines = hostsSrc.split('\n').filter((l) => !l.trim().startsWith('//'));
+  const i = lines.findIndex((l) => l.includes('md.mem_used_pct ='));
+  expect(i, 'the heartbeat must still write mem_used_pct').toBeGreaterThan(-1);
+  // Exact adjacency, not "a delete appears somewhere in the file": the clear has
+  // to be the else of THIS assignment, or a beat without the field silently
+  // leaves the stale value in place.
+  expect(lines[i + 1].trim()).toBe('else delete md.mem_used_pct;');
+  // The precedent, five lines above, that makes this the house pattern rather
+  // than a one-off: cgroupIsolationCordon already strips keys it stopped owning.
+  expect(hostsSrc).toContain('for (const k of cgDecision.strip) delete md[k]');
+});
+
+// DELTA PINNED, NOT CLOSED. The replica-aware cross-host resume target picker in
+// api/sandboxes.ts hand-rolls its health predicates instead of embedding
+// hostHealthGate(), and it has never checked disk / load / cordon. That gap
+// pre-dates this branch. What could NOT ship is a memory refuse the resume path
+// routes straight around — it picks a DIFFERENT host, so it is new placement by
+// any honest reading — so the memory clause was added there and the remaining
+// three omissions are pinned here. Any change to that set trips this test and
+// has to be argued for in writing.
+test('the replica resume picker carries the memory refuse and no silent extras', () => {
+  const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
+  const code = src.split('\n').filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('--')).join('\n');
+  const i = code.indexOf('FROM sandbox_replicas r');
+  expect(i, 'the replica picker must still exist').toBeGreaterThan(-1);
+  const q = code.slice(i, code.indexOf('LIMIT 1', i));
+  // Present: the measured memory refuse, on the SHARED knob (not a literal 90,
+  // which would ignore an operator retune), and FAIL-OPEN — fail-closed here
+  // would make every replica ineligible until the whole fleet rolls, silently
+  // disabling replica-aware resume in favour of the ~190 s cold-fetch path.
+  expect(q).toContain('hostRamRefusePct()');
+  expect(q).toContain("COALESCE((h.metadata->>'mem_used_pct')::float, 0)");
+  expect(q).not.toContain("COALESCE((h.metadata->>'mem_used_pct')::float, 100)");
+  // Knowingly ABSENT. Adding any of these changes which hosts a cross-host
+  // resume accepts — a real improvement, but a separate change with its own
+  // blast radius. Deleting this expectation is how you declare you have made it.
+  for (const omitted of ['fsAvailBytes', 'load1', 'cordoned']) {
+    expect(q, `${omitted} is a KNOWN omission — update this pin if you close it`).not.toContain(omitted);
+  }
+});
+
+// A refusal nobody can explain is an outage report. The first time this gate
+// fires, the operator sees a host that takes no work, with a fresh heartbeat and
+// (before this) no memory number anywhere outside the hosts row. Both read
+// surfaces must carry it, and the ADMIN one must carry the live threshold too —
+// a hardcoded 90 in the UI goes wrong the moment the knob is retuned.
+test('mem_used_pct reaches /metrics and the admin capacity panel', () => {
+  const server = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
+  expect(server).toContain("(metadata->>'mem_used_pct')::float, -1");   // -1 = unreported, NOT 0
+  expect(server).toContain('aec_host_mem_used_pct');
+  expect(server).toContain('...memLines,');                            // actually emitted
+
+  const admin = readFileSync(join(import.meta.dir, 'api', 'admin.ts'), 'utf8');
+  expect(admin).toContain("(h.metadata->>'mem_used_pct')::float AS mem_used_pct");
+  expect(admin).toContain('mem_used_pct_max');
+  expect(admin).toContain('mem_refuse_pct: cfgNumber(K.RAM_REFUSE_PCT)');
 });
 
 // Fence for the OVER-PROVISION guard added after the 2026-07-21 prod host .121
@@ -104,19 +263,29 @@ test('scheduler wires the over-provision guard into NEW placement only, not resu
 
 test('reconciler cordon: symptom-based, metadata-flag (not drain), self-healing', () => {
   const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
-  const i = SRC.indexOf('Host CORDON');
-  expect(i, 'cordon step present in cycle()').toBeGreaterThan(-1);
-  // Bound the slice to exactly the SYMPTOM-BASED cordon step. It ends where the
-  // hardware-reset containment (§1.6b) begins — that step deliberately DOES
-  // drain, and conflating the two is the whole point of this boundary.
-  const hwReset = SRC.indexOf('1.6b) HARDWARE-RESET CONTAINMENT', i);
-  const backup = SRC.indexOf('3.6) Continuous backup', i);
-  const end = [hwReset, backup].filter((x) => x > i).sort((a, b) => a - b)[0] ?? i + 3800;
-  const seg = SRC.slice(i, end);
+  const i = SRC.indexOf('§3.9 Host CORDON');
+  expect(i, 'cordon step present').toBeGreaterThan(-1);
+  // Bound the slice to exactly the SYMPTOM-BASED cordon step, which is now its
+  // own exported function ending where cycle() begins. The hardware-reset
+  // containment (§1.6b) stays outside it — that step deliberately DOES drain,
+  // and conflating the two is the whole point of this boundary.
+  const end = SRC.indexOf('async function cycle(', i);
+  expect(end, 'cordon step precedes cycle()').toBeGreaterThan(i);
+  // Comments are prose, not behaviour: a claim in a WHY block must never be
+  // able to satisfy a source guard. This step's comments quote its own SQL.
+  const seg = SRC.slice(i, end).split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
   // slow-boot symptom: ≥2 sandboxes stuck starting/provisioning with no ip past 90s
   expect(seg).toContain("s.state IN ('starting','provisioning')");
   expect(seg).toContain('internal_ip IS NULL');
-  expect(/stuck_boots >= 2 OR[\s\S]*disk_pct > 90/.test(seg)).toBe(true);
+  // Both limbs still cordon…
+  expect(seg).toContain('verdict.slow_boot OR verdict.disk_pct > 90');
+  // …but the slow-boot limb may no longer fire on queue depth alone. It is
+  // spawn QUEUE DEPTH, which the host's own gates manufacture, so on prod it
+  // cordoned hosts that had just completed 11/14/18 boots and — being
+  // fleet-correlated — took all three hosts out of placement on 2026-08-13.
+  // "Can't boot guests" now requires the host to be completing NO boots, and a
+  // placeable peer must remain or the cordon is refused.
+  expect(/stuck_boots >= 2 AND boot_progress = 0 AND healthy_peers >= 1/.test(seg)).toBe(true);
   // A SYMPTOM cordon is a metadata flag, NOT a drain: slow boots and disk
   // pressure mean the host is already struggling, and cold-migrating off it
   // would add MORE load to the thing that is failing. It also self-heals, so
@@ -132,6 +301,78 @@ test('reconciler cordon: symptom-based, metadata-flag (not drain), self-healing'
   expect(/disk_pct < 82/.test(seg)).toBe(true);
   expect(seg).toContain("'slow_boot_cordon'");
   expect(seg).toContain("'host_uncordoned'");
+});
+
+// The FIRING CONDITION, pinned separately from the wording so that changing what
+// the alert SAYS can never quietly change when it fires. 2026-08-13 rewrote the
+// message; these are the terms it must not have touched.
+test('reconciler cordon: the slow-boot firing condition is unchanged', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const i = SRC.indexOf('§3.9 Host CORDON');
+  const seg = SRC.slice(i, SRC.indexOf('async function cycle(', i))
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  // Anchored to the CLAUSE, not the literal: `INTERVAL '90 seconds'` also
+  // appears in the peer-liveness check, so a bare toContain() passes happily
+  // while the boot deadline moves. (It did — caught by mutation, not by luck.)
+  expect(seg).toContain("s.created_at) < NOW() - INTERVAL '90 seconds'");   // wedged-boot deadline
+  expect(seg).toContain("hc.finished_at > NOW() - INTERVAL '10 minutes'");  // boot-progress window
+  expect(/stuck_boots >= 2 AND boot_progress = 0 AND healthy_peers >= 1/.test(seg)).toBe(true);
+  // I/O pressure is REPORTED by this step, never a term in the verdict. It is
+  // absent on any host-agent that hasn't rolled, so a gate keyed on it would
+  // decide by rollout order — and a storm pressures every host at once, which
+  // is the fleet-wide trip the peer guard exists to prevent.
+  const verdict = seg.slice(seg.indexOf('), verdict AS ('), seg.indexOf('RETURNING'));
+  expect(verdict).not.toContain('io_pressure');
+});
+
+// The message may not assert a cause the query did not measure. On 2026-08-13
+// prod ams-1 was paged as "can't boot guests" while booting a test guest in
+// 897 ms; all four "wedged" boots later finished 'done'. The CP has no boot-
+// capability signal at all — 897 ms boots and 12-minute reflink clones are
+// identical to every number in this step.
+test('reconciler cordon: the message states measurements, not a diagnosis', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const i = SRC.indexOf('§3.9 Host CORDON');
+  // Comments are prose and may quote the retired claim to explain it; only the
+  // code that BUILDS the message is fenced here.
+  const seg = SRC.slice(i, SRC.indexOf('async function cycle(', i))
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  for (const claim of [/can'?t boot/i, /cannot boot/i, /unable to boot/i]) {
+    expect(seg).not.toMatch(claim);
+  }
+  expect(seg).toContain('sandboxes wedged in starting/provisioning >90s');
+  expect(seg).toContain('0 boots completed here in 10 min');
+  // Unknown must read as unknown. COALESCE-to-zero here would print "0%" for a
+  // host that never reported, which is the innocent-looking value.
+  expect(seg).toContain('host I/O pressure not reported by this agent');
+});
+
+// The 2026-08-13 fix added a metric, and this repo has already lost one to a
+// name mismatch (md.load1 vs metadata->>'loadAvg1' — the scheduler's load gate
+// never fired, for months). Pin all three hops of the new one: the host-agent
+// sends it, the CP's schema accepts it, the cordon reads what the CP wrote.
+test('io pressure: host-agent wire name → heartbeat schema → the key the cordon reads', () => {
+  const REPO = join(import.meta.dir, '../../..');
+  const AGENT = readFileSync(join(REPO, 'hosts/host-agent/cmd/host-agent/main.go'), 'utf8');
+  const HOSTS = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const RECON = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  // 1. the agent publishes it on the heartbeat body …
+  expect(AGENT).toContain('body["ioPressurePct"]');
+  // 2. … under a name the heartbeat schema accepts (an unknown key is not
+  //    merely ignored: HeartbeatBody.parse throws and the whole beat is lost) …
+  expect(HOSTS).toContain('ioPressurePct: z.number()');
+  // 3. … the metadata write is REACHED on a beat carrying only this field. The
+  //    whole md write sits behind one "did anything interesting arrive" guard,
+  //    and the first beat after an agent restart carries no cpuUsedPct at all
+  //    (readCPUUsedAndStealPct primes on its first call), so a metric left out
+  //    of that guard is dropped exactly when the host has just come back.
+  const guard = HOSTS.split('\n').find((l) => l.includes('body.cpuUsedPct !== undefined ||'));
+  expect(guard).toBeTruthy();
+  expect(guard).toContain('body.ioPressurePct !== undefined');
+  // 4. … and is stored under the key the cordon actually reads back.
+  const writeKey = HOSTS.match(/md\.(\w*io_pressure\w*)\s*=/)?.[1];
+  expect(writeKey).toBeTruthy();
+  expect(RECON).toContain(`h.metadata->>'${writeKey}'`);
 });
 
 // The gate reads a metadata key that something else has to WRITE. Nothing in the

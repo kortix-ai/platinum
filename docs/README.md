@@ -10,7 +10,7 @@ never publish — this README included). Sidebar order lives in `meta.json`.
 
 - **[Quickstart](quickstart.md)** — product intro + first sandbox
 - **Sandboxes** — [sandboxes](sandboxes.md) · [templates](templates.md) · [declarative-builder](declarative-builder.md) · [snapshots](snapshots.md) · [regions](regions.md) · [networking](networking.md)
-- **Work inside** — [exec](exec.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
+- **Work inside** — [exec](exec.md) · [processes](processes.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
 - **Platform** — [volumes](volumes.md) · [webhooks](webhooks.md) · [billing](billing.md) · [audit](audit.md) · [secrets](secrets.md) · [api-keys](api-keys.md)
 - **Clients** — [sdk/typescript](sdk/typescript.md) · [sdk/python](sdk/python.md) · [cli](cli.md) · [agents](agents.md)
 - **API reference** — generated at `/docs/api` from the live [OpenAPI spec](https://api.platinum.dev/openapi.json)

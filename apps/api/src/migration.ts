@@ -14,13 +14,56 @@
 // passed `keep_stopped=true`.)
 
 import { db } from './db/client';
-import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
+import { sandboxes, hosts, hostCommands, volumes, volumeAttachments } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
-import { enqueueHostCommand } from './hostCommandPolicy';
+import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
+import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
+import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
+import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
+import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
+
+// Cross-host S3 restore is safe only when every object is bound to one
+// immutable generation descriptor. Legacy rows intentionally remain nullable
+// during a rolling host-agent upgrade, but they must use the source-host
+// transfer path: treating their mutable fixed S3 keys as a complete snapshot
+// reintroduces the rootfs/RAM/sidecar mixing race the descriptor closes.
+export type ImmutableResumeRefs = {
+  snapRefsRootfsKey?: string | null;
+  snapRefsRootfsSize?: number | null;
+  snapRefsMemKey?: string | null;
+  snapRefsMemSize?: number | null;
+  snapRefsSidecarKey?: string | null;
+  snapRefsSidecarSize?: number | null;
+  snapRefsBucket?: string | null;
+  snapRefsDescriptorKey?: string | null;
+  snapRefsDescriptorEtag?: string | null;
+  snapRefsGeneration?: string | null;
+};
+
+export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
+  const generation = refs.snapRefsGeneration ?? '';
+  if (!/^\d{10,16}-[0-9a-f]{32}$/.test(generation)) return false;
+  const generationPath = `/generations/${generation}/`;
+  const keys = [
+    refs.snapRefsRootfsKey,
+    refs.snapRefsMemKey,
+    refs.snapRefsSidecarKey,
+    refs.snapRefsDescriptorKey,
+  ];
+  if (keys.some((key) => typeof key !== 'string' || !key.includes(generationPath))) return false;
+  if (!refs.snapRefsDescriptorKey!.endsWith('/resume-v2.json')) return false;
+  if (!refs.snapRefsBucket || !refs.snapRefsDescriptorEtag) return false;
+
+  const boundedPositiveInt = (value: number | null | undefined, max: number) =>
+    Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= max;
+  return boundedPositiveInt(refs.snapRefsRootfsSize, 256 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsMemSize, 64 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsSidecarSize, 16 * 1024 ** 2);
+}
 
 // Minimal host shape the compatibility check needs.
 export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown };
@@ -192,6 +235,28 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
+  // `shared` is a public type, not a storage backend. A JuiceFS export can
+  // follow a sandbox only onto a fresh host advertising the exact ready
+  // fingerprint. Local and object-FUSE handling remains unchanged above/in its
+  // own dispatcher; never let a type='shared' fall through that namespace.
+  const juicefsAttachments = await db.select({ storageConfigFingerprint: volumes.storageConfigFingerprint })
+    .from(volumeAttachments)
+    .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
+    .where(and(
+      eq(volumeAttachments.sandboxId, sandboxId),
+      isNull(volumeAttachments.detachedAt),
+      eq(volumeAttachments.driver, 'juicefs'),
+      eq(volumes.driver, 'juicefs'),
+      isNull(volumes.deletedAt),
+    ));
+  if (juicefsAttachments.length) {
+    const fingerprint = await readyJuicefsConfigFingerprint();
+    if (!fingerprint
+      || juicefsAttachments.some((a) => a.storageConfigFingerprint !== fingerprint)
+      || !hostSupportsJuicefs(tgt, fingerprint)) {
+      throw new Error('target host is not configured for this JuiceFS volume namespace');
+    }
+  }
   const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sandboxId);
   if (Number(tgt.secretPolicyV ?? 0) < minSecretPolicyV) {
     throw new Error(
@@ -258,11 +323,66 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // on rows STILL 'migrating' past a generous deadline; the next migrate's claim
   // overwrites it.
   const claim = await db.execute(sql`
+    WITH prev AS (SELECT state FROM ${sandboxes} WHERE id=${sandboxId})
     UPDATE ${sandboxes} SET state='migrating',
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
      WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
-    RETURNING id`);
-  if (!(claim as any[]).length) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state`);
+  const claimed = (claim as any[])[0];
+  if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+  // FLUSH COMPUTE AT THE CLAIM, using the state the claim overwrote.
+  //
+  // 'migrating' is not a compute state, so the moment this UPDATE lands the
+  // sampler stops billing cpu+ram — and the stop that Step 1 enqueues does not
+  // recover it either: the host's completion handler derives computeUntil from
+  // the state it reads, which by then is 'migrating', so it settles storage only.
+  // Everything a running box did since its last 60 s sample was forfeited, and
+  // forfeited permanently, because the start on the target re-stamps started_at.
+  //
+  // Settling here rather than enqueueing the stop first is the smaller change:
+  // the claim is one atomic UPDATE that exists precisely to serialize concurrent
+  // migrations, and moving the stop in front of it would reopen that race for
+  // the sake of a handoff the stop path cannot express anyway. The cost is that
+  // the seconds between this claim and the host actually halting the guest go
+  // unbilled — an under-bill of a few seconds, which is the right direction.
+  //
+  // NO INTERVAL IS BILLED TWICE — but not because storage is left alone here.
+  // It is not: finalizeInterval settles BOTH halves whenever bill_storage is on,
+  // so this call advances storage_billed_through to the claim instant as well
+  // (the flush log below reads `compute=Ns storage=Ns`, not storage=0s). What
+  // makes the double-bill impossible is the shared anchor: the stop completion
+  // that Step 1 drives settles from the watermark this call just advanced, so it
+  // can only ever charge for the seconds AFTER the claim.
+  //
+  // computeUntil:true is still the only judgement call here. Storage would be
+  // settled to the same instant by any flush; compute would not, because the
+  // state the completion handler re-reads by then says 'migrating'.
+  if (isComputeState(claimed.prev_state)) {
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        endAt: new Date(claimed.claimed_at),
+        computeUntil: true,
+        terminal: false,
+      });
+      // A deferral settles NOTHING and the migration proceeds anyway, so the
+      // residual is owed with nothing coming back for it — and the start on the
+      // target re-stamps started_at, which puts it out of reach for good. Say so
+      // and count it (shared with every other flush site).
+      if (flush.deferred) {
+        noteDeferredSettlement(sandboxId, 'migrate claim');
+      } else if (flush.billed) {
+        console.log(`[billing] migrate claim flush ${sandboxId}: compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      // Never fatal to the migration: a box wedged mid-migrate costs far more
+      // than the residual. The savepoint left the interval claimable, but
+      // nothing else will come for it.
+      console.error(`[billing] migrate claim flush FAILED for ${sandboxId} — residual unbilled: ${e?.message ?? e}`);
+    }
+  }
   let flipped = false;
   try {
   // Step 1: stop on source if needed.
@@ -339,21 +459,43 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // grace for an upload still in flight from a very recent stop. Cross-DC rsync
   // is NOT a usable fallback (no host↔host ssh between DCs), so on this fleet
   // the fast path has to win: the deadline must comfortably cover the upload.
+  //
+  // AND, ON A RUNNING-MIGRATE, THE CLONE THAT NOW PRECEDES THAT UPLOAD. The host
+  // takes the uploader's reflink behind the stop rather than inside it
+  // (snapupload_stage.go), so the stop we just awaited returns before the clone
+  // starts and this window has to cover both. Without the extra grace the change
+  // silently ate 26 s of the 240 s at p50 — and up to 102 s at the worst measured
+  // clone — off the budget for the upload itself, whose only fallback here is
+  // crossHostTransferRefusal throwing. Same per-row rate the CP budgets a start's
+  // fence wait with, from the same measurement. A stopped-migrate is untouched: no
+  // stop was kicked, so there is no clone of ours in flight, and lengthening its
+  // grace would only slow every drain of a box that has no refs at all.
   const srcS3Capable = !!(src.metadata as any)?.s3Configured;
   let cur = sbx;
   {
-    const deadline = Date.now() + (!srcS3Capable ? 0 : startedRunning ? 240000 : 30000);
+    const cloneGraceMs = startedRunning ? stageCloneBudgetS(sbx.diskGb) * 1000 : 0;
+    // A stopped row whose current upload is already fresh but descriptor-less
+    // came from a legacy publisher. No new stop/upload was started in this
+    // call, so waiting 30 seconds cannot make a descriptor appear; fall through
+    // immediately to the source-host transfer. A running migration (or stale
+    // refs after a new stop) still waits for the new immutable upload.
+    const currentLegacyRefs = !startedRunning
+      && !!(sbx.snapRefsUploadedAt && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt))
+      && !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)
+      && !hasCompleteImmutableResumeRefs(sbx);
+    const deadline = Date.now() + (!srcS3Capable || currentLegacyRefs
+      ? 0 : (startedRunning ? 240000 : 30000) + cloneGraceMs);
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r) cur = r;
       const ok = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt)
-        && cur.snapRefsRootfsKey && cur.snapRefsMemKey);
+        && hasCompleteImmutableResumeRefs(cur));
       if (ok || Date.now() >= deadline) break;
       await Bun.sleep(250);
     }
   }
   const refsFresh = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt));
-  const haveS3Refs = !!(cur.snapRefsRootfsKey && cur.snapRefsMemKey) && refsFresh;
+  const haveS3Refs = hasCompleteImmutableResumeRefs(cur) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   if (haveS3Refs && tgtS3Capable) {
     const fetchCmd = await enqueueHostCommand({
@@ -366,7 +508,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
           memManifestKey:    cur.snapRefsMemKey,
           memSizeBytes:      cur.snapRefsMemSize ?? 0,
           sidecarS3Key:      cur.snapRefsSidecarKey ?? '',
+		  sidecarSizeBytes:  cur.snapRefsSidecarSize ?? 0,
           s3Bucket:          cur.snapRefsBucket ?? '',
+          descriptorKey:     cur.snapRefsDescriptorKey ?? '',
+          descriptorETag:    cur.snapRefsDescriptorEtag ?? '',
+          generation:        cur.snapRefsGeneration ?? '',
         },
       },
     });
@@ -435,8 +581,19 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     );
   }
 
-  // Flip the host_id pointer.
-  await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+  // Flip the host pointer and re-home desired Shared mounts together.  The
+  // attachment id stays stable across the VM generation; the target start
+  // completion dispatches it, while a late source command is ignored by the
+  // host-id-correlated attachment reconciler.
+  await db.transaction(async (tx) => {
+    await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
+    const [locked] = await tx.select({ hostId: sandboxes.hostId })
+      .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
+    if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
+    await moveSharedVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
+    await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
+    await tx.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+  });
   flipped = true;
 
   // Step 4: start on target if it was running before. If the sandbox
@@ -444,7 +601,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // the duration), restore 'stopped' now so callers don't see a
   // permanently-stuck 'migrating' row.
   if (startedRunning && !opts.keepStopped) {
-    await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
+    await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
     // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
     // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently
     // regain open egress across a host move. enqueueHostCommand splices the
@@ -456,7 +613,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId },
+      // runtime/orgId: the TARGET host has never held this sandbox, so it has no
+      // storage identity for it and no marker to recover one from. Cell
+      // credentials are derived per HOST, so without these the guest arrives
+      // holding the SOURCE host's credential and the target's gateway answers
+      // 403 to every storage request. This is the cross-host path those fields
+      // exist for.
+      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -471,14 +634,23 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // restart it on the source so the migration is a true no-op; only if that
     // ALSO fails do we settle on 'stopped' (still /start-recoverable).
     if (flipped) {
-      await db.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId)).catch(() => {});
+      await db.transaction(async (tx) => {
+        await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
+        await moveSharedVolumeAttachmentsToHost(tx, sandboxId, src.id);
+        await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, src.id);
+        await tx.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId));
+      }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }
     let recovered = false;
     if (startedRunning && !opts.keepStopped) {
       try {
-        await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
-        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
+        await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
+        // The ROLLBACK start, back on the source. It needs them for the same
+        // reason: if the agent restarted between the stop and this, the identity
+        // is gone from memory and only these two fields bring it back.
+        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
+          payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }

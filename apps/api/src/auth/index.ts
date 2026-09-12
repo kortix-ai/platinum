@@ -151,6 +151,10 @@ async function softDeleteOrganization(
     ON CONFLICT (org_id) DO UPDATE SET
       name       = EXCLUDED.name,
       email      = COALESCE(org_tombstones.email, EXCLUDED.email),
+      -- DESTROY(org-tombstone-upsert): org_tombstones, not sandboxes.
+      -- Double-dash, not slash-slash: this marker sits INSIDE the SQL string,
+      -- where a JS comment is a syntax error rather than a comment, and
+      -- 500s every POST /organization/delete. Backticks are unusable here too.
       deleted_at = now(),
       deleted_by = EXCLUDED.deleted_by,
       reason     = EXCLUDED.reason

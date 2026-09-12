@@ -49,6 +49,7 @@ Common create fields:
 | `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
+| `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
 
 The create body also accepts `ssh_keys` ([Terminal](terminal.md)), `volume_ids` ([Volumes](volumes.md)), and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
@@ -56,46 +57,6 @@ The create body also accepts `ssh_keys` ([Terminal](terminal.md)), `volume_ids` 
 - TypeScript: [`sandboxes.create` options](sdk/typescript.md#create-options)
 - Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxes)
 - Raw HTTP: [`POST /v1/sandboxes`](/docs/api)
-
-### Safe retries
-
-`POST /v1/sandboxes` accepts an optional `Idempotency-Key` header. Send the same
-key on a retry and you get the original sandbox back instead of a second VM (and
-a second billing stream). Without the header nothing changes: the request behaves
-exactly as it always has.
-
-```curl
-KEY=$(uuidgen)
-curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
-  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $KEY" \
-  -d '{"template":"pt-base","cpu":2,"ram_mb":1024}'
-```
-
-Rules worth knowing:
-
-- The key must be 8-255 characters. Generate a fresh one per logical create (a
-  UUID is ideal); do not reuse a key across different requests.
-- A replay returns **200** with `"replayed": true` and the original `id`, where
-  the first call returned 201.
-- The key is bound to the request: the same key with a different body, or a
-  different `wait_for_state` / `wait_timeout_ms`, returns **422**
-  `idempotency_key_reused`.
-- Keys are scoped to the API key (or user) that created them, and expire after
-  24 hours.
-- A replay does **not** return the `exposed` array, because preview tokens are
-  not stored. Call `POST /v1/sandboxes/:id/expose` again if you need the URLs
-  (it is idempotent).
-- If the sandbox was deleted or failed to start, the key is dropped and the
-  retry creates a fresh sandbox rather than handing back a dead one.
-- A retry still counts against the spawn rate limit, so a retry storm can still
-  get a 429.
-- The header is honoured only on create. `POST /:id/clone` and `POST /:id/fork`
-  ignore it, and the vendor-compatibility endpoints cannot send it.
-
-> **Named sandboxes are already duplicate-safe.** `name` is unique per org
-> across live sandboxes, so a retried create with the same `name` returns 409
-> `name_taken` instead of making a second box.
 
 ## Lifecycle
 

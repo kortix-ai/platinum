@@ -6,33 +6,38 @@
       "configuration": { "pathBase": "/api/e2b", "hostMode": "api.<PT_E2B_DOMAIN> and 49983-<sandbox>.<PT_E2B_DOMAIN>" },
       "supported": [
         "sandbox.create", "sandbox.list", "sandbox.getInfo", "sandbox.connect", "sandbox.kill",
-        "sandbox.pause", "sandbox.resume", "sandbox.setTimeout", "commands.run.foreground",
+        "sandbox.pause", "sandbox.resume", "sandbox.setTimeout",
+        "commands.run.foreground", "commands.background", "commands.connect",
+        "commands.sendStdin", "commands.list", "commands.kill", "pty",
         "files.read", "files.write", "files.list", "files.stat", "files.exists",
         "files.makeDir", "files.remove", "files.rename",
         "sandbox.allowInternetAccess", "sandbox.network", "network.update"
       ],
       "partial": [
         { "operation": "sandbox.setTimeout", "reason": "mapped to Platinum idle-stop minutes" },
-        { "operation": "commands.run.foreground", "reason": "output is delivered after completion rather than incrementally" },
-        { "operation": "sandbox.network", "reason": "transform.headers are injected on HTTP/1.1; a request whose Host disagrees with the TLS SNI is refused rather than followed" }
-      ],
-      "unsupported": [
+        {
+          "operation": "commands.run.foreground",
+          "reason": "output now arrives as the command produces it rather than in one burst after it exits: the Start RPC starts a MANAGED process and frames each read of the guest's ring buffer as it lands (envd.ts:436 handleProcessStart → core/processService.ts:130 startProcess → the native POST /v1/sandboxes/:id/processes). Two differences a caller can still see. The `user` option — which the vendor SDK sends as an `Authorization: Basic <user>:` header on EVERY command path, run/background/pty alike — is ignored here; the guest runs everything as the sandbox's own default user. And on a sandbox whose in-VM agent predates the proc_* verbs the layer degrades to the old run-to-completion path (envd.ts:411 legacyProcessStart), which reports a hardcoded pid 1 and emits every frame at once after the command is already dead"
+        },
         {
           "operation": "commands.background",
-          "reason": "guest exec SIGKILLs the whole process group when the call returns, so nothing survives the request"
+          "reason": "`stdin: false` on StartRequest is accepted and then ignored — the guest always gives a managed process an open stdin pipe, so a command that reads stdin blocks where the vendor would hand it EOF. CloseStdin produces that EOF explicitly and is the way to get it. On an agent with no proc_* verbs the fallback runs the command to completion BEFORE the response is written, so `background: true` behaves as a foreground run on those sandboxes"
         },
         {
           "operation": "commands.connect",
-          "reason": "there is no surviving process to reconnect to — see commands.background"
+          "reason": "replays from the START of whatever the guest's ring still holds, not from where the caller left off: the vendor's ConnectRequest carries no offset field (envd.ts:478). The ring is bounded at 256 KiB per stream (hosts/invm-agent procmgr.go defaultProcBufBytes), so a process that has out-written it is missing its earlier output, and a reconnect after a partial read re-delivers bytes the caller already has. Exact resumption exists only on the native offset-addressed GET /v1/sandboxes/:id/processes/:handle/logs"
         },
         {
           "operation": "commands.sendStdin",
-          "reason": "stdin cannot be written to a process that no longer exists once its call returned"
+          "reason": "SendInput, the client-streaming StreamInput and CloseStdin are all served (envd.ts:526, 608, 625) and writes are ordered — each frame is awaited before the next is read, so PTY keystrokes cannot be reordered. Two caps a large write meets: 4 MiB per Connect request frame (envd.ts:493, refused on the length prefix before it is buffered) and 1 MiB per stdin write on the native route (sandboxes.ts:429 PROC_STDIN_MAX_BYTES). Neither truncates — both refuse, so the caller chunks"
         },
         {
           "operation": "pty",
-          "reason": "a PTY here dies with the connection, has no resize path, and returns no exit code"
+          "reason": "every RPC the vendor's Pty module uses is served — Start with a PTY size, Update for a resize, SendInput/StreamInput for keystrokes, SendSignal to kill, Connect to reattach — and PTY-mode output is framed as `pty` rather than `stdout`, which is the field the terminal client reads. What still differs is the shell it opens: the vendor client hardcodes `/bin/bash -i -l`, and only the `-c` form of a shell invocation is rewritten onto the guest's own sh (envd.ts:188 unwrapShellCommand). The default Platinum rootfs is busybox with no bash, so PTY creation cannot start there — use a template that ships bash. The `user` option is ignored here as it is on every other command path"
         },
+        { "operation": "sandbox.network", "reason": "transform.headers are injected on HTTP/1.1; a request whose Host disagrees with the TLS SNI is refused rather than followed" }
+      ],
+      "unsupported": [
         {
           "operation": "files.watchDir",
           "reason": "the envd bridge implements the request/response filesystem methods only; there is no streaming channel for watch events"
@@ -59,7 +64,7 @@
         "sandbox.setAutostopInterval", "sandbox.setAutoArchiveInterval", "sandbox.setAutoDeleteInterval",
         "sandbox.getPreviewLink", "sandbox.getNetworkSettings", "sandbox.updateNetworkSettings",
         "sandbox.getMetrics", "sandbox.toolboxProxyUrl",
-        "process.executeCommand", "process.codeRun",
+        "process.executeCommand", "process.codeRun", "process.sessions",
         "files.upload", "files.uploadV2", "files.bulkUpload", "files.bulkDownload",
         "files.download", "files.list", "files.info",
         "files.createFolder", "files.delete", "files.move", "files.setPermissions",
@@ -71,20 +76,31 @@
         { "operation": "sandbox.create", "reason": "inline image builds (`buildInfo`) are refused — name a Platinum template through `snapshot` instead. A `volumes` array and the network fields no longer cause a refusal" },
         { "operation": "sandbox.setAutoArchiveInterval", "reason": "minute values round up to Platinum day granularity" },
         { "operation": "sandbox.setAutoDeleteInterval", "reason": "minute values round up to Platinum day granularity" },
-        { "operation": "process.executeCommand", "reason": "`result` is the combined stdout+stderr delivered after the command exits, not streamed; `artifacts.charts` is always empty" },
+        {
+          "operation": "process.executeCommand",
+          "reason": "`result` is the combined stdout+stderr delivered after the command exits, not streamed, and `artifacts.charts` is always empty. This route still runs the ONE-SHOT guest exec (toolbox.ts:118), which SIGKILLs the process group the moment the RPC returns — so a command that has to outlive the call, or whose output has to arrive incrementally, belongs on /process/session, which is now served"
+        },
         { "operation": "process.codeRun", "reason": "`result` is the combined stdout+stderr delivered after the snippet exits; `artifacts.charts` is always empty — no chart artifact is ever extracted. `python` and `javascript` run; `typescript` is refused with 501 because no TypeScript runtime exists in the run-code set and executing it as JavaScript would fail on the first type annotation" },
+        {
+          "operation": "process.sessions",
+          "reason": "the lifecycle is served on managed processes — one `sh` per session, fed commands on stdin, living in the guest's registry until it is deleted (sessions.ts:323 registerSessionRoutes: create, list, get, delete, exec with runAsync, per-command status and logs) — so `cd` and `export` do persist between calls, which is the whole contract. Six observable differences. (1) GET .../command/:cmdId/logs answers `text/plain` (sessions.ts:494), while the generated client parses that endpoint as JSON {output, stdout, stderr} and its callback/follow overload opens a WebSocket: `getSessionCommandLogs()` therefore reads back empty strings and the streaming overload cannot connect. (2) `stdout` and `stderr` on the exec response are never populated — the session shell runs under `exec 2>&1` (sessions.ts:63), so everything is merged into `output`. (3) Per-COMMAND history (output, exit code, command ids) lives only in the CP process that served it; the session itself is re-discovered from the guest's registry, so another CP instance can keep using it, but it lists no past commands there and old command ids 404. (4) A synchronous exec is capped at 300s and then answers 504 carrying the cmdId to poll, per-command output is truncated at 1 MiB, and one CP holds at most 256 sessions and 128 commands per session. (5) sessionId must match [A-Za-z0-9._-]{1,128} — it is interpolated into shell text, so a newline or a `%` in it would change what the shell runs. (6) A sandbox whose in-VM agent predates managed processes gets a typed 501 naming the rebuild (sessions.ts:190), never a 500, and /process/execute and /process/code-run keep working on it"
+        },
         { "operation": "files.replace", "reason": "the pattern is a regular expression, matching the vendor contract; a path that does not exist is a per-file failure rather than a silent success" },
         { "operation": "volumes.attach", "reason": "only the volume id is honored. `subpath` is refused: a volume attaches whole, so a narrowed mount cannot be enforced and honoring the id alone would expose everything the volume holds. `mountPath` is refused when it disagrees with the volume's own mount path, which is fixed at volume-create time" },
         { "operation": "files.bulkDownload", "reason": "capped at 64 paths and 128 MiB per request; a batch over either cap is refused rather than truncated" }
       ],
       "unsupported": [
         {
-          "operation": "process.sessions",
-          "reason": "guest exec SIGKILLs the whole process group when the call returns, so no process survives between calls for a named session to attach to"
+          "operation": "process.sessions.commandInput",
+          "reason": "POST /process/session/:sessionId/command/:commandId/input (the client's sendSessionCommandInput) is not routed and falls through to the toolbox catch-all 501. The platform can write stdin — a session IS a managed process — but the vendor addresses the write to a COMMAND, and one shell serves every command in a session: bytes aimed at a command that has already finished would land in whatever is running next. Deciding that is the work, not the plumbing"
+        },
+        {
+          "operation": "process.sessions.entrypoint",
+          "reason": "GET /process/session/entrypoint and /process/session/entrypoint/logs (getEntrypointSession / getEntrypointLogs) have nothing to report: a Platinum sandbox boots the in-VM agent as PID 1 and runs no vendor-style entrypoint command whose output could be replayed. The two answer DIFFERENTLY, which is worth knowing before reading a status as a verdict: `/entrypoint` collides with the get-a-session route and answers 404 `session entrypoint not found`, while `/entrypoint/logs` matches no route and gets the catch-all 501"
         },
         {
           "operation": "process.pty",
-          "reason": "vendor PTY sessions are named and survive a reconnect; ours dies with the connection, has no resize path, and returns no exit code"
+          "reason": "the toolbox serves no /process/pty route at all, so all five of the vendor's PTY endpoints (POST and GET /process/pty, GET and DELETE /process/pty/:sessionId, GET /process/pty/:sessionId/connect, POST /process/pty/:sessionId/resize) fall through to the catch-all 501. The platform pieces exist and the e2b layer already drives them — a PTY managed process that survives a reconnect, proc_resize for the window size, an exit code readable after exit — so what is missing is the vendor's own framing: named PTY sessions multiplexed over a WebSocket, a transport nothing on this surface serves today"
         },
         {
           "operation": "sandbox.setLabels",

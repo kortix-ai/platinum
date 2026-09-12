@@ -1,0 +1,912 @@
+package regionalcache
+
+import (
+	"bytes"
+	"context"
+	crand "crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"math/rand"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// Regional cache is an optional accelerator. A slow node must lose the
+	// race quickly enough that falling through to authoritative S3 does not
+	// become a new cold-resume tail.
+	defaultRequestTimeout = 200 * time.Millisecond
+	defaultSlowThreshold  = 100 * time.Millisecond
+	defaultFillTimeout    = 2 * time.Second
+	defaultMaxBlobBytes   = 2 << 20
+	defaultFillQueue      = 256
+	defaultFillQueueBytes = int64(64 << 20)
+	defaultFillWorkers    = 2
+	// Eight 1 MiB reads fit inside the 100 ms slow-response budget even on
+	// the minimum supported 1 Gbps cache-node link. Without client admission,
+	// a normal 64-wide materialize burst makes every otherwise healthy request
+	// on that link appear slow, opens the breaker, and needlessly falls to S3.
+	defaultReadsPerEndpoint = 8
+	// Producer writes get the same per-endpoint admission bound as reads, and
+	// for the same reason. Without one, PutProducer fanned out as wide as the
+	// upload workers (PT_CAS_PARALLELISM is 64 on a compute host), so a single
+	// host could hold 64 concurrent writes against one node — while its reads,
+	// which matter far more, were politely limited to eight. Eight is not a
+	// throughput ceiling here: a fill that loses the slot is dropped rather
+	// than queued, because the content is already durable in S3 and the read
+	// path refills L2 on the first miss.
+	defaultProducerWritesPerEndpoint = 8
+	defaultOpenAfter                 = 3
+	defaultOpenFor                   = 30 * time.Second
+	defaultFillOpenFor               = 30 * time.Second
+	// A node that refuses admission is busy, not broken. It answers with
+	// Retry-After: 1, so honour exactly that instead of standing the whole
+	// endpoint down for the full capacity window — a single refusal used to
+	// silence every fill for 30 s, turning a modest refusal rate into a far
+	// larger share of writes that were never even attempted.
+	defaultFillRefusalOpenFor = 1 * time.Second
+	// Every suppression window above is a fixed duration, and a fleet of hosts
+	// that all back off for exactly the same interval comes back at exactly the
+	// same instant. The node refuses the resulting wall, every host opens an
+	// identical window again, and the refuse/release sawtooth gets sharper with
+	// every host added — the classic synchronised-retry failure, arrived at
+	// without anyone configuring anything.
+	//
+	// Each window is therefore spread by +/-30% per client. This is a property
+	// of correct backoff, not a policy an operator should be tuning, so it is a
+	// build constant with no env var behind it.
+	windowJitterFraction = 0.3
+)
+
+// fillFailureClass separates "this endpoint is unhealthy" from "this endpoint
+// is momentarily busy" from "this particular chunk was unacceptable". Only the
+// first two say anything about the endpoint, and they deserve very different
+// suppression windows.
+type fillFailureClass int
+
+const (
+	// fillFailureTransport is a dial/timeout/reset or an unexpected 5xx. It is
+	// the only class that accumulates toward the consecutive-failure threshold,
+	// mirroring the foreground read circuit.
+	fillFailureTransport fillFailureClass = iota
+	// fillFailureAdmission is a refusal to start work now (HTTP 503/429).
+	fillFailureAdmission
+	// fillFailureCapacity is HTTP 507: the node is full. Other chunks will not
+	// fare better, so back off for the full window immediately.
+	fillFailureCapacity
+	// fillFailureChunk is a per-chunk rejection (400/413/415/422). The endpoint
+	// is healthy and the next chunk may well be accepted, so open no window.
+	fillFailureChunk
+)
+
+// classifyFillStatus maps a cache-node response to its suppression class.
+// 401/403 are deliberately not fillFailureChunk: an expired or wrong grant is
+// endpoint-level health, not a property of the chunk, and must be allowed to
+// accumulate toward the consecutive-failure threshold rather than let a whole
+// producer burst hammer a node that will reject every single request.
+func classifyFillStatus(status int) fillFailureClass {
+	switch {
+	case status == http.StatusInsufficientStorage:
+		return fillFailureCapacity
+	case status == http.StatusServiceUnavailable, status == http.StatusTooManyRequests:
+		return fillFailureAdmission
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return fillFailureTransport
+	case status >= 400 && status < 500:
+		return fillFailureChunk
+	default:
+		return fillFailureTransport
+	}
+}
+
+var (
+	// ErrDisabled is dependency-neutral for the same reason as ErrMiss below: a
+	// host the CP has never granted returns this from every call, and the CAS
+	// materializer needs to tell "not attempted" from "attempted and failed"
+	// without importing this package. errors.ErrUnsupported is Go's stdlib
+	// sentinel for exactly that shape of condition.
+	ErrDisabled = fmt.Errorf("regional cache disabled: %w", errors.ErrUnsupported)
+	// ErrMiss is dependency-neutral so the CAS materializer can recognize a
+	// normal miss without importing this package (and this package need not
+	// import cas). It is intentionally compatible with fs.ErrNotExist.
+	ErrMiss        = fs.ErrNotExist
+	ErrQueueFull   = errors.New("regional cache fill queue full")
+	ErrUnavailable = errors.New("regional cache unavailable")
+	// errFillSuppressed is the ErrUnavailable returned when a fill was never
+	// attempted because the endpoint's write (or read) circuit is open. Callers
+	// separate it from an attempted-and-failed write so FillErrors keeps
+	// meaning "we tried and the node did not take it".
+	errFillSuppressed = fmt.Errorf("%w: fill suppressed", ErrUnavailable)
+)
+
+// Endpoint is one disposable cache worker. Weight is relative capacity; a
+// worker with twice the usable bytes should normally receive weight 2. Pins
+// is the accepted SPKI set for this endpoint's TLS leaf certificate; empty is
+// only legal for a plain-HTTP endpoint (validateHostEndpointTransport already
+// restricts that to loopback), because there is no other transport where "no
+// pin" can mean anything but "don't verify" — see pinnedTLSConfig.
+type Endpoint struct {
+	URL    string
+	Weight float64
+	Pins   []SPKIPin
+}
+
+// Config intentionally contains no S3 credentials. Regional cache workers are
+// disposable accelerators and must never become an origin or durability tier.
+type Config struct {
+	Endpoints      []Endpoint
+	BearerToken    string
+	HostID         string
+	RequestTimeout time.Duration
+	FillTimeout    time.Duration
+	MaxBlobBytes   int64
+	FillQueue      int
+	FillQueueBytes int64
+	FillWorkers    int
+	MaxReadNodes   int
+	// MaxConcurrentReadsPerEndpoint bounds this client's active HTTP GETs to a
+	// single node. Waiting still consumes the caller's outer L2 budget, so an
+	// overloaded accelerator fails open without manufacturing breaker failures.
+	MaxConcurrentReadsPerEndpoint int
+	// MaxConcurrentProducerWritesPerEndpoint is the read bound's counterpart for
+	// fills. A fill that cannot get in is dropped, not queued: it is best-effort
+	// work whose content is already authoritative in S3.
+	MaxConcurrentProducerWritesPerEndpoint int
+	// jitterSource replaces the per-client random source that spreads
+	// suppression windows. Unexported on purpose: it is a determinism hook for
+	// this package's tests, never an operator knob.
+	jitterSource  rand.Source
+	OpenAfter     int
+	OpenFor       time.Duration
+	SlowThreshold time.Duration
+	HTTPClient    *http.Client
+}
+
+type endpointState struct {
+	base   *url.URL
+	weight float64
+	reads  chan struct{}
+	// writes is the fill-side counterpart of reads. Acquired without waiting:
+	// a queued fill would only convert this host's over-eagerness into latency
+	// somewhere else, and the bytes are already durable in S3.
+	writes chan struct{}
+	// httpClient is non-nil only for a pinned endpoint (see pinnedHTTPClient
+	// in pin.go). It carries a private *http.Transport whose TLSClientConfig
+	// trusts nothing but this endpoint's own SPKI set — deliberately never a
+	// shared tls.Config looked up by address, because a lookup miss on that
+	// shape fails open to whatever the zero-value entry verifies with. nil
+	// means "use the Client-wide cfg.HTTPClient", the legacy CA-pinned path.
+	httpClient *http.Client
+
+	mu        sync.Mutex
+	failures  int
+	openUntil time.Time
+	probing   bool
+	// Fill failures have their own suppression window. A full or write-broken
+	// cache node must not poison its healthy read circuit, but producers also
+	// must not pay one timeout for every chunk after a node stops accepting PUTs.
+	fillOpenUntil time.Time
+	// fillFailures counts *consecutive transport-class* fill failures only, so
+	// a healthy node is not stood down by one unlucky reset — the same rule the
+	// foreground read circuit has always used. Admission and capacity refusals
+	// carry their own explicit windows and do not accumulate here.
+	fillFailures int
+}
+
+// acquireRead admits ordinary closed-state reads and exactly one half-open
+// probe after the open interval. Without the probe bit, a burst of resumes
+// would all stampede a recovering node at the same instant.
+func (e *endpointState) acquireRead(now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if now.Before(e.openUntil) {
+		return false
+	}
+	if !e.openUntil.IsZero() {
+		if e.probing {
+			return false
+		}
+		e.probing = true
+	}
+	return true
+}
+
+// availableForFill keeps disposable background writes from consuming the
+// single half-open recovery probe reserved for foreground resume reads.
+//
+// An EXPIRED read window admits fills. This used to require openUntil.IsZero(),
+// i.e. "a read has proven the node healthy since it last failed" — but only a
+// foreground read can zero it, and a producer-heavy host can go hours without
+// one. PROD 2026-08-21 (ams-3): the read circuit opened during a network
+// outage, the outage was fixed, and every fill stayed suppressed for the rest
+// of the agent's life because no restore ever came to run the probe — the
+// producer path could not heal itself by construction. Fills carry their own
+// circuit (fillOpenUntil/fillFailures), so if the node is still bad the first
+// post-window fill re-suppresses them within one failure window; what they must
+// never do is wait on read traffic that may never arrive. A genuinely open
+// window and an in-flight read probe still suppress, as before.
+func (e *endpointState) availableForFill(now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return !now.Before(e.openUntil) && !e.probing && !now.Before(e.fillOpenUntil)
+}
+
+// client returns this endpoint's own pinned http.Client when it has one,
+// otherwise the Client-wide fallback. Kept on endpointState rather than
+// resolved once and cached elsewhere so there is exactly one place that
+// decides "pinned or shared" per request.
+func (e *endpointState) client(fallback *http.Client) *http.Client {
+	if e.httpClient != nil {
+		return e.httpClient
+	}
+	return fallback
+}
+
+func (e *endpointState) fillSuccess() {
+	e.mu.Lock()
+	e.fillOpenUntil = time.Time{}
+	e.fillFailures = 0
+	e.mu.Unlock()
+}
+
+// fillFailure opens the write-only suppression window sized to what actually
+// went wrong. openAfter is the same consecutive-failure threshold the read
+// circuit uses and applies only to the transport class. window spreads each
+// nominal duration so a fleet does not retry in lockstep; see
+// windowJitterFraction.
+func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openAfter int, window func(time.Duration) time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	switch class {
+	case fillFailureChunk:
+		// The node is fine; this chunk was not. Suppressing here would let one
+		// malformed object stop every unrelated write to a healthy endpoint.
+		return
+	case fillFailureCapacity:
+		e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
+	case fillFailureAdmission:
+		e.fillOpenUntil = now.Add(window(defaultFillRefusalOpenFor))
+	default:
+		e.fillFailures++
+		if e.fillFailures >= openAfter {
+			e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
+		}
+	}
+}
+
+// newWindowJitter returns a function that scales a nominal window by a uniform
+// factor in [1-windowJitterFraction, 1+windowJitterFraction]. The source is
+// per-client and never the math/rand global: a shared source would still be a
+// shared source, and tests need a stream they can pin.
+func newWindowJitter(src rand.Source) func(time.Duration) time.Duration {
+	r := rand.New(src)
+	var mu sync.Mutex
+	return func(d time.Duration) time.Duration {
+		if d <= 0 {
+			return d
+		}
+		mu.Lock()
+		f := r.Float64()
+		mu.Unlock()
+		return time.Duration(float64(d) * (1 - windowJitterFraction + 2*windowJitterFraction*f))
+	}
+}
+
+// randomJitterSeed draws from the OS so two hosts booted by the same automation
+// in the same second do not derive the same retry schedule — which is the exact
+// synchronisation the jitter exists to break. A failed draw falls back to the
+// clock rather than failing client construction: an unjittered window is the
+// behaviour that shipped before this, not a fault.
+func randomJitterSeed() int64 {
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return time.Now().UnixNano()
+	}
+	return int64(binary.BigEndian.Uint64(b[:]))
+}
+
+func (e *endpointState) success() {
+	e.mu.Lock()
+	e.failures = 0
+	e.openUntil = time.Time{}
+	e.probing = false
+	e.mu.Unlock()
+}
+
+func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.failures++
+	e.probing = false
+	if e.failures >= openAfter {
+		e.openUntil = now.Add(openFor)
+	}
+}
+
+type fillRequest struct {
+	sha  string
+	blob []byte
+}
+
+// Metrics is a lock-free snapshot suitable for host heartbeat metadata and
+// tests. It deliberately distinguishes misses from failures: a miss is normal,
+// while a timeout/corrupt response is operationally actionable.
+type Metrics struct {
+	Hits           uint64
+	Misses         uint64
+	Errors         uint64
+	CircuitSkips   uint64
+	BytesRead      uint64
+	FillsQueued    uint64
+	FillsCoalesced uint64
+	FillsStored    uint64
+	FillsDropped   uint64
+	FillErrors     uint64
+	// FillsSuppressed counts fills that were never put on the wire because the
+	// endpoint's write window (or its read circuit) was open. Kept apart from
+	// FillErrors so an operator can tell "the node refused our writes" from
+	// "we stopped offering them".
+	FillsSuppressed uint64
+	Corruptions     uint64
+	SlowResponses   uint64
+}
+
+type counters struct {
+	hits, misses, errs, circuitSkips atomic.Uint64
+	bytesRead                        atomic.Uint64
+	fillsQueued, fillsCoalesced      atomic.Uint64
+	fillsStored                      atomic.Uint64
+	fillsDropped, fillErrs           atomic.Uint64
+	fillsSuppressed                  atomic.Uint64
+	corruptions, slowResponses       atomic.Uint64
+}
+
+// Client implements cas.EncodedChunkCache without importing the cas package.
+// Get is bounded and synchronous; Put copies into a bounded background queue so
+// a cache fill can never extend a sandbox resume's critical path.
+type Client struct {
+	endpoints      []*endpointState
+	token          string
+	tokenMu        sync.RWMutex
+	hostID         string
+	http           *http.Client
+	requestTimeout time.Duration
+	fillTimeout    time.Duration
+	maxBlobBytes   int64
+	maxFillBytes   int64
+	maxReadNodes   int
+	openAfter      int
+	openFor        time.Duration
+	slowThreshold  time.Duration
+	// window spreads every circuit/suppression duration by windowJitterFraction
+	// so hosts that fail together do not recover together.
+	window func(time.Duration) time.Duration
+
+	verifyMu sync.RWMutex
+	verify   func(string, []byte) ([]byte, error)
+
+	ctx     context.Context
+	cancel  context.CancelFunc
+	fills   chan fillRequest
+	wg      sync.WaitGroup
+	metrics counters
+	// fillBytes bounds the owned byte slices queued for background PUTs. The
+	// count-only channel is not enough: 256 maximum-sized chunks would retain
+	// more than 512 MiB in a host-agent during an S3 recovery burst.
+	fillBytes   atomic.Int64
+	fillMu      sync.Mutex
+	fillPending map[string]struct{}
+}
+
+func NewClient(cfg Config) (*Client, error) {
+	if len(cfg.Endpoints) == 0 {
+		return nil, ErrDisabled
+	}
+	if strings.TrimSpace(cfg.BearerToken) == "" {
+		return nil, fmt.Errorf("regional cache bearer token is required")
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = defaultRequestTimeout
+	}
+	if cfg.FillTimeout <= 0 {
+		cfg.FillTimeout = defaultFillTimeout
+	}
+	if cfg.MaxBlobBytes <= 0 {
+		cfg.MaxBlobBytes = defaultMaxBlobBytes
+	}
+	if cfg.FillQueue <= 0 {
+		cfg.FillQueue = defaultFillQueue
+	}
+	if cfg.FillQueueBytes <= 0 {
+		cfg.FillQueueBytes = defaultFillQueueBytes
+	}
+	if cfg.FillQueueBytes < cfg.MaxBlobBytes {
+		return nil, fmt.Errorf("regional cache fill byte budget must fit one maximum-sized object")
+	}
+	if cfg.FillWorkers <= 0 {
+		cfg.FillWorkers = defaultFillWorkers
+	}
+	if cfg.MaxReadNodes <= 0 {
+		// One weighted-rendezvous owner per chunk. A miss or failure falls
+		// directly through to authoritative S3 instead of probing the region and
+		// multiplying latency/load across cache nodes. Tests and future measured
+		// hot-key policy can opt into more explicitly.
+		cfg.MaxReadNodes = 1
+	}
+	if cfg.MaxConcurrentReadsPerEndpoint <= 0 {
+		cfg.MaxConcurrentReadsPerEndpoint = defaultReadsPerEndpoint
+	}
+	if cfg.MaxConcurrentReadsPerEndpoint > 1024 {
+		return nil, fmt.Errorf("regional cache per-endpoint read concurrency must be at most 1024")
+	}
+	if cfg.MaxConcurrentProducerWritesPerEndpoint <= 0 {
+		cfg.MaxConcurrentProducerWritesPerEndpoint = defaultProducerWritesPerEndpoint
+	}
+	if cfg.MaxConcurrentProducerWritesPerEndpoint > 1024 {
+		return nil, fmt.Errorf("regional cache per-endpoint write concurrency must be at most 1024")
+	}
+	if cfg.OpenAfter <= 0 {
+		cfg.OpenAfter = defaultOpenAfter
+	}
+	if cfg.OpenFor <= 0 {
+		cfg.OpenFor = defaultOpenFor
+	}
+	if cfg.SlowThreshold <= 0 {
+		cfg.SlowThreshold = defaultSlowThreshold
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{}
+	}
+	if cfg.jitterSource == nil {
+		cfg.jitterSource = rand.NewSource(randomJitterSeed())
+	}
+
+	states := make([]*endpointState, 0, len(cfg.Endpoints))
+	seen := make(map[string]struct{}, len(cfg.Endpoints))
+	for _, raw := range cfg.Endpoints {
+		u, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw.URL), "/"))
+		if err != nil || u.Scheme == "" || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("invalid regional cache endpoint %q", raw.URL)
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("regional cache endpoint must not contain credentials, query, or fragment: %q", raw.URL)
+		}
+		canonical := u.String()
+		if _, ok := seen[canonical]; ok {
+			return nil, fmt.Errorf("duplicate regional cache endpoint %q", canonical)
+		}
+		seen[canonical] = struct{}{}
+		weight := raw.Weight
+		if weight <= 0 {
+			weight = 1
+		}
+		state := &endpointState{
+			base: u, weight: weight,
+			reads:  make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
+			writes: make(chan struct{}, cfg.MaxConcurrentProducerWritesPerEndpoint),
+		}
+		if len(raw.Pins) > 0 {
+			// A dedicated Transport per pinned endpoint, built once here and
+			// never shared. See pinnedHTTPClient: the alternative (one
+			// tls.Config keyed by address) fails open on a lookup miss.
+			state.httpClient = pinnedHTTPClient(cfg.HTTPClient, raw.Pins)
+		}
+		states = append(states, state)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		endpoints:      states,
+		token:          cfg.BearerToken,
+		hostID:         strings.TrimSpace(cfg.HostID),
+		http:           cfg.HTTPClient,
+		requestTimeout: cfg.RequestTimeout,
+		fillTimeout:    cfg.FillTimeout,
+		maxBlobBytes:   cfg.MaxBlobBytes,
+		maxFillBytes:   cfg.FillQueueBytes,
+		maxReadNodes:   min(cfg.MaxReadNodes, len(states)),
+		openAfter:      cfg.OpenAfter,
+		openFor:        cfg.OpenFor,
+		slowThreshold:  cfg.SlowThreshold,
+		window:         newWindowJitter(cfg.jitterSource),
+		ctx:            ctx,
+		cancel:         cancel,
+		fills:          make(chan fillRequest, cfg.FillQueue),
+		fillPending:    make(map[string]struct{}),
+	}
+	for i := 0; i < cfg.FillWorkers; i++ {
+		c.wg.Add(1)
+		go c.fillWorker()
+	}
+	return c, nil
+}
+
+func (c *Client) Close() {
+	c.cancel()
+	c.wg.Wait()
+	// Every pinned endpoint's Transport (pinnedHTTPClient) is created fresh
+	// in NewClient and owned by nobody else. Manager.Update replaces the
+	// whole Client on every topology or trust-material change, so without
+	// this a long-lived host-agent would leak one idle connection pool per
+	// swap for as long as the process runs.
+	for _, ep := range c.endpoints {
+		if ep.httpClient != nil {
+			ep.httpClient.CloseIdleConnections()
+		}
+	}
+}
+
+func (c *Client) Snapshot() Metrics {
+	return Metrics{
+		Hits: c.metrics.hits.Load(), Misses: c.metrics.misses.Load(),
+		Errors: c.metrics.errs.Load(), CircuitSkips: c.metrics.circuitSkips.Load(),
+		BytesRead: c.metrics.bytesRead.Load(), FillsQueued: c.metrics.fillsQueued.Load(),
+		FillsCoalesced: c.metrics.fillsCoalesced.Load(),
+		FillsStored:    c.metrics.fillsStored.Load(), FillsDropped: c.metrics.fillsDropped.Load(),
+		FillErrors:      c.metrics.fillErrs.Load(),
+		FillsSuppressed: c.metrics.fillsSuppressed.Load(),
+		Corruptions:     c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
+	}
+}
+
+// SetVerifier installs the host CAS verifier used before an HTTP 200 is
+// counted as a hit. It is safe to update while requests are in flight.
+func (c *Client) SetVerifier(verify func(string, []byte) ([]byte, error)) {
+	c.verifyMu.Lock()
+	c.verify = verify
+	c.verifyMu.Unlock()
+}
+
+func (c *Client) setBearerToken(token string) {
+	c.tokenMu.Lock()
+	c.token = token
+	c.tokenMu.Unlock()
+}
+
+func (c *Client) bearerToken() string {
+	c.tokenMu.RLock()
+	token := c.token
+	c.tokenMu.RUnlock()
+	return token
+}
+
+func (c *Client) verifyBlob(sha string, blob []byte) ([]byte, error) {
+	c.verifyMu.RLock()
+	verify := c.verify
+	c.verifyMu.RUnlock()
+	if verify == nil {
+		return nil, nil
+	}
+	return verify(sha, blob)
+}
+
+func (c *Client) Get(ctx context.Context, sha string) ([]byte, error) {
+	blob, _, err := c.GetVerified(ctx, sha)
+	return blob, err
+}
+
+// GetVerified returns both the immutable transport bytes and the decoded
+// plaintext produced by the installed CAS verifier. The latter is nil when no
+// verifier is installed. CAS Materializer uses this optional extension to
+// avoid decompressing every L2 hit twice while retaining endpoint corruption
+// accounting and circuit-breaker feedback.
+func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, error) {
+	if !validSHA(sha) {
+		return nil, nil, fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	var lastErr error
+	for ownerIndex, ep := range order {
+		// Count rendezvous owners considered, not only network attempts. If the
+		// selected owner is open, fall through to S3 instead of probing a
+		// secondary that fills never target and is therefore unlikely to hit.
+		if ownerIndex >= c.maxReadNodes {
+			break
+		}
+		select {
+		case ep.reads <- struct{}{}:
+		case <-ctx.Done():
+			lastErr = ctx.Err()
+			continue
+		}
+		if !ep.acquireRead(time.Now()) {
+			<-ep.reads
+			c.metrics.circuitSkips.Add(1)
+			lastErr = ErrUnavailable
+			continue
+		}
+		started := time.Now()
+		blob, status, err := c.getOne(ctx, ep, sha)
+		<-ep.reads
+		switch {
+		case err == nil && status == http.StatusOK:
+			verifiedPlaintext, verr := c.verifyBlob(sha, blob)
+			if verr != nil {
+				ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
+				c.metrics.errs.Add(1)
+				c.metrics.corruptions.Add(1)
+				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
+				continue
+			}
+			if time.Since(started) > c.slowThreshold {
+				ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
+				c.metrics.slowResponses.Add(1)
+			} else {
+				ep.success()
+			}
+			c.metrics.hits.Add(1)
+			c.metrics.bytesRead.Add(uint64(len(blob)))
+			return blob, verifiedPlaintext, nil
+		case err == nil && status == http.StatusNotFound:
+			ep.success()
+			c.metrics.misses.Add(1)
+			lastErr = ErrMiss
+		default:
+			ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
+			c.metrics.errs.Add(1)
+			if err != nil {
+				lastErr = err
+			} else {
+				lastErr = fmt.Errorf("cache endpoint returned status %d", status)
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = ErrUnavailable
+	}
+	return nil, nil, lastErr
+}
+
+func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) ([]byte, int, error) {
+	ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, chunkURL(ep.base, sha), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil, resp.StatusCode, nil
+	}
+	blob, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBlobBytes+1))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	if int64(len(blob)) > c.maxBlobBytes {
+		return nil, resp.StatusCode, fmt.Errorf("cache blob exceeds %d bytes", c.maxBlobBytes)
+	}
+	return blob, resp.StatusCode, nil
+}
+
+func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return ErrUnavailable
+	}
+	if !validSHA(sha) {
+		return fmt.Errorf("invalid chunk sha")
+	}
+	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
+		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
+	}
+	c.fillMu.Lock()
+	if _, pending := c.fillPending[sha]; pending {
+		c.fillMu.Unlock()
+		c.metrics.fillsCoalesced.Add(1)
+		return nil
+	}
+	if !c.reserveFillBytes(int64(len(encoded))) {
+		c.fillMu.Unlock()
+		c.metrics.fillsDropped.Add(1)
+		return ErrQueueFull
+	}
+	c.fillPending[sha] = struct{}{}
+	c.fillMu.Unlock()
+	req := fillRequest{sha: sha, blob: bytes.Clone(encoded)}
+	select {
+	case <-ctx.Done():
+		c.releaseFill(req)
+		return ctx.Err()
+	case <-c.ctx.Done():
+		c.releaseFill(req)
+		return ErrUnavailable
+	case c.fills <- req:
+		c.metrics.fillsQueued.Add(1)
+		return nil
+	default:
+		c.releaseFill(req)
+		c.metrics.fillsDropped.Add(1)
+		return ErrQueueFull
+	}
+}
+
+// PutProducer stores a chunk synchronously after its authoritative S3 object
+// exists. Upload workers use this path so publishing the manifest cannot race a
+// bounded background queue that silently drops most chunks of a fresh snapshot.
+// Failure remains best-effort and uses a write-only suppression window; it never
+// opens the foreground read circuit.
+//
+// The budget is FillTimeout, not RequestTimeout. RequestTimeout is the
+// foreground read budget: a read that misses this deadline is *supposed* to
+// lose the race and fall through to authoritative S3, so it is deliberately
+// shorter than a single 1 MiB HTTPS round trip on a busy node. A write has no
+// such fallback — a producer PUT that times out is simply a chunk the region
+// never caches — and it moves exactly the same bytes as the background
+// fillWorker, which has always used FillTimeout for the identical payload.
+// Charging a synchronous write to the read budget discarded a fifth of all
+// writes on a healthy node while its disk sat nearly empty.
+func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return ErrUnavailable
+	}
+	if !validSHA(sha) {
+		return fmt.Errorf("invalid chunk sha")
+	}
+	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
+		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
+	}
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.fillTimeout)
+	c.recordFillOutcome(err)
+	return err
+}
+
+// recordFillOutcome is the single place both fill paths account for a write, so
+// a suppressed fill can never be double-counted as an endpoint failure.
+func (c *Client) recordFillOutcome(err error) {
+	switch {
+	case err == nil:
+		c.metrics.fillsStored.Add(1)
+	case errors.Is(err, errFillSuppressed):
+		c.metrics.fillsSuppressed.Add(1)
+	default:
+		c.metrics.fillErrs.Add(1)
+	}
+}
+
+func (c *Client) releaseFill(fill fillRequest) {
+	c.fillMu.Lock()
+	delete(c.fillPending, fill.sha)
+	c.fillMu.Unlock()
+	c.fillBytes.Add(-int64(len(fill.blob)))
+}
+
+func (c *Client) reserveFillBytes(size int64) bool {
+	for {
+		current := c.fillBytes.Load()
+		if size > c.maxFillBytes-current {
+			return false
+		}
+		if c.fillBytes.CompareAndSwap(current, current+size) {
+			return true
+		}
+	}
+}
+
+func (c *Client) fillWorker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case fill := <-c.fills:
+			// The byte reservation covers the full network write and is released
+			// only after putOne stops retaining the slice.
+			c.recordFillOutcome(c.putOne(c.ctx, fill, c.fillTimeout))
+			c.releaseFill(fill)
+		}
+	}
+}
+
+func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.Duration) error {
+	order := c.order(fill.sha)
+	if len(order) == 0 {
+		return ErrUnavailable
+	}
+	ep := order[0]
+	// availableForFill also honours an open *read* circuit: a node that cannot
+	// serve reads has no business absorbing the recovery probe's bandwidth.
+	// That is deliberate, and now countable.
+	if !ep.availableForFill(time.Now()) {
+		return errFillSuppressed
+	}
+	// Per-endpoint write admission, the mirror of the read semaphore in
+	// GetVerified. Reads wait for their slot because a resume has nothing better
+	// to do; a fill takes what is free or gives up, which is why this is a
+	// suppression rather than an error — nothing failed, the write was never
+	// offered.
+	select {
+	case ep.writes <- struct{}{}:
+		defer func() { <-ep.writes }()
+	default:
+		return errFillSuppressed
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, chunkURL(ep.base, fill.sha), bytes.NewReader(fill.blob))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = int64(len(fill.blob))
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		ep.fillFailure(time.Now(), fillFailureTransport, c.openAfter, c.window)
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
+		ep.fillFailure(time.Now(), classifyFillStatus(resp.StatusCode), c.openAfter, c.window)
+		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
+	}
+	ep.fillSuccess()
+	return nil
+}
+
+func (c *Client) order(sha string) []*endpointState {
+	type scored struct {
+		ep    *endpointState
+		score float64
+	}
+	all := make([]scored, 0, len(c.endpoints))
+	for _, ep := range c.endpoints {
+		sum := sha256.Sum256([]byte(sha + "\x00" + ep.base.String()))
+		n := binary.BigEndian.Uint64(sum[:8])
+		u := (float64(n) + 1) / (float64(^uint64(0)) + 1)
+		// Weighted rendezvous: the smallest exponential race wins. This
+		// preserves minimal remapping while assigning proportional capacity.
+		all = append(all, scored{ep: ep, score: -math.Log(u) / ep.weight})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].score < all[j].score })
+	out := make([]*endpointState, len(all))
+	for i := range all {
+		out[i] = all[i].ep
+	}
+	return out
+}
+
+func chunkURL(base *url.URL, sha string) string {
+	u := *base
+	u.Path = strings.TrimRight(u.Path, "/") + "/v1/chunks/" + sha
+	return u.String()
+}
+
+func validSHA(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}

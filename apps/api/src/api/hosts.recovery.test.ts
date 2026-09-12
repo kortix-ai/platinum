@@ -534,7 +534,8 @@ const heartbeat = (hostId: string, body: any) => post(`/${hostId}/heartbeat`, bo
 // it. So: written on EVERY beat, absent ⇒ 0, one beat to take it away.
 describe('heartbeat: the secrets capability', () => {
   const capWrites = () => updates
-    .filter((u) => getTableName(u.table) === getTableName(hosts))
+    .filter((u) => getTableName(u.table) === getTableName(hosts)
+      && u.values.secretPolicyV !== undefined)
     .map((u) => u.values.secretPolicyV);
 
   test('an advertising beat records the version', async () => {

@@ -40,9 +40,34 @@ const POLICIES: Record<string, OpPolicy> = {
   // disk write or restore + guest-ready wait). 60 s was inside that
   // window — the reconciler reaped in-flight commands as "host-agent
   // crash" and the user saw spurious failed/failed-start transitions.
-  'sandbox.create':               { visibilityTimeoutS: 180, maxAttempts: 1 },
-  'sandbox.restore_clone':        { visibilityTimeoutS: 180, maxAttempts: 1 },
+  // RE-DERIVED FROM MEASUREMENT, 2026-08-13. The flat 180 s here was never a
+  // measured spawn duration — it was the lifecycle number above, reused. Over the
+  // preceding 14 days of prod host_commands: sandbox.create ran 1197 done with
+  // p50 4.0 s, p90 83.3 s, p99 746.4 s and a MAXIMUM SUCCESSFUL RUN OF 1987.1 s;
+  // restore_clone ran 12 done with p50 352.5 s and a maximum of 865.1 s. So the
+  // old deadline sat 11x below a duration we have repeatedly measured SUCCEEDING,
+  // and every command it cut was force-failed by us and read downstream as a host
+  // failure (reconcileProvisioningRows). 2400 s is the measured 1987 s worst
+  // success plus ~20% headroom.
+  //
+  // These are only the FLOOR: spawnVisibilityTimeoutS below sizes the real budget
+  // from the template's CAS bytes when the template has them. The floor is what
+  // legacy templates with no manifest get, and it is what 25 of the last 3 days'
+  // spawns actually ran under. The direction of the remaining error is chosen and
+  // unchanged: being late to call a dead agent dead costs a capacity hold in
+  // 'provisioning'; being early used to cost a running VM.
+  'sandbox.create':               { visibilityTimeoutS: 2400, maxAttempts: 1 },
+  'sandbox.restore_clone':        { visibilityTimeoutS: 2400, maxAttempts: 1 },
+  // 180 s is the BASE for start, not the whole answer: enqueueHostCommand adds a
+  // per-row allowance for the stop-snapshot clone this start may have to wait out
+  // (loadAndResume fences on it — awaitSnapStaging, pause.go). See
+  // startVisibilityTimeoutS below, and note which way this one fails: a reaped
+  // start becomes failed-start + sandbox.delete, not a row that converges.
   'sandbox.start':                { visibilityTimeoutS: 180, maxAttempts: 1 },
+  // 120 s is the FLOOR for stop/pause, not the whole answer: enqueueHostCommand
+  // replaces it per row with a deadline computed from the guest's RAM. See
+  // stopVisibilityTimeoutS below for why, and for the invariant it holds against
+  // the host-agent's prefault budget.
   'sandbox.stop':                 { visibilityTimeoutS: 120, maxAttempts: 1 },
   'sandbox.pause':                { visibilityTimeoutS: 120, maxAttempts: 1 },
   'sandbox.resume':               { visibilityTimeoutS: 180, maxAttempts: 1 },
@@ -54,6 +79,82 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.attach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
   'volume.detach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
   'volume.delete':                { visibilityTimeoutS: 60,  maxAttempts: 2 },
+  'volume.local_snapshot':        { visibilityTimeoutS: 1800, maxAttempts: 1 },
+  'volume.local_restore':         { visibilityTimeoutS: 1800, maxAttempts: 1 },
+  'volume.local_snapshot_delete': { visibilityTimeoutS: 120, maxAttempts: 2 },
+  // Shared attach/detach hot-plug a running guest through the same command
+  // queue. Do not let them fall back to the 30-minute background default:
+  // the route waits synchronously and must converge with the queue reaper.
+  // The HTTP attach/detach routes still return 202 after their short inline
+  // wait. These are HOST execution leases, not request deadlines. Attach can
+  // serially spend 30s preparing a subpath, 15s mounting rclone, 10s waiting
+  // for the guest, and 15s hot-plugging. Detach can spend 15s on guest umount,
+  // 30s fencing open files, 15s removing the CH device, and 30s draining VFS.
+  // Keep enough headroom that the reconciler never calls valid storage work
+  // failed while the host is still completing it. maxAttempts stays one:
+  // replay uses the stable attachment generation after definitive failure.
+  'volume.shared_attach':         { visibilityTimeoutS: 600, maxAttempts: 1 },
+  'volume.shared_detach':         { visibilityTimeoutS: 240, maxAttempts: 1 },
+  // JuiceFS commands are host-only and replay their stable operation id. A
+  // bounded timeout makes a lost response observable to reconciliation rather
+  // than treating a long mount/clone as a successful blind retry.
+  'volume.juicefs_create':        { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_bootstrap':     { visibilityTimeoutS: 600, maxAttempts: 1 },
+  // Join never formats. It only verifies the recorded Development identity,
+  // writes root-only bootstrap state, and starts the supervised host mount.
+  'volume.juicefs_join':          { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_resize':        { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_attach':        { visibilityTimeoutS: 600, maxAttempts: 1 },
+  'volume.juicefs_detach':        { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Emergency lock uses the existing bounded flush/detach boundary. It is
+  // deliberately not a best-effort RW→RO remount inside an active guest.
+  'volume.juicefs_quiesce':       { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Checkpoint writer fencing is a distinct fsfreeze/bind-RO/thaw protocol.
+  // A receipt loss is recovered through status, never by issuing a second
+  // destructive detach or an unpaired thaw.
+  'volume.juicefs_checkpoint_quiesce': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_checkpoint_resume':  { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Root-client crash recovery is deliberately single-attempt at the queue
+  // layer. A post-effect loss is recovered by the same durable receipt/status
+  // operation, never a blind second `quota check --repair`.
+  'volume.juicefs_quota_repair':  { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_quota_repair_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_root_recovery_conservative_init': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  // The reporting host remains JuiceFS-v0 until the final incident ACK. This
+  // exact, lease-bound attach is the only desired export allowed in that gap.
+  'volume.juicefs_root_recovery_attach': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Healthy peers quiesced by a root-loss epoch use the same immutable
+  // incident/lease fence, but they do not own the source host's v0 incident
+  // file and therefore must not be sent the source-only command above.
+  'volume.juicefs_recovery_attach': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_root_recovery_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_root_recovery_incident_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_git_project_quota_repair': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_project_quota_repair_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_delete':        { visibilityTimeoutS: 900, maxAttempts: 1 },
+  'volume.juicefs_snapshot':      { visibilityTimeoutS: 900, maxAttempts: 1 },
+  'volume.juicefs_snapshot_delete': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_restore':       { visibilityTimeoutS: 900, maxAttempts: 1 },
+  'volume.juicefs_usage':         { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'volume.juicefs_status':        { visibilityTimeoutS: 60, maxAttempts: 1 },
+  // Independent normal-clone Git workspaces. Mutations have durable host
+  // receipts and CP reconciliation; read commands are bounded interactive
+  // inspections and deliberately do not retry as lifecycle mutations.
+  'volume.juicefs_git_workspace_create': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_checkpoint':       { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_restore':          { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_workspace_delete': { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_merge':            { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Read-only canonical bare-repository quota/status verification. The host
+  // must not create a project or mutate its quota for this receipt.
+  'volume.juicefs_git_project_usage':    { visibilityTimeoutS: 120, maxAttempts: 1 },
+  // Confined canonical-bare purge. The host receipt is the only evidence that
+  // hidden project quota/reservation may be released from CP admission.
+  'volume.juicefs_git_project_delete':   { visibilityTimeoutS: 300, maxAttempts: 1 },
+  'volume.juicefs_git_status':           { visibilityTimeoutS: 60, maxAttempts: 1 },
+  'volume.juicefs_git_diff':             { visibilityTimeoutS: 60, maxAttempts: 1 },
+  'volume.juicefs_git_log':              { visibilityTimeoutS: 60, maxAttempts: 1 },
+  'volume.juicefs_git_branches':         { visibilityTimeoutS: 60, maxAttempts: 1 },
 
   // ── background / heavy ops (user is NOT waiting) ────────────────
   // Snapshot + restore: typical 8 GiB kortix clocks 30-90 s, but under
@@ -129,6 +230,321 @@ const POLICIES: Record<string, OpPolicy> = {
 export function policyFor(op: string): OpPolicy {
   return POLICIES[op] ?? { visibilityTimeoutS: 1800, maxAttempts: 1 };
 }
+
+// ── stop/pause: a deadline that is a function of the guest's RAM ─────────────
+//
+// COUPLED FILE: hosts/host-agent/cmd/host-agent/pause.go, prefaultWaitBudget().
+// Change one end of this and you must change the other. The invariant is stated
+// and enforced below; hostCommandPolicy.stopVisibility.test.ts fails if it breaks.
+//
+// IT USED TO HAVE A DISK TERM TOO, and that term has MOVED to sandbox.start
+// rather than being deleted — see startVisibilityTimeoutS below. pauseAndSave
+// took the upload's reflink clone synchronously, so the stop's deadline had to
+// cover it; the clone now runs behind the stop under the /start fence, so the
+// stop's own work is exactly what it was before that change and its deadline is
+// exactly what it was too. Anything disk-sized appearing on this side again means
+// the host moved the clone back inside the command.
+//
+// THE FAILURE MODE. A sandbox that was resumed from a stop-snap is restored with
+// UFFD on-demand paging: cloud-hypervisor faults the guest's memory back in from
+// the snapshot image in the background while the vCPUs already run. Stopping such
+// a sandbox has to WAIT for that prefault to confirm before writing a new memory
+// snapshot — snapshotting mid-prefault produces an image that restores a braindead
+// guest. So pauseAndSave blocks on the marker for prefaultWaitBudget() before it
+// degrades to a disk-only stop (which is safe, but throws the guest's RAM away).
+//
+// That wait is now sized by guest RAM: 45 s + 30 s/GiB, capped at 900 s, and the
+// CAP is also what an UNKNOWN size gets (guessing small is the guess that discards
+// RAM). A 32 GiB box can therefore legitimately sit inside a single sandbox.stop
+// for 900 s of prefault wait plus the actual snapshot write on top.
+//
+// Meanwhile the reconciler (reconciler.ts §3.1) marks any in_progress command
+// whose picked_at is older than visibility_timeout_s as 'failed' with
+// "host-agent crash?". At a flat 120 s that verdict is WRONG for every stop whose
+// prefault wait runs long, and being wrong is not cosmetic — three things follow:
+//
+//   1. the row goes terminal, so the host's REAL completion arrives at a finished
+//      row and is dropped as a duplicate (api/hosts.ts, the origCmd.finishedAt
+//      guard) — the state transition the stop earned is simply lost;
+//   2. the guest is still ALIVE for the whole of that wait, so the stuck-transition
+//      sweep (reconciler.ts §, state='stopping' + ping 'alive') enqueues a SECOND
+//      sandbox.stop on top of the first;
+//   3. the sandbox's own row is left to be guessed at by reapers rather than
+//      converged by the completion that was thrown away.
+//
+// WHAT IT IS NOT, stated because an earlier draft of this file said otherwise and
+// the claim was load-bearing in a test's failure message: a reaped stop does NOT
+// end in the 24 h failed-start purge, and no customer data is deleted. Every
+// writer of state='failed-start' is gated on a state a 'stopping' row is not in —
+// reconciler.ts:528 and :619 on running/starting/resuming (and a lost host),
+// :795 on running, :2710 on provisioning, :3064 and :3127 on starting/resuming,
+// :3325 on restoring, api/hosts.ts:1390 on running, :1949 on
+// running/starting/resuming. reconciler.ts:3049 says why in words: "Restricted to
+// starting/resuming — a failed STOP can leave the guest alive, so stopping still
+// truth-sources via ping." A 'stopping' row whose guest is gone converges to
+// 'stopped' (reconciler.ts:3105); one the CP cannot reach at all waits out the
+// ≥3 min cmd_settled fence and gets a SECOND sandbox.stop. So the real cost of an
+// undersized deadline is a spurious 'failed' command, a lost completion, a few
+// minutes stranded in 'stopping', and possibly a duplicate stop. That is worth
+// fixing on its own; it is not worth overstating, and overstating it is how the
+// previous attempt at this change lost its reviewer.
+//
+// THE INVARIANT: the control plane's deadline must be STRICTLY LATER than the
+// host's own budget for the same guest, so the host always gets to finish (or to
+// give up on its own terms and report the degrade) before the CP is allowed to
+// call it a crash. We spend the host's budget plus STOP_WORK_SLACK_S, which is
+// the 120 s the whole stop used to be allotted — that covers pauseAndSave's real
+// work (memory snapshot + disk write, 30-70 s on prod NVMe for an 8 GiB guest)
+// happening AFTER the wait, plus poll-to-execute lag and CP/host clock skew.
+//
+//   ramMb unknown → 1020 s   512 MiB → 180 s   4 GiB → 285 s
+//   8 GiB → 405 s            16 GiB  → 645 s   32 GiB → 1020 s
+//
+// Note what this preserves: a 512 MiB box still fails loud in ~3 minutes. The long
+// deadlines are bought only by the guests that can actually justify them, which is
+// the entire reason this is per-row rather than one raised constant.
+//
+// THE ONE WAY TO BREAK THIS FROM OUTSIDE THE REPO: the host's ceiling is an
+// operator knob, PT_PREFAULT_WAIT_MAX_S. Lowering it is safe (the CP deadline only
+// gets more generous relative to it). RAISING it above PREFAULT_HOST_CEILING_S
+// re-opens exactly the bug described above, because the CP has no way to learn the
+// new value. If that knob is ever raised in production, this constant has to move
+// with it.
+//
+// ── start: a deadline that is a function of the sandbox's DISK ───────────────
+//
+// COUPLED FILES: hosts/host-agent/cmd/host-agent/snapupload_stage.go
+// (stageSnapUnderFence) and pause.go (awaitSnapStaging, loadAndResume).
+//
+// WHY A START HAS A DISK TERM AT ALL. A stop hands its upload an immutable reflink
+// clone of the rootfs + stop-snap, and that clone must be taken before the guest
+// runs again or the published manifest pairs a post-restart disk with pause-time
+// RAM — silent until a cross-host resume days later. The clone used to be taken
+// inside sandbox.stop, which cost every stop the whole of it (prod p50 1,514 ms →
+// 28,959 ms at the roll that shipped it). It now runs behind the stop, under a
+// per-sandbox fence the stop acquires before it returns, and the ONLY caller that
+// ever waits on that fence is a /start (or a resize) on the same sandbox arriving
+// before the clone lands. So the wait did not disappear — it moved from every stop
+// to the rare racing start, and this is where it has to be budgeted.
+//
+// AND THIS SIDE IS THE DANGEROUS SIDE TO UNDER-BUDGET. A stop reaped as
+// "host-agent crash?" converges to 'stopped' (see above). A START reaped that way
+// does not: reconciler.ts:3064 flips 'starting' to 'failed-start', releases
+// capacity AND enqueues sandbox.delete, which destroys the sandbox's disk on the
+// host — while the host was in fact healthy and about to report success. That
+// asymmetry is the reason this term followed the clone instead of being dropped.
+//
+// THE RATE IS DERIVED FROM PAIRED DATA, NOT FROM A QUOTED OUTLIER. An earlier
+// draft sized this at 3 s/GiB from main.go's three 2026-08-11 figures (107,082 /
+// 154,027 / 158,389 ms) on the stated assumption that they belonged to the 60 GiB
+// rootfs the file sizes elsewhere. Sizes ARE recorded — main.go:2684 logs
+// `backup uploaded (clone=%dms …)` on EVERY successful backup, and sandboxes.disk_gb
+// says how big each one was. 533 such clones from node-1's journal over the 7 days
+// to 2026-08-12, joined on sandbox id:
+//
+//   disk_gb   n    p50 ms   p95 ms     max ms  |  p95 s/GiB   max s/GiB
+//         4  355    2,963    3,228      3,988  |      0.81        1.00
+//        20  149   19,954   45,062    460,796  |      2.25       23.04
+//        40   15   21,738  110,623    110,623  |      2.77        2.77
+//        60   14   28,231   30,930     30,930  |      0.52        0.52
+//
+// Three things that changes. (a) The 60 GiB reference is the FASTEST per-GiB box
+// on the host, not the slowest — the assumption the old rate rested on was
+// backwards. (b) Cost is NOT proportional to size (4 GiB runs 0.74 s/GiB at p50,
+// 20 GiB runs 1.00); this is a BUDGET scaled by the only per-row quantity that
+// bounds how much data a clone can be asked to map, which is what buildio.go
+// already says — cost is driven by CONCURRENT I/O, and an extent-count model of it
+// was proposed and falsified by its own data. (c) The tail is what matters, and it
+// is a 20 GiB tail — 223 of the fleet's 335 live boxes are 20 GiB.
+//
+// Sized at STAGE_CLONE_S_PER_GIB = 4 by counting exceedances over those 533:
+//
+//   2 s/GiB → 18 clones over budget (3.38%)
+//   3 s/GiB →  4 (0.75%) — 62,031 / 67,633 / 75,831 / 460,796 ms, all one 20 GiB box
+//   4 s/GiB →  1 (0.19%) — only the 460,796 ms one
+//   5 s/GiB →  1.  6 s/GiB → 1.   Past 4, more budget buys nothing.
+//
+// 4 is the knee: it turns the budget into a ceiling over every clone this fleet has
+// recorded except one, and that one is not a size effect — the 460,796 ms clone
+// (2026-08-12 00:23:44) overlapped a restoreClone that reported TOTAL=471,004 ms on
+// the same host in the same minutes. That is a host-wide I/O stall, it already has
+// louder symptoms than a stop deadline, and no per-row rate can price it.
+//
+// THE STAGING CLONE ITSELF HAS NOW BEEN MEASURED, and it is checked against the
+// rate rather than assumed to match its proxy. Every `snap staged for upload` line
+// the three prod hosts logged over the feature's whole production life
+// (2026-08-12 13:39→17:19, n=55) — cp only, queue excluded:
+//
+//   disk_gb   n     p50 ms      max ms
+//         8   1     73,097      73,097
+//        10   7      3,471       9,840
+//        20  34     25,372      66,878
+//        40   1     27,663      27,663
+//        60  12     36,027     102,277
+//
+// Against 4 s/GiB one sample is over: the 8 GiB box at 73,097 ms (9.1 s/GiB, and
+// the ONLY 8 GiB sample). That does not move the rate, because on this side the
+// budget is ADDITIVE on top of sandbox.start's flat 180 s rather than the whole
+// answer — 180 + 32 = 212 s against a 73 s clone leaves 139 s for the start's own
+// work, and every other measured clone clears its own budget with more room than
+// that. What it does confirm is the shape: cost does not track size (the 8 GiB box
+// is 15x slower per GiB than the 60 GiB one), so this stays a per-row CEILING keyed
+// to the only quantity that bounds how much data a clone can be asked to map.
+//
+// WHY THE OLD SAMPLE LOOKED SO MUCH WORSE: main.go:2641 only logs `slow backup
+// reflink` above 60,000 ms, which for a 20 GiB box IS 3 s/GiB. Reading the rate off
+// that line means reading it off exactly the samples that exceed it — every visible
+// one is a violation by construction. The uncensored `clone=` line is the source of
+// truth and the drift guard in hostCommandPolicy.stopVisibility.test.ts pins it.
+//
+// THE 345,753 ms FIGURE IS DELIBERATELY EXCLUDED, and this is where to say so
+// rather than leave the next reader to re-derive 5.76 s/GiB from main.go:2599.
+// It was a backup PAUSE, and cb993764 (#595) ends: "Suspected but NOT claimed as
+// fixed: the earlier 345,753ms outage was almost certainly reflink-fallback AND
+// contention together." #593 (56fb73e4) removed the silent byte-copy fallback, so
+// the first half cannot recur under --reflink=always — which is exactly what the
+// staging clone demands — and #595 bounded the second.
+//
+//   diskGb unknown → 580 s   2 GiB → 188 s   10 GiB → 220 s
+//   20 GiB         → 260 s  50 GiB → 380 s  100 GiB → 580 s
+//
+// WHAT IT COSTS, since it is not free: a start that genuinely dies on the host is
+// diagnosed 4 s/GiB later than before — 80 s later for the modal 20 GiB box.
+// sandbox.start is not in reconcilableOps (command_recover.go), so that backstop
+// does not apply. Accepted in this direction on purpose: a late diagnosis leaves a
+// row in 'starting' for another minute, an early one deletes a customer's disk.
+//
+// WHAT THIS DOES NOT COVER, stated rather than implied: time the clone spends
+// QUEUED behind cloneGate on a host stopping many sandboxes at once. The fan-out
+// case is the auto-stop sweep, whose UPDATE has no LIMIT (enforceIdleStop,
+// reconciler.ts). Queue depth is not a property of the row being started, so it
+// cannot be priced here, and the clone takes cloneGate as BACKGROUND (cap 4 /
+// bgCap 3) so a burst of stops can never hold every slot from a user's create.
+// That trade is argued at the gate itself; the summary is that a starved create is
+// a 20x median regression on someone who is waiting, while a queued clone is only
+// ever waited on by its own sandbox's next start.
+export const PREFAULT_HOST_FLOOR_S = 45;      // pause.go: the 45s floor
+export const PREFAULT_HOST_S_PER_GIB = 30;    // pause.go: 30s per GiB of guest RAM
+export const PREFAULT_HOST_CEILING_S = 900;   // pause.go: the cap, AND the unknown-size answer
+export const STOP_WORK_SLACK_S = 120;         // margin the CP holds on top of the host's budget
+export const STAGE_CLONE_S_PER_GIB = 4;       // 1 of 533 measured clones exceeds it; 5 and 6 exclude no more
+export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts: disk_gb is validated to <= 100
+export const STAGE_CLONE_CEILING_S = STAGE_CLONE_S_PER_GIB * SANDBOX_MAX_DISK_GB;
+
+/** The host-agent's own prefault wait budget for a guest of `ramMb`, mirrored
+ *  from prefaultWaitBudget() in hosts/host-agent/cmd/host-agent/pause.go.
+ *  Rounded UP where Go's integer-nanosecond division rounds down, so this is
+ *  never an under-estimate of what the host will actually wait. */
+export function hostPrefaultBudgetS(ramMb: number | null | undefined): number {
+  const ram = Number(ramMb);
+  // Unknown/absent/garbage size gets the ceiling, the same answer the host gives
+  // it. A vmEntry rebuilt by host recovery can carry ramMb 0, and a sandbox row
+  // read that failed tells us nothing — neither is licence to assume "small".
+  if (!Number.isFinite(ram) || ram <= 0) return PREFAULT_HOST_CEILING_S;
+  const budget = Math.ceil(PREFAULT_HOST_FLOOR_S + (ram * PREFAULT_HOST_S_PER_GIB) / 1024);
+  return Math.min(budget, PREFAULT_HOST_CEILING_S);
+}
+
+/** The staging reflink the host takes behind a stop, budgeted from the sandbox's
+ *  rootfs size. Rounds the disk UP to whole GiB and clamps at the largest disk the
+ *  API accepts, so a garbage disk_gb cannot mint a deadline no reconciler would
+ *  ever reach — a start stuck in 'starting' for ever is the same class of bug as
+ *  one reaped too early, just quieter. */
+export function stageCloneBudgetS(diskGb: number | null | undefined): number {
+  const disk = Number(diskGb);
+  // Unknown/absent/garbage size gets the ceiling, exactly as the RAM half does:
+  // guessing small here is guessing that a start which is waiting on a live clone
+  // has crashed, and THAT verdict deletes the sandbox (reconciler.ts:3064).
+  if (!Number.isFinite(disk) || disk <= 0) return STAGE_CLONE_CEILING_S;
+  return Math.min(STAGE_CLONE_S_PER_GIB * Math.ceil(disk), STAGE_CLONE_CEILING_S);
+}
+
+/** Visibility timeout for sandbox.stop / sandbox.pause on a guest of `ramMb`.
+ *  Strictly greater than hostPrefaultBudgetS(ramMb) by construction. No disk term:
+ *  the stop-snap clone runs BEHIND the stop now (pause.go), so nothing inside this
+ *  command is sized by the rootfs. */
+export function stopVisibilityTimeoutS(ramMb: number | null | undefined): number {
+  return hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S;
+}
+
+/** Visibility timeout for sandbox.start on a sandbox with a `diskGb` rootfs: the
+ *  op table's value for the resume itself, plus the staging clone this start may
+ *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop. */
+export function startVisibilityTimeoutS(diskGb: number | null | undefined): number {
+  return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb);
+}
+
+// ── Spawn deadline (sandbox.create AND sandbox.restore_clone) ───────────────
+//
+// Both arms of the spawn enqueue in api/sandboxes.ts pull a chunked template
+// through the CAS pipeline and then reflink a rootfs, so both are sized from the
+// template's CAS bytes at a conservative 5 MiB/s with 60 s of startup headroom
+// and the op table's 180 s as a floor.
+//
+// IT IS ONE FUNCTION BECAUSE IT WAS ONCE ONE BRANCH, and the branch is the bug.
+// The sizing was written for the cold arm and gated on `!useRestore`, so
+// restore_clone kept the flat 180 s from POLICIES above. Prod 2026-08-09 →
+// 2026-08-12: 31 CONSECUTIVE restore_clone commands, 0 done (35 failures in all since
+// 08-09; four of them predate the last successes at 13:59 and 14:06 that day), every one reaped at
+// 180-203 s with "[reconcile: in_progress past visibility_timeout, host-agent
+// crash?]" — while sandbox.create for the SAME template (tpl_01KZQFF8GS…,
+// 20 GiB CAS / 50 GiB rootfs) ran 5/7 on this template — and fleet-wide, every op given the
+// size-derived deadline ran 293/298 since 08-09 — from this exact
+// formula. The host had not crashed: node-1's journal shows those clones
+// finishing at 112-512 s and reporting `running`, by which time the reconciler
+// had already stamped deleted_at and enqueued sandbox.delete.
+//
+// WHY NOT disk_gb, which is the rootfs the warm arm actually reflinks (50 GiB
+// vs the 20 GiB it materializes): the same 5 MiB/s rate over 50 GiB mints a
+// 2.9-hour deadline, and the clone this has to cover is O(concurrent I/O) rather
+// than O(size) — buildio.go's cloneGate comment makes that argument from
+// measurement, and hostCommandPolicy's own STAGE_CLONE_S_PER_GIB derivation
+// records an extent-count model of the same cost being proposed and FALSIFIED
+// by its own data. So this is a budget keyed to the one per-row quantity that
+// bounds how much data a spawn can be asked to move, not a prediction of the
+// clone. At 20 GiB it returns 4156 s, ~8x the worst clone yet observed.
+//
+// The direction of the remaining error is chosen: sandbox.create and
+// sandbox.restore_clone are both absent from reconcilableOps (host-agent
+// command_recover.go), so an agent that genuinely dies mid-spawn strands the row
+// in 'provisioning' until this deadline. That is the price already paid by the
+// cold arm at this same number for this same template. Being late to call a dead
+// agent dead costs minutes in 'provisioning'; being early costs a healthy,
+// running VM that the CP deletes out from under the customer.
+export const SPAWN_MATERIALIZE_BYTES_PER_S = 5 * 1024 * 1024;
+export const SPAWN_STARTUP_HEADROOM_S = 60;
+
+/** Visibility timeout for a spawn command whose template carries CAS metadata.
+ *  `undefined` when the template has none — the caller then leaves the op
+ *  table's flat value in place, which is what legacy host-pinned templates
+ *  (no manifest, no size) have always had. */
+export function spawnVisibilityTimeoutS(
+  totalSizeBytes: number | null | undefined,
+): number | undefined {
+  const sizeBytes = Number(totalSizeBytes);
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return undefined;
+  const estS = SPAWN_STARTUP_HEADROOM_S + Math.ceil(sizeBytes / SPAWN_MATERIALIZE_BYTES_PER_S);
+  return Math.max(POLICIES['sandbox.create'].visibilityTimeoutS, estS);
+}
+
+/** Ops whose host-side handler can block on the UFFD prefault gate, and which
+ *  therefore get the RAM-derived deadline instead of the flat table value.
+ *
+ *  sandbox.stop is the live one: main.go's `case "sandbox.stop"` is the only
+ *  caller of pauseAndSave. sandbox.pause has no host handler today (POST
+ *  /:id/pause enqueues sandbox.stop), and is listed so that the day it grows one
+ *  it is already sized correctly rather than reaped at 120 s. */
+export const PREFAULT_GATED_OPS = new Set(['sandbox.stop', 'sandbox.pause']);
+
+/** Ops whose host-side handler can block on the stop-snapshot staging fence, and
+ *  which therefore get the DISK-derived deadline instead of the flat table value.
+ *
+ *  sandbox.start is the one that needs it: loadAndResume's first statement is
+ *  awaitSnapStaging, and 180 s flat is not a lot of room next to a clone prod has
+ *  measured at 102 s. sandbox.resize_boot fences too and is deliberately NOT here —
+ *  it has no POLICIES entry, so it already gets the 1800 s table default, which is
+ *  ~5x any measured clone. Adding it here would SHORTEN its deadline. */
+export const STAGE_FENCED_OPS = new Set(['sandbox.start']);
 
 // ── Fresh-TAP classification ────────────────────────────────────────────────
 //
@@ -240,6 +656,48 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.attach':                'no-tap',
   'volume.detach':                'no-tap',
   'volume.delete':                'no-tap',
+  'volume.local_snapshot':        'no-tap',
+  'volume.local_restore':         'no-tap',
+  'volume.local_snapshot_delete': 'no-tap',
+  'volume.shared_attach':         'no-tap',
+  'volume.shared_detach':         'no-tap',
+  'volume.juicefs_create':        'no-tap',
+  'volume.juicefs_bootstrap':     'no-tap',
+  'volume.juicefs_join':          'no-tap',
+  'volume.juicefs_resize':        'no-tap',
+  'volume.juicefs_attach':        'no-tap',
+  'volume.juicefs_detach':        'no-tap',
+  'volume.juicefs_quiesce':       'no-tap',
+  'volume.juicefs_checkpoint_quiesce': 'no-tap',
+  'volume.juicefs_checkpoint_resume':  'no-tap',
+  'volume.juicefs_quota_repair':  'no-tap',
+  'volume.juicefs_quota_repair_ack': 'no-tap',
+  'volume.juicefs_root_recovery_conservative_init': 'no-tap',
+  'volume.juicefs_root_recovery_attach': 'no-tap',
+  'volume.juicefs_recovery_attach': 'no-tap',
+  'volume.juicefs_root_recovery_ack': 'no-tap',
+  'volume.juicefs_root_recovery_incident_ack': 'no-tap',
+  'volume.juicefs_git_project_quota_repair': 'no-tap',
+  'volume.juicefs_git_project_quota_repair_ack': 'no-tap',
+  'volume.juicefs_delete':        'no-tap',
+  'volume.juicefs_snapshot':      'no-tap',
+  'volume.juicefs_snapshot_delete': 'no-tap',
+  'volume.juicefs_restore':       'no-tap',
+  'volume.juicefs_usage':         'no-tap',
+  'volume.juicefs_status':        'no-tap',
+  // Git commands operate only on the host-only JuiceFS export. They never
+  // create a guest network device, including interactive Git read commands.
+  'volume.juicefs_git_workspace_create': 'no-tap',
+  'volume.juicefs_git_checkpoint':       'no-tap',
+  'volume.juicefs_git_restore':          'no-tap',
+  'volume.juicefs_git_workspace_delete': 'no-tap',
+  'volume.juicefs_git_merge':            'no-tap',
+  'volume.juicefs_git_project_usage': 'no-tap',
+  'volume.juicefs_git_project_delete': 'no-tap',
+  'volume.juicefs_git_status':        'no-tap',
+  'volume.juicefs_git_diff':          'no-tap',
+  'volume.juicefs_git_log':           'no-tap',
+  'volume.juicefs_git_branches':      'no-tap',
 };
 
 /** True when `op` hands the sandbox a TAP with no nft chain on it. Unknown ops
@@ -255,6 +713,88 @@ import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import type { DestroyReason } from './destruction';
+
+/**
+ * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
+ * host_id). "In flight" means an unfinished command still inside its OWN
+ * visibility window — nothing else counts, and in particular NOT
+ * sandboxes.backup_state.
+ *
+ * WHY THIS EXISTS, measured on prod 2026-08-13. backup_state is set to 'pending'
+ * when the CP claims a backup (reconciler.claimDueBackups, POST /:id/backup) and
+ * cleared ONLY by the host's completion callback (POST /commands/complete,
+ * api/hosts.ts). Every other way a backup can end leaves it set: the visibility
+ * reaper marks the COMMAND failed and never touches the sandbox row, a host roll
+ * restarts the agent and drops its in-flight work, a CP restart loses the
+ * callback mid-request. Both claim sites then excluded 'pending' for ever, so
+ * ONE lost completion removed a running customer sandbox from backup
+ * PERMANENTLY — and the 7-day host_commands purge then erased the evidence that
+ * a backup had ever been attempted. Measured on prod:
+ *
+ *   12 running, non-deleted customer sandboxes sat at backup_state='pending'
+ *   with no live sandbox.backup command. The worst had gone 4.81 DAYS without a
+ *   backup. 17 of the 90 running rows read 'pending' at that moment.
+ *
+ * That is not a cosmetic wedge. The reconciler's destructive paths are
+ * survivable only where a completed backup exists, so a sandbox wedged out of
+ * backup is a deletion that cannot be walked back.
+ *
+ * The fix is deliberately NOT another place that clears backup_state. A state
+ * that stays wrong until someone remembers to clear it IS the defect, and the
+ * next clearer can be forgotten just as easily as this one was. Instead the
+ * claim reads the fact directly, and the fact EXPIRES BY ITSELF: past
+ * visibility_timeout_s a command stops counting whatever happened to it, so no
+ * lost callback, no crashed reaper and no path added years from now can wedge a
+ * sandbox out of backups. Self-healing by construction, not by remembering.
+ *
+ * Deliberately NOT `status IN ('pending','in_progress')`: a command nothing ever
+ * picks up stays status='pending' with no clock on it at all, which is the same
+ * permanent-exclusion bug moved one table over. finished_at plus the window is
+ * the only formulation with no wedge left in it.
+ *
+ * The clock is COALESCE(picked_at, created_at) — character for character the one
+ * the visibility reaper uses (reconciler.ts §3.1), so "live" means exactly "the
+ * reaper has not reaped it yet" and the two cannot drift into disagreeing about
+ * the same command. It matters: sandbox.backup has max_attempts=3, and a
+ * re-enqueued command legitimately runs past its FIRST window. Measured over 7
+ * days of prod (10,415 completed backups), the fraction that outlived the window
+ * and would have been claimed a second time — a wasted full tar+upload of a
+ * whole rootfs:
+ *
+ *   from created_at                  42 / 10,415  (0.40 %, ~6 duplicates/day)
+ *   from COALESCE(picked_at, …)       8 / 10,415  (0.077 %)
+ *
+ * Still bounded, so still wedge-free: picked_at only advances when a host picks
+ * the command up (it IS working on it), the reaper NULLs it on every re-enqueue
+ * so the fallback is the fixed created_at, and at max_attempts the command is
+ * marked failed with finished_at set. Nothing here can be refreshed for ever.
+ *
+ * backup_state is still written — the dashboard and /v1/sandboxes render it —
+ * it just no longer GATES anything.
+ *
+ * ONE definition, THREE questions. Both claim sites ask "is THIS sandbox's
+ * backup in flight" (matched on sandbox_id), and claimDueBackups also asks "how
+ * many are in flight on THIS host" for the BACKUP_INFLIGHT_PER_HOST cap (#627,
+ * grouped by host_id). They are the same rows read two ways on purpose: two
+ * hand-written copies of this window would eventually disagree about whether one
+ * command is live, and every way they can disagree ends in something that never
+ * expires — a sandbox, or a whole host, wedged out of backups for good. host_id
+ * is selected here rather than re-derived by the caller for the same reason.
+ *
+ * Callers must use NOT EXISTS, never `id NOT IN (…)`: sandbox_id is nullable, and
+ * a single NULL makes NOT IN answer NULL for every row — the claim would match
+ * nothing at all, which is the wedge again, fleet-wide. NOT EXISTS simply never
+ * matches a NULL, so the rows stay countable for the per-host cap (a backup
+ * command occupies the host's archiveGate slot whether or not we can attribute
+ * it to a sandbox row) while being harmless to the per-sandbox test.
+ */
+export const LIVE_BACKUP_CMDS = sql`
+  SELECT sandbox_id, host_id
+    FROM ${hostCommands}
+   WHERE op = 'sandbox.backup'
+     AND finished_at IS NULL
+     AND COALESCE(picked_at, created_at) > NOW() - make_interval(secs => visibility_timeout_s)`;
 
 // Centralised host_command enqueuer. Use this instead of direct
 // db.insert(hostCommands).values({...}) so the per-op visibility/retry
@@ -270,7 +810,32 @@ export interface EnqueueArgs {
   // admin op that should retry more aggressively). Usually unused.
   visibilityTimeoutS?: number;
   maxAttempts?: number;
+  // Required — by the compiler, see enqueueHostCommand — when op is
+  // 'sandbox.delete'. Never read at runtime; it exists to force the author of a
+  // destructive call to name a justification from apps/api/src/destruction.ts.
+  destroys?: DestroyReason;
 }
+
+/**
+ * op:'sandbox.delete' destroys the sandbox's on-disk rootfs and snapshots. It is
+ * the command that lost sbx_01KZP370WDB8DGYNAQM1B875VR and its completed 4.87 GB
+ * backup on 2026-08-12 — enqueued unconditionally, with no reference to
+ * backup_s3_key or backup_state, eleven days after the identical 08-01 loss was
+ * "fixed" inside one unrelated function.
+ *
+ * So the type system asks the question the eleventh call site will not think to:
+ * a 'sandbox.delete' enqueue does not COMPILE unless it names a DestroyReason,
+ * and every DestroyReason is an entry in DESTROY_SITES stating in one line why
+ * that site is allowed to destroy data (or that it is UNSAFE and tracked).
+ *
+ * A compiler error beats the source guard for this half because it fires while
+ * the line is being written rather than in CI, and because it cannot be silenced
+ * by moving code between files. The source guard still covers it — raw-SQL
+ * deleted_at writes have no call signature to hang a type off, and `as any` can
+ * still route around this one.
+ */
+type RequireDestroyProof<O extends string> =
+  O extends 'sandbox.delete' ? { destroys: DestroyReason } : { destroys?: never };
 
 /**
  * Splice the sandbox's stored egress policy into a fresh-TAP command payload.
@@ -330,21 +895,119 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
   return Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload;
 }
 
-export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<string> {
+/**
+ * Per-row visibility timeout for the two op families whose host-side handler can
+ * block on something sized by the sandbox: the prefault-gated ops (stop/pause,
+ * sized by ram_mb) and the staging-fenced ops (start, sized by disk_gb).
+ *
+ * Centralised here for the same reason the egress replay is: sandbox.stop is
+ * enqueued from ~10 places — POST /:id/stop, POST /:id/pause, migrateSandbox's
+ * source-side stop, the admin host-drain, the auto-stop reaper, the suspension
+ * cleanup, and four reconciler convergence paths — and a fix that each of them
+ * had to remember is a fix that the eleventh call site silently won't have.
+ *
+ * The read is a primary-key lookup on the sandbox we are already queueing a
+ * command for, and it happens only for these ops, so no hot path (exec, files,
+ * run-code) grows a query. ONE read serves both families: they need different
+ * columns of the same row, and branching after the query costs nothing while
+ * branching before it would cost a second round trip on some future op that
+ * needs both.
+ *
+ * Failure DEGRADES, it does not propagate — the opposite of withEgressReplay,
+ * deliberately. There, not knowing the policy means booting a sandbox open, so
+ * refusing to enqueue is the safe answer. Here, not knowing the size costs only
+ * crash-detection latency, while refusing to enqueue would fail a user's stop (or
+ * strand a reaper's) on a transient DB blip. So an unreadable row falls back to
+ * the unknown-size deadline, which is the most generous one — never a short one
+ * that could reap a live host.
+ */
+async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string): Promise<number> {
+  const forStart = STAGE_FENCED_OPS.has(op);
+  try {
+    const rows = await dbOrTx.execute(sql`
+      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb" FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
+    `);
+    const row = (rows as any[])[0];
+    return forStart ? startVisibilityTimeoutS(row?.diskGb) : stopVisibilityTimeoutS(row?.ramMb);
+  } catch (e: any) {
+    // Say so. A degrade that is silent is a degrade nobody fixes: if this query
+    // ever breaks outright (renamed column, permissions) every stop would quietly
+    // take the 1020 s deadline and crash detection on stop would be dead without
+    // a single symptom.
+    console.warn(`[enqueue] ram_mb/disk_gb lookup failed for ${sandboxId}, using the unknown-size ${op} deadline: ${e?.message ?? e}`);
+    // Unknown size → the ceiling-based deadline on whichever side we are on.
+    return forStart ? startVisibilityTimeoutS(null) : stopVisibilityTimeoutS(null);
+  }
+}
+
+export async function enqueueHostCommand<O extends string>(
+  argsIn: Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>,
+  tx?: any,
+): Promise<string> {
+  const args = argsIn as EnqueueArgs;
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
   const payload = await withEgressReplay(dbOrTx, args);
-  await dbOrTx.insert(hostCommands).values({
+  // An explicit caller value always wins; only the table default is superseded.
+  let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
+  if (args.visibilityTimeoutS === undefined && args.sandboxId
+      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op))) {
+    visibilityTimeoutS = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+  }
+  const command = {
     id,
     hostId: args.hostId,
     sandboxId: args.sandboxId ?? null,
     op: args.op,
     payload,
     status: 'pending',
-    visibilityTimeoutS: args.visibilityTimeoutS ?? policy.visibilityTimeoutS,
+    visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
-  });
+  };
+
+  // cas.gc is a host-wide idempotent sweep. The partial unique index on
+  // (host_id) for pending/in_progress cas.gc rows is the authority here:
+  // concurrent CP processes can both get this far, and only one INSERT may
+  // win. Do not apply this to any other operation. Returning the existing id
+  // keeps callers' command/audit semantics intact while avoiding a duplicate
+  // queue row. A retry remains the same row and therefore remains visible to
+  // the normal retry/reconciliation machinery.
+  if (args.op === 'cas.gc') {
+    const inserted = await dbOrTx.insert(hostCommands)
+      .values(command)
+      .onConflictDoNothing()
+      .returning({ id: hostCommands.id });
+    if (inserted.length) {
+      if (!tx) wakeHost(args.hostId);
+      return inserted[0].id;
+    }
+    const existing = await dbOrTx.execute(sql`
+      SELECT id FROM host_commands
+       WHERE host_id = ${args.hostId}
+         AND op = 'cas.gc'
+         AND status IN ('pending', 'in_progress')
+       ORDER BY created_at ASC
+       LIMIT 1
+    `);
+    const existingId = (existing as Array<{ id: string }>)[0]?.id;
+    if (!existingId) {
+      // This is only possible if a conflicting row became terminal between
+      // INSERT and SELECT. Retry once; the unique index still arbitrates races.
+      const retried = await dbOrTx.insert(hostCommands)
+        .values({ ...command, id: `cmd_${ulid()}` })
+        .onConflictDoNothing()
+        .returning({ id: hostCommands.id });
+      if (retried.length) {
+        if (!tx) wakeHost(args.hostId);
+        return retried[0].id;
+      }
+      throw new Error(`cas.gc enqueue lost its unique-index winner for host ${args.hostId}`);
+    }
+    return existingId;
+  }
+
+  await dbOrTx.insert(hostCommands).values(command);
   // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
   // a reader. With no transaction the INSERT above autocommits, so a woken host will
   // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a

@@ -67,7 +67,9 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 | Background / reconnectable sessions | Unsupported | See below |
 | PTY | Unsupported | See below |
 
-> **Sessions and PTY are a platform gap, not a translation gap.** Guest exec kills the whole process group when the call returns, so no process survives for a later call to attach to. A PTY here dies with the connection, cannot be resized, and reports no exit code — nothing the layer can do would make the vendor's named, reconnectable session behave.
+> **Sessions and PTY are not available through this compatibility layer.** Use
+> Platinum [managed processes](../processes.md) directly for background or
+> interactive work.
 
 ### Files
 

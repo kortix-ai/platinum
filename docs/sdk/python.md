@@ -80,7 +80,7 @@ Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the h
 |---|---|
 | `sandboxes.get(id)` | raw row (`dict`) |
 | `sandboxes.connect(id)` | hydrated `Sandbox` handle (404 raises `NotFoundError`) |
-| `sandboxes.list(limit=50, offset=0, state=None)` | `{rows, total, has_more}` |
+| `sandboxes.list(limit=50, offset=0, state=None, runtime=None)` | `{rows, total, has_more}` |
 | `sandboxes.iter(state=None, page_size=100)` | generator over every page |
 | `sandboxes.rename(id, name)` | set or clear the name (`None` clears; 409 if taken) |
 | `sandboxes.delete(id)` | delete (also `sbx.delete()`) |
@@ -117,6 +117,31 @@ sbx.run_code("print(sum(range(10)))")  # lang defaults to the sandbox language
 | `exec(cmd, timeout_ms=30_000)` | argv list or string; returns `ExecResult`; `.check()` raises on nonzero exit |
 | `sh(script, timeout_ms=30_000)` | sugar for `exec(["sh", "-c", script])` |
 | `run_code(code, lang=None, timeout_ms=30_000)` | `lang`: `python`, `bash`, `node`, or `sh`; defaults to the create-time `language` |
+
+### Run something that outlives the call
+
+Use `sbx.process` for a server, build, watcher, or REPL that should keep running
+after the starting request returns.
+
+```python
+p = sbx.process.start(["npm", "run", "dev"], cwd="/app")
+
+for ev in p.stream():
+    if ev.type in ("stdout", "stderr"):
+        print(ev.data, end="")
+    if ev.type == "exit":
+        break
+
+p.signal("SIGTERM")
+```
+
+`sbx.process.start()` returns a `Process`. Use it to stream or read output, send
+input, wait for completion, stop the program, or resize a PTY. Use
+`sbx.process.get(handle)` to reconnect later and `sbx.process.list()` to see the
+processes in a sandbox.
+
+See [managed processes](../processes.md) for when to use this API and the
+[API reference](/docs/api) for its complete contract.
 
 ### Files
 
@@ -287,3 +312,10 @@ except RateLimitError as e:
 ```
 
 Branch on `.code` for conflict detail, for example `sandbox_not_running`.
+## Workers
+
+```python
+client.workers.deploy("pi-agent", wrangler=platinum.parse_jsonc(Path("wrangler.jsonc").read_text()), bundle=Path("dist/worker.js").read_bytes())
+client.workers.list()                      # {"workers": [{name, script_name, version, cells}]}
+client.workers.activate("pi-agent", version)
+```

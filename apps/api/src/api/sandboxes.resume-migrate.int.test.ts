@@ -66,7 +66,7 @@ async function readyHost(family: string, o: { alive?: boolean; s3?: boolean } = 
       public_ip = ${`198.51.100.${(hostIds.length % 200) + 10}`},
       last_heartbeat = ${o.alive === false ? pg!`now() - interval '10 minutes'` : pg!`now()`},
       metadata = jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5,
-                                    's3Configured', ${o.s3 !== false}, 'dataRoot', '/var/platinum/data')
+                                    's3Configured', ${o.s3 !== false}::boolean, 'dataRoot', '/var/platinum/data')
     WHERE id = ${id}`;
   return id;
 }
@@ -78,13 +78,22 @@ async function stoppedSbx(
 ): Promise<string> {
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'stopped' });
   sbxIds.push(id);
+  const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+  const prefix = `snapshots/vms/${id}/generations/${generation}`;
   await pg!`
     UPDATE sandboxes SET
       state = 'stopped', stopped_at = now() - interval '1 hour',
       cpu = ${o.cpu ?? 1}, ram_mb = ${o.ram ?? 512}, disk_gb = ${o.disk ?? 2},
       snap_refs_bucket      = ${o.refs === false ? null : 'platinum-test'},
-      snap_refs_rootfs_key  = ${o.refs === false ? null : `snaps/${id}/rootfs.manifest.json`},
-      snap_refs_mem_key     = ${o.refs === false ? null : `snaps/${id}/mem.manifest.json`},
+      snap_refs_rootfs_key  = ${o.refs === false ? null : `${prefix}/rootfs.manifest`},
+      snap_refs_rootfs_size = ${o.refs === false ? null : 2 * 1024 ** 3},
+      snap_refs_mem_key     = ${o.refs === false ? null : `${prefix}/memory.manifest`},
+      snap_refs_mem_size    = ${o.refs === false ? null : 512 * 1024 ** 2},
+      snap_refs_sidecar_key = ${o.refs === false ? null : `${prefix}/sidecar.tar`},
+      snap_refs_sidecar_size = ${o.refs === false ? null : 4096},
+      snap_refs_descriptor_key = ${o.refs === false ? null : `${prefix}/resume-v2.json`},
+      snap_refs_descriptor_etag = ${o.refs === false ? null : 'descriptor-etag'},
+      snap_refs_generation = ${o.refs === false ? null : generation},
       snap_refs_uploaded_at = ${o.refs === false ? null : pg!`now()`}
     WHERE id = ${id}`;
   return id;
@@ -271,17 +280,10 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
     const thief = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: src }, { state: 'running' });
     sbxIds.push(thief);
     await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.15' WHERE id = ${thief}`;
-    // The box under test keeps its S3 stop-snap refs — they are what makes the
-    // cross-host resume STATEFUL, and the migrate refuses without them. Set
-    // alongside the address so the fixture cannot drift apart.
-    await pg!`
-      UPDATE sandboxes SET
-        internal_ip           = '10.42.1.15',
-        snap_refs_bucket      = 'platinum-test',
-        snap_refs_rootfs_key  = ${`snaps/${id}/rootfs.manifest.json`},
-        snap_refs_mem_key     = ${`snaps/${id}/mem.manifest.json`},
-        snap_refs_uploaded_at = now()
-      WHERE id = ${id}`;
+    // stoppedSbx already installed a complete immutable S3 generation. Keep it
+    // intact and set only the conflicting address, so this test exercises the
+    // stateful cross-host path rather than a descriptor-less compatibility row.
+    await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.15' WHERE id = ${id}`;
 
     const agent = fakeAgent([src, tgt], 'done');
     try {
@@ -327,9 +329,36 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
     }
   });
 
+  dbTest('legacy descriptor-less refs fall back to source transfer, never unpinned S3', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: true });
+    const tgt = await readyHost(fam, { alive: true });
+    const id = await stoppedSbx(src);
+    await pg!`
+      UPDATE sandboxes SET
+        internal_ip = '10.42.1.45',
+        snap_refs_descriptor_key = NULL,
+        snap_refs_descriptor_etag = NULL,
+        snap_refs_generation = NULL
+      WHERE id = ${id}`;
+    const thief = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: src }, { state: 'running' });
+    sbxIds.push(thief);
+    await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.45' WHERE id = ${thief}`;
+
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('legacy snapshot source transfer', async () => (await cmdOps(src)).includes('sandbox.transfer'));
+      expect(await cmdOps(tgt)).not.toContain('sandbox.fetch_snap');
+    } finally {
+      await agent();
+    }
+  });
+
   dbTest('a STOPPED neighbour on the same address does not trigger a migration', async () => {
-    // Only a LIVE holder can refuse the address. Two stopped boxes sharing one
-    // is the ordinary aftermath of address reuse and must not cause churn.
+    // stoppedIPOwner is a set of claimants. Two stopped boxes sharing one
+    // address is ordinary; either can resume while no live VM has consumed it.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: true });
     const tgt = await readyHost(fam, { alive: true });
@@ -341,7 +370,13 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
     try {
       await arm(tgt);
       expect((await resume(id)).status).toBe(200);
+      // The old test read host_id immediately and passed while the route's
+      // fire-and-forget migrate had already started. Wait past that decision
+      // window and assert the target never received transfer work.
+      await Bun.sleep(200);
       expect((await sbxRow(id)).host_id).toBe(src);
+      expect(await cmdOps(tgt)).not.toContain('sandbox.fetch_snap');
+      expect(await cmdOps(tgt)).not.toContain('sandbox.transfer');
     } finally {
       await agent();
     }
@@ -349,32 +384,62 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
 });
 
 describe('cross-host resume: a failed migrate must not eat the target', () => {
-  dbTest('REFUSED (no cross-host snapshot): the booking goes back, exactly', async () => {
-    // A box with no snap refs can never move between hosts — migrateSandbox
-    // refuses at crossHostTransferRefusal, AFTER it has claimed the row. Before
-    // the fix that reservation stayed on the target forever, so a dashboard
-    // retrying /resume every few seconds drained a healthy host.
+  dbTest('a dead source without fresh off-host refs stays stopped', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const tgt = await readyHost(fam, { alive: true, s3: true });
+    const id = await stoppedSbx(src, { refs: false, cpu: 4, ram: 8192, disk: 20 });
+    const before = await hostAlloc(tgt);
+    await arm(tgt);
+    const res = await resume(id);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'relocation_snapshot_unavailable', state: 'stopped' });
+    expect(await sbxRow(id)).toMatchObject({ host_id: src, state: 'stopped' });
+    expect(await hostAlloc(tgt)).toMatchObject(before);
+    expect(await cmdOps(tgt)).toEqual([]);
+  });
+
+  dbTest('a dead source with descriptor-less refs is refused without S3 fetch', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const tgt = await readyHost(fam, { alive: true, s3: true });
+    const id = await stoppedSbx(src, { cpu: 4, ram: 8192, disk: 20 });
+    await pg!`
+      UPDATE sandboxes SET
+        snap_refs_descriptor_key = NULL,
+        snap_refs_descriptor_etag = NULL,
+        snap_refs_generation = NULL
+      WHERE id = ${id}`;
+    const before = await hostAlloc(tgt);
+    await arm(tgt);
+    const res = await resume(id);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'relocation_snapshot_unavailable', state: 'stopped' });
+    expect(await hostAlloc(tgt)).toMatchObject(before);
+    expect(await cmdOps(tgt)).not.toContain('sandbox.fetch_snap');
+  });
+
+  dbTest('a dead source with no S3-capable target is refused before booking', async () => {
+    // A dead source cannot provide rsync, and this target cannot fetch CAS refs.
+    // Reject it before schedule() books capacity or migrateSandbox starts work.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false, s3: false });
     const tgt = await readyHost(fam, { alive: true, s3: false });
     await neighbour(tgt, 7, 2048, 11);
-    const id = await stoppedSbx(src, { refs: false, cpu: 4, ram: 8192, disk: 20 });
+    const id = await stoppedSbx(src, { cpu: 4, ram: 8192, disk: 20 });
     const before = await hostAlloc(tgt);
     await arm(tgt);
-    expect((await resume(id)).status).toBe(200);
-
-    await waitUntil('the resume to roll back', async () => (await sbxRow(id)).state === 'stopped');
-    await waitUntil('the target booking to be released', async () => {
-      const a = await hostAlloc(tgt);
-      return a.cpu === before.cpu && a.ram === before.ram && a.disk === before.disk;
-    });
+    const res = await resume(id);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
     // Released, not over-released: the neighbour's 7/2048/11 is someone else's
     // running VM and must survive untouched.
     expect(await hostAlloc(tgt)).toMatchObject(before);
 
     const row = await sbxRow(id);
-    expect(row.host_id).toBe(src);              // non-destructive rollback to the source
-    expect(row.metadata?.migratingSince).toBeGreaterThan(0);   // the migrate DID run
+    expect(row.host_id).toBe(src);
+    expect(row.metadata?.migratingSince).toBeUndefined();
+    expect(await cmdOps(tgt)).toEqual([]);
   });
 
   dbTest('MID-FLIGHT failure (transfer never completes): the booking goes back', async () => {
@@ -435,50 +500,46 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
 
   dbTest('nothing is booked when no candidate exists — the box just stays put', async () => {
     // The empty case: the only family peer has no capacity at all, so schedule()
-    // returns null, nothing is reserved and /resume falls through to starting on
-    // the source. Note the source's allocation is REWRITTEN here rather than
-    // incremented: schedule() runs reconcileHostCapacity() inline before it gives
-    // up, which recomputes every host from the live sandbox rows (this box is
-    // 'starting' by then, so it counts). One footprint, booked once.
+    // returns null. The route must roll back to stopped and must not let the
+    // scheduler's inline capacity reconciliation ghost-book the temporary
+    // `starting` claim onto the dead source.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false });
     const peer = await readyHost(fam, { alive: true });
     await pg!`UPDATE hosts SET cpu_total = 0, ram_total_mb = 0, disk_total_gb = 0 WHERE id = ${peer}`;
-    const id = await stoppedSbx(src, { refs: false, cpu: 4, ram: 8192, disk: 20 });
+    const id = await stoppedSbx(src, { cpu: 4, ram: 8192, disk: 20 });
 
     const res = await resume(id);
-    expect((await res.json() as any).state).not.toBe('migrating');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
     await Bun.sleep(150);
     expect((await sbxRow(id)).host_id).toBe(src);
     expect(await cmdOps(peer)).toEqual([]);
-    expect(await hostAlloc(src)).toMatchObject({ cpu: 4, ram: 8192, disk: 20 });
+    expect(await hostAlloc(src)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
   });
 });
 
 describe('cross-host resume: concurrency', () => {
-  dbTest('two simultaneous resumes book the target ONCE, and one caller 409s', async () => {
-    // The claim at the top of /resume is the serializer. If both resumes got
-    // through, the target would carry two bookings and only one would ever be
-    // released — the leak, doubled.
+  dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
+    // The claim at the top of /resume is the serializer. One caller owns the
+    // fail-closed decision; the other gets 409, and neither books the invalid
+    // non-S3 target.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false, s3: false });
     const tgt = await readyHost(fam, { alive: true, s3: false });
     await neighbour(tgt, 3, 512, 4);
-    const id = await stoppedSbx(src, { refs: false, cpu: 4, ram: 8192, disk: 20 });
+    const id = await stoppedSbx(src, { cpu: 4, ram: 8192, disk: 20 });
     const before = await hostAlloc(tgt);
 
     await arm(tgt);
     const [a, b] = await Promise.all([resume(id), resume(id)]);
     const codes = [a.status, b.status].sort();
-    expect(codes).toEqual([200, 409]);
+    expect(codes).toEqual([409, 503]);
     const loser = a.status === 409 ? a : b;
     expect((await loser.json() as any).code).toBe('in_progress');
 
-    await waitUntil('the winner to roll back', async () => (await sbxRow(id)).state === 'stopped');
-    await waitUntil('the single booking to be released', async () => {
-      const alloc = await hostAlloc(tgt);
-      return alloc.cpu === before.cpu && alloc.ram === before.ram && alloc.disk === before.disk;
-    });
+    const winner = a.status === 503 ? a : b;
+    expect(await winner.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
     expect(await hostAlloc(tgt)).toMatchObject(before);
     expect((await sbxRow(id)).host_id).toBe(src);
   });

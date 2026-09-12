@@ -24,20 +24,24 @@ a 429 or a failed create is surfaced to the caller, never silently retried.
 from __future__ import annotations
 
 import base64
+import codecs
 import json as _json
 import os
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Union, cast
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast
 
 import httpx
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
+    # managed processes
+    "Process", "ProcessLogs", "ProcessEvent",
     # errors
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
-    "PlatinumTimeoutError", "PlatinumConnectionError",
+    "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
     "ALL_TRAFFIC",
     "serialize_network",
 ]
@@ -47,6 +51,56 @@ _DEFAULT_TIMEOUT = 60.0
 _SHARE_TIMEOUT = 5 * 60.0
 
 _Bytes = Union[bytes, bytearray, str]
+
+
+def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
+                                  content_length: Optional[int]) -> dict[str, str]:
+    """Return explicit admission headers without ever consuming a stream.
+
+    The Shared Volume API must know the byte count before it begins reading so
+    it can atomically reserve direct-upload quota. httpx uses chunked transfer
+    encoding for iterators, so callers must supply the length for those bodies.
+    """
+    inferred: Optional[int]
+    if isinstance(content, str):
+        inferred = len(content.encode("utf-8"))
+    elif isinstance(content, (bytes, bytearray, memoryview)):
+        inferred = memoryview(content).nbytes
+    else:
+        inferred = None
+    length = content_length if content_length is not None else inferred
+    if length is None:
+        raise ValueError(
+            "Shared Volume streamed uploads require content_length; the server "
+            "admits writes before it starts reading the iterator."
+        )
+    if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+        raise ValueError("Shared Volume content_length must be a non-negative integer")
+    if inferred is not None and content_length is not None and content_length != inferred:
+        raise ValueError(
+            f"Shared Volume content_length ({content_length}) does not match "
+            f"the {inferred}-byte body"
+        )
+    headers = {"content-length": str(length)}
+    if content_type:
+        headers["content-type"] = content_type
+    return headers
+
+
+def _volume_idempotency_headers(idempotency_key: Optional[str] = None) -> dict[str, str]:
+    """Return a caller-owned lifecycle key, never a process-local fallback.
+
+    JuiceFS/Git routes reject an absent header, which makes the caller retain
+    the only safe retry identity across process restarts and lost responses.
+    Local/object-FUSE callers may omit it and preserve their existing API
+    behavior without an invented key.
+    """
+    if idempotency_key is None:
+        return {}
+    key = idempotency_key.strip()
+    if not key:
+        raise ValueError("idempotency_key must not be empty")
+    return {"idempotency-key": key}
 
 
 class PlatinumError(Exception):
@@ -108,6 +162,20 @@ class PlatinumTimeoutError(PlatinumError):
 
     def __init__(self, body: Any, message: str, code: str = "client_timeout"):
         super().__init__(0, body, message, code)
+
+
+class JuicefsManualRecoveryRequiredError(PlatinumError):
+    """A JuiceFS host could not prove a post-side-effect outcome.
+
+    ``operation`` is the safe public receipt. The durable control-plane fence
+    remains active; callers must not submit a fresh mutation to recover it.
+    """
+
+    def __init__(self, operation: dict[str, Any]):
+        super().__init__(0, operation,
+                         "JuiceFS operation requires manual recovery; its lifecycle fence remains active",
+                         "juicefs_manual_recovery_required")
+        self.operation = operation
 
 
 class PlatinumConnectionError(PlatinumError):
@@ -193,6 +261,7 @@ class Platinum:
                                   transport=transport)
         self.sandboxes = _Sandboxes(self)
         self.templates = _Templates(self)
+        self.workers = _Workers(self)
         self.regions = _Regions(self)
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
@@ -212,7 +281,10 @@ class Platinum:
     def request(self, method: str, path: str, *,
                 json: Optional[dict[str, Any]] = None,
                 query: Optional[Dict[str, Any]] = None,
-                content: Optional[_Bytes] = None,
+                content: Optional[Any] = None,
+                files: Optional[Dict[str, Any]] = None,
+                data: Optional[Dict[str, Any]] = None,
+                headers: Optional[Dict[str, str]] = None,
                 raw: bool = False,
                 timeout: Optional[float] = None) -> Any:
         """Issue a raw request. Returns parsed JSON, or raw ``bytes`` when
@@ -225,6 +297,12 @@ class Platinum:
             kwargs["json"] = json
         if content is not None:
             kwargs["content"] = content
+        if files is not None:
+            kwargs["files"] = files
+        if data is not None:
+            kwargs["data"] = data
+        if headers is not None:
+            kwargs["headers"] = headers
         if query:
             params = {k: v for k, v in query.items() if v is not None and v != ""}
             if params:
@@ -271,6 +349,8 @@ class _Sandboxes:
                image: Optional[Union["Template", dict[str, Any]]] = None,
                type: Optional[str] = None,
                region: Optional[str] = None,
+               runtime: Optional[str] = None,
+               worker: Optional[str] = None,
                name: Optional[str] = None,
                cpu: Optional[int] = None,
                ram_mb: Optional[int] = None,
@@ -279,6 +359,7 @@ class _Sandboxes:
                env: Optional[dict[str, Any]] = None,
                env_vars: Optional[dict[str, Any]] = None,
                volume_ids: Optional[List[str]] = None,
+               volumes: Optional[List[dict[str, Any]]] = None,
                ssh_keys: Optional[List[str]] = None,
                language: Optional[str] = None,
                parent_id: Optional[str] = None,
@@ -329,9 +410,9 @@ class _Sandboxes:
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("name", name), ("cpu", cpu),
+            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
-            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids),
+            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
@@ -371,7 +452,7 @@ class _Sandboxes:
                        host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{sandbox_id}"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
 
     def connect(self, sandbox_id: str) -> "Sandbox":
         """Fetch an existing sandbox by id and return a hydrated handle
@@ -381,7 +462,8 @@ class _Sandboxes:
                        host_id=s.get("hostId"))
 
     def list(self, *, limit: int = 50, offset: int = 0,
-             state: Optional[str] = None, parent_id: Optional[str] = None,
+             state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
+             parent_id: Optional[str] = None,
              roots_only: bool = False) -> dict[str, Any]:
         """List sandboxes (paginated). Returns ``{rows, total, has_more}``.
 
@@ -391,7 +473,7 @@ class _Sandboxes:
         """
         return cast("dict[str, Any]", self._c.request("GET", "/v1/sandboxes",
                                query={"paginated": "true", "limit": limit,
-                                      "offset": offset, "state": state,
+                                      "offset": offset, "state": state, "runtime": runtime, "worker": worker,
                                       "parent_id": "none" if roots_only else parent_id}))
 
     # Annotated with typing.List, not the builtin: `list` is shadowed by the
@@ -404,7 +486,7 @@ class _Sandboxes:
         returning an empty list.
         """
         return cast("List[dict[str, Any]]",
-                    self._c.request("GET", f"/v1/sandboxes/{sandbox_id}/children"))
+                    self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}/children"))
 
     def iter(self, *, state: Optional[str] = None, page_size: int = 100) -> Iterator[dict[str, Any]]:
         """Iterate ALL sandboxes (auto-pagination over list()):
@@ -423,13 +505,13 @@ class _Sandboxes:
             offset += len(rows)
 
     def delete(self, sandbox_id: str) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{sandbox_id}")
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}")
 
     def rename(self, sandbox_id: str, name: Optional[str]) -> dict[str, Any]:
         """Set or clear a sandbox's display label. Pass ``None``/``""`` to clear.
         Raises PlatinumError(409) if another active sandbox uses the name."""
         return cast("dict[str, Any]", self._c.request(
-            "PATCH", f"/v1/sandboxes/{sandbox_id}", json={"name": name}))
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
 
 
 class _Templates:
@@ -442,12 +524,12 @@ class _Templates:
     def get(self, template_id: str) -> dict[str, Any]:
         """GET /v1/templates/:id — one template incl. state/build fields
         (build internals are stripped unless you own it)."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/templates/{template_id}"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/templates/{_resource_id_segment(template_id, 'template id')}"))
 
     def delete(self, template_id: str) -> None:
         """DELETE /v1/templates/:id — refuses while a build is in flight or a
         live sandbox still uses the template (409)."""
-        self._c.request("DELETE", f"/v1/templates/{template_id}")
+        self._c.request("DELETE", f"/v1/templates/{_resource_id_segment(template_id, 'template id')}")
 
 
 class _Webhooks:
@@ -471,61 +553,331 @@ class _Webhooks:
     def update(self, webhook_id: str, enabled: Optional[bool] = None,
                url: Optional[str] = None, events: Optional[List[str]] = None) -> dict[str, Any]:
         """PATCH /v1/webhooks/:id — pause/resume (enabled), change url or events."""
-        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/webhooks/{webhook_id}",
+        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}",
                                json=_compact({"enabled": enabled, "url": url, "events": events})))
 
     def delete(self, webhook_id: str) -> None:
-        self._c.request("DELETE", f"/v1/webhooks/{webhook_id}")
+        self._c.request("DELETE", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}")
 
     def test(self, webhook_id: str) -> dict[str, Any]:
         """POST /v1/webhooks/:id/test — synthetic ping through the real
         delivery path. Poll deliveries() for the result."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/webhooks/{webhook_id}/test", json={}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/test", json={}))
 
     def deliveries(self, webhook_id: str, status: Optional[str] = None,
                    limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/webhooks/{webhook_id}/deliveries",
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries",
                                query={"status": status, "limit": limit, "offset": offset}))
 
     def retry_delivery(self, webhook_id: str, delivery_id: str) -> dict[str, Any]:
         """POST — retry a failed/dead-lettered delivery now, fresh attempt budget."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/webhooks/{webhook_id}/deliveries/{delivery_id}/retry", json={}))
+            "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
 
 class _Volumes:
-    """Persistent volumes (feature-gated server-side — routes 404 when the
-    deployment has volumes disabled). Host-local, single-attach."""
+    """Named Local and Shared Volumes.
+
+    Local Volumes are host-pinned virtio-blk disks. Shared Volumes are
+    object-storage-backed, may attach to multiple sandboxes, and are not
+    database/POSIX-transaction storage. Shared operations need the server's
+    per-org rollout flag in addition to the main volumes flag.
+    """
+
+    def __init__(self, client: "Platinum"):
+        self._c = client
+        self.git = _GitWorkspaces(client)
+
+    def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
+               size_gb: Optional[int] = None, inode_quota: Optional[int] = None,
+               mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
+               host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Create a named Local or Shared Volume.
+
+        ``mount_path``/host selection apply to Local Volumes. Attach Shared
+        Volumes with :meth:`attach` or pass explicit ``volumes`` descriptors
+        to ``sandboxes.create``.
+        """
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
+                               json=_compact({"name": name, "type": type, "driver": driver, "size_gb": size_gb,
+                                              "inode_quota": inode_quota, "mount_path": mount_path,
+                                              "sandbox_id": sandbox_id, "host_id": host_id}),
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
+                               query={"include_deleted": "true" if include_deleted else None,
+                                      "include_deleting": "true" if include_deleting else None}))
+
+    def get(self, volume_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}"))
+
+    def get_by_name(self, name: str) -> dict[str, Any]:
+        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
+
+    def rename(self, volume_id: str, name: str) -> dict[str, Any]:
+        """Rename without moving the backing disk or Shared Volume objects."""
+        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}", json={"name": name}))
+
+    def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Resize a cap. JuiceFS returns a durable asynchronous operation."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/resize", json={"size_gb": size_gib},
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}",
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def attachments(self, volume_id: str) -> List[dict[str, Any]]:
+        """List all attachments (Shared Volumes can have many)."""
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attachments"))
+
+    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
+               subpath: Optional[str] = None, mode: Optional[str] = None,
+               *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Hot-attach with mount path/subpath/mode. JuiceFS returns an operation."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attach",
+                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
+                                              "subpath": subpath, "mode": mode}),
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
+               mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Detach. Shared Volume calls select an attachment with sandbox + path."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/detach",
+                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def create_snapshot(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Create an explicit volume snapshot.
+
+        Shared snapshots require no active read/write attachments. Local
+        snapshots use an offline verified capture and require detachment.
+        """
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots", json={},
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots"))
+
+    def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
+                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Restore a snapshot. JuiceFS always forks a new target volume."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
+                               json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
+
+    def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}",
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Queue a read-only JuiceFS logical-byte/inode reconciliation."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
+                               headers=_volume_idempotency_headers(idempotency_key)))
+
+    def get_operation(self, operation_id: str, *, wait_ms: int = 0,
+                      timeout: Optional[float] = None) -> dict[str, Any]:
+        """Read one durable JuiceFS operation; server-side wait is capped at 5 s."""
+        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
+            raise ValueError("wait_ms must be an integer from 0 through 5000")
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')}",
+            query={"wait_ms": wait_ms}, timeout=timeout))
+
+    def wait_operation(self, operation_id: str, *, timeout: float = 60.0) -> dict[str, Any]:
+        """Poll until a JuiceFS operation is terminal without resubmitting it."""
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0 or timeout > 3600:
+            raise ValueError("timeout must be a number from 0 through 3600 seconds")
+        deadline = time.monotonic() + float(timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PlatinumTimeoutError(None, f"GET /v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')} did not reach a terminal state within {timeout}s")
+            operation = self.get_operation(
+                operation_id, wait_ms=min(5_000, max(0, int(remaining * 1000))),
+                # Never let the normal SDK request timeout extend a caller's
+                # bounded operation wait. Polling does not re-submit a write.
+                timeout=max(0.001, remaining),
+            )
+            if operation.get("state") == "uncertain" and operation.get("manual_required") is True:
+                raise JuicefsManualRecoveryRequiredError(operation)
+            if operation.get("state") in {"succeeded", "failed", "cancelled"}:
+                return operation
+            delay = min(max(float(operation.get("poll_after_ms") or 500) / 1000.0, 0.025), deadline - time.monotonic())
+            if delay > 0:
+                time.sleep(delay)
+
+    def upload(self, volume_id: str, path: str, content: Any, *,
+               content_type: Optional[str] = None, content_length: Optional[int] = None,
+               timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        """Upload bytes or a sync byte iterator without buffering it in this SDK.
+
+        Byte payloads infer their length. Pass ``content_length`` for an
+        iterator or file-like stream; it is sent before the stream is consumed
+        so the control plane can admit the write safely.
+        """
+        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
+                               query={"path": path}, content=content,
+                               headers=_shared_volume_upload_headers(content, content_type, content_length),
+                               timeout=timeout))
+
+    def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
+        """Download a file into memory. Use ``download_stream`` for large files."""
+        return cast(bytes, self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
+                                           query={"path": path}, raw=True, timeout=timeout))
+
+    def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
+                        timeout: float = _SHARE_TIMEOUT) -> Iterator[bytes]:
+        """Yield a Shared Volume file without buffering it in control-plane or SDK memory."""
+        def iterator() -> Iterator[bytes]:
+            try:
+                with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
+                                          params={"path": path}, timeout=timeout) as response:
+                    if response.status_code >= 400:
+                        try: body: Any = response.json()
+                        except Exception: body = response.text
+                        raise _error_from_response("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download", response.status_code, body)
+                    yield from response.iter_bytes(chunk_size=chunk_size)
+            except PlatinumError:
+                raise
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(None, "Shared Volume download timed out client-side") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
+        return iterator()
+
+    def stat(self, volume_id: str, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/stat", query={"path": path}))
+
+    def list_files(self, volume_id: str, *, path: Optional[str] = None,
+                   cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
+                               query={"path": path, "cursor": cursor, "limit": limit}))
+
+    def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/mkdir", json={"path": path}))
+
+    def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
+                               json={"path": path, "recursive": recursive}))
+
+    def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/copy",
+                               json={"source_path": source_path, "destination_path": destination_path}))
+
+    def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
+        """Move is object-store copy+delete and is not atomic across paths."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/move",
+                               json={"source_path": source_path, "destination_path": destination_path}))
+
+    def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
+                content_type: Optional[str] = None) -> dict[str, Any]:
+        """Return a short-lived path-bound Shared Volume download URL.
+
+        Upload presigns are intentionally refused by the current rollout policy because
+        they bypass snapshot write barriers and direct upload quota admission.
+        """
+        if operation != "download":
+            raise ValueError('Shared Volume upload presigns are disabled; use upload()')
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/presign",
+                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
+                                              "content_type": content_type})))
+
+
+class _GitWorkspaces:
+    """Development-gated public Git workspace contract over JuiceFS.
+
+    No method exposes a host path, bare repository, remote URL, gitdir, or
+    credential. Guests write plain project files; checkpoints, restores, and
+    merges are durable host-side operations. Project usage reconciliation is a
+    separate observe-only operation over the hidden canonical bare repository.
+    """
 
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, size_gb: Optional[int] = None, mount_path: Optional[str] = None,
-               sandbox_id: Optional[str] = None, host_id: Optional[str] = None) -> dict[str, Any]:
-        """POST /v1/volumes — allocate. Pass ``sandbox_id`` to pin to that
-        sandbox's host AND auto-attach when it's running."""
-        return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
-                               json=_compact({"size_gb": size_gb, "mount_path": mount_path,
-                                              "sandbox_id": sandbox_id, "host_id": host_id})))
+    def list_projects(self) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/git-projects"))
 
-    def list(self, include_deleted: bool = False) -> list[dict[str, Any]]:
-        return cast("list[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
-                               query={"include_deleted": "true" if include_deleted else None}))
+    def project_workspaces(self, project_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/workspaces"))
 
-    def get(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}"))
+    def project_merges(self, project_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merges"))
 
-    def delete(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
+    def reconcile_project_usage(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/usage/reconcile", json={},
+            headers=_volume_idempotency_headers(idempotency_key)))
 
-    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None) -> dict[str, Any]:
-        """POST /v1/volumes/:id/attach — hot-attach to a RUNNING sandbox on
-        the same host (virtio-blk + guest mount, ~1s)."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
-                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
+    def delete_project(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Durably purge a project after every workspace has been deleted.
 
-    def detach(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach", json={}))
+        Host receipt proof—not this request—releases the hidden bare Git
+        repository quota. Reuse the supplied key if the HTTP response is lost.
+        """
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}", json={},
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def create_workspace(self, volume_id: str, project_id: str, sandbox_id: str, *,
+                         branch: Optional[str] = None, base_commit: Optional[str] = None,
+                         mount_path: Optional[str] = None,
+                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/git/workspaces",
+            json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
+                           "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def get_workspace(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}"))
+
+    def status(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/status"))
+
+    def diff(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/diff"))
+
+    def log(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/log"))
+
+    def branches(self, workspace_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/branches"))
+
+    def list_checkpoints(self, workspace_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints"))
+
+    def checkpoint(self, workspace_id: str, *, expected_head: Optional[str] = None,
+                   message: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints",
+            json=_compact({"expected_head": expected_head, "message": message}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def restore(self, workspace_id: str, checkpoint_id: str, *, expected_head: Optional[str] = None,
+                idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/restore",
+            json=_compact({"checkpoint_id": checkpoint_id, "expected_head": expected_head}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def delete_workspace(self, workspace_id: str, *, retention_days: Optional[int] = None,
+                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}",
+            json=_compact({"retention_days": retention_days}),
+            headers=_volume_idempotency_headers(idempotency_key)))
+
+    def merge(self, project_id: str, source_branch: str, target_branch: str, *,
+              expected_target: Optional[str] = None, message: Optional[str] = None,
+              idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merge",
+            json=_compact({"source_branch": source_branch, "target_branch": target_branch,
+                           "expected_target": expected_target, "message": message}),
+            headers=_volume_idempotency_headers(idempotency_key)))
 
 
 # ───────────────────────── org secrets ─────────────────────────
@@ -563,12 +915,35 @@ def _check_allow(allow: List[str]) -> List[str]:
     return list(allow)
 
 
+def _resource_id_segment(value: str, label: str = "resource id") -> str:
+    """Validate an opaque API id before placing it in one URL segment."""
+    resource_id = str(value or "")
+    if not 1 <= len(resource_id) <= 128 or re.fullmatch(r"[A-Za-z0-9_-]+", resource_id) is None:
+        raise ValidationError(
+            0, {"field": label},
+            f"{label} must be 1-128 characters using only letters, numbers, underscore, or hyphen",
+            "invalid_resource_id")
+    return resource_id
+
+
+def _port_segment(value: Any) -> str:
+    """Validate a numeric TCP port before using it as a URL path segment."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        raise ValidationError(0, {"field": "port"},
+                              "port must be an integer from 1 through 65535", "invalid_port")
+    return str(value)
+
+
 def _secret_path(secret_id: str) -> str:
     """Encode an id into one path segment. A malformed id then 404s instead of
     reaching a different route — and the scope gate refuses ``%`` outright, so
     a smuggled path can never be graded as a weaker scope than it deserves."""
     from urllib.parse import quote
-    return quote(str(secret_id or ""), safe="")
+    value = str(secret_id or "")
+    if value in (".", ".."):
+        raise ValidationError(0, {"field": "secret id"},
+                              "secret id cannot be a dot path segment", "invalid_resource_id")
+    return quote(value, safe="")
 
 
 def _serialize_secret_attach(entry: Any) -> Any:
@@ -906,6 +1281,9 @@ class Sandbox:
         self.exposed: list[dict[str, Any]] = exposed or []
         self.files = _SandboxFiles(self)
         self.secrets = _SandboxSecrets(self)
+        # Managed processes — the only way to run something that outlives the
+        # call that started it. `exec` SIGKILLs its process group on return.
+        self.process = _SandboxProcesses(self)
         # virtio-fs share DISABLED 2026-07-15 — `sbx.share` removed from the SDK
         # surface: nothing uses /mnt/pt-share (clients use exec + the files API),
         # it caused repeated boot/resume incidents, so the platform no longer
@@ -943,7 +1321,7 @@ class Sandbox:
             if st == target:
                 return last
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, f"sandbox {self.id} terminal: {st}", "terminal_state")
+                raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
             if time.time() + interval >= deadline:
                 break
             time.sleep(interval)
@@ -953,13 +1331,13 @@ class Sandbox:
         self._c.sandboxes.delete(self.id)
 
     def pause(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self.id}/pause", json={})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={})
 
     def resume(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self.id}/resume", json={})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
 
-    def fork(self) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/fork", json={}))
+    def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json=_compact({"volume_policy": volume_policy})))
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
@@ -979,13 +1357,13 @@ class Sandbox:
 
         A slow snapshot returns 202 with state='in_progress' — poll
         list_snapshots() for the row."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshot",
                                json=_compact({"name": name, "scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
                                               "clear_ssh_keys": clear_ssh_keys})))
 
     def archive(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self.id}/archive", json={})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/archive", json={})
 
     def rename(self, name: Optional[str]) -> dict[str, Any]:
         """Set or clear this sandbox's display label. Raises PlatinumError(409)
@@ -995,7 +1373,7 @@ class Sandbox:
         return s
 
     def backup(self) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/backup", json={}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))
 
     def kill(self) -> None:
         """Alias of delete() — the name most sandbox users reach for first."""
@@ -1009,7 +1387,7 @@ class Sandbox:
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/stop", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
 
@@ -1020,7 +1398,7 @@ class Sandbox:
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/start", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/start", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
 
@@ -1029,35 +1407,35 @@ class Sandbox:
         """POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox
         and cold-boot it at the new size. Disk survives; in-memory state does
         not. disk_gb can only grow."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resize",
                                json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    def clone(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
+    def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/clone — boot a NEW sandbox from one of this sandbox's
         snapshots (latest when omitted). The source keeps running."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
-                               json={"snapshot_id": snapshot_id} if snapshot_id else {}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/clone",
+                               json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         """GET /:id/snapshots — snapshots taken of this sandbox (newest first)."""
-        return cast("list[dict[str, Any]]", self._c.request("GET", f"/v1/sandboxes/{self.id}/snapshots"))
+        return cast("list[dict[str, Any]]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshots"))
 
     def delete_snapshot(self, snapshot_id: str) -> dict[str, Any]:
         """DELETE /:id/snapshots/:snapId — free the snapshot row + on-host blob."""
         return cast("dict[str, Any]", self._c.request(
-            "DELETE", f"/v1/sandboxes/{self.id}/snapshots/{snapshot_id}"))
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}"))
 
     def restore(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/restore — roll THIS sandbox back to a snapshot (latest
         when omitted). Returns state='resuming'; wait_running() to block."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/restore",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/restore",
                                json={"snapshot_id": snapshot_id} if snapshot_id else {}))
 
     def restore_from_backup(self) -> dict[str, Any]:
         """POST /:id/restore-from-backup — rebuild this sandbox from its
         off-host backup (409 when no backup exists)."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/restore-from-backup", json={}))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/restore-from-backup", json={}))
 
     # ── exec / run-code ──
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
@@ -1065,7 +1443,7 @@ class Sandbox:
         plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
-        r = self._c.request("POST", f"/v1/sandboxes/{self.id}/exec",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
                             json={"cmd": cmd, "timeout_ms": timeout_ms},
                             timeout=timeout_ms / 1000.0 + 10.0)
         if r.get("error"):
@@ -1083,7 +1461,7 @@ class Sandbox:
         body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
         if lang is not None:
             body["lang"] = lang
-        r = self._c.request("POST", f"/v1/sandboxes/{self.id}/run-code",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
                             json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
@@ -1095,7 +1473,7 @@ class Sandbox:
         """POST /:id/expose — publish a port through the edge proxy. Default is
         a private HMAC-token URL; ``public=True`` skips the token.
         ``ttl_seconds`` bounds how long the signed URL stays valid."""
-        res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
+        res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose",
                                json=_compact({"port": port, "public": public,
                                               "ttl_seconds": ttl_seconds})))
         # keep the local cache (and exposed_url()) in sync with this post-create expose
@@ -1105,13 +1483,13 @@ class Sandbox:
         return res
 
     def unexpose(self, port: int) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{self.id}/expose/{port}")
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose/{_port_segment(port)}")
         self.exposed = [e for e in self.exposed if e.get("port") != port]
 
     def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/expose/revoke — kill ONE leaked preview token without
         tearing down the port (other clients' tokens keep working)."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose/revoke",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose/revoke",
                                json=_compact({"token": token, "reason": reason})))
 
     def set_egress_policy(self, mode: str, cidrs: List[str]) -> dict[str, Any]:
@@ -1120,7 +1498,7 @@ class Sandbox:
         'allow' → listed CIDRs are BLOCKED, everything else allowed (deny-list);
         'deny'  → listed CIDRs are ALLOWED, everything else blocked (allow-list).
         Kill all egress: mode='deny', cidrs=[] (or mode='allow', ['0.0.0.0/0'])."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/egress-policy",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/egress-policy",
                                json={"mode": mode, "cidrs": cidrs}))
 
     def update_network(self, network: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -1139,28 +1517,28 @@ class Sandbox:
             })
         """
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/network", json=serialize_network(network or {})))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
 
     def get_network(self) -> dict[str, Any]:
         """GET /:id/network — the policy currently in force."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/network"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
 
     def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/ssh-keys", json={"keys": keys}))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/ssh-keys", json={"keys": keys}))
 
     # ── observability ──
     def metrics(self) -> dict[str, Any]:
         """GET /:id/metrics — allocated resources + live cpu/mem/disk
         utilisation (live values are None until the first heartbeat sample,
         ~30s after start)."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/metrics"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/metrics"))
 
     def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         """GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours,
         cost) plus live utilisation; ``since_ms`` bounds the window."""
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/usage",
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/usage",
                                query={"since_ms": since_ms}))
 
     def __repr__(self) -> str:
@@ -1175,21 +1553,21 @@ class _SandboxFiles:
         self._id = sbx.id
 
     def read(self, path: str, timeout: Optional[float] = None) -> bytes:
-        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{self._id}/files",
+        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                query={"path": path}, raw=True, timeout=timeout))
 
     def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
-        self._c.request("PUT", f"/v1/sandboxes/{self._id}/files",
+        self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                         query={"path": path}, content=body, timeout=timeout)
 
     def delete(self, path: str, recurse: bool = False) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{self._id}/files",
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                         query={"path": path, "recurse": "true" if recurse else None})
 
     def exists(self, path: str) -> bool:
         """stat() that answers False instead of raising NotFoundError."""
         try:
-            self._c.request("GET", f"/v1/sandboxes/{self._id}/files/stat", query={"path": path})
+            self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/stat", query={"path": path})
             return True
         except PlatinumError as e:
             if e.status == 404:
@@ -1199,21 +1577,21 @@ class _SandboxFiles:
     def find(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
         """GET /:id/files/find — filenames under ``path`` matching a glob
         (whatever ``find -name`` accepts). Returns matched paths."""
-        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/find",
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/find",
                             query={"path": path, "pattern": pattern, "max": max})
         return cast("list[str]", r.get("matches") or [])
 
     def grep(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
         """GET /:id/files/grep — recursive content search. Returns one
         ``file:line:content`` string per match."""
-        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/grep",
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/grep",
                             query={"path": path, "pattern": pattern, "max": max})
         return cast("list[str]", r.get("lines") or [])
 
     def replace(self, path: str, find: str, replace: str, glob: str = "*") -> dict[str, Any]:
         """POST /:id/files/replace — in-place ``sed -E`` find/replace across
         files under ``path`` (``glob`` restricts which files)."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self._id}/files/replace",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/replace",
                                json={"path": path, "find": find, "replace": replace, "glob": glob}))
 
     def watch(self, path: str, interval_ms: Optional[int] = None,
@@ -1230,7 +1608,7 @@ class _SandboxFiles:
         params: Dict[str, Any] = {"path": path, "max_seconds": max_seconds}
         if interval_ms is not None:
             params["interval_ms"] = interval_ms
-        route = f"/v1/sandboxes/{self._id}/files/watch"
+        route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/watch"
         try:
             with self._c._http.stream("GET", self._c.api_url + route, params=params,
                                       timeout=max_seconds + 30.0) as r:
@@ -1266,17 +1644,883 @@ class _SandboxFiles:
 
     def list(self, path: str) -> list[dict[str, Any]]:
         # API returns {ok, entries?}; unwrap to the entries list (or []).
-        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/list", query={"path": path})
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/list", query={"path": path})
         if isinstance(r, dict) and r.get("ok") is False:
             raise PlatinumError(0, r, r.get("error") or f"files.list {path} failed")
         return cast("list[dict[str, Any]]", (r or {}).get("entries") or [])
 
     def stat(self, path: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{self._id}/files/stat", query={"path": path}))
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/stat", query={"path": path}))
 
     def mkdir(self, path: str) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self._id}/files/mkdir", query={"path": path})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files/mkdir", query={"path": path})
+
+
+# ───────────────────────── managed processes ─────────────────────────
+#
+# ``exec`` SIGKILLs its process group the instant the RPC returns, so a dev
+# server started that way is dead before the reply lands, and the usual dodge
+# (``setsid nohup … &``) only trades that for output nobody can read and an exit
+# code nobody can collect. A MANAGED process is owned by the in-VM agent's
+# registry rather than by the socket that started it: start returns in
+# milliseconds, the process keeps running, its output accumulates in a bounded
+# ring buffer, and every read is addressed by ABSOLUTE byte offset — which is
+# what makes a dropped connection recoverable instead of a hole in the log.
+#
+# Wire contract: docs/internal/guest-proc-protocol.md. Everything here is a thin
+# typed wrapper over one REST route; the guest owns the semantics.
+
+
+@dataclass
+class ProcessLogs:
+    """One offset-addressed read of a managed process's output.
+
+    ``stdout``/``stderr`` are ``str`` under the default ``encoding="utf8"`` and
+    ``bytes`` under ``encoding="base64"`` — the SDK decodes the transport base64
+    for you, so binary output (a tarball, a UTF-16 file, a PTY control stream)
+    survives byte-for-byte instead of being mangled into U+FFFD. That mangling
+    is exactly what the legacy ``exec`` path does, and why this option exists.
+
+    The WIRE is base64 either way (see ``_PROC_WIRE_ENCODING``): asking the API
+    for text hands the UTF-8 decode to the control plane, which does it per
+    read over a window it cut at 64 KiB — and a character straddling that cut
+    comes back as two U+FFFD that no client can undo. Decoding here means the
+    SDK is never the layer that mangled it, and ``encoding="base64"`` plus the
+    returned offsets lets a caller stitch a cut character back together.
+
+    ``stdout_offset``/``stderr_offset`` are the absolute byte counts to hand
+    back on the next call to continue at precisely the next byte.
+
+    ``*_dropped`` IS A HOLE, not a statistic: non-zero means the guest's ring
+    buffer evicted that many bytes before this read reached them, so the data
+    below starts at ``offset + dropped``. Surface it rather than concatenating
+    across the gap — a log that silently omits a window never existed.
+    """
+
+    stdout: Union[str, bytes]
+    stderr: Union[str, bytes]
+    stdout_offset: int
+    stderr_offset: int
+    stdout_dropped: int
+    stderr_dropped: int
+    running: bool
+    # True only after the process exited and both output pumps reached EOF.
+    drained: Optional[bool] = None
+    exit_code: Optional[int] = None
+    # WHICH signal killed the process — the wire's ``signal``, renamed here
+    # because ``Process.signal()`` is the method that SENDS one and this is the
+    # one that came back. None unless the process was signal-terminated: see
+    # _exit_signal for why absent and 0 are the same answer, and why
+    # ``exit_signal is not None`` is the only way to tell a SIGTERM apart from a
+    # program that deliberately called ``exit(143)``.
+    exit_signal: Optional[int] = None
+    encoding: str = "utf8"
+    # The PROCESS hit its own deadline and was killed. Distinct from a wait that
+    # timed out (``Process.wait``), which says nothing about the process.
+    timed_out: Optional[bool] = None
+
+
+@dataclass
+class ProcessEvent:
+    """One frame from :meth:`Process.stream`.
+
+    ``type`` is ``stdout`` | ``stderr`` | ``exit`` | ``reconnect``. For the two
+    output types, ``data`` carries the chunk (``str``, or ``bytes`` when the
+    stream was opened with ``encoding="base64"``), ``offset`` is the absolute
+    offset of the byte AFTER it — hand it to ``logs(stdout_offset=…)`` to resume
+    with no gap and no duplicate — and ``dropped`` is non-zero when the ring
+    buffer evicted bytes before this chunk, i.e. the chunk does NOT continue the
+    previous one.
+
+    ``exit`` is the ONLY terminal event: the process finished and its buffers
+    were drained, and the iterator returns after it.
+
+    ``reconnect`` is the SDK announcing that it lost the connection (or that the
+    server hit its per-connection duration cap, ``reason="max_duration"``) and
+    is resuming from ``stdout_offset``/``stderr_offset``. No byte is lost or
+    repeated across it — the resume asks for exactly the next byte — and it is
+    surfaced rather than silent because an invisible reconnect makes a hole in a
+    log indistinguishable from a quiet process. ``attempt`` is 0 for a
+    continuation that cost no retry budget (the duration cap) and 1, 2, 3… for
+    consecutive genuine failures.
+
+    On an ``exit`` frame, ``exit_signal`` is the signal that killed the process
+    and is set ONLY for a signal death. It is what lets a tail report "SIGTERM"
+    instead of "143" — and, more to the point, tell that death apart from a
+    program that deliberately called ``exit(143)``, which reports the identical
+    ``exit_code``. (The API's ``exit`` frame does not carry it yet, so a stream
+    that ends is still one ``refresh()`` away from knowing how — the field is
+    read here so that stops being true without an SDK release.)
+
+    The server's own ``end`` frame never reaches the caller: it means "this
+    CONNECTION is over", not "this process is over", and treating it as terminal
+    is what used to stop a tail dead every 30 minutes.
+    """
+
+    type: str
+    data: Union[str, bytes] = ""
+    encoding: str = "utf8"
+    offset: int = 0
+    dropped: int = 0
+    exit_code: Optional[int] = None
+    #: ``exit`` only: WHICH signal ended it, None when nothing did — see
+    #: _exit_signal for why absent and 0 are one answer.
+    exit_signal: Optional[int] = None
+    timed_out: Optional[bool] = None
+    reason: Optional[str] = None
+    stdout_offset: Optional[int] = None
+    stderr_offset: Optional[int] = None
+    #: ``reconnect`` only: consecutive failed resumes so far (0 = a continuation).
+    attempt: int = 0
+
+
+def _proc_start_body(cmd: Union[str, List[str]], cwd: Optional[str],
+                     env: Optional[Dict[str, str]], pty: Optional[bool],
+                     cols: Optional[int], rows: Optional[int],
+                     timeout_ms: Optional[int]) -> Dict[str, Any]:
+    """Body for POST /processes, with every unset option ABSENT.
+
+    _compact rather than a dict literal on purpose: the API validates these with
+    schemas that reject an explicit null, and this SDK has shipped that bug
+    before (a None serialized into the body 400'd the whole call). An omitted
+    key also leaves the guest's own documented default in charge — cwd ``/``,
+    group-signalling on, no timeout — instead of the SDK quietly re-declaring
+    it here and drifting from the guest on the next protocol revision.
+    """
+    return _compact({"cmd": cmd, "cwd": cwd, "env": env, "pty": pty,
+                     "cols": cols, "rows": rows, "timeout_ms": timeout_ms})
+
+
+def _proc_stdin_body(data: _Bytes, close: bool) -> Dict[str, Any]:
+    """Body for POST /processes/:handle/stdin.
+
+    ``str`` goes as text and ``bytes`` as base64, because stdin is text 99% of
+    the time and base64ing ``"yes\\n"`` is a papercut — while the other 1% (a
+    tarball piped in, a ^C in a PTY) is not valid UTF-8 and would be corrupted
+    by the text path. The caller's Python type picks the right one, so neither
+    case needs a flag.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        return {"data": base64.b64encode(bytes(data)).decode(), "encoding": "base64",
+                "close": close}
+    return {"data": data, "encoding": "utf8", "close": close}
+
+
+def _decode_proc_payload(data: Any, encoding: str) -> Union[str, bytes]:
+    """base64 → exact bytes; anything else stays the string the API sent."""
+    if not isinstance(data, str):
+        return ""
+    if encoding == "base64":
+        return base64.b64decode(data)
+    return data
+
+
+# What ``logs()`` and ``stream()`` ask the API for, ALWAYS — regardless of what
+# the caller asked to be handed back.
+#
+# The alternative (``encoding=utf8``) makes the control plane run
+# ``Buffer.toString('utf8')`` over whatever it happens to hold at that instant:
+# one 100ms stream poll, or one 64 KiB ``/logs`` window. A multi-byte character
+# whose bytes straddle that boundary is decoded in halves and arrives as TWO
+# U+FFFD — the bytes are gone by the time the JSON is written, so no amount of
+# care on this side can put the character back. Every non-ASCII log (a Chinese
+# build log, an emoji in a test runner's output, a box-drawing progress bar)
+# hits it eventually, and it looks like a random corruption rather than a
+# boundary bug.
+#
+# Base64 moves the decode to this side of the wire, where the bytes are exact
+# and an incremental decoder can HOLD a split character's leading bytes until
+# the chunk that completes it arrives. The user-facing default is still ``str``;
+# only the transport changed.
+_PROC_WIRE_ENCODING = "base64"
+
+
+def _proc_text(data: Union[str, bytes]) -> str:
+    """Whole-payload UTF-8 decode for a one-shot read (``logs()``).
+
+    ``errors="replace"`` because process output is arbitrary: a genuinely
+    invalid byte has no character to become. A character cut by the read's own
+    ``limit`` lands on the same path — there is no "next chunk" in a one-shot
+    read to complete it — which is why ``logs(encoding="base64")`` exists and
+    why ``stream()`` uses the incremental decoder below instead.
+    """
+    return data if isinstance(data, str) else data.decode("utf-8", "replace")
+
+
+def _proc_bytes(data: Union[str, bytes]) -> bytes:
+    """The other direction: a control plane that answered in text (old, or a
+    proxy that rewrote the query) still owes a ``bytes`` caller bytes."""
+    return data.encode("utf-8", "surrogatepass") if isinstance(data, str) else data
+
+
+class _ProcChunkDecoder:
+    """Turns ``stream()``'s wire chunks into what the CALLER asked for.
+
+    One incremental decoder per stream, carried ACROSS reconnects on purpose: a
+    resume asks for exactly the next byte, so a character split over the seam of
+    a dropped connection or the server's 30-minute cap still reassembles. The
+    decoders are reset only where bytes are genuinely GONE (``dropped``),
+    because feeding a decoder the far side of a hole corrupts the first
+    character after it — the held bytes there belong to a character whose tail
+    the ring buffer evicted, and they are dropped with it.
+
+    In ``bytes`` mode (``encoding="base64"``) nothing is held: the caller wanted
+    the exact bytes and gets each chunk as it lands.
+    """
+
+    def __init__(self, text: bool = True):
+        self._text = text
+        self._dec: Dict[str, Any] = {}
+
+    def _decoder(self, stream: str) -> Any:
+        dec = self._dec.get(stream)
+        if dec is None:
+            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            self._dec[stream] = dec
+        return dec
+
+    def chunk(self, stream: str, data: Union[str, bytes], dropped: int) -> Union[str, bytes]:
+        if not self._text:
+            return _proc_bytes(data)
+        if dropped:
+            self._dec.pop(stream, None)
+        # A frame that came back as text (an old control plane, a proxy that
+        # dropped our encoding= query) is already decoded — and already mangled
+        # if it was cut. Passing it through is the best that is left; feeding a
+        # str to the byte decoder would be a TypeError on a path that only ever
+        # runs against something unusual.
+        if isinstance(data, str):
+            return data
+        return cast(str, self._decoder(stream).decode(data))
+
+
+def _exit_signal(raw: Any) -> Optional[int]:
+    """The wire's ``signal`` — which signal ended the process — or None.
+
+    Renamed to ``exit_signal`` everywhere it lands, because ``Process.signal()``
+    is the method that SENDS a signal and an attribute of that name would shadow
+    it on every handle. This one is an outcome, never a request.
+
+    A MISSING field and a literal 0 both become None. The guest omits ``signal``
+    unless the process was signal-terminated, and 0 is not a signal a process can
+    be killed by, so absent and 0 are the same answer — folding them into one
+    value is what makes ``exit_signal is not None`` an honest "was it killed?".
+
+    It exists so a caller need not reverse the 128+N arithmetic in ``exit_code``
+    — but the reason it has to exist is that the arithmetic is AMBIGUOUS: a
+    process killed by SIGTERM and one that called ``exit(143)`` both report
+    ``exit_code == 143``, and only this field separates them.
+    """
+    # bool first: True is an int in Python, and a proxy that coerced the field
+    # would otherwise be read as "killed by signal 1" (SIGHUP).
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw or None
+
+
+def _to_process_logs(raw: Any, text: bool = True) -> ProcessLogs:
+    r = raw if isinstance(raw, dict) else {}
+    # Trust the reply's own `encoding` rather than what we asked for: it is what
+    # the payload was actually encoded with, and an old/proxied control plane
+    # that answered in text must not have its bytes run through b64decode.
+    wire = "base64" if r.get("encoding") == "base64" else "utf8"
+    # …and `encoding` on the dataclass describes what the CALLER is holding,
+    # which is now a different question from what came over the wire.
+    encoding = "utf8" if text else "base64"
+    out = _decode_proc_payload(r.get("stdout"), wire)
+    err = _decode_proc_payload(r.get("stderr"), wire)
+    return ProcessLogs(
+        stdout=_proc_text(out) if text else _proc_bytes(out),
+        stderr=_proc_text(err) if text else _proc_bytes(err),
+        stdout_offset=int(r.get("stdout_offset") or 0),
+        stderr_offset=int(r.get("stderr_offset") or 0),
+        stdout_dropped=int(r.get("stdout_dropped") or 0),
+        stderr_dropped=int(r.get("stderr_dropped") or 0),
+        running=r.get("running") is True,
+        drained=r.get("drained") if isinstance(r.get("drained"), bool) else None,
+        # exit_code is meaningless while the process runs (the guest sends 0),
+        # so it is None there rather than a zero a caller would read as success.
+        exit_code=None if r.get("running") is True else int(r.get("exit_code") or 0),
+        exit_signal=None if r.get("running") is True else _exit_signal(r.get("signal")),
+        encoding=encoding,
+        timed_out=r.get("timed_out") if isinstance(r.get("timed_out"), bool) else None,
+    )
+
+
+class _SSEFrames:
+    """Line-at-a-time SSE reassembler, shared by the sync and async streams.
+
+    Kept as a fed object rather than a generator because the two clients read
+    their lines through different call shapes (``iter_lines`` vs
+    ``aiter_lines``) and duplicating the framing is how the two halves start
+    disagreeing about, say, whether a keepalive comment is an event.
+    """
+
+    def __init__(self) -> None:
+        self.event = "message"
+        self.data: List[str] = []
+
+    def feed(self, line: str) -> Optional[Tuple[str, str]]:
+        """Returns a complete ``(event, data)`` frame, or None for a line that
+        did not finish one. ``: keepalive`` comments dissolve into None: they
+        exist to keep proxies from reaping an idle connection, and a caller must
+        never have to filter them out of its own loop."""
+        if line == "":
+            frame = (self.event, "\n".join(self.data))
+            self.event, self.data = "message", []
+            return frame if frame[0] != "message" or frame[1] else None
+        if line.startswith("event:"):
+            self.event = line[6:].strip()
+        elif line.startswith("data:"):
+            self.data.append(line[5:].strip())
+        return None
+
+
+def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
+    """Turn one SSE frame into a ProcessEvent, or None for a frame with nothing
+    for the caller in it (a keepalive, a malformed payload).
+
+    ``error`` is deliberately NOT mapped here: the stream loops treat it as a
+    broken connection and reconnect from the last offset, which is the whole
+    point of an offset-addressed protocol — the control plane emits it when it
+    loses contact with the guest, and a guest that comes back mid-build should
+    not cost the caller the rest of the log."""
+    if event not in ("stdout", "stderr", "exit", "end"):
+        return None
+    try:
+        payload = _json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if event in ("stdout", "stderr"):
+        # Same rule as _to_process_logs: the frame states its own encoding.
+        encoding = "base64" if payload.get("encoding") == "base64" else "utf8"
+        return ProcessEvent(
+            type=event, data=_decode_proc_payload(payload.get("data"), encoding),
+            encoding=encoding, offset=int(payload.get("offset") or 0),
+            dropped=int(payload.get("dropped") or 0))
+    return ProcessEvent(
+        type=event,
+        exit_code=payload.get("exit_code") if isinstance(payload.get("exit_code"), int) else None,
+        exit_signal=_exit_signal(payload.get("signal")),
+        timed_out=payload.get("timed_out") if isinstance(payload.get("timed_out"), bool) else None,
+        reason=payload.get("reason") if isinstance(payload.get("reason"), str) else None,
+        stdout_offset=payload.get("stdout_offset") if isinstance(payload.get("stdout_offset"), int) else None,
+        stderr_offset=payload.get("stderr_offset") if isinstance(payload.get("stderr_offset"), int) else None,
+    )
+
+
+def _sse_error_frame(event: str, data: str) -> Optional[str]:
+    """The control plane's ``error`` frame, as a message — None for every other
+    frame. Split out from _to_process_event because the two stream loops need to
+    act on it (reconnect) rather than hand it to the caller."""
+    if event != "error":
+        return None
+    try:
+        payload = _json.loads(data)
+    except ValueError:
+        return data or "the process stream failed"
+    if isinstance(payload, dict) and isinstance(payload.get("error"), str):
+        return cast(str, payload["error"])
+    return data or "the process stream failed"
+
+
+def _apply_proc_record(proc: Any, raw: Any) -> None:
+    """Copy one ManagedProc record onto a Process handle.
+
+    Shared by the sync and async handles so the two can never disagree about
+    what a record means — in particular about ``exit_code``, which the guest
+    always sends and which is MEANINGLESS while ``running`` is true. Handing
+    back the guest's placeholder 0 there would read as "finished, success" to
+    every caller that checks the code without checking ``running`` first, so it
+    is None until the process has actually exited.
+    """
+    r = raw if isinstance(raw, dict) else {}
+    if isinstance(r.get("handle"), str):
+        proc.handle = r["handle"]
+    if isinstance(r.get("pid"), int):
+        proc.pid = r["pid"]
+    if isinstance(r.get("cmd"), list):
+        proc.cmd = _str_list(r["cmd"])
+    if isinstance(r.get("pty"), bool):
+        proc.pty = r["pty"]
+    if isinstance(r.get("running"), bool):
+        proc.running = r["running"]
+        proc.exit_code = None if r["running"] else int(r.get("exit_code") or 0)
+        # Assigned in the same breath as exit_code, and always — a record that
+        # says the process is running, or one for a normal exit, has to CLEAR a
+        # signal an earlier record left on the handle, or a refreshed handle
+        # would keep reporting a kill that is no longer what happened.
+        proc.exit_signal = None if r["running"] else _exit_signal(r.get("signal"))
+    if isinstance(r.get("started_at"), int):
+        proc.started_at = r["started_at"]
+    if isinstance(r.get("exited_at"), int):
+        proc.exited_at = r["exited_at"] or None
+    if isinstance(r.get("timed_out"), bool):
+        proc.timed_out = r["timed_out"]
+    if isinstance(r.get("stdout_len"), int):
+        proc.stdout_len = r["stdout_len"]
+    if isinstance(r.get("stderr_len"), int):
+        proc.stderr_len = r["stderr_len"]
+    # Present only on a GET that carried ?wait_ms=. Named apart from the
+    # record's own `timed_out` on purpose: this one says the WAIT gave up and
+    # the process is still running, and fusing the two would let a caller
+    # conclude a healthy long build had been killed.
+    if isinstance(r.get("wait_timed_out"), bool):
+        proc.wait_timed_out = r["wait_timed_out"]
+
+
+def _normalize_proc_cmd(cmd: Union[str, List[str]]) -> List[str]:
+    """The argv the guest will actually run — a plain string is wrapped in
+    ``sh -c`` by the API, so mirror that here rather than letting the handle
+    report a ``cmd`` that differs from what ``process.list()`` comes back with."""
+    return ["sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
+
+
+# Client-side reconnect budget for stream(). Five is enough to ride out a
+# resume rebinding the guest's vsock listener or a proxy dropping an idle
+# connection, and small enough that a genuinely dead guest surfaces in seconds
+# instead of retrying forever. The budget RESETS whenever a connection produced
+# at least one event, so a long build is never capped at five reconnects total.
+_PROC_STREAM_RECONNECTS = 5
+_PROC_STREAM_BACKOFF_MAX = 2.0
+# How long a connection has to have lived for its `end` frame to be believable
+# as the server's 30-minute duration cap. An `end` that comes back INSTANTLY is
+# not a capped connection, it is something upstream closing us (a misconfigured
+# cap, a proxy synthesizing the frame) — and since a real cap is a continuation
+# that costs no retry budget, believing that one would turn a tail into an
+# unthrottled request loop that never gives up. Below this, it is charged to the
+# budget like any other failed connection.
+_PROC_STREAM_MIN_CAP_SECONDS = 1.0
+
+
+class _ProcStreamer:
+    """Every decision ``stream()`` makes, with none of the I/O.
+
+    The sync and async loops differ only in ``with`` vs ``async with``,
+    ``iter_lines`` vs ``aiter_lines`` and which sleep they call. Everything that
+    is a RULE — what the wire encoding is, which events are terminal, when a
+    reconnect costs retry budget, where the offsets come from — lives here, so
+    the two halves cannot drift on the question this class exists to answer: the
+    server's ``end`` frame means "this CONNECTION is over", never "this process
+    is over".
+    """
+
+    def __init__(self, encoding: str = "utf8", max_seconds: int = 1800,
+                 max_reconnects: int = _PROC_STREAM_RECONNECTS,
+                 stdout_offset: int = 0, stderr_offset: int = 0):
+        self.stdout_offset = max(0, int(stdout_offset))
+        self.stderr_offset = max(0, int(stderr_offset))
+        self.max_seconds = max_seconds
+        self.max_reconnects = max_reconnects
+        self._decoder = _ProcChunkDecoder(text=encoding != "base64")
+        self._attempts = 0
+        self._progressed = False
+        self._capped = False
+        self._error: Optional[str] = None
+        self._opened_at = 0.0
+
+    @property
+    def params(self) -> Dict[str, Any]:
+        """Query for the next connection — always at the offsets already seen,
+        so a resume asks for exactly the next byte."""
+        return {"encoding": _PROC_WIRE_ENCODING, "max_seconds": self.max_seconds,
+                "stdout_offset": self.stdout_offset, "stderr_offset": self.stderr_offset}
+
+    def opened(self) -> None:
+        """A connection just opened; per-connection state starts over."""
+        self._progressed = False
+        self._capped = False
+        self._error = None
+        self._opened_at = time.monotonic()
+
+    def on_frame(self, frame: Tuple[str, str]) -> Tuple[str, Optional[ProcessEvent]]:
+        """One SSE frame → what the loop should do with it:
+
+        ``skip``   nothing for the caller (a keepalive, a malformed payload);
+        ``yield``  hand this event over and keep reading;
+        ``final``  hand this event over and RETURN — the process exited;
+        ``break``  this connection is finished (capped, or the control plane
+                   reported it lost contact); the loop resumes from the offsets.
+        """
+        err = _sse_error_frame(*frame)
+        if err is not None:
+            self._error = err
+            return ("break", None)
+        ev = _to_process_event(*frame)
+        if ev is None:
+            return ("skip", None)
+        if ev.type in ("stdout", "stderr"):
+            # `progressed` is "this connection DELIVERED something", which is
+            # what clears the retry budget and what makes a duration cap
+            # believable. An `end` frame is not delivery — counting it would let
+            # a server that caps instantly and empty loop here forever, since a
+            # cap costs no budget.
+            self._progressed = True
+            ev.data = self._decoder.chunk(ev.type, ev.data, ev.dropped)
+            ev.encoding = "base64" if isinstance(ev.data, bytes) else "utf8"
+            if ev.type == "stdout":
+                self.stdout_offset = ev.offset or self.stdout_offset
+            else:
+                self.stderr_offset = ev.offset or self.stderr_offset
+            return ("yield", ev)
+        self._take_offsets(ev)
+        if ev.type == "exit":
+            self._progressed = True
+            return ("final", ev)
+        # `end`: the server's per-connection duration cap. Swallowed here — the
+        # caller sees the `reconnect` this turns into, not a terminal event.
+        self._capped = True
+        return ("break", None)
+
+    def transport_error(self, e: BaseException) -> None:
+        """The socket died. Same meaning as an `error` frame to this loop:
+        reopen at the offsets already reached."""
+        self._error = f"{e.__class__.__name__}: {e}"
+
+    def closed(self, route: str) -> Tuple[ProcessEvent, float]:
+        """The connection is gone. Returns the ``reconnect`` event to yield and
+        how long to wait first — or raises once the budget is spent.
+
+        A capped connection is a CONTINUATION, not a failure, and spends no
+        budget: a stream that runs for days crosses the 30-minute cap dozens of
+        times and must not be abandoned for it. Only genuine drops count, and
+        any connection that delivered events clears the count, so a stream that
+        flaps for hours while still producing output is never given up on.
+        """
+        elapsed = time.monotonic() - self._opened_at
+        capped_ok = self._capped and (self._progressed or elapsed >= _PROC_STREAM_MIN_CAP_SECONDS)
+        if self._progressed or capped_ok:
+            self._attempts = 0
+        else:
+            self._attempts += 1
+        if self._attempts > self.max_reconnects:
+            # `_error` is None when the socket simply ended with no terminal
+            # event and no error frame — say that, rather than printing "None"
+            # at the one moment the caller is trying to find out what happened.
+            why = self._error or ("the server capped the connection with no output"
+                                  if self._capped else
+                                  "the stream ended without an exit event")
+            raise PlatinumConnectionError(
+                None, f"GET {route} kept dropping ({self.max_reconnects} reconnects from "
+                      f"stdout_offset={self.stdout_offset}): {why}")
+        # Back off ONLY after a connection that produced nothing. A stream that
+        # delivered output and then dropped is resumed immediately — the caller
+        # is mid-build and a fixed nap there is latency for nothing — while a
+        # connection that fails empty is exponentially spaced, capped: a guest
+        # rebinding its vsock listener is back within a second, and a guest that
+        # is gone must not be hammered.
+        if self._attempts:
+            delay = min(0.25 * (2 ** self._attempts), _PROC_STREAM_BACKOFF_MAX)
+        else:
+            # The one case where a no-budget continuation still naps: a cap that
+            # came back too fast to be real, on a connection that did produce
+            # output (so it is not charged above). Throttled rather than trusted.
+            delay = 0.25 if self._capped and elapsed < _PROC_STREAM_MIN_CAP_SECONDS else 0.0
+        return (ProcessEvent(
+            type="reconnect", attempt=self._attempts,
+            reason="max_duration" if self._capped else (self._error or "disconnected"),
+            stdout_offset=self.stdout_offset, stderr_offset=self.stderr_offset), delay)
+
+    def _take_offsets(self, ev: ProcessEvent) -> None:
+        """`exit` and `end` both carry the authoritative offsets — take them
+        before resuming, since they account for bytes the chunk events never
+        covered (a stream the caller opened at a non-zero offset, a drain)."""
+        if ev.stdout_offset is not None:
+            self.stdout_offset = ev.stdout_offset
+        if ev.stderr_offset is not None:
+            self.stderr_offset = ev.stderr_offset
+
+
+class Process:
+    """Handle on one managed process. Obtained from ``sandbox.process.start()``,
+    ``.get(handle)`` or ``.list()`` — never constructed directly.
+
+    The fields are a snapshot taken when the handle was built; ``refresh()`` and
+    ``wait()`` update them in place, the other methods do not.
+    """
+
+    def __init__(self, client: "Platinum", sandbox_id: str, raw: Any, *,
+                 cmd: Optional[List[str]] = None):
+        self._c = client
+        self._sbx = sandbox_id
+        self.handle: str = ""
+        self.pid: int = 0
+        #: argv as the guest runs it (a string command shows up ``sh -c``-wrapped).
+        self.cmd: List[str] = cmd or []
+        self.pty: bool = False
+        #: A freshly started process is running until told otherwise — the create
+        #: reply carries only handle/pid/pty, and reporting `running=False` there
+        #: would make `if not p.running` true for every process ever started.
+        self.running: bool = True
+        #: None while running: the guest's record carries a placeholder 0 there.
+        self.exit_code: Optional[int] = None
+        #: WHICH signal killed it, None unless one did. Named apart from the
+        #: ``signal()`` METHOD below, which sends one — this is the answer, not
+        #: the request. It is the only way to tell a SIGTERM (``exit_code`` 143,
+        #: ``exit_signal`` 15) from a program that called ``exit(143)`` itself
+        #: (``exit_code`` 143, ``exit_signal`` None).
+        self.exit_signal: Optional[int] = None
+        self.started_at: Optional[int] = None
+        self.exited_at: Optional[int] = None
+        #: The PROCESS hit its own ``timeout_ms`` deadline and was SIGKILLed.
+        self.timed_out: bool = False
+        self.stdout_len: int = 0
+        self.stderr_len: int = 0
+        #: Set by ``wait()`` — the WAIT expired, the process is still running.
+        self.wait_timed_out: Optional[bool] = None
+        _apply_proc_record(self, raw)
+
+    def __repr__(self) -> str:
+        # A signalled process reads as `killed(SIGTERM)` rather than
+        # `exited(143)`: the code alone is the ambiguous half of the answer.
+        state = ("running" if self.running
+                 else f"killed(signal {self.exit_signal})" if self.exit_signal is not None
+                 else f"exited({self.exit_code})")
+        return f"<Process {self.handle} pid={self.pid} {state}>"
+
+    @property
+    def _route(self) -> str:
+        return f"/v1/sandboxes/{_resource_id_segment(self._sbx, 'sandbox id')}/processes/{_resource_id_segment(self.handle, 'process handle')}"
+
+    def refresh(self) -> "Process":
+        """GET the record and update this handle in place.
+
+        Works for the whole retention window after exit (default 600s), so a
+        client that was offline when the process finished still collects the
+        exit code here instead of a 404.
+        """
+        _apply_proc_record(self, self._c.request("GET", self._route))
+        return self
+
+    def wait(self, timeout_ms: int = 300_000) -> "Process":
+        """Block until the process exits, then return this handle (updated).
+
+        The wait happens SERVER-side — one held request rather than a client
+        poll loop, which at any sane interval is both slower to notice the exit
+        and more vsock traffic. One wait is capped at 55s to stay below the
+        control plane's 60s HTTP edge, so a longer ``timeout_ms`` is spent as
+        consecutive 55s waits here; that is invisible to the caller except
+        that ``wait(timeout_ms=3_600_000)`` works.
+
+        Raises ``PlatinumTimeoutError`` when the budget expires — the process is
+        left running, exactly as it was.
+        """
+        deadline = time.time() + timeout_ms / 1000.0
+        while True:
+            slice_ms = max(0, min(int((deadline - time.time()) * 1000), 55_000))
+            _apply_proc_record(self, self._c.request(
+                "GET", self._route, query={"wait_ms": slice_ms},
+                timeout=slice_ms / 1000.0 + 10.0))
+            if not self.running:
+                return self
+            if time.time() >= deadline:
+                raise PlatinumTimeoutError(
+                    None, f"process {self.handle} still running after {timeout_ms}ms "
+                          f"(it was NOT killed — signal() or kill() to stop it)",
+                    "process_wait_timeout")
+
+    def logs(self, stdout_offset: int = 0, stderr_offset: int = 0,
+             limit: Optional[int] = None, encoding: str = "utf8") -> ProcessLogs:
+        """Read output from an absolute byte offset.
+
+        Offsets are byte counts since the process started, NOT positions in a
+        buffer: pass back the ``stdout_offset``/``stderr_offset`` you were given
+        and the next read continues at exactly the next byte. ``0`` replays
+        whatever the ring buffer still holds.
+
+        ``encoding="base64"`` returns ``bytes`` decoded from the wire instead of
+        ``str`` — use it for anything that is not text, since UTF-8 decoding
+        replaces every invalid sequence with U+FFFD. It is also the only way to
+        recover a character the read's own ``limit`` cut in half: the bytes are
+        exact here, so the next read at ``stdout_offset`` completes it.
+
+        Check ``stdout_dropped``/``stderr_dropped``: non-zero means the ring
+        evicted bytes before this read reached them.
+        """
+        return _to_process_logs(self._c.request(
+            "GET", f"{self._route}/logs",
+            # base64 on the wire whatever the caller asked for — see
+            # _PROC_WIRE_ENCODING for the U+FFFD this avoids.
+            query=_compact({"stdout_offset": stdout_offset, "stderr_offset": stderr_offset,
+                            "limit": limit, "encoding": _PROC_WIRE_ENCODING})),
+            text=encoding != "base64")
+
+    def stream(self, stdout_offset: int = 0, stderr_offset: int = 0,
+               encoding: str = "utf8", max_seconds: int = 1800,
+               max_reconnects: int = _PROC_STREAM_RECONNECTS) -> Iterator[ProcessEvent]:
+        """Follow the output live, yielding :class:`ProcessEvent` frames::
+
+            for chunk in p.stream():
+                if chunk.type in ("stdout", "stderr"):
+                    print(chunk.data, end="")
+
+        The generator ends on ``exit`` — the process finished and its buffers
+        were drained — and on nothing else. In particular the server's own
+        30-minute per-connection cap is NOT the end of the stream: it arrives as
+        a ``reconnect`` event with ``reason="max_duration"`` and the loop opens
+        the next connection at the offsets it already has, so tailing a build
+        that runs for four hours is one ``for`` loop, not the caller's own
+        restart logic.
+
+        A DROPPED CONNECTION IS NOT A LOST LOG. Because every chunk carries its
+        absolute end offset, the loop reconnects at the last offset it saw, so
+        the caller gets each byte exactly once across the break instead of a
+        replayed or missing window. That covers a transport error, a stream
+        that ends without a terminal event (a proxy hang-up), and the control
+        plane's own ``error`` frame — which it emits when it loses contact with
+        the guest, e.g. while a resume rebinds the vsock listener. Only those
+        genuine failures spend ``max_reconnects``; the budget resets after any
+        connection that produced events, and a 4xx (a sandbox that stopped, an
+        agent too old for managed processes) is raised immediately rather than
+        retried.
+
+        Text chunks are decoded HERE, from base64, by a decoder carried across
+        reconnects — a multi-byte character split by a poll boundary, a chunk
+        boundary or a reconnect arrives whole rather than as two U+FFFD. Pass
+        ``encoding="base64"`` for exact ``bytes`` instead.
+
+        Breaking out of the loop closes the connection on the way out, which
+        matters: an abandoned stream is a poll against the guest every 100ms for
+        as long as the process lives.
+        """
+        route = f"{self._route}/stream"
+        st = _ProcStreamer(encoding, max_seconds, max_reconnects, stdout_offset, stderr_offset)
+        while True:
+            st.opened()
+            try:
+                with self._c._http.stream("GET", self._c.api_url + route, params=st.params,
+                                          timeout=max_seconds + 30.0) as r:
+                    if r.status_code >= 400:
+                        r.read()
+                        try:
+                            body: Any = r.json()
+                        except Exception:
+                            body = r.text
+                        raise _error_from_response("GET", route, r.status_code, body)
+                    frames = _SSEFrames()
+                    stop = False
+                    for line in r.iter_lines():
+                        frame = frames.feed(line)
+                        if frame is None:
+                            continue
+                        action, ev = st.on_frame(frame)
+                        if action == "skip":
+                            continue
+                        if action == "break":
+                            break
+                        yield cast(ProcessEvent, ev)
+                        if action == "final":
+                            stop = True
+                            break
+                    if stop:
+                        return
+            # Every transport failure is one class here (TimeoutException is
+            # itself an HTTPError) because they all mean the same thing to this
+            # loop: the socket is gone, reopen it at the offset we reached.
+            except httpx.HTTPError as e:
+                st.transport_error(e)
+            resume, delay = st.closed(route)
+            yield resume
+            if delay:
+                time.sleep(delay)
+
+    def stdin(self, data: _Bytes, close: bool = False) -> int:
+        """Write to the process's stdin; returns the number of bytes written.
+
+        ``str`` is sent as text, ``bytes`` as base64 (exact). In PTY mode the
+        bytes reach the PTY master, so this is also how keystrokes and control
+        characters are delivered. ``close=True`` closes the pipe AFTER the
+        write, which is the only way an EOF-terminated reader (``sort``, a REPL
+        fed a script) ever finishes.
+        """
+        r = self._c.request("POST", f"{self._route}/stdin", json=_proc_stdin_body(data, close))
+        return int((r or {}).get("written") or 0)
+
+    def close_stdin(self) -> None:
+        """Send EOF without writing anything — ``stdin(b"", close=True)``."""
+        self.stdin(b"", close=True)
+
+    def signal(self, signal: Union[int, str], group: Optional[bool] = None) -> None:
+        """Signal the process by number (``15``) or name (``"SIGTERM"``/``"TERM"``).
+
+        ``group`` is left unset by default so the guest's own default (the whole
+        process group) applies — signalling only the direct child leaves a
+        shell's real work running and reparented to PID 1. Pass ``group=False``
+        to target just the child.
+        """
+        self._c.request("POST", f"{self._route}/signal",
+                        json=_compact({"signal": signal, "group": group}))
+
+    def kill(self) -> None:
+        """SIGKILL the process group. The RECORD is retained, so the final logs
+        and the exit code are still readable afterwards — which is what makes
+        this safe to call when you are not sure it already finished. Idempotent.
+        """
+        self._c.request("DELETE", self._route)
+
+    def resize(self, cols: int, rows: int) -> None:
+        """Resize the PTY. PTY-mode processes only (409 ``not_a_pty`` otherwise)."""
+        self._c.request("POST", f"{self._route}/resize", json={"cols": cols, "rows": rows})
+
+
+class _SandboxProcesses:
+    """Long-running processes that outlive the call that started them —
+    ``sandbox.process``.
+
+        p = sbx.process.start(["python", "-m", "http.server", "8000"])
+        for chunk in p.stream():
+            ...
+        p.signal("SIGTERM")
+
+    Requires an in-VM agent that implements the managed-process verbs; an older
+    guest answers 409 ``managed_procs_unsupported`` (rebuild the template).
+    ``exec`` is unaffected on such a box.
+    """
+
+    def __init__(self, sbx: "Sandbox"):
+        self._c = sbx._c
+        self._id = sbx.id
+
+    def start(self, cmd: Union[str, List[str]], cwd: Optional[str] = None,
+              env: Optional[Dict[str, str]] = None, pty: Optional[bool] = None,
+              cols: Optional[int] = None, rows: Optional[int] = None,
+              timeout_ms: Optional[int] = None) -> Process:
+        """Start a process and return immediately with a handle on it.
+
+        ``cmd`` is argv (``["python", "-m", "http.server"]``, direct execve) or
+        a plain string (wrapped in ``sh -c`` by the API). ``env`` is merged over
+        the sandbox's own create-time env vars, so a value set here wins.
+
+        ``pty=True`` allocates a PTY, which inherently MERGES the streams: all
+        output then arrives on stdout and stderr stays empty. ``timeout_ms``
+        arms a guest-side deadline (0/omitted = none), after which the process
+        group is SIGKILLed and the record is marked ``timed_out`` — it stays
+        readable, so the kill is never silent.
+        """
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes",
+                            json=_proc_start_body(cmd, cwd, env, pty, cols, rows, timeout_ms))
+        return Process(self._c, self._id, r, cmd=_normalize_proc_cmd(cmd))
+
+    # Annotated with typing.List, not the builtin: `list` is shadowed by the
+    # list() method below in this class body (same reason as _Sandboxes.children).
+    def list(self) -> List[Process]:
+        """Every record the guest's registry holds, INCLUDING processes that
+        already exited but are still inside the retention window (default 600s).
+        That inclusion is the point: a client that was offline when a process
+        finished still finds its exit code and final logs here."""
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes")
+        procs = (r or {}).get("procs") or []
+        return [Process(self._c, self._id, p) for p in procs]
+
+    def get(self, handle: str) -> Process:
+        """One record by handle. Raises ``NotFoundError`` once the retention
+        window has passed (or if the VM was stopped after it started — handles
+        are unique per agent boot)."""
+        return Process(self._c, self._id, self._c.request(
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/processes/{_resource_id_segment(handle, 'process handle')}"))
 
 
 class _SandboxSecrets:
@@ -1299,7 +2543,7 @@ class _SandboxSecrets:
             s = sbx.secrets.list()
             if s["state"] != "armed": ...   # "arming" -> retry; "unavailable" -> fix something
         """
-        return _to_sandbox_secrets(self._c.request("GET", f"/v1/sandboxes/{self._id}/secrets"))
+        return _to_sandbox_secrets(self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets"))
 
     def set(self, secrets: List[Any]) -> dict[str, Any]:
         """PUT /:id/secrets — make the attached set be EXACTLY this.
@@ -1317,7 +2561,7 @@ class _SandboxSecrets:
         """
         body = {"secrets": [_serialize_secret_attach(e) for e in secrets]}
         return _to_sandbox_secrets(self._c.request(
-            "PUT", f"/v1/sandboxes/{self._id}/secrets", json=body))
+            "PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets", json=body))
 
     def detach(self, alias: str) -> dict[str, Any]:
         """DELETE /:id/secrets/:alias — drop one, by the key you gave it.
@@ -1328,7 +2572,7 @@ class _SandboxSecrets:
         that hostname failing CLOSED.
         """
         return _to_sandbox_secrets(self._c.request(
-            "DELETE", f"/v1/sandboxes/{self._id}/secrets/{_secret_path(alias)}"))
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets/{_secret_path(alias)}"))
 
 
 class _SandboxShare:
@@ -1339,29 +2583,29 @@ class _SandboxShare:
         self._id = sbx.id
 
     def info(self) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self._id}/share/info"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/info"))
 
     def list(self, path: str = "") -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{self._id}/share/list", query={"path": path}))
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/list", query={"path": path}))
 
     def stat(self, path: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{self._id}/share/stat", query={"path": path}))
+            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/stat", query={"path": path}))
 
     def get(self, path: str, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{self._id}/share/get",
+        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/get",
                                query={"path": path}, raw=True, timeout=timeout))
 
     def put(self, path: str, body: _Bytes, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self._id}/share/put",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/put",
                                query={"path": path}, content=body, timeout=timeout))
 
     def mkdir(self, path: str) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{self._id}/share/mkdir", query={"path": path})
+        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/mkdir", query={"path": path})
 
     def delete(self, path: str, recursive: bool = False) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{self._id}/share/delete",
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/delete",
                         query={"path": path, "recursive": "1" if recursive else None})
 
 
@@ -1513,6 +2757,11 @@ class Template:
         self.steps.append({"op": "apt", "packages": packages})
         return self
 
+    def container_runtime(self) -> "Template":
+        """Include the complete guest kernel module tree for nested containers."""
+        self.steps.append({"op": "kernel_modules", "profile": "container"})
+        return self
+
     def copy(self, src: Union[str, bytes], dst: str, mode: Optional[str] = None) -> "Template":
         """Inline copy. Small files only (<256 KiB). ``src`` is a local path
         (read from disk) or raw ``bytes``."""
@@ -1598,7 +2847,7 @@ class Template:
                     # logs/hash (fall back to whatever the list row carried).
                     detail = t
                     try:
-                        got = dn.request("GET", f"/v1/templates/{tid}")
+                        got = dn.request("GET", f"/v1/templates/{_resource_id_segment(tid, 'template id')}")
                         if isinstance(got, dict):
                             detail = got
                     except PlatinumError:
@@ -1618,6 +2867,112 @@ class Template:
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this
 # module is already in sys.modules and fully populated at this point).
-from .aio import AsyncPlatinum, AsyncSandbox  # noqa: E402
+from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
 
-__all__ += ["AsyncPlatinum", "AsyncSandbox"]
+__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+
+# ── Workers: deploy a built module to the folder cells boot from ─────────────
+def parse_jsonc(text: str) -> Any:
+    """wrangler.jsonc is JSON with comments and trailing commas; strip both, outside strings."""
+    out: list[str] = []
+    i, n, in_str = 0, len(text), False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            out.append(ch)
+            if ch == "\\":
+                out.append(nxt); i += 2; continue
+            if ch == '"':
+                in_str = False
+            i += 1; continue
+        if ch == '"':
+            in_str = True; out.append(ch); i += 1; continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                i += 1
+            i += 2; continue
+        out.append(ch); i += 1
+    import re as _re
+    return _json.loads(_re.sub(r",(\s*[}\]])", r"\1", "".join(out)))
+
+
+def manifest_from_wrangler(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """The manifest fields for POST /v1/workers/{name}/versions — what celld
+    itself writes for this config (pinned by the TS SDK against a real one).
+    The module is always uploaded as ``index.js``."""
+    name = cfg.get("name")
+    if not name:
+        raise ValueError("wrangler config has no `name`")
+    do_bindings = list((cfg.get("durable_objects") or {}).get("bindings") or [])
+    sqlite: list[str] = []
+    new_classes: list[str] = []
+    for m in cfg.get("migrations") or []:
+        for c in m.get("new_sqlite_classes") or []:
+            if c not in sqlite:
+                sqlite.append(c)
+        for c in m.get("new_classes") or []:
+            if c not in new_classes:
+                new_classes.append(c)
+    bindings: list[Dict[str, Any]] = []
+    for b in do_bindings:
+        entry: Dict[str, Any] = {"class_name": b["class_name"], "name": b["name"], "type": "durable_object_namespace"}
+        if b.get("script_name"):
+            entry["script_name"] = b["script_name"]
+        bindings.append(entry)
+    # celld's order: Durable Objects, then services, then vars. The Platinum build adds a
+    # `__PT_SELF` service binding so a queue can deliver back into the Worker; without it
+    # a deployed consumer never runs (measured on dev 2026-09-05).
+    for sv in cfg.get("services") or []:
+        s_entry: Dict[str, Any] = {"name": sv["binding"], "service": sv["service"], "type": "service"}
+        if sv.get("environment"):
+            s_entry["environment"] = sv["environment"]
+        bindings.append(s_entry)
+    for k in sorted((cfg.get("vars") or {}).keys()):
+        v = cfg["vars"][k]
+        bindings.append({"name": k, "text": v if isinstance(v, str) else _json.dumps(v), "type": "plain_text"})
+    migrations: Dict[str, list[str]] = {}
+    if sqlite:
+        migrations["new_sqlite_classes"] = sqlite
+    if new_classes:
+        migrations["new_classes"] = new_classes
+    raw: Dict[str, Any] = {"bindings": bindings}
+    if cfg.get("compatibility_date"):
+        raw["compatibility_date"] = cfg["compatibility_date"]
+    raw["main_module"] = "index.js"
+    raw["migrations"] = migrations
+    return {"script_name": name, "main_module": "index.js", "do_classes": [b["class_name"] for b in do_bindings],
+            "sqlite_classes": sqlite, "raw_metadata": raw}
+
+
+class _Workers:
+    """``client.workers`` — deploy without storage credentials."""
+    def __init__(self, c: "Platinum") -> None:
+        self._c = c
+
+    def list(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/workers"))
+
+    def get(self, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/workers/{_resource_id_segment(name, 'worker name')}"))
+
+    def deploy_version(self, name: str, *, bundle: bytes, manifest: Dict[str, Any]) -> dict[str, Any]:
+        """Upload a built module + manifest; the version is content-addressed."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/versions",
+            files={"bundle": ("index.js", bundle, "application/javascript")}, data={"manifest": _json.dumps(manifest)}))
+
+    def activate(self, name: str, version: str) -> dict[str, Any]:
+        """Point the worker at a version; cells in the reply need a restart on celld 0.3.0."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/activate", json={"version": version}))
+
+    def deploy(self, name: str, *, wrangler: Dict[str, Any], bundle: bytes) -> dict[str, Any]:
+        """Build the manifest from wrangler config, upload, activate."""
+        v = self.deploy_version(name, bundle=bundle, manifest=manifest_from_wrangler(wrangler))
+        return self.activate(name, str(v["version"]))

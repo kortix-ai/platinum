@@ -85,7 +85,10 @@
     { "op": "files.find",  "ts": "files.find",  "py": "files.find" },
     { "op": "files.grep",  "ts": "files.grep",  "py": "files.grep" },
     { "op": "files.replace","ts": "files.replace","py": "files.replace" },
-    { "op": "files.watch", "ts": "files.watch", "py": "files.watch" }
+    { "op": "files.watch", "ts": "files.watch", "py": "files.watch" },
+    { "op": "process.start", "ts": "process.start", "py": "process.start" },
+    { "op": "process.list",  "ts": "process.list",  "py": "process.list" },
+    { "op": "process.get",   "ts": "process.get",   "py": "process.get" }
   ],
   "template": [
     { "op": "from_image",        "ts": "fromImage",       "py": "from_image" },
@@ -108,5 +111,17 @@
     { "op": "to_spec",       "ts": "toSpec",      "py": "to_spec" },
     { "op": "to_image_spec", "ts": "toImageSpec", "py": "to_image_spec" },
     { "op": "build",         "ts": "build",       "py": "build" }
+  ],
+  "_comment_process_handle": "The nine ops below are the REAL public surface of the per-process handle (ProcessHandle in TS, Process in Python), returned by sandbox.process.start/get/list. They are declared here so the manifest stays the canonical record of the surface, but the key is underscore-prefixed and therefore SKIPPED by both checkers — verify/_parity_ts.ts and verify/_parity_py.py resolve every row against a fixed roots map of {client, sandbox, template}, and a handle is reachable only as the RETURN VALUE of a network call, never as an attribute chain from one of those three. Declaring them as a live 'process' root does not fail loudly, it fails fatally: _parity_py.py does roots[root] and dies with KeyError before printing a single MISSING line, taking the whole gate down. Activating this block therefore requires a checker change (construct a zero-arg ProcessHandle/Process the same way Sandbox is constructed from a bare id, add it to the roots map), which lives in files this manifest cannot reach. Until that lands these nine ops are UNGATED: drop one from either SDK and sdk-parity.sh stays green. That is the exact API-to-SDK drift blindness the manifest exists to prevent, reproduced one level down the object graph.",
+  "_process_handle": [
+    { "op": "info",        "ts": "info",       "py": "refresh" },
+    { "op": "wait",        "ts": "wait",       "py": "wait" },
+    { "op": "logs",        "ts": "logs",       "py": "logs" },
+    { "op": "stream",      "ts": "stream",     "py": "stream" },
+    { "op": "stdin",       "ts": "stdin",      "py": "stdin" },
+    { "op": "close_stdin", "ts": "closeStdin", "py": "close_stdin" },
+    { "op": "signal",      "ts": "signal",     "py": "signal" },
+    { "op": "kill",        "ts": "kill",       "py": "kill" },
+    { "op": "resize",      "ts": "resize",     "py": "resize" }
   ]
 }

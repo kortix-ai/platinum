@@ -1,0 +1,53 @@
+-- Add the `expected` column that schema.ts has declared but no migration ever
+-- created.
+--
+-- PRODUCTION OUTAGE, 2026-09-03 16:41 -> 18:55 UTC. Every sandbox create that
+-- carried ?wait_for_state= returned 500:
+--
+--   POST /v1/sandboxes -> 500 {"error":"column \"expected\" does not exist"}
+--
+-- 182 of 185 creates in one hour, across two orgs, with the caller failing over
+-- to a competitor. The create handler writes sandbox_idempotency_keys.expected
+-- (the public-safe desired facts it later validates an ambiguous host receipt
+-- against), schema.ts declares it at line ~814 — and the whole migration set
+-- contains exactly one `ADD COLUMN ... expected`, on juicefs_volume_operations.
+-- The one for THIS table was never generated. So the column existed in the
+-- code's model of the database and nowhere in the database.
+--
+-- Nothing failed at deploy time: both migration lanes applied cleanly, because
+-- neither of them had anything to say about a column nobody had written a
+-- migration for. It surfaced as a 500 on the first create after the swap.
+--
+-- WHY THE GATE MISSED IT. db-migrations.yml has a `drift` job for exactly this
+-- ("bun run db:gen must produce nothing: a schema.ts edit without its committed
+-- generated migration would ship a column read before the column exists").
+-- `bun run db:gen` currently does not produce a diff at all — it ABORTS:
+--
+--   Error: [drizzle/migrations/meta/0045_snapshot.json,
+--           drizzle/migrations/meta/0046_snapshot.json] are pointing to a
+--           parent snapshot: .../0045_snapshot.json/snapshot.json
+--           which is a collision.
+--
+-- A generator that cannot run cannot report drift, so the check that exists to
+-- catch precisely this class has been unable to see anything since those two
+-- snapshots collided. That is tracked separately; it is the reason this file is
+-- hand-written rather than generated.
+--
+-- THIS LANE, NOT drizzle/migrations/: the drizzle lane is checksum-tracked and
+-- its journal must match the generated snapshots, which is the thing that is
+-- currently broken. apps/api/migrations/ is the idempotent operational lane the
+-- deploy applies with psql immediately afterwards, and its contract is exactly
+-- ADD COLUMN IF NOT EXISTS — see db-migrations.yml, which re-runs both lanes to
+-- enforce that idempotency.
+--
+-- Expand-only and instant: ADD COLUMN with no default and no NOT NULL does not
+-- rewrite the table and takes ACCESS EXCLUSIVE only for the catalogue update.
+-- Safe on the create path even though sandbox_idempotency_keys sits on it, and
+-- safe to apply BEFORE the code that reads it. The rows are 24h-ephemeral and
+-- swept by the reconciler, so a NULL for existing rows costs nothing: an
+-- idempotency replay with no stored `expected` simply has no receipt to fence
+-- against, which is the pre-change behaviour.
+--
+-- Already applied by hand to production at 18:55 UTC to end the outage; this
+-- file is what carries it to every other environment and to any rebuild.
+ALTER TABLE "sandbox_idempotency_keys" ADD COLUMN IF NOT EXISTS "expected" jsonb;

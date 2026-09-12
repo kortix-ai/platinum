@@ -23,6 +23,77 @@ ExecStart=/root/.bun/bin/bun run src/server.ts
 # Both instances of the blue-green pair get this; each color is its own cgroup.
 LimitCORE=0
 MemorySwapMax=0
+# /var/lib/platinum, created by systemd before ExecStart and shared by BOTH
+# colours (the directory name is not templated on %i on purpose). The memory
+# self-heal keeps its handover budget there — see apps/api/src/selfHeal.ts.
+#
+# It MUST outlive the process and be visible to the successor: the whole point
+# of the per-24h cap is to bound handovers ACROSS restarts, and a handover ends
+# this process. State held only in memory would give every new instance a fresh
+# budget, which is precisely the loop the cap exists to prevent.
+StateDirectory=platinum
+# ── The CP must never be able to take the whole node down ───────────────────
+# Without a ceiling this process is the only thing on the box big enough to
+# exhaust it, and it did — EIGHT times between 2026-08-07 and 2026-08-08, each
+# time growing to ~15.8 GB of a 16 GB node before the kernel's global OOM
+# killer reaped it. Twice the node became unusable BEFORE that: sshd could not
+# fork a session ("Connection timed out during banner exchange") while the box
+# still answered ping, so recovery needed a Scaleway API power-cycle. A 13-min
+# control-plane outage, every prod sandbox unmanageable, and on 2026-08-08 the
+# restart's failover storm deleted two customer sandboxes.
+#
+# The growth is load-driven and NATIVE. Measured on 2026-08-09 while it climbed
+# 0.29 -> 5.03 GB in ~20 min (~4 MB/s): heapUsed stayed FLAT at 0.57 GB, and the
+# growth sat in four [anon] arenas of exactly 1 GiB each, re-sampled 58 s apart
+# at the SAME addresses (one grew +177 MB in that window). Those are the native
+# allocator's arenas, not the JS heap (which shows separately as
+# [anon:WKFastMalloc], 211 MB). At idle the same binary is perfectly flat at
+# 0.17-0.24 GB for 15+ min, so it tracks request volume, not uptime.
+#
+# It is NOT the database queueing. Throughout the climb inFlight was 0-1 and
+# pg_stat_activity showed ZERO application queries running — the pool reported a
+# 69 s acquire against an idle server, because the event loop was stalled, not
+# because connections were scarce. The pool-saturation alerts are DOWNSTREAM of
+# this. Do not re-litigate that ordering without new measurements; it cost a
+# night of triage.
+#
+# DELIBERATELY NO MemoryHigh. It was 4G here (6G live) and it is the single
+# reason 2026-08-09 cost 20 minutes instead of 2 seconds.
+#
+# memory.high THROTTLES to force reclaim; it never kills. This cgroup is ~99%
+# anonymous private-dirty and MemorySwapMax=0 (below, and non-negotiable — it is
+# what keeps decrypted secrets off disk), so there is nothing reclaimable and the
+# reclaim can NEVER succeed. The kernel therefore stalls the process on every
+# allocation, forever, and it never reaches MemoryMax to be killed. Measured on
+# prod: memory.events high=428418, oom_kill=0, /health answering 000, process
+# alive and serving nothing until an operator ran `systemctl restart` by hand.
+# Being OOM-killed was the GOOD outcome we were denying ourselves.
+#
+# MemoryMax alone is the correct containment: the cgroup OOM killer takes THIS
+# unit, Restart=always brings it back in RestartSec, and sshd/caddy/journald
+# never feel it. Verified live 2026-08-09 01:38:04 -> 01:38:06 — kill to serving
+# in TWO SECONDS.
+#
+# 6G, not more: both colours of a blue-green swap can be resident at once, so the
+# ceiling must satisfy 2*MemoryMax < node RAM (2*6=12 GB on a 16 GB node). It is
+# ~30x the measured idle working set of 0.17-0.24 GB, so there is no restart-loop
+# risk. If you raise it, check that multiplication first.
+MemoryMax=6G
+# As of 2026-08-14 the OOM kill is the BACKSTOP, not the first line. At 50% of
+# this limit (3.0 GB) the CP hands over to the peer colour through the ordinary
+# cp-swap.sh path — peer started, health-gated, then this one drains and exits —
+# so the common case is a clean handover with nothing dropped, ~12 minutes
+# before the kill would land. See apps/api/src/selfHeal.ts for the derivation
+# and infra/cp-handover.sh for the mechanism. Everything below still applies
+# unchanged: if the handover is refused, fails, or is outrun by a faster climb,
+# the cgroup killer is what stops this from becoming a node problem.
+#
+# This is also why the 2*MemoryMax < node RAM arithmetic below is load-bearing
+# for the self-heal and not just for deploys: during a handover the outgoing
+# colour is at ~3 GB and still climbing while the incoming one boots.
+# Kill every process in the cgroup on OOM rather than just the trigger, so a
+# restart never inherits a half-dead child.
+OOMPolicy=kill
 # Graceful drain: server.ts traps SIGTERM (503 + Retry-After, finish in-flight,
 # close WS with 1012, exit). Give it room beyond the 30s drain before SIGKILL.
 KillSignal=SIGTERM

@@ -1,7 +1,9 @@
 import { test, expect, describe } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
-  markCordonsAnnounced, decideDeliveries,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -12,7 +14,7 @@ const cfg: Config = {
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -152,6 +154,70 @@ describe('evaluate', () => {
     expect(a.map(x => x.key)).toEqual(['user_denied']);
     expect(a[0].message).toContain('REFUSED');
   });
+
+  // ── 2026-08-12: the platform destroyed recoverable customer data, silently ──
+  //
+  // The reconciler deleted sbx_01KZP370WDB8DGYNAQM1B875VR at 09:31:34 while it
+  // held a completed 4.87 GB backup. Every check in this file stayed green,
+  // because nothing was unhealthy — the platform was working exactly as written.
+  // A customer told us thirty hours later.
+  describe('restorable data destroyed by the platform', () => {
+    test('ONE occurrence pages — this is not a threshold situation', () => {
+      // Six occurrences in the twelve days the ledger has existed, and the
+      // incident that prompted this was a single sandbox. Any "2 or more"
+      // version of this check would have stayed silent for it.
+      expect(evaluate({ ...zero, restorableDestroyed: 0 }, cfg)).toHaveLength(0);
+      const a = evaluate({ ...zero, restorableDestroyed: 1 }, cfg);
+      expect(a.map(x => x.key)).toEqual(['restorable_destroyed']);
+      expect(a[0].severity).toBe('critical');
+      expect(a[0].count).toBe(1);
+    });
+
+    test('the message states exactly what was measured, and the deadline', () => {
+      // This repo's recurring alert defect is a page that measures something
+      // ADJACENT to what it names, leaving the reader to go and find out what
+      // actually happened. Everything needed to act is in the text: how many,
+      // which sandbox and org, the recorded cause, that a completed backup
+      // existed, how to put it back, and when that stops being possible.
+      const detail = 'sbx_01KZP370WDB8DGYNAQM1B875VR (org_01KVE121TXMT2H3JW4RAETZ3FV, reconcile: stuck starting, guest dead)';
+      const m = evaluate({ ...zero, restorableDestroyed: 1 }, cfg, Number.MAX_SAFE_INTEGER, '', detail)[0].message;
+      expect(m, 'how many').toContain('1 sandbox(es)');
+      expect(m, 'that WE did it, not a user').toContain('DESTROYED BY THE PLATFORM');
+      expect(m, 'that a completed backup existed').toContain('COMPLETED backup');
+      expect(m, 'which sandbox').toContain('sbx_01KZP370WDB8DGYNAQM1B875VR');
+      expect(m, 'which org').toContain('org_01KVE121TXMT2H3JW4RAETZ3FV');
+      expect(m, 'the recorded cause').toContain('reconcile: stuck starting, guest dead');
+      expect(m, 'how to undo it').toContain('/restore-from-backup');
+      expect(m, 'that recovery expires').toContain('90 days');
+    });
+
+    test('with no detail the page still says what happened', () => {
+      // The detail query is a separate check and can degrade on its own; the
+      // count must never page as a bare number with no explanation.
+      const m = evaluate({ ...zero, restorableDestroyed: 2 }, cfg)[0].message;
+      expect(m).toContain('2 sandbox(es)');
+      expect(m).toContain('detail unavailable');
+    });
+
+    test('it fires with every other metric healthy', () => {
+      // The reason it exists. Hosts fine, queues empty, disk fine — and we just
+      // deleted a customer's restorable sandbox.
+      expect(evaluate({ ...zero, restorableDestroyed: 1 }, cfg).map(x => x.key))
+        .toEqual(['restorable_destroyed']);
+    });
+
+    test('a second occurrence is WORSE and re-pages; the same one does not', () => {
+      // The re-notify gate is what keeps a one-per-hour reminder from becoming a
+      // two-minute drumbeat, and what makes a NEW destruction news immediately.
+      const first = evaluate({ ...zero, restorableDestroyed: 1 }, cfg);
+      const s1 = decideDeliveries(first, {}, 1_000_000);
+      expect(s1.send.map(a => a.key)).toEqual(['restorable_destroyed']);
+      const same = decideDeliveries(first, s1.next, 1_060_000);
+      expect(same.send, 'the same destruction is not new information').toEqual([]);
+      const more = decideDeliveries(evaluate({ ...zero, restorableDestroyed: 2 }, cfg), s1.next, 1_120_000);
+      expect(more.send.map(a => a.key), 'a second sandbox destroyed IS').toEqual(['restorable_destroyed']);
+    });
+  });
 });
 
 describe('formatPayload', () => {
@@ -181,9 +247,19 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'readyHosts', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
+  'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
+  // The post-cutover billing watch. Each degenerates to one indexed app_config
+  // lookup while no coverage boundary is set, so they cost nothing on a fleet
+  // that has not cut over and cannot fire before one exists.
+  'cutoverUncoveredRows', 'cutoverStraddling', 'segmentInvariantBreaches',
+  // The writer fence. Like the three above it degenerates to one indexed lookup
+  // while no coverage boundary is set, so it costs nothing on a fleet that has
+  // not cut over and cannot fire before one exists.
+  'writerFenceHits',
+  'fenceMissing',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -751,6 +827,40 @@ describe('Better Stack delivery', () => {
 // green and nothing paged. We learned about it when the customer wrote
 // "why.. all fails users complain wtf". That is the gap this closes.
 
+describe('the connection-leak threshold tracks the connection ARCHITECTURE', () => {
+  // 2026-08-12: prod moved from PlanetScale's transaction pooler (:6432) to a
+  // DIRECT connection (:5432), because the pooler was routing a majority of
+  // write transactions to a read-only backend — 2,000 SQLSTATE 25006 errors.
+  //
+  // Pooled, our 8+8 pool multiplexed onto ~5 server backends. Direct, every
+  // client connection IS a backend, so the same healthy pool shows as 16 — and
+  // the old `>= 16` threshold fired on the new steady state within two hours.
+  // Measured at the time: 16 ours / 28 total / 100 max, and ZERO idle
+  // connections older than 5 minutes, which is what an actual leak looks like.
+  const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+    fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+  const leakAt = (n: number) => evaluate({ ...zero, ourDbConns: n }, cfg, Number.MAX_SAFE_INTEGER)
+    .filter((a) => a.key === 'db_conn_leak');
+
+  test('THE FALSE POSITIVE: a healthy direct pool (16) does not page', () => {
+    expect(leakAt(16).length).toBe(0);
+  });
+
+  test('a blue-green swap (~32) does not page', () => {
+    expect(leakAt(32).length).toBe(0);
+  });
+
+  test('a genuinely leaked colour still pages', () => {
+    expect(leakAt(34).length).toBe(1);
+    expect(leakAt(60).length).toBe(1);
+  });
+
+  test('it stays critical, and fires well before the server is exhausted at 100', () => {
+    expect(leakAt(34)[0].severity).toBe('critical');
+  });
+});
+
 describe('failed builds', () => {
   const m = (over: Partial<Metrics> = {}): Metrics => ({
     stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
@@ -784,4 +894,135 @@ describe('failed builds', () => {
 test('the test config covers every key readConfig produces', () => {
   const missing = Object.keys(readConfig({})).filter(k => !(k in cfg));
   expect(missing).toEqual([]);
+});
+
+// ── The CP-froze fingerprint ────────────────────────────────────────────────
+// On 2026-08-08 the control plane wedged at 19:02:34 and NOTHING paged for
+// thirteen minutes — a customer found it. Every host-side check stayed green,
+// correctly: the hosts were fine. The thing that was broken was the CP, and
+// nothing watched that. status_samples is written by the CP's own 1-minute
+// sampler, so its age is a direct liveness signal for the process.
+import { evaluate as evalCp } from './alert-cron';
+
+const cpBase = (over: Partial<Record<string, number>> = {}) => ({
+  stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0,
+  ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0,
+  recurringFailure: 0, readyHosts: 3, hostVmLoss: 0, userFacingDenials: 0,
+  fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, cpSamplerStaleSec: 0, ...over,
+}) as any;
+
+test('THE INCIDENT: a wedged CP pages even though every host is healthy', () => {
+  // 19:02:34 → 19:15:25 was 771s of silence with all three hosts fine.
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 771 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).toContain('cp_sampler_stale');
+});
+
+test('a normal sample cadence is silent', () => {
+  for (const age of [0, 30, 61, 120]) {
+    const keys = evalCp(cpBase({ cpSamplerStaleSec: age }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+      .map((a: any) => a.key);
+    expect(keys).not.toContain('cp_sampler_stale');
+  }
+});
+
+test('one missed sample or a blue-green swap does NOT page', () => {
+  // The sampler runs every 60s and a swap blips it. Paging on a single miss is
+  // how a channel gets muted — 179s is still under the three-sample threshold.
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 179 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).not.toContain('cp_sampler_stale');
+});
+
+test('the boundary is three missed samples', () => {
+  const at = (n: number) => evalCp(cpBase({ cpSamplerStaleSec: n }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key).includes('cp_sampler_stale');
+  expect(at(179)).toBe(false);
+  expect(at(180)).toBe(true);
+});
+
+test('a fresh install with no samples is not an incident', () => {
+  // The query returns 0 for an empty table; that must read as healthy, not as
+  // "infinitely stale".
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 0 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).not.toContain('cp_sampler_stale');
+});
+
+test('it names the CP, not the fleet — the 2026-08-08 misdiagnosis', () => {
+  // A night was lost reading host_silent as "the hosts died". The message has
+  // to say the hosts are fine and point at the CP.
+  const a = evalCp(cpBase({ cpSamplerStaleSec: 771 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .find((x: any) => x.key === 'cp_sampler_stale')!;
+  expect(a.message).toMatch(/NOT the fleet/);
+  expect(a.message).toMatch(/pool|mem/);
+  expect(a.severity).toBe('critical');
+});
+
+// ── running sandboxes with no recent off-host copy (2026-08-13) ─────────────
+
+describe('backup_stale', () => {
+  test('ONE unprotected sandbox pages, and pages critical', () => {
+    // Not a threshold-of-N check. The count is how many customers lose their
+    // work the next time a host hard-resets, and the fleet does that every 7-10
+    // days. Everything else on this page is recoverable; this is not.
+    expect(evaluate({ ...zero, staleBackups: 0 }, cfg).map(a => a.key)).not.toContain('backup_stale');
+    const a = evaluate({ ...zero, staleBackups: 1 }, cfg).find(x => x.key === 'backup_stale')!;
+    expect(a.severity).toBe('critical');
+    expect(a.count).toBe(1);
+  });
+
+  test('the page distinguishes itself from the backup deficit and NAMES the sandboxes', () => {
+    // A responder who reads "backups are behind" will close it: backups ARE
+    // behind, permanently and by design (measured demand 27-37/h per host vs
+    // 14.6-33.7/h achieved). The message has to say this is not that.
+    //
+    // And it has to name the rows rather than hand over a query. PROD
+    // 2026-08-16: ten firings, none naming anything. The two real sandboxes
+    // behind the 13:33:56Z page (18.3 h and 17.5 h unprotected) had STOPPED by
+    // 13:35 — two minutes later. The shipped SELECT also filters
+    // state='running' AS IT IS NOW, so running it late returns nothing and a
+    // TRUE page reads as a false one. A correct alert nobody can act on gets
+    // learned as noise, which is how the eleventh one gets ignored too.
+    const detail = 'sbx_01M03DFTGJ (host_64C8, 18.3h since last backup), sbx_01M03BCXMS (host_64C8, 17.5h since last backup)';
+    const a = evaluate({ ...zero, staleBackups: 2 }, cfg, undefined, '', '', detail)
+      .find(x => x.key === 'backup_stale')!;
+    expect(a.message).toMatch(/not the backup deficit/i);
+    expect(a.message).toContain(detail);
+    expect(a.message).not.toMatch(/SELECT id, host_id/); // no stale-by-design query
+  });
+
+  test('a detail query that failed degrades to a usable page, not a lie', () => {
+    // gather() returns '' for a check that failed or returned a malformed row.
+    // The page must still fire — the exposure is real whether or not we could
+    // name it — and must say the names are missing rather than print an empty
+    // list that reads as "nothing is affected".
+    const a = evaluate({ ...zero, staleBackups: 3 }, cfg, undefined, '', '', '')
+      .find(x => x.key === 'backup_stale')!;
+    expect(a.severity).toBe('critical');
+    expect(a.count).toBe(3);
+    expect(a.message).toMatch(/detail unavailable/);
+  });
+
+  test('the detail query and the count share ONE predicate', () => {
+    // A body naming 3 boxes under a headline of 2 is worse than no body. The
+    // two queries are the same WHERE clause; assert they stay that way rather
+    // than trusting a comment.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    const pred = /state = 'running' AND deleted_at IS NULL\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
+    const hits = src.match(pred) ?? [];
+    if (hits.length !== 2) {
+      throw new Error(`expected the staleBackups count and staleBackupDetail to share one predicate, found ${hits.length} copies — they have drifted`);
+    }
+  });
+
+  test('MUTANT: the threshold is not an env knob', () => {
+    // Every other number here is readConfig()-tunable. This one is derived from
+    // measured achieved throughput, and a threshold you can tune from the
+    // environment is a threshold that gets tuned until it stops firing.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    expect(src).not.toMatch(/PT_ALERT_BACKUP_STALE/);
+    expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
+    expect(BACKUP_STALE_MIN).toBe(360);
+  });
 });

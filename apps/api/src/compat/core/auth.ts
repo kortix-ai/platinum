@@ -40,9 +40,9 @@ export async function authenticateCompat(req: Request, vendor: CompatVendor): Pr
   const token = extractCompatToken(req, vendor);
   if (!token) return null;
   const auth = await authenticate(token);
-  // Host credentials are confined to the host-agent's own endpoints and never
+  // Machine credentials are confined to their own agent endpoints and never
   // legitimately appear on this surface. Denied here, at the resolver every
   // compat entry point shares, rather than in each router.
-  if (auth?.role === 'host') return null;
+  if (auth?.role === 'host' || auth?.role === 'cache') return null;
   return auth;
 }

@@ -9,6 +9,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
+import { hostHealthGate, ramAllocRatio } from './scheduler';
 
 export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outage';
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
@@ -37,15 +38,31 @@ export async function computeComponents(): Promise<Component[]> {
   //    sandbox here" test). One component across the whole fleet — but it still
   //    shows degraded when hosts go missing (ready < known), so an aggregate
   //    can't hide a partial failure behind green.
+  // placeable REUSES hostHealthGate() — the scheduler's own exported predicate —
+  // rather than restating a subset of it. This used to hand-roll cpu_used_pct +
+  // proxy_reachable and silently omitted three gates the scheduler enforces
+  // (disk used% <= 90, load1 <= cpu_total x 1.5, cordoned <> 'true') plus the
+  // RAM RESERVE, checking raw headroom > 0 instead of the reserve line.
+  //
+  // The failure that mattered: every host cordoned (the reconciler does this on
+  // slow-boot or disk pressure) or disk-saturated means NOTHING can be
+  // scheduled — a total placement outage — while this query still counted them
+  // placeable and the PUBLIC status page, and the 90-day uptime number built
+  // from it, both reported "operational". A status page that cannot see an
+  // outage is worse than no status page: it is used as evidence there isn't one.
+  //
+  // Same shape as the other bugs found 2026-08-11: two components disagreeing
+  // about the same question, with only one of them authoritative. The cure is
+  // to have one predicate, not two that must be kept in sync by hand — the
+  // scheduler is the authority on what it will actually place on.
   const f = ((await db.execute(sql`
     SELECT count(*) FILTER (WHERE state <> 'gone')                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
                               AND (cpu_total - cpu_allocated) > 0
-                              AND (ram_total_mb - ram_allocated_mb) > 0
+                              AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) > 0
                               AND (disk_total_gb - disk_allocated_gb) > 0
-                              AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${cfgNumber(K.CPU_REFUSE_PCT)}
-                              AND COALESCE(proxy_reachable, true)) AS placeable
+                              AND ${hostHealthGate()}) AS placeable
       FROM hosts
   `)) as any[])[0];
   const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);

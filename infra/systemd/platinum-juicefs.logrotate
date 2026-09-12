@@ -1,0 +1,11 @@
+/var/lib/platinum/juicefs/log/*/*.log /var/lib/platinum/juicefs/attachments/*/virtiofsd.log {
+    daily
+    size 10M
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}

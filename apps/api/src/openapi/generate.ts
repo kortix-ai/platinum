@@ -11,7 +11,15 @@
 // graceful-degradation contract as SUMMARIES) — a static overlay, so this stays
 // DB-free and needs no @hono/zod-openapi route migration.
 import type { Hono } from 'hono';
-import { COMPONENTS, REQUEST_BODIES, RESPONSES, QUERY_PARAMS } from './registry';
+import {
+  COMPONENTS,
+  REQUEST_BODIES,
+  REQUEST_MEDIA_TYPES,
+  RESPONSE_MEDIA_TYPES,
+  RESPONSES,
+  QUERY_PARAMS,
+  HEADER_PARAMS,
+} from './registry';
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -62,6 +70,15 @@ function tagFor(path: string): string {
 const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/{id}/exec':          'Run a command (argv, no shell)',
   'POST /v1/sandboxes/{id}/run-code':      'Run a code snippet (python | bash | node | sh)',
+  'POST /v1/sandboxes/{id}/processes':                  'Start a managed process (outlives the request)',
+  'GET /v1/sandboxes/{id}/processes':                   'List managed processes (incl. recently exited)',
+  'GET /v1/sandboxes/{id}/processes/{handle}':          'Get one managed process (?wait_ms= to block until exit)',
+  'GET /v1/sandboxes/{id}/processes/{handle}/logs':     'Read process output by absolute offset',
+  'POST /v1/sandboxes/{id}/processes/{handle}/stdin':   'Write to a process’s stdin (or close it)',
+  'POST /v1/sandboxes/{id}/processes/{handle}/signal':  'Signal a process (group by default)',
+  'POST /v1/sandboxes/{id}/processes/{handle}/resize':  'Resize a PTY process’s window',
+  'DELETE /v1/sandboxes/{id}/processes/{handle}':       'Kill a process (record retained)',
+  'GET /v1/sandboxes/{id}/processes/{handle}/stream':   'Stream process output (SSE)',
   'GET /v1/sandboxes/{id}/terminal':       'Interactive terminal (WebSocket PTY)',
   'GET /v1/sandboxes/{id}/files':          'Download a file (raw bytes)',
   'PUT /v1/sandboxes/{id}/files':          'Upload a file (raw body, ?path= & ?mode=)',
@@ -106,21 +123,146 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
   return out;
 }
 
-export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<string, unknown> {
+export interface OpenApiFeatureOptions {
+  /** Global rollout gate. Per-org authorization is still enforced at runtime. */
+  sharedVolumes?: boolean;
+  /** JuiceFS is independently dark-launched; its async operations must not
+   * appear in a contract merely because object-FUSE Shared Volumes are on. */
+  juicefsVolumes?: boolean;
+  /** Git workspaces are independently capability-gated even when JuiceFS
+   * volumes are advertised. A dark launch must remain undiscoverable. */
+  juicefsGitWorkspaces?: boolean;
+}
+
+// `sharedVolumes` is the legacy object-FUSE beta; JuiceFS is deliberately
+// independent. Preserve the old `{ sharedVolumes: false }` call site's local
+// only behavior, while allowing the server's explicit
+// `{ sharedVolumes: false, juicefsVolumes: true }` state to advertise JuiceFS
+// rather than accidentally erasing its `type: shared` contract.
+function featureState(features: OpenApiFeatureOptions) {
+  const objectFuse = features.sharedVolumes !== false;
+  const juicefs = features.juicefsVolumes === true
+    || (features.sharedVolumes !== false && features.juicefsVolumes !== false);
+  // Preserve the long-standing standalone generator default (all registered
+  // components) for tooling/tests that do not model runtime flags. The server
+  // always supplies its explicit flag, where false hides the entire namespace.
+  const git = juicefs && features.juicefsGitWorkspaces !== false;
+  return { objectFuse, juicefs, git };
+}
+
+function requestBodyFor(key: string, features: OpenApiFeatureOptions): Record<string, unknown> | undefined {
+  const registered = REQUEST_BODIES[key];
+  if (!registered) return registered;
+  const { objectFuse, juicefs } = featureState(features);
+  if (objectFuse && juicefs) return registered;
+  // The Local product remains public under the master volumes gate. Object-FUSE
+  // and JuiceFS are independently filtered, so the mixed endpoint only
+  // advertises a Shared shape if at least one driver is enabled.
+  const body = structuredClone(registered) as any;
+  if (key === 'POST /v1/volumes') {
+    body.properties.type.enum = objectFuse || juicefs ? ['local', 'shared'] : ['local'];
+    body.properties.driver.enum = ['local', ...(objectFuse ? ['object_fuse'] : []), ...(juicefs ? ['juicefs'] : [])];
+    if (!juicefs) delete body.properties.inode_quota;
+  } else if (key === 'POST /v1/volumes/{id}/attach' && !objectFuse && !juicefs) {
+    delete body.properties.subpath;
+    delete body.properties.mode;
+  } else if (key === 'POST /v1/volumes/{id}/detach' && !objectFuse && !juicefs) {
+    // Local detach uses the volume's compatibility projection and accepts no
+    // required selector body. Retain the object so generated clients can still
+    // send `{}` without inheriting Shared's sandbox/mount selector contract.
+    body.properties = {};
+  } else if (key === 'POST /v1/sandboxes' && !objectFuse && !juicefs) {
+    const item = body.properties?.volumes?.items;
+    if (item?.properties?.subpath) item.properties.subpath = { type: 'string', enum: [''], default: '' };
+    if (item?.properties?.mode) item.properties.mode = { type: 'string', enum: ['rw'], default: 'rw' };
+  }
+  return body;
+}
+
+function componentsFor(features: OpenApiFeatureOptions): Record<string, unknown> {
+  const { objectFuse, juicefs, git } = featureState(features);
+  if (objectFuse && juicefs && git) return COMPONENTS;
+  const schemas = structuredClone(COMPONENTS) as any;
+  if (!objectFuse && !juicefs) {
+    const request = schemas.VolumeAttachmentRequest;
+    if (request?.properties?.subpath) request.properties.subpath = { type: 'string', enum: [''], default: '', description: 'Local Volumes do not support subpaths.' };
+    if (request?.properties?.mode) request.properties.mode = { type: 'string', enum: ['rw'], default: 'rw', description: 'Local Volumes are read/write.' };
+  }
+  const drivers = ['local', ...(objectFuse ? ['object_fuse'] : []), ...(juicefs ? ['juicefs'] : [])];
+  for (const schemaName of ['Volume', 'VolumeAttachment', 'SandboxVolumeAttachment', 'VolumeSnapshot', 'VolumeCreateResponse']) {
+    const driver = schemas[schemaName]?.properties?.driver;
+    if (driver?.enum) driver.enum = driver.enum.filter((value: unknown) => drivers.includes(value as string) || value === null);
+  }
+  if (!juicefs) {
+    for (const schemaName of ['JuicefsVolumeOperation', 'JuicefsVolumeCreateResponse', 'JuicefsCheckpointResponse', 'JuicefsRestoreForkResponse']) {
+      delete schemas[schemaName];
+    }
+    // These values are meaningful only for JuiceFS and should not lead a
+    // client to discover a dark-launched product from the generic Volume
+    // projection.
+    for (const property of ['inode_quota', 'usage_inodes', 'usage_drift_bytes', 'usage_drift_inodes', 'usage_reconciled_at', 'generation', 'write_locked']) {
+      delete schemas.Volume?.properties?.[property];
+    }
+    for (const property of ['logical_bytes', 'inode_count', 'source_generation', 'restore_volume_id', 'retention_until']) {
+      delete schemas.VolumeSnapshot?.properties?.[property];
+    }
+  }
+  if (!git) {
+    for (const schemaName of [
+      'JuicefsGitOperation', 'JuicefsGitProject', 'JuicefsGitWorkspace',
+      'JuicefsGitCheckpoint', 'JuicefsGitMerge', 'JuicefsGitWorkspaceCreateResponse',
+      'JuicefsGitCheckpointCreateResponse', 'JuicefsGitRestoreResponse',
+      'JuicefsGitWorkspaceDeleteResponse', 'JuicefsGitMergeResponse', 'JuicefsGitProjectUsageResponse', 'JuicefsGitProjectDeleteResponse',
+      'JuicefsGitReadPending', 'JuicefsGitRead',
+    ]) delete schemas[schemaName];
+  }
+  return schemas;
+}
+
+function responseSchemaFor(schema: Record<string, unknown>, features: OpenApiFeatureOptions): Record<string, unknown> | undefined {
+  const state = featureState(features);
+  if (state.juicefs && state.git) return schema;
+  const copy = structuredClone(schema) as Record<string, unknown>;
+  const refName = typeof copy.$ref === 'string' ? copy.$ref.split('/').at(-1) : undefined;
+  if (refName?.startsWith('JuicefsGit')) return undefined;
+  if (refName?.startsWith('Juicefs')) return undefined;
+  if (Array.isArray(copy.oneOf)) {
+    const oneOf = copy.oneOf
+      .map((item) => responseSchemaFor(item as Record<string, unknown>, features))
+      .filter((item): item is Record<string, unknown> => item !== undefined);
+    if (!oneOf.length) return undefined;
+    copy.oneOf = oneOf;
+  }
+  return copy;
+}
+
+function responsesFor(key: string, features: OpenApiFeatureOptions): Record<string, Record<string, unknown>> | undefined {
+  const registered = RESPONSES[key];
+  if (!registered) return undefined;
+  const responses: Record<string, Record<string, unknown>> = {};
+  for (const [status, schema] of Object.entries(registered)) {
+    const filtered = responseSchemaFor(schema, features);
+    if (filtered) responses[status] = filtered;
+  }
+  return responses;
+}
+
+export function generateOpenApi(app: Hono<any>, hidden: string[] = [], features: OpenApiFeatureOptions = {}): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
   for (const { method, path, params } of liveOps(app, hidden)) {
     const m = method.toLowerCase();
     const key = `${method} ${path}`;
     const secured = path.startsWith('/v1') || path.startsWith('/internal');
     const pathParams = params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
-    const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? [])];
-    const reqBody = REQUEST_BODIES[key];
+    const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
+    const reqBody = requestBodyFor(key, features);
     // Responses: typed from the registry when present, else the generic 200.
-    const registered = RESPONSES[key];
+    const registered = responsesFor(key, features);
     const responses: Record<string, unknown> = {};
     if (registered) {
       for (const [status, schema] of Object.entries(registered)) {
-        responses[status] = { description: 'OK', content: { 'application/json': { schema } } };
+        const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
+        responses[status] = { description: 'OK', content: { [mediaType]: { schema } } };
       }
     } else {
       responses['200'] = { description: 'OK' };
@@ -131,7 +273,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
       summary: SUMMARIES[key] ?? key,
       operationId: operationId(method, path),
       ...(parameters.length ? { parameters } : {}),
-      ...(reqBody ? { requestBody: { content: { 'application/json': { schema: reqBody } } } } : {}),
+      ...(reqBody ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: reqBody } } } } : {}),
       ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
       responses,
     };
@@ -145,7 +287,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     security: [{ bearerAuth: [] }],
     components: {
       securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } },
-      schemas: COMPONENTS,
+      schemas: componentsFor(features),
     },
     paths: sortedPaths,
   };

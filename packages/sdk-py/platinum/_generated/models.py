@@ -6,7 +6,39 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, ConfigDict, Field, RootModel, conint
+
+
+class Worker(BaseModel):
+    """
+    A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.
+    """
+    name: str
+    script_name: str | None = Field(None, description='The wrangler `name` of the active version; null before the first activation.')
+    version: str | None = Field(None, description='Active version (16 hex, content-addressed); null before the first activation.')
+    prefix: str | None = None
+    cells: Any | None = Field(None, description='Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}.')
+
+
+class WorkerVersion(BaseModel):
+    name: str
+    script_name: str
+    version: str = Field(..., description="First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version.")
+    prefix: str
+    bytes: int
+
+
+class Cell(BaseModel):
+    id: str | None = None
+    state: str | None = None
+
+
+class WorkerActivation(BaseModel):
+    name: str
+    script_name: str
+    version: str
+    cells: list[Cell]
+    restart_required: bool = Field(..., description='celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.')
 
 
 class ExposedPort(BaseModel):
@@ -30,6 +62,52 @@ class FsEntry(BaseModel):
     is_dir: bool
 
 
+class ManagedProc(BaseModel):
+    handle: str = Field(..., description='Opaque id (p_…), unique per agent boot and stable across an in-place agent upgrade.')
+    pid: int
+    cmd: list[str]
+    started_at: int | None = Field(None, description='Unix seconds.')
+    running: bool
+    exit_code: int = Field(..., description='Meaningless while `running` is true — the guest sends 0, not null.')
+    exited_at: int | None = Field(None, description='Unix seconds; 0 while running.')
+    pty: bool | None = None
+    timed_out: bool | None = Field(None, description='The PROCESS hit its own timeout_ms and was killed. Not the same as a wait that timed out.')
+    stdout_len: int | None = None
+    stderr_len: int | None = None
+
+
+class Encoding(Enum):
+    """
+    How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter.
+    """
+    utf8 = 'utf8'
+    base64 = 'base64'
+
+
+class ProcLogs(BaseModel):
+    handle: str | None = None
+    stdout: str
+    stderr: str
+    encoding: Encoding | None = Field(None, description='How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter.')
+    stdout_offset: int = Field(..., description='ABSOLUTE byte count since process start. Send it back as ?stdout_offset= to continue at the next byte.')
+    stderr_offset: int
+    stdout_dropped: int = Field(..., description='Bytes evicted from the ring before this read reached them — a HOLE. Non-zero means the returned data starts at offset + dropped; surface it rather than concatenating across the gap.')
+    stderr_dropped: int
+    running: bool
+    drained: bool | None = Field(None, description='Both output streams reached EOF. When false, final bytes may still arrive even if running is false.')
+    exit_code: int
+    timed_out: bool | None = None
+
+
+class SandboxLogs(BaseModel):
+    source: str = Field(..., description='The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app.')
+    path: str = Field(..., description='Where that log lives inside the guest.')
+    sources: list[str] = Field(..., description="Every source this sandbox's runtime offers, so a client can build its tabs from one call.")
+    exists: bool = Field(..., description='false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty.')
+    lines: list[str] = Field(..., description='The last ?tail= lines (default 200, max 2000), oldest first, without line terminators.')
+    truncated: bool = Field(..., description='The file has more lines than were returned.')
+
+
 class State(Enum):
     pending = 'pending'
     provisioning = 'provisioning'
@@ -48,33 +126,6 @@ class State(Enum):
 class Type(Enum):
     persistent = 'persistent'
     ephemeral = 'ephemeral'
-
-
-class SandboxState(BaseModel):
-    id: str
-    name: str | None
-    orgId: str | None = None
-    templateId: str | None = None
-    hostId: str | None = None
-    state: State
-    type: Type | None = None
-    region: str | None = None
-    datacenter: str | None = None
-    agent_ready: bool | None = None
-    runtime_ready: bool | None = Field(None, description="In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint).")
-    runtime_reason: str | None = Field(None, description='Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.')
-    cpu: int
-    ramMb: int
-    diskGb: int
-    vsockCid: int | None = None
-    internalIp: str | None = None
-    exposedPorts: list[int] | None = None
-    metadata: dict[str, Any] | None = None
-    errorMessage: str | None = None
-    createdAt: str
-    startedAt: str | None = None
-    stoppedAt: str | None = None
-    deletedAt: str | None = None
 
 
 class SandboxCreated(BaseModel):
@@ -105,6 +156,28 @@ class TemplateInfo(BaseModel):
     state: str
 
 
+class ApiError(BaseModel):
+    error: str
+    code: str
+
+
+class Status(Enum):
+    ready = 'ready'
+    in_progress = 'in_progress'
+    failed = 'failed'
+    unavailable = 'unavailable'
+
+
+class TemplateMaterialization(BaseModel):
+    template_id: str
+    status: Status
+    queued: conint(ge=0, le=1)
+    host_id: str | None = None
+    command_id: str | None = None
+    error: str | None = None
+    code: str | None = None
+
+
 class Role(Enum):
     admin = 'admin'
     org = 'org'
@@ -126,6 +199,641 @@ class Identity(BaseModel):
 class Health(BaseModel):
     status: str
     ts: str
+
+
+class Mode(Enum):
+    """
+    Shared Volume access mode. Local Volumes are read/write.
+    """
+    rw = 'rw'
+    ro = 'ro'
+
+
+class VolumeAttachmentRequest(BaseModel):
+    """
+    A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    volume_id: str
+    mount_path: str = Field(..., description='Absolute guest path. System directories and conflicting mount paths are refused.')
+    subpath: str | None = Field(None, description='Relative Shared Volume subtree. Empty means the volume root.')
+    mode: Mode | None = Field(None, description='Shared Volume access mode. Local Volumes are read/write.')
+
+
+class Mode1(Enum):
+    rw = 'rw'
+    ro = 'ro'
+
+
+class Driver(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
+    juicefs = 'juicefs'
+    NoneType_None = None
+
+
+class State1(Enum):
+    pending = 'pending'
+    attached = 'attached'
+    detaching = 'detaching'
+    detached = 'detached'
+    failed = 'failed'
+
+
+class VolumeAttachment(BaseModel):
+    id: str
+    volume_id: str
+    sandbox_id: str
+    host_id: str | None = None
+    mount_path: str
+    subpath: str
+    mode: Mode1
+    driver: Driver | None = None
+    state: State1
+    error: str | None = None
+    attached_at: str | None = None
+    detached_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class Type1(Enum):
+    local = 'local'
+    shared = 'shared'
+
+
+class Driver1(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
+    juicefs = 'juicefs'
+
+
+class SandboxVolumeAttachment(BaseModel):
+    """
+    Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    volume_id: str
+    type: Type1
+    driver: Driver1 | None = None
+    mount_path: str
+    subpath: str
+    mode: Mode1
+
+
+class VolumePolicyError(BaseModel):
+    """
+    A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.
+    """
+    model_config = ConfigDict(
+        extra='allow',
+    )
+    error: str
+    code: str = Field(..., description='For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.')
+    snapshot_id: str | None = None
+
+
+class State2(Enum):
+    resuming = 'resuming'
+
+
+class SandboxCloneResult(BaseModel):
+    id: str
+    cloned_from: str
+    snapshot_id: str
+    state: State2
+    warning: str | None = None
+
+
+class SandboxForkResult(BaseModel):
+    id: str
+    forked_from: str
+    snapshot_id: str
+    state: State2
+    snapshot_size_bytes: conint(ge=0) | None = None
+    snapshot_took_ms: conint(ge=0) | None = None
+    warning: str | None = None
+
+
+class Volume(BaseModel):
+    id: str
+    name: str
+    type: Type1
+    driver: Driver1 | None = None
+    size_gb: conint(ge=1, le=500)
+    state: str
+    host_id: str | None = None
+    mount_path: str | None = None
+    attachment_count: conint(ge=0) | None = None
+    attachments: list[VolumeAttachment] | None = None
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.')
+    inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
+    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count.')
+    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift.')
+    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift.')
+    usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
+    generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
+    write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')
+    object_count: conint(ge=0) | None = None
+    usage_updated_at: str | None = None
+    created_at: str | None = None
+    deleted_at: str | None = None
+    deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
+    deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
+    deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
+
+
+class Local(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class Shared(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class Juicefs(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    enabled: bool
+    available: bool
+
+
+class VolumeAvailability(BaseModel):
+    """
+    Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    local: Local
+    shared: Shared
+    juicefs: Juicefs
+
+
+class Driver3(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
+
+
+class VolumeCreateResponse(BaseModel):
+    """
+    Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type1
+    driver: Driver3 | None = None
+    size_gb: int
+    state: str
+    mount_path: str | None = None
+    host_id: str | None = None
+    attachment_id: str | None = None
+    attached_to: str | None = None
+    device_path: str | None = None
+    auto_attach: dict[str, Any] | None = None
+
+
+class State4(Enum):
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class VolumeDeleteResponse(BaseModel):
+    """
+    Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.
+    """
+    id: str
+    state: State4
+
+
+class VolumeLocalAttachResponse(BaseModel):
+    """
+    Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    attachment_id: str | None = None
+    sandbox_id: str | None = None
+    mount_path: str | None = None
+    device_path: str | None = None
+    state: str | None = None
+
+
+class VolumeLocalDetachResponse(BaseModel):
+    """
+    Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    attachment_id: str | None = None
+    state: str
+
+
+class VolumeRenameResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type1
+
+
+class Driver4(Enum):
+    local = 'local'
+    object_fuse = 'object_fuse'
+    juicefs = 'juicefs'
+
+
+class State5(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    failed = 'failed'
+    restoring = 'restoring'
+    restored = 'restored'
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class VolumeSnapshot(BaseModel):
+    """
+    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.
+    """
+    id: str
+    volume_id: str
+    type: Type1 | None = None
+    driver: Driver4 | None = None
+    state: State5
+    manifest_key: str | None = None
+    object_count: conint(ge=0) | None = None
+    size_bytes: conint(ge=0) | None = None
+    logical_bytes: conint(ge=0) | None = Field(None, description='Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count.')
+    inode_count: conint(ge=0) | None = Field(None, description='Logical checkpoint inode count.')
+    error: str | None = None
+    source_generation: int | None = None
+    restore_volume_id: str | None = None
+    retention_until: str | None = None
+    created_at: str | None = None
+    completed_at: str | None = None
+
+
+class Kind(Enum):
+    bootstrap = 'bootstrap'
+    create = 'create'
+    resize = 'resize'
+    usage = 'usage'
+    checkpoint = 'checkpoint'
+    snapshot_delete = 'snapshot_delete'
+    restore = 'restore'
+    delete = 'delete'
+    attach = 'attach'
+    detach = 'detach'
+    git_workspace_create = 'git_workspace_create'
+    git_checkpoint = 'git_checkpoint'
+    git_restore = 'git_restore'
+    git_workspace_delete = 'git_workspace_delete'
+    git_merge = 'git_merge'
+    git_project_usage = 'git_project_usage'
+    git_project_delete = 'git_project_delete'
+
+
+class State6(Enum):
+    pending = 'pending'
+    dispatched = 'dispatched'
+    running = 'running'
+    succeeded = 'succeeded'
+    failed = 'failed'
+    uncertain = 'uncertain'
+    cancelled = 'cancelled'
+
+
+class ManualResolution(Enum):
+    bootstrap_identity = 'bootstrap_identity'
+    attachment_transport = 'attachment_transport'
+    namespace_mutation = 'namespace_mutation'
+    git_workspace = 'git_workspace'
+    usage_evidence = 'usage_evidence'
+    NoneType_None = None
+
+
+class JuicefsVolumeOperation(BaseModel):
+    """
+    Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    operation_id: str
+    kind: Kind
+    state: State6
+    volume_id: str | None = None
+    target_volume_id: str | None = None
+    attachment_id: str | None = None
+    snapshot_id: str | None = None
+    error: str | None = None
+    manual_required: bool | None = Field(None, description='True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation.')
+    manual_resolution: ManualResolution | None = None
+    created_at: str
+    completed_at: str | None = None
+    poll_after_ms: conint(ge=0) | None = Field(None, description='Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay.')
+
+
+class Type6(Enum):
+    shared = 'shared'
+
+
+class Driver5(Enum):
+    juicefs = 'juicefs'
+
+
+class State7(Enum):
+    pending = 'pending'
+
+
+class JuicefsVolumeCreateResponse(BaseModel):
+    """
+    Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    type: Type6
+    driver: Driver5
+    size_gb: conint(ge=1)
+    inode_quota: conint(ge=1)
+    state: State7
+    operation_id: str
+
+
+class JuicefsCheckpointResponse(BaseModel):
+    """
+    Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    volume_id: str
+    driver: Driver5
+    operation: JuicefsVolumeOperation
+
+
+class JuicefsRestoreForkResponse(BaseModel):
+    """
+    Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    operation: JuicefsVolumeOperation
+    target_volume_id: str
+    source_volume_id: str
+    snapshot_id: str
+
+
+class State8(Enum):
+    pending = 'pending'
+    dispatched = 'dispatched'
+    running = 'running'
+    succeeded = 'succeeded'
+    failed = 'failed'
+    uncertain = 'uncertain'
+    cancelled = 'cancelled'
+
+
+class Kind1(Enum):
+    git_workspace_create = 'git_workspace_create'
+    git_checkpoint = 'git_checkpoint'
+    git_restore = 'git_restore'
+    git_workspace_delete = 'git_workspace_delete'
+    git_merge = 'git_merge'
+    git_project_usage = 'git_project_usage'
+    git_project_delete = 'git_project_delete'
+
+
+class JuicefsGitOperation(BaseModel):
+    """
+    Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    state: State8
+    kind: Kind1
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    manual_required: bool
+    manual_resolution: ManualResolution | None
+    created_at: str
+    updated_at: str
+
+
+class State9(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    conflicted = 'conflicted'
+    failed = 'failed'
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class JuicefsGitProject(BaseModel):
+    """
+    Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    default_branch: str
+    default_commit: str | None = None
+    quota_bytes: conint(ge=1)
+    inode_quota: conint(ge=1)
+    logical_bytes: conint(ge=0) | None
+    logical_inodes: conint(ge=0) | None
+    usage_reconciled_at: str | None
+    state: State9
+    created_at: str
+    updated_at: str
+
+
+class State10(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    checkpointing = 'checkpointing'
+    restoring = 'restoring'
+    deleting = 'deleting'
+    retained = 'retained'
+    conflicted = 'conflicted'
+    failed = 'failed'
+    deleted = 'deleted'
+
+
+class JuicefsGitWorkspace(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    project_id: str
+    volume_id: str
+    sandbox_id: str
+    attachment_id: str
+    branch: str
+    base_commit: str | None
+    head_commit: str | None
+    head_tree: str | None
+    state: State10
+    generation: conint(ge=1)
+    retention_until: str | None
+    last_checkpoint_at: str | None
+    created_at: str
+    updated_at: str
+
+
+class State11(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    failed = 'failed'
+    deleted = 'deleted'
+
+
+class JuicefsGitCheckpoint(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    branch: str
+    commit: str | None
+    tree: str | None
+    message: str
+    state: State11
+    created_at: str
+    completed_at: str | None
+    restored_at: str | None
+
+
+class State12(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    conflicted = 'conflicted'
+    failed = 'failed'
+
+
+class JuicefsGitMerge(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    source_branch: str
+    target_branch: str
+    commit: str | None
+    tree: str | None
+    state: State12
+    conflict_code: str | None
+    created_at: str
+    completed_at: str | None
+
+
+class JuicefsGitWorkspaceCreateResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    workspace_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitCheckpointCreateResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    checkpoint_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitRestoreResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    checkpoint_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitWorkspaceDeleteResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitMergeResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    merge_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitProjectUsageResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    project_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitProjectDeleteResponse(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    project_id: str
+    operation: JuicefsGitOperation
+
+
+class JuicefsGitRead(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    status: str | None = None
+    diff: str | None = None
+    log: str | None = None
+    branches: str | None = None
+
+
+class Type7(Enum):
+    file = 'file'
+    directory = 'directory'
+
+
+class SharedVolumeFileEntry(BaseModel):
+    path: str
+    name: str
+    type: Type7
+    size_bytes: conint(ge=0) | None = None
+    etag: str | None = None
+    last_modified: str | None = None
 
 
 class OnEcho(Enum):
@@ -173,7 +881,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State1(Enum):
+class State13(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -192,10 +900,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State1 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State13 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State2(Enum):
+class State14(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -228,7 +936,37 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State2 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State14 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
+
+
+class SandboxState(BaseModel):
+    id: str
+    name: str | None
+    orgId: str | None = None
+    templateId: str | None = None
+    hostId: str | None = None
+    state: State
+    type: Type | None = None
+    region: str | None = None
+    datacenter: str | None = None
+    agent_ready: bool | None = None
+    runtime_ready: bool | None = Field(None, description="In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint).")
+    runtime_reason: str | None = Field(None, description='Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.')
+    cpu: int
+    ramMb: int
+    diskGb: int
+    runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
+    worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
+    vsockCid: int | None = None
+    internalIp: str | None = None
+    exposedPorts: list[int] | None = None
+    volume_attachments: list[SandboxVolumeAttachment] | None = Field(None, description='Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy.')
+    metadata: dict[str, Any] | None = None
+    errorMessage: str | None = None
+    createdAt: str
+    startedAt: str | None = None
+    stoppedAt: str | None = None
+    deletedAt: str | None = None

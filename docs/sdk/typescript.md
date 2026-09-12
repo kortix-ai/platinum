@@ -55,6 +55,7 @@ const sbx = await client.sandboxes.create(
     template: "pt-base",              // or image: <Template> for an inline build
     type: "ephemeral",               // persistent (default) | ephemeral
     region: "fr-par",
+    runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
     ram_mb: 2048,
     disk_gb: 10,
@@ -72,7 +73,7 @@ The spec also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `m
 | `create(spec, opts?)` | Create, returns a `Sandbox` handle |
 | `get(id)` | Full sandbox state |
 | `connect(id)` | Hydrated handle for an existing sandbox |
-| `list({ limit?, offset?, state? })` | `{ rows, total, has_more }` |
+| `list({ limit?, offset?, state?, runtime? })` | `{ rows, total, has_more }` |
 | `iterate({ state?, pageSize? })` | Async generator over every page |
 | `rename(id, name)` | Set or clear the label (`null` clears) |
 | `delete(id)` | Destroy the sandbox |
@@ -89,6 +90,30 @@ await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node |
 ```
 
 `exec` and `runCode` default to a 30 second timeout. Raise it with `{ timeoutMs }`. When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Output is buffered. See [exec](../exec.md).
+
+## Run something that outlives the call
+
+Use `sbx.process` for a server, build, watcher, or REPL that should keep running
+after the starting request returns.
+
+```ts
+const p = await sbx.process.start({ cmd: ["npm", "run", "dev"], cwd: "/app" });
+
+for await (const ev of p.stream()) {
+  if (ev.type === "stdout") process.stdout.write(ev.text);
+  if (ev.type === "exit") break;
+}
+
+await p.signal("SIGTERM");
+```
+
+`sbx.process.start()` returns a `ProcessHandle`. Use it to stream or read output,
+send input, wait for completion, stop the program, or resize a PTY. Use
+`sbx.process.get(handle)` to reconnect later and `sbx.process.list()` to see the
+processes in a sandbox.
+
+See [managed processes](../processes.md) for when to use this API and the
+[API reference](/docs/api) for its complete contract.
 
 ## Work with files
 
@@ -284,3 +309,12 @@ type State = Schemas["schemas"]["SandboxState"];
 ```
 
 Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
+## Workers
+
+```ts
+await pt.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
+const { workers } = await pt.workers.list();            // name, script_name, version, cells
+await pt.workers.activate('pi-agent', version);         // { cells, restart_required }
+```
+
+`manifestFromWrangler(config)` is what `deploy` sends: celld's manifest fields, pinned against one celld wrote.

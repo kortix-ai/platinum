@@ -149,6 +149,100 @@ async function checkCodeLanguages() {
 }
 
 /**
+ * Sessions are a persistent SHELL, not a route that answers — so the assertion
+ * that earns its place here is that state SURVIVES between calls: `cd` in one
+ * command, `pwd` in the next. One process per command would answer every request
+ * with a 200 and still fail that, and it is exactly the failure this surface
+ * exists to rule out. (This block used to be `assertGap('process.sessions')`,
+ * asserting a 501 the toolbox stopped returning once registerSessionRoutes was
+ * mounted — a documented gap that had quietly become a documented feature.)
+ *
+ * Driven through the SDK rather than raw HTTP because the shapes that matter
+ * (cmdId, exitCode, the Command list hanging off a Session) are the ones the
+ * generated client reads back; asserting our own JSON would only prove the
+ * server agrees with itself.
+ */
+async function checkSessions(box) {
+  const proc = box?.process;
+  if (typeof proc?.createSession !== 'function') {
+    return skip('process.sessions', '@daytona/sdk has no createSession()');
+  }
+  // Unique per run: a session id that collided with one left behind by an
+  // earlier run would come back 409 and read as an incompatibility.
+  const sessionId = `ct-${Date.now().toString(36)}`;
+  let deleted = false;
+  try {
+    await proc.createSession(sessionId);
+    record('process.sessions create', true, sessionId);
+
+    // The contract, in two commands: the second can only answer /tmp and `kept`
+    // if it ran in the same shell as the first.
+    const first = await proc.executeSessionCommand(sessionId, { command: 'cd /tmp; export PT_MARK=kept' });
+    record('process.sessions exec', first?.exitCode === 0 && !!first?.cmdId,
+      `exit=${first?.exitCode} cmdId=${first?.cmdId}`);
+    const second = await proc.executeSessionCommand(sessionId, { command: 'pwd; echo $PT_MARK' });
+    const out = String(second?.output ?? '');
+    record('process.sessions keep state across commands', out.includes('/tmp') && out.includes('kept'), JSON.stringify(out));
+
+    // A non-zero exit has to travel or a caller cannot tell a failed step from a
+    // silent one. The subshell is deliberate: a bare `exit 7` would end the
+    // session's own shell, which is a different (and correctly 409) outcome.
+    const failed = await proc.executeSessionCommand(sessionId, { command: '(exit 7)' });
+    record('process.sessions exit code', failed?.exitCode === 7, `exit=${failed?.exitCode}`);
+
+    // runAsync returns as soon as the command is queued on the shell's stdin,
+    // so the exit code has to be reachable by polling afterwards.
+    const bg = await proc.executeSessionCommand(sessionId, { command: 'sleep 1; echo late', runAsync: true });
+    record('process.sessions runAsync returns a cmdId', !!bg?.cmdId, JSON.stringify(bg));
+    if (bg?.cmdId && typeof proc.getSessionCommand === 'function') {
+      let cmd = null;
+      for (let i = 0; i < 40 && cmd?.exitCode === undefined; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        cmd = await proc.getSessionCommand(sessionId, bg.cmdId);
+      }
+      record('process.sessions poll an async command to its exit code', cmd?.exitCode === 0, JSON.stringify(cmd));
+    }
+
+    // Command logs are a KNOWN shape mismatch, not a lost command: the route
+    // answers text/plain while the generated client parses this endpoint as JSON
+    // {output, stdout, stderr} (and its callback overload expects a WebSocket).
+    // Empty strings here mean the server's content type, so it is reported
+    // rather than failed — read apps/api/src/compat/daytona/sessions.ts and
+    // packages/compat-matrix.json (daytona → partial → process.sessions) before
+    // treating either reading as the answer.
+    if (bg?.cmdId && typeof proc.getSessionCommandLogs === 'function') {
+      const logs = await proc.getSessionCommandLogs(sessionId, bg.cmdId);
+      const text = String(logs?.output ?? '');
+      if (text.includes('late')) record('process.sessions command logs', true, JSON.stringify(text));
+      else warn('process.sessions command logs', `client read back ${JSON.stringify(logs)} — text/plain vs the client's JSON shape`);
+    }
+
+    const listed = await proc.listSessions();
+    record('process.sessions list', Array.isArray(listed) && listed.some((s) => s?.sessionId === sessionId),
+      JSON.stringify((listed ?? []).map((s) => s?.sessionId)));
+    const got = await proc.getSession(sessionId);
+    record('process.sessions get reports its commands',
+      got?.sessionId === sessionId && Array.isArray(got?.commands) && got.commands.length > 0,
+      `${got?.sessionId} commands=${got?.commands?.length}`);
+
+    await proc.deleteSession(sessionId);
+    deleted = true;
+    // Delete has to actually take the shell down, not just forget it locally —
+    // a session that survives its own DELETE is a process running in the guest
+    // for the life of the sandbox.
+    const after = await api('GET', `/toolbox/${box.id}/process/session/${sessionId}`);
+    record('process.sessions delete', after.status === 404, `GET after delete → ${after.status}`);
+  } catch (e) {
+    record('process.sessions (threw)', false, e?.message ?? String(e));
+  } finally {
+    if (!deleted) {
+      try { await proc.deleteSession(sessionId); }
+      catch (e) { warn('cleanup session', `${sessionId}: ${e?.message ?? e}`); }
+    }
+  }
+}
+
+/**
  * A volume mount carries volumeId + mountPath + subpath and only the id can be
  * honored. Both of the others must be REFUSED rather than dropped: a subpath is
  * an isolation boundary, and a disagreeing mountPath sends the caller's writes
@@ -228,6 +322,11 @@ try {
   // codeRun() on a JS sandbox could 400 with this suite still green. Each needs
   // its own sandbox, so both run in one block and are torn down together.
   await checkCodeLanguages();
+
+  // Persistent shells. Run on the SAME sandbox as everything else — a session is
+  // one managed process in the guest, and its whole point is that it outlives
+  // the call, so it needs no fixture of its own.
+  await checkSessions(sandbox);
 
   // ── filesystem ─────────────────────────────────────────────────────────
   await sandbox.fs.createFolder('/tmp/ct', '755').catch(() => {});
@@ -355,7 +454,17 @@ try {
 
   // ── documented gaps: a typed 501, never a false success ────────────────
   await checkVolumeMounts();
-  await assertGap('process.sessions', 'POST', `/toolbox/${sandbox.id}/process/session`, { body: { sessionId: 'ct' } });
+  // process.sessions is SERVED — see checkSessions() above. What is still a gap
+  // on that surface is the per-command stdin write, which no route claims and so
+  // reaches the catch-all.
+  //
+  // The entrypoint session is deliberately NOT probed here: `/process/session/
+  // entrypoint` collides with the get-a-session route, so it answers 404 ("no
+  // such session") rather than 501, and asserting 501 would record a failure
+  // that describes routing rather than support. It is documented in
+  // packages/compat-matrix.json instead.
+  await assertGap('process.sessions.commandInput', 'POST',
+    `/toolbox/${sandbox.id}/process/session/ct/command/cmd_1/input`, { body: { input: 'x' } });
   await assertGap('process.pty',      'POST', `/toolbox/${sandbox.id}/process/pty`,     { body: {} });
   await assertGap('git',              'GET',  `/toolbox/${sandbox.id}/git/status?path=/tmp`);
   await assertGap('lsp',              'POST', `/toolbox/${sandbox.id}/lsp/start`,       { body: { languageId: 'typescript' } });

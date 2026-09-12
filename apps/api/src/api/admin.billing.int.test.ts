@@ -10,7 +10,7 @@
 //     moment flags.bill_storage is flipped on.
 //
 // Run: `bun test src/api/admin.billing.test.ts`
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hono } from 'hono';
@@ -18,6 +18,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { adminRoute } from './admin';
+import { _resetAnalyticsCache } from '../analyticsCache';
 
 const ADMIN_TS = readFileSync(join(import.meta.dir, 'admin.ts'), 'utf8');
 
@@ -47,6 +48,14 @@ beforeAll(async () => {
   await event('storage', 3600, 90);  // 3600 GiB-s at 90 µ$/GiB-HOUR → 90 µ$ (NOT 324,000)
 });
 
+// billing.json is served from a 60s TTL cache (analyticsCache.ts), and these
+// tests seed rows and immediately re-request the SAME window — which is a cache
+// HIT computed before the insert. Without this reset the window assertion below
+// is vacuous: delete the `WHERE ts > NOW() - …` clause from the endpoint and it
+// still passes. Clear between tests so each one measures the query, not a
+// snapshot taken by the test before it.
+beforeEach(() => _resetAnalyticsCache());
+
 afterAll(async () => {
   if (!pg) return;
   await cleanupOrg(pg, ORG);
@@ -64,6 +73,21 @@ dbTest('RAM counts BOTH size classes, normalized to MB-seconds', async () => {
   // 0 for every org created after the ram_gib migration.
   expect(Number(row.ramMbSeconds)).not.toBe(100);
   expect(Number(row.ramMbSeconds)).not.toBe(0);
+});
+
+dbTest('requests are a column of their own AND priced into the total — the fourth billed unit, not a hidden one', async () => {
+  // A `sandbox.requests` event (src/requestMeter.ts): quantity = requests, unit_price_micros = pricing.requests_micros.
+  await pg!`INSERT INTO billing_events (id, org_id, sandbox_id, user_id, event_type, size_class, quantity, unit_price_micros, ts)
+            VALUES (${'bill_' + Math.random().toString(36).slice(2)}, ${ORG}, 'sbx_admin_billing_req', null,
+                    'sandbox.requests', 'requests', 5, 7, now())`;
+  try {
+    const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+    const row = rows.find((r) => r.orgId === ORG);
+    expect(Number(row.requests), 'the request count is its own column').toBe(5);
+    expect(Number(row.microsTotal)).toBe(12_490 + 35);            // 5 × 7 micros on top of the uptime + storage revenue
+  } finally {
+    await pg!`DELETE FROM billing_events WHERE sandbox_id = 'sbx_admin_billing_req'`;   // the tests after this one expect 12,490
+  }
 });
 
 dbTest('storage revenue is divided by 3600, like every other reader', async () => {

@@ -25,7 +25,7 @@ test('cgroupIsolation is optional on the heartbeat body and shape-checked when p
   expect(/cgroupIsolation: z\.object\(\{[\s\S]*?\}\)\.optional\(\)/.test(body)).toBe(true);
   // …and the metadata write must be reached on a tick where this is the ONLY
   // field present, or the signal is silently dropped.
-  expect(SRC).toContain('|| body.cgroupIsolation !== undefined) {');
+  expect(SRC).toMatch(/if \([^)]*body\.cgroupIsolation !== undefined[^)]*\) \{/);
 });
 
 test('undefined report is UNKNOWN, never degraded', () => {
