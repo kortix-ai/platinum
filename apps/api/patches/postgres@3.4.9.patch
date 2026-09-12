@@ -1,0 +1,26 @@
+diff --git a/src/connection.js b/src/connection.js
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..ff50e289d95c6c53a8f4733b9cd587cd66a3897a 100644
+--- a/src/connection.js
++++ b/src/connection.js
+@@ -252,6 +252,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+   }
+ 
+   function nextWrite(fn) {
++    // The socket can be gone by the time a DEFERRED write runs. write() sends
++    // small payloads (<1024 B, no callback) via setImmediate(nextWrite), and
++    // closed()/terminate() null `socket` in that gap — on connection recycling
++    // (max_lifetime), a server-side close, or an error. This dereferenced
++    // unconditionally and threw
++    //   TypeError: null is not an object (evaluating 'socket.write')
++    // out of a timer callback, where it is not attached to any query and can
++    // surface as an unhandled rejection (prod 2026-08-29).
++    // Dropping the chunk is correct: the connection is closed, so postgres.js
++    // has already failed or is re-queuing whatever it carried.
++    if (socket === null) {
++      nextWriteTimer !== null && clearImmediate(nextWriteTimer)
++      chunk = nextWriteTimer = null
++      return false
++    }
+     const x = socket.write(chunk, fn)
+     nextWriteTimer !== null && clearImmediate(nextWriteTimer)
+     chunk = nextWriteTimer = null

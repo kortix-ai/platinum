@@ -227,7 +227,14 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
 		noteUncappedVM()
-		return exec.Command(chBinary, chArgs...)
+		cmd := exec.Command(chBinary, chArgs...)
+		// The host-agent itself loads the root-only JuiceFS carrier.  Cloud
+		// Hypervisor inherits its environment by default, so leaving Env nil
+		// would make metadata/S3 credentials readable through the guest VMM.
+		// Keep only the benign process locale/path allowlist used by the other
+		// sandbox child launchers.
+		cmd.Env = sharedVolumeProcessEnv()
+		return cmd
 	}
 	weight := cpu * 100
 	if weight < 100 {
@@ -259,7 +266,9 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
 	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
 	args := append(wrap, chArgs...)
-	return exec.Command("systemd-run", args...)
+	cmd := exec.Command("systemd-run", args...)
+	cmd.Env = sharedVolumeProcessEnv()
+	return cmd
 }
 
 // vmScopeArgs returns the systemd-run --scope arguments (unit + slice + all cgroup
@@ -367,23 +376,57 @@ func verifyLaunchScopeAccepted() error {
 // Fallback identical to launchCH: no systemd-run / slice not loaded → bare exec so
 // dev boxes and un-provisioned hosts still work (just without the CPU shield).
 func launchVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
+	return launchVirtiofsdWithPolicy(sandboxID, cpu, ramMb, sockPath, shareDir, "none", true, true)
+}
+
+// launchSharedVolumeVirtiofsd exports an object-backed attachment rather than
+// the host's generic share. It can safely chroot to that single attachment
+// directory and does not need POSIX ACL or xattr passthrough (neither maps onto
+// object-store semantics). This reduces the host filesystem surface visible to
+// a compromised guest while retaining the same protected supervisor/cgroup
+// contract as launchVirtiofsd.
+func launchSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
+	return launchSharedVolumeVirtiofsdWithScope(sandboxID, cpu, ramMb, sockPath, shareDir, "")
+}
+
+// launchSharedVolumeVirtiofsdWithScope is the Shared Volume variant whose
+// transient systemd scope was committed to attachment metadata before spawn.
+// An empty unit is retained only for capability/unit tests; real attachment
+// admission supplies a durable, generation-specific name.
+func launchSharedVolumeVirtiofsdWithScope(sandboxID string, cpu, ramMb int, sockPath, shareDir, unitName string) *exec.Cmd {
+	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false, unitName, sharedVolumeVirtiofsdMemoryMaxMiB, true)
+}
+
+func launchVirtiofsdWithPolicy(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool) *exec.Cmd {
+	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, sandbox, xattr, posixACL, "", 0, false)
+}
+
+func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool, unitName string, memoryMaxMiB int64, requireScope bool) *exec.Cmd {
 	vfsdArgs := []string{
 		"--socket-path", sockPath,
 		"--shared-dir", shareDir,
-		"--sandbox", "none",
+		"--sandbox", sandbox,
 		"--cache", "auto",
-		"--xattr",
-		"--posix-acl",
 	}
-	if !useSystemdRun() {
-		return exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
+	if xattr {
+		vfsdArgs = append(vfsdArgs, "--xattr")
+	}
+	if posixACL {
+		vfsdArgs = append(vfsdArgs, "--posix-acl")
+	}
+	if !requireScope && !useSystemdRun() {
+		cmd := exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
+		cmd.Env = sharedVolumeProcessEnv()
+		return cmd
 	}
 	// Per-launch unique unit name (same nanosecond-suffix rationale as launchCH:
 	// systemd frees a scope's unit name a few seconds AFTER the process exits, so
 	// a stop+start round-trip inside that window would collide on a fixed name).
 	// Distinct `pt-vfsd-` prefix (not pt-vm-) so cgroupResStatsFor's `pt-vm-*`
 	// glob never mistakes the daemon's scope for the VM's and mis-reports CPU/mem.
-	unitName := fmt.Sprintf("pt-vfsd-%s-%d", sandboxID, time.Now().UnixNano())
+	if unitName == "" {
+		unitName = fmt.Sprintf("pt-vfsd-%s-%d", sandboxID, time.Now().UnixNano())
+	}
 	args := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
@@ -391,8 +434,17 @@ func launchVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string
 		"--property=CPUWeight=200",
 		"--property=IOWeight=100",
 		"--property=TasksMax=64",
-		"--", "/usr/local/bin/virtiofsd",
 	}
+	if memoryMaxMiB > 0 {
+		// Shared virtiofsd switches to cache=never before start, so unlike the
+		// generic cache=auto daemon it can carry a fixed tenant-facing hard cap.
+		// Keep this hard-only: MemoryHigh throttling can wedge the vhost-user
+		// handshake and is not needed for containment.
+		args = append(args, fmt.Sprintf("--property=MemoryMax=%dM", memoryMaxMiB))
+	}
+	args = append(args, "--", "/usr/local/bin/virtiofsd")
 	args = append(args, vfsdArgs...)
-	return exec.Command("systemd-run", args...)
+	cmd := exec.Command("systemd-run", args...)
+	cmd.Env = sharedVolumeProcessEnv()
+	return cmd
 }

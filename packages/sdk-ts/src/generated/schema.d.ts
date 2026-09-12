@@ -4,6 +4,38 @@
  */
 
 export interface paths {
+    "/v1/git-projects/{projectId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1GitprojectsProjectId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-workspaces/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitworkspacesId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1GitworkspacesId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}": {
         parameters: {
             query?: never;
@@ -100,6 +132,54 @@ export interface paths {
         patch: operations["patchV1SecretsId"];
         trace?: never;
     };
+    "/v1/volumes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1VolumesId"];
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFiles"];
+        put: operations["putV1VolumesIdFiles"];
+        post?: never;
+        delete: operations["deleteV1VolumesIdFiles"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/snapshots/{snapshotId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesIdSnapshotsSnapshotId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -108,6 +188,134 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Gitprojects"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-projects/{projectId}/merges": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitprojectsProjectIdMerges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-projects/{projectId}/workspaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitprojectsProjectIdWorkspaces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-workspaces/{id}/branches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitworkspacesIdBranches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-workspaces/{id}/checkpoints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitworkspacesIdCheckpoints"];
+        put?: never;
+        post: operations["postV1GitworkspacesIdCheckpoints"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-workspaces/{id}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitworkspacesIdDiff"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-workspaces/{id}/log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitworkspacesIdLog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-workspaces/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1GitworkspacesIdStatus"];
         put?: never;
         post?: never;
         delete?: never;
@@ -228,6 +436,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes": {
         parameters: {
             query?: never;
@@ -324,6 +548,230 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volume-operations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumeoperationsId"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Volumes"];
+        put?: never;
+        post: operations["postV1Volumes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesAvailability"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/by-name": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesByname"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdAttachments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesDownload"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/stat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesStat"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdSnapshots"];
+        put?: never;
+        post: operations["postV1VolumesIdSnapshots"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Workers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1WorkersName"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-projects/{projectId}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1GitprojectsProjectIdMerge"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-projects/{projectId}/usage/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1GitprojectsProjectIdUsageReconcile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/git-workspaces/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1GitworkspacesIdRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdClone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/exec": {
         parameters: {
             query?: never;
@@ -366,6 +814,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdFilesMkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/fork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdFork"];
         delete?: never;
         options?: never;
         head?: never;
@@ -484,10 +948,248 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/templates/{id}/materialize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesIdMaterialize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/attach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdAttach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdDetach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/copy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesCopy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesMkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesMove"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/presign": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesPresign"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/git/workspaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdGitWorkspaces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/resize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdResize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/snapshots/{snapshotId}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdSnapshotsSnapshotIdRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/usage/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdUsageReconcile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers/{name}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1WorkersNameActivate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workers/{name}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1WorkersNameVersions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from. */
+        Worker: {
+            name: string;
+            /** @description The wrangler `name` of the active version; null before the first activation. */
+            script_name?: string | null;
+            /** @description Active version (16 hex, content-addressed); null before the first activation. */
+            version?: string | null;
+            prefix?: string | null;
+            /** @description Cells serving this worker: a count on the list, rows on GET /v1/workers/{name}. */
+            cells?: unknown;
+        };
+        WorkerVersion: {
+            name: string;
+            script_name: string;
+            /** @description First 16 hex of sha256(bundle) — celld's own version id; the same bundle is the same version. */
+            version: string;
+            prefix: string;
+            bytes: number;
+        };
+        WorkerActivation: {
+            name: string;
+            script_name: string;
+            version: string;
+            cells: {
+                id?: string;
+                state?: string;
+            }[];
+            /** @description celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place. */
+            restart_required: boolean;
+        };
         ExposedPort: {
             port: number;
             url: string;
@@ -545,6 +1247,20 @@ export interface components {
             exit_code: number;
             timed_out?: boolean;
         };
+        SandboxLogs: {
+            /** @description The log that was read. Per runtime: a cell offers celld | boot, a microVM offers app. */
+            source: string;
+            /** @description Where that log lives inside the guest. */
+            path: string;
+            /** @description Every source this sandbox's runtime offers, so a client can build its tabs from one call. */
+            sources: string[];
+            /** @description false when the file is not there (a plain sandbox has no pt-app.log); lines is then empty. */
+            exists: boolean;
+            /** @description The last ?tail= lines (default 200, max 2000), oldest first, without line terminators. */
+            lines: string[];
+            /** @description The file has more lines than were returned. */
+            truncated: boolean;
+        };
         SandboxState: {
             id: string;
             name: string | null;
@@ -565,9 +1281,15 @@ export interface components {
             cpu: number;
             ramMb: number;
             diskGb: number;
+            /** @description Execution backend; one of GET /v1/runtimes. Default microvm. */
+            runtime?: string;
+            /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
+            worker?: string | null;
             vsockCid?: number | null;
             internalIp?: string | null;
             exposedPorts?: number[];
+            /** @description Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy. */
+            volume_attachments?: components["schemas"]["SandboxVolumeAttachment"][];
             metadata?: {
                 [key: string]: unknown;
             };
@@ -601,6 +1323,20 @@ export interface components {
             version?: string;
             state: string;
         };
+        ApiError: {
+            error: string;
+            code: string;
+        };
+        TemplateMaterialization: {
+            template_id: string;
+            /** @enum {string} */
+            status: "ready" | "in_progress" | "failed" | "unavailable";
+            queued: number;
+            host_id?: string;
+            command_id?: string;
+            error?: string;
+            code?: string;
+        };
         Identity: {
             orgId: string;
             /** @enum {string} */
@@ -612,6 +1348,369 @@ export interface components {
         Health: {
             status: string;
             ts: string;
+        };
+        /** @description A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts. */
+        VolumeAttachmentRequest: {
+            volume_id: string;
+            /** @description Absolute guest path. System directories and conflicting mount paths are refused. */
+            mount_path: string;
+            /** @description Relative Shared Volume subtree. Empty means the volume root. */
+            subpath?: string;
+            /**
+             * @description Shared Volume access mode. Local Volumes are read/write.
+             * @enum {string}
+             */
+            mode?: "rw" | "ro";
+        };
+        VolumeAttachment: {
+            id: string;
+            volume_id: string;
+            sandbox_id: string;
+            host_id?: string | null;
+            mount_path: string;
+            subpath: string;
+            /** @enum {string} */
+            mode: "rw" | "ro";
+            /** @enum {string|null} */
+            driver?: "local" | "object_fuse" | "juicefs" | null;
+            /** @enum {string} */
+            state: "pending" | "attached" | "detaching" | "detached" | "failed";
+            error?: string | null;
+            attached_at?: string | null;
+            detached_at?: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        /** @description Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot. */
+        SandboxVolumeAttachment: {
+            volume_id: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            /** @enum {string} */
+            driver?: "local" | "object_fuse" | "juicefs";
+            mount_path: string;
+            subpath: string;
+            /** @enum {string} */
+            mode: "rw" | "ro";
+        };
+        /** @description A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded. */
+        VolumePolicyError: {
+            error: string;
+            /** @description For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported. */
+            code: string;
+            snapshot_id?: string;
+        } & {
+            [key: string]: unknown;
+        };
+        SandboxCloneResult: {
+            id: string;
+            cloned_from: string;
+            snapshot_id: string;
+            /** @enum {string} */
+            state: "resuming";
+            warning?: string;
+        };
+        SandboxForkResult: {
+            id: string;
+            forked_from: string;
+            snapshot_id: string;
+            /** @enum {string} */
+            state: "resuming";
+            snapshot_size_bytes?: number;
+            snapshot_took_ms?: number;
+            warning?: string;
+        };
+        Volume: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            /** @enum {string} */
+            driver?: "local" | "object_fuse" | "juicefs";
+            size_gb: number;
+            state: string;
+            host_id?: string | null;
+            mount_path?: string | null;
+            attachment_count?: number;
+            attachments?: components["schemas"]["VolumeAttachment"][];
+            /** @description Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. */
+            usage_bytes?: number;
+            /** @description JuiceFS logical inode hard quota; null for Local and object-FUSE volumes. */
+            inode_quota?: number | null;
+            /** @description Reconciled JuiceFS logical inode count. */
+            usage_inodes?: number;
+            /** @description Latest JuiceFS logical-byte reconciliation drift. */
+            usage_drift_bytes?: number;
+            /** @description Latest JuiceFS logical-inode reconciliation drift. */
+            usage_drift_inodes?: number;
+            /** @description Timestamp of the last completed JuiceFS usage reconciliation. */
+            usage_reconciled_at?: string | null;
+            /** @description JuiceFS namespace generation. Checkpoints are valid only for their source generation. */
+            generation?: number;
+            /** @description True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers. */
+            write_locked?: boolean;
+            object_count?: number;
+            usage_updated_at?: string | null;
+            created_at?: string;
+            deleted_at?: string | null;
+            /** @description Shared Volume object-reaping start time. */
+            deletion_started_at?: string | null;
+            /** @description Set only after the complete isolated S3 namespace has been reaped. */
+            deletion_completed_at?: string | null;
+            /** @description Sanitized last asynchronous deletion error; the reaper continues retrying. */
+            deletion_error?: string | null;
+        };
+        /** @description Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now. */
+        VolumeAvailability: {
+            local: {
+                enabled: boolean;
+                available: boolean;
+            };
+            shared: {
+                enabled: boolean;
+                available: boolean;
+            };
+            juicefs: {
+                enabled: boolean;
+                available: boolean;
+            };
+        };
+        /** @description Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume. */
+        VolumeCreateResponse: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+            /** @enum {string} */
+            driver?: "local" | "object_fuse";
+            size_gb: number;
+            state: string;
+            mount_path?: string | null;
+            host_id?: string | null;
+            attachment_id?: string;
+            attached_to?: string;
+            device_path?: string;
+            auto_attach?: {
+                [key: string]: unknown;
+            };
+        };
+        /** @description Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed. */
+        VolumeDeleteResponse: {
+            id: string;
+            /** @enum {string} */
+            state: "deleting" | "deleted";
+        };
+        /** @description Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record. */
+        VolumeLocalAttachResponse: {
+            id: string;
+            attachment_id?: string;
+            sandbox_id?: string;
+            mount_path?: string;
+            device_path?: string;
+            state?: string;
+        };
+        /** @description Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id. */
+        VolumeLocalDetachResponse: {
+            id: string;
+            attachment_id?: string;
+            state: string;
+        };
+        VolumeRenameResponse: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "local" | "shared";
+        };
+        /** @description An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment. */
+        VolumeSnapshot: {
+            id: string;
+            volume_id: string;
+            /** @enum {string} */
+            type?: "local" | "shared";
+            /** @enum {string} */
+            driver?: "local" | "object_fuse" | "juicefs";
+            /** @enum {string} */
+            state: "creating" | "ready" | "failed" | "restoring" | "restored" | "deleting" | "deleted";
+            manifest_key?: string | null;
+            object_count?: number;
+            size_bytes?: number;
+            /** @description Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count. */
+            logical_bytes?: number;
+            /** @description Logical checkpoint inode count. */
+            inode_count?: number;
+            error?: string | null;
+            source_generation?: number | null;
+            restore_volume_id?: string | null;
+            retention_until?: string | null;
+            created_at?: string;
+            completed_at?: string | null;
+        };
+        /** @description Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response. */
+        JuicefsVolumeOperation: {
+            id: string;
+            operation_id: string;
+            /** @enum {string} */
+            kind: "bootstrap" | "create" | "resize" | "usage" | "checkpoint" | "snapshot_delete" | "restore" | "delete" | "attach" | "detach" | "git_workspace_create" | "git_checkpoint" | "git_restore" | "git_workspace_delete" | "git_merge" | "git_project_usage" | "git_project_delete";
+            /** @enum {string} */
+            state: "pending" | "dispatched" | "running" | "succeeded" | "failed" | "uncertain" | "cancelled";
+            volume_id?: string | null;
+            target_volume_id?: string | null;
+            attachment_id?: string | null;
+            snapshot_id?: string | null;
+            error?: string | null;
+            /** @description True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation. */
+            manual_required?: boolean;
+            /** @enum {string|null} */
+            manual_resolution?: "bootstrap_identity" | "attachment_transport" | "namespace_mutation" | "git_workspace" | "usage_evidence" | null;
+            created_at: string;
+            completed_at?: string | null;
+            /** @description Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay. */
+            poll_after_ms?: number | null;
+        };
+        /** @description Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly. */
+        JuicefsVolumeCreateResponse: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            type: "shared";
+            /** @enum {string} */
+            driver: "juicefs";
+            size_gb: number;
+            inode_quota: number;
+            /** @enum {string} */
+            state: "pending";
+            operation_id: string;
+        };
+        /** @description Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay. */
+        JuicefsCheckpointResponse: {
+            id: string;
+            volume_id: string;
+            /** @enum {string} */
+            driver: "juicefs";
+            operation: components["schemas"]["JuicefsVolumeOperation"];
+        };
+        /** @description Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten. */
+        JuicefsRestoreForkResponse: {
+            operation: components["schemas"]["JuicefsVolumeOperation"];
+            target_volume_id: string;
+            source_volume_id: string;
+            snapshot_id: string;
+        };
+        /** @description Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned. */
+        JuicefsGitOperation: {
+            id: string;
+            /** @enum {string} */
+            state: "pending" | "dispatched" | "running" | "succeeded" | "failed" | "uncertain" | "cancelled";
+            /** @enum {string} */
+            kind: "git_workspace_create" | "git_checkpoint" | "git_restore" | "git_workspace_delete" | "git_merge" | "git_project_usage" | "git_project_delete";
+            result?: {
+                [key: string]: unknown;
+            } | null;
+            error?: string | null;
+            manual_required: boolean;
+            /** @enum {string|null} */
+            manual_resolution: "bootstrap_identity" | "attachment_transport" | "namespace_mutation" | "git_workspace" | "usage_evidence" | null;
+            created_at: string;
+            updated_at: string;
+        };
+        /** @description Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only. */
+        JuicefsGitProject: {
+            id: string;
+            default_branch: string;
+            default_commit?: string | null;
+            quota_bytes: number;
+            inode_quota: number;
+            logical_bytes: number | null;
+            logical_inodes: number | null;
+            usage_reconciled_at: string | null;
+            /** @enum {string} */
+            state: "creating" | "ready" | "conflicted" | "failed" | "deleting" | "deleted";
+            created_at: string;
+            updated_at: string;
+        };
+        JuicefsGitWorkspace: {
+            id: string;
+            project_id: string;
+            volume_id: string;
+            sandbox_id: string;
+            attachment_id: string;
+            branch: string;
+            base_commit: string | null;
+            head_commit: string | null;
+            head_tree: string | null;
+            /** @enum {string} */
+            state: "creating" | "ready" | "checkpointing" | "restoring" | "deleting" | "retained" | "conflicted" | "failed" | "deleted";
+            generation: number;
+            retention_until: string | null;
+            last_checkpoint_at: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        JuicefsGitCheckpoint: {
+            id: string;
+            branch: string;
+            commit: string | null;
+            tree: string | null;
+            message: string;
+            /** @enum {string} */
+            state: "creating" | "ready" | "failed" | "deleted";
+            created_at: string;
+            completed_at: string | null;
+            restored_at: string | null;
+        };
+        JuicefsGitMerge: {
+            id: string;
+            source_branch: string;
+            target_branch: string;
+            commit: string | null;
+            tree: string | null;
+            /** @enum {string} */
+            state: "creating" | "ready" | "conflicted" | "failed";
+            conflict_code: string | null;
+            created_at: string;
+            completed_at: string | null;
+        };
+        JuicefsGitWorkspaceCreateResponse: {
+            workspace_id: string;
+            operation: components["schemas"]["JuicefsGitOperation"];
+        };
+        JuicefsGitCheckpointCreateResponse: {
+            checkpoint_id: string;
+            operation: components["schemas"]["JuicefsGitOperation"];
+        };
+        JuicefsGitRestoreResponse: {
+            checkpoint_id: string;
+            operation: components["schemas"]["JuicefsGitOperation"];
+        };
+        JuicefsGitWorkspaceDeleteResponse: {
+            operation: components["schemas"]["JuicefsGitOperation"];
+        };
+        JuicefsGitMergeResponse: {
+            merge_id: string;
+            operation: components["schemas"]["JuicefsGitOperation"];
+        };
+        JuicefsGitProjectUsageResponse: {
+            project_id: string;
+            operation: components["schemas"]["JuicefsGitOperation"];
+        };
+        JuicefsGitProjectDeleteResponse: {
+            project_id: string;
+            operation: components["schemas"]["JuicefsGitOperation"];
+        };
+        JuicefsGitRead: {
+            status?: string;
+            diff?: string;
+            log?: string;
+            branches?: string;
+        };
+        SharedVolumeFileEntry: {
+            path: string;
+            name: string;
+            /** @enum {string} */
+            type: "file" | "directory";
+            size_bytes?: number;
+            etag?: string | null;
+            last_modified?: string | null;
         };
         Secret: {
             id: string;
@@ -713,6 +1812,126 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    deleteV1GitprojectsProjectId: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitProjectDeleteResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitProjectDeleteResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GitworkspacesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitWorkspace"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1GitworkspacesId: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @default 30 */
+                    retention_days?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitWorkspaceDeleteResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitWorkspaceDeleteResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesId: {
         parameters: {
             query?: never;
@@ -1138,6 +2357,267 @@ export interface operations {
             };
         };
     };
+    getV1VolumesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1VolumesId: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeDeleteResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeDeleteResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1VolumesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRenameResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdFiles: {
+        parameters: {
+            query?: {
+                path?: string;
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        entries: components["schemas"]["SharedVolumeFileEntry"][];
+                        next_cursor: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1VolumesIdFiles: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        size_bytes: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1VolumesIdFiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                    /** @default false */
+                    recursive?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        deleted: number;
+                        recursive: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1VolumesIdSnapshotsSnapshotId: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+                snapshotId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getHealth: {
         parameters: {
             query?: never;
@@ -1154,6 +2634,320 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Health"];
+                };
+            };
+        };
+    };
+    getV1Gitprojects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitProject"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GitprojectsProjectIdMerges: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitMerge"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GitprojectsProjectIdWorkspaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitWorkspace"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GitworkspacesIdBranches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitRead"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1GitworkspacesIdCheckpoints: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitCheckpoint"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1GitworkspacesIdCheckpoints: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    expected_head?: string | null;
+                    /** @default  */
+                    message?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitCheckpointCreateResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitCheckpointCreateResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1GitworkspacesIdDiff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitRead"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1GitworkspacesIdLog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitRead"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1GitworkspacesIdStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitRead"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };
@@ -1219,6 +3013,8 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 state?: string;
+                runtime?: string;
+                worker?: string;
             };
             header?: never;
             path?: never;
@@ -1289,6 +3085,8 @@ export interface operations {
                         [key: string]: string;
                     };
                     volume_ids?: string[];
+                    /** @description Explicit Local or Shared Volume attachments. May be mixed with `volume_ids`; all mount paths must be distinct. */
+                    volumes?: components["schemas"]["VolumeAttachmentRequest"][];
                     ssh_keys?: string[];
                     /** @enum {string} */
                     language?: "python" | "bash" | "node" | "sh";
@@ -1455,6 +3253,38 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdLogs: {
+        parameters: {
+            query?: {
+                source?: string;
+                tail?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxLogs"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -1790,6 +3620,642 @@ export interface operations {
             };
         };
     };
+    getV1VolumeoperationsId: {
+        parameters: {
+            query?: {
+                wait_ms?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1Volumes: {
+        parameters: {
+            query?: {
+                include_deleted?: string;
+                include_deleting?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1Volumes: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /**
+                     * @default local
+                     * @enum {string}
+                     */
+                    type?: "local" | "shared";
+                    /**
+                     * @description Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes.
+                     * @enum {string}
+                     */
+                    driver?: "local" | "object_fuse" | "juicefs";
+                    /**
+                     * @description Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.
+                     * @default 1
+                     */
+                    size_gb?: number;
+                    /** @description Required for driver=juicefs; the logical inode hard quota. */
+                    inode_quota?: number;
+                    /** @description Local Volume default mount path. Shared Volume paths belong to individual attachments. */
+                    mount_path?: string;
+                    /**
+                     * @description Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.
+                     * @enum {string}
+                     */
+                    mount_path_policy?: "volume_id";
+                    /** @description Local Volume only: pick this sandbox host and attach when it is running. */
+                    sandbox_id?: string;
+                    /** @description Local Volume only: pin the backing disk to this host. */
+                    host_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeCreateResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsVolumeCreateResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description OK */
+            207: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeCreateResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesAvailability: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAvailability"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesByname: {
+        parameters: {
+            query: {
+                name: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdAttachments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdFilesDownload: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdFilesStat: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        /** @enum {string} */
+                        type: "file" | "directory";
+                        size_bytes: number;
+                        etag?: string | null;
+                        content_type?: string | null;
+                        last_modified: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdSnapshots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdSnapshots: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"] | components["schemas"]["JuicefsCheckpointResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1Workers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        workers: components["schemas"]["Worker"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1WorkersName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Worker"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1GitprojectsProjectIdMerge: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    source_branch: string;
+                    target_branch: string;
+                    expected_target?: string | null;
+                    /** @default  */
+                    message?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitMergeResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitMergeResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1GitprojectsProjectIdUsageReconcile: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitProjectUsageResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitProjectUsageResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1GitworkspacesIdRestore: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    checkpoint_id: string;
+                    expected_head?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitRestoreResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitRestoreResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdClone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    snapshot_id?: string;
+                    /**
+                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @enum {string}
+                     */
+                    volume_policy?: "omit" | "reattach" | "clone";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxCloneResult"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+        };
+    };
     postV1SandboxesIdExec: {
         parameters: {
             query?: never;
@@ -1889,6 +4355,63 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdFork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @enum {string}
+                     */
+                    volume_policy?: "omit" | "reattach" | "clone";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxForkResult"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePolicyError"];
+                };
             };
         };
     };
@@ -2165,6 +4688,616 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Secret"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1TemplatesIdMaterialize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateMaterialization"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateMaterialization"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateMaterialization"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateMaterialization"];
+                };
+            };
+        };
+    };
+    postV1VolumesIdAttach: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    sandbox_id: string;
+                    /** @default /mnt/data */
+                    mount_path?: string;
+                    /** @default  */
+                    subpath?: string;
+                    /**
+                     * @default rw
+                     * @enum {string}
+                     */
+                    mode?: "rw" | "ro";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalAttachResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalAttachResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdDetach: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    sandbox_id?: string;
+                    mount_path?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalDetachResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeAttachment"] | components["schemas"]["VolumeLocalDetachResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesCopy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    source_path: string;
+                    destination_path: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesMkdir: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        /** @enum {string} */
+                        type: "directory";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesMove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    source_path: string;
+                    destination_path: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesPresign: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                    /**
+                     * @default download
+                     * @enum {string}
+                     */
+                    operation: "download";
+                    /** @default 900 */
+                    expires_in?: number;
+                    content_type?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        /** @enum {string} */
+                        operation: "download";
+                        /** Format: uri */
+                        url: string;
+                        expires_in: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdGitWorkspaces: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    project_id: string;
+                    sandbox_id: string;
+                    branch?: string;
+                    base_commit?: string | null;
+                    /** @default /mnt/workspace */
+                    mount_path?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitWorkspaceCreateResponse"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsGitWorkspaceCreateResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdResize: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    size_gb: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        size_gb: number;
+                    } | components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdSnapshotsSnapshotIdRestore: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+                snapshotId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Optional name for the new JuiceFS fork volume. */
+                    name?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshot"] | components["schemas"]["JuicefsRestoreForkResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdUsageReconcile: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1WorkersNameActivate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description 16 hex, from POST …/versions */
+                    version: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerActivation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1WorkersNameVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "multipart/form-data": {
+                    /**
+                     * Format: binary
+                     * @description The built main module (esbuild output), ≤ 32 MiB.
+                     */
+                    bundle: string;
+                    /** @description JSON: {script_name, main_module, do_classes?, sqlite_classes?, raw_metadata?} — the wrangler name, the entry file name, Durable Object classes, and the raw wrangler bindings/migrations. */
+                    manifest: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerVersion"];
                 };
             };
             /** @description Unauthorized */

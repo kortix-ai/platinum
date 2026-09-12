@@ -75,6 +75,21 @@ dbTest('RAM counts BOTH size classes, normalized to MB-seconds', async () => {
   expect(Number(row.ramMbSeconds)).not.toBe(0);
 });
 
+dbTest('requests are a column of their own AND priced into the total — the fourth billed unit, not a hidden one', async () => {
+  // A `sandbox.requests` event (src/requestMeter.ts): quantity = requests, unit_price_micros = pricing.requests_micros.
+  await pg!`INSERT INTO billing_events (id, org_id, sandbox_id, user_id, event_type, size_class, quantity, unit_price_micros, ts)
+            VALUES (${'bill_' + Math.random().toString(36).slice(2)}, ${ORG}, 'sbx_admin_billing_req', null,
+                    'sandbox.requests', 'requests', 5, 7, now())`;
+  try {
+    const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+    const row = rows.find((r) => r.orgId === ORG);
+    expect(Number(row.requests), 'the request count is its own column').toBe(5);
+    expect(Number(row.microsTotal)).toBe(12_490 + 35);            // 5 × 7 micros on top of the uptime + storage revenue
+  } finally {
+    await pg!`DELETE FROM billing_events WHERE sandbox_id = 'sbx_admin_billing_req'`;   // the tests after this one expect 12,490
+  }
+});
+
 dbTest('storage revenue is divided by 3600, like every other reader', async () => {
   const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
   const row = rows.find((r) => r.orgId === ORG);

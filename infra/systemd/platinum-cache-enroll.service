@@ -1,0 +1,45 @@
+[Unit]
+Description=Platinum regional cache node enrollment (phase 2: plan poll + disk apply)
+After=network-online.target
+Wants=network-online.target
+# ConditionPathExists gates a successful run from re-executing on the next
+# boot: enroll_finish_install removes the token file the moment registration
+# succeeds, so a second boot (or a stray `systemctl start`) is a no-op instead
+# of re-polling a plan whose token has already been consumed.
+ConditionPathExists=/etc/platinum/cache-enroll-token
+
+[Service]
+Type=oneshot
+# Bounded, not unbounded: up to 60 minutes of plan polling (enforced inside
+# the script, not by systemd) plus a generous margin for disk formatting and
+# TLS generation on slow hardware. A run that blows through this is killed
+# rather than left holding an exclusive lock on the chosen disk forever.
+TimeoutStartSec=4200
+EnvironmentFile=-/etc/platinum/cache-enroll.env
+ExecStart=/usr/local/libexec/platinum-cache-enroll-apply --enroll --apply-plan
+
+# This unit needs real root: it formats a block device, writes /etc/fstab,
+# mounts a filesystem, creates the platinum-cache service account, and
+# installs platinum-cache-agent.service. ProtectSystem=strict is deliberately
+# NOT set here (unlike platinum-cache-agent.service) because every one of
+# those is a write outside the narrow ReadWritePaths that directive would
+# allow. What IS free to harden without breaking any of that is set below, so
+# this still runs with less privilege than a bare root shell for as long as
+# systemd lets it — which per Type=oneshot is exactly as long as the apply
+# takes, not a lingering daemon.
+NoNewPrivileges=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+LimitCORE=0
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

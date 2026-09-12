@@ -26,10 +26,24 @@ package main
 // guarding against something the ioctl already prevents. Removing it takes
 // customer downtime per backup from 6-345s to ZERO.
 //
-// What the backup still guarantees is unchanged: the guest is flushed
-// (prep_snapshot) before the clone, so the image is crash-consistent — what a
-// power cut produces, which is what ext4's journal replays. The pause never
-// upgraded that, because the guest could hold dirty pages either way.
+// …AND THE REPLACEMENT WAS HALF A GUARANTEE (2026-08-20). "The guest is flushed
+// before the clone, so the image is crash-consistent" was written here, and it
+// does not follow. The flush settles the filesystem at time T; the clone runs at
+// T+Δ, after a vsock round trip and two gates, with the guest writing the whole
+// time. Atomicity is a property of the BLOCKS — it promises the image is not
+// TORN, not that ext4's metadata is self-consistent at the instant taken, and
+// mid-update it is not:
+//
+//	Unattached inode 393742 ~ Connect to /lost+found? yes
+//	Inode 393742 ref count is 2, should be 1
+//
+// came back from a restore whose backup recorded "noFlush": false. The flush had
+// run and succeeded. So the guest is now FROZEN across the copy (fs_freeze /
+// fs_thaw) — bounded, because a freeze held across a 345,753 ms clone would be
+// this very outage again, and recorded when the bound is hit.
+//
+// The no-pause property below is untouched: freezing a FILESYSTEM blocks writes
+// to it, it does not stop the vCPUs. The VM keeps running and answering.
 
 import (
 	"os"
@@ -52,7 +66,17 @@ func backupSrc(t *testing.T) string {
 	if i < 0 {
 		t.Fatal("backup path not found — the prep_snapshot anchor is gone")
 	}
-	seg := s[i:min2(i+5000, len(s))]
+	// Bounded by the handler's own end, never by a byte count. A fixed span is
+	// the same failure in a different coat: on 2026-08-20 the freeze fix added
+	// ~2 kB of comment between this anchor and the clone, and a 5000-byte window
+	// silently stopped short of `--reflink=always` — so the guard reported that
+	// the backup had abandoned strict reflink when nothing of the sort happened.
+	// A test that measures in bytes reports on its own window, not on the code.
+	end := strings.Index(s[i:], `case "sandbox.restore_from_backup":`)
+	if end < 0 {
+		t.Fatal("cannot bound the backup handler — its trailing case is gone")
+	}
+	seg := s[i : i+end]
 	var out strings.Builder
 	for _, line := range strings.Split(seg, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "//") {
@@ -78,7 +102,8 @@ func TestBackupNeverPausesTheVM(t *testing.T) {
 
 func TestBackupStillUsesStrictReflink(t *testing.T) {
 	// Load-bearing for the fix above, not just for speed. FICLONE's atomicity is
-	// the ENTIRE reason it is safe to copy while the guest writes. --reflink=auto
+	// what makes the copy untearable while the guest writes — necessary, and (see
+	// the 2026-08-20 note in the header) not on its own sufficient. --reflink=auto
 	// lets GNU cp fall back silently to a byte copy, which has no such guarantee:
 	// it would read a moving target and produce a genuinely torn image. Strict
 	// reflink or fail — a missed backup is retried, a corrupt one is trusted.

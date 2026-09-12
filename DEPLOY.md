@@ -387,6 +387,8 @@ sudo install -m 644 /opt/platinum/infra/caddy/Caddyfile /etc/caddy/Caddyfile
 # `https://<IP>` site address for `{$PT_DOMAIN}` and drop `tls internal`.
 # Caddy will auto-issue a Let's Encrypt cert once the domain resolves.
 sudo systemctl enable --now caddy
+
+The **sandbox preview edge** (`*.<PT_SBX_DOMAIN>`, `*.<region>.<PT_SBX_DOMAIN>`) is installed by every CP deploy: `infra/caddy/install-sbx-edge.sh` adds a site block with on-demand TLS (a certificate per preview hostname, issued on first handshake; Caddy asks `/internal/tls-ask` first so only hostnames of existing sandboxes get one), validates, and reloads — or restores the file untouched. A Caddyfile that already serves `*.<PT_SBX_DOMAIN>` (production's wildcard block) is left alone.
 ```
 
 ### What runs WHERE in split-box mode — quick reference
@@ -480,6 +482,68 @@ sudo apt purge -y 'nvidia-*' && sudo reboot
 
 No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
 `host-agent` registers, the scheduler treats it like any other GPU host.
+
+## Add a regional cache node
+
+Regional cache nodes are optional, disposable accelerators. They run only
+`platinum-cache-agent`; they are not compute hosts and must not receive Object Storage
+credentials.
+
+The supported path is **managed enrollment**: the admin panel drives it and the box
+reports its own hardware, so nobody has to read `lsblk` or hand-build a mount. The one
+external prerequisite the product cannot do for you is putting the cache box and the
+compute hosts on the same private network.
+
+1. Attach the cache box to the same private network as the region's compute hosts. Its
+   public address is for SSH only; cache traffic uses the private address.
+2. Admin -> fleet -> cache nodes -> **add cache node**. Supply a label, the region
+   identifier the compute hosts already use, and a token lifetime. Minting refuses when
+   the cache grant signer is unconfigured or when the control plane has no
+   `dist/cache-agent` to serve, so a token is never burned against a setup that cannot
+   finish.
+3. Paste the single command the panel shows onto the new box as root, then paste the
+   one-time token at the hidden prompt. The token travels on stdin only: never argv,
+   never an environment file, never shell history.
+4. The box probes its disks and addresses read-only, reports them, installs
+   `platinum-cache-enroll.service`, and tells you it is safe to close the terminal. The
+   node appears in the panel within seconds and streams its install stage.
+5. Pick the storage in the panel. Two choices are offered, and the first is the usual one:
+   - **Use existing storage.** The cache gets a dedicated directory on a filesystem that
+     already exists, capped at 70% of its free space. Nothing is formatted and nothing is
+     erased. This is what most bare metal needs, because a machine whose disks are all
+     members of the RAID carrying the OS has no spare disk to give — only free space.
+   - **Format a whole disk.** For a machine that genuinely has a spare disk. Blocked
+     devices (OS disk, mounted, LVM or RAID member, no stable serial) cannot be selected,
+     and confirming requires typing the device serial.
+
+   Either way, approval is what binds the node's endpoint and capacity, and it is audited.
+6. The enroll unit applies the approved plan: it re-verifies the device fingerprint,
+   prepares the filesystem, generates a TLS identity whose SAN is the approved private
+   address, and registers. The node then reports ready.
+7. Enable L2 on one compute host first (**enable l2** on the host row), confirm the hit
+   rate moves, then use **enable l2 on all `<region>` hosts**.
+8. Configure `/etc/platinum/cache-agent-alert.env` with mode `0600` and
+   `PT_ONFAILURE_URL` when crash-loop paging is required.
+
+Reusing a disk that already holds a filesystem is deliberately harder: the installer
+refuses every device carrying a filesystem or partition signature, and no field in the
+control-plane plan can override that. Relaxing it requires `--allow-wipe-signatures` and
+the device serial typed at the box's own terminal. A hostile or mistaken control plane can
+therefore, at worst, format a blank disk.
+
+The manual `--token-stdin` invocation with explicit `--data-root`, `--capacity-bytes`,
+`--listen`, and TLS flags still works and is the break-glass path for an air-gapped or
+already-prepared box. It is not the path to document to operators.
+
+The installer writes capacity-derived `MemoryHigh` and `MemoryMax` values in
+`platinum-cache-agent.service.d/20-storage.conf`. The base unit carries the crash-loop
+limit and `OnFailure` target. Run `infra/deploy-cache-nodes.sh` for every later binary
+or unit upgrade. Re-running enrollment is not an upgrade procedure.
+
+Object Storage remains the production authority. Configure `PT_S3_*` only on compute
+hosts through the matching encrypted environment profile. Before enabling L2 in a
+lane, prove from a compute host that its lane-specific credentials can read and write
+the configured chunk prefix. A cache node must have no Object Storage or AWS key.
 
 ## Production hardening checklist
 

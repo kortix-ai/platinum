@@ -90,6 +90,23 @@ func TestReleaseDeadVM_UntrackedIsANoOp(t *testing.T) {
 	})
 }
 
+// A failed attempt while sandbox.create still owns its cold-boot retry must
+// release local resources, but it is not a terminal failed-start. In particular,
+// Better Stack must not receive the same terminal alert that the CP intentionally
+// suppresses; a later attempt may boot successfully.
+func TestReleaseDeadVM_RetryCheckPrecedesTerminalAlert(t *testing.T) {
+	src := readSource(t, "main.go")
+	fn := src[strings.Index(src, "func releaseDeadVM("):]
+	retry := strings.Index(fn, "retrying := isBootRetrying(sandboxID)")
+	alert := strings.Index(fn, "captureErr(fmt.Errorf(\"cloud-hypervisor died unexpectedly")
+	if retry < 0 || alert < 0 {
+		t.Fatalf("releaseDeadVM landmarks missing (retry=%d alert=%d)", retry, alert)
+	}
+	if retry > alert {
+		t.Fatal("releaseDeadVM emits a terminal CH-death alert before checking boot retry state")
+	}
+}
+
 // Recovered VMs come from entryFromDisk with epoch 0. If trackVM did not stamp
 // one, every re-adopted VM on the host would share epoch 0 — and 0 == 0 makes
 // the guard above match unconditionally, quietly restoring the bug for exactly

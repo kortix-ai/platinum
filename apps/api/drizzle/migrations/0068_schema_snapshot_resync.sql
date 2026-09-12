@@ -1,0 +1,16 @@
+-- Snapshot re-sync. Intentionally empty.
+--
+-- drizzle's snapshot chain stopped at 0050 while the journal ran to 0067: the
+-- seventeen migrations in between were hand-written and never snapshotted, so
+-- `db:gen` diffed schema.ts against a state seventeen steps stale and proposed
+-- re-creating every JuiceFS table. The drift check could not run at all — it
+-- had also tripped on 0046_snapshot.json, a byte-identical copy of 0045 that
+-- gave two snapshots one parent (that file is removed).
+--
+-- This entry carries a snapshot equal to schema.ts and NO SQL: every database
+-- that ran 0051–0067 already has this state, and a fresh database gets it from
+-- those files. From here `db:gen` diffs against the truth again.
+--
+-- sbx_cell_peers_idx is declared in schema.ts and therefore in this snapshot;
+-- it is built by apps/api/migrations/2026-08-29-cell-peer-group-index.sql,
+-- CONCURRENTLY, the only safe way on the hot sandboxes table (lint R1).

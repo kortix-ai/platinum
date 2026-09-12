@@ -223,7 +223,11 @@ func handleRecoveryFailure(sandboxID string, probeErr error, sockIdx map[string]
 		return 0
 	case recovery.ForceKill:
 		log.Printf("[host-agent] recovery: %s probe failed (%v) and a live CH sits on a stopped jail → force-killing the ghost", sandboxID, probeErr)
-		forceKillWedgedCHFromDisk(sandboxID)
+		if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
+			// The ghost outlived SIGKILL. Its address is held rather than freed;
+			// say so, because the jail is no longer "cleaned up".
+			log.Printf("[host-agent] recovery: %s ghost survived the force-kill: %v", sandboxID, err)
+		}
 		return 0
 	}
 
@@ -290,6 +294,9 @@ func pendingRetryOnce() {
 		vmsMu.Unlock()
 		if tracked {
 			dropPending(id)
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				log.Printf("[recover-retry] %s adopted elsewhere but shared-volume recovery is still pending: %v", id, err)
+			}
 			continue
 		}
 		p := pendingCopy(id)
@@ -312,6 +319,9 @@ func pendingRetryOnce() {
 			}
 			_ = os.Remove(q.apiSock)
 			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				log.Printf("[recover-retry] %s: post-exit shared-volume recovery is still pending: %v", id, err)
+			}
 			continue
 		}
 		// A longer probe budget than startup's 2 s: nothing is blocked on this.
@@ -324,6 +334,14 @@ func pendingRetryOnce() {
 			if pid > 0 {
 				go watchCHByPid(id, pid, v.epoch)
 			}
+			if err := recoverSharedVolumesForSandbox(id); err != nil {
+				// Adoption remains successful. Persisted cleanup metadata and the
+				// periodic shared-volume debt pass retain ownership of any drain
+				// that could not complete in this attempt.
+				log.Printf("[recover-retry] %s adopted but shared-volume recovery is still pending: %v", id, err)
+				captureErr(fmt.Errorf("shared-volume recovery after pending VM adoption: %w", err),
+					"pendingRetry", map[string]string{"sandbox": id})
+			}
 			log.Printf("[recover-retry] %s adopted after %d attempts (ip=%s tap=%s)", id, p.attempts+1, v.ip, v.tapName)
 			continue
 		} else if n := bumpPendingAttempts(id); recovery.PendingExpired(n, pendingMaxAttempts) {
@@ -332,8 +350,19 @@ func pendingRetryOnce() {
 			log.Printf("[recover-retry] %s still unreachable after %d attempts (%v) → force-killing the wedged VMM", id, n, err)
 			captureErr(fmt.Errorf("wedged VMM force-killed after %d recovery retries: %w", n, err),
 				"pendingRetry", map[string]string{"sandbox": id})
-			forceKillWedgedCHFromDisk(id)
-			if q := dropPending(id); q != nil && q.ipOct != 0 {
+			// Same ownership rule as reapStaleVM: the force-kill releases the
+			// address only when it proved the VM is dead. This is the population
+			// MOST likely to be wedged in uninterruptible I/O, so it is the last
+			// place that should free an address on an unverified kill.
+			if err := forceKillWedgedCHFromDisk(id); err != nil {
+				// Held, not leaked: the address stays reserved for as long as the
+				// hypervisor is alive. Stop retrying anyway — the retry budget is
+				// already spent and re-killing an uninterruptible task every tick
+				// only pages repeatedly. The next agent start re-derives the
+				// reservation from the live hypervisor itself.
+				log.Printf("[recover-retry] %s: %v", id, err)
+				dropPending(id)
+			} else if q := dropPending(id); q != nil && q.ipOct != 0 {
 				releaseIP(q.ipOct)
 			}
 		}

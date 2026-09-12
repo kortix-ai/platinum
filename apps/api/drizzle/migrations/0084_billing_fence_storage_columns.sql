@@ -1,0 +1,2 @@
+ALTER TABLE "billing_writer_fence_hits" ADD COLUMN "old_storage_billed_through" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "billing_writer_fence_hits" ADD COLUMN "new_storage_billed_through" timestamp with time zone;

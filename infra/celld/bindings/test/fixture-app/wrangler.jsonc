@@ -1,0 +1,25 @@
+// A STOCK CLOUDFLARE CONFIG. Nothing in this file is Platinum-specific — this
+// is what a developer already has, comments and trailing commas included.
+{
+  "name": "shop",
+  "main": "src/index.js",
+  "compatibility_date": "2025-01-01",
+
+  // Sessions live in KV, as they would on Cloudflare.
+  "kv_namespaces": [
+    { "binding": "SESSIONS", "id": "sessions-ns" },
+  ],
+
+  // Uploaded images in R2.
+  "r2_buckets": [
+    { "binding": "MEDIA", "bucket_name": "r2test" },
+  ],
+
+  // Order processing over a queue, producer and consumer both.
+  "queues": {
+    "producers": [{ "binding": "ORDERS", "queue": "orders" }],
+    "consumers": [{ "queue": "orders", "max_batch_size": 5, "max_retries": 3 }],
+  },
+
+  "vars": { "SHOP_NAME": "platinum-shop" },
+}

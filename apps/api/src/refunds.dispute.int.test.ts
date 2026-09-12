@@ -24,6 +24,8 @@
 //   bun test src/refunds.dispute.int.test.ts
 
 import { expect, beforeAll, afterAll, mock } from 'bun:test';
+import { Hono } from 'hono';
+import Stripe from 'stripe';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
@@ -49,6 +51,11 @@ mock.module('./stripe', () => ({
         retrieve: async (id: string) => ({ id, payment_intent: null }),
       },
     },
+    webhooks: {
+      constructEventAsync: async (payload: any, signature: string, secret: string) =>
+        new Stripe('sk_test_fixture').webhooks.constructEventAsync(
+          payload, signature, secret, undefined, Stripe.createSubtleCryptoProvider()),
+    },
   }),
   stripeWebhookSecret: () => 'whsec_test',
   billingConfigured: () => true,
@@ -58,7 +65,9 @@ const {
   handleRefund, handleDisputeFundsWithdrawn, handleDisputeFundsReinstated, grantedMicrosFor,
 } = await import('./refunds');
 const { grantFromCheckoutSession } = await import('./api/stripeWebhook');
+const { stripeWebhookHandler } = await import('./api/stripeWebhook');
 const { createOrder, attachSession } = await import('./billingOrders');
+const { applyCreditAdjustment } = await import('./credits');
 
 let pg: ReturnType<typeof postgres> | null = null;
 const ORGS: string[] = [];
@@ -143,6 +152,15 @@ async function purchase(org: string, opts: { chargeCents: number; creditMicros: 
   return { sessionId, piId, orderId: order.id };
 }
 
+async function grantOrderEvent(org: string, orderId: string, sessionId: string, piId: string, eventId: string) {
+  await grantFromCheckoutSession({
+    id: eventId, type: 'checkout.session.completed', data: { object: {
+      id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 500,
+      currency: 'usd', payment_intent: piId, metadata: { org_id: org, order_id: orderId },
+    } },
+  });
+}
+
 /** Point the Stripe stub at one payment: charge → PI → session. */
 function stripeSees(opts: { piId: string; sessionId?: string | null; chargeCents?: number | null; piOrgId?: string | null }) {
   stripeState.charge = (id: string) => ({
@@ -182,6 +200,208 @@ const refund = (piId: string, cents: number, refundId: string) => ({
       charge: uid('ch'), payment_intent: piId, reason: 'requested_by_customer',
     },
   },
+});
+
+const signedApp = (() => {
+  const app = new Hono();
+  app.post('/stripe', (c) => stripeWebhookHandler(c));
+  return app;
+})();
+
+async function signed(event: any): Promise<Response> {
+  const body = JSON.stringify(event);
+  const signature = await Stripe.webhooks.generateTestHeaderStringAsync({
+    payload: body, secret: 'whsec_test', cryptoProvider: Stripe.createSubtleCryptoProvider(),
+  });
+  return signedApp.request('/stripe', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'stripe-signature': signature },
+    body,
+  });
+}
+
+dbTest('distinct paid Stripe events for one order grant once, sequentially and concurrently', async () => {
+  const org = await newOrg();
+  const run = async (concurrent: boolean) => {
+    const order = await createOrder({ orgId: org, packId: 'test-pack', quotedChargeCents: 500, quotedCreditMicros: 5_000_000 });
+    const sessionId = uid('cs'); const piId = uid('pi');
+    await attachSession(order.id, sessionId);
+    if (concurrent) {
+      await Promise.all([
+        grantOrderEvent(org, order.id, sessionId, piId, uid('evt')),
+        grantOrderEvent(org, order.id, sessionId, piId, uid('evt')),
+      ]);
+    } else {
+      await grantOrderEvent(org, order.id, sessionId, piId, uid('evt'));
+      await grantOrderEvent(org, order.id, sessionId, piId, uid('evt'));
+    }
+    expect(Number((await pg!`SELECT count(*) AS n FROM credit_ledger
+                              WHERE org_id = ${org} AND type = 'purchase' AND metadata->>'order_id' = ${order.id}`)[0].n))
+      .toBe(1);
+  };
+  await run(false);
+  await run(true);
+});
+
+dbTest('distinct events replaying one legacy checkout grant once', async () => {
+  const org = await newOrg();
+  const sessionId = uid('cs'); const piId = uid('pi');
+  const event = (id: string) => grantFromCheckoutSession({ id, type: 'checkout.session.completed', data: { object: {
+    id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 500, currency: 'usd', payment_intent: piId,
+    metadata: { org_id: org, credit_micros: '5000000', pack_id: 'legacy' },
+  } } });
+  await event(uid('evt'));
+  await event(uid('evt'));
+  expect(Number((await pg!`SELECT count(*) AS n FROM credit_ledger
+                            WHERE org_id = ${org} AND type = 'purchase' AND metadata->>'checkout_session' = ${sessionId}`)[0].n))
+    .toBe(1);
+});
+
+dbTest('a historical PRECHANGE session grant is found by session metadata and never duplicated', async () => {
+  const org = await newOrg();
+  const order = await createOrder({ orgId: org, packId: 'legacy-pack', quotedChargeCents: 500, quotedCreditMicros: 6_000_000 });
+  const sessionId = uid('cs'); const piId = uid('pi');
+  await attachSession(order.id, sessionId);
+  await applyCreditAdjustment({
+    orgId: org, amountMicros: 6_000_000, type: 'purchase', cashDeltaCents: 500,
+    idempotencyKey: `evt:${uid('historical')}`, stripeEventId: uid('oldstripe'),
+    externalRef: sessionId,
+    metadata: { checkout_session: sessionId, payment_intent: piId, order_id: order.id },
+    actorType: 'stripe', description: 'Historical purchase',
+  });
+  const event = { id: uid('evt'), type: 'checkout.session.completed', data: { object: {
+    id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 500, currency: 'usd',
+    payment_intent: piId, metadata: { org_id: org, order_id: order.id },
+  } } };
+  const response = await signed(event);
+  expect(response.status).toBe(200);
+  const [counts] = await pg!`SELECT count(*)::int AS n, COALESCE(sum(cash_delta_cents), 0)::int AS cash
+    FROM credit_ledger WHERE org_id = ${org} AND type = 'purchase'`;
+  expect(Number(counts.n)).toBe(1);
+  expect(Number(counts.cash)).toBe(500);
+  expect(await balance(org)).toBe(6_000_000);
+});
+
+dbTest('a late distinct paid checkout event cannot regrant after a full or partial refund', async () => {
+  for (const refundCents of [50_000, 25_000]) {
+    const org = await newOrg();
+    const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
+    stripeSees({ piId, sessionId, chargeCents: 50_000 });
+    const refundId = uid('re');
+    expect((await signed(refund(piId, refundCents, refundId))).status).toBe(200);
+    const late = { id: uid('evt'), type: 'checkout.session.completed', data: { object: {
+      id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 50_000, currency: 'usd',
+      payment_intent: piId, metadata: { org_id: org, order_id: orderId },
+    } } };
+    expect((await signed(late)).status).toBe(200);
+    const [row] = await pg!`SELECT count(*)::int AS n, COALESCE(sum(amount_micros), 0)::bigint AS s
+      FROM credit_ledger WHERE org_id = ${org} AND type = 'purchase'`;
+    expect(Number(row.n)).toBe(1);
+    expect(Number(row.s)).toBe(60_000_000);
+    expect(await balance(org)).toBe(refundCents === 50_000 ? 0 : 30_000_000);
+  }
+});
+
+dbTest('signed unmatched reinstatement is acknowledged; a later withdrawal and redelivery restore exactly once', async () => {
+  const org = await newOrg();
+  const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+  const reinstate = reinstated(piId, 50_000, dpId);
+  expect((await signed(reinstate)).status).toBe(200);
+  expect(await balance(org)).toBe(60_000_000);
+  expect((await signed(withdrawn(piId, 50_000, dpId))).status).toBe(200);
+  expect(await balance(org)).toBe(0);
+  expect((await signed(reinstate)).status).toBe(200);
+  expect((await signed(reinstate)).status).toBe(200);
+  expect(await balance(org)).toBe(60_000_000);
+  const [rows] = await pg!`SELECT count(*)::int AS n, COALESCE(sum(amount_micros), 0)::bigint AS s
+    FROM credit_ledger WHERE org_id = ${org} AND metadata->>'dispute' = ${dpId}`;
+  expect(Number(rows.n)).toBe(2);
+  expect(Number(rows.s)).toBe(0);
+  expect(orderId).toBeTruthy();
+});
+
+dbTest('signed duplicate and reordered dispute deliveries converge after an explicit reinstatement redelivery', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+  const [withdrawA, withdrawB, reinstate] = await Promise.all([
+    signed(withdrawn(piId, 50_000, dpId)),
+    signed(withdrawn(piId, 50_000, dpId)),
+    signed(reinstated(piId, 50_000, dpId)),
+  ]);
+  expect([200, 500]).toContain(withdrawA.status);
+  expect([200, 500]).toContain(withdrawB.status);
+  expect([200, 500]).toContain(reinstate.status);
+  expect([withdrawA.status, withdrawB.status].filter((s) => s === 200).length).toBeGreaterThan(0);
+  // An unmatched reinstatement is acknowledged today, so it does NOT cause an
+  // automatic Stripe retry. This explicit later delivery proves the safe manual
+  // recovery path, while keeping the pre-existing out-of-order delivery gap
+  // visible for the durable dispute-journal follow-up.
+  expect((await signed(reinstated(piId, 50_000, dpId))).status).toBe(200);
+  expect(await balance(org)).toBe(60_000_000);
+  const [rows] = await pg!`SELECT count(*)::int AS n, COALESCE(sum(amount_micros), 0)::bigint AS s
+    FROM credit_ledger WHERE org_id = ${org} AND metadata->>'dispute' = ${dpId}`;
+  expect(Number(rows.n)).toBe(2);
+  expect(Number(rows.s)).toBe(0);
+});
+
+dbTest('signed distinct checkout event types deduplicate cash sequentially and concurrently', async () => {
+  for (const concurrent of [false, true]) {
+    const org = await newOrg();
+    const order = await createOrder({ orgId: org, packId: 'test-pack', quotedChargeCents: 500, quotedCreditMicros: 5_000_000 });
+    const sessionId = uid('cs'); const piId = uid('pi');
+    await attachSession(order.id, sessionId);
+    const event = (type: string, id: string) => ({ id, type, data: { object: {
+      id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 500, currency: 'usd',
+      payment_intent: piId, metadata: { org_id: org, order_id: order.id },
+    } } });
+    if (concurrent) {
+      await Promise.all([
+        signed(event('checkout.session.completed', uid('evt'))),
+        signed(event('checkout.session.async_payment_succeeded', uid('evt'))),
+      ]);
+    } else {
+      await signed(event('checkout.session.completed', uid('evt')));
+      await signed(event('checkout.session.async_payment_succeeded', uid('evt')));
+    }
+    const [row] = await pg!`SELECT count(*)::int AS n, COALESCE(sum(amount_micros), 0)::bigint AS credits,
+      COALESCE(sum(cash_delta_cents), 0)::int AS cash FROM credit_ledger
+      WHERE org_id = ${org} AND type = 'purchase'`;
+    expect(Number(row.n)).toBe(1);
+    expect(Number(row.credits)).toBe(5_000_000);
+    expect(Number(row.cash)).toBe(500);
+  }
+});
+
+dbTest('zero-clamped and permanently refused withdrawals never poison a later reinstatement', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const refundId = uid('re');
+  await handleRefund(refund(piId, 50_000, refundId));
+  const dpId = uid('dp');
+  expect((await signed(withdrawn(piId, 50_000, dpId))).status).toBe(200);
+  // audit_events is retained, not an accounting journal. The reinstatement must
+  // remain acknowledgeable after the zero-withdrawal marker is pruned.
+  await pg!`DELETE FROM audit_events WHERE resource_id = ${dpId}`;
+  expect((await signed(reinstated(piId, 50_000, dpId))).status).toBe(200);
+  expect((await signed(reinstated(piId, 50_000, dpId))).status).toBe(200);
+  expect(await balance(org)).toBe(0);
+  expect(await ledgerRow(org, `dispute:${dpId}:reinstated`)).toBeNull();
+
+  // Unsupported currency is terminal at withdrawal time and writes no ledger
+  // row. A later USD reinstatement is equally a no-op; it must not retry forever
+  // merely because the terminal outcome has no durable ledger record.
+  const refusedId = uid('dp');
+  const refused = withdrawn(piId, 50_000, refusedId);
+  refused.data.object.currency = 'eur';
+  expect((await signed(refused)).status).toBe(200);
+  expect((await signed(reinstated(piId, 50_000, refusedId))).status).toBe(200);
+  expect((await signed(reinstated(piId, 50_000, refusedId))).status).toBe(200);
+  expect(await ledgerRow(org, `dispute:${refusedId}:reinstated`)).toBeNull();
 });
 
 // ── the leak: a chargeback is denominated in CREDIT ───────────────────────

@@ -17,7 +17,9 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
+	"strings"
 	"sync"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -79,6 +81,37 @@ func releaseIP(o int) {
 	ipMu.Lock()
 	delete(usedIPs, o)
 	ipMu.Unlock()
+}
+
+// guestMACToIP is the inverse of the MAC allocIP mints: 02:42:00:00:HI:LO ->
+// 10.42.HI.LO. The encoding was chosen precisely so this direction exists
+// without a lookup (see the file header, and allocIP's own comment) — a guest's
+// MAC travels inside the snapshot, so it is the one piece of addressing that
+// survives a restore, which neither the kernel command line nor a stop-meta
+// does. reserveIPsFromLiveCH is the caller that needs it.
+//
+// Returns "" rather than a guess for anything that is not one of OUR pool
+// addresses: a foreign NIC, a malformed MAC, the host/infra .0/24, or a .0/.255
+// octet allocIP would never hand out. A wrong answer here would reserve an
+// address no VM holds, which quietly shrinks the pool; "" only costs the caller
+// the fallbacks it already has.
+func guestMACToIP(mac string) string {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil || len(hw) != 6 {
+		return ""
+	}
+	if hw[0] != 0x02 || hw[1] != 0x42 || hw[2] != 0x00 || hw[3] != 0x00 {
+		return "" // not minted by allocIP
+	}
+	hi, lo := int(hw[4]), int(hw[5])
+	if lo == 0 || lo == 255 {
+		return "" // broadcast/network octet — allocIP skips these
+	}
+	n := (hi << 8) | lo
+	if n < ipMinNum || n > ipMaxNum {
+		return "" // host/infra .0/24, or outside the pool
+	}
+	return encodeIP(n)
 }
 
 // setupTAP creates a TAP, binds it to its allocated IP/MAC in the anti-spoof

@@ -93,9 +93,8 @@ dbTest('re-enqueues onto a fresh healthy host and moves the template host pin', 
   expect(newCmds[0].attempts).toBe(0); // a FRESH command, not a bumped-attempts resurrection of the old one
 
   // recordHostEvent is fire-and-forget (hostEvents.ts: "the promise is detached
-  // on purpose — the caller MUST NOT await it") — give the async insert a beat,
-  // same as reconciler.idlestop.int.test.ts's 'idle_hard_cap_stop' check. Without
-  // this the assertion below is a genuine, observed flake (caught in review:
+  // on purpose — the caller MUST NOT await it") — give the async insert a beat.
+  // Without this the assertion below is a genuine, observed flake (caught in review:
   // a bare re-run of this suite failed here with 0 rows before this fix).
   await new Promise((r) => setTimeout(r, 250));
   const evs = await pg!`SELECT kind FROM host_events WHERE host_id = ${freshHost} AND kind = 'template_build_host_lost_retry'`;

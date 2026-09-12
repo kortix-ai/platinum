@@ -225,7 +225,7 @@ describe('it stays off the hot path and cannot double-count', () => {
   });
 });
 
-// ── THE OTHER HALF OF THE LEDGER (migration 0044) ────────────────────────────
+// ── THE OTHER HALF OF THE LEDGER (migration 0046) ────────────────────────────
 //
 // 0038 fires AFTER UPDATE OF deleted_at. Measured on prod 2026-08-14: 972 ledger
 // rows against 2 666 tombstoned sandboxes, 186 of them had_backup. A hard
@@ -368,7 +368,7 @@ describe('neither path can silently drop a row', () => {
     expect(alive.length, 'the sandbox is still there, so the ledger is right to be empty').toBe(1);
   });
 
-  dbTest('the hot path is STILL untouched — 0044 must not cost 0038 its WHEN clause', async () => {
+  dbTest('the hot path is STILL untouched — 0046 must not cost 0038 its WHEN clause', async () => {
     // Postgres refuses `AFTER UPDATE OF deleted_at OR DELETE … WHEN (NEW.…)`
     // ("DELETE trigger's WHEN condition cannot reference NEW values", measured on
     // 15.3), so covering both events with ONE trigger would mean moving 0038's
@@ -381,5 +381,133 @@ describe('neither path can silently drop a row', () => {
     await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
     await pg!`UPDATE sandboxes SET deleted_at = now(), error_message = 'again' WHERE id = ${id}`;
     expect((await ledger(id)).length, 'only the NULL → NOT NULL edge, exactly as before').toBe(1);
+  });
+});
+
+// ── THE HOLE 0046 LEFT, AND ITS CLAIM (migration 0047) ───────────────────────
+//
+// 0046's header says "every hard delete is recorded, whoever ran it and whatever
+// state the row was in ... FOR EACH ROW with no condition fires once per row
+// deleted". The second clause is why the first was false: TRUNCATE removes rows
+// without producing row events, so a FOR EACH ROW trigger never sees it.
+// Measured on PostgreSQL 15.3 against the migrated schema, 3 running sandboxes
+// each with backup_state='completed':
+//
+//   DELETE FROM sandboxes WHERE id = …   -> 1 ledger row, hard_deleted=t
+//   TRUNCATE sandboxes CASCADE           -> 0 ledger rows, 0 rows left
+//
+// Two restorable sandboxes gone, nothing on record — via the one statement an
+// operator reaches for when DELETE is slow. 0047 refuses TRUNCATE rather than
+// recording it, because recording is self-defeating: `TRUNCATE sandboxes,
+// sandbox_deletions` destroys the record in the statement that writes it
+// (measured, 0 surviving rows). These pin the refusal on every route in.
+describe('TRUNCATE cannot quietly empty the table — the hole 0046 left', () => {
+  // Every attempt runs inside a transaction that is ALWAYS rolled back. That is
+  // not decoration: if the guard is missing — a pre-0047 DB, or the mutant that
+  // drops the trigger — an unguarded TRUNCATE here would empty the SHARED
+  // integration database and take every other suite's fixtures with it. TRUNCATE
+  // is transactional in Postgres (verified: 0 rows inside the txn, all rows back
+  // after ROLLBACK), so the wrapper contains the blast. The assertion is the
+  // refusal itself; the rollback only stops a FAILING run from doing damage.
+  // `hint` is read separately because Postgres carries HINT as its own error
+  // field, not as part of the message — psql prints it on its own line, and the
+  // remedy is the half of the refusal that decides what the operator does next.
+  async function attempt(stmt: string): Promise<{ refused: boolean; message: string; hint: string }> {
+    let message = '';
+    let hint = '';
+    await pg!
+      .begin(async (tx: any) => {
+        try {
+          await tx.unsafe(stmt);
+        } catch (e: any) {
+          message = e?.message ?? String(e);
+          hint = e?.hint ?? '';
+        }
+        throw new Error('roll back regardless of what the server decided');
+      })
+      .catch(() => {});
+    return { refused: message !== '', message, hint };
+  }
+
+  dbTest('TRUNCATE sandboxes CASCADE is REFUSED — before 0047 it succeeded silently', async () => {
+    const id = await sbx({ backup: 'completed', keys: true });
+    const { refused, message } = await attempt('TRUNCATE sandboxes CASCADE');
+    expect(refused, 'an unrecordable destruction of every customer VM must not succeed').toBe(true);
+    expect(message).toContain('TRUNCATE on sandboxes is refused');
+    const alive = await pg!`SELECT id FROM sandboxes WHERE id = ${id}`;
+    expect(alive.length, 'the row is still there').toBe(1);
+  });
+
+  dbTest('the refusal names the RECORDED alternative, not the override', async () => {
+    // The guard is a speed bump a superuser can step over (ALTER TABLE … DISABLE
+    // TRIGGER, session_replication_role='replica' — both verified to work). So
+    // what the message points at is the whole design: a rushed operator gets
+    // handed the path that leaves a ledger row, and has to go read 0047 to find
+    // the override. Naming the override here would hand over the loaded gun.
+    const { hint } = await attempt('TRUNCATE sandboxes CASCADE');
+    expect(hint).toContain('DELETE FROM sandboxes');
+    expect(hint).not.toContain('DISABLE TRIGGER');
+    expect(hint).not.toContain('session_replication_role');
+  });
+
+  dbTest('the SELF-DEFEATING form is refused: TRUNCATE cannot take the ledger with it', async () => {
+    // This is the measurement that chose refusal over recording. A BEFORE
+    // TRUNCATE trigger CAN capture the rows (3 of 3, measured) — but naming both
+    // tables in one statement then destroys what it just wrote (0 surviving).
+    // Refusing aborts the whole statement, so that race has no way to exist.
+    const id = await sbx({ backup: 'completed' });
+    await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
+    expect((await ledger(id)).length, 'a real ledger row to try to destroy').toBe(1);
+    const { refused } = await attempt('TRUNCATE sandboxes, sandbox_deletions CASCADE');
+    expect(refused).toBe(true);
+    expect((await ledger(id)).length, 'the ledger row survived the attempt').toBe(1);
+  });
+
+  dbTest('the INDIRECT route is refused too: TRUNCATE templates CASCADE reaches sandboxes', async () => {
+    // The route that reading only the typed statement would miss.
+    // sandboxes.template_id references templates, so this empties `sandboxes` as
+    // collateral without ever naming it. The guard sits on the table being
+    // protected rather than on the tables someone might name, so the abort rolls
+    // `templates` back as well.
+    const id = await sbx();
+    const { refused, message } = await attempt('TRUNCATE templates CASCADE');
+    expect(refused, 'collateral damage is still damage').toBe(true);
+    expect(message).toContain('TRUNCATE on sandboxes is refused');
+    const alive = await pg!`SELECT id FROM sandboxes WHERE id = ${id}`;
+    expect(alive.length).toBe(1);
+    const tpl = await pg!`SELECT id FROM templates WHERE id = ${tplId}`;
+    expect(tpl.length, 'the statement aborted, so templates is intact too').toBe(1);
+  });
+
+  dbTest('the LEDGER ITSELF cannot be truncated — the forensic layer is not erasable', async () => {
+    // TRUNCATE sandbox_deletions destroys no sandbox, so the trigger above never
+    // sees it — but it erases the layer #628's firewall and #633's alert stand
+    // on. The 2026-08-12 workspace loss was attributable only because a ledger
+    // row existed. Age-pruning is still DELETE … WHERE recorded_at < …; emptying
+    // it wholesale is not an operation this system has.
+    const id = await sbx();
+    await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
+    const { refused, message } = await attempt('TRUNCATE sandbox_deletions');
+    expect(refused).toBe(true);
+    // Names the table it actually guarded: one generic function via TG_TABLE_NAME,
+    // so a copy hardcoded to 'sandboxes' would report the wrong table here.
+    expect(message).toContain('TRUNCATE on sandbox_deletions is refused');
+    expect((await ledger(id)).length).toBe(1);
+  });
+
+  dbTest('DELETE is UNAFFECTED — the guard must refuse the unrecordable statement, not deletion', async () => {
+    // The mutant this kills: a guard that over-reaches onto the DELETE path would
+    // wedge the reconciler's three purges (reconciler.ts:415, :1733, :1752) and
+    // break the very ledger 0046 built. Refusing TRUNCATE must cost DELETE
+    // nothing — including the bulk form the purge actually issues.
+    const ids = [await sbx({ backup: 'completed' }), await sbx(), await sbx()];
+    await hardDelete(`id IN (${ids.map((i) => `'${i}'`).join(',')})`);
+    for (const id of ids) {
+      const rows = (await ledger(id)) as any;
+      expect(rows.length, id).toBe(1);
+      expect(rows[0].hard_deleted).toBe(true);
+    }
+    const alive = await pg!`SELECT id FROM sandboxes WHERE id = ANY(${ids})`;
+    expect(alive.length, 'DELETE still deletes').toBe(0);
   });
 });

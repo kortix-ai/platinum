@@ -66,6 +66,8 @@ mock.module('./db/client', () => ({
   // Tagged-template `sql` — every lookup in this file resolves the one row.
   sql: (..._args: any[]) => Promise.resolve([sbxRow]),
   db: { execute: () => Promise.resolve() },
+  // The request settlement client is lazy; route-only tests never connect.
+  url: "postgres://127.0.0.1:1/unused_test",
 }));
 
 const { resolveSandboxWebSocketUpgrade } = await import('./sandboxProxy');

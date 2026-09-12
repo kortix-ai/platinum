@@ -25,6 +25,16 @@ second_restart_line="$(grep -nF 'sudo systemctl restart platinum-host-agent' "$D
 [ "$first_restart_line" -lt "$promote_line" ]
 [ "$promote_line" -lt "$second_restart_line" ]
 [ "$(grep -cF 'sudo systemctl restart platinum-host-agent' "$DEPLOY")" -eq 2 ]
+# The second restart happens only when the promotion CHANGED something: a host
+# already enforcing must not be restarted again (each restart blinks the cell S3
+# gateway and fences every running cell). The guard reads the promotion's own
+# "already enforcing" line and sits between the promotion and the restart.
+guard_line="$(line_of "grep -q 'already enforcing'")"
+[ -n "$guard_line" ]
+[ "$promote_line" -lt "$guard_line" ]
+[ "$guard_line" -lt "$second_restart_line" ]
+# …and the gates after it still read the journal from the ONE restart this roll did.
+[ "$(line_of 'carrier_restart_epoch=\$restart_epoch')" -gt "$guard_line" ]
 grep -Fq 'carrier_rule_count' "$DEPLOY"
 grep -Fq 'anti-spoof enforcement read-back' "$DEPLOY"
 grep -Fq 'anti-spoof diagnostics: bridge ports' "$DEPLOY"
@@ -48,6 +58,8 @@ grep -Fq 'capability stability diagnostics: tap_ip set' "$DEPLOY"
 grep -Fq 'PT_EXPECT_CONTROL_PLANE_URL' "$DEPLOY"
 grep -Fq 'host control-plane mismatch' "$DEPLOY"
 grep -Fq 'exactly one platinum-host-agent process' "$DEPLOY"
+grep -Fq 'for i in \$(seq 1 20); do' "$DEPLOY"
+grep -Fq '[ \"\$agent_processes\" -eq 1 ] && break' "$DEPLOY"
 
 WORKFLOW="$ROOT/.github/workflows/deploy-hosts.yml"
 grep -Fq "https://api-dev.platinum.dev" "$WORKFLOW"
@@ -65,6 +77,11 @@ printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$fixture/bin/rsync"
 printf '%s\n' '#!/usr/bin/env bash' 'shift' 'bash -n <<< "$*"' > "$fixture/bin/ssh"
 chmod +x "$fixture/bin/file" "$fixture/bin/rsync" "$fixture/bin/ssh"
 PT_PROMOTE_SECRET_CARRIER=1 PATH="$fixture/bin:$PATH" \
-  "$fixture/repo/infra/deploy-hosts.sh" test-host >/dev/null
+  "$fixture/repo/infra/deploy-hosts.sh" test-host >/dev/null 2>"$fixture/stderr"
+[ ! -s "$fixture/stderr" ] || {
+  echo 'deploy-hosts expanded a remote-script comment or command on the local runner:' >&2
+  cat "$fixture/stderr" >&2
+  exit 1
+}
 
 printf 'deploy-hosts-secret-carrier: pass\n'

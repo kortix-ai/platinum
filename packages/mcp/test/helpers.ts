@@ -20,6 +20,7 @@ export interface CallRecord {
   path: string;
   body: unknown;
   query: Record<string, string>;
+  headers: Record<string, string>;
 }
 
 export interface RouteResult {
@@ -68,13 +69,14 @@ export function routeMock(routes: Route[]): Mock {
     const method = (init?.method ?? 'GET').toUpperCase();
     const pathname = url.pathname;
     const query = Object.fromEntries(url.searchParams.entries());
+    const headers = Object.fromEntries(new Headers(init?.headers).entries());
     let body: unknown;
     if (typeof init?.body === 'string') {
       try { body = JSON.parse(init.body); } catch { body = init.body; }
     } else if (init?.body !== undefined) {
       body = init.body; // raw bytes (files.write) — recorded but not parsed
     }
-    calls.push({ method, path: pathname, body, query });
+    calls.push({ method, path: pathname, body, query, headers });
 
     for (let i = 0; i < routes.length; i++) {
       const r = routes[i];

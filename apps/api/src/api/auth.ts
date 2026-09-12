@@ -22,7 +22,11 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled, sharedVolumesEnabled, juicefsVolumesEnabled, juicefsGitWorkspacesEnabled } from '../config';
+
+export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
+  atomicAdmission: true as const,
+});
 
 /**
  * Count an org's owners while holding a row lock on every owner row, inside the
@@ -205,6 +209,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
       // Persistent volumes (flags.volumes_enabled) — gates the dashboard Volumes tab.
       volumesEnabled: volumesEnabled(auth.orgId, auth.role === 'admin'),
+      // Gated Shared Volumes require both volume master flags and an
+      // explicit organization opt-in. The dashboard uses this independently
+      // from volumesEnabled so Local Volumes remain available when Shared is off.
+      sharedVolumesEnabled: sharedVolumesEnabled(auth.orgId, auth.role === 'admin'),
+      // JuiceFS is a separate development-only Shared Volume product. It does
+      // not inherit object-FUSE access just because sharedVolumesEnabled is on.
+      juicefsVolumesEnabled: juicefsVolumesEnabled(auth.orgId, auth.role === 'admin'),
+      // This is an organization/configuration gate only. The dashboard still
+      // requires a fresh Git-capable host before it exposes or calls the Git
+      // workspace surface.
+      juicefsGitWorkspacesEnabled: juicefsGitWorkspacesEnabled(auth.orgId, auth.role === 'admin'),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
@@ -502,7 +517,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : null,
       sandboxes: { used: sandboxesUsed, cap: orgMaxSandboxes(auth.orgId) },
       inflight:  { used: inflightUsed,  cap: caps.inflight },
-      templates: { used: templatesUsed, cap: caps.templates },
+      templates: {
+        used: templatesUsed,
+        cap: caps.templates,
+        ...TEMPLATE_QUOTA_CAPABILITIES,
+      },
       perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
       pool: {
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },

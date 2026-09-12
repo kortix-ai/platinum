@@ -212,7 +212,29 @@ killed VMs (KillMode/systemd-run misconfigured) — and (3) the agent logged
 the whole roll; it no longer warns-and-continues onto the next host. The VM-count
 guard tolerates ±1 organic churn and hard-fails on a collapse.
 
-### B. Full host maintenance (OS / kernel / hardware) — drain & evacuate
+### B. Regional cache-agent roll — no re-enrollment
+
+Build the stamped Linux binaries, then roll already-enrolled cache nodes one at a
+time:
+
+```sh
+infra/build-host-binaries.sh
+infra/deploy-cache-nodes.sh cache-node-a cache-node-b
+```
+
+The roll replaces only the binary, base unit, and failure-alert wiring. It preserves
+the node heartbeat credential, grant keyring, TLS files, capacity-derived memory
+drop-in, and cached chunks. It never mints or consumes an enrollment token.
+
+Each node must pass `systemctl is-active`, loopback `/readyz`, effective `MemoryMax`,
+`OnFailure`, and exact binary-SHA gates before the script advances. Failure aborts the
+remaining fleet. Clients fail open to Object Storage during the brief restart.
+
+Use explicit SSH targets, `PT_CACHE_NODE_FLEET`, or a local ignored
+`infra/cache-nodes.fleet`. Do not mix cache nodes into the compute-host fleet. They
+have a separate service, credential, health model, and no sandbox workload to drain.
+
+### C. Full host maintenance (OS / kernel / hardware) — drain & evacuate
 
 1. **Cordon:** `POST /v1/hosts/:id/state {"state":"draining"}` → scheduler stops
    placing new sandboxes there (`scheduler.ts` filters `state='ready'`).

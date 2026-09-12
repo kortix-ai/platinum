@@ -230,7 +230,8 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	// build's CAS upload can't starve a co-resident guest boot's disk I/O — the
 	// in-process counterpart to the build subprocess ionice (see buildio.go).
 	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
-		LowerIOPriority: ioprioSetIdleSelf,
+		LowerIOPriority:           ioprioSetIdleSelf,
+		ProducerEncodedChunkCache: regionalProducerCache(),
 	})
 	stopHB()
 	if err != nil {
@@ -377,12 +378,14 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	// Deferred BEFORE the slot acquire (LIFO) so the prune runs after our own
+	// slot is released — the prune skips itself while any slot is held.
+	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
 	acquireBuildSlot()
 	defer releaseBuildSlot()
-	// Prune the just-built aec-build/* image (+ any other unused images) once the
-	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
-	defer prunePodmanImages()
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
 		return "", err
@@ -585,13 +588,15 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
 func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	// This is the kortix-default base build path. Deferred BEFORE the slot
+	// acquire (LIFO) so the prune runs after our own slot is released — the
+	// prune skips itself while any slot is held.
+	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
 	acquireBuildSlot()
 	defer releaseBuildSlot()
-	// Prune the just-built aec-build/* image (+ any other unused images) once the
-	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
-	// This is the kortix-default base build path.
-	defer prunePodmanImages()
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}
@@ -704,9 +709,10 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
 func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
+	defer prunePodmanImages()
 	acquireBuildSlot()
 	defer releaseBuildSlot()
-	defer prunePodmanImages()
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}

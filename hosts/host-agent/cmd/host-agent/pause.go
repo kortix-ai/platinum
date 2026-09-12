@@ -52,6 +52,12 @@ import (
 // pause failures (snapshot error on a LIVE VM) still return a real error.
 var errAlreadyStopped = fmt.Errorf("sandbox not running on this host (already stopped)")
 
+// errStopSuperseded means a stop waited behind an earlier pause/upload and the
+// sandbox id now names a different boot generation.  It is neither success for
+// the new VM nor failure of the old one: the command handler finalizes it as a
+// no-op with no sandbox state payload, so it cannot stop/resurrect the new boot.
+var errStopSuperseded = fmt.Errorf("sandbox stop superseded by a newer boot")
+
 // snapUploadLocks: per-sandbox mutex serializing pauseAndSave +
 // its spawned S3-upload goroutine. Rapid /stop+/resume cycles
 // previously raced: pause N's async uploader was still reading
@@ -92,6 +98,20 @@ var snapUploadLocks sync.Map // sandboxID -> *sync.Mutex
 func getSnapUploadLock(sandboxID string) *sync.Mutex {
 	mu, _ := snapUploadLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	return mu.(*sync.Mutex)
+}
+
+func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
+	vmsMu.Lock()
+	current := vms[sandboxID]
+	stillOurs := current == expected && current != nil && current.epoch == expected.epoch
+	vmsMu.Unlock()
+	if stillOurs {
+		return nil
+	}
+	if current == nil {
+		return fmt.Errorf("%w: %s stop completed while this command waited", errAlreadyStopped, sandboxID)
+	}
+	return fmt.Errorf("%w: %s", errStopSuperseded, sandboxID)
 }
 
 // snapStagingLocks: the /start fence, and the other half of the
@@ -432,7 +452,7 @@ func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte,
 // prefault completion can't be confirmed). Caller must hold the sandbox's
 // snapUploadLock; we return before any S3 upload so the caller's deferred
 // unlock applies.
-func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
+func stopDiskOnly(sandboxID string, v *vmEntry, reason string, _ ...string) error {
 	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	// Defensive spec fallback: a vmEntry rebuilt by recovery can carry
@@ -475,6 +495,9 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	// templates/orgs, so deleting any is never safe from a per-sandbox path.
 	// Best-effort: migration.ts also distrusts refs older than stopped_at
 	// (defense in depth for the case this POST never lands).
+	// This executes before sandbox.stop completion registers its capture token.
+	// Host ownership plus the live-VM teardown above is the fence for this
+	// synchronous invalidation; the token fence is for later async publishers.
 	if err := postSnapRefsCleared(sandboxID); err != nil {
 		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed (CP freshness guard still protects cross-host resume): %v", sandboxID, err)
 	}
@@ -531,7 +554,11 @@ func guestWedged(sandboxID string) (bool, error) {
 	return false, nil
 }
 
-func pauseAndSave(sandboxID string) error {
+func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
+	token := ""
+	if len(captureToken) > 0 {
+		token = captureToken[0]
+	}
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -597,8 +624,16 @@ func pauseAndSave(sandboxID string) error {
 			// cleanly rather than the VM leaking capacity forever. This is the honest
 			// outcome the CP handles cleanly (releases capacity, converges the row),
 			// versus a hard error that strands the row 'stopping'/'running'.
+			//
+			// That reasoning holds ONLY when the force-kill actually killed it.
+			// If the hypervisor outlived SIGKILL the box is NOT down, and
+			// returning nil here is what tells the control plane to converge the
+			// row to 'stopped' and free capacity for a VM that is still running.
+			// Report the failure instead and let the CP's stop retry escalate.
 			log.Printf("[host-agent] sandbox %s: CH wedged (api.sock present, ch-remote failing after retries: %v); force-terminating (disk kept, no resumable snapshot)", sandboxID, err)
-			forceKillWedgedCHFromDisk(sandboxID)
+			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
+				return killErr
+			}
 			return nil
 		}
 		v = recovered
@@ -619,13 +654,35 @@ func pauseAndSave(sandboxID string) error {
 		}
 	}()
 
+	// `v` was captured before the upload mutex.  A duplicate stop can wait here
+	// for the first stop's asynchronous S3 upload (69 s in the production
+	// incident); by the time it enters, that first stop has removed vms[id].
+	// Continuing with the stale apiSock is unsafe, and reporting a hard failure
+	// lets a late completion change an already-stopped row back to running.
+	// Revalidate immediately after the wait, before any guest or snapshot I/O.
+	if err := validateStopOwnershipAfterWait(sandboxID, v); err != nil {
+		return err
+	}
+
 	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)
 	// get DISK-ONLY stop semantics: CH v52 can't reliably re-snapshot a
 	// UFFD-ondemand-restored VM (see stopSnapMeta.DiskOnly). Flush the guest
 	// fs, keep the rootfs, skip the memory snapshot entirely; /start cold-
 	// boots the kept disk.
 	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil {
-		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs")
+		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs", token)
+	}
+
+	// CELLS GET DISK-ONLY STOPS TOO, for the opposite reason: nothing in their
+	// memory is worth keeping. A cell's state replicates to the bucket (KV,
+	// queues, caches — all Durable Objects with LTX to S3); celld reads the
+	// active Worker version from deploy/current.json when it STARTS. A memory
+	// image resumed the old process, so three activations and three "restarts"
+	// on dev left a cell serving the first version it ever loaded (measured
+	// 2026-09-05). Cold-booting the kept rootfs is the restart the activate
+	// contract promises, and it is what scale-to-zero means for a cell.
+	if stopsDiskOnly(sandboxID) {
+		return stopDiskOnly(sandboxID, v, "cell: state is in the bucket and the Worker version is read at boot; memory snap skipped, resume = cold boot", token)
 	}
 
 	// SNAPSHOT-SAFETY GATE for stop-snap resumes. A VM that was itself
@@ -676,11 +733,11 @@ func pauseAndSave(sandboxID string) error {
 			reportPrefaultRAMLoss(sandboxID, ramMb, budget, waited, capable)
 			if !capable {
 				return stopDiskOnly(sandboxID, v, fmt.Sprintf(
-					"ondemand restore but %s has no background-prefault marker; completion is unconfirmable — GUEST RAM DISCARDED, next start cold-boots", chBinary))
+					"ondemand restore but %s has no background-prefault marker; completion is unconfirmable — GUEST RAM DISCARDED, next start cold-boots", chBinary), token)
 			}
 			return stopDiskOnly(sandboxID, v, fmt.Sprintf(
 				"ondemand restore, prefault unconfirmed after %s of a %s budget (ram=%d MB); memory snap would be incomplete — GUEST RAM DISCARDED, next start cold-boots",
-				waited.Round(time.Second), budget, ramMb))
+				waited.Round(time.Second), budget, ramMb), token)
 		}
 	}
 
@@ -695,8 +752,39 @@ func pauseAndSave(sandboxID string) error {
 	// so a transient probe hiccup never needlessly cold-boots a healthy box — a
 	// clean guest is D≈0, far below the threshold).
 	if wedged, derr := guestWedged(sandboxID); derr == nil && wedged {
-		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start")
+		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start", token)
 	}
+
+	// A stop snapshot must not capture a live shared virtio-fs device. Its
+	// vhost-user peer is a host process, so restoring that frozen session later
+	// yields a stale socket/EIO even if a new daemon happens to bind the path.
+	// Quiesce guest writes, wait for rclone's VFS upload queue, and remove the
+	// hotplug device before CH pauses. Metadata survives for clean post-resume
+	// attach; any pause/snapshot failure below reattaches before returning.
+	sharedVolumeSnapshotMu.Lock()
+	snapshotVolumeFenceHeld := true
+	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
+		sharedVolumeSnapshotMu.Unlock()
+		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
+			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, rollbackErr)
+		}
+		return err
+	}
+	restoreQuiescedVolumes := true
+	defer func() {
+		if snapshotVolumeFenceHeld {
+			sharedVolumeSnapshotMu.Unlock()
+		}
+		if restoreQuiescedVolumes {
+			if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "pause/snapshot did not complete"); rollbackErr != nil {
+				if retErr == nil {
+					retErr = fmt.Errorf("shared-volume pause rollback left attachment degraded: %w", rollbackErr)
+				} else {
+					retErr = fmt.Errorf("%v; shared-volume pause rollback left attachment degraded: %w", retErr, rollbackErr)
+				}
+			}
+		}
+	}()
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil {
@@ -734,6 +822,9 @@ func pauseAndSave(sandboxID string) error {
 		// so the sandbox isn't destroyed — the missing stop-snap just means a
 		// later /start fails cleanly rather than the VM leaking forever.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
+		restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
+		sharedVolumeSnapshotMu.Unlock()
+		snapshotVolumeFenceHeld = false
 		stopVMKeepDisk(sandboxID)
 		// Say so. The VM is down and the disk is intact, but there is no
 		// snapshot, so this sandbox CANNOT resume — and until now nothing told
@@ -749,6 +840,9 @@ func pauseAndSave(sandboxID string) error {
 		// the VM is wedged in a paused state: force it down rather than strand it.
 		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
+			restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
+			sharedVolumeSnapshotMu.Unlock()
+			snapshotVolumeFenceHeld = false
 			stopVMKeepDisk(sandboxID)
 			if perr := postStoppedWithoutSnapshot(sandboxID, "the snapshot failed and the VM could not be resumed, so it was torn down without one"); perr != nil {
 				log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
@@ -757,10 +851,28 @@ func pauseAndSave(sandboxID string) error {
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
 	}
+	// Quiesce already made a new snapshot fs-free. Strip a shared device from a
+	// historical/ambiguous config as a final defense: patchSnapshotConfig must
+	// never rewrite its socket to the generic share daemon on a later clone or
+	// restore. If this durable config rewrite fails, resume the live VM and
+	// return an explicit error instead of leaving a stale FUSE session captured
+	// in something callers could treat as a usable stop snapshot.
+	if _, err := sanitizeSharedVolumeSnapshotConfig(filepath.Join(snapDir, "config.json")); err != nil {
+		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+			log.Printf("[host-agent] sandbox %s: shared-volume snapshot config sanitize and resume failed: %v", sandboxID, rerr)
+		}
+		return fmt.Errorf("sanitize shared-volume snapshot config: %w", err)
+	}
 
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		// Keep the guest runnable so the deferred shared-volume reattach can
+		// establish a fresh session; returning while CH stays paused would make
+		// that recovery hang behind a frozen guest.
+		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+			log.Printf("[host-agent] sandbox %s: stop metadata write failed and resume failed: %v", sandboxID, rerr)
+		}
 		return err
 	}
 
@@ -770,6 +882,9 @@ func pauseAndSave(sandboxID string) error {
 
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
+	restoreQuiescedVolumes = false // clean snapshot; metadata replays on next start
+	sharedVolumeSnapshotMu.Unlock()
+	snapshotVolumeFenceHeld = false
 	stopVMKeepDisk(sandboxID)
 	// Full snapshot taken (either a cold-booted VM, or an ondemand restore
 	// whose prefault CONFIRMED full residency) — the new stop-snap is
@@ -814,7 +929,7 @@ func pauseAndSave(sandboxID string) error {
 	//
 	// Feature-gated. Set PT_STOP_SNAP_S3=0 (or unset and ship no S3 env
 	// at all) to opt out per-host while the feature rolls out.
-	if startSnapUploadInBackground(sandboxID, jailDirSnap, mu) {
+	if startSnapUploadInBackground(sandboxID, jailDirSnap, mu, token) {
 		holdsMu = false // ownership of mu is the upload goroutine's now
 	}
 	return nil
@@ -829,7 +944,11 @@ func pauseAndSave(sandboxID string) error {
 // it needs a live cloud-hypervisor. Here the tests run the REAL sequence: fence
 // acquired on the caller, released by the worker, refs cleared on every path that
 // publishes nothing.
-func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) bool {
+func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, captureToken ...string) bool {
+	token := ""
+	if len(captureToken) > 0 {
+		token = captureToken[0]
+	}
 	if s3Client != nil && os.Getenv("PT_STOP_SNAP_S3") != "0" {
 		// TAKE THE FENCE ON THIS GOROUTINE, BEFORE THE STOP RETURNS. Not inside the
 		// goroutine below: between this stop returning and that goroutine being
@@ -849,7 +968,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 				log.Printf("[host-agent] sandbox %s: snap→S3 skipped, could not stage an immutable clone "+
 					"(this sandbox cannot be live-migrated off this host until its next stop uploads; "+
 					"evacuation degrades to archive): %v", sandboxID, cerr)
-				clearStaleSnapRefs(sandboxID, "the staging clone failed")
+				clearStaleSnapRefs(sandboxID, "the staging clone failed", token)
 				return
 			}
 			defer cleanup()
@@ -859,7 +978,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 			if err != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 failed (no cross-host migration for this "+
 					"sandbox until its next stop uploads; evacuation degrades to archive): %v", sandboxID, err)
-				clearStaleSnapRefs(sandboxID, "the upload failed")
+				clearStaleSnapRefs(sandboxID, "the upload failed", token)
 				return
 			}
 			// Only persist refs once BOTH the rootfs + memory manifests
@@ -869,10 +988,10 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 			if !refs.HasRootfs() || !refs.HasMemory() {
 				log.Printf("[host-agent] sandbox %s snap→S3 partial (rootfs=%v mem=%v), not persisting refs",
 					sandboxID, refs.HasRootfs(), refs.HasMemory())
-				clearStaleSnapRefs(sandboxID, "the upload was partial")
+				clearStaleSnapRefs(sandboxID, "the upload was partial", token)
 				return
 			}
-			if perr := postSnapRefs(sandboxID, refs); perr != nil {
+			if perr := postSnapRefs(sandboxID, refs, token); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
 			}
 		}()
@@ -905,8 +1024,8 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 // it is defending. No captureErr: the log line above every call site already names
 // the sandbox and the consequence, and the realistic cause (ENOSPC) pages on its
 // own.
-func clearStaleSnapRefs(sandboxID, why string) {
-	if err := postSnapRefsCleared(sandboxID); err != nil {
+func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
+	if err := postSnapRefsCleared(sandboxID, captureToken...); err != nil {
 		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed after %s — the CP may still hold "+
 			"the PREVIOUS stop's pointers (its uploaded_at < stopped_at freshness guard is what stops a "+
 			"cross-host resume trusting them): %v", sandboxID, why, err)
@@ -923,15 +1042,20 @@ func clearStaleSnapRefs(sandboxID, why string) {
 //   - the CH process's kernel+device args carry the tap name (--net tap=…) and
 //     guest IP (pt_ip=… in --cmdline), still readable via /proc/<pid>/cmdline
 //     even while the VMM's API socket is dead — that's the reclaim source.
-//   - SIGKILL every CH bound to this jailDir (killOrphanCHForJail), then tear
-//     down the TAP and release the IP slot.
+//   - SIGKILL every CH bound to this jailDir, CONFIRM it died, and only then
+//     tear down the TAP and release the IP slot.
+//
+// It returns an error when the hypervisor OUTLIVES the kill. That is not a
+// pedantic distinction: freeing the address of a VM that is still running is
+// how a duplicate guest IP is minted, and the caller must report a failed stop
+// rather than let the row converge to 'stopped'.
 //
 // keepDisk semantics: the jailDir (rootfs + any stop-snap) is left intact — this
 // is a stop, not a delete. No new stop-snap is produced (a dead VMM has no clean
 // memory image), so a later /start fails cleanly rather than resuming garbage.
 // Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
 // CH / absent tap all no-op.
-func forceKillWedgedCHFromDisk(sandboxID string) {
+func forceKillWedgedCHFromDisk(sandboxID string) error {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
 
@@ -964,9 +1088,29 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	}
 
 	// SIGKILL every CH process bound to this jailDir (there may be a ghost from a
-	// prior botched pause holding the rootfs flock too). This is the same jailDir-
-	// scoped killer teardownVM uses; it doesn't need a tracked Cmd handle.
-	killOrphanCHForJail(jailDir)
+	// prior botched pause holding the rootfs flock too), then CONFIRM they died.
+	// This is the same jailDir-scoped killer teardownVM uses; it doesn't need a
+	// tracked Cmd handle.
+	if survivors := killCHForJailVerified(jailDir); len(survivors) > 0 {
+		// The VM is STILL RUNNING. Everything below this point — freeing the
+		// address, deleting the TAP — describes a machine that is gone, and
+		// doing any of it to a live VM is how a duplicate guest IP is minted
+		// and how a running guest loses its NIC.
+		//
+		// So: hold the address, leave the TAP alone, and report a failure. A
+		// stop that says "stopped" here is the lie the whole incident rests on:
+		// the control plane converges the row, capacity is released, and the
+		// next create is handed an address a live VM is answering ARP for.
+		holdGuestIPForSurvivingCH(sandboxID, ip, survivors, "force-kill")
+		return fmt.Errorf("sandbox %s: cloud-hypervisor pid(s) %v survived SIGKILL after %s "+
+			"(uninterruptible I/O wedge); guest IP %q and tap %q NOT released because the VM is still running",
+			sandboxID, survivors, chKillVerifyTimeout, ip, tap)
+	}
+	// This path has no vmEntry (the VMM was never re-adopted), but persisted
+	// Shared Volume metadata is sufficient to drain its host FUSE cache.  Run it
+	// only after CH death is proven: an unkillable VMM can still be the writer
+	// behind an acknowledged rclone cache entry.
+	cleanupSharedVolumesForSandboxFromDisk(sandboxID, "wedged CH cleanup")
 
 	// Reclaim the network resources the dead CH was holding.
 	if tap != "" {
@@ -982,6 +1126,48 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	// about a clean slate.
 	_ = os.Remove(ondemandMarkerPath(jailDir))
 	log.Printf("[host-agent] sandbox %s force-terminated wedged CH (tap=%q ip=%q released, disk kept)", sandboxID, tap, ip)
+	return nil
+}
+
+// holdGuestIPForSurvivingCH keeps a guest address reserved when the hypervisor
+// holding it outlived SIGKILL.
+//
+// SIGKILL cannot be caught, so a kill reads as certain — but it does not take
+// effect while the task sits in uninterruptible (D) sleep, and this fleet wedges
+// there routinely (cp --reflink inside XFS AGF buffer-lock contention, tens of
+// minutes at a time). The address must therefore be treated as OCCUPIED, which
+// means three things, not one:
+//
+//   - usedIPs, so allocIP cannot hand it out;
+//   - liveHeldIP, so reserveIPsFromStoppedSnaps will not record a stopped owner
+//     for an address a live VM is sitting on;
+//   - and stoppedIPOwner CLEARED, because an owner entry is an EXEMPTION from
+//     the duplicate-IP refusal — reclaimGuestIP's "this is being held FOR me"
+//     branch. While a live process is on this address nobody may be exempt, and
+//     the sandbox most likely to hold such a claim is this one.
+//
+// It reports off-host rather than only logging: an unkillable VMM is not
+// self-correcting, and the address stays out of the pool until it dies.
+func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where string) {
+	var hi, lo int
+	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+		oct := (hi << 8) | lo
+		ipMu.Lock()
+		usedIPs[oct] = true
+		liveHeldIP[oct] = struct{}{}
+		delete(stoppedIPOwner, oct)
+		ipMu.Unlock()
+	}
+	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
+		"guest IP %q stays reserved and its tap stays up; the VM is still running",
+		sandboxID, survivors, where, ip)
+	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
+		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
+		"address a live VM answers on (duplicate guest IP: DNS resolves, TCP dies)", survivors, sandboxID, ip),
+		"ch-survived-sigkill", map[string]string{
+			"host": hostID, "sandbox": sandboxID, "where": where,
+			"survivors": strconv.Itoa(len(survivors)),
+		})
 }
 
 // reclaimGuestIP re-reserves the guest address a stopped sandbox is resuming
@@ -1094,7 +1280,8 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // into the sandbox.start command, nil when it sent none. Passed down rather than
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
-func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) {
+func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+	resumeStartedAt := time.Now()
 	// FENCE FIRST, before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live
 	// stop-snap dir; everything below either rewrites those (config.json), moves
@@ -1105,6 +1292,16 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// above it is one edit away from being useless, and the next thing added to a
 	// resume is as likely to go at the top as anywhere else.
 	awaitSnapStaging(sandboxID)
+	// Serialize the stopped -> live transition with attachment recovery's guest
+	// namespace fence. A host-only legacy Shared Volume drain may proceed only
+	// after proving this sandbox has no CH; without this lock, a resume could
+	// launch CH in the gap between that /proc proof and helper teardown.
+	unlockVolumeNamespace := lockGuestVolumeMountNamespace(sandboxID)
+	defer unlockVolumeNamespace()
+	timing := newResumePhaseRecorder("stop_snapshot_resume", sandboxID, "metadata_read")
+	timing.startedAt = resumeStartedAt
+	timing.setPhaseMS("snapshot_fence", time.Since(resumeStartedAt))
+	defer func() { timing.emit(retErr) }()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
@@ -1131,6 +1328,8 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// rootfsPath into jailDir/rootfs.ext4, so move the kept disk aside first
 	// (instant CoW; restored on failure so a retry is possible).
 	if meta.DiskOnly {
+		timing.mode = "disk_only"
+		timing.begin("disk_only_stage")
 		src := filepath.Join(jailDir, "rootfs-resume-src.ext4")
 		live := filepath.Join(jailDir, "rootfs.ext4")
 		if _, err := os.Stat(live); err == nil {
@@ -1150,22 +1349,25 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		if cid < 3 || cid > 99999999 {
 			cid = uint32(100 + rand.Int31n(1000000))
 		}
+		timing.begin("disk_only_boot")
 		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, nil, egress)
 		if err != nil {
 			_ = os.Rename(src, live) // restore the disk for a retry
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
 		}
+		timing.begin("guest_ready")
 		if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
 			stopVMKeepDisk(sandboxID)
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
 		}
 		_ = os.Remove(src)
-		// Cold boot = fully-resident memory; clear any stale ondemand
-		// provenance so the NEXT stop takes a normal full snapshot.
-		_ = os.Remove(ondemandMarkerPath(jailDir))
+		// (Cold boot = fully-resident memory. startVM already reset the ondemand
+		// provenance for us — it owns that invariant for every cold-boot path.)
+		timing.begin("post_ready")
 		log.Printf("[host-agent] sandbox %s resumed DISK-ONLY (cold boot of kept rootfs, ip=%s)", sandboxID, ip)
 		return ip, nil
 	}
+	timing.mode = "memory_snapshot"
 
 	t := time.Now()
 	// Per-step breadcrumb: each step logs elapsed-from-t0 so the next
@@ -1183,6 +1385,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// address is still its own; simply releasing it re-opens the create-steals-it
 	// window this fix closes, for the sandbox that has already proven it is
 	// having trouble starting.
+	timing.begin("network_setup")
 	ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
 	if ipErr != nil {
 		return "", ipErr
@@ -1239,6 +1442,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// path: hot-plugged post-ready via attachShareHotplug (below, after
 	// waitForGuestReady). rewriteSnapConfigForRestore also clears mergeable so
 	// legacy v51 stop-snaps restore.
+	timing.begin("snapshot_config")
 	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
 		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
 	}
@@ -1276,6 +1480,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		"--restore", "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
+	timing.begin("hypervisor_spawn")
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
 	chLog := openLogShared(jailDir, "ch.log")
 	cmd.Stdout, cmd.Stderr = chLog, chLog
@@ -1311,6 +1516,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// ready to handle requests. A simple file-existence poll lets ch-remote
 	// connect into a half-initialized server and the client returns
 	// HttpApiClient(MissingProtocol). Poll with ping until 2xx, capped at 10 s.
+	timing.begin("hypervisor_api_ready")
 	{
 		deadline := time.Now().Add(10 * time.Second)
 		for {
@@ -1325,6 +1531,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		}
 	}
 	step("api-pingable")
+	timing.begin("hypervisor_resume")
 	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil {
 		// A timeout means the VMM is wedged — fail fast (kill the half-resumed VM)
 		// instead of falling through to a 30s waitForGuestReady that can't succeed
@@ -1339,6 +1546,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		}
 	}
 	step("ch-resumed")
+	timing.begin("guest_ready")
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
 		// Kill the half-resumed VM. Otherwise CH keeps running headless —
 		// faulting in the full RAM image + running guest services, burning
@@ -1369,6 +1577,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	if rok && rv != nil && rv.wantShare {
 		go attachShareHotplug(sandboxID, jailDir, meta.Cpu, meta.RamMb, epoch)
 	}
+	timing.begin("post_ready")
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil
 }

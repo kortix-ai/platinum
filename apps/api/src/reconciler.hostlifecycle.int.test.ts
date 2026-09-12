@@ -8,12 +8,11 @@
 //   FIRST. The one host the fleet has declared must receive nothing was the
 //   drain's preferred destination.
 //
-//   IDLE SWEEPS. enforceIdleStop() scopes rows with `region = ANY(...)`.
+//   IDLE SWEEP. enforceIdleStop() scopes rows with `region = ANY(...)`.
 //   sandboxes.region is denormalized at placement time, and /clone and /fork
 //   never place — they insert onto the parent's host directly, with region NULL.
 //   `NULL = ANY(...)` is NULL, not false, so every cloned or forked sandbox fell
-//   out of both the auto-stop sweep and the 7-day hard cap and ran, and billed,
-//   forever.
+//   out of the auto-stop sweep and ran, and billed, forever.
 //
 // Both need a real database: one is a sort over real rows, the other is
 // three-valued SQL logic that no JS-level assertion can reproduce. And the idle
@@ -52,7 +51,7 @@ mock.module('./migration', () => ({
   },
 }));
 
-const { enforceIdleStop, reconcileDrainingHosts, IDLE_HARD_CAP_DAYS } = await import('./reconciler');
+const { enforceIdleStop, reconcileDrainingHosts } = await import('./reconciler');
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -157,16 +156,6 @@ const stateOf = async (id: string) =>
 const stopCommandsFor = async (id: string) =>
   Number((await pg!`SELECT count(*)::int n FROM host_commands
                      WHERE sandbox_id = ${id} AND op = 'sandbox.stop'`)[0]!.n);
-
-/** recordHostEvent is deliberately fire-and-forget, so poll rather than race it. */
-async function eventually<T>(probe: () => Promise<T>, ok: (v: T) => boolean, tries = 40): Promise<T> {
-  let last = await probe();
-  for (let i = 0; i < tries && !ok(last); i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    last = await probe();
-  }
-  return last;
-}
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -362,53 +351,31 @@ describe('auto-stop: an unregioned sandbox belongs to this control plane', () =>
   });
 });
 
-describe('7-day hard cap: the same hole, the same fix', () => {
-  dbTest('a NULL-region box with auto-stop DISABLED is force-stopped past the cap', async () => {
-    // auto_stop_minutes = 0 means the first sweep never looks at it, so the cap
-    // is the only thing standing between a forked sandbox and running forever.
-    const sbx = await idleRunning({ region: null, autoStopMinutes: 0, idle: `${IDLE_HARD_CAP_DAYS + 3} days` });
-    await enforceIdleStop();
-    expect(await stateOf(sbx)).toBe('stopping');
-    const evs = await eventually(
-      () => pg!`SELECT kind FROM host_events WHERE sandbox_id = ${sbx} AND kind = 'idle_hard_cap_stop'`,
-      (rows) => rows.length > 0,
-    );
-    expect(evs.length).toBe(1);
-  });
-
-  dbTest('an empty-string region is force-stopped past the cap', async () => {
-    const sbx = await idleRunning({ region: '', autoStopMinutes: 0, idle: `${IDLE_HARD_CAP_DAYS + 3} days` });
-    await enforceIdleStop();
-    expect(await stateOf(sbx)).toBe('stopping');
-  });
-
-  dbTest('a foreign-region box past the cap is still not this CP\'s to stop', async () => {
-    const sbx = await idleRunning({ region: 'us-east', autoStopMinutes: 0, idle: `${IDLE_HARD_CAP_DAYS + 3} days` });
+describe('disabled auto-stop: unregioned rows keep the same public contract', () => {
+  dbTest('a NULL-region box with auto-stop disabled keeps running indefinitely', async () => {
+    const sbx = await idleRunning({ region: null, autoStopMinutes: 0, idle: '40 days' });
     await enforceIdleStop();
     expect(await stateOf(sbx)).toBe('running');
+    expect(await stopCommandsFor(sbx)).toBe(0);
   });
 
-  dbTest('a NULL-region box one day SHORT of the cap keeps running', async () => {
-    const sbx = await idleRunning({ region: null, autoStopMinutes: 0, idle: `${IDLE_HARD_CAP_DAYS - 1} days` });
+  dbTest('an empty-string region with auto-stop disabled keeps running indefinitely', async () => {
+    const sbx = await idleRunning({ region: '', autoStopMinutes: 0, idle: '40 days' });
     await enforceIdleStop();
     expect(await stateOf(sbx)).toBe('running');
+    expect(await stopCommandsFor(sbx)).toBe(0);
   });
 
-  dbTest('metadata.persistent still exempts a NULL-region box now that the sweep can see it', async () => {
-    // This is the exclusion that used to be enforced by accident: an unregioned
-    // box was unreachable, so nothing ever tested whether the opt-out held for
-    // it. Bringing those rows into scope makes the flag load-bearing.
+  dbTest('a foreign-region box with auto-stop disabled remains untouched', async () => {
+    const sbx = await idleRunning({ region: 'us-east', autoStopMinutes: 0, idle: '40 days' });
+    await enforceIdleStop();
+    expect(await stateOf(sbx)).toBe('running');
+    expect(await stopCommandsFor(sbx)).toBe(0);
+  });
+
+  dbTest('a NULL-region warm-pool seed remains exempt from an enabled timer', async () => {
     const sbx = await idleRunning({
-      region: null, autoStopMinutes: 0, idle: `${IDLE_HARD_CAP_DAYS + 30} days`,
-      metadata: { persistent: 'true' },
-    });
-    await enforceIdleStop();
-    expect(await stateOf(sbx)).toBe('running');
-  });
-
-  dbTest('a NULL-region warm-pool seed is still exempt from both sweeps', async () => {
-    const sbx = await idleRunning({
-      region: null, autoStopMinutes: 5, idle: `${IDLE_HARD_CAP_DAYS + 30} days`,
+      region: null, autoStopMinutes: 5, idle: '40 days',
       metadata: { pool: 'true' },
     });
     await enforceIdleStop();

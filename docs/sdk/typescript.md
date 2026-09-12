@@ -55,6 +55,7 @@ const sbx = await client.sandboxes.create(
     template: "pt-base",              // or image: <Template> for an inline build
     type: "ephemeral",               // persistent (default) | ephemeral
     region: "fr-par",
+    runtime: "microvm",              // see ../runtimes.md
     cpu: 2,
     ram_mb: 2048,
     disk_gb: 10,
@@ -72,7 +73,7 @@ The spec also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `m
 | `create(spec, opts?)` | Create, returns a `Sandbox` handle |
 | `get(id)` | Full sandbox state |
 | `connect(id)` | Hydrated handle for an existing sandbox |
-| `list({ limit?, offset?, state? })` | `{ rows, total, has_more }` |
+| `list({ limit?, offset?, state?, runtime? })` | `{ rows, total, has_more }` |
 | `iterate({ state?, pageSize? })` | Async generator over every page |
 | `rename(id, name)` | Set or clear the label (`null` clears) |
 | `delete(id)` | Destroy the sandbox |
@@ -92,7 +93,8 @@ await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node |
 
 ## Run something that outlives the call
 
-`exec` SIGKILLs its process group the instant the call returns, so a dev server started that way is already dead when you read the reply. `sbx.process` starts a process the in-VM agent owns instead: `start()` comes back as soon as the guest has forked, and the process keeps running with its output accumulating in a bounded ring buffer.
+Use `sbx.process` for a server, build, watcher, or REPL that should keep running
+after the starting request returns.
 
 ```ts
 const p = await sbx.process.start({ cmd: ["npm", "run", "dev"], cwd: "/app" });
@@ -105,43 +107,13 @@ for await (const ev of p.stream()) {
 await p.signal("SIGTERM");
 ```
 
-| `sbx.process` | |
-|---|---|
-| `start(cmd, opts?)` / `start(spec)` | Fork and return a `ProcessHandle`; `cmd` is argv or a string (`sh -c`). Options: `cwd`, `env`, `pty`, `cols`, `rows`, `timeoutMs` (a guest-side deadline) |
-| `list()` | Every record the registry holds, including processes that already exited but are still inside the retention window |
-| `get(handle)` | Reconnect to a process started earlier, by this client or any other; `NotFoundError` once the handle is gone |
+`sbx.process.start()` returns a `ProcessHandle`. Use it to stream or read output,
+send input, wait for completion, stop the program, or resize a PTY. Use
+`sbx.process.get(handle)` to reconnect later and `sbx.process.list()` to see the
+processes in a sandbox.
 
-| `ProcessHandle` | |
-|---|---|
-| `info({ waitMs? })` | The registry record; `waitMs` holds the request server-side until the process exits |
-| `wait({ timeoutMs? })` | Block until exit and return the final record. A `timeoutMs` that expires throws and leaves the process **running** |
-| `logs({ stdoutOffset?, stderrOffset?, limit? })` | One offset-addressed read; `stdout`/`stderr` are byte-exact, `stdout_text`/`stderr_text` are the printable view |
-| `stream({ stdoutOffset?, stderrOffset?, maxSeconds?, reconnect?, maxReconnects? })` | Async iterator of `stdout` / `stderr` / `gap` / `exit` / `reconnect` / `end` events; a dropped connection resumes from the last offset it saw and announces it as `reconnect`, and evicted bytes become a `gap` in the position the hole occupies |
-| `stdin(data, { close? })` | Write text or bytes (1 MiB per call). Under a PTY these are keystrokes, so `p.stdin("\x03")` is ^C |
-| `closeStdin()` | Send EOF — the only way an EOF-terminated reader (`sort`, a REPL fed a script) ever finishes |
-| `signal(sig, { group? })` | Signal by number (`15`) or name (`"SIGTERM"`); the guest defaults to the whole process group |
-| `kill()` | SIGKILL the group. The record is retained, so the final logs and the exit code stay readable — safe to call when you are not sure it already finished |
-| `resize(cols, rows)` | Resize the terminal. PTY processes only (`not_a_pty` otherwise) |
-
-Handles (`p_<hex>`) are minted per agent boot. They survive pause/resume for free, because the registry lives in guest memory and that is exactly what a memory snapshot captures — they do **not** survive a stop/start or a cold boot. Persist the handle and reconnect later with `sbx.process.get(handle)`.
-
-Offsets never advance implicitly: pass back the `stdout_offset` you were given, or two readers tailing one process steal each other's bytes. A non-zero `stdout_dropped` means the ring evicted output before your read reached it.
-
-### How the process died
-
-A record (`info()`, `wait()`, `list()`, `get()`) carries `exit_code`, and a signal death additionally carries `signal` — the number of the signal that ended it.
-
-```ts
-const rec = await p.wait();
-if (rec.signal !== undefined) console.log(`killed by signal ${rec.signal}`);
-else console.log(`exited ${rec.exit_code}`);
-```
-
-`signal` is present **only** for a signal death and absent otherwise. That is deliberate: 0 is not a signal a process can be killed by, so absent and `0` would mean the same thing, and omitting it keeps `signal !== undefined` an honest test for "killed". It saves you reversing the 128+N arithmetic in `exit_code` — but the reason it exists is that the arithmetic is ambiguous. A process killed by SIGTERM and one that calls `exit(143)` both report `exit_code: 143`, and only `signal` tells them apart. Do not confuse it with the `signal` in this SDK's option bags, which is an `AbortSignal` for cancelling the request.
-
-`ProcessLogs` and the stream's `exit` event declare the same field and pass it through, but the API does not populate it on those two paths today — after a stream ends, `info()` is where you find out how the process died.
-
-A guest too old for the managed-process verbs answers 409 `managed_procs_unsupported`. That is a template to rebuild rather than an outage, and `exec` is unaffected on the same box — `isManagedProcessesUnsupported(e)` is the check. See [managed processes](../processes.md).
+See [managed processes](../processes.md) for when to use this API and the
+[API reference](/docs/api) for its complete contract.
 
 ## Work with files
 
@@ -337,3 +309,12 @@ type State = Schemas["schemas"]["SandboxState"];
 ```
 
 Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
+## Workers
+
+```ts
+await pt.workers.deploy('pi-agent', { wrangler: parseJsonc(readFileSync('wrangler.jsonc', 'utf8')), bundle: readFileSync('dist/worker.js') });
+const { workers } = await pt.workers.list();            // name, script_name, version, cells
+await pt.workers.activate('pi-agent', version);         // { cells, restart_required }
+```
+
+`manifestFromWrangler(config)` is what `deploy` sends: celld's manifest fields, pinned against one celld wrote.

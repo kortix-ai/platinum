@@ -26,6 +26,18 @@ package main
 // touched). A wrongly pruned image just re-pulls/re-builds on the next request —
 // never data loss. Existing template rootfs.ext4 files and running VMs are never
 // touched here (that's sweepUnusedTemplateRootfs / the reconciler's job).
+//
+// "Unused" is NOT safe against a CONCURRENT build, though. A build's newest
+// intermediate layer is untagged and has no children yet — dangling by the
+// prune's definition — so a prune fired while a neighbour build is mid-step
+// deletes the layer out from under it and the build dies with a bare
+// `podman build: exit status 1` (prod 2026-08-21: three kortix builds ran
+// concurrently, the first to finish pruned 8 images, the slowest died 2s
+// later). So every prune first takes ALL buildGate slots, non-blocking: if any
+// build holds a slot the prune is skipped (the last build to finish, or the
+// hourly GC, prunes once the host is idle), and while a prune does run, a new
+// build queues behind it in acquireBuildSlot exactly like it would behind
+// another build.
 
 import (
 	"context"
@@ -140,7 +152,40 @@ func shouldEvictLayerCache(freePct int64) bool {
 	return freePct >= 0 && freePct < buildCacheEvictPct
 }
 
+// tryAcquireAllBuildSlots takes every buildGate slot without blocking, or takes
+// none. Holding all slots is what makes a prune mutually exclusive with builds:
+// no build can run without a slot, and acquireBuildSlot's normal queueing covers
+// the build that arrives while a prune holds them.
+func tryAcquireAllBuildSlots() bool {
+	for i := 0; i < cap(buildGate); i++ {
+		select {
+		case buildGate <- struct{}{}:
+		default:
+			// A build is in flight — hand back what we took and report busy.
+			for ; i > 0; i-- {
+				<-buildGate
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func releaseAllBuildSlots() {
+	for i := 0; i < cap(buildGate); i++ {
+		<-buildGate
+	}
+}
+
 func podmanImagePrune(aggressive bool) {
+	if !tryAcquireAllBuildSlots() {
+		// A dangling-image prune would delete an in-flight build's newest
+		// intermediate layer (see the header comment). Skip; the last build to
+		// finish — or the hourly GC on an idle host — reclaims the debris.
+		log.Printf("[build-gc] image prune skipped — a build is in flight")
+		return
+	}
+	defer releaseAllBuildSlots()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -224,6 +269,66 @@ func podmanGraphRoot() string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// dataDiskGiB reports the data disk's free and total capacity in GiB.
+//
+// Local Volume admission on the control plane sizes against these numbers, so
+// they are deliberately measured from the same statfs the eviction gates use
+// rather than from anything the scheduler believes it handed out. ok=false
+// means "we could not measure it", and the control plane fails admission
+// closed for this host rather than guessing.
+func dataDiskGiB() (freeGiB int64, totalGiB int64, ok bool) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataRoot, &st); err != nil {
+		return 0, 0, false
+	}
+	const giB = 1 << 30
+	total := int64(st.Blocks) * int64(st.Bsize)
+	// Bavail, not Bfree: reserved-for-root blocks are not capacity we may hand
+	// to a guest volume.
+	avail := int64(st.Bavail) * int64(st.Bsize)
+	if total <= 0 || avail < 0 {
+		return 0, 0, false
+	}
+	return avail / giB, total / giB, true
+}
+
+// localVolumeAllocatedGiB reports the bytes Local Volume backing files are
+// ACTUALLY occupying, using st_blocks rather than apparent size.
+//
+// This is the other half of dataDiskGiB(). A Local Volume is sparse: a 50 GiB
+// volume with 2 GiB written consumes 2 GiB. Observed free space already
+// reflects those 2 GiB, so admission that also subtracts the full 50 GiB
+// declared would charge the written part twice and shrink a host's usable
+// capacity every time a volume filled. Reporting what is really allocated lets
+// the control plane reserve only the UNWRITTEN remainder.
+func localVolumeAllocatedGiB() (int64, bool) {
+	dir := filepath.Join(dataRoot, "volumes")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, true // no volumes yet is a real answer, not a failure
+		}
+		return 0, false
+	}
+	var blocks int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			return 0, false
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, false
+		}
+		// st_blocks is always in 512-byte units, independent of st_blksize.
+		blocks += st.Blocks * 512
+	}
+	return blocks / (1 << 30), true
 }
 
 func freePctOf(path string) int64 {

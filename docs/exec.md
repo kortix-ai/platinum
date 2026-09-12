@@ -10,21 +10,8 @@ Run one-shot commands and code snippets inside a sandbox. Use `exec` for command
 
 `POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. The maximum is 300 s.
 
-> **A reverse proxy in front of the API may cut the request sooner than
-> `timeout_ms`.** On the hosted API the edge gives up waiting for response
-> headers after 90 s, so an exec whose command runs longer than that fails with
-> a bare `504` from the edge rather than the API's own
-> `{"code":"exec_timeout"}` — even though the request was accepted. The command
-> itself keeps running in the sandbox; only the result is lost.
->
-> For anything that may run past ~90 s, don't hold the request open. Start it as a
-> [managed process](processes.md) and poll or stream it: the start call returns in
-> milliseconds, so no proxy timeout applies, and the exit code and output are still
-> yours afterwards.
->
-> Self-hosted deployments can raise `response_header_timeout` in
-> `infra/caddy/Caddyfile` to the full 300 s. Behind a CDN, check its origin
-> timeout too — Cloudflare's is ~100 s and it returns `524`, not `504`.
+For a server, build, watcher, or other task that should outlive the request, use
+a [managed process](processes.md) instead.
 
 An argv array runs with `execve`. A string runs with `sh -c`. `sh()` is shorthand for the string form. `check()` throws on a non-zero exit code.
 
@@ -61,22 +48,8 @@ For a working directory, use a shell string: `"cd /workspace && make"`.
 
 ### Background processes
 
-`exec` kills the whole process group when the call returns, so a process backgrounded with `&` does not survive it.
-
-To keep a server, build, or watcher running past the call, start it as a [managed process](processes.md) instead. It returns a handle in milliseconds, keeps running, buffers its output, and can be reconnected to, streamed, signalled, and waited on:
-
-```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes" \
-  -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"cmd": ["myserver"], "cwd": "/workspace"}'
-```
-
-The old `setsid` workaround still works, and is worth knowing for a sandbox whose in-VM agent predates managed processes (those answer `409 managed_procs_unsupported`). Its cost is that the output goes nowhere the API can reach and the exit code is lost, so you have to redirect to a file and poll it:
-
-```bash
-setsid myserver >/tmp/server.log 2>&1 </dev/null &
-```
+`exec` is for one-shot commands. To keep a server, build, or watcher running,
+start a [managed process](processes.md) instead.
 
 ## Run code
 
@@ -109,7 +82,7 @@ Output is text only (`stdout`/`stderr`). For plots, images, or other files, writ
 
 ## See also
 
-- **[Managed processes](processes.md)** — start a process that outlives the call, then reconnect by handle
+- **[Managed processes](processes.md)** — start a process that outlives the call
 - **[Filesystem](filesystem.md)** — read, write, and search files; watch for changes
 - **[Terminal](terminal.md)** — interactive PTY over WebSocket
 - **[Python SDK](sdk/python.md)** — async client `AsyncPlatinum` mirrors these methods 1:1

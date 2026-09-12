@@ -16,8 +16,13 @@ package main
 // it is pinned here rather than left as an emergent property of how chunks land.
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -90,6 +95,7 @@ func evictPageCache(t *testing.T, path string) {
 
 func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 	const size = 8 << 20
+	const rootfsSize = 4096
 
 	dir := t.TempDir()
 	jailDir := filepath.Join(dir, "vms", "sbx-warm")
@@ -105,33 +111,102 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 	if err := os.WriteFile(memPath, buf, 0o644); err != nil {
 		t.Fatalf("write memory-ranges: %v", err)
 	}
+	rootfsPath := filepath.Join(jailDir, "rootfs.ext4")
+	if err := os.WriteFile(rootfsPath, make([]byte, rootfsSize), 0o644); err != nil {
+		t.Fatalf("write rootfs: %v", err)
+	}
 
-	// The only S3 call this test permits is the freshness HEAD, and it answers
-	// with the ETag already recorded in the sidecar — so Materialize takes its
-	// already-materialized fast return and never writes a byte. That return is
-	// exactly the cold-destination state under test: the bytes are on disk and
-	// nothing put them in this inode's page cache.
+	// The descriptor and sidecar are fetched normally. The rootfs and memory
+	// manifests permit only freshness HEADs, answered with the ETags and pinned
+	// manifest hashes already recorded beside the local images, so Materialize
+	// takes its already-materialized fast return and never writes either image.
+	// That return is exactly the cold-memory state under test: the bytes are on
+	// disk and nothing put them in this inode's page cache.
 	//
 	// The HEAD has to succeed for that to happen. Materialize used to fall back
 	// to a size-only check when the HEAD failed, so a closed port reached the
 	// same fast return; the freshness gate now fails closed (an unresolved HEAD
 	// re-materializes rather than trusting a possibly stale replica), so a dead
 	// endpoint here would test the re-fetch path instead of the one described
-	// above. Anything other than a HEAD reaching the server means we are on that
-	// re-fetch path and the residency assertion below would be measuring the
-	// wrong thing — so it is a failure, not a detail.
+	// above. Any manifest GET means we are on that re-fetch path and the residency
+	// assertion below would be measuring the wrong thing, so it is a failure.
 	const manifestETag = "b0ba1e7ec0ffee00b0ba1e7ec0ffee00"
-	var nonHead atomic.Int64
+	const descriptorETag = "d0ba1e7ec0ffee00d0ba1e7ec0ffee00"
+	const sandboxID = "sbx-warm"
+	const generation = "1786663000123-0123456789abcdef0123456789abcdef"
+	prefix := "test/vms/" + sandboxID + "/generations/" + generation
+	rootfsManifestSHA := strings.Repeat("a", 64)
+	memoryManifestSHA := strings.Repeat("b", 64)
+	sidecarBody := tarBody(t, []struct {
+		name     string
+		typeflag byte
+		body     string
+	}{
+		{"config.json", tar.TypeReg, `{}`},
+		{"state.json", tar.TypeReg, `{}`},
+		{"stop-meta.json", tar.TypeReg, `{}`},
+	})
+	sidecarSum := sha256.Sum256(sidecarBody)
+	refs := SnapRefs{
+		RootfsManifestKey: prefix + "/rootfs.manifest", RootfsSizeBytes: rootfsSize,
+		MemManifestKey: prefix + "/memory.manifest", MemSizeBytes: size,
+		SidecarS3Key: prefix + "/sidecar.tar", SidecarSizeBytes: int64(len(sidecarBody)),
+		S3Bucket: "test", DescriptorKey: prefix + "/resume-v2.json",
+		DescriptorETag: descriptorETag, Generation: generation,
+	}
+	descriptor := ResumeDescriptorV2{
+		Version: resumeDescriptorVersion, SandboxID: sandboxID, Generation: generation,
+		CreatedAt: time.Now().UTC().Add(-time.Minute), S3Bucket: refs.S3Bucket,
+		Rootfs: resumeDescriptorObject{ManifestKey: refs.RootfsManifestKey, ManifestSHA256: rootfsManifestSHA, LogicalSize: rootfsSize, ChunkSize: 1 << 20},
+		Memory: resumeDescriptorObject{ManifestKey: refs.MemManifestKey, ManifestSHA256: memoryManifestSHA, LogicalSize: size, ChunkSize: 1 << 20},
+	}
+	descriptor.Sidecar.Key = refs.SidecarS3Key
+	descriptor.Sidecar.SHA256 = hex.EncodeToString(sidecarSum[:])
+	descriptor.Sidecar.Size = int64(len(sidecarBody))
+	descriptorBody, err := json.Marshal(descriptor)
+	if err != nil {
+		t.Fatalf("marshal descriptor: %v", err)
+	}
+
+	var unexpected, descriptorGets, sidecarGets atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setObjectHeaders := func(size int, etag string) {
+			w.Header().Set("Content-Length", fmt.Sprint(size))
+			w.Header().Set("ETag", `"`+etag+`"`)
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/resume-v2.json"):
+			setObjectHeaders(len(descriptorBody), descriptorETag)
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method == http.MethodGet {
+				descriptorGets.Add(1)
+				_, _ = w.Write(descriptorBody)
+				return
+			}
+		case strings.HasSuffix(r.URL.Path, "/sidecar.tar"):
+			setObjectHeaders(len(sidecarBody), "sidecar-etag")
+			if r.Method == http.MethodGet {
+				sidecarGets.Add(1)
+				_, _ = w.Write(sidecarBody)
+				return
+			}
+		case strings.HasSuffix(r.URL.Path, "/rootfs.manifest"), strings.HasSuffix(r.URL.Path, "/memory.manifest"):
+			setObjectHeaders(4096, manifestETag)
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		unexpected.Add(1)
 		if r.Method != http.MethodHead {
-			nonHead.Add(1)
 			w.WriteHeader(500)
 			return
 		}
-		w.Header().Set("Content-Length", "4096")
-		w.Header().Set("ETag", `"`+manifestETag+`"`)
-		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-		w.WriteHeader(200)
+		w.WriteHeader(404)
 	}))
 	t.Cleanup(srv.Close)
 	c, err := s3.New(s3.Config{
@@ -142,10 +217,15 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 	if err != nil {
 		t.Fatalf("s3 client: %v", err)
 	}
-	// The sidecar Materialize compares the HEAD against. Written next to the
-	// image, as doMaterialize leaves it after a real fetch.
-	if err := os.WriteFile(memPath+".manifest-etag", []byte(manifestETag), 0o644); err != nil {
-		t.Fatalf("write etag sidecar: %v", err)
+	// Materialize compares both the mutable transport ETag and the immutable
+	// descriptor SHA against these sidecars before taking the fast return.
+	for path, manifestSHA := range map[string]string{rootfsPath: rootfsManifestSHA, memPath: memoryManifestSHA} {
+		if err := os.WriteFile(path+".manifest-etag", []byte(manifestETag), 0o644); err != nil {
+			t.Fatalf("write etag sidecar: %v", err)
+		}
+		if err := os.WriteFile(path+".manifest-sha256", []byte(manifestSHA), 0o644); err != nil {
+			t.Fatalf("write sha sidecar: %v", err)
+		}
 	}
 	prevS3, prevMat := s3Client, casMat
 	t.Cleanup(func() { s3Client, casMat = prevS3, prevMat })
@@ -157,17 +237,16 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 		t.Skipf("page cache not evictable here (resident=%.0f%%) — needs a disk-backed TMPDIR, not tmpfs", before*100)
 	}
 
-	refs := SnapRefs{
-		MemManifestKey: "test/vms/sbx-warm/memory.manifest.json",
-		MemSizeBytes:   size,
-	}
-	if err := downloadVMDirFromS3(context.Background(), "sbx-warm", jailDir, refs); err != nil {
+	if err := downloadVMDirFromS3(context.Background(), sandboxID, jailDir, refs); err != nil {
 		t.Fatalf("downloadVMDirFromS3: %v", err)
 	}
-	if n := nonHead.Load(); n > 0 {
-		t.Fatalf("%d non-HEAD request(s) reached S3: the fetch re-materialized instead of "+
+	if n := unexpected.Load(); n > 0 {
+		t.Fatalf("%d unexpected request(s) reached S3: the fetch re-materialized instead of "+
 			"taking the already-materialized fast return, so page-cache residency here would "+
 			"prove nothing about the path that leaves the image cold", n)
+	}
+	if descriptorGets.Load() == 0 || sidecarGets.Load() == 0 {
+		t.Fatalf("immutable restore did not fetch descriptor and sidecar (descriptor=%d sidecar=%d)", descriptorGets.Load(), sidecarGets.Load())
 	}
 
 	if after := residentFraction(t, memPath); after < 0.95 {

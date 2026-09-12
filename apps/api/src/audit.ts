@@ -170,8 +170,8 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
 
 export function actorTypeOf(auth: AuthCtx): ActorType {
   if (auth.sessionId) return 'user';
-  if (auth.apiKeyId?.startsWith('bootstrap:')) return 'system';
-  if (auth.hostId) return 'system';
+  if (auth.apiKeyId?.startsWith('bootstrap:') || auth.apiKeyId?.startsWith('bootstrap-cache:')) return 'system';
+  if (auth.hostId || auth.cacheNodeId) return 'system';
   if (auth.apiKeyId) return 'api_key';
   if (auth.role === 'admin') return 'admin_token';
   return 'system';
@@ -214,6 +214,8 @@ export function ctxActor(c: any): {
 }
 
 export type AuditOpts = {
+  /** Owner-org override for internal admin operations on another org's resource. */
+  orgId?: string;
   resourceType?: string;
   resourceId?: string | null;
   status?: AuditStatus;
@@ -237,7 +239,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
     const metadata = { ...(opts.metadata ?? {}) };
     if (auth.impersonatedBy) metadata.impersonated_by = auth.impersonatedBy;
     await auditRaw({
-      orgId: auth.orgId,
+      orgId: opts.orgId ?? auth.orgId,
       apiKeyId: auth.apiKeyId,
       action,
       resourceType: opts.resourceType ?? null,
