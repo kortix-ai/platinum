@@ -185,6 +185,23 @@ export type BillRow = {
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
+  /**
+   * The instant this row is settled THROUGH, and therefore its `ts`.
+   *
+   * PER ROW, exactly as the sampler's SampleRow.tsMs is (billing.ts:494), and
+   * for the same reason: on a capped stop flush compute settles through the stop
+   * instant while storage is DEFERRED to `storageBase + MAX_SAMPLE_SECS`, which
+   * can be hours earlier. Stamping both with the stop instant put the storage
+   * row above the coverage boundary while its segment ended below it, so the
+   * seconds were counted by NEITHER side of the compact read (raw rows are
+   * `ts < C`, segments are `settled_through >= C`) and cutoverUncoveredRows
+   * paged on every one of them.
+   *
+   * Optional so the pure unit tests — and any caller that predates the two
+   * per-resource ends — keep working; insertRows falls back to its `ts`
+   * argument, which is the pre-existing behaviour.
+   */
+  tsMs?: number;
 };
 
 export type Spec = {
@@ -207,16 +224,32 @@ export type Spec = {
  */
 export function buildRows(
   spec: Spec,
-  opts: { computeSecs: number; storageSecs: number; prices: SamplePrices },
+  opts: {
+    computeSecs: number; storageSecs: number; prices: SamplePrices;
+    /**
+     * Where each resource is settled THROUGH. They are equal in an ordinary
+     * flush and DIVERGE when the clamp fired: compute cannot defer (the box is
+     * leaving a compute state, so the remainder is forgiven and the watermark
+     * goes to the stop instant) while storage can and does, landing at
+     * `storageBase + MAX_SAMPLE_SECS`. Each row carries its own resource's
+     * value so `ts` keeps meaning "the end of the interval this row covers",
+     * which is what every reader, the coverage boundary and
+     * cutoverUncoveredRows all assume. Omitted by the pure unit tests, which
+     * only exercise the quantities.
+     */
+    computeToMs?: number; storageToMs?: number;
+  },
 ): BillRow[] {
   const { computeSecs, storageSecs, prices } = opts;
   const rows: BillRow[] = [];
   const common = { orgId: spec.orgId, sandboxId: spec.sandboxId, userId: spec.userId ?? null };
+  const computeTs = Number.isFinite(opts.computeToMs as number) ? { tsMs: opts.computeToMs } : {};
+  const storageTs = Number.isFinite(opts.storageToMs as number) ? { tsMs: opts.storageToMs } : {};
 
   if (computeSecs > 0) {
     const cpuQty = meterCpuSecs(computeSecs, spec);
     if (cpuQty > 0) {
-      rows.push({ ...common, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
+      rows.push({ ...common, ...computeTs, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
                   unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices) });
     }
     // Rounds to 0 only below 512/ramMb seconds (1s at the 256MB floor), which the
@@ -224,21 +257,29 @@ export function buildRows(
     // the interval because the watermark only advances by what was billed.
     const ramQty = meterRamGibSecs(computeSecs, spec);
     if (ramQty > 0) {
-      rows.push({ ...common, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
+      rows.push({ ...common, ...computeTs, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
                   unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
     }
   }
 
   if (storageSecs > 0 && num(spec.diskGb) > 0) {
     const qty = meterStorageGibSecs(storageSecs, spec);   // GiB-seconds
-    rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
+    rows.push({ ...common, ...storageTs, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
                 unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices) });
   }
 
   return rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0);
 }
 
-/** Insert rows, stamping every row with the SAME ts (the interval's end). */
+/**
+ * Insert rows, stamping each with the end of the interval IT covers.
+ *
+ * `ts` is the fallback for a row that carries no `tsMs` — which is every row in
+ * an ordinary flush, where both resources settle through the same instant, so
+ * this is byte-identical to the behaviour that shipped before. It diverges only
+ * on a CAPPED stop flush, where storage is deferred short of `endAt` and its row
+ * must say so; see BillRow.tsMs.
+ */
 async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean): Promise<void> {
   if (rows.length === 0) return;
   // The caller resolved the mode ONCE and passes it in. This function must never
@@ -254,7 +295,7 @@ async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean)
     storageTier: r.storageTier,
     quantity: r.quantity,
     unitPriceMicros: r.unitPriceMicros,
-    ts,
+    ts: Number.isFinite(r.tsMs as number) ? new Date(r.tsMs as number) : ts,
   })));
 }
 
@@ -672,7 +713,16 @@ export async function finalizeInterval(args: {
     // Without this the stop and delete flushes would write billing_events rows
     // the accumulators never saw, and the two representations would silently
     // diverge the first time any sandbox stopped — which is every sandbox.
-    const rows = buildRows(spec, { computeSecs, storageSecs, prices });
+    // The two per-resource ends are the SAME values the watermark advance and
+    // the segment planner below use — newCompute/endMs for compute, newStorageMs
+    // for storage — so a row, its segment and its watermark cannot disagree
+    // about which interval was settled. Deriving them a second time here is
+    // exactly how the sampler and the flushes drifted apart before
+    // billingMeter.ts existed, so they are read, not recomputed.
+    const rows = buildRows(spec, {
+      computeSecs, storageSecs, prices,
+      computeToMs: endMs, storageToMs: newStorageMs,
+    });
     // A stop or delete must not try to settle anything while metering is off.
     // Returning NONE leaves the watermark untouched. The resume epoch floors
     // the next successful settlement, so this disabled interval is never
@@ -795,9 +845,30 @@ export async function finalizeInterval(args: {
 
     // Period accrual, same transaction, winners only (we hold the claim).
     if (accWrite && micros > 0) {
-      // One period, and it is `endAt`'s — every row this flush writes is
-      // stamped with endAt (insertRows above), so there is nothing to split.
-      // The sampler's equivalent has to split; see billing.ts.
+      // One period, and it is `endAt`'s.
+      //
+      // KNOWN RESIDUAL, stated rather than left to be rediscovered. This used to
+      // read "every row this flush writes is stamped with endAt, so there is
+      // nothing to split" — which was true only because the storage row was
+      // MIS-stamped. A capped stop defers storage to `newStorageMs`, and the row
+      // and the segment now both say so, so when `newStorageMs` and `endAt` fall
+      // in different UTC months this accrual (and the debit below) files the
+      // storage µ$ under endAt's month while the SEGMENT files it under
+      // newStorageMs' month. billing_usage_period_org is the exact enforcement
+      // key, so the two disagree about which month a spend limit should count it
+      // in. The money total is unaffected — it is charged exactly once, under one
+      // key — and reaching it requires a sandbox already >MAX_SAMPLE_SECS behind
+      // that then stops within (arrears - 900)s of a month boundary, i.e. it is
+      // conditional on settlement ALREADY being broken.
+      //
+      // Splitting it properly means one accrual and one debit per period, which
+      // is what the sampler does (billing.ts:1405) — but the sampler's key
+      // carries its own sample instant, while this key is derived from the
+      // observed watermark pair and is therefore stable across replays. Changing
+      // its shape would stop an in-flight retry from deduping against a ledger
+      // row written by the old shape, i.e. it would double-charge exactly once
+      // per interval in flight at deploy. Do that deliberately, with the
+      // single-period case keeping the current key byte-for-byte.
       const { org, user } = periodDeltas(
         [{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
         new Map([[spec.sandboxId, new Map([[periodStartMs(endAt.getTime()), d]])]]));
