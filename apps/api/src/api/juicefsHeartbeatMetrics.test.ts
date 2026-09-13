@@ -152,6 +152,16 @@ test('v3 is a superset of v2 everywhere it is projected', async () => {
   // Unmeasured must project as null, not as a confident zero.
   expect(admin).toContain('const trashOk = v3 !== null && v3.trashMeasured;');
   expect(admin).toContain('trash_bytes: trashOk ? v3!.trashBytes : null,');
+  // The dependency-probe aggregator narrows on the wire version too. Left at
+  // `=== 2` it would have blanked the metadata-database and object-storage
+  // health rails for the WHOLE fleet the moment hosts rolled to v3.
+  const health = await Bun.file(new URL('../juicefsAdminHealth.ts', import.meta.url)).text();
+  expect(health).toContain("host.metrics?.version === 2 || host.metrics?.version === 3");
+  expect(admin).toContain('host.metrics.wire_version >= 2 ?');
+  // The filesystem figure is one shared tree observed by N hosts, never a sum.
+  expect(admin).toContain('trashObservers');
+  expect(admin).not.toMatch(/trash_bytes[^\n]*reduce/);
+  expect(admin).toContain("attribution: 'filesystem-wide: not attributed to an organization or volume, and not billed'");
   const server = await Bun.file(new URL('../server.ts', import.meta.url)).text();
   expect(server).toContain('platinum_juicefs_filesystem_trash_bytes');
   expect(server).toContain('platinum_juicefs_filesystem_trash_retention_days_declared');

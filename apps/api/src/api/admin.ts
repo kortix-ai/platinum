@@ -532,7 +532,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         attachOps: host.metrics.attach_ops, detachOps: host.metrics.detach_ops, snapshotOps: host.metrics.snapshot_ops, gitOps: host.metrics.git_ops,
         recoveryFailures: host.metrics.recovery_failures, activeAttachments: host.metrics.active_attachments, cacheFreeBytes: host.metrics.cache_free_bytes,
         cachePressure: host.metrics.cache_pressure, mountHealthy: host.metrics.mount_healthy,
-        ...(host.metrics.wire_version === 2 ? {
+        ...(host.metrics.wire_version >= 2 ? {
           cacheUsedBytes: host.metrics.cache_used_bytes, cacheConfiguredBytes: host.metrics.cache_configured_bytes,
           metadataDbHealthy: host.metrics.metadata_db_healthy, metadataDbAgeMillis: host.metrics.metadata_db_age_ms,
           objectStoreHealthy: host.metrics.object_store_healthy, objectStoreAgeMillis: host.metrics.object_store_age_ms,
@@ -542,12 +542,71 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           detachFailures: host.metrics.detach_failures, snapshotLatencyMicros: host.metrics.snapshot_latency_micros,
           snapshotFailures: host.metrics.snapshot_failures, gitLatencyMicros: host.metrics.git_latency_micros, gitFailures: host.metrics.git_failures,
         } : {}),
+        ...(host.metrics.wire_version >= 3 ? {
+          trashMeasured: host.metrics.trash_measured, trashPresent: host.metrics.trash_present,
+          trashRetentionDaysDeclared: host.metrics.trash_retention_days_declared,
+          trashRetentionDaysObserved: host.metrics.trash_retention_days_observed ?? undefined,
+          trashBytes: host.metrics.trash_bytes ?? 0, trashInodes: host.metrics.trash_inodes ?? 0,
+          trashBuckets: host.metrics.trash_buckets ?? 0,
+          trashOldestBucketAgeHours: host.metrics.trash_oldest_bucket_age_hours ?? undefined,
+          trashObservationAgeMillis: host.metrics.trash_observation_age_ms ?? 0,
+        } : {}),
       } as any : null,
     })));
     const aggregateProbe = (field: 'metadata_db_healthy' | 'object_store_healthy', age: 'metadata_db_age_ms' | 'object_store_age_ms') => {
       return aggregateJuicefsDependencyProbe(freshV2Metrics,
         field === 'metadata_db_healthy' ? 'metadataDbHealthy' : 'objectStoreHealthy',
         age === 'metadata_db_age_ms' ? 'metadataDbAgeMillis' : 'objectStoreAgeMillis');
+    };
+    // JuiceFS Trash is ONE tree shared by every host that mounts the
+    // filesystem, so this is deliberately NOT a sum over hosts — that would
+    // multiply the reservoir by the fleet size. Each fresh v3 host is an
+    // independent observation of the same thing; take the most recently
+    // measured one and report how many hosts agreed, so a real disagreement is
+    // visible as a disagreement rather than as extra bytes.
+    //
+    // These bytes are not attributed to any organization or volume, and are not
+    // billed. JuiceFS records only `<parentInode>-<inode>-<name>` per trashed
+    // entry and `rm -rf` trashes the parent directories too, so the path back
+    // to a volume is usually already gone; see the host agent's
+    // juicefsTrashAttributionVerdict.
+    const trashObservers = hostProjection.filter((host) => host.metrics?.wire_version === 3
+      && host.heartbeat_age_s !== null && host.heartbeat_age_s <= 60
+      && host.metrics_age_s !== null && host.metrics_age_s <= 60);
+    const trashMeasuredObservers = trashObservers.filter((host) => host.metrics?.trash_measured === true);
+    const freshestTrash = trashMeasuredObservers
+      .slice()
+      .sort((a, b) => (a.metrics?.trash_observation_age_ms ?? 0) - (b.metrics?.trash_observation_age_ms ?? 0))[0]?.metrics ?? null;
+    const declaredRetentions = [...new Set(trashObservers
+      .map((host) => host.metrics?.trash_retention_days_declared)
+      .filter((days): days is number => typeof days === 'number'))];
+    const observedRetentions = [...new Set(trashObservers
+      .map((host) => host.metrics?.trash_retention_days_observed)
+      .filter((days): days is number => typeof days === 'number'))];
+    const filesystemTrash = {
+      // `state` is what an operator reads first. `unavailable` means no host
+      // could look, which is a different and more urgent thing than an empty
+      // reservoir.
+      state: !trashObservers.length ? 'unavailable' : freshestTrash ? 'measured' : 'unmeasured',
+      observing_hosts: trashObservers.length,
+      measuring_hosts: trashMeasuredObservers.length,
+      bytes: freshestTrash?.trash_bytes ?? null,
+      inodes: freshestTrash?.trash_inodes ?? null,
+      hour_buckets: freshestTrash?.trash_buckets ?? null,
+      oldest_bucket_age_hours: freshestTrash?.trash_oldest_bucket_age_hours ?? null,
+      observation_age_ms: freshestTrash?.trash_observation_age_ms ?? null,
+      // Declared is what the fleet configured; observed is what the filesystem
+      // format record actually says. They must be equal. A gap means a declared
+      // retention was never applied, which is the state that let an unexamined
+      // default govern every tenant's deleted bytes in the first place.
+      retention_days_declared: declaredRetentions.length === 1 ? declaredRetentions[0] : null,
+      retention_days_observed: observedRetentions.length === 1 ? observedRetentions[0] : null,
+      retention_converged: declaredRetentions.length === 1 && observedRetentions.length === 1
+        && declaredRetentions[0] === observedRetentions[0],
+      // A fleet whose hosts declare different retentions is misconfigured and
+      // must not be shown one number.
+      retention_declaration_split: declaredRetentions.length > 1,
+      attribution: 'filesystem-wide: not attributed to an organization or volume, and not billed',
     };
     const summaryRows: any = await db.execute(sql`
       SELECT
@@ -643,6 +702,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // host-global health/age—not a URL, database role, bucket or endpoint.
       metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
       object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
+      trash: filesystemTrash,
       expected_fingerprint_recorded: Boolean(expectedFingerprint),
       // The value each host's own fingerprint above is compared against: what
       // the host that formatted this filesystem recorded at bootstrap. A
