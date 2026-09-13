@@ -675,6 +675,11 @@ func main() {
 		log.Fatalf("[host-agent] REGION and ZONE must be set in /etc/platinum/host.env (got REGION=%q ZONE=%q). They set hosts.region/zone and the snapshot-compat family; a guessed value silently mis-places workloads.", region, zone)
 	}
 	acquireSingletonLock()
+	if err := juicefsLoadClosureAdmissionFence(); err != nil {
+		// Keep the agent alive and registered for repair, but leave closure
+		// admission closed until the corrupt committed record is repaired.
+		log.Printf("[juicefs] closure admission fence unavailable; admission remains closed: %v", err)
+	}
 	// Process-wide memory hygiene, BEFORE anything else runs: PR_SET_DUMPABLE=0
 	// (a dumpable process can be core-dumped into whatever core_pattern names,
 	// and its /proc/PID/mem is readable by the real uid — either is a complete
@@ -2445,6 +2450,37 @@ func handle(ctx context.Context, c hostCommand) {
 		juicefsReceiptUncertain bool
 	)
 	juicefsReplayed := false
+	// This exclusion covers intent, side effects, and completion together, so
+	// explicit no-effect cancellation cannot race the original create executor.
+	defer juicefsCreateCommandExecutionLock(c.Op, c.Payload)()
+	defer juicefsQuotaCommandExecutionLock(c.Op, c.Payload)()
+	// A source transport closure can permanently retire only these historical
+	// executors. Hold the matching exclusion before replay or intent, through
+	// the handler and completion receipt, so it cannot race a delayed write.
+	defer juicefsClosureHistoricalExecutorLock(c.Op)()
+	if c.Op == "volume.juicefs_bootstrap" || c.Op == "volume.juicefs_join" {
+		leaveAdmission, admissionErr := juicefsClosureAdmissionBegin()
+		if admissionErr != nil {
+			juicefsOperationErr = admissionErr
+			errMsg = "JuiceFS transport closure admission fence is active"
+			goto commandCompletion
+		}
+		defer leaveAdmission()
+	}
+	if guardErr := juicefsQuotaCommandRetirementGuard(c.Op, c.Payload); guardErr != nil {
+		juicefsOperationErr = juicefsPostEffectUncertain("retired quota lease", guardErr)
+		errMsg = "JuiceFS retired quota lease cannot execute or replay"
+		goto commandCompletion
+	}
+	if handoff, handled, handoffErr := juicefsQuotaHandoffCommand(c.Op, c.Payload); handled {
+		juicefsReplayed = true // handoff owns its complete durable journal
+		result = handoff
+		if handoffErr != nil {
+			juicefsOperationErr = handoffErr
+			errMsg = handoffErr.Error()
+		}
+		goto commandCompletion
+	}
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" {
 		if replay, handled, replayErr := juicefsRecoverReceiptReplay(c.Op, c.Payload); handled {
 			// A durable started/manual receipt is itself a replay answer.  Never
@@ -2705,7 +2741,11 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string `json:"sandboxId"`
 			VsockCid  uint32 `json:"vsockCid"`
 		}
-		_ = json.Unmarshal(c.Payload, &p)
+		if json.Unmarshal(c.Payload, &p) != nil || validateSharedID("sandbox_id", p.SandboxID) != nil ||
+			(c.SandboxID != nil && *c.SandboxID != p.SandboxID) {
+			errMsg = "sandbox.delete invalid target identity"
+			break
+		}
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
@@ -2755,6 +2795,27 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
 				break
 			}
+		}
+		// Unconditional on purpose, JuiceFS host or not. This tombstone is the
+		// only durable proof a later checkpoint cancellation or closure has that
+		// an authorized delete finished for this sandbox, and by this line
+		// removeSandboxLocalArtifacts has already removed every attachment state
+		// — so a gate keyed on "does this sandbox have JuiceFS state" is always
+		// false here and would silently stop writing the tombstone on every
+		// delete. It touches nothing JuiceFS-specific: the vms map, one /proc
+		// walk, one small JSON under /var/lib/platinum.
+		//
+		// It refuses only while a hypervisor for this jail may still be alive,
+		// which is precisely when reporting `deleted` would be a lie —
+		// teardownVM returns early on a CH that outlived SIGKILL. Deliberately
+		// NOT phrased as "deferred: another command is still executing": that
+		// string is the benign-retry classifier on both sides (buildfault.go,
+		// buildRetry.ts) and a surviving hypervisor should page, not be filed
+		// as routine.
+		if err := juicefsRecordCheckpointSandboxDeletion(c.ID, p.SandboxID); err != nil {
+			errMsg = fmt.Sprintf("sandbox.delete cleanup finished but completion could not be recorded for %s "+
+				"— a hypervisor for this jail may still be running, or the deletion record was unwritable: %v", p.SandboxID, err)
+			break
 		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
@@ -4694,12 +4755,13 @@ func handle(ctx context.Context, c hostCommand) {
 	case "volume.juicefs_join":
 		var p struct {
 			OperationID, FilesystemUUID, BootstrapFingerprint, ConfigFingerprint string
+			Recovery                                                             *juicefsJoinRecoveryContext `json:"recovery,omitempty"`
 		}
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid JuiceFS join payload"
 			break
 		}
-		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint)
+		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint, p.Recovery)
 		if err != nil {
 			juicefsOperationErr = err
 			errMsg = err.Error()
@@ -4777,6 +4839,32 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			juicefsOperationErr = err
 			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_transport_closure":
+		var p juicefsTransportClosureRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS transport closure payload"
+			break
+		}
+		r, err := juicefsTransportClosure(p)
+		if err != nil {
+			juicefsOperationErr, errMsg = err, err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_recovery_absence":
+		var p juicefsRecoveryAbsenceRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS recovery absence payload"
+			break
+		}
+		r, err := juicefsRecoveryAbsenceCommand(p)
+		if err != nil {
+			juicefsOperationErr, errMsg = err, err.Error()
 		} else {
 			result = r
 		}
@@ -4907,6 +4995,47 @@ func handle(ctx context.Context, c hostCommand) {
 			result = r
 		}
 
+	case "volume.juicefs_runtime_recover_abort":
+		var p juicefsRuntimeRecoverAbortRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS runtime recovery abort payload"
+			break
+		}
+		r, err := juicefsRuntimeRecoverAbort(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_runtime_recover_abort_retry":
+		var p juicefsRuntimeRecoverAbortRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS runtime recovery abort retry payload"
+			break
+		}
+		r, err := juicefsRuntimeRecoverAbortRetry(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_runtime_recover_probe":
+		var p juicefsRuntimeRecoverProbeRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS runtime recovery probe payload"
+			break
+		}
+		r, err := juicefsRuntimeRecoverProbe(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
 	case "volume.juicefs_quiesce":
 		// Emergency write lock is deliberately a bounded, proven detach rather
 		// than a live RW->RO remount. A remount can leave a guest with an old RW
@@ -4942,16 +5071,15 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "volume.juicefs_status":
-		var p struct {
-			OperationID string `json:"operationId"`
-		}
+		var p juicefsOperationStatusRequest
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid JuiceFS status payload"
 			break
 		}
 		result, errMsg = func() (map[string]any, string) {
-			r, err := juicefsOperationStatus(p.OperationID)
+			r, err := juicefsOperationStatusWithResume(p)
 			if err != nil {
+				juicefsOperationErr = err
 				return nil, "JuiceFS operation receipt is unavailable"
 			}
 			return r, ""
@@ -5320,6 +5448,11 @@ func httpStatusForFsErr(err error) int {
 // fresh TAP each attempt) while a concurrent command for the same sandbox is
 // running its own bring-up — see the note above applyEgressPolicyToTap.
 func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach, egress *egresspolicy.Wire) (string, error) {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return "", err
+	}
+	defer leaveAdmission()
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -6977,6 +7110,19 @@ func removeSandboxLocalArtifacts(sandboxID string) error {
 		// root-only rclone config/cache whose durability drain failed; reporting
 		// deleted here would terminalize the CP row and strand that debt forever.
 		return fmt.Errorf("shared-volume cleanup pending: %w", err)
+	}
+	// JuiceFS attachment metadata gets the identical treatment, and for the
+	// identical reason: this sandbox is never coming back, so nothing should
+	// keep believing it holds a live attachment. deactivateJuiceFSVolumesForSandboxAfterGuestDeath
+	// (the stop/guest-death path) deliberately preserves the attachment state
+	// file and cross-host RW marker so a restarted sandbox can reattach at the
+	// same epoch -- but delete has no restart to reattach for. Left as-is,
+	// those records permanently block every future delete of the volume, on
+	// every host that ever held the attachment ("has active attachment" /
+	// "live read-write attachment on another host", forever, with zero
+	// control-plane attachment rows left to explain why).
+	if err := removeJuiceFSVolumeMetadataForSandbox(sandboxID); err != nil {
+		return fmt.Errorf("JuiceFS volume cleanup pending: %w", err)
 	}
 	for _, tarDir := range []string{"archive", "backups"} {
 		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")

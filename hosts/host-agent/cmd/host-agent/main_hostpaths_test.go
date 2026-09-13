@@ -28,5 +28,21 @@ func TestMain(m *testing.M) {
 	// /proc/self is a file-backed directory: no component of this can be
 	// created, as root or otherwise.
 	cellS3HostSecretPath = "/proc/self/cell-s3-host-secret-must-be-redirected-in-tests"
+	// Keep every mutable JuiceFS state inventory equally hostile by default.
+	// Individual tests that need one must redirect it to t.TempDir(), which
+	// makes an empty inventory distinguishable from an unreadable one without
+	// ever consulting a real host's recovery/checkpoint receipts.
+	const denied = "/proc/self/juicefs-state-must-be-redirected-in-tests"
+	juicefsAttachmentRoot = denied + "/attachments"
+	juicefsOperationStateRoot = denied + "/operations"
+	juicefsVolumeStateRoot = denied + "/volumes"
+	juicefsCheckpointQuiesceStateRoot = denied + "/checkpoint-quiesce"
+	juicefsRuntimeCheckpointStateRoot = denied + "/runtime-checkpoints"
+	juicefsQuotaRecoveryStateRoot = denied + "/quota-recovery"
+	juicefsRootRecoveryStateRoot = denied + "/root-recovery"
+	juicefsRootRecoveryIncidentStateRoot = denied + "/root-recovery-incidents"
+	juicefsGitQuotaRecoveryStateRoot = denied + "/git-quota-recovery"
+	juicefsGitWriterManifestRoot = denied + "/git-root-writers"
+	juicefsSandboxDeletionStateRoot = denied + "/sandbox-deletions"
 	os.Exit(m.Run())
 }

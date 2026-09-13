@@ -54,7 +54,13 @@ import (
 
 // The fields the CP replaces-from-body on every beat. Adding a third such column
 // on the CP side means adding it here and to every sender.
-var beatCapabilityFields = []string{"casTrashV", "secretsV"}
+// hosts.metadata.runnerKinds is the third: the CP does not write 0, it DELETES
+// the key when the beat omits it (hosts.ts, `metadata - 'runnerKinds'`), and
+// hostRunnerKindGate then reads the host as microVM-only. Same class, same
+// blast radius — a cell-capable host stops being offered isolate work — and it
+// shipped past the first version of this guard because the list below only
+// named the two columns that had already burned us.
+var beatCapabilityFields = []string{"casTrashV", "secretsV", "runnerKinds"}
 
 // heartbeatPost is how a beat is sent; both spellings appear in the tree
 // (fmt.Sprintf in the main loop, string concat elsewhere).
@@ -123,6 +129,7 @@ func TestTheProbeThatCausedTheIncidentSendsBoth(t *testing.T) {
 		`"secretsV":  secretsCapability()`,
 		`addSharedVolumeCapability(body)`,
 		`addJuiceFSVolumeCapability(body)`,
+		`"runnerKinds": advertisedRunnerKinds()`,
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("snapshot_orphan_sweep.go no longer sends %s — its CP probe retracts the "+

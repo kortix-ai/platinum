@@ -25,6 +25,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
@@ -138,8 +140,8 @@ func bumpPendingAttempts(sandboxID string) int {
 // --- /proc scanning -------------------------------------------------------
 
 // scanCHProcs walks /proc ONCE and maps each live cloud-hypervisor's
-// --api-socket path to its PID. lookupOK is false only when /proc itself
-// could not be read, which callers must treat as "cannot prove death"
+// --api-socket path to its PID. lookupOK is false if any still-present process
+// cannot be read, which callers must treat as "cannot prove death"
 // rather than "nothing is alive".
 //
 // argv[0] must be the hypervisor binary itself. The launcher starts CH under
@@ -149,7 +151,11 @@ func bumpPendingAttempts(sandboxID string) int {
 // happily accept the wrapper as proof of life, and could return its PID
 // instead of the hypervisor's.
 func scanCHProcs() (map[string]int, bool) {
-	ents, err := os.ReadDir("/proc")
+	return scanCHProcsWith("/proc", os.ReadFile)
+}
+
+func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (map[string]int, bool) {
+	ents, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil, false
 	}
@@ -159,9 +165,12 @@ func scanCHProcs() (map[string]int, bool) {
 		if err != nil {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		b, err := readFile(filepath.Join(procRoot, e.Name(), "cmdline"))
 		if err != nil {
-			continue // process exited mid-scan, or not ours
+			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
+				continue // exited during the scan
+			}
+			return nil, false // unreadable is not evidence of death
 		}
 		fields := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
 		if len(fields) == 0 || !isCHArgv0(fields[0]) {
