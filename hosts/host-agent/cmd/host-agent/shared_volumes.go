@@ -3650,6 +3650,11 @@ func waitForSharedVolumeGuestMountNamespacesClearWith(execFn func(string, []stri
 // that has been replaced, and the two demand opposite answers, so the guest
 // script reports which one it found instead of collapsing both to "mounted".
 const (
+	// A mount THIS invocation created has not answered yet. It is not evidence
+	// of anything: mount(2) on virtio-fs returns as soon as FUSE_INIT is queued,
+	// so a brand-new mount can be silent for a moment while the device finishes
+	// probing and the daemon starts serving. Retryable, and never terminal.
+	guestPublishExitFreshMountSilent  = 88
 	guestPublishExitPlaceholderStuck  = 89 // the pt-held tmpfs barrier would not unmount
 	guestPublishExitMountsUnreadable  = 90 // /proc/mounts could not be scanned at all
 	guestPublishExitMountUnresponsive = 91 // a virtio-fs mount is here and does not answer
@@ -3688,14 +3693,18 @@ const (
 // stale mount is terminal for that guest and the only honest answer is to name
 // it: the caller gets a distinct error instead of a false success, and the
 // sandbox is repaired by unmounting BEFORE the snapshot, never after it.
-func mountSharedVolumeInGuest(sandboxID, mountPath, tag, mode string) error {
-	return mountSharedVolumeInGuestWith(guestExec, time.Sleep, sandboxID, mountPath, tag, mode, 25)
+// priorPublication says whether this host has ever published this tag into this
+// guest before. It decides one thing only: whether a mount already at the path
+// that does not answer may be diagnosed as a dead binding. On a first
+// publication it cannot be one, so it never is.
+func mountSharedVolumeInGuest(sandboxID, mountPath, tag, mode string, priorPublication bool) error {
+	return mountSharedVolumeInGuestWith(guestExec, time.Sleep, sandboxID, mountPath, tag, mode, 25, priorPublication)
 }
 
 // guestPublishScript builds the publication script. It is a function of its
 // arguments alone so the ordering the contract depends on — the /proc/mounts
 // scan before anything that touches the path — is assertable without a guest.
-func guestPublishScript(mountPath, tag, mode string) string {
+func guestPublishScript(mountPath, tag, mode string, priorPublication bool) string {
 	mountCommand := "mount -t virtiofs " + shellQuote(tag) + " " + shellQuote(mountPath)
 	if mode == "ro" {
 		mountCommand = "mount -t virtiofs -o ro " + shellQuote(tag) + " " + shellQuote(mountPath)
@@ -3717,33 +3726,79 @@ func guestPublishScript(mountPath, tag, mode string) string {
 	// is left alone and the mount is allowed to fail loudly.
 	dropPlaceholder := "umount " + quoted + " || exit " + strconv.Itoa(guestPublishExitPlaceholderStuck) + "; "
 	makePoint := "mkdir -p -- " + quoted + " || exit " + strconv.Itoa(guestPublishExitMkdirFailed) + "; "
+	// MOUNT(8) REPORTS ITS OWN FAILURE, ALWAYS.
+	//
+	// Cloud Hypervisor's add-fs returns once the PCI device is ADVERTISED,
+	// slightly before the guest driver is guaranteed to accept the tag, so a
+	// first mount routinely fails with mount(8)'s exit 32 and the caller's retry
+	// loop exists for exactly that. Letting any later verdict overwrite that
+	// status turns the ordinary device-probe race into a terminal diagnosis
+	// about a transport that is in fact perfectly healthy.
+	mountOrReport := mountCommand + " || exit $?; "
 	// The only metadata op that ever touches the path, and it is bounded: a live
 	// mount answers at once, a stale one never answers at all. `ls -d` is the
 	// cheapest portable getattr; timeout(1) missing is reported as its own
-	// verdict rather than guessed in either direction.
-	probeLive := "timeout 5 ls -d -- " + quoted + " >/dev/null 2>&1; rc=$?; " +
-		"if [ \"$rc\" -eq 127 ]; then exit " + strconv.Itoa(guestPublishExitProbeUnavailable) + "; fi; " +
-		"if [ \"$rc\" -ne 0 ]; then exit " + strconv.Itoa(guestPublishExitMountUnresponsive) + "; fi; "
-	// A FRESH MOUNT IS PROVEN THE SAME WAY AN EXISTING ONE IS.
+	// verdict rather than guessed in either direction. The loop is what
+	// separates "has not answered YET" from "is bound to a device that is gone":
+	// a settling mount answers on a later pass, a corpse never does.
+	probe := func(tries, failExit int) string {
+		return "probe_try=0; while :; do " +
+			"timeout 2 ls -d -- " + quoted + " >/dev/null 2>&1; rc=$?; " +
+			"if [ \"$rc\" -eq 0 ]; then break; fi; " +
+			"if [ \"$rc\" -eq 127 ]; then exit " + strconv.Itoa(guestPublishExitProbeUnavailable) + "; fi; " +
+			"probe_try=$((probe_try + 1)); " +
+			"if [ \"$probe_try\" -ge " + strconv.Itoa(tries) + " ]; then exit " + strconv.Itoa(failExit) + "; fi; " +
+			"sleep 0.25; done; "
+	}
+	// A MOUNT IS PUBLISHED WHEN IT ANSWERS, NOT WHEN mount(8) EXITS 0.
 	//
-	// mount(2) against virtio-fs returns 0 as soon as FUSE_INIT has been QUEUED:
+	// mount(2) against virtio-fs returns as soon as FUSE_INIT has been QUEUED:
 	// virtio_fs_fill_super sends it as a background request, so a tag that
 	// resolves to a driver instance whose device is gone mounts successfully and
 	// appears in /proc/mounts, and only the first real operation blocks. That is
-	// precisely how a wedged sandbox came to read `running` with an `attached`
-	// row over a mount that never answered. The same bounded getattr that
-	// classifies an existing mount therefore runs after a new one: publication
-	// means the mount answered, not that mount(8) exited 0.
+	// how a wedged sandbox came to read `running` with an `attached` row over a
+	// mount that never answered.
+	//
+	// WHICH SILENCE IS TERMINAL DEPENDS ON WHO PUT THE MOUNT THERE.
+	//
+	// A mount that was already at the path when this script arrived, for a tag
+	// this host has published into this guest before, and that does not answer,
+	// is the dead-binding case: nothing can repair it and republishing over it
+	// would hand the guest a corpse. That is the pre-existing terminal verdict
+	// and it keeps it.
+	//
+	// Everything else is "not yet". A mount this invocation just created has no
+	// prior instance to be bound to, and on a FIRST publication of this tag
+	// there is no prior instance in the guest at all, by construction — so the
+	// dead-binding verdict is unreachable there and the caller retries instead.
+	existingSilent := guestPublishExitFreshMountSilent
+	if priorPublication {
+		existingSilent = guestPublishExitMountUnresponsive
+	}
 	return classify + "case \"$state\" in " +
-		"virtiofs) " + probeLive + ";; " +
-		"held) " + dropPlaceholder + makePoint + mountCommand + " && " + probeLive + ";; " +
-		"*) " + makePoint + mountCommand + " && " + probeLive + ";; " +
+		"virtiofs) " + probe(2, existingSilent) + ";; " +
+		"held) " + dropPlaceholder + makePoint + mountOrReport + probe(4, guestPublishExitFreshMountSilent) + ";; " +
+		"*) " + makePoint + mountOrReport + probe(4, guestPublishExitFreshMountSilent) + ";; " +
 		"esac"
 }
 
-func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (any, error), sleepFn func(time.Duration), sandboxID, mountPath, tag, mode string, attempts int) error {
-	script := guestPublishScript(mountPath, tag, mode)
+// guestPublishMaxSilentProbes bounds how many whole exec rounds a mount is given
+// to start answering. Each round already gives it four bounded getattrs inside
+// the guest, so a mount that is merely settling is finished long before the
+// first round ends; this is the ceiling on a mount that is not settling at all.
+// Without it, a genuinely silent mount would burn the caller's full retry budget
+// at the probe timeout each time.
+//
+// The in-guest probe loop is sized to stay well inside the exec budget below:
+// four 2s getattrs plus three 0.25s waits is under 9s of a 15s lease, so a
+// script that has to spend its whole budget still answers rather than being
+// reported as a lost exec, which is a different and much weaker verdict.
+const guestPublishMaxSilentProbes = 3
+
+func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (any, error), sleepFn func(time.Duration), sandboxID, mountPath, tag, mode string, attempts int, priorPublication bool) error {
+	script := guestPublishScript(mountPath, tag, mode, priorPublication)
 	var last map[string]any
+	silent := 0
 	for attempt := 0; attempt < attempts; attempt++ {
 		r, err := execFn(sandboxID, []string{"sh", "-c", script}, 15*time.Second)
 		if err != nil {
@@ -3755,11 +3810,40 @@ func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (
 		if exitCodeOf(last) == 0 {
 			return nil
 		}
-		// Retrying buys nothing once the guest has told us why it cannot publish:
-		// the device-probe race these attempts exist for reports mount(8)'s own
+		// Retrying buys nothing once the guest has told us why it cannot publish.
+		// The device-probe race these attempts exist for reports mount(8)'s own
 		// exit 32, never one of these verdicts.
 		if err := guestPublishVerdictError(mountPath, exitCodeOf(last)); err != nil {
 			return err
+		}
+		if exitCodeOf(last) == guestPublishExitFreshMountSilent {
+			silent++
+			if silent >= guestPublishMaxSilentProbes {
+				// THE EVIDENCE IS THE SAME; THE INTERPRETATION IS NOT.
+				//
+				// What happened is "this mount has not answered a bounded getattr
+				// in roughly half a minute of asking". On a tag this host has
+				// published into this guest before, that is the dead-binding
+				// case -- the mount is bound to an instance whose device is
+				// gone, nothing can repair it, and the attachment must fail
+				// closed so the memory image is discarded and the next start
+				// cold-boots. On a FIRST publication there is no prior instance
+				// for it to be bound to, so the same silence means only that the
+				// transport has not started answering, and the caller must not
+				// diagnose a ghost the guest cannot be holding.
+				//
+				// Both share one rule: never ask the guest to unmount a mount
+				// that has never answered. Its teardown drains the queues under
+				// the driver's global mutex and does not return.
+				if priorPublication {
+					return fmt.Errorf("%w at %s after %d rounds of probing; its transport is gone and the guest's "+
+						"virtio-fs driver cannot mount a replacement, so this sandbox cannot be republished and must be cold-booted",
+						errSharedVolumeGuestMountUnresponsive, mountPath, silent)
+				}
+				return fmt.Errorf("%w at %s after %d rounds of probing; this tag has never been published into this guest, "+
+					"so the mount is not bound to a dead device -- its transport has not started answering",
+					errSharedVolumeGuestMountSilent, mountPath, silent)
+			}
 		}
 		if attempt+1 < attempts {
 			sleepFn(200 * time.Millisecond)
@@ -3777,6 +3861,21 @@ func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (
 // that sees this must roll back the device, the daemon and the export, and must
 // NOT ask the guest to unmount.
 var errSharedVolumeGuestMountUnresponsive = errors.New("the guest holds a virtio-fs mount that does not answer")
+
+// errSharedVolumeGuestMountSilent is the WEAKER of the two, and the difference
+// matters because one of them is a diagnosis and the other is a timeout.
+//
+// Unresponsive means: a mount was already at this path, for a tag this host has
+// published into this guest before, and it does not answer. That is a dead
+// binding, it is not repairable, and the attachment fails closed.
+//
+// Silent means: the mount is there and has not answered yet, and nothing here
+// knows why. It is NOT a dead binding — on a first publication of a tag there is
+// no prior instance in the guest for it to be bound to. It shares only the
+// rollback rule: do not ask the guest to unmount a mount that has never
+// answered, because the teardown of one that never will drains its queues under
+// the driver's global mutex and does not return.
+var errSharedVolumeGuestMountSilent = errors.New("the guest's virtio-fs mount has not started answering")
 
 // guestPublishVerdictError turns a terminal guest verdict into the error the
 // caller should surface, and returns nil for anything that is worth retrying.
@@ -4144,7 +4243,9 @@ func attachSharedVolumeLocked(attachmentID, volumeID, orgID, namespaceFingerprin
 		rollbackSharedVolumeAttach(m, "guest mount intent persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume guest mount intent: %w", err)
 	}
-	if err := mountSharedVolumeInGuest(sandboxID, mountPath, m.Tag, mode); err != nil {
+	// A fresh object-FUSE attach: this tag has never been published into this
+	// guest, so an unanswering mount cannot be a dead binding.
+	if err := mountSharedVolumeInGuest(sandboxID, mountPath, m.Tag, mode, false); err != nil {
 		rollbackSharedVolumeAttach(m, "guest mount rollback")
 		return nil, err
 	}

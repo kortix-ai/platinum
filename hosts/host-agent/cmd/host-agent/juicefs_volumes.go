@@ -6559,14 +6559,24 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 		}
 		log.Printf("[host-agent] JuiceFS attachment %s: guest virtio-fs binding for %s is %s after the re-probe", meta.AttachmentID, sharedVolumeTag(meta.AttachmentID), verdict)
 	}
-	if err := mountSharedVolumeInGuest(meta.SandboxID, meta.MountPath, sharedVolumeTag(meta.AttachmentID), meta.Mode); err != nil {
-		guestMayExist := !errors.Is(err, errSharedVolumeGuestMountUnresponsive)
+	// A FIRST PUBLICATION CANNOT MEET A GHOST, SO IT MUST NOT BE ABLE TO DIAGNOSE
+	// ONE. durableIdentity means this host already holds an attachment record for
+	// this id, i.e. this tag has been published into a guest before; ghostRepair
+	// means one demonstrably was. Without either, there is no prior virtio-fs
+	// instance in this guest for the tag, so an unanswering mount is a mount that
+	// has not started answering, never a dead binding.
+	if err := mountSharedVolumeInGuest(meta.SandboxID, meta.MountPath, sharedVolumeTag(meta.AttachmentID), meta.Mode, durableIdentity || ghostRepair); err != nil {
+		// Never ask the guest to unmount a mount that has not answered: the
+		// teardown of one that never will drains its queues under the driver's
+		// global mutex and does not return. That rule is the same for both
+		// verdicts; what they mean is not.
+		guestMayExist := !errors.Is(err, errSharedVolumeGuestMountUnresponsive) && !errors.Is(err, errSharedVolumeGuestMountSilent)
 		cleanupErr := juicefsRollbackAttachment(m, apiSock, guestMayExist, true)
 		if cleanupErr != nil {
 			juicefsMarkRecovery(m, "replay_required", cleanupErr)
 			return nil, juicefsPostEffectUncertain("attachment guest rollback", errors.Join(err, cleanupErr))
 		}
-		if !guestMayExist {
+		if errors.Is(err, errSharedVolumeGuestMountUnresponsive) {
 			return nil, juicefsFailClosedOnPoisonedTransport(m, fmt.Errorf("%w: %v", errJuiceFSTransportPoisoned, err))
 		}
 		return nil, juicefsPostEffectUncertain("attachment guest publication", err)
@@ -7970,7 +7980,10 @@ func juicefsRecoverTransport(m *juicefsVolumeMount, cpu, ram int) error {
 		_ = juicefsStopVirtiofsd(m)
 		return errors.New("Cloud Hypervisor replacement add-fs failed")
 	}
-	if err := mountSharedVolumeInGuest(m.meta.SandboxID, m.meta.MountPath, sharedVolumeTag(m.meta.AttachmentID), m.meta.Mode); err != nil {
+	// A transport recovery is by definition a republication of a tag this host
+	// has already published into this live guest, so a mount at the path that
+	// does not answer may legitimately be diagnosed as a dead binding here.
+	if err := mountSharedVolumeInGuest(m.meta.SandboxID, m.meta.MountPath, sharedVolumeTag(m.meta.AttachmentID), m.meta.Mode, true); err != nil {
 		_, _ = juicefsCHRemoveDevice(api, deviceID)
 		_ = juicefsStopVirtiofsd(m)
 		return err

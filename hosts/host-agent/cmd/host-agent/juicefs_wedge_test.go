@@ -574,3 +574,186 @@ func TestMarkStopSnapDiskOnlyKeepsEverythingButTheMemoryImage(t *testing.T) {
 		t.Fatalf("discarding the memory image changed something else: %+v vs %+v", got, original)
 	}
 }
+
+// ── the regression this file did not catch the first time ───────────────────
+
+// THE FIX SHIPPED A WORSE BUG THAN THE ONE IT FIXED, AND THIS IS IT.
+//
+// The post-mount liveness proof was spliced on as `mount … && probe`, and `&&`
+// binds only the FIRST command of the probe. So when mount(8) failed, the probe
+// was skipped but `rc=$?` still ran — capturing mount(8)'s status — and the
+// probe's own `if [ "$rc" -ne 0 ]` then reported it as the terminal "this
+// mount's transport is gone" verdict.
+//
+// mount(8) exit 32 on a first attempt is not a failure at all: Cloud Hypervisor
+// returns from add-fs once the PCI device is ADVERTISED, slightly before the
+// guest driver accepts the tag, which is the entire reason the caller retries.
+// On hardware this turned every fresh attach on a cold-booted guest into a
+// permanent refusal: `volume.juicefs_attach` failed, the attachment ended
+// `failed`, and no sandbox with a JuiceFS volume could start.
+//
+// mount(8) reports its own exit status. Nothing downstream may overwrite it.
+func TestAFailedMountReportsMountsOwnStatusAndNeverAVerdictAboutTheTransport(t *testing.T) {
+	for _, state := range []string{
+		"/dev/vda / ext4 rw 0 0\n",                                  // nothing at the path
+		"/dev/vda / ext4 rw 0 0\npt-held /mnt/shared tmpfs ro 0 0\n", // the pause placeholder
+	} {
+		for _, prior := range []bool{false, true} {
+			dir := t.TempDir()
+			table := filepath.Join(dir, "mounts")
+			if err := os.WriteFile(table, []byte(state), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for name, body := range map[string]string{
+				// The device-probe race, exactly as mount(8) reports it.
+				"mount":  "#!/bin/sh\necho 'unknown filesystem type' >&2\nexit 32\n",
+				"mkdir":  "#!/bin/sh\nexit 0\n",
+				"umount": "#!/bin/sh\nexit 0\n",
+				"ls":     "#!/bin/sh\nexit 0\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			script := strings.ReplaceAll(guestPublishScript("/mnt/shared", "ptsv-new", "rw", prior), "/proc/mounts", table)
+			cmd := exec.Command("sh", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			out, _ := cmd.CombinedOutput()
+			code := cmd.ProcessState.ExitCode()
+			if code != 32 {
+				t.Fatalf("prior=%v state=%q: exit=%d, want mount(8)'s own 32 — anything else turns the ordinary device-probe race into a diagnosis the retry loop will not retry (out=%s)",
+					prior, state, code, out)
+			}
+		}
+	}
+}
+
+// A first publication has no prior instance in the guest for the tag, so the
+// dead-binding verdict is unreachable there by construction. An unanswering
+// mount on that path is "has not answered yet", and the caller retries.
+func TestAFirstPublicationCanNeverDiagnoseADeadBinding(t *testing.T) {
+	dir := t.TempDir()
+	table := filepath.Join(dir, "mounts")
+	if err := os.WriteFile(table, []byte("/dev/vda / ext4 rw 0 0\nptsv-new /mnt/shared virtiofs rw 0 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"ls":     "#!/bin/sh\nsleep 30\n", // never answers
+		"mount":  "#!/bin/sh\nexit 0\n",
+		"mkdir":  "#!/bin/sh\nexit 0\n",
+		"umount": "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(prior bool) int {
+		script := strings.ReplaceAll(guestPublishScript("/mnt/shared", "ptsv-new", "rw", prior), "/proc/mounts", table)
+		script = strings.ReplaceAll(script, "timeout 2 ls", "timeout 1 ls")
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		_, _ = cmd.CombinedOutput()
+		return cmd.ProcessState.ExitCode()
+	}
+	if got := run(false); got != guestPublishExitFreshMountSilent {
+		t.Fatalf("first publication: exit=%d want %d — a tag this guest has never been given cannot be bound to a corpse", got, guestPublishExitFreshMountSilent)
+	}
+	if got := run(true); got != guestPublishExitMountUnresponsive {
+		t.Fatalf("republication: exit=%d want %d — this is the dead-binding case and it must stay terminal", got, guestPublishExitMountUnresponsive)
+	}
+}
+
+// The probe retries inside the guest, so a mount that is merely settling is not
+// condemned by a single shot.
+func TestTheProbeGivesASettlingMountMoreThanOneChance(t *testing.T) {
+	dir := t.TempDir()
+	table := filepath.Join(dir, "mounts")
+	if err := os.WriteFile(table, []byte("/dev/vda / ext4 rw 0 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	counter := filepath.Join(dir, "n")
+	for name, body := range map[string]string{
+		// Answers only on the third ask, like a mount whose FUSE_INIT is still
+		// in flight when the first getattr arrives.
+		"ls":     "#!/bin/sh\nn=$(cat " + counter + " 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > " + counter + "\n[ $n -ge 3 ] || exit 1\nexit 0\n",
+		"mount":  "#!/bin/sh\nexit 0\n",
+		"mkdir":  "#!/bin/sh\nexit 0\n",
+		"umount": "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := strings.ReplaceAll(guestPublishScript("/mnt/shared", "ptsv-new", "rw", true), "/proc/mounts", table)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	out, _ := cmd.CombinedOutput()
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("exit=%d, want 0: a mount that answers on the third ask is a mount that answered (out=%s)", code, out)
+	}
+}
+
+// The weaker verdict is retried, bounded, and never becomes a poisoned
+// transport — but it still keeps the one rollback rule it shares with the
+// terminal one.
+func TestASilentFreshMountIsRetriedBoundedAndNeverPoisoned(t *testing.T) {
+	calls, sleeps := 0, 0
+	execFn := func(string, []string, time.Duration) (any, error) {
+		calls++
+		return map[string]any{"exit_code": guestPublishExitFreshMountSilent}, nil
+	}
+	err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { sleeps++ }, "sbx_1", "/mnt/shared", "ptsv-new", "rw", 25, false)
+	if err == nil {
+		t.Fatal("a mount that never answered was reported as published")
+	}
+	if calls != guestPublishMaxSilentProbes {
+		t.Fatalf("calls=%d want %d: the silent probe must be retried, and bounded", calls, guestPublishMaxSilentProbes)
+	}
+	if sleeps != guestPublishMaxSilentProbes-1 {
+		t.Fatalf("sleeps=%d want %d", sleeps, guestPublishMaxSilentProbes-1)
+	}
+	if !errors.Is(err, errSharedVolumeGuestMountSilent) {
+		t.Fatalf("the caller cannot tell its rollback not to unmount: %v", err)
+	}
+	if errors.Is(err, errSharedVolumeGuestMountUnresponsive) {
+		t.Fatal("a mount that has not answered yet must not carry the dead-binding sentinel; that is what fails the attachment closed")
+	}
+}
+
+// Half a minute of silence on a tag this host HAS published into this guest
+// before is the dead-binding case, and it has to keep failing closed — that is
+// what discards the poisoned memory image so the next start cold-boots. The
+// evidence is identical; only the interpretation differs, and it differs on the
+// one fact that settles it.
+func TestTheSameSilenceIsADeadBindingOnceTheTagHasBeenPublishedBefore(t *testing.T) {
+	execFn := func(string, []string, time.Duration) (any, error) {
+		return map[string]any{"exit_code": guestPublishExitFreshMountSilent}, nil
+	}
+	err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) {}, "sbx_1", "/mnt/shared", "ptsv-new", "rw", 25, true)
+	if !errors.Is(err, errSharedVolumeGuestMountUnresponsive) {
+		t.Fatalf("a republication that never answered must fail closed: %v", err)
+	}
+	if !strings.Contains(err.Error(), "/mnt/shared") {
+		t.Fatalf("the refusal does not name the path: %v", err)
+	}
+}
+
+// Both sentinels mean "do not ask the guest to unmount", and only one of them
+// means "fail this attachment closed".
+func TestOnlyTheDeadBindingVerdictPoisonsTheAttachment(t *testing.T) {
+	body := funcBody(t, readSource(t, "juicefs_volumes.go"), "func attachJuiceFSVolumeWithRootRecovery(")
+	if !strings.Contains(body, "errors.Is(err, errSharedVolumeGuestMountUnresponsive) && !errors.Is(err, errSharedVolumeGuestMountSilent)") {
+		t.Fatal("the rollback does not skip the guest unmount for BOTH unanswered-mount verdicts")
+	}
+	poison := strings.Index(body, "juicefsFailClosedOnPoisonedTransport(m, fmt.Errorf")
+	if poison < 0 {
+		t.Fatal("the dead-binding verdict no longer fails the attachment closed")
+	}
+	guard := body[strings.LastIndex(body[:poison], "if errors.Is("):poison]
+	if !strings.Contains(guard, "errSharedVolumeGuestMountUnresponsive") || strings.Contains(guard, "errSharedVolumeGuestMountSilent") {
+		t.Fatalf("a mount that has not answered yet is being failed closed as a dead binding: %q", guard)
+	}
+	if !strings.Contains(body, "durableIdentity || ghostRepair") {
+		t.Fatal("attach no longer tells the guest script whether this tag has ever been published into this guest, so a first attach can diagnose a ghost it cannot have")
+	}
+}

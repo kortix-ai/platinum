@@ -15,7 +15,7 @@ import (
 // which stats the mount point: against a virtio-fs mount whose device is gone
 // that stat never returns, so the attempt died on its own guard.
 func TestGuestPublishScriptReadsProcMountsBeforeTouchingThePath(t *testing.T) {
-	script := guestPublishScript("/mnt/shared", "ptsv-abc", "rw")
+	script := guestPublishScript("/mnt/shared", "ptsv-abc", "rw", true)
 	scan := strings.Index(script, "/proc/mounts")
 	if scan < 0 {
 		t.Fatalf("script never reads /proc/mounts: %q", script)
@@ -35,7 +35,7 @@ func TestGuestPublishScriptReadsProcMountsBeforeTouchingThePath(t *testing.T) {
 // The only command that ever touches the path while a virtio-fs mount is on it
 // must be bounded. An unbounded one is the whole defect.
 func TestGuestPublishScriptBoundsTheLivenessProbe(t *testing.T) {
-	script := guestPublishScript("/mnt/shared", "ptsv-abc", "rw")
+	script := guestPublishScript("/mnt/shared", "ptsv-abc", "rw", true)
 	probe := strings.Index(script, "ls -d")
 	if probe < 0 {
 		t.Fatal("script has no liveness probe for an existing mount")
@@ -70,7 +70,7 @@ func runPublishScript(t *testing.T, mountTable, mountPath string) (int, string) 
 	for _, n := range []string{"mount", "umount", "mkdir", "ls"} {
 		stub(n)
 	}
-	script := strings.ReplaceAll(guestPublishScript(mountPath, "ptsv-new", "rw"), "/proc/mounts", table)
+	script := strings.ReplaceAll(guestPublishScript(mountPath, "ptsv-new", "rw", true), "/proc/mounts", table)
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
@@ -87,7 +87,7 @@ func runPublishScript(t *testing.T, mountTable, mountPath string) (int, string) 
 
 func TestGuestPublishScriptIsValidShell(t *testing.T) {
 	for _, mode := range []string{"rw", "ro"} {
-		script := guestPublishScript("/mnt/a b/shared", "ptsv-abc", mode)
+		script := guestPublishScript("/mnt/a b/shared", "ptsv-abc", mode, true)
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("mode %s is not valid shell: %v (%s)\n%s", mode, err, out, script)
 		}
@@ -152,8 +152,8 @@ func TestGuestPublishScriptRefusesAMountThatDoesNotAnswer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	script := strings.ReplaceAll(guestPublishScript("/mnt/shared", "ptsv-new", "rw"), "/proc/mounts", table)
-	script = strings.Replace(script, "timeout 5 ls", "timeout 1 ls", 1)
+	script := strings.ReplaceAll(guestPublishScript("/mnt/shared", "ptsv-new", "rw", true), "/proc/mounts", table)
+	script = strings.ReplaceAll(script, "timeout 2 ls", "timeout 1 ls")
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
 	out, _ := cmd.CombinedOutput()
@@ -185,7 +185,7 @@ func TestMountSharedVolumeInGuestDoesNotRetryTerminalGuestVerdicts(t *testing.T)
 				return map[string]any{"exit_code": tc.exit}, nil
 			}
 			err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { t.Fatal("retried a terminal verdict") },
-				"sbx_1", "/mnt/shared", "ptsv-new", "rw", 25)
+				"sbx_1", "/mnt/shared", "ptsv-new", "rw", 25, true)
 			if err == nil {
 				t.Fatal("a terminal verdict was reported as a successful publication")
 			}
@@ -212,7 +212,7 @@ func TestMountSharedVolumeInGuestStillRetriesTheDeviceProbeRace(t *testing.T) {
 		}
 		return map[string]any{"exit_code": 0}, nil
 	}
-	if err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { sleeps++ }, "sbx_1", "/mnt/shared", "ptsv-new", "rw", 5); err != nil {
+	if err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { sleeps++ }, "sbx_1", "/mnt/shared", "ptsv-new", "rw", 5, true); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 || sleeps != 2 {

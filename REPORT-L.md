@@ -20,6 +20,68 @@ restoring the same dead binding for ever.
 
 ---
 
+## 0a. A regression this shipped, and what it cost
+
+The first cut of this fix **broke fresh attach on a cold-booted guest**: the
+coordinator's A/B on jang was unambiguous — my binary failed `volume.juicefs_attach`
+with `juicefs_host_command_failed`, the pre-fix binary attached and mounted fine —
+so no sandbox with a JuiceFS volume could start at all. It has been fixed and the
+root cause was mine, not the probe's timing.
+
+**The bug was one shell operator.** The new post-mount liveness proof was spliced
+on as `mount … && probe`, and `&&` binds only the FIRST command of the probe. So
+when `mount(8)` failed, the probe was skipped — but the probe's `rc=$?` still ran,
+capturing *mount(8)'s* status, and the probe's own `if [ "$rc" -ne 0 ]` then
+reported it as the terminal "this mount's transport is gone" verdict, which the
+caller does not retry.
+
+`mount(8)` exit 32 on a first attempt is not a failure at all. It is the
+device-probe race that `mountSharedVolumeInGuest`'s own doc comment describes and
+that its 25-attempt retry loop exists for: Cloud Hypervisor returns from `add-fs`
+once the PCI device is *advertised*, slightly before the guest driver accepts the
+tag. My splice turned that routine race into a permanent diagnosis about a
+transport that was perfectly healthy — and it was most likely on exactly the path
+the coordinator hit, a fresh attach into a freshly booted guest. Reproduced in the
+shell before fixing:
+
+```
+mount stub exits 32  →  script exits 91 ("its transport is gone")   # before
+mount stub exits 32  →  script exits 32 (mount(8)'s own status)     # after
+```
+
+It escaped my tests because every fixture stubbed `mount` as exit 0. There is now
+a test that stubs it as 32, across both mount branches and both values of the new
+gate, and asserts the script exits **32**.
+
+Three changes came out of it, and the second and third are the coordinator's asks:
+
+1. **`mount(8)` reports its own failure, always** — `mount … || exit $?`. Nothing
+   downstream may overwrite that status.
+2. **The probe has a retry budget** rather than a single shot: four bounded 2 s
+   getattrs 0.25 s apart inside the guest (under 9 s of a 15 s exec lease), and up
+   to three such rounds from the host. A mount that is merely settling answers on a
+   later pass; a corpse never does. That distinction is the point — it is what
+   separates "has not answered *yet*" from "is bound to a device that is gone".
+3. **The dead-binding verdict is gated on evidence that this tag has been
+   published into this guest before.** `guestPublishScript` takes a
+   `priorPublication` flag; `attachJuiceFSVolume` passes
+   `durableIdentity || ghostRepair`. On a first attach both are false, so **the
+   ghost verdict is unreachable by construction** — there is no prior virtio-fs
+   instance for that tag for the mount to be bound to. The same silence is then
+   interpreted by that one fact: on a republication, half a minute of it is the
+   dead-binding case and still fails closed (which is what discards the poisoned
+   memory image); on a first publication it is a weaker, non-terminal
+   `errSharedVolumeGuestMountSilent`. Both keep the one rule they share — never ask
+   the guest to unmount a mount that has never answered.
+
+The honest lesson for §4: my adversarial pass asked whether the *fix* traded one
+silent failure for another, and never asked whether the *detector I bolted onto the
+happy path* could misfire. A guard placed on the path that always runs is the most
+expensive place in the system to be wrong, and it was the only piece of this change
+whose tests could not fail, because its fixtures never let the guarded command fail.
+
+---
+
 ## 1. The mechanism the fix is built on
 
 The coordinator's diagnostic settled this and I did not re-litigate it. Restated because every
@@ -334,7 +396,10 @@ directory, because several existing tests read their own source files):
   (`TestJuiceFSGuestUnmountLeavesAnUnwritableBarrierAndAttachRemovesIt`) was updated to assert the
   new publication contract — the barrier drop, the mount, *then* the liveness proof — rather than
   relaxed.
-* 23 new tests in `juicefs_wedge_test.go`, all passing. The ones that are not source-shape
+* 29 new tests in `juicefs_wedge_test.go`, all passing — including six added after
+  the hardware regression in §0a: the `mount(8)` exit-32 fixture that would have
+  caught it, the first-publication-cannot-diagnose-a-ghost pair, the settling-mount
+  probe, the bounded silent retry, and the interpretation split. The ones that are not source-shape
   assertions actually execute the generated shell against a fake `/proc` and `/sys` tree:
   `TestRebindRefusesWhileAMountStillReferencesTheTag` proves nothing is written to `unbind` when a
   mountinfo line names the tag; `TestRebindRepairsADeadInstanceWhoseSlotAnswers` proves the dead

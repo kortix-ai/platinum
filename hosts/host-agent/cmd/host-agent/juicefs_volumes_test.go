@@ -2248,7 +2248,7 @@ func TestJuiceFSGuestUnmountLeavesAnUnwritableBarrierAndAttachRemovesIt(t *testi
 		mountScript = cmd[2]
 		return map[string]any{"exit_code": 0}, nil
 	}
-	if err := mountSharedVolumeInGuestWith(mountExec, func(time.Duration) {}, "sbx_held", path, "ptsv-abcd", "rw", 1); err != nil {
+	if err := mountSharedVolumeInGuestWith(mountExec, func(time.Duration) {}, "sbx_held", path, "ptsv-abcd", "rw", 1, false); err != nil {
 		t.Fatal(err)
 	}
 	_, calls, code = juicefsRunGuestScript(t, mountScript, held)
