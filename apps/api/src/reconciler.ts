@@ -34,7 +34,7 @@ import { reapExpiredHostCommands } from './hostCommandReaper';
 import { dispatchDeletedSandboxJuicefsDetaches } from './juicefsOperationRecovery';
 import { hasUnmaterializedCreateDependencies, safeUnmaterializedCreateResult } from './juicefsUnmaterializedCreate';
 import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsGitProjects, juicefsGitWorkspaces, juicefsGitCheckpoints, juicefsGitMerges } from './db/schema';
-import { sql, eq, and, or, inArray, isNull, ne, type SQL } from 'drizzle-orm';
+import { sql, eq, and, or, inArray, isNull, lt, ne, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -3126,7 +3126,12 @@ export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number
   const candidates = await db.select().from(volumes).where(and(
     eq(volumes.driver, 'juicefs'), eq(volumes.state, 'available'), isNull(volumes.deletedAt),
     isNull(volumes.juicefsUsageOperationId),
-    sql`(${volumes.usageReconciledAt} IS NULL OR ${volumes.usageReconciledAt} < ${staleBefore})`,
+    // A bare Date interpolated into a `sql` template is bound with drizzle's
+    // noop encoder, so postgres-js reaches Buffer.byteLength(Date) and throws
+    // before the query is ever sent. cycle() is a flat await chain, so that
+    // throw took out every reconciler step after this one. Typed lt() encodes
+    // the timestamp properly; keep comparisons on Date columns in operators.
+    or(isNull(volumes.usageReconciledAt), lt(volumes.usageReconciledAt, staleBefore)),
   )).orderBy(volumes.usageReconciledAt).limit(Math.min(Math.max(limit, 0), plan.perCycleLimit));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
   let scheduled = 0;
