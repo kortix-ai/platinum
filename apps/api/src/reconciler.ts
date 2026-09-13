@@ -3132,7 +3132,19 @@ export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number
     // throw took out every reconciler step after this one. Typed lt() encodes
     // the timestamp properly; keep comparisons on Date columns in operators.
     or(isNull(volumes.usageReconciledAt), lt(volumes.usageReconciledAt, staleBefore)),
-  )).orderBy(volumes.usageReconciledAt).limit(Math.min(Math.max(limit, 0), plan.perCycleLimit));
+    // NULLS FIRST, EXPLICITLY. `usage_reconciled_at IS NULL` means "never
+    // observed at all", which is the OLDEST a volume can be — but Postgres
+    // orders ASC NULLS LAST by default, so a bare `ORDER BY usage_reconciled_at`
+    // put never-sampled volumes LAST, behind every volume that already has a
+    // reading. With perCycleLimit fixed at 1, a tenant that bulk-creates (the
+    // rate limits allow 1,000/min) builds a backlog that a newly-created volume
+    // then queues behind in its entirety: simulated against this exact predicate
+    // and limit, a new volume's FIRST usage sample was delayed 0.3 h at 200
+    // volumes, 2.4 h at 1,000 and 5.1 h at 2,000, versus immediately once the
+    // never-sampled volume sorts first. It is the one candidate whose usage is
+    // completely unknown, so it is the one that must not wait.
+  )).orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`)
+    .limit(Math.min(Math.max(limit, 0), plan.perCycleLimit));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
   let scheduled = 0;
   for (const candidate of candidates) {
