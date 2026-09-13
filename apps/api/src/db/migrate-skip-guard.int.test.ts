@@ -53,38 +53,46 @@ const runMigrator = (dbUrl: string, extraEnv: Record<string, string> = {}) =>
     stdout: 'pipe', stderr: 'pipe',
   });
 
-test.skipIf(!DB_READY)('a migration skipped below the watermark fails the migrator instead of printing "up to date"', async () => {
+test.skipIf(!DB_READY)('a migration skipped below the watermark is named, and the deploy still proceeds', async () => {
   await withScratchDb(async (dbUrl, pg) => {
     const above = await seedForeignWatermark(pg);
     const proc = runMigrator(dbUrl);
-    const [out, err, code] = await Promise.all([
+    const [, err, code] = await Promise.all([
       new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
     ]);
-    expect(code).toBe(1);
-    // The old behaviour, and the whole reason this exists.
-    expect(out).not.toContain('up to date');
+    // REPORTS, does not block. An earlier version exited 1 here, and the override
+    // it named could not be reached: infra/deploy-bundle.sh builds the migrator's
+    // environment explicitly and forwards only DATABASE_URL and
+    // PT_MIGRATE_LOCK_TIMEOUT. A gate whose escape hatch the deploy path drops
+    // strands the environment, which is worse than a warning nobody reads.
+    expect(code).toBe(0);
+    // The visibility is the point, and it is what must not regress: before this,
+    // drizzle said "up to date" about entries it had silently skipped.
     expect(err).toContain('WAS SILENTLY SKIPPED');
-    // The message has to name the watermark, because raising the entry above it
-    // is the fix and an operator cannot do that without the number.
+    // The message names the watermark, because raising the entry above it is the
+    // fix and an operator cannot do that without the number.
     expect(err).toContain(String(above));
     expect(err).toContain('did not reach the ledger');
-    // Nothing was applied, which is the state the message describes.
+    // Still skipped — reporting it does not apply it. The schema really is behind.
     const [{ n }] = await pg<{ n: number }[]>`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations`;
     expect(n).toBe(1);
   });
 }, 60_000);
 
-test.skipIf(!DB_READY)('the override is explicit, per-run, and says how much it let through', async () => {
+test.skipIf(!DB_READY)('no override is needed, because the report never blocks', async () => {
+  // PT_MIGRATE_ALLOW_SKIPPED is gone. It existed to get past the hard failure
+  // this file used to assert, and it could not be set through a deploy anyway.
+  // With the report non-fatal there is nothing to override, so setting it must
+  // change nothing rather than behave as a second, hidden code path.
   await withScratchDb(async (dbUrl, pg) => {
     await seedForeignWatermark(pg);
     const proc = runMigrator(dbUrl, { PT_MIGRATE_ALLOW_SKIPPED: '1' });
-    const [out, err, code] = await Promise.all([
+    const [, err, code] = await Promise.all([
       new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
     ]);
     expect(code).toBe(0);
-    expect(err).toContain('continuing anyway: PT_MIGRATE_ALLOW_SKIPPED=1');
-    expect(err).toContain(`${migrations.length} entries not applied`);
-    expect(out).toContain('up to date');
+    expect(err).toContain('WAS SILENTLY SKIPPED');
+    expect(err).not.toContain('PT_MIGRATE_ALLOW_SKIPPED');
   });
 }, 60_000);
 
