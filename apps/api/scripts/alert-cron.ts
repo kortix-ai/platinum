@@ -22,6 +22,7 @@ import os from 'node:os';
 import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
+import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
 
 export type Severity = 'critical' | 'warning';
 
@@ -50,6 +51,17 @@ export interface Config {
   fleetCheckEnabled: boolean;
   buildWindowMin: number;
   buildFailThreshold: number;
+  /** % of the sampler's per-cycle scan budget at which to warn / page. */
+  billingCeilingWarnPct: number;
+  billingCeilingCritPct: number;
+  /** Seconds of unsettled watermark age at which to warn / page. */
+  billingUnsettledWarnSec: number;
+  billingUnsettledCritSec: number;
+  /** Seconds since the spend-limit evaluator last swept, at which to page. */
+  spendGateStaleSec: number;
+  usageExportLagSec: number;
+  usageExportNoRetentionDays: number;
+  usageExportDedupHours: number;
   webhookUrl: string;
 }
 
@@ -115,6 +127,41 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
     // 1, for the same reason as denials: a failed build is a customer blocked.
     buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
+    // 80% of the per-cycle scan budget is the point at which adding capacity is
+    // still a planning exercise; 100% means the cycle is already stopping early
+    // and settlement latency for part of the fleet is now a multiple of 60s.
+    // Neither is lost revenue by itself — the watermark advances only to what
+    // was billed — which is exactly why this is warn-then-page rather than an
+    // immediate critical.
+    billingCeilingWarnPct: num('PT_ALERT_BILLING_CEILING_WARN_PCT', 80),
+    billingCeilingCritPct: num('PT_ALERT_BILLING_CEILING_CRIT_PCT', 100),
+    // MAX_SAMPLE_SECS is 900: a watermark older than that is one a single cycle
+    // can no longer settle in full, so the backlog has started to compound.
+    // 3600 means it has been compounding for an hour and the drain rate (~15x
+    // wall-clock) is no longer keeping up — or nothing is sampling at all.
+    billingUnsettledWarnSec: num('PT_ALERT_BILLING_UNSETTLED_WARN_SEC', 900),
+    billingUnsettledCritSec: num('PT_ALERT_BILLING_UNSETTLED_CRIT_SEC', 3600),
+    // GATE_MAX_AGE_MS is 10 minutes: past it every cached verdict is discarded
+    // and the gate answers "not over limit" for everyone. 15 minutes is one
+    // evaluator cycle of slack beyond the point at which enforcement has
+    // actually stopped, so the page is a fact rather than a forecast.
+    spendGateStaleSec: num('PT_ALERT_SPEND_GATE_STALE_SEC', 900),
+    // Six hours of history behind the cutoff. Retention removes rows that are
+    // WEEKS old, so a few minutes of lag is the pruner waiting for its next
+    // run and means nothing; six hours cannot be explained by the schedule and
+    // means the pruner is losing ground. Deliberately not a row count: the row
+    // count that matters depends on the ingest rate, and seconds do not.
+    usageExportLagSec:    num('PT_ALERT_USAGE_EXPORT_LAG_SEC', 6 * 3600),
+    // Retention off, capture on, and the oldest row is a month old. The shipped
+    // default is retention OFF, so this is the state a fleet lands in by doing
+    // nothing at all -- which is exactly why it has to page rather than wait to
+    // be noticed on a disk graph.
+    usageExportNoRetentionDays: num('PT_ALERT_USAGE_EXPORT_NO_RETENTION_DAYS', 30),
+    // The SAME variable and default the exporter reads
+    // (openmeter/runtime.ts, DEDUP_WINDOW_MS). It is a floor on what retention
+    // may delete, so an alert measuring against a different window would
+    // describe a cutoff nothing enforces.
+    usageExportDedupHours: num('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS', 768),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -230,6 +277,59 @@ export interface Metrics {
    *  see an 'accumulators'-mode offender, which leaves nothing behind at all. */
   writerFenceHits: number;
   fenceMissing: number;
+  // ── THE SAMPLER'S OWN BUDGET (added 2026-09-12) ──────────────────────────
+  //
+  // The uptime sampler reads at most SAMPLE_CEILING candidates per cycle. Past
+  // that it stops, and until the cursor was made to rotate the excluded set was
+  // a FIXED id-ordered tail that was never sampled at all: measured clean-room,
+  // 250,000 uniformly billable sandboxes over 8 cycles produced 3,766,656
+  // billing events for id-rank <= 200,000 and exactly ZERO above it.
+  //
+  // The only signal that ever existed for this was a console.warn. Nothing in
+  // the database recorded it, so on a control plane whose logs nobody reads —
+  // or that has since restarted — the condition is invisible. These two checks
+  // are the database-side view: the first is the CAUSE (the fleet no longer fits
+  // in one cycle), the second is the CONSEQUENCE (watermarks ageing), and the
+  // second fires for a sampler that is merely dead as well.
+  /** Billable candidates as a percentage of one cycle's scan budget. */
+  billingSampleCeilingPct: number;
+  /** Age in seconds of the oldest unsettled BILLABLE watermark, either resource. */
+  billingUnsettledSec: number;
+  /**
+   * Seconds since the spend-limit evaluator last completed a full sweep, or 0
+   * when it has never run on this fleet (a deployment with no limits set, and
+   * not an incident).
+   *
+   * THE GATE IS IN-PROCESS AND FAILS OPEN. Verdicts are cached for ten minutes
+   * and then discarded, so an evaluator that stops running un-enforces every
+   * spend limit it was computing — silently, and from the DATABASE a fleet that
+   * has stopped enforcing looks exactly like one where nobody is over their
+   * limit. The per-org read grew 4 ms -> 436 ms as month-to-date rows went 1k ->
+   * 500k, so "the sweep no longer fits in the cycle" is a state this reaches by
+   * ordinary growth, late in the month, for the orgs furthest over their limits.
+   */
+  spendGateStaleSec: number;
+  // Added with shadow-usage retention. The outbox is append-only until
+  // something prunes it, and both ways it fails to be pruned are silent:
+  //
+  //   * retention ENABLED but not keeping up -- the pruner runs, logs a number,
+  //     and still falls further behind every hour. Nothing about a successful
+  //     run says whether it removed a day's history or a minute's.
+  //   * retention DISABLED, which is the shipped default -- there is no pruner
+  //     to fail. The table simply grows, and no counter counts a deletion that
+  //     was never attempted.
+  //
+  // This repository has the same failure on record for billing_events (34 MB a
+  // minute, indexes outgrowing the heap). Both are measured in SECONDS OF
+  // HISTORY rather than in rows, because the row count that matters depends on
+  // the ingest rate and the age of the oldest row does not.
+  /** Seconds of delivered history older than the retention window in force.
+   *  0 while retention keeps up, and 0 when retention is disabled -- that state
+   *  is the metric below, not this one. */
+  usageExportRetentionLagSec: number;
+  /** Age of the oldest delivered row when retention is OFF and capture is ON.
+   *  0 whenever a retention window exists, whether or not it is being met. */
+  usageExportUnprunedAgeSec: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1064,10 +1164,113 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                                        AND NOT tgisinternal
                                        AND tgenabled = 'A')
                    THEN 1 ELSE 0 END)::int AS n`],
+    // THE SAMPLER'S SCAN BUDGET, as a percentage. The candidate predicate is the
+    // sampler's own (billingflags.bill_storage decides whether 'stopped' counts,
+    // read from app_config exactly as the sampler reads it), so this is what the
+    // next cycle will actually try to read — not an approximation of it.
+    //
+    // Zero-shape rows are excluded on both sides: the sampler skips them because
+    // they meter nothing, so counting them here would raise the alarm over rows
+    // that were never going to consume a slot.
+    ['billingSampleCeilingPct', sql`
+      WITH f AS (
+        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
+          FROM app_config WHERE key = 'flags.bill_storage'
+      ), c AS (
+        SELECT count(*)::bigint AS n
+          FROM sandboxes s
+          JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id AND w.finalized_at IS NULL
+          LEFT JOIN f ON true
+         WHERE s.deleted_at IS NULL
+           AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+           AND (s.state IN ('running', 'stopping')
+                OR (COALESCE(f.bill_storage, false) AND s.state = 'stopped'))
+           -- Byte-for-byte the sampler's own billable-shape test, both arms:
+           -- compute needs a compute state AND a cpu/ram shape, storage needs
+           -- the flag AND a disk. OR-ing the three columns would count a stopped
+           -- box with vCPUs and no disk, which is billable for neither.
+           AND ((s.state IN ('running', 'stopping') AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0))
+                OR (COALESCE(f.bill_storage, false) AND COALESCE(s.disk_gb, 0) > 0))
+      )
+      SELECT (c.n * 100 / GREATEST(${SAMPLE_CEILING}::bigint, 1))::int AS n FROM c`],
+    // THE CONSEQUENCE, and the check that also covers a sampler which is simply
+    // not running. MAX(age) rather than MIN(watermark) so one number covers both
+    // resources; storage includes 'stopped', which the compute side must not.
+    ['billingUnsettledSec', sql`
+      WITH f AS (
+        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
+          FROM app_config WHERE key = 'flags.bill_storage'
+      )
+      SELECT COALESCE(GREATEST(
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int
+           FROM sandbox_billing_watermark w
+           JOIN sandboxes s ON s.id = w.sandbox_id
+          WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
+            AND s.state IN ('running', 'stopping')
+            AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(COALESCE(w.storage_billed_through, w.billed_through))))::int
+           FROM sandbox_billing_watermark w
+           JOIN sandboxes s ON s.id = w.sandbox_id, f
+          WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
+            AND s.state IN ('running', 'stopping', 'stopped')
+            AND COALESCE(s.disk_gb, 0) > 0)
+      ), 0)::int AS n`],
+    // The evaluator's own heartbeat. 0 when the key has never been written —
+    // a fleet with no spend limits configured never runs the sweep's notify
+    // half, and that is not an incident.
+    ['spendGateStaleSec', sql`
+      SELECT COALESCE((
+        SELECT EXTRACT(EPOCH FROM (now() - btrim(btrim(value #>> '{}'), '"')::timestamptz))::int
+          FROM app_config WHERE key = 'billing.spend_gate_evaluated_at'), 0)::int AS n`],
+    // ── shadow-usage retention ──────────────────────────────────────────────
+    //
+    // The retention WINDOW IN FORCE is not the configured one. It is the
+    // configured one raised to two floors: the aggregator's deduplication
+    // window plus a margin (a row that can still be resent must still exist),
+    // and the reconciliation lookback (a period still being re-checked still
+    // needs its rows). The floors are re-derived here rather than read from the
+    // control plane because this cron is the thing that still reports when the
+    // control plane is the component that is wedged. Over-estimating the window
+    // can only make this alert LATER, never spurious.
+    //
+    // Both checks cost one index probe: min(delivered_at) over the partial index
+    // (delivered_at) WHERE state = 'delivered'. That stays O(log n) on the
+    // hundreds of millions of rows this alert exists to prevent -- a check that
+    // gets more expensive as the backlog grows is a check that gets disabled on
+    // the day it matters.
+    ['usageExportRetentionLagSec', sql`
+      WITH w AS (
+        SELECT days, GREATEST(
+                 days * 86400,
+                 ${cfg.usageExportDedupHours} * 3600 + 2 * 86400,
+                 lookback_h * 3600)::bigint AS window_s
+          FROM (SELECT
+            COALESCE((SELECT btrim(value #>> '{}', '"')::numeric FROM app_config
+                       WHERE key = 'limits.usage_export_retention_days'), 0) AS days,
+            COALESCE((SELECT btrim(value #>> '{}', '"')::numeric FROM app_config
+                       WHERE key = 'limits.usage_export_reconcile_lookback_hours'), 6) AS lookback_h) c
+      )
+      SELECT (CASE WHEN w.days <= 0 THEN 0 ELSE GREATEST(0,
+                COALESCE(EXTRACT(EPOCH FROM (now() - (SELECT min(delivered_at)
+                  FROM billing_usage_outbox
+                 WHERE state = 'delivered' AND delivered_at IS NOT NULL)))::bigint, 0)
+                - w.window_s) END)::int AS n
+        FROM w`],
+    ['usageExportUnprunedAgeSec', sql`
+      SELECT (CASE WHEN c.capture <> 'true' OR c.days > 0 THEN 0 ELSE
+                COALESCE(EXTRACT(EPOCH FROM (now() - (SELECT min(delivered_at)
+                  FROM billing_usage_outbox
+                 WHERE state = 'delivered' AND delivered_at IS NOT NULL)))::bigint, 0)
+              END)::int AS n
+        FROM (SELECT
+          COALESCE((SELECT btrim(value #>> '{}', '"') FROM app_config
+                     WHERE key = 'flags.usage_export_capture_enabled'), 'false') AS capture,
+          COALESCE((SELECT btrim(value #>> '{}', '"')::numeric FROM app_config
+                     WHERE key = 'limits.usage_export_retention_days'), 0) AS days) c`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1344,6 +1547,23 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // watermark open, so the next compatible settlement bills the interval in full
   // — which is exactly why this must page: nothing else will ever notice, and the
   // offending process keeps metering into a void until somebody drains it.
+  if (m.usageExportRetentionLagSec > cfg.usageExportLagSec)
+    alerts.push({ key: 'usage_export_retention_behind', severity: 'warning',
+      count: Math.round(m.usageExportRetentionLagSec / 3600),
+      message: `shadow usage retention is ${Math.round(m.usageExportRetentionLagSec / 3600)}h behind its own cutoff — `
+        + `billing_usage_outbox is growing faster than the pruner removes it, and the pruner will keep reporting `
+        + `successful runs the whole way down. This is the billing_events growth incident in a second table. `
+        + `Check platinum_usage_export_retention_drained (0 = every run is stopping on its budget) and `
+        + `platinum_usage_export_retention_lag_s on the leader, then raise `
+        + `limits.usage_export_retention_run_budget_ms or lower limits.usage_export_retention_busy_interval_seconds. `
+        + `Nothing here is lost usage: pending, delivering and quarantined rows are never pruned` });
+  if (m.usageExportUnprunedAgeSec > cfg.usageExportNoRetentionDays * 86400)
+    alerts.push({ key: 'usage_export_retention_off', severity: 'warning',
+      count: Math.round(m.usageExportUnprunedAgeSec / 86400),
+      message: `shadow usage capture is ON with NO retention window, and the oldest delivered row is `
+        + `${Math.round(m.usageExportUnprunedAgeSec / 86400)} days old — billing_usage_outbox is append-only and `
+        + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
+        + `state is reached by enabling capture and changing nothing else. Set a retention window` });
   if (m.writerFenceHits > 0)
     alerts.push({ key: 'billing_writer_fenced', severity: 'critical', count: m.writerFenceHits,
       message: `${m.writerFenceHits} settlement(s) in the last 30m were REFUSED by the database billing fence`
@@ -1363,6 +1583,44 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + ` billing_writer_fenced will read zero for as long as this lasts, because a fence that does not exist refuses nothing.`
         + ` Restore it: bun run db:migrate (migrations 0082-0085), then verify:`
         + ` SELECT tgname, tgenabled FROM pg_trigger WHERE tgname = 'trg_billing_refuse_unstamped_settlement'; -- expect tgenabled = 'A'` });
+  // ── the uptime sampler's own budget ──────────────────────────────────────
+  //
+  // Two checks, one condition seen from both ends. The ceiling is the cause and
+  // arrives with lead time; the watermark age is the consequence and also fires
+  // for a sampler that is not running at all. Neither can be inferred from any
+  // other check here: every host stays healthy, every command succeeds, and the
+  // only symptom is that some customers are billed later than others — or, in
+  // the shape this replaces, not at all.
+  if (m.billingSampleCeilingPct >= cfg.billingCeilingCritPct)
+    alerts.push({ key: 'billing_sample_ceiling', severity: 'critical', count: m.billingSampleCeilingPct,
+      message: `billable sandboxes are at ${m.billingSampleCeilingPct}% of the uptime sampler's per-cycle scan budget (${SAMPLE_CEILING} candidates)`
+        + ` — every cycle now stops early and part of the fleet is settled on a LATER cycle, so settlement latency is a multiple of 60s and climbing with the fleet.`
+        + ` Nothing is lost (the watermark advances only to the instant billed), but the backlog compounds and MAX_SAMPLE_SECS bounds what one cycle can drain.`
+        + ` Confirm: platinum_billing_sample_batch_stops_total is increasing. Fix by shrinking the candidate set (finalize watermarks for dead sandboxes) or raising the sampler's budget deliberately.` });
+  else if (m.billingSampleCeilingPct >= cfg.billingCeilingWarnPct)
+    alerts.push({ key: 'billing_sample_ceiling', severity: 'warning', count: m.billingSampleCeilingPct,
+      message: `billable sandboxes are at ${m.billingSampleCeilingPct}% of the uptime sampler's per-cycle scan budget (${SAMPLE_CEILING} candidates)`
+        + ` — at 100% the cycle starts stopping early and settlement latency stops being 60s. This is the lead time; there is none after the cliff.` });
+  if (m.billingUnsettledSec >= cfg.billingUnsettledCritSec)
+    alerts.push({ key: 'billing_unsettled_age', severity: 'critical', count: m.billingUnsettledSec,
+      message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old`
+        + ` — usage is metered but not settled, and past billing.max_arrears_secs the excess is WRITTEN OFF rather than billed.`
+        + ` Either the sampler is not running (check the leader and platinum_billing_sample_cycles_total), or it is running and cannot keep up (check platinum_billing_sample_batch_stops_total).`
+        + ` Name the laggards: SELECT w.sandbox_id, s.state, w.billed_through FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id = w.sandbox_id WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL ORDER BY w.billed_through LIMIT 20;` });
+  else if (m.billingUnsettledSec >= cfg.billingUnsettledWarnSec)
+    alerts.push({ key: 'billing_unsettled_age', severity: 'warning', count: m.billingUnsettledSec,
+      message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old, past MAX_SAMPLE_SECS`
+        + ` — one cycle can no longer settle it in full, so the backlog has started to compound rather than clear.` });
+  // NOT a warning. Once the verdicts have expired the platform is not enforcing
+  // spend limits at all, and the customers it is not enforcing them on are by
+  // construction the ones spending the most. Nothing else here can see it: the
+  // gate, its cache and its fail-open all live inside a process.
+  if (m.spendGateStaleSec >= cfg.spendGateStaleSec)
+    alerts.push({ key: 'spend_gate_stale', severity: 'critical', count: m.spendGateStaleSec,
+      message: `the spend-limit evaluator last completed a sweep ${m.spendGateStaleSec}s ago (limit ${cfg.spendGateStaleSec}s)`
+        + ` — cached verdicts expire after 10 minutes and the gate then answers NOT-OVER-LIMIT for every org, so hard usage limits are no longer being enforced.`
+        + ` The per-org month-to-date read grows with the period, so this is reached by ordinary growth late in the month.`
+        + ` Check platinum_spend_gate_failopen_total on each control plane; billing.spend_limit_stale_policy=last_known keeps the last verdict instead of forgetting it.` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });

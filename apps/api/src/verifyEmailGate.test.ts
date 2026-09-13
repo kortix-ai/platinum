@@ -22,8 +22,18 @@ const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SE
   await import('./verifyEmailGate');
 const { __resetDashboardOriginsForTests } = await import('./dashboardOrigins');
 
+// The gate's refusals go through the shedding brake, which holds each one for a
+// jittered ~250 ms so a refused caller cannot set its own arrival rate (see
+// sheddingBrake.ts). That is a property of the RESPONSE TIMING and it is proven
+// in sheddingBrake.lanes.test.ts; here it would only make every case a quarter
+// second slower and the multi-refusal cases time out. Turned off for this suite,
+// with the kill switch an operator has, so what is asserted below is the
+// decision and the envelope.
+process.env.PT_SHED_DELAY_MS = '0';
+
 beforeEach(() => {
   process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
+  process.env.PT_SHED_DELAY_MS = '0';
   __resetDashboardOriginsForTests();
 });
 
@@ -114,14 +124,29 @@ describe('the 429 itself', () => {
     return (await call(post(email, { ip, origin: 'https://platinum.dev' }), T0 + PER_EMAIL.burst))!;
   };
 
-  test('carries Retry-After, in seconds, matching the refill rate', async () => {
+  test('carries Retry-After, in seconds, at least the refill interval and spread above it', async () => {
     const res = await trip('retry@example.com', '198.51.100.30');
     expect(res.status).toBe(429);
     const ra = Number(res.headers.get('retry-after'));
     expect(Number.isInteger(ra)).toBe(true);
-    expect(ra).toBeGreaterThan(0);
-    // An empty per-address bucket is one full refill interval away from a token.
-    expect(ra).toBeLessThanOrEqual(Math.ceil(1 / PER_EMAIL.ratePerS));
+    // An empty per-address bucket is one full refill interval away from a token,
+    // and the header is never allowed to promise sooner than that — a caller that
+    // honours it exactly and is refused anyway learns to ignore the header.
+    const floor = Math.ceil(1 / PER_EMAIL.ratePerS);
+    expect(ra, 'never sooner than the bucket will have a token').toBeGreaterThanOrEqual(floor);
+    expect(ra, 'and no more than the spread window above it').toBeLessThanOrEqual(floor + 2);
+    // …but not the SAME number every time, or every client that honours it comes
+    // back in the same millisecond. spreadRetryAfterSeconds adds [0, 2] whole
+    // seconds on top of whatever the bucket computed. Sampled rather than
+    // asserted on one call, because a single draw may legitimately be the floor.
+    const seen = new Set<number>();
+    for (let i = 0; i < 30; i++) {
+      const r = await trip(`retry${i}@example.com`, `198.51.100.${100 + i}`);
+      const v = Number(r.headers.get('retry-after'));
+      expect(v).toBeGreaterThanOrEqual(1);
+      seen.add(v);
+    }
+    expect(seen.size, 'a constant Retry-After re-synchronises the refused population').toBeGreaterThan(1);
   });
 
   test('uses the API error envelope', async () => {

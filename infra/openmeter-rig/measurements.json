@@ -1,0 +1,224 @@
+{
+ "_meta": {
+  "what": "Raw container samples from the OpenMeter evaluation rig. Two campaigns, kept apart on purpose: they measured different things and neither supersedes the other.",
+  "idle_normal_burst": "The STACK ALONE, driven by direct ingest. Useful as a floor for what the six services cost with nothing else on the box.",
+  "platinum_path_2026_09_12": "The stack under the WHOLE Platinum path -- real request traffic through the request meter, real settlement transactions, real capture, the real exporter -- with the control plane and its Postgres on the same host. This is the one to size from.",
+  "host": "8 vCPU / 15.6 GiB, PT_DB_POOL_MAX=8. Not an approved deployment target; nothing here establishes production capacity.",
+  "narrative": "docs/internal/openmeter-shadow-metering.md"
+ },
+ "idle": {
+  "phase": "idle",
+  "services": {
+   "sink-worker": {
+    "cpu": "0.46%",
+    "mem": "31.64MiB / 1GiB"
+   },
+   "openmeter": {
+    "cpu": "0.21%",
+    "mem": "61.55MiB / 1GiB"
+   },
+   "postgres": {
+    "cpu": "0.00%",
+    "mem": "42.19MiB / 1GiB"
+   },
+   "redis": {
+    "cpu": "0.29%",
+    "mem": "3.402MiB / 512MiB"
+   },
+   "clickhouse": {
+    "cpu": "6.55%",
+    "mem": "400.9MiB / 4GiB"
+   },
+   "kafka": {
+    "cpu": "2.79%",
+    "mem": "439.1MiB / 2GiB"
+   }
+  },
+  "disk": "Images:4.674GB Containers:1.712MB Local Volumes:1.437GB Build Cache:0B || root:7.5G/90G (9%)"
+ },
+ "normal": {
+  "phase": "normal",
+  "services": {
+   "sink-worker": {
+    "cpu": "2.27%",
+    "mem": "43.14MiB / 1GiB"
+   },
+   "openmeter": {
+    "cpu": "2.34%",
+    "mem": "61.65MiB / 1GiB"
+   },
+   "postgres": {
+    "cpu": "0.21%",
+    "mem": "42.39MiB / 1GiB"
+   },
+   "redis": {
+    "cpu": "0.31%",
+    "mem": "3.836MiB / 512MiB"
+   },
+   "clickhouse": {
+    "cpu": "10.33%",
+    "mem": "446MiB / 4GiB"
+   },
+   "kafka": {
+    "cpu": "1.82%",
+    "mem": "469.9MiB / 2GiB"
+   }
+  },
+  "sent": 1003,
+  "ingest_ms": {
+   "p50": 309.6,
+   "p95": 396.0,
+   "max": 1655.9
+  },
+  "visibility_lag_s": 0.4
+ },
+ "burst_ingest_s": 17.4,
+ "burst": {
+  "phase": "burst",
+  "services": {
+   "sink-worker": {
+    "cpu": "8.24%",
+    "mem": "49.98MiB / 1GiB"
+   },
+   "openmeter": {
+    "cpu": "0.32%",
+    "mem": "112.8MiB / 1GiB"
+   },
+   "postgres": {
+    "cpu": "0.26%",
+    "mem": "42.47MiB / 1GiB"
+   },
+   "redis": {
+    "cpu": "0.99%",
+    "mem": "6.27MiB / 512MiB"
+   },
+   "clickhouse": {
+    "cpu": "8.43%",
+    "mem": "461.4MiB / 4GiB"
+   },
+   "kafka": {
+    "cpu": "163.84%",
+    "mem": "648.2MiB / 2GiB"
+   }
+  },
+  "drain_s": 38.6,
+  "throughput_ev_s": 1295.0,
+  "disk": "Images:4.674GB Containers:2.957MB Local Volumes:1.535GB Build Cache:0B || root:7.6G/90G (9%)"
+ },
+ "peak": {
+  "phase": "peak_after_burst",
+  "services": {
+   "sink-worker": {
+    "cpu": "0.46%",
+    "mem": "47.39MiB / 1GiB"
+   },
+   "openmeter": {
+    "cpu": "0.27%",
+    "mem": "112.8MiB / 1GiB"
+   },
+   "postgres": {
+    "cpu": "2.13%",
+    "mem": "41.8MiB / 1GiB"
+   },
+   "redis": {
+    "cpu": "0.26%",
+    "mem": "10.41MiB / 512MiB"
+   },
+   "clickhouse": {
+    "cpu": "5.82%",
+    "mem": "493.9MiB / 4GiB"
+   },
+   "kafka": {
+    "cpu": "1.52%",
+    "mem": "587.4MiB / 2GiB"
+   }
+  }
+ },
+ "platinum_path_2026_09_12": {
+  "driver": "2 000 / 10 000 / 16 000 concurrent request streams through reserveRequest(); export volume follows settlements, not requests",
+  "settlements_per_s": {
+   "2000_streams_1_process": 26.8,
+   "10000_streams_1_process": 157.5,
+   "16000_streams_2_processes": 259.7
+  },
+  "at_157_settlements_per_s": {
+   "kafka": {
+    "cpu_avg_pct": 39.4,
+    "cpu_max_pct": 237.3,
+    "mem": "918.6MiB"
+   },
+   "clickhouse": {
+    "cpu_avg_pct": 9.8,
+    "cpu_max_pct": 41.5,
+    "mem": "696.7MiB"
+   },
+   "sink-worker": {
+    "cpu_avg_pct": 1.9,
+    "cpu_max_pct": 6.2,
+    "mem": "62.22MiB"
+   },
+   "openmeter": {
+    "cpu_avg_pct": 1.8,
+    "cpu_max_pct": 9.8,
+    "mem": "143.7MiB"
+   },
+   "redis": {
+    "cpu_avg_pct": 1.0,
+    "cpu_max_pct": 3.4,
+    "mem": "18.57MiB"
+   },
+   "postgres": {
+    "cpu_avg_pct": 0.4,
+    "cpu_max_pct": 4.5,
+    "mem": "53.44MiB"
+   }
+  },
+  "settlement_latency_ms": {
+   "capture_off": {
+    "p50": 1.364,
+    "p95": 2.46,
+    "p99": 4.832,
+    "per_s": 646.2
+   },
+   "capture_on": {
+    "p50": 1.844,
+    "p95": 4.721,
+    "p99": 7.764,
+    "per_s": 449.5
+   },
+   "note": "settlement runs on a private max-one connection, so c1 is the production shape"
+  },
+  "export_throughput_per_s": {
+   "batch100_conc1_default": 250,
+   "batch500_conc4": 2306
+  },
+  "backlog_probe_ms": {
+   "avg": [
+    1.9,
+    3.8
+   ],
+   "max": 20,
+   "at_backlog_rows": 514
+  },
+  "kafka_consumer_lag": {
+   "steady_max": 1370,
+   "steady_final": 0,
+   "wedged_after_restarts": 90000
+  },
+  "redis": {
+   "dedup_keys": 47916,
+   "evicted": 0
+  },
+  "dedup": {
+   "events_stored": 551547,
+   "distinct_ids": 551547,
+   "duplicates": 0
+  },
+  "volumes_after_campaign": {
+   "kafka": "665M",
+   "clickhouse": "318M",
+   "postgres": "67M",
+   "redis": "41M"
+  }
+ }
+}
