@@ -3724,10 +3724,20 @@ func guestPublishScript(mountPath, tag, mode string) string {
 	probeLive := "timeout 5 ls -d -- " + quoted + " >/dev/null 2>&1; rc=$?; " +
 		"if [ \"$rc\" -eq 127 ]; then exit " + strconv.Itoa(guestPublishExitProbeUnavailable) + "; fi; " +
 		"if [ \"$rc\" -ne 0 ]; then exit " + strconv.Itoa(guestPublishExitMountUnresponsive) + "; fi; "
+	// A FRESH MOUNT IS PROVEN THE SAME WAY AN EXISTING ONE IS.
+	//
+	// mount(2) against virtio-fs returns 0 as soon as FUSE_INIT has been QUEUED:
+	// virtio_fs_fill_super sends it as a background request, so a tag that
+	// resolves to a driver instance whose device is gone mounts successfully and
+	// appears in /proc/mounts, and only the first real operation blocks. That is
+	// precisely how a wedged sandbox came to read `running` with an `attached`
+	// row over a mount that never answered. The same bounded getattr that
+	// classifies an existing mount therefore runs after a new one: publication
+	// means the mount answered, not that mount(8) exited 0.
 	return classify + "case \"$state\" in " +
 		"virtiofs) " + probeLive + ";; " +
-		"held) " + dropPlaceholder + makePoint + mountCommand + ";; " +
-		"*) " + makePoint + mountCommand + ";; " +
+		"held) " + dropPlaceholder + makePoint + mountCommand + " && " + probeLive + ";; " +
+		"*) " + makePoint + mountCommand + " && " + probeLive + ";; " +
 		"esac"
 }
 
@@ -3758,6 +3768,16 @@ func mountSharedVolumeInGuestWith(execFn func(string, []string, time.Duration) (
 	return fmt.Errorf("guest shared-volume mount failed after %d attempts (exit=%d): stdout=%q stderr=%q error=%q", attempts, exitCodeOf(last), asString(last["stdout"]), asString(last["stderr"]), asString(last["error"]))
 }
 
+// errSharedVolumeGuestMountUnresponsive names the one verdict whose rollback
+// must differ from every other. The guest has a virtio-fs mount at the path
+// that does not answer, which means its driver instance has requests it can
+// never complete; unmounting it -- even lazily -- enters
+// virtio_fs_drain_all_queues under the driver's global mutex and blocks for
+// ever, taking every later virtio-fs mount in that guest with it. So a caller
+// that sees this must roll back the device, the daemon and the export, and must
+// NOT ask the guest to unmount.
+var errSharedVolumeGuestMountUnresponsive = errors.New("the guest holds a virtio-fs mount that does not answer")
+
 // guestPublishVerdictError turns a terminal guest verdict into the error the
 // caller should surface, and returns nil for anything that is worth retrying.
 func guestPublishVerdictError(mountPath string, exit int) error {
@@ -3765,9 +3785,9 @@ func guestPublishVerdictError(mountPath string, exit int) error {
 	case guestPublishExitMountsUnreadable:
 		return fmt.Errorf("guest shared-volume mount: /proc/mounts could not be scanned, so the state of %s is unknown", mountPath)
 	case guestPublishExitMountUnresponsive:
-		return fmt.Errorf("guest shared-volume mount: the guest still holds a virtio-fs mount at %s that does not answer; "+
-			"its transport is gone and the guest's virtio-fs driver cannot mount a replacement, so this sandbox cannot be "+
-			"republished and must be recreated or cold-booted", mountPath)
+		return fmt.Errorf("%w at %s; its transport is gone and the guest's virtio-fs driver cannot mount a replacement, "+
+			"so this sandbox cannot be republished and must be recreated or cold-booted",
+			errSharedVolumeGuestMountUnresponsive, mountPath)
 	case guestPublishExitProbeUnavailable:
 		return fmt.Errorf("guest shared-volume mount: a virtio-fs mount is already at %s and the guest has no timeout(1), "+
 			"so it cannot be proven live without risking an unbounded wait", mountPath)

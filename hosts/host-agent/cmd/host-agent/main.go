@@ -4111,8 +4111,38 @@ func handle(ctx context.Context, c hostCommand) {
 				stopVMKeepDisk(p.SandboxID)
 				errMsg = fmt.Sprintf("JuiceFS volume recovery: %v", recoveryErr)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				// A POISONED TRANSPORT IS NOT A TRANSIENT START FAILURE, and the
+				// difference decides whether the tenant's retry can ever work.
+				//
+				// The guest came back from its memory image bound to a virtio-fs
+				// device that no longer exists, and nothing outside a fresh
+				// kernel can undo that. Restoring the same image again produces
+				// the same dead binding, so a retry that keeps it is a retry
+				// that fails identically for ever. Discard the image, say so on
+				// the sandbox's own timeline, and mark the attachment failed IN
+				// PLACE so it is visible rather than silently still `attached`.
+				// The next /start cold-boots the intact disk and republishes.
+				if errors.Is(recoveryErr, errJuiceFSTransportPoisoned) {
+					if metaErr := markStopSnapDiskOnly(p.SandboxID); metaErr != nil {
+						log.Printf("[host-agent] sandbox %s: could not discard the poisoned memory image: %v", p.SandboxID, metaErr)
+					}
+					if evErr := postJuiceFSTransportEvent(p.SandboxID, "juicefs-transport-poisoned", recoveryErr.Error()); evErr != nil {
+						log.Printf("[host-agent] sandbox %s: could not report the poisoned JuiceFS transport: %v", p.SandboxID, evErr)
+					}
+					errMsg = fmt.Sprintf("JuiceFS volume recovery: %v; the memory image has been discarded, so starting this sandbox again cold-boots it with the disk intact", recoveryErr)
+					stateUpdate["errorMessage"] = errMsg
+					if reports := juicefsAttachmentStateReports(p.SandboxID, true); reports != nil {
+						stateUpdate["volumeAttachments"] = reports
+					}
+				}
 			} else {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+				// Reaffirm every attachment this start actually published, so a
+				// row this host failed closed on a previous start does not stay
+				// `failed` under a working mount.
+				if reports := juicefsAttachmentStateReports(p.SandboxID, false); reports != nil {
+					stateUpdate["volumeAttachments"] = reports
+				}
 			}
 		}
 
