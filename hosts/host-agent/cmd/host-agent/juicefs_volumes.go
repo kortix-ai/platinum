@@ -6,6 +6,7 @@ package main
 // authorized directory through its own virtiofsd process.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -360,8 +361,34 @@ func juicefsHeartbeatMetricSnapshot() juicefsHeartbeatMetrics {
 // only the maximum matching error counter is retained. A scrape failure is
 // represented by mount health/capability, never an invented error value.
 func juicefsScrapeMountErrors() (metadataErrors, objectErrors int64) {
+	return juicefsScrapeMountErrorsAt("http://127.0.0.1:9567/metrics")
+}
+
+// juicefsMountScrapeBudget bounds the scrape. It is a READ budget, not a buffer:
+// the page is streamed a line at a time and nothing larger than one line is ever
+// held, so a compromised local listener can waste at most this much wall time
+// and no memory. 4 MiB is ~24x allen-metal's measured 170,361-byte page.
+const juicefsMountScrapeBudget = 4 << 20
+
+// juicefsScrapeMountMetricName strips the Prometheus label set, which the
+// classifier must never see. Labels carry the hostname, the mountpoint, the
+// volume name and the bucket; matching over them is how `allen-metal` filed
+// every error counter it had as a METADATA error, purely because "allen-metal"
+// contains "meta".
+func juicefsScrapeMountMetricName(sample string) string {
+	if i := strings.IndexByte(sample, '{'); i >= 0 {
+		return sample[:i]
+	}
+	return sample
+}
+
+func juicefsScrapeMountErrorsAt(url string) (metadataErrors, objectErrors int64) {
+	// Unchanged, and it is the heartbeat's latency contract: this runs on every
+	// beat. The timeout covers the body read too, which is why it is worth
+	// saying what the read now costs — a full streamed read of allen-metal's
+	// 169,447-byte page measured 2.4-3.0 ms over five samples, ~85x inside this.
 	client := http.Client{Timeout: 250 * time.Millisecond}
-	resp, err := client.Get("http://127.0.0.1:9567/metrics")
+	resp, err := client.Get(url)
 	if err != nil {
 		return 0, 0
 	}
@@ -369,14 +396,24 @@ func juicefsScrapeMountErrors() (metadataErrors, objectErrors int64) {
 	if resp.StatusCode != http.StatusOK {
 		return 0, 0
 	}
-	// A bounded read avoids letting a compromised local listener expand a
-	// heartbeat. JuiceFS metrics are simple Prometheus lines; errors are never
-	// copied into the heartbeat.
-	buf := make([]byte, 256<<10)
-	n, _ := resp.Body.Read(buf)
-	for _, line := range strings.Split(string(buf[:n]), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 || !strings.HasPrefix(fields[0], "juicefs_") || !strings.Contains(fields[0], "error") {
+	// ONE Read IS NOT THE BODY. This used to be `buf := make([]byte, 256<<10);
+	// n, _ := resp.Body.Read(buf)`, which returns whatever one chunk the
+	// transport happens to hold — 32,768 bytes on loopback. allen-metal's page
+	// is 170,361 bytes and its first error counter starts at byte 77,568, so
+	// the scrape never saw one: it returned (0, 0) on every heartbeat and
+	// `object_store_errors` was a constant zero that read as health.
+	//
+	// io.LimitReader keeps the bound the old buffer was there to provide while
+	// actually reading to it. A line scanner keeps the memory flat.
+	scanner := bufio.NewScanner(io.LimitReader(resp.Body, juicefsMountScrapeBudget))
+	scanner.Buffer(make([]byte, 0, 64<<10), 64<<10)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) != 2 || !strings.HasPrefix(fields[0], "juicefs_") {
+			continue
+		}
+		name := strings.ToLower(juicefsScrapeMountMetricName(fields[0]))
+		if !strings.Contains(name, "error") {
 			continue
 		}
 		value, err := strconv.ParseFloat(fields[1], 64)
@@ -384,15 +421,17 @@ func juicefsScrapeMountErrors() (metadataErrors, objectErrors int64) {
 			continue
 		}
 		count := int64(value)
-		name := strings.ToLower(fields[0])
 		if strings.Contains(name, "object") || strings.Contains(name, "storage") || strings.Contains(name, "s3") {
 			if count > objectErrors {
 				objectErrors = count
 			}
-		} else if strings.Contains(name, "meta") || strings.Contains(name, "db") {
-			if count > metadataErrors {
-				metadataErrors = count
-			}
+		} else if count > metadataErrors {
+			// Everything else the client calls an error is metadata-side or
+			// FUSE-side. The old `meta`/`db` name filter dropped
+			// juicefs_fuse_ops_io_errors on any host whose labels did not
+			// happen to contain "meta" — which is the counter an operator most
+			// wants, since it is the one the tenant's I/O produces.
+			metadataErrors = count
 		}
 	}
 	return metadataErrors, objectErrors
