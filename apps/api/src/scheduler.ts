@@ -218,7 +218,17 @@ export async function placementExclusions(
            END AS reason
       FROM ${hosts}
      WHERE state = 'ready'
-       AND ${dcs && dcs.length ? sql`region = ANY(${dcs})` : sql`TRUE`}
+       -- Interpolating a JS array straight into ANY() does not bind: drizzle
+       -- renders it as a row constructor and Postgres answers
+       -- "malformed array literal". The throw
+       -- was swallowed by the .catch(() => []) below, so a REGION-SCOPED refusal
+       -- lost every exclusion reason and the operator saw a bare "no capacity"
+       -- with nothing to act on — while the unscoped path, which never built
+       -- this predicate, looked fine. Same ARRAY[...]::text[] form the placement
+       -- query itself uses; it is the only site in this file that differed.
+       AND ${dcs && dcs.length
+         ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])`
+         : sql`TRUE`}
      LIMIT 64
   `).catch(() => []);
   return ((rows ?? []) as Array<{ host_id: string; reason: string | null }>)
