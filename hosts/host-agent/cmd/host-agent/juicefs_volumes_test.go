@@ -2143,7 +2143,12 @@ func juicefsRunGuestScript(t *testing.T, script, procMounts string) (string, []s
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"mount", "umount", "sync"} {
+	// `ls` is recorded, not satisfied: the publication script's bounded getattr
+	// is part of what it means to publish a mount (mount(2) returns 0 on a
+	// virtio-fs tag whose device is gone, so the probe is the only thing that
+	// distinguishes a published mount from a hung one) and the assertions below
+	// check it actually runs.
+	for _, name := range []string{"mount", "umount", "sync", "ls"} {
 		stub := "#!/bin/sh\nprintf '%s %s\\n' " + name + " \"$*\" >> " + calls + "\nexit 0\n"
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil {
 			t.Fatal(err)
@@ -2247,13 +2252,13 @@ func TestJuiceFSGuestUnmountLeavesAnUnwritableBarrierAndAttachRemovesIt(t *testi
 		t.Fatal(err)
 	}
 	_, calls, code = juicefsRunGuestScript(t, mountScript, held)
-	if code != 0 || len(calls) != 2 || calls[0] != "umount "+path || !strings.Contains(calls[1], "-t virtiofs") {
-		t.Fatalf("attach did not remove the barrier before mounting virtio-fs: exit=%d calls=%v", code, calls)
+	if code != 0 || len(calls) != 3 || calls[0] != "umount "+path || !strings.Contains(calls[1], "-t virtiofs") || !strings.HasPrefix(calls[2], "ls ") {
+		t.Fatalf("attach did not remove the barrier, mount virtio-fs, then prove the mount answers: exit=%d calls=%v", code, calls)
 	}
 	foreign := "tmpfs " + path + " tmpfs rw 0 0\n"
 	_, calls, code = juicefsRunGuestScript(t, mountScript, foreign)
-	if code != 0 || len(calls) != 1 || !strings.Contains(calls[0], "-t virtiofs") {
-		t.Fatalf("attach unmounted a mount that is not the agent's own barrier: exit=%d calls=%v", code, calls)
+	if code != 0 || len(calls) != 2 || !strings.Contains(calls[0], "-t virtiofs") || !strings.HasPrefix(calls[1], "ls ") {
+		t.Fatalf("attach unmounted a mount that is not the agent's own barrier, or skipped the liveness proof: exit=%d calls=%v", code, calls)
 	}
 
 	// 4. A placeholder is not a managed-volume collision, so a held path stays
