@@ -363,7 +363,43 @@ const JuicefsHeartbeatMetricsV2 = JuicefsHeartbeatMetricsV1.extend({
   gitFailures: HeartbeatCounterOrZero,
 }).strict();
 
-export const JuicefsHeartbeatMetrics = z.discriminatedUnion('version', [JuicefsHeartbeatMetricsV1, JuicefsHeartbeatMetricsV2]);
+// v3 adds the JuiceFS Trash reservoir. These bytes are the ones a tenant `rm`
+// inside a sandbox moved OUT of its volume's directory quota and into the
+// single filesystem-wide `.trash` tree — retained, still paid for in object
+// storage, and until now counted by nothing. The figure is deliberately
+// host-global and unattributed: JuiceFS records only
+// `<parentInode>-<inode>-<name>` per trashed entry, `rm -rf` trashes the parent
+// directories too, and any per-volume walk costs whatever a tenant chooses to
+// make it. See hosts/host-agent/cmd/host-agent/juicefs_trash.go.
+//
+// trashMeasured is the honesty bit. When it is false every number below it is
+// meaningless and MUST be projected as unavailable, never as zero — a silent
+// zero is exactly what the old behaviour looked like, and looking like health
+// is how this went unnoticed. trashPresent false with trashMeasured true is the
+// real, correct zero of a filesystem running TrashDays=0.
+//
+// Every field stays optional-with-default for the reason documented on
+// HeartbeatCounterOrZero: the host marshals with `omitempty`, and a required
+// field that is legitimately zero would reject the WHOLE heartbeat, not just
+// this block.
+const JuicefsHeartbeatMetricsV3 = JuicefsHeartbeatMetricsV2.extend({
+  version: z.literal(3),
+  trashMeasured: z.boolean().optional().default(false),
+  trashPresent: z.boolean().optional().default(false),
+  trashRetentionDaysDeclared: z.number().int().nonnegative().max(3650).optional().default(0),
+  // Absent means the host could not read the filesystem's format record. That
+  // is distinct from a declared value and must stay distinguishable: a
+  // declared retention that was never applied is the whole point of reporting
+  // both numbers.
+  trashRetentionDaysObserved: z.number().int().nonnegative().max(3650).optional(),
+  trashBytes: HeartbeatCounterOrZero,
+  trashInodes: HeartbeatCounterOrZero,
+  trashBuckets: z.number().int().nonnegative().max(1_000_000).optional().default(0),
+  trashOldestBucketAgeHours: z.number().int().nonnegative().max(1_000_000).optional(),
+  trashObservationAgeMillis: HeartbeatCounterOrZero,
+}).strict();
+
+export const JuicefsHeartbeatMetrics = z.discriminatedUnion('version', [JuicefsHeartbeatMetricsV1, JuicefsHeartbeatMetricsV2, JuicefsHeartbeatMetricsV3]);
 export type JuicefsHeartbeatMetric = z.infer<typeof JuicefsHeartbeatMetrics>;
 
 // Root-client recovery is a bounded, typed lifecycle signal—not metrics or a

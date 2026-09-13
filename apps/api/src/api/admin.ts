@@ -407,6 +407,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const parsed = JuicefsHeartbeatMetrics.safeParse(raw);
       if (!parsed.success) return null;
       const metrics = parsed.data;
+      // A v3 host is a v2 host plus the trash block. This used to be
+      // `metrics.version === 2`, which would have projected EVERY v2 field as
+      // null the moment a host shipped v3 — the panel would have looked like a
+      // fleet-wide capability regression caused by adding a field.
+      const v2 = metrics.version === 2 || metrics.version === 3 ? metrics : null;
+      const v3 = metrics.version === 3 ? metrics : null;
+      // Unmeasured trash is unavailable, not zero. Zero is what the defect
+      // looked like from here for the whole of its life.
+      const trashOk = v3 !== null && v3.trashMeasured;
       return {
         wire_version: metrics.version,
         mount_healthy: metrics.mountHealthy, cache_pressure: metrics.cachePressure, cache_free_bytes: metrics.cacheFreeBytes,
@@ -418,23 +427,37 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         quota_reconciliations: metrics.quotaReconciliations, quota_drift: metrics.quotaDrift,
         attach_ops: metrics.attachOps, detach_ops: metrics.detachOps, snapshot_ops: metrics.snapshotOps,
         git_ops: metrics.gitOps, recovery_failures: metrics.recoveryFailures,
-        active_clients: metrics.version === 2 ? metrics.activeClients : null,
-        cache_used_bytes: metrics.version === 2 ? metrics.cacheUsedBytes : null,
-        cache_configured_bytes: metrics.version === 2 ? metrics.cacheConfiguredBytes : null,
-        metadata_db_healthy: metrics.version === 2 ? metrics.metadataDbHealthy : null,
-        metadata_db_age_ms: metrics.version === 2 ? metrics.metadataDbAgeMillis : null,
-        object_store_healthy: metrics.version === 2 ? metrics.objectStoreHealthy : null,
-        object_store_age_ms: metrics.version === 2 ? metrics.objectStoreAgeMillis : null,
-        mount_recovery_attempts: metrics.version === 2 ? metrics.mountRecoveryAttempts : null,
-        mount_recovery_successes: metrics.version === 2 ? metrics.mountRecoverySuccesses : null,
-        attach_latency_micros: metrics.version === 2 ? metrics.attachLatencyMicros : null,
-        attach_failures: metrics.version === 2 ? metrics.attachFailures : null,
-        detach_latency_micros: metrics.version === 2 ? metrics.detachLatencyMicros : null,
-        detach_failures: metrics.version === 2 ? metrics.detachFailures : null,
-        snapshot_latency_micros: metrics.version === 2 ? metrics.snapshotLatencyMicros : null,
-        snapshot_failures: metrics.version === 2 ? metrics.snapshotFailures : null,
-        git_latency_micros: metrics.version === 2 ? metrics.gitLatencyMicros : null,
-        git_failures: metrics.version === 2 ? metrics.gitFailures : null,
+        active_clients: v2 ? v2.activeClients : null,
+        cache_used_bytes: v2 ? v2.cacheUsedBytes : null,
+        cache_configured_bytes: v2 ? v2.cacheConfiguredBytes : null,
+        metadata_db_healthy: v2 ? v2.metadataDbHealthy : null,
+        metadata_db_age_ms: v2 ? v2.metadataDbAgeMillis : null,
+        object_store_healthy: v2 ? v2.objectStoreHealthy : null,
+        object_store_age_ms: v2 ? v2.objectStoreAgeMillis : null,
+        mount_recovery_attempts: v2 ? v2.mountRecoveryAttempts : null,
+        mount_recovery_successes: v2 ? v2.mountRecoverySuccesses : null,
+        attach_latency_micros: v2 ? v2.attachLatencyMicros : null,
+        attach_failures: v2 ? v2.attachFailures : null,
+        detach_latency_micros: v2 ? v2.detachLatencyMicros : null,
+        detach_failures: v2 ? v2.detachFailures : null,
+        snapshot_latency_micros: v2 ? v2.snapshotLatencyMicros : null,
+        snapshot_failures: v2 ? v2.snapshotFailures : null,
+        git_latency_micros: v2 ? v2.gitLatencyMicros : null,
+        git_failures: v2 ? v2.gitFailures : null,
+        // The retained-but-deleted reservoir. `declared` is what this fleet
+        // configured; `observed` is what the filesystem's format record
+        // actually says. A gap between them means a declared retention was
+        // never applied, which is the state this whole change exists to make
+        // visible. Neither is attributed to an org or a volume, on purpose.
+        trash_measured: v3 ? v3.trashMeasured : null,
+        trash_present: v3 ? v3.trashPresent : null,
+        trash_retention_days_declared: v3 ? v3.trashRetentionDaysDeclared : null,
+        trash_retention_days_observed: v3 ? (v3.trashRetentionDaysObserved ?? null) : null,
+        trash_bytes: trashOk ? v3!.trashBytes : null,
+        trash_inodes: trashOk ? v3!.trashInodes : null,
+        trash_buckets: trashOk ? v3!.trashBuckets : null,
+        trash_oldest_bucket_age_hours: trashOk ? (v3!.trashOldestBucketAgeHours ?? null) : null,
+        trash_observation_age_ms: v3 ? v3.trashObservationAgeMillis : null,
       };
     };
     const hostProjection = (rawHosts as any[]).map((host) => {
