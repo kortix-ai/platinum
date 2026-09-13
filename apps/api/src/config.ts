@@ -623,6 +623,8 @@ function validateCompactReadFrom(v: unknown): string | null {
   return null;
 }
 
+import { resolveMeteringSource, validateMeteringSource, type MeteringSource } from './openmeter/meteringSource';
+
 const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
   return (BILLING_WRITE_MODES as readonly string[]).includes(String(v))
@@ -840,6 +842,20 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.juicefs_snapshots_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY JuiceFS metadata-clone checkpoints. Requires the exact snapshot capability on the selected host.' },
   'flags.juicefs_git_workspaces_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY per-sandbox JuiceFS Git workspaces. Canonical bare repositories and worktrees remain host-only.' },
   'flags.juicefs_billing_evidence_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY observe-mode JuiceFS logical-usage evidence. Writes replay-safe quota/status/clone samples and a non-financial outbox; it never prices, bills, settles credits, or measures cache/object allocation.' },
+  // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
+  // purpose. Capture OFF means the settlement transaction runs exactly as it
+  // does today -- no outbox row, no extra statement, no added failure mode.
+  // Delivery OFF means captured rows accumulate and nothing leaves the network;
+  // that is the safe way to pause an aggregator without losing usage, bounded
+  // by the backlog budget below. Neither gate can price, bill, settle credits,
+  // or influence enforcement, and turning either on changes no native total.
+  'flags.usage_export_capture_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY observe-mode shadow usage capture. Writes a non-financial outbox row inside native settlement; it never prices, bills, settles credits, or gates enforcement. OFF adds no statement to the settlement transaction. Enabling covers new committed usage only; earlier usage needs an explicit backfill.' },
+  'flags.usage_export_delivery_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY shadow usage delivery to the external aggregator. OFF stops all polling and network calls while captured rows are retained, bounded by limits.usage_export_max_backlog. Pausing delivery never changes native billing.' },
+  // Reconciliation is the only thing that proves the export works, and it is a
+  // separate gate from delivery because it is a READ sweep with its own cost:
+  // one windowed native query and one aggregator query per organization and
+  // period. Off by default, leader-scheduled, and bounded by the limits below.
+  'flags.usage_export_reconcile_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY shadow usage reconciliation sweep. Compares committed native usage against the aggregator for settled periods and reports match/mismatch/gap/pending. Read-only: it never writes usage, prices, credits, or enforcement state.' },
   'flags.juicefs_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency JuiceFS write/checkpoint lock. Reads and safe detach remain available.' },
   // Local Volumes get their own gate for the same reason Shared Volumes do:
   // flags.volumes_enabled is an old, broadly-on switch, and Local Volume
@@ -848,6 +864,51 @@ export const REGISTRY: Record<string, CfgDef> = {
   // opt-out, so turning the master switch on grants nobody anything by itself.
   'flags.local_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Local Volume creation and new attachments. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].localVolumes=true grant. OFF still allows list, detach, snapshot read, download and delete so no data is stranded.' },
   'flags.local_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Local Volume creation/snapshot switch. Reads, detaches and deletes remain available while disabled.' },
+  // Storage budget for the shadow outbox. This is a real trade-off, not a
+  // formality: the outbox INSERT lives inside the native settlement transaction,
+  // so a table that cannot accept a row would fail the billing write with it.
+  // At the backlog ceiling capture stops instead, native settlement continues
+  // untouched, and the skipped interval is recorded as a coverage gap rather
+  // than reported as parity. Shadow metering must never be the reason billing
+  // stops.
+  'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
+  'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
+  // How often each writer process re-reads the backlog. The ceiling is what
+  // protects the settlement transaction, so EVERY process that settles samples
+  // for itself -- a leader-only sample leaves followers blind to a ceiling that
+  // has already been reached. The probe is bounded by the ceiling, so this is
+  // the knob that trades ceiling accuracy against that bounded cost.
+  'limits.usage_export_backlog_sample_seconds': { type: 'number', default: 30, min: 1, max: 3600, category: 'limits', description: 'Seconds between shadow backlog samples in EVERY control-plane process. The sample is a ceiling-bounded index probe taken off the settlement path; it is never counted inside the settlement transaction.' },
+  // Delivery concurrency. Batches are claimed with FOR UPDATE SKIP LOCKED and
+  // are therefore disjoint, so parallel batches do not contend; the bound that
+  // matters is the aggregator's, which answers with 429 and throttles the whole
+  // exporter rather than any one batch.
+  'limits.usage_export_concurrency': { type: 'number', default: 1, min: 1, max: 16, category: 'limits', description: 'Shadow usage batches delivered in parallel per drain round. Raising it raises export throughput and the aggregator request rate together; a 429 still throttles the whole exporter.' },
+  // Retention. Delivered rows otherwise accumulate for ever, and the backlog
+  // probe, the delivery scan and the reconciliation read all pay for them. A
+  // pruned row is never simply dropped: its quantity is folded into a durable
+  // per-period rollup first, which is what reconciliation reads afterwards.
+  // 0 means keep everything, which is the shipped default.
+  'limits.usage_export_retention_days': { type: 'number', default: 0, min: 0, max: 3650, category: 'limits', description: 'Days a DELIVERED shadow usage row is kept before being folded into the durable per-period rollup and removed. Pending, delivering and quarantined rows are never pruned, and the effective floor is never below the aggregator deduplication window. 0 keeps every row for ever.' },
+  // How a retention run is bounded. None of these widen what is ELIGIBLE --
+  // that is limits.usage_export_retention_days and its floors. They decide how
+  // fast eligible history is actually removed, which is a separate question and
+  // the one that decides whether an append-only table has a ceiling at all.
+  //
+  // The measured drain rate is ~16,000 rows/s and is flat across batch sizes
+  // from 1,000 to 10,000, so a run's throughput comes from its budget and its
+  // cadence, not from a bigger statement. Defaults sustain roughly 30x the
+  // 260 settlements/s the two-process rig measured.
+  'limits.usage_export_retention_batch_rows': { type: 'number', default: 1_000, min: 100, max: 10_000, category: 'limits', description: 'Delivered shadow usage rows folded into the rollup and removed per retention statement. This is a lock-hold bound, not a throughput knob: measured drain rate is flat from 1,000 to 10,000 rows and collapses above it. The pruner lowers it by itself while statements are slow.' },
+  'limits.usage_export_retention_run_budget_ms': { type: 'number', default: 5_000, min: 250, max: 60_000, category: 'limits', description: 'Wall-clock a single retention run may spend. A run that reaches it stops with work remaining and is rescheduled at the busy interval instead of the idle one, so a backlog is worked down by running more often rather than by deleting more per statement.' },
+  'limits.usage_export_retention_pace_ms': { type: 'number', default: 25, min: 0, max: 1_000, category: 'limits', description: 'Pause between retention statements. The connection is returned to the pool for this pause, which is what stops a long catch-up from holding one slot of PT_DB_POOL_MAX continuously. 0 paces as fast as the database allows.' },
+  'limits.usage_export_retention_busy_interval_seconds': { type: 'number', default: 30, min: 1, max: 3600, category: 'limits', description: 'Seconds before the next retention run when the last one stopped on its budget or left history behind the cutoff. The idle interval is one hour and applies only once a run drains.' },
+  'limits.usage_export_retention_lag_alert_seconds': { type: 'number', default: 21_600, min: 60, max: 2_592_000, category: 'limits', description: 'How far the oldest unpruned delivered row may fall behind the retention cutoff before retention is reported as not keeping up. Reaching it means the outbox is growing faster than it is pruned.' },
+  // Reconciliation sweep bounds. Each is a ceiling on one run, not a target.
+  'limits.usage_export_reconcile_interval_minutes': { type: 'number', default: 15, min: 1, max: 1440, category: 'limits', description: 'Minutes between shadow usage reconciliation sweeps on the leader.' },
+  'limits.usage_export_reconcile_lookback_hours': { type: 'number', default: 6, min: 1, max: 168, category: 'limits', description: 'How many recent settled UTC hours one reconciliation sweep re-checks. A period is re-checked until it reports match or mismatch, so this is also how long a pending period has to settle before it stops being watched.' },
+  'limits.usage_export_reconcile_settlement_delay_minutes': { type: 'number', default: 10, min: 0, max: 1440, category: 'limits', description: 'How far behind the current UTC hour reconciliation starts comparing. Ingest acceptance and query visibility are not the same event; comparing a window that is still filling reports lag as loss.' },
+  'limits.usage_export_reconcile_max_orgs': { type: 'number', default: 200, min: 1, max: 5000, category: 'limits', description: 'Organizations compared per period in one reconciliation sweep. A sweep that hits this ceiling reports reduced coverage rather than silently checking a subset.' },
   'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
   'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
@@ -872,6 +933,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
   'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere. Re-enabling records a global resume epoch; each next settlement floors its interval there, so disabled time is never retro-billed.' },
+  // THE ONE SWITCH: which system meters and bills.
+  //
+  // Separate from billing.write_mode, which chooses where NATIVE accounting
+  // records what it settled. This chooses WHICH SYSTEM is in charge at all, and
+  // today it accepts exactly one answer: the shadow integration is observe-only,
+  // so `openmeter` is refused at write time with the reason rather than accepted
+  // and then ignored. See openmeter/meteringSource.ts for what has to exist
+  // before that changes.
+  'billing.metering_source': { type: 'string', default: 'native', category: 'billing', validate: validateMeteringSource, description: 'Which system is authoritative for metering and billing. native = Platinum meters, prices, debits and enforces, and any external export is observe-only. openmeter is refused while the integration cannot be authoritative; the refusal names what is missing.' },
   // Written only by the write-mode transition.  Every watermark writer floors
   // its own anchor at this instant, which lets a resume be atomic without
   // locking the entire fleet of watermark rows in an admin transaction.
@@ -1156,6 +1226,24 @@ export const K = {
   JUICEFS_GIT_WORKSPACES_ENABLED: 'flags.juicefs_git_workspaces_enabled',
   JUICEFS_BILLING_EVIDENCE_ENABLED: 'flags.juicefs_billing_evidence_enabled',
   JUICEFS_EMERGENCY_WRITE_LOCK: 'flags.juicefs_emergency_write_lock',
+  USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
+  USAGE_EXPORT_DELIVERY_ENABLED: 'flags.usage_export_delivery_enabled',
+  USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
+  USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
+  USAGE_EXPORT_RECONCILE_ENABLED: 'flags.usage_export_reconcile_enabled',
+  USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
+  USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',
+  USAGE_EXPORT_RETENTION_DAYS:   'limits.usage_export_retention_days',
+  USAGE_EXPORT_RETENTION_BATCH_ROWS: 'limits.usage_export_retention_batch_rows',
+  USAGE_EXPORT_RETENTION_RUN_BUDGET_MS: 'limits.usage_export_retention_run_budget_ms',
+  USAGE_EXPORT_RETENTION_PACE_MS: 'limits.usage_export_retention_pace_ms',
+  USAGE_EXPORT_RETENTION_BUSY_INTERVAL_SECONDS: 'limits.usage_export_retention_busy_interval_seconds',
+  USAGE_EXPORT_RETENTION_LAG_ALERT_SECONDS: 'limits.usage_export_retention_lag_alert_seconds',
+  USAGE_EXPORT_RECONCILE_INTERVAL_MINUTES: 'limits.usage_export_reconcile_interval_minutes',
+  USAGE_EXPORT_RECONCILE_LOOKBACK_HOURS: 'limits.usage_export_reconcile_lookback_hours',
+  USAGE_EXPORT_RECONCILE_SETTLEMENT_DELAY_MINUTES: 'limits.usage_export_reconcile_settlement_delay_minutes',
+  USAGE_EXPORT_RECONCILE_MAX_ORGS: 'limits.usage_export_reconcile_max_orgs',
+  METERING_SOURCE:               'billing.metering_source',
   LOCAL_VOLUMES_ENABLED: 'flags.local_volumes_enabled',
   LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
   LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
@@ -2495,6 +2583,11 @@ export type BillingSinks = {
 };
 
 let warnedUnreadableMode = 0;
+
+/** The metering source in effect. See openmeter/meteringSource.ts. */
+export function meteringSource(): MeteringSource {
+  return resolveMeteringSource(cfgString(K.METERING_SOURCE));
+}
 
 export function billingSinks(): BillingSinks {
   const raw = String(cfgString(K.BILLING_WRITE_MODE) ?? 'events');

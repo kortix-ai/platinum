@@ -2691,6 +2691,121 @@ const EventsView = ({ token }) => {
     </div>`;
 };
 
+// ── THE ONE SWITCH ───────────────────────────────────────────────────────
+// Which system is authoritative for metering and billing. One flip, two
+// positions, and it tells the truth about the second one.
+//
+// In Phase 1 the OpenMeter integration is observe-only: usage is exported
+// AFTER native settlement has already priced and debited it, only the requests
+// meter has a producer, and nothing reads the aggregator for a balance, an
+// invoice or a limit. So the server refuses `openmeter` at write time and this
+// control renders the OpenMeter position as unavailable, with the server's own
+// reason underneath rather than a generic "disabled".
+//
+// It is deliberately the SAME control that will carry a later phase: the state
+// comes from the server's availability list, not from a constant here, so when
+// the aggregator can be authoritative the position simply becomes selectable.
+// Nothing about the control, the key, or its audit trail changes with it.
+const MeteringSourceSwitch = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/billing/metering-source', token, 30000);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+
+  if (loading && !data) return html`<div class="border border-zinc-800 p-4 mb-4"><${SkelLine} w=${260} /></div>`;
+  if (err) return html`<div class="border border-zinc-800 p-4 mb-4 text-xs text-red-400">metering source: ${err}</div>`;
+  const d = data || {};
+  const source = d.source || 'native';
+  const available = Array.isArray(d.available) ? d.available : ['native'];
+  const locked = d.locked !== false;
+  const ex = d.export || {};
+  const rec = ex.reconcile || {};
+
+  const choose = async (next) => {
+    if (next === source || busy) return;
+    if (!available.includes(next)) return;
+    const ok = await uiConfirm({
+      title: 'Change the metering source?',
+      subtitle: d.key || 'billing.metering_source',
+      body: `Billing and metering move from ${source} to ${next}, fleet-wide, within ~20s.`,
+      tone: 'warn', confirmLabel: 'Switch', requireType: next,
+    });
+    if (!ok) return;
+    setBusy(true); setMsg(null);
+    try {
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(d.key || 'billing.metering_source'), token, {
+        method: 'PUT', body: JSON.stringify({ value: next }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      setMsg({ ok: true, text: 'metering source → ' + next });
+      reload?.();
+    } catch (e) { setMsg({ ok: false, text: e.message }); }
+    finally { setBusy(false); }
+  };
+
+  // Two positions and a knob that slides between them. `aria-checked` carries
+  // the OpenMeter side so a screen reader gets the same two-state reading a
+  // sighted operator does, and `aria-disabled` carries the lock.
+  const on = source === 'openmeter';
+  const pos = (name, label, usable) => html`<button
+    key=${name}
+    role="radio"
+    aria-checked=${source === name}
+    aria-disabled=${!usable || busy}
+    disabled=${!usable || busy}
+    title=${usable ? '' : (d.lockedReason || '')}
+    onClick=${() => choose(name)}
+    class=${'relative z-10 px-3 py-1 text-[11px] tracking-wide transition-colors '
+      + (source === name ? 'text-zinc-950 font-medium'
+         : usable ? 'text-zinc-400 hover:text-zinc-200 cursor-pointer'
+         : 'text-zinc-600 cursor-not-allowed')}>${label}</button>`;
+
+  return html`
+    <div class="border border-zinc-800 p-4 mb-4">
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-3">
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">metering + billing source</div>
+          <div class="text-zinc-300 text-xs mt-0.5">Which system prices, debits and enforces.</div>
+        </div>
+        <div class="relative inline-flex items-stretch border border-zinc-700 bg-zinc-900" role="radiogroup"
+             aria-label="Metering and billing source"
+             style=${{ opacity: busy ? 0.6 : 1 }}>
+          <!-- the knob: one element that slides, so the two positions read as
+               one switch rather than as two buttons that happen to be adjacent -->
+          <div aria-hidden="true" class="absolute inset-y-0 left-0 bg-brand-500 transition-transform duration-200"
+               style=${{ width: '50%', transform: on ? 'translateX(100%)' : 'translateX(0)' }}></div>
+          ${pos('native', 'Native', available.includes('native'))}
+          ${pos('openmeter', 'OpenMeter', available.includes('openmeter'))}
+        </div>
+        ${locked && html`<div class="text-[11px] text-amber-400/90" style=${{ maxWidth: '38rem' }}>
+          ${d.lockedReason || 'OpenMeter cannot be authoritative in this build.'}
+        </div>`}
+      </div>
+
+      <!-- What the shadow export is DOING, so "observe-only" is a state an
+           operator can see rather than a claim they have to take on faith. -->
+      <div class="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
+        <span class=${'badge ' + (ex.samplerRunning ? 'b-run' : 'b-mut')}>sampler ${ex.samplerRunning ? 'running' : 'stopped'}</span>
+        <span class=${'badge ' + (d.shadow?.captureEnabled ? 'b-run' : 'b-mut')}>capture ${d.shadow?.captureEnabled ? 'on' : 'off'}</span>
+        <span class=${'badge ' + (d.shadow?.deliveryEnabled ? 'b-run' : 'b-mut')}>delivery ${d.shadow?.deliveryEnabled ? 'on' : 'off'}</span>
+        <span class=${'badge ' + (d.shadow?.reconcileEnabled ? 'b-run' : 'b-mut')}>reconcile ${d.shadow?.reconcileEnabled ? 'on' : 'off'}</span>
+        <span class="text-zinc-500">meters ${(d.shadow?.meters || []).join(', ') || 'none'}</span>
+        <span class="text-zinc-600">·</span>
+        <span class="text-zinc-500 tabular-nums">pending ${Number(ex.pending || 0).toLocaleString()}${ex.pendingCapped ? '+' : ''}</span>
+        <span class="text-zinc-500 tabular-nums">oldest ${Number(ex.oldestPendingSec || 0)}s</span>
+        ${Number(ex.quarantined || 0) > 0 && html`<span class="badge b-stop">quarantined ${ex.quarantined}</span>`}
+        ${ex.shedding && html`<span class="badge b-stop">shedding at ceiling</span>`}
+        <span class="text-zinc-600">·</span>
+        <span class="text-zinc-500 tabular-nums">
+          reconcile ${Number(rec.lastSuccessAgeSec ?? -1) < 0 ? 'never run' : Number(rec.lastSuccessAgeSec) + 's ago'}
+          ${rec.totals ? ` · ${rec.totals.match} match / ${rec.totals.mismatch} mismatch / ${rec.totals.gap} gap / ${rec.totals.pending} pending` : ''}
+        </span>
+        ${rec.totals && rec.totals.mismatch > 0 && html`<span class="badge b-stop">parity disagrees</span>`}
+      </div>
+      ${msg && html`<div class=${"mt-3 text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
+    </div>`;
+};
+
 const BillingView = ({ token }) => {
   // 5 min, not 30 s. This is a 24-hour revenue aggregate over billing_events
   // (999 MB on prod) — it does not meaningfully change inside a 30-second
@@ -2698,11 +2813,15 @@ const BillingView = ({ token }) => {
   // whole day's GROUP BY 120 times an hour. The server also caches and
   // single-flights it now (analyticsCache.ts); this halves the work again.
   const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
+  if (loading && !data) return html`<div>
+    <${MeteringSourceSwitch} token=${token} />
+    <${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />
+  </div>`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
   return html`
     <div>
+      <${MeteringSourceSwitch} token=${token} />
       <div class="px-3 py-2 border-b border-zinc-800 text-[11px] text-zinc-500">last 24 h · all orgs</div>
       ${rows.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">no billing events recorded yet.</div>`

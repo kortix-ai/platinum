@@ -57,6 +57,7 @@ import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics } from './requestMeter';
+import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
@@ -2161,6 +2162,10 @@ app.get('/metrics', async (c) => {
   // statements against the accounting tables, and running them per scrape would
   // put the monitoring cost back on an interval nobody here chooses.
   const sentinel = sentinelReport();
+  // A SNAPSHOT of this process's shadow-export state. No queries on the scrape
+  // path: the backlog is sampled on its own interval by the sampler that every
+  // process runs, and reconciliation reports what its last sweep found.
+  const ux = usageExportDiagnostics();
   const rsum = sentinel.summary;
 
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
@@ -2413,6 +2418,119 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_request_meter_legacy_edge_responses_total Unmarked or invalid edge replies skipped during compatibility rollout.`,
     `# TYPE platinum_request_meter_legacy_edge_responses_total counter`,
     `platinum_request_meter_legacy_edge_responses_total ${proxyMeter.ambiguousLegacyEdgeResponses}`,
+    // ── shadow usage export ───────────────────────────────────────────────
+    // Every series here is a fleet total or a fixed-value label. Organization,
+    // user, sandbox, period and event id never appear: a per-tenant label set
+    // is unbounded cardinality and publishes the customer list into whatever
+    // scrapes this. The identifiers an operator needs to act on a mismatch are
+    // in the reconcile log line and behind the admin token, not in a gauge.
+    //
+    // ALERT ON, in rough order of how much they mean:
+    //   platinum_usage_export_sampler_age_s > 3x the sample interval, or -1,
+    //     ON A PROCESS WHERE platinum_usage_export_enabled{gate="capture"} IS 1.
+    //     The sampler only probes while capture is on, so -1 with capture off
+    //     is the correct idle state and not an alert. With capture on it means
+    //     the backlog ceiling is not being enforced in THIS process, and the
+    //     outbox can grow without bound in the table the settlement transaction
+    //     writes to.
+    //   platinum_usage_export_reconcile_age_s > 3x the sweep interval, or -1
+    //     with the flag on: nothing is proving the export is correct, and a
+    //     silent drop looks exactly like a healthy fleet.
+    //   platinum_usage_export_reconcile_periods{status="mismatch"} > 0:
+    //     the aggregator disagrees with committed native usage.
+    //   platinum_usage_export_oldest_pending_s climbing past the sweep's
+    //     settlement delay: delivery is falling behind, and periods will start
+    //     reporting `pending` rather than a verdict.
+    //   platinum_usage_export_rows{state="quarantined"} > 0: a human has to
+    //     resolve a payload the aggregator will never accept.
+    //   platinum_usage_export_drained == 0 for consecutive scrapes: ticks are
+    //     hitting their drain budget, i.e. the backlog is growing.
+    `# HELP platinum_usage_export_rows Shadow usage rows this process last measured, by state. pending is bounded by the probe's ceiling, so it is a floor once platinum_usage_export_probe_capped is 1.`,
+    `# TYPE platinum_usage_export_rows gauge`,
+    `platinum_usage_export_rows{state="pending"} ${ux.pending}`,
+    `platinum_usage_export_rows{state="quarantined"} ${ux.quarantined}`,
+    `# HELP platinum_usage_export_probe_capped 1 when the bounded backlog probe stopped at its limit, so the pending gauge is a floor rather than a count.`,
+    `# TYPE platinum_usage_export_probe_capped gauge`,
+    `platinum_usage_export_probe_capped ${ux.pendingCapped ? 1 : 0}`,
+    `# HELP platinum_usage_export_oldest_pending_s Age of the oldest undelivered shadow usage row.`,
+    `# TYPE platinum_usage_export_oldest_pending_s gauge`,
+    `platinum_usage_export_oldest_pending_s ${ux.oldestPendingSec}`,
+    `# HELP platinum_usage_export_ceiling Configured undelivered-row ceiling, and whether this process is currently shedding capture because of it.`,
+    `# TYPE platinum_usage_export_ceiling gauge`,
+    `platinum_usage_export_ceiling ${ux.ceiling}`,
+    `# HELP platinum_usage_export_shedding 1 when THIS process is skipping capture at the backlog ceiling and recording coverage gaps instead.`,
+    `# TYPE platinum_usage_export_shedding gauge`,
+    `platinum_usage_export_shedding ${ux.shedding ? 1 : 0}`,
+    `# HELP platinum_usage_export_sampler_age_s Seconds since THIS process sampled the backlog. -1 means it never has, which is the state in which the ceiling is not enforced here.`,
+    `# TYPE platinum_usage_export_sampler_age_s gauge`,
+    `platinum_usage_export_sampler_age_s ${ux.backlogSampleAgeSec}`,
+    `# HELP platinum_usage_export_sampler_ms Duration of the last bounded backlog probe.`,
+    `# TYPE platinum_usage_export_sampler_ms gauge`,
+    `platinum_usage_export_sampler_ms ${ux.backlogSampleMs}`,
+    `# HELP platinum_usage_export_running Whether the per-process sampler and the leader-only exporter are running in THIS process. exporter=0 is expected on a follower; sampler=0 anywhere is a defect.`,
+    `# TYPE platinum_usage_export_running gauge`,
+    `platinum_usage_export_running{part="sampler"} ${ux.samplerRunning ? 1 : 0}`,
+    `platinum_usage_export_running{part="exporter"} ${ux.exporterRunning ? 1 : 0}`,
+    `# HELP platinum_usage_export_enabled The three shadow gates, as this process reads them.`,
+    `# TYPE platinum_usage_export_enabled gauge`,
+    `platinum_usage_export_enabled{gate="capture"} ${ux.captureEnabled ? 1 : 0}`,
+    `platinum_usage_export_enabled{gate="delivery"} ${ux.deliveryEnabled ? 1 : 0}`,
+    `platinum_usage_export_enabled{gate="reconcile"} ${ux.reconcile.enabled ? 1 : 0}`,
+    `# HELP platinum_usage_export_delivery_total Shadow rows by delivery outcome since this process started.`,
+    `# TYPE platinum_usage_export_delivery_total counter`,
+    `platinum_usage_export_delivery_total{outcome="delivered"} ${ux.delivered}`,
+    `platinum_usage_export_delivery_total{outcome="quarantined"} ${ux.quarantinedTotal}`,
+    `# HELP platinum_usage_export_http_requests_total Requests issued to the aggregator, including the extra ones a batch split costs.`,
+    `# TYPE platinum_usage_export_http_requests_total counter`,
+    `platinum_usage_export_http_requests_total ${ux.httpRequests}`,
+    `# HELP platinum_usage_export_splits_total Batches bisected after a 413 or a definitive rejection. A climbing count means oversized or poison events are costing real aggregator traffic.`,
+    `# TYPE platinum_usage_export_splits_total counter`,
+    `platinum_usage_export_splits_total ${ux.splits}`,
+    `# HELP platinum_usage_export_drained 1 when the last tick stopped because the queue was empty, 0 when it stopped on its drain budget. Sustained 0 means delivery is not keeping up.`,
+    `# TYPE platinum_usage_export_drained gauge`,
+    `platinum_usage_export_drained ${ux.drained ? 1 : 0}`,
+    `# HELP platinum_usage_export_tick_errors_total Delivery ticks that threw.`,
+    `# TYPE platinum_usage_export_tick_errors_total counter`,
+    `platinum_usage_export_tick_errors_total ${ux.tickErrors}`,
+    `# HELP platinum_usage_export_reconcile_periods Result of the last reconciliation sweep, by verdict. gap = the period was never fully observed; pending = captured or delivered but not yet comparable.`,
+    `# TYPE platinum_usage_export_reconcile_periods gauge`,
+    `platinum_usage_export_reconcile_periods{status="match"} ${ux.reconcile.totals.match}`,
+    `platinum_usage_export_reconcile_periods{status="mismatch"} ${ux.reconcile.totals.mismatch}`,
+    `platinum_usage_export_reconcile_periods{status="gap"} ${ux.reconcile.totals.gap}`,
+    `platinum_usage_export_reconcile_periods{status="pending"} ${ux.reconcile.totals.pending}`,
+    `# HELP platinum_usage_export_reconcile_coverage Organizations compared over organizations with usage in the swept window, 0-1. Below 1 means a ceiling truncated the sweep and the verdicts above cover a subset.`,
+    `# TYPE platinum_usage_export_reconcile_coverage gauge`,
+    `platinum_usage_export_reconcile_coverage ${ux.reconcile.coverage}`,
+    `# HELP platinum_usage_export_reconcile_age_s Seconds since the last SUCCESSFUL reconciliation sweep. -1 means there has never been one — with the flag on, that is the alert.`,
+    `# TYPE platinum_usage_export_reconcile_age_s gauge`,
+    `platinum_usage_export_reconcile_age_s ${ux.reconcile.lastSuccessAgeSec}`,
+    `# HELP platinum_usage_export_reconcile_missing_events Delivered rows in mismatching periods the aggregator cannot account for. A COUNT: the ids are in the log line and the admin surface, never in a label.`,
+    `# TYPE platinum_usage_export_reconcile_missing_events gauge`,
+    `platinum_usage_export_reconcile_missing_events ${ux.reconcile.missingEvents}`,
+    `# HELP platinum_usage_export_reconcile_runs_total Reconciliation sweeps attempted and failed.`,
+    `# TYPE platinum_usage_export_reconcile_runs_total counter`,
+    `platinum_usage_export_reconcile_runs_total{outcome="attempted"} ${ux.reconcile.runs}`,
+    `platinum_usage_export_reconcile_runs_total{outcome="failed"} ${ux.reconcile.failures}`,
+    `# HELP platinum_usage_export_retention_total Delivered rows folded into the durable rollup and removed. Pending, delivering and quarantined rows are never pruned.`,
+    `# TYPE platinum_usage_export_retention_total counter`,
+    `platinum_usage_export_retention_total{outcome="pruned"} ${ux.pruned}`,
+    `platinum_usage_export_retention_total{outcome="errors"} ${ux.pruneErrors}`,
+    `platinum_usage_export_retention_total{outcome="budget_exhausted"} ${ux.pruneBudgetHits}`,
+    `# HELP platinum_usage_export_retention_lag_s Seconds of delivered history sitting BEHIND the retention cutoff that nothing has removed. 0 = retention is keeping up. Climbing = the outbox is growing faster than it is pruned, which is the failure that is otherwise silent until the table is the incident.`,
+    `# TYPE platinum_usage_export_retention_lag_s gauge`,
+    `platinum_usage_export_retention_lag_s ${ux.retentionLagSec}`,
+    `# HELP platinum_usage_export_oldest_delivered_age_s Age of the oldest delivered row in the outbox. Reported whether or not retention is enabled -- with retention off (the shipped default) this is the age of a table nothing prunes, and the only gauge that shows it growing without bound.`,
+    `# TYPE platinum_usage_export_oldest_delivered_age_s gauge`,
+    `platinum_usage_export_oldest_delivered_age_s ${ux.oldestDeliveredAgeSec}`,
+    `# HELP platinum_usage_export_retention_enabled 1 when a retention window is in force, 0 when every delivered row is kept for ever.`,
+    `# TYPE platinum_usage_export_retention_enabled gauge`,
+    `platinum_usage_export_retention_enabled ${ux.retentionEnabled ? 1 : 0}`,
+    `# HELP platinum_usage_export_retention_drained 1 when the last retention run finished its eligible history, 0 when it stopped on its budget with work remaining.`,
+    `# TYPE platinum_usage_export_retention_drained gauge`,
+    `platinum_usage_export_retention_drained ${ux.pruneDrained ? 1 : 0}`,
+    `# HELP platinum_usage_export_retention_probe_age_s Age of this process's retention lag probe. -1 = never taken, which means the two gauges above are not being refreshed.`,
+    `# TYPE platinum_usage_export_retention_probe_age_s gauge`,
+    `platinum_usage_export_retention_probe_age_s ${ux.retentionProbeAgeSec}`,
     `# HELP platinum_spend_gate_entries Cached spend-limit verdicts, how many are blocking, and how many are too old or from another period to serve.`,
     `# TYPE platinum_spend_gate_entries gauge`,
     `platinum_spend_gate_entries{scope="org",state="cached"} ${orgGate.entries}`,
@@ -2847,6 +2965,16 @@ initSnapshotSig();
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
 startRequestMeter();
+// THE SHADOW BACKLOG SAMPLER, DELIBERATELY OUTSIDE THE LEADER BLOCK.
+//
+// It feeds the ceiling that decides whether shadow capture adds a statement to
+// the native settlement transaction, and that decision is made from module
+// memory in whichever process is settling. Started under the leader it fed only
+// the leader: every follower, both halves of a blue-green swap, and any process
+// that has just lost the lease enforced no ceiling at all. This is the one part
+// of the integration that must run everywhere, and it issues one bounded index
+// probe per interval.
+startBacklogSampler(db);
 // Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
 // path aren't wired — flipping that flag today would silently allow unbounded
 // negative balances and 402 every new signup. See src/billingGuard.ts.
@@ -2863,6 +2991,11 @@ globalLeader.runAsLeader(() => {
   startStatusSampler();
   startWebhookRetryLoop();
   startCasChunkGc();
+  // Shadow usage delivery. Leader-gated because two exporters delivering the
+  // same rows is wasted work, not because correctness depends on it: claims
+  // are lease-based and acknowledgements are conditional, so the brief overlap
+  // a blue-green swap creates is already safe.
+  startUsageExport(db, `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`);
 });
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
@@ -3440,6 +3573,9 @@ async function gracefulShutdown(signal: string) {
   // Stop metering admission, join any running flush, and drain with a hard deadline.
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);
+  // Shadow delivery drains after native settlement, never before: an abandoned
+  // export lease is reclaimed by the next worker, but unsettled usage is money.
+  try { await drainUsageExport(5_000); } catch {}
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}

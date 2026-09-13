@@ -9,6 +9,7 @@ import { billingSinks, cfgNumber, cfgBool, cfgJson, configLoaded, K } from './co
 import { useCredits } from './credits';
 import { probeLedgerGuards } from './billingLedgerGuards';
 import { RequestBuffer, type RequestBatch, type RequestReservation } from './requestBuffer';
+import { captureMode, recordUsageOutbox } from './openmeter/capture';
 export type { RequestBatch, RequestReservation } from './requestBuffer';
 
 export const requestSettlementDb = new RequestSettlementDatabase(url);
@@ -80,6 +81,11 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
   if (!Number.isSafeInteger(b.from) || !Number.isSafeInteger(b.quantity) || b.from < 0 || b.quantity <= b.from ||
       !Number.isSafeInteger(b.unit) || b.unit < 0 || !Number.isSafeInteger((b.quantity - b.from) * b.unit) ||
       new Date(b.ts).toISOString() !== b.ts || !b.ts.endsWith(':00:00.000Z')) throw new Error('invalid request batch');
+  // Decided before the transaction opens and frozen for its lifetime, so a
+  // mid-flight flag flip cannot make one attempt of a retried settlement
+  // disagree with the next. Shadow only: it can add one statement, never
+  // change a price, a debit, or an outcome.
+  const shadow = captureMode();
   return requestSettlementDb.transaction(async tx => {
     await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
     await tx.execute(sql`SET LOCAL lock_timeout = '500ms'`);
@@ -172,6 +178,12 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
     }
     await tx.execute(sql`UPDATE billing_request_watermarks SET quantity = ${b.quantity}
       WHERE id = ${b.id}`);
+    // Last, after the claim has advanced. Everything above is what makes an
+    // unknown COMMIT outcome safe to retry, and an extra statement in the
+    // middle would widen the window that protects.
+    await recordUsageOutbox(tx, shadow, { orgId: b.org_id, sandboxId: b.sandbox_id,
+      userId: b.user_id, usageTs: b.ts, quantity: delta, settlementRef: b.id,
+      settlementFrom: b.from, settlementTo: b.quantity });
     return delta;
   });
 }
