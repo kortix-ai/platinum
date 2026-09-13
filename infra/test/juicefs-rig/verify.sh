@@ -164,6 +164,74 @@ unlocked_same_file() {
 }
 step unlocked_same_file_observed unlocked_same_file
 
+# O_APPEND from two clients.
+#
+# This is the semantic a shared filesystem is most often assumed to have and the
+# one this stack does not provide. An `open(O_APPEND)` write does not ask the
+# filesystem to append: the kernel derives the offset from the inode's cached
+# length and sends an ordinary offset write. One client's writes are therefore
+# serialised (one inode, one inode_lock) and two clients' are not — they compute
+# the same offset and land on each other, which is silent: every write returns
+# success.
+#
+# The rig's clients mount with --attr-cache 0 --entry-cache 0 --dir-entry-cache 0,
+# which is TIGHTER than the deployed host mount (1/1/1 in
+# infra/scripts/juicefs-mount.sh). Whatever loss is recorded here is therefore a
+# LOWER bound on the deployed loss, never a measurement of it.
+readonly APPEND_LINES=200
+append_writer() {
+  # One line per iteration, tagged by client, flushed by the shell's own write.
+  local service=$1 tag=$2 guard=$3 target=$4
+  local body="i=1; while [ \$i -le $APPEND_LINES ]; do printf '%s-%s\\n' $tag \$i >> '$target'; i=\$((i + 1)); done"
+  if [ "$guard" = locked ]; then
+    body="i=1; while [ \$i -le $APPEND_LINES ]; do flock '$target.lock' sh -ec \"printf '%s-%s\\n' $tag \$i >> '$target'\"; i=\$((i + 1)); done"
+  fi
+  client "$service" "$body"
+}
+# Count lines that are exactly one whole record. Anything else is a tear: a line
+# carrying two writers' bytes, or a fragment of one.
+append_intact() { client client-a "grep -cxE '(a|b)-[0-9]+' '$1' || true"; }
+append_total() { client client-a "wc -l < '$1' | tr -d ' '"; }
+
+guarded_append() {
+  local target="$ROOT/shared/append-locked"
+  client client-a ": > '$target'; : > '$target.lock'"
+  append_writer client-a a locked "$target" &
+  local a=$!
+  append_writer client-b b locked "$target" &
+  local b=$!
+  wait "$a" "$b"
+  local total intact
+  total=$(append_total "$target"); intact=$(append_intact "$target")
+  printf '     guarded append: %s/%s lines, %s intact\n' "$total" "$((APPEND_LINES * 2))" "$intact"
+  # flock IS correct across JuiceFS clients (see flock_counter above), so an
+  # application that serialises its own appends loses nothing. This is the only
+  # multi-writer append pattern this filesystem supports, and it is asserted.
+  [[ "$total" == "$((APPEND_LINES * 2))" && "$intact" == "$((APPEND_LINES * 2))" ]]
+}
+step guarded_cross_client_append guarded_append
+
+unguarded_append() {
+  local target="$ROOT/shared/append-unlocked"
+  client client-a ": > '$target'"
+  append_writer client-a a plain "$target" &
+  local a=$!
+  append_writer client-b b plain "$target" &
+  local b=$!
+  wait "$a" "$b"
+  local total intact
+  total=$(append_total "$target"); intact=$(append_intact "$target")
+  printf '     unguarded append: %s/%s lines, %s intact, %s torn\n' \
+    "$total" "$((APPEND_LINES * 2))" "$intact" "$((total - intact))"
+  record unguarded_append_intact "$intact" "$((APPEND_LINES * 2))" observed
+  # Deliberately not asserted in either direction. Asserting completeness would
+  # claim a guarantee that does not exist; asserting loss would make a passing
+  # run depend on losing a race. The counts are the evidence — a run that
+  # reports 400/400 here is a result to investigate, not a result to celebrate.
+  [[ "$total" -ge 0 ]]
+}
+step unguarded_cross_client_append_observed unguarded_append
+
 ro_denial() {
   if client client-ro "printf denied > '$ROOT/ro-denied'" >/dev/null 2>&1; then
     echo 'read-only client unexpectedly wrote' >&2
