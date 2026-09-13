@@ -186,3 +186,123 @@ test('drain refuses new reservations and returns bounded diagnostics for an outs
   entered();
   await running;
 });
+
+// ── The hour boundary, and the hour that follows it ─────────────────────────
+//
+// `policy.ts` is the start of the request's UTC hour (requestMeter.ts:31), so it
+// is part of the stream key: at 13:00:00.000Z every live key is replaced by a
+// brand-new one while the previous hour's streams still occupy the map. Both
+// tests below fill the buffer with streams that are FULLY SETTLED and hold
+// nothing at all — no reservation, no active capture, no pending batch — and
+// then ask for one more. Refusing there does not shed load; reserve() throws,
+// and sandboxProxy.ts:766 turns that into a 503, so the request is neither
+// billed nor served.
+function fillSettled(buffer: RequestBuffer, count: number, ts: string, orgs = 1) {
+  for (let i = 0; i < count; i++) {
+    buffer.reserve(policy({ ts, sandbox_id: `sbx_${i}`, org_id: `org_${i % orgs}` })).served();
+  }
+}
+
+test('crossing the UTC hour boundary at the stream cap keeps metering instead of refusing until the next timed sweep', async () => {
+  // 12:59:59 — a full buffer, every stream settled and idle.
+  let now = Date.UTC(2026, 8, 12, 12, 59, 59, 0);
+  const buffer = new RequestBuffer(async b => b.quantity - b.from, () => now,
+    { streams: 200, perOrg: 200, page: 1_000, flushMs: 5_000, maxQuantity: 1_000_000_000 });
+  fillSettled(buffer, 200, '2026-09-12T12:00:00.000Z');
+  await buffer.flush();
+  expect(buffer.diagnostics()).toMatchObject({ streams: 200, idle: 200, active: 0, pending: 0, rejected: 0 });
+
+  // 13:00:00.001 — one millisecond into the new hour. Every arriving request now
+  // needs a stream the map has no room for, and the sweep that would make room
+  // is rate-limited to once per 60s, so it is not due for another 59 seconds.
+  now = Date.UTC(2026, 8, 12, 13, 0, 0, 1);
+  expect(() => buffer.reserve(policy({ ts: '2026-09-12T13:00:00.000Z', sandbox_id: 'sbx_0' })).served()).not.toThrow();
+
+  // And it is not a one-slot reprieve: the whole new hour is admitted.
+  for (let i = 1; i < 200; i++) {
+    now += 5;
+    buffer.reserve(policy({ ts: '2026-09-12T13:00:00.000Z', sandbox_id: `sbx_${i}` })).served();
+  }
+  const d = buffer.diagnostics();
+  expect(d.rejected).toBe(0);
+  expect(d.active).toBe(200);
+  expect(d.streams).toBeLessThanOrEqual(200);
+  // Nothing captured before the boundary was dropped on the floor.
+  expect((await buffer.flush()).reduce((n, s) => n + s.quantity, 0)).toBe(200);
+});
+
+test('a buffer filled inside one hour reclaims idle streams instead of wedging until that hour ends', async () => {
+  // The boundary is not the only way in. sweep() reclaims on `ts + 1h <= now`,
+  // which is false for every stream of the CURRENT hour, so before this change a
+  // buffer that filled at 13:05 stayed full until 14:00 no matter how long its
+  // streams had been idle, refusing every new policy key for 55 minutes.
+  let now = Date.UTC(2026, 8, 12, 13, 5, 0, 0);
+  const buffer = new RequestBuffer(async b => b.quantity - b.from, () => now,
+    { streams: 200, perOrg: 200, page: 1_000, flushMs: 5_000, maxQuantity: 1_000_000_000 });
+  fillSettled(buffer, 200, '2026-09-12T13:00:00.000Z');
+  await buffer.flush();
+
+  // Half an hour later, still inside the same hour: every stream is idle and
+  // fully settled, and a timed sweep has had 30 opportunities to run.
+  now += 30 * 60_000;
+  expect(buffer.diagnostics()).toMatchObject({ streams: 200, idle: 200, active: 0 });
+  expect(() => buffer.reserve(policy({ ts: '2026-09-12T13:00:00.000Z', sandbox_id: 'sbx_new' })).served()).not.toThrow();
+  expect(buffer.diagnostics().rejected).toBe(0);
+  expect(buffer.diagnostics().reclaimed).toBeGreaterThan(0);
+});
+
+test('a per-organization cap reached inside one hour reclaims too, and settled usage survives the reclaim', async () => {
+  let now = Date.UTC(2026, 8, 12, 13, 5, 0, 0);
+  const settled: number[] = [];
+  const buffer = new RequestBuffer(async b => { settled.push(b.quantity - b.from); return b.quantity - b.from; }, () => now,
+    { streams: 10_000, perOrg: 50, page: 1_000, flushMs: 5_000, maxQuantity: 1_000_000_000 });
+  fillSettled(buffer, 50, '2026-09-12T13:00:00.000Z');
+  await buffer.flush();
+  expect(settled.reduce((a, b) => a + b, 0)).toBe(50);
+
+  now += 10 * 60_000;
+  buffer.reserve(policy({ ts: '2026-09-12T13:00:00.000Z', sandbox_id: 'sbx_new' })).served();
+  await buffer.flush();
+  expect(buffer.diagnostics().rejected).toBe(0);
+  expect(settled.reduce((a, b) => a + b, 0)).toBe(51);
+});
+
+test('reclaim never drops a stream holding unsettled work, so a genuinely saturated buffer still refuses', async () => {
+  let now = Date.UTC(2026, 8, 12, 13, 5, 0, 0);
+  let release!: (n: number) => void;
+  const buffer = new RequestBuffer(async () => await new Promise<number>(r => { release = r; }), () => now,
+    { streams: 3, perOrg: 3, page: 1, flushMs: 5_000, maxQuantity: 1_000_000_000 });
+  // One stream mid-settlement (batch), one holding an unflushed capture (active),
+  // one holding an open reservation. None of the three may be reclaimed.
+  buffer.reserve(policy({ sandbox_id: 'sbx_batch' })).served();
+  void buffer.flush();
+  await Promise.resolve();
+  buffer.reserve(policy({ sandbox_id: 'sbx_active' })).served();
+  const open = buffer.reserve(policy({ sandbox_id: 'sbx_reserved' }));
+  expect(buffer.diagnostics()).toMatchObject({ streams: 3, idle: 0, batches: 1, active: 1, reserved: 1 });
+
+  now += 10 * 60_000;
+  expect(() => buffer.reserve(policy({ sandbox_id: 'sbx_new' }))).toThrow('backlog capacity');
+  expect(buffer.diagnostics().reclaimed).toBe(0);
+
+  // The batch settles and that stream goes idle. The refusal above left a
+  // one-second cooldown on the scan, which is the whole of the new bound: a
+  // buffer that is full of unsettled work refuses for as long as it stays that
+  // way, plus at most a second after it stops.
+  release(1);
+  await new Promise(r => setImmediate(r));
+  expect(buffer.diagnostics().idle).toBe(1);
+  expect(() => buffer.reserve(policy({ sandbox_id: 'sbx_new' }))).toThrow('backlog capacity');
+  now += 1_000;
+  expect(() => buffer.reserve(policy({ sandbox_id: 'sbx_new' })).served()).not.toThrow();
+  open.release();
+});
+
+test('a fruitless reclaim scan is not repeated on every refused admission', async () => {
+  let now = Date.UTC(2026, 8, 12, 13, 5, 0, 0);
+  const buffer = new RequestBuffer(async b => b.quantity - b.from, () => now,
+    { streams: 1, perOrg: 1, page: 1, flushMs: 5_000, maxQuantity: 1_000_000_000 });
+  buffer.reserve(policy({ sandbox_id: 'sbx_busy' })).served();
+  for (let i = 0; i < 5; i++) expect(() => buffer.reserve(policy({ sandbox_id: `sbx_${i}` }))).toThrow('backlog capacity');
+  expect(buffer.diagnostics()).toMatchObject({ rejected: 5, reclaimed: 0, idle: 0 });
+});
