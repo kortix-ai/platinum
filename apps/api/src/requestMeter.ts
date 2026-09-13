@@ -8,6 +8,7 @@ import { billingEvents } from './db/schema';
 import { billingSinks, cfgNumber, cfgBool, cfgJson, configLoaded, K } from './config';
 import { useCredits } from './credits';
 import { probeLedgerGuards } from './billingLedgerGuards';
+import { captureMessage } from './observability';
 import { RequestBuffer, type RequestBatch, type RequestReservation } from './requestBuffer';
 import { captureMode, recordUsageOutbox } from './openmeter/capture';
 export type { RequestBatch, RequestReservation } from './requestBuffer';
@@ -40,12 +41,69 @@ export function bumpRequests(sandboxId: string, orgId: string, userId: string | 
 }
 export const pendingRequests = () => buffer.counts();
 export const requestMeterDiagnostics = () => buffer.diagnostics();
+/** The cap the stream gauge is read against; without it a dashboard cannot tell
+ *  a busy buffer from a full one. */
+export const requestMeterStreamCapacity = buffer.limits.streams;
 // Disabled stops admission; previously captured work settles under its frozen policy.
 export const flushRequestUsage = (_now?: Date) => buffer.flush();
+
+// ── Saturation watch ────────────────────────────────────────────────────────
+// A full buffer is not a quiet degradation. reserve() throws, and both proxy
+// paths turn that into a refusal: sandboxProxy.ts:766 answers 503 and
+// sandboxProxy.ts:560 closes the WebSocket with 1013. So a wedged meter bills
+// nothing AND serves nothing, and the only signal it ever emitted was a
+// console.warn on the 1st and every 1000th rejection.
+//
+// It is watched here rather than in scripts/alert-cron.ts because the counter
+// lives in this process's memory. Nothing in Postgres moves when admissions are
+// refused, so a cron that reads the database cannot see this outage at all.
+// Both blue-green colours run their own buffer and page for their own.
+export const SATURATION_ALERT_AFTER_MS = 60_000;
+export const SATURATION_REPEAT_MS = 600_000;
+export const SATURATION_CLEAR_MS = 30_000;
+type SaturationVerdict = 'ok' | 'refusing' | 'alert' | 'recovered';
+let seenRejected = 0, refusingSince = 0, alertedAt = 0, quietSince = 0;
+/** One pass of the watch. `now` and `d` are seams so a test can drive the
+ *  episode on its own clock without a full buffer behind it. */
+export function checkRequestMeterSaturation(now = Date.now(),
+  d = buffer.diagnostics()): SaturationVerdict {
+  const refused = d.rejected - seenRejected;
+  seenRejected = d.rejected;
+  if (refused > 0) {
+    quietSince = 0;
+    refusingSince ||= now;
+    if (now - refusingSince < SATURATION_ALERT_AFTER_MS || now - alertedAt < SATURATION_REPEAT_MS) return 'refusing';
+    alertedAt = now;
+    captureMessage('request meter is refusing admissions: sandbox requests are being turned away and not billed',
+      'error', { alertKey: 'request_meter.saturated', refusingForMs: now - refusingSince,
+        refusedTotal: d.rejected, refusedSinceLastCheck: refused, streams: d.streams,
+        idleStreams: d.idle, active: d.active, pending: d.pending, reclaimed: d.reclaimed });
+    return 'alert';
+  }
+  if (!refusingSince) return 'ok';
+  // One quiet tick is not recovery — the sweep frees the map once a minute, so a
+  // wedged buffer admits a burst and jams again. Hold the episode open until
+  // admissions have been clean for a window wider than that sawtooth.
+  quietSince ||= now;
+  if (now - quietSince < SATURATION_CLEAR_MS) return 'refusing';
+  const paged = alertedAt > 0;
+  refusingSince = 0; alertedAt = 0; quietSince = 0;
+  if (paged) captureMessage('request meter admissions recovered', 'warning',
+    { alertKey: 'request_meter.saturated', refusedTotal: d.rejected, streams: d.streams, reclaimed: d.reclaimed });
+  return 'recovered';
+}
+/** Test seam: the watch keeps per-process episode state. */
+export function resetRequestMeterSaturationWatch() {
+  seenRejected = buffer.diagnostics().rejected; refusingSince = 0; alertedAt = 0; quietSince = 0;
+}
+
 let retryTimer: ReturnType<typeof setInterval> | undefined;
 export function startRequestMeter() {
   if (retryTimer) return;
-  retryTimer = setInterval(() => { void buffer.flush(false).catch(() => {}); }, 1000);
+  retryTimer = setInterval(() => {
+    checkRequestMeterSaturation();
+    void buffer.flush(false).catch(() => {});
+  }, 1000);
   retryTimer.unref();
 }
 export const drainRequestUsage = async (timeoutMs = 5_000) => {

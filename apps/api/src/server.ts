@@ -56,7 +56,7 @@ import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
-import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics } from './requestMeter';
+import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
@@ -2408,6 +2408,14 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_request_meter_streams gauge`,
     `platinum_request_meter_streams{state="total"} ${meter.streams}`,
     `platinum_request_meter_streams{state="failing"} ${meter.failingStreams}`,
+    // Saturation is only legitimate while idle == 0. Refusing admissions with
+    // total at its cap AND idle above zero means reclamation has stopped, which
+    // is an outage (503s on the sandbox proxy) rather than backpressure.
+    `platinum_request_meter_streams{state="idle"} ${meter.idle}`,
+    `platinum_request_meter_streams{state="capacity"} ${requestMeterStreamCapacity}`,
+    `# HELP platinum_request_meter_reclaimed_total Idle, fully settled streams dropped to admit new ones. A rising rate at the cap is reclamation working; a flat one at the cap is not.`,
+    `# TYPE platinum_request_meter_reclaimed_total counter`,
+    `platinum_request_meter_reclaimed_total ${meter.reclaimed}`,
     `# HELP platinum_request_meter_oldest_ms Age of the oldest unsettled capture in memory.`,
     `# TYPE platinum_request_meter_oldest_ms gauge`,
     `platinum_request_meter_oldest_ms ${meter.oldestMs}`,

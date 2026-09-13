@@ -181,3 +181,50 @@ dbTest('an already-settled accumulator-only receipt replays harmlessly after exp
   const [receipt] = await pg!`SELECT quantity FROM billing_request_watermarks WHERE id = ${b.id}`;
   expect(Number(receipt.quantity)).toBe(2);
 });
+
+dbTest('a stream reclaimed under admission pressure charges every request exactly once, under a second receipt', async () => {
+  // Reclamation drops a stream that holds nothing and lets the same policy open
+  // a fresh receipt later. That is only safe if the money agrees: each request
+  // billed once, no receipt rewritten, and two distinct ledger idempotency keys
+  // so a redelivery of either cannot apply twice.
+  let now = Date.parse('2026-09-08T12:00:00.000Z');
+  const sandboxId = next('sbx_reclaim');
+  const p: RequestPolicy = { sandbox_id: sandboxId, org_id: org, user_id: 'user_reclaim',
+    ts: '2026-09-08T12:00:00.000Z', unit: 11, rows_enabled: true, accumulators: true, enforced: true };
+  // A one-stream buffer, so the second policy key can only be admitted by
+  // reclaiming the first — inside the same hour the stamp belongs to.
+  const queue = new RequestBuffer(settleRequestBucket, () => now,
+    { streams: 1, perOrg: 1, page: 256, flushMs: 5_000, maxQuantity: 1_000_000_000 });
+  queue.reserve(p).served(); queue.reserve(p).served();
+  await queue.flush();
+  const [first] = await pg!`SELECT id, quantity FROM billing_request_watermarks
+    WHERE org_id = ${org} AND sandbox_id = ${sandboxId}`;
+
+  // Another sandbox needs the only slot; the settled stream is reclaimed.
+  now += 60_000;
+  const other = next('sbx_other');
+  queue.reserve({ ...p, sandbox_id: other }).served();
+  await queue.flush();
+  expect(queue.diagnostics().reclaimed).toBeGreaterThan(0);
+
+  // The original sandbox comes back inside the same hour and settles again.
+  now += 60_000;
+  queue.reserve(p).served(); queue.reserve(p).served(); queue.reserve(p).served();
+  await queue.flush();
+
+  const receipts = await pg!`SELECT id, quantity FROM billing_request_watermarks
+    WHERE org_id = ${org} AND sandbox_id = ${sandboxId} ORDER BY quantity`;
+  const keys = await pg!`SELECT idempotency_key, amount_micros FROM credit_ledger
+    WHERE org_id = ${org} AND metadata->>'sandboxId' = ${sandboxId} ORDER BY created_at`;
+  const [rolled] = await pg!`SELECT COALESCE(sum(quantity), 0)::bigint AS quantity
+    FROM billing_events WHERE org_id = ${org} AND sandbox_id = ${sandboxId}`;
+
+  // Two receipts, not one rewritten: the first is final at the quantity it had.
+  expect(receipts.map(r => Number(r.quantity))).toEqual([2, 3]);
+  expect(receipts.map(r => r.id)).toContain(first.id);
+  expect(Number(first.quantity)).toBe(2);
+  expect(new Set(keys.map(k => k.idempotency_key)).size).toBe(keys.length);
+  // Five requests captured, five billed, once each.
+  expect(Number(rolled.quantity)).toBe(5);
+  expect(keys.reduce((n, k) => n + Math.abs(Number(k.amount_micros)), 0)).toBe(5 * 11);
+});
