@@ -11,9 +11,12 @@ import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
-import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
+import { preAuthGate, rateLimitCounters } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
-import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
+import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
+import { spawnAdmissionCounters } from './spawnAdmission';
+import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
+import { orgMutationCheck, orgMutationCounters } from './orgMutationLimit';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -63,7 +66,7 @@ import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageWindow, compactReadFrom } from './usageSource';
-import { isOverLimit, spendGateDiagnostics } from './spendLimits';
+import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
@@ -77,7 +80,7 @@ import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 // startCellPairingWatch is not imported: it watches for cells with no peer,
 // and this release ships no cell runtime to be unpaired.
@@ -87,7 +90,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
-import { isReadOnlyDbError } from './dbErrors';
+import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import { sharedVolumeS3Cfg } from './sharedVolumeStorage';
@@ -273,8 +276,15 @@ app.use('*', async (c: any, next: any) => {
   // Heartbeats keep their exemption here too: shedding them would make the
   // fleet read as dead and turn a slow database into `no capacity` on top of
   // it — the 2026-07-27 failure, arriving by a different road.
+  //
+  // Braked for the same reason as the auth-lane shed in app.onError below: this
+  // is the other instant refusal, and an instant refusal sets its own arrival
+  // rate. The brake runs BEFORE the counter is incremented, so a braked request
+  // still occupies no admission slot — it is already refused; the brake only
+  // decides how quickly the caller is told.
   if (inFlight >= MAX_INFLIGHT && !drainExempt) {
-    c.header('Retry-After', '2');
+    await brakeShed();
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'server overloaded, retry shortly', code: 'overloaded' }, 503);
   }
   inFlight++;
@@ -305,7 +315,9 @@ app.notFound((c: any) => {
   return c.json({ error: 'no such route', code: 'not_found' }, 404);
 });
 
-app.onError((err: any, c: any) => {
+// ASYNC. The overload branch below awaits the shed brake; Hono resolves a
+// promise returned from onError exactly as it does from a handler.
+app.onError(async (err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
     // All 400-class responses now share the same shape: {error, code, ...}.
@@ -326,9 +338,43 @@ app.onError((err: any, c: any) => {
   // Auth concurrency shed. MUST be checked before the auth branch below: an
   // overloaded CP is not an unauthorized caller, and answering 401 would log
   // users out and make host agents discard credentials during a load spike.
+  //
+  // BRAKED. This refusal used to be answered in about a millisecond, and a
+  // client refused in a millisecond retries in a millisecond — so the refusal
+  // rate was set by how fast this process could refuse, which is very fast.
+  // Driven at concurrency 64 the generator reached 10,331 rps against 23,452
+  // shed 503s while the cgroup went 0.23 -> 5.45 GB in four seconds and was
+  // OOM-killed. Concurrency 48 — a total wedge, zero successes — did not OOM,
+  // because nothing was churning. The faster it shed, the faster it died.
+  // sheddingBrake.ts holds the refusal for a jittered interval (bounded, so the
+  // brake cannot become the memory problem itself) and hands back a Retry-After
+  // spread over a window rather than a constant every client honours in the
+  // same millisecond. The semaphore slot is already released here; nothing is
+  // held while the brake runs.
   if (err instanceof AuthOverloadedError || err?.name === 'AuthOverloadedError') {
-    c.header('Retry-After', '1');
+    await brakeShed();
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'overloaded, retry', code: 'overloaded' }, 503);
+  }
+  // THE CREDENTIAL COULD NOT BE CHECKED, which is not the same statement as
+  // "the credential is bad" — and answering 401 for it logs dashboard users out
+  // and makes host agents discard credentials, exactly as the overload branch
+  // above says. Same placement and same reason: BEFORE the auth branch.
+  //
+  // The session resolver raises this; the API-key path has no catch at all, so
+  // its infrastructure errors arrive as raw database errors and are handled by
+  // the classes below. Both end at 503 with a Retry-After, never at 401.
+  if (err instanceof AuthUnavailableError || err?.name === 'AuthUnavailableError') {
+    const cause = (err as AuthUnavailableError).cause as any;
+    console.warn(`[server] ${c.req.method} ${path} auth could not reach the database ` +
+      `(${cause?.code ?? String(cause?.message ?? cause).slice(0, 64)}) → 503, not 401`);
+    try { captureException(cause ?? err, { method: c.req.method, path, authUnavailable: true }); }
+    catch { /* enrichment must never mask the original error */ }
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
+    return c.json({
+      error: 'could not verify your credentials right now — the database is unavailable, retry',
+      code: 'auth_unavailable',
+    }, 503);
   }
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
@@ -381,6 +427,22 @@ app.onError((err: any, c: any) => {
       captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
     } catch { /* enrichment must never mask the original error */ }
     return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
+  }
+  // The rest of the "the database could not serve this" classes: connection
+  // exception (08), insufficient resources (53), operator intervention (57 —
+  // including a statement_timeout cancel), system error (58). None of them can
+  // be produced by a wrong credential, and before this they fell through to the
+  // unhandled-500 bucket, where an API-key request arriving during a pool
+  // stumble was indistinguishable from a bug in a handler. Reported, not
+  // swallowed — the grouping key in dbErrors.ts keeps one episode to one alert.
+  if (isDatabaseUnavailableError(err)) {
+    console.warn(`[server] ${c.req.method} ${path} database unavailable (SQLSTATE ${err?.code}) → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbUnavailable: err?.code });
+    } catch { /* enrichment must never mask the original error */ }
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
+    return c.json({ error: 'database unavailable, retry', code: 'unavailable' }, 503);
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
@@ -1607,13 +1669,22 @@ app.use('/v1/*', async (c: any, next: any) => {
   // AUTHENTICATED flood (a leaked key, a runaway agent loop) — the org id is not
   // rotatable the way a forwarded IP is. Admins exempt, matching the spawn
   // bucket's precedent. DELETE is included: it mutates and it costs host work.
+  //
+  // BRAKED, and this is the lane that made the brake worth generalising. With
+  // the 503 shed braked and the create pool unwedged, this limiter still
+  // produced 99.2% of all refusals under the paired overload — 148,245 of them
+  // in 60 s, at up to 2,636 rps, p50 3 ms, every one carrying a constant
+  // `Retry-After: 1` that every well-behaved client honours in the same
+  // millisecond. Nothing is held while the brake runs: the decision is a token
+  // bucket in memory, and no pool connection, transaction or middleware slot
+  // has been taken yet. See orgMutationLimit.ts and sheddingBrake.ts.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
-    const rate = parseInt(process.env.PT_ORG_MUT_RATE ?? '20');
-    const burst = parseInt(process.env.PT_ORG_MUT_BURST ?? '60');
-    if (rate > 0 && !rateAllow(`orgmut:${auth.orgId}`, rate, burst)) {
-      c.header('Retry-After', '1');
+    const d = orgMutationCheck(auth.orgId);
+    if (!d.ok) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
       return c.json({
-        error: `too many write requests for this org (${rate}/s sustained) — retry shortly`,
+        error: `too many write requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
       }, 429);
     }
@@ -2553,6 +2624,29 @@ app.get('/metrics', async (c) => {
     `platinum_spend_gate_failopen_total{scope="org",reason="period"} ${orgGate.staleOpenedByPeriod}`,
     `platinum_spend_gate_failopen_total{scope="user",reason="age"} ${userGate.staleOpenedByAge}`,
     `platinum_spend_gate_failopen_total{scope="user",reason="period"} ${userGate.staleOpenedByPeriod}`,
+    // WHY the gate is about to go stale, not just that it has. Each organization
+    // in the sweep costs one month-to-date aggregate over its own
+    // billing_events rows, so the sweep gets slower every day of the month and
+    // resets on the 1st — measured ~0.59 µs/row (1k rows 0.9 ms, 611k rows
+    // 359 ms). Watch the total against platinum_spend_sweep_budget_ms: when it
+    // crosses, verdicts start ageing out and the gate fails OPEN, which is
+    // enforcement silently stopping. The structural fix is fewer rows (the
+    // compact usage segments behind billing.compact_read_from), not a faster
+    // query — the rows genuinely have to be summed.
+    `# HELP platinum_spend_sweep_ms Wall time of the last spend-limit sweep. Grows with month-to-date rows.`,
+    `# TYPE platinum_spend_sweep_ms gauge`,
+    `platinum_spend_sweep_ms ${spendSweepStats()?.totalMs ?? -1}`,
+    `# HELP platinum_spend_sweep_orgs Organizations evaluated in the last sweep.`,
+    `# TYPE platinum_spend_sweep_orgs gauge`,
+    `platinum_spend_sweep_orgs ${spendSweepStats()?.orgs ?? -1}`,
+    `# HELP platinum_spend_sweep_org_ms Per-organization cost in the last sweep, by quantile.`,
+    `# TYPE platinum_spend_sweep_org_ms gauge`,
+    `platinum_spend_sweep_org_ms{q="median"} ${spendSweepStats()?.medianMs ?? -1}`,
+    `platinum_spend_sweep_org_ms{q="p95"} ${spendSweepStats()?.p95Ms ?? -1}`,
+    `platinum_spend_sweep_org_ms{q="max"} ${spendSweepStats()?.slowestOrgMs ?? -1}`,
+    `# HELP platinum_spend_sweep_budget_ms Sweep duration at which cp.spendlimits.sweep_slow is raised, derived from the gate's max verdict age.`,
+    `# TYPE platinum_spend_sweep_budget_ms gauge`,
+    `platinum_spend_sweep_budget_ms ${SPEND_SWEEP_BUDGET_MS}`,
     `# HELP platinum_billing_ledger_guard 1 when every uniqueness key the money path claims through is enforcing. 0 means grants and debits are NOT idempotent. -1 means the guard has not been probed yet.`,
     `# TYPE platinum_billing_ledger_guard gauge`,
     `platinum_billing_ledger_guard ${guard === null ? -1 : guard.ok ? 1 : 0}`,
@@ -2701,6 +2795,103 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_ratelimit_denied_total counter`,
     ...Object.entries(rateLimitCounters()).map(([reason, n]) => `platinum_ratelimit_denied_total{reason="${reason}"} ${n}`),
     ...Object.entries(authSemaphoreCounters()).map(([lane, n]) => `platinum_ratelimit_denied_total{reason="authsem_${lane}"} ${n}`),
+    `platinum_ratelimit_denied_total{reason="spawn_tx_cap"} ${spawnAdmissionCounters().shed}`,
+    // Spawn-transaction admission. `cap` is derived from the REAL pool size, so
+    // it is the number to read when asking whether this control plane is
+    // refusing creates because of its own pool rather than because of capacity.
+    // A peak parked at the cap with a rising shed count is the signal to raise
+    // PT_DB_POOL_MAX (and re-check the server's connection budget), not to raise
+    // PT_SPAWN_TX_MAX — the cap exists to stay below the pool.
+    `# HELP platinum_spawn_tx_concurrency Sandbox-spawn transactions holding a pooled connection right now.`,
+    `# TYPE platinum_spawn_tx_concurrency gauge`,
+    `platinum_spawn_tx_concurrency ${spawnAdmissionCounters().inFlight}`,
+    `# HELP platinum_spawn_tx_cap Maximum concurrent spawn transactions, derived as (request pool - reserve).`,
+    `# TYPE platinum_spawn_tx_cap gauge`,
+    `platinum_spawn_tx_cap ${spawnAdmissionCounters().cap}`,
+    `# HELP platinum_spawn_tx_waiting Spawn requests waiting for an admission slot.`,
+    `# TYPE platinum_spawn_tx_waiting gauge`,
+    `platinum_spawn_tx_waiting ${spawnAdmissionCounters().waiting}`,
+    // The refusal brake. `unbraked` climbing means the delayed set hit its bound
+    // and refusals are being answered at full speed again — the condition under
+    // which the shed was measured to amplify into an OOM.
+    //
+    // The totals cover EVERY braked refusal, not only the 503 shed: the brake
+    // took a lane when the per-org mutation 429 was measured producing 99.2% of
+    // refusals with the shed already braked. Read the {lane=...} series to tell
+    // an overloaded process (lane="shed") from a limiter refusing one tenant
+    // (lane="ratelimit") — an alert on the totals alone cannot.
+    `# HELP platinum_shed_braked_total Refusals held on the brake before being answered (all lanes).`,
+    `# TYPE platinum_shed_braked_total counter`,
+    `platinum_shed_braked_total ${shedBrakeCounters().braked}`,
+    `# HELP platinum_shed_unbraked_total Refusals answered immediately because the brake was full or disabled (all lanes).`,
+    `# TYPE platinum_shed_unbraked_total counter`,
+    `platinum_shed_unbraked_total ${shedBrakeCounters().unbraked}`,
+    `# HELP platinum_refusal_braked_total Refusals held on the brake, by lane.`,
+    `# TYPE platinum_refusal_braked_total counter`,
+    ...Object.entries(shedBrakeCounters().brakedByLane).map(([lane, n]) => `platinum_refusal_braked_total{lane="${lane}"} ${n}`),
+    `# HELP platinum_refusal_unbraked_total Refusals answered at full speed because the brake was full or disabled, by lane.`,
+    `# TYPE platinum_refusal_unbraked_total counter`,
+    ...Object.entries(shedBrakeCounters().unbrakedByLane).map(([lane, n]) => `platinum_refusal_unbraked_total{lane="${lane}"} ${n}`),
+    `# HELP platinum_shed_delayed Refusals waiting on the brake right now.`,
+    `# TYPE platinum_shed_delayed gauge`,
+    `platinum_shed_delayed ${shedBrakeCounters().delayed}`,
+    `# HELP platinum_shed_delayed_peak High-water mark of the delayed set. At or above platinum_shed_max_delayed means the brake degraded to answering immediately.`,
+    `# TYPE platinum_shed_delayed_peak gauge`,
+    `platinum_shed_delayed_peak ${shedBrakeCounters().peakDelayed}`,
+    `# HELP platinum_shed_max_delayed Bound on the delayed set (PT_SHED_MAX_DELAYED).`,
+    `# TYPE platinum_shed_max_delayed gauge`,
+    `platinum_shed_max_delayed ${shedBrakeCounters().maxDelayed}`,
+    // THE PER-ORG MUTATION CEILING, AS ACTUALLY ENFORCED BY THIS PROCESS.
+    //
+    // This is the answer to "did my PT_ORG_MUT_RATE change take effect?", and it
+    // has to come from the process. `systemctl show -p Environment` reports the
+    // unit's Environment= directives and nothing about EnvironmentFile=, whose
+    // values override them — so a drop-in can be present, correct and visible in
+    // systemctl while the process runs the old number. Read this gauge instead.
+    `# HELP platinum_org_mut_rate_per_s Per-org sustained write rate this process is enforcing right now (0 = disabled).`,
+    `# TYPE platinum_org_mut_rate_per_s gauge`,
+    `platinum_org_mut_rate_per_s ${orgMutationCounters().ratePerS}`,
+    `# HELP platinum_org_mut_burst Per-org write burst this process is enforcing right now.`,
+    `# TYPE platinum_org_mut_burst gauge`,
+    `platinum_org_mut_burst ${orgMutationCounters().burst}`,
+    `platinum_ratelimit_denied_total{reason="org_mutation"} ${orgMutationCounters().denied}`,
+    // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
+    // An instantaneous rss is a fair answer to "what is it now" and a false
+    // answer to "what has this process done" — `rss=0.17 GB level=ok` was
+    // logged sixteen seconds before an OOM kill at 6.3 GB. `sample_age_s` is
+    // part of the answer too: a gauge from a sampler that has not run recently
+    // must say so rather than read healthy.
+    `# HELP platinum_cp_memory_bytes This control plane's cgroup memory.current at the last sample.`,
+    `# TYPE platinum_cp_memory_bytes gauge`,
+    `platinum_cp_memory_bytes ${memorySnapshot().usedBytes}`,
+    `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
+    `# TYPE platinum_cp_memory_peak_bytes gauge`,
+    `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
+    `# HELP platinum_cp_memory_max_rate_bytes_per_s Fastest one-sample climb observed; the number a 30 s sampler could not see.`,
+    `# TYPE platinum_cp_memory_max_rate_bytes_per_s gauge`,
+    `platinum_cp_memory_max_rate_bytes_per_s ${memorySnapshot().fastestBytesPerS}`,
+    `# HELP platinum_cp_memory_excursions_total Samples whose climb rate exceeded the excursion threshold.`,
+    `# TYPE platinum_cp_memory_excursions_total counter`,
+    `platinum_cp_memory_excursions_total ${memorySnapshot().excursions}`,
+    `# HELP platinum_cp_memory_sample_age_s Age of the newest memory sample; -1 = the self-watch has never sampled.`,
+    `# TYPE platinum_cp_memory_sample_age_s gauge`,
+    `platinum_cp_memory_sample_age_s ${memorySnapshot().ageMs < 0 ? -1 : (memorySnapshot().ageMs / 1000).toFixed(1)}`,
+    // THE PREDECESSOR'S PEAK. The series above are in-process, so an OOM kill
+    // zeroes them and the restart looks like a healthy cold start. This one is
+    // read from the state directory at boot, and is the only number that
+    // survives the event it describes — `systemctl show -p MemoryPeak` reports
+    // the successor's cgroup after a restart, which is how a kill at 2 GB was
+    // first triaged as a peak of 245 MB. -1 = no record (first boot, no state
+    // directory, or unreadable).
+    `# HELP platinum_cp_memory_previous_peak_bytes High-water mark of the PREVIOUS instance of this unit; -1 = unknown.`,
+    `# TYPE platinum_cp_memory_previous_peak_bytes gauge`,
+    `platinum_cp_memory_previous_peak_bytes ${previousPeak()?.peakBytes ?? -1}`,
+    `# HELP platinum_cp_memory_previous_excursions Excursions recorded by the PREVIOUS instance; -1 = unknown.`,
+    `# TYPE platinum_cp_memory_previous_excursions gauge`,
+    `platinum_cp_memory_previous_excursions ${previousPeak()?.excursions ?? -1}`,
+    `# HELP platinum_cp_memory_peak_persist_failed 1 = the high-water mark cannot be written, so the next restart will lose it.`,
+    `# TYPE platinum_cp_memory_peak_persist_failed gauge`,
+    `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...hostLines,
     ...memLines,
     ...allocLines,
@@ -3116,7 +3307,14 @@ const server = Bun.serve({
         (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) &&
           (!!matchEnvdHost(incomingHost) || matchE2bApiHost(incomingHost) || !!matchE2bServiceHost(incomingHost))));
       const limited = preAuthGate(reqWithPeer, req.method, url, isPreviewHost);
-      if (limited) return limited;
+      // Braked HERE rather than inside the gate, so preAuthGate stays what its
+      // docblock promises: pure, synchronous, no awaits, running on 100% of
+      // ingress. The brake belongs to the response, not to the decision — the
+      // gate has already decided, nothing is held, and this is the only ingress
+      // path a denied request can leave by. Same argument as every other lane:
+      // this refusal costs a Map lookup and would otherwise set its own arrival
+      // rate. Retry-After is left exactly as deniedResponse() set it.
+      if (limited) { await brakeShed('ratelimit'); return limited; }
     } catch (e: any) {
       console.warn(`[preauth] gate error (fail-open): ${e?.message ?? e}`);
     }
@@ -3509,22 +3707,116 @@ if (import.meta.main) {
 // (localhost) that also reports its source version, so the deploy can confirm
 // the NEW color is serving + DB-reachable before draining the old one.
 const healthPort = parseInt(process.env.PT_HEALTH_PORT ?? '0');
+
+/**
+ * Identity of THIS process, echoed by the health listener and checked back.
+ *
+ * "Per-instance" is the entire purpose of this listener — it exists because a
+ * probe to the shared :3000 hits a random colour and so cannot gate a specific
+ * one. A per-instance listener that is not per-instance is worse than none: it
+ * reports on a process the prober did not ask about, and it does so silently.
+ */
+const HEALTH_INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+
+/**
+ * Refuse to start rather than answer for somebody else.
+ *
+ * TWO WAYS THIS LISTENER STOPS BEING PER-INSTANCE, and both were reachable.
+ *
+ *   SAME PORT AS THE API. The main listener sets SO_REUSEPORT so the blue and
+ *   green colours can share it. Point PT_HEALTH_PORT at a port another instance
+ *   is serving the API on and the two co-bind, and the kernel then hands each
+ *   new connection to one of them at random: roughly half of all requests to
+ *   EVERY route come back `{"status":"ok"}` in about a millisecond. A half-dead
+ *   deployment looks perfectly healthy to a prober and to half of real traffic.
+ *
+ *   SAME PORT AS ANOTHER INSTANCE'S HEALTH LISTENER. Same outcome, and the
+ *   blue-green gate is the thing it fools: cp-swap.sh polls until it sees
+ *   status:ok with the wanted version, so it only has to be answered by the
+ *   RIGHT instance once out of thirty tries to declare the wrong one healthy.
+ *
+ * So: this listener never sets reusePort, it refuses a port the API is on, and
+ * after binding it asks itself who answered. If the reply is not this process,
+ * the port is shared and the instance exits rather than serve a lie. Under
+ * systemd Restart=always that is a visible crash-loop, and cp-swap.sh's gate
+ * fails and keeps the old colour — both of which are what a misconfiguration
+ * should look like.
+ */
 if (healthPort > 0) {
-  Bun.serve({
-    port: healthPort,
-    hostname: '127.0.0.1',
-    async fetch() {
-      const version = {
-        version: SOURCE_VERSION,
-        sourceVersion: SOURCE_VERSION,
-        sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED),
-      };
-      try { await sql`select 1`; }
-      catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
-      return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
-    },
-  });
-  console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort}`);
+  if (healthPort === port) {
+    console.error(
+      `[control-plane] FATAL: PT_HEALTH_PORT=${healthPort} is the same as the API port. The API ` +
+      `listener sets SO_REUSEPORT, so the two would co-bind and roughly half of all requests to ` +
+      `every route would be answered by the health handler. Give each colour its own health port.`,
+    );
+    process.exit(1);
+  }
+  try {
+    Bun.serve({
+      port: healthPort,
+      hostname: '127.0.0.1',
+      // EXPLICIT, not merely the default. The whole value of this listener is
+      // that exactly one process answers on it; inheriting that from a default
+      // is how it would be lost to an unrelated change.
+      reusePort: false,
+      async fetch() {
+        const version = {
+          version: SOURCE_VERSION,
+          sourceVersion: SOURCE_VERSION,
+          sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED),
+          // Echoed so a prober — cp-swap.sh, or this process itself below — can
+          // tell WHICH instance answered, not merely that something did.
+          instanceId: HEALTH_INSTANCE_ID,
+          pid: process.pid,
+        };
+        try { await sql`select 1`; }
+        catch { return Response.json({ status: 'db_unreachable', ...version }, { status: 503 }); }
+        return Response.json({ status: shuttingDown ? 'draining' : 'ok', ...version });
+      },
+    });
+  } catch (e: any) {
+    // EADDRINUSE here is the GOOD case — the kernel refused the collision for
+    // us. Say what it means rather than leaving an opaque stack in the journal.
+    console.error(
+      `[control-plane] FATAL: could not bind the per-instance health port 127.0.0.1:${healthPort} ` +
+      `(${e?.message ?? e}). Another process already owns it. Each control-plane colour needs its ` +
+      `own PT_HEALTH_PORT; a shared one makes the blue-green gate report on the wrong instance.`,
+    );
+    process.exit(1);
+  }
+  console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort} (instance ${HEALTH_INSTANCE_ID})`);
+  // WHO ANSWERED? A successful bind does not prove exclusivity — SO_REUSEPORT
+  // set by the OTHER socket is enough to make two binds succeed on some paths,
+  // and that is the case that produces no error at all. Ask, and refuse if the
+  // answer is somebody else.
+  void (async () => {
+    for (let i = 0; i < 5; i++) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${healthPort}/`, {
+          signal: AbortSignal.timeout(2_000),
+        });
+        const body = await r.json() as { instanceId?: string; pid?: number };
+        if (body?.instanceId === HEALTH_INSTANCE_ID) return;    // ours, exclusively
+        console.error(
+          `[control-plane] FATAL: the per-instance health port ${healthPort} is SHARED — a probe of ` +
+          `our own health port was answered by instance ${body?.instanceId ?? '<unknown>'} ` +
+          `(pid ${body?.pid ?? '?'}), not by this process (${HEALTH_INSTANCE_ID}, pid ${process.pid}). ` +
+          `Requests to this port are being split between processes at random, so it cannot gate a ` +
+          `deploy and cannot be trusted by a monitor. Give each colour its own PT_HEALTH_PORT.`,
+        );
+        process.exit(1);
+      } catch {
+        // A transient failure on our own loopback is not evidence of a
+        // collision. Retry a few times; only a reply from somebody ELSE is
+        // grounds to refuse.
+        await Bun.sleep(200);
+      }
+    }
+    console.warn(
+      `[control-plane] could not verify exclusive ownership of health port ${healthPort} — ` +
+      'the listener is bound but a self-probe never answered.',
+    );
+  })();
 }
 
 // Graceful shutdown. Without this a `systemctl restart platinum-control-plane`

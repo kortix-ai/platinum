@@ -24,7 +24,8 @@ import { sha256Hex } from './crypto';
 import { cached, evict, evictPrefix, authCacheKey } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
-import { withAuthSlot, type AuthLane } from './authSemaphore';
+import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
+import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
@@ -623,6 +624,32 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';
     return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole, impersonatedBy };
   } catch (e: any) {
+    // AN INFRASTRUCTURE FAILURE IS NOT A BAD CREDENTIAL.
+    //
+    // Returning null here means 401, and a browser handles 401 by logging the
+    // user out — so a starved pool, a reaped pooler connection, a failover or a
+    // statement_timeout signed every dashboard user out for the duration. The
+    // acquire was already moved outside this try for exactly this reason (see
+    // authBetterAuth above): an overload raised inside it would have been
+    // reported as a bad credential. The database half stayed in.
+    //
+    // Narrow on purpose. Only the classes the application cannot cause and
+    // cannot fix are re-raised — connection, insufficient-resources,
+    // operator-intervention and system-error SQLSTATEs, read-only nodes, and
+    // dropped pooled connections (dbErrors.ts, the same predicate the request
+    // path and the background workers use). Everything else still reads as "no
+    // such credential", so a genuinely unauthenticated caller is unaffected.
+    //
+    // It only reaches here intact because of auth/dbAdapterInfra.ts: Better
+    // Auth's get-session catch replaces anything that is not an APIError with a
+    // bare FAILED_TO_GET_SESSION and keeps NO reference to what was thrown, so
+    // the SQLSTATE would be gone by this line. Read that file before changing
+    // either side — including why matching the library's wrapper directly is
+    // not the fix.
+    if (isInfrastructureDbError(e)) {
+      console.warn(`[bauth] session lookup failed on infrastructure (${e?.code ?? e?.message}) — 503, not 401`);
+      throw new AuthUnavailableError(e);
+    }
     if (process.env.PT_AUTH_DEBUG === '1') console.warn('[bauth] getSession err:', e?.message);
     return null;
   }

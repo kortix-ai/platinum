@@ -22,6 +22,30 @@ export class AuthOverloadedError extends Error {
   }
 }
 
+/**
+ * The credential could not be CHECKED. Not the same statement as "the credential
+ * is bad", and the difference is what a user sees.
+ *
+ * The session resolver wraps its whole body in a try that turns any error into
+ * null, and null means 401 — so a starved pool, a reaped pooler connection or a
+ * failover surfaced to a signed-in dashboard user as `401 unauthorized`, which
+ * the browser handles by logging them out. The comment two functions up in
+ * auth.ts already names this hazard ("that catch turns any error into null (=
+ * 401)") and solves it for the semaphore by acquiring outside the try; the
+ * database half was left inside.
+ *
+ * Carried as its own error for the same reason AuthOverloadedError is: it has to
+ * be answerable BEFORE the generic auth branch, and it must be impossible to
+ * mistake for a value meaning "authenticated" or "no such credential".
+ */
+export class AuthUnavailableError extends Error {
+  readonly code = 'auth_unavailable';
+  constructor(readonly cause: unknown) {
+    super('the credential could not be verified — the database is unavailable');
+    this.name = 'AuthUnavailableError';
+  }
+}
+
 export type AuthLane = 'user' | 'internal' | 'session';
 
 // Lanes, not one shared cap. 'internal' is RESERVED so that a /v1 flood can

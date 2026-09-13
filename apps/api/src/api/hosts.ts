@@ -22,6 +22,7 @@ import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
 import { rateAllow } from '../rateLimit';
 import { RUNNER_KINDS } from '../runtimes';
+import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import {
   advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
@@ -4635,6 +4636,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Signature verification is CPU work an authenticated-but-compromised host
     // could spin. Bounded before we parse anything.
     if (!rateAllow(`sealing-advert:${hostId}`, envFloat('PT_SEALING_ADVERT_RATE_PER_S', 0.2), envInt('PT_SEALING_ADVERT_BURST', 5))) {
+      // Braked. An in-memory bucket refusal answered in a Map lookup lets a
+      // runaway agent set its own retry rate against the control plane, which is
+      // the amplifier sheddingBrake.ts exists to remove. A delay on a refusal a
+      // host agent is ALREADY going to retry costs the fleet nothing: the work
+      // this guards has not started.
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
 
@@ -4817,6 +4825,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reordered by this: everything below still runs before a single byte is
     // sealed.
     if (!rateAllow(`secrets-lease:${hostId}`, envFloat('PT_SECRET_LEASE_RATE_PER_S', 2), envInt('PT_SECRET_LEASE_BURST', 10))) {
+      // Braked. An in-memory bucket refusal answered in a Map lookup lets a
+      // runaway agent set its own retry rate against the control plane, which is
+      // the amplifier sheddingBrake.ts exists to remove. A delay on a refusal a
+      // host agent is ALREADY going to retry costs the fleet nothing: the work
+      // this guards has not started.
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
 
@@ -5211,6 +5226,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // through here in one burst at boot, and a 429 here delays hydration, which
     // is the state where sandboxes fail closed.
     if (!rateAllow(`egress-policies:${hostId}`, envFloat('PT_EGRESS_POLICY_RATE_PER_S', 4), envInt('PT_EGRESS_POLICY_BURST', 32))) {
+      // Braked. An in-memory bucket refusal answered in a Map lookup lets a
+      // runaway agent set its own retry rate against the control plane, which is
+      // the amplifier sheddingBrake.ts exists to remove. A delay on a refusal a
+      // host agent is ALREADY going to retry costs the fleet nothing: the work
+      // this guards has not started.
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
 

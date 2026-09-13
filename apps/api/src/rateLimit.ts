@@ -11,6 +11,8 @@
 // global rate is N × the configured rate. Document if/when HA lands.
 
 import { isDashboardOrigin } from './dashboardOrigins';
+// sheddingBrake is a leaf (it imports nothing), so this cannot close a cycle.
+import { spreadRetryAfterSeconds } from './sheddingBrake';
 
 interface Bucket {
   tokens: number;
@@ -179,10 +181,25 @@ const isLoopbackPeer = (ip: string): boolean =>
  * an incident dial: an operator who has to restart the CP to loosen a limiter
  * that is mis-tuned during a flood has no escape hatch at all.
  */
-function envInt(name: string, dflt: number): number {
+export function envInt(name: string, dflt: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return dflt;
   const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+
+/**
+ * The same rule for a rate, which is a float.
+ *
+ * Exported alongside envInt so a limiter knob defined in another file obeys the
+ * rule stated above rather than re-deriving it — the per-IP spawn bucket read
+ * its two knobs with a bare parseFloat/parseInt at module load, which is the
+ * exact "no escape hatch" this contract exists to forbid.
+ */
+export function envFloat(name: string, dflt: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return dflt;
+  const n = parseFloat(raw);
   return Number.isFinite(n) && n >= 0 ? n : dflt;
 }
 
@@ -291,7 +308,13 @@ function sampledWarn(reason: string, ip: string, pathname: string, host: string)
 function deniedResponse(req: Request): Response {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
-    'retry-after': '1',
+    // Spread over [1, 3] rather than a constant 1. A constant is the value every
+    // well-behaved client honours in the same millisecond, which re-synchronises
+    // the denied population into one wavefront one second later — the shape
+    // sheddingBrake.ts exists to damp, arriving through the header instead of
+    // through the delay. The DELAY on this response is applied by the caller in
+    // server.ts, which is the only path a denied request can leave by.
+    'retry-after': String(spreadRetryAfterSeconds(1)),
   };
   // Mirror the dashboard CORS headers. ensureErrorCode / the Hono CORS
   // middleware never run for this response, so without this a browser sees an

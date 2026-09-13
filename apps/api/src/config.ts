@@ -21,6 +21,7 @@ import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
+import { capabilityLost } from './capabilityLoss';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -1379,6 +1380,22 @@ function isValid(def: CfgDef, v: unknown): boolean {
 // keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
 let boundaryWrittenAtMs: number | null = null;
 
+/**
+ * Keys whose stored row was refused, and when that was last alerted.
+ *
+ * Also the memo that clears the throttle: a key that loads cleanly is deleted
+ * from here, so when somebody fixes a row and then breaks it again the second
+ * break alerts immediately rather than waiting out the interval.
+ */
+const rejectedKeys = new Map<string, number>();
+const REJECTED_ALERT_INTERVAL_MS = 60 * 60_000;
+
+/** For /metrics and tests: config keys currently stored with an invalid value. */
+export function rejectedConfigKeys(): string[] {
+  return [...rejectedKeys.keys()].sort();
+}
+export function __resetRejectedConfigForTest(): void { rejectedKeys.clear(); }
+
 /** When `billing.compact_read_from` was last written, or null if it is unset. */
 export function boundarySetAtMs(): number | null {
   return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
@@ -1393,8 +1410,57 @@ export async function loadConfig(): Promise<void> {
       if (!def) continue; // unknown/retired key — ignore
       const v = r.value as unknown;
       const why = configValidationError(def, v);
-      if (!why) next.set(r.key, v as any);
-      else console.warn(`[config] ignoring invalid ${r.key}=${j(v)} (${why}) — using default ${j(def.default)}`);
+      if (!why) { next.set(r.key, v as any); rejectedKeys.delete(r.key); continue; }
+      // ── A REJECTED ROW MUST NOT SILENTLY BECOME THE SHIPPED DEFAULT ───────
+      //
+      // It did, and the default can be far STRICTER than what the operator had
+      // — so the failure mode of asking for more was getting much less, quietly.
+      // Measured on a live loader:
+      //
+      //   limits.spawn_org_rate_per_s raised 200 -> 5000 (ceiling 1000).
+      //   Applied: 20. A quarter of what was already in force, 250x less than
+      //   was asked for, and the only trace was one console line.
+      //
+      //   limits.org_overrides with ONE bad field among four orgs.
+      //   Applied: {} — every per-org grant in the map gone at once. Three live
+      //   grants were replaced by nothing.
+      //
+      // KEEP THE LAST KNOWN GOOD VALUE instead. A rejected row changes nothing:
+      // whatever was in force stays in force, which is the only answer that
+      // cannot make things worse than before the write. The code default is
+      // still the fallback when this process has never had a good value for the
+      // key — there is nothing else to hold — and THAT case is alerted, not
+      // logged, because it is the one where behaviour really does change.
+      const prev = cache.get(r.key);
+      const kept = prev !== undefined ? 'previous' : 'default';
+      if (prev !== undefined) next.set(r.key, prev);
+      console.warn(
+        `[config] REFUSING invalid ${r.key}=${j(v)} (${why}) — keeping ${kept === 'previous'
+          ? `the value already in force ${j(prev)}`
+          : `the code default ${j(def.default)} (no previously loaded value to keep)`}`,
+      );
+      // Rate-limited: loadConfig runs on a refresh interval, and a stored row
+      // stays invalid until somebody fixes it, so an unthrottled alert here is
+      // a permanent storm rather than a signal.
+      const lastAt = rejectedKeys.get(r.key) ?? 0;
+      if (Date.now() - lastAt >= REJECTED_ALERT_INTERVAL_MS) {
+        rejectedKeys.set(r.key, Date.now());
+        capabilityLost(
+          'cp.config.rejected',
+          `the stored value for ${r.key} is INVALID and is not being applied: ${why}. ` +
+            `Stored: ${j(v)}. In force instead: ${j(kept === 'previous' ? prev : def.default)}` +
+            (kept === 'previous'
+              ? ' — the value already loaded, so nothing changed on this process.'
+              : ' — the SHIPPED DEFAULT, because this process has no previously loaded value for this key. ' +
+                'That default may be far stricter than what was intended: a rate limit raised past its ' +
+                'ceiling lands on the default, not on the ceiling, and a per-org grant map with one bad ' +
+                'field applies as EMPTY, revoking every grant in it.') +
+            ` Fix the row (PUT /v1/admin/config validates before writing, and refuses this value) or ` +
+            `remove it to fall back deliberately. A row that was valid when written can become invalid ` +
+            `later if a release tightens the key's bounds — check the registry entry for ${r.key}.`,
+          { key: r.key, stored: v, inForce: kept === 'previous' ? prev : def.default, kept, reason: why },
+        );
+      }
     }
     cache.clear();
     for (const [k, v] of next) cache.set(k, v);
