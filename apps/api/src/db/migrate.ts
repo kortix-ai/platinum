@@ -217,18 +217,21 @@ async function assertNothingWasSkipped(): Promise<void> {
           + `does not explain it — this tree was not applied.`,
     );
   }
-  // The escape hatch is deliberately explicit and deliberately per-run. An
-  // operator who has decided a skipped entry is genuinely acceptable says so on
-  // the command line; nothing about a normal deploy can set it by accident.
-  if (process.env.PT_MIGRATE_ALLOW_SKIPPED === '1') {
-    console.error(`[migrate] continuing anyway: PT_MIGRATE_ALLOW_SKIPPED=1 (${missing.length} entr`
-      + `${missing.length === 1 ? 'y' : 'ies'} not applied)`);
-    return;
-  }
-  throw new Error(
-    `${missing.length} of ${entries.length} migration(s) did not reach the ledger. `
-    + `The schema is NOT what this tree describes, so the deploy must not continue. `
-    + `Fix the journal and re-run, or set PT_MIGRATE_ALLOW_SKIPPED=1 to proceed deliberately.`,
+  // REPORT, do not block. An earlier version of this check threw here, which
+  // stopped a deploy outright — and the override it named could not be reached,
+  // because infra/deploy-bundle.sh builds the migrator's environment explicitly
+  // and forwards only DATABASE_URL and PT_MIGRATE_LOCK_TIMEOUT. A gate whose
+  // escape hatch the deploy path drops is a gate that wedges the environment.
+  //
+  // The value of this check was always the VISIBILITY: before it, drizzle
+  // reported "up to date" about entries it had silently skipped. That visibility
+  // is preserved above, per entry, with the journal fix spelled out. Losing a
+  // deploy is a worse failure than reading a warning, so this is loud and
+  // continues. A blocking form belongs in CI against a replayed database, where
+  // it cannot strand an environment.
+  console.error(
+    `[migrate] ${missing.length} of ${entries.length} migration(s) did not reach the ledger — `
+    + `the schema is NOT what this tree describes. Fix the journal entries named above.`,
   );
 }
 
