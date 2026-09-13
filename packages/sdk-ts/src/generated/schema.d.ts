@@ -1392,6 +1392,13 @@ export interface components {
             subpath: string;
             /** @enum {string} */
             mode: "rw" | "ro";
+            /**
+             * @description Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.
+             * @enum {string}
+             */
+            state?: "pending" | "attached" | "detaching" | "detached" | "failed";
+            /** @description Why the attachment failed, when state is failed. Null otherwise. */
+            error?: string | null;
         };
         /** @description A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded. */
         VolumePolicyError: {

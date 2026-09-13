@@ -270,6 +270,17 @@ class Driver1(Enum):
     juicefs = 'juicefs'
 
 
+class State2(Enum):
+    """
+    Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.
+    """
+    pending = 'pending'
+    attached = 'attached'
+    detaching = 'detaching'
+    detached = 'detached'
+    failed = 'failed'
+
+
 class SandboxVolumeAttachment(BaseModel):
     """
     Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.
@@ -283,6 +294,8 @@ class SandboxVolumeAttachment(BaseModel):
     mount_path: str
     subpath: str
     mode: Mode1
+    state: State2 | None = Field(None, description='Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.')
+    error: str | None = Field(None, description='Why the attachment failed, when state is failed. Null otherwise.')
 
 
 class VolumePolicyError(BaseModel):
@@ -297,7 +310,7 @@ class VolumePolicyError(BaseModel):
     snapshot_id: str | None = None
 
 
-class State2(Enum):
+class State3(Enum):
     resuming = 'resuming'
 
 
@@ -305,7 +318,7 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State2
+    state: State3
     warning: str | None = None
 
 
@@ -313,7 +326,7 @@ class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State2
+    state: State3
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
     warning: str | None = None
@@ -409,7 +422,7 @@ class VolumeCreateResponse(BaseModel):
     auto_attach: dict[str, Any] | None = None
 
 
-class State4(Enum):
+class State5(Enum):
     deleting = 'deleting'
     deleted = 'deleted'
 
@@ -419,7 +432,7 @@ class VolumeDeleteResponse(BaseModel):
     Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.
     """
     id: str
-    state: State4
+    state: State5
 
 
 class VolumeLocalAttachResponse(BaseModel):
@@ -464,7 +477,7 @@ class Driver4(Enum):
     juicefs = 'juicefs'
 
 
-class State5(Enum):
+class State6(Enum):
     creating = 'creating'
     ready = 'ready'
     failed = 'failed'
@@ -482,7 +495,7 @@ class VolumeSnapshot(BaseModel):
     volume_id: str
     type: Type1 | None = None
     driver: Driver4 | None = None
-    state: State5
+    state: State6
     manifest_key: str | None = None
     object_count: conint(ge=0) | None = None
     size_bytes: conint(ge=0) | None = None
@@ -516,7 +529,7 @@ class Kind(Enum):
     git_project_delete = 'git_project_delete'
 
 
-class State6(Enum):
+class State7(Enum):
     pending = 'pending'
     dispatched = 'dispatched'
     running = 'running'
@@ -545,7 +558,7 @@ class JuicefsVolumeOperation(BaseModel):
     id: str
     operation_id: str
     kind: Kind
-    state: State6
+    state: State7
     volume_id: str | None = None
     target_volume_id: str | None = None
     attachment_id: str | None = None
@@ -566,7 +579,7 @@ class Driver5(Enum):
     juicefs = 'juicefs'
 
 
-class State7(Enum):
+class State8(Enum):
     pending = 'pending'
 
 
@@ -583,7 +596,7 @@ class JuicefsVolumeCreateResponse(BaseModel):
     driver: Driver5
     size_gb: conint(ge=1)
     inode_quota: conint(ge=1)
-    state: State7
+    state: State8
     operation_id: str
 
 
@@ -613,7 +626,7 @@ class JuicefsRestoreForkResponse(BaseModel):
     snapshot_id: str
 
 
-class State8(Enum):
+class State9(Enum):
     pending = 'pending'
     dispatched = 'dispatched'
     running = 'running'
@@ -641,7 +654,7 @@ class JuicefsGitOperation(BaseModel):
         extra='forbid',
     )
     id: str
-    state: State8
+    state: State9
     kind: Kind1
     result: dict[str, Any] | None = None
     error: str | None = None
@@ -651,7 +664,7 @@ class JuicefsGitOperation(BaseModel):
     updated_at: str
 
 
-class State9(Enum):
+class State10(Enum):
     creating = 'creating'
     ready = 'ready'
     conflicted = 'conflicted'
@@ -675,12 +688,12 @@ class JuicefsGitProject(BaseModel):
     logical_bytes: conint(ge=0) | None
     logical_inodes: conint(ge=0) | None
     usage_reconciled_at: str | None
-    state: State9
+    state: State10
     created_at: str
     updated_at: str
 
 
-class State10(Enum):
+class State11(Enum):
     creating = 'creating'
     ready = 'ready'
     checkpointing = 'checkpointing'
@@ -705,7 +718,7 @@ class JuicefsGitWorkspace(BaseModel):
     base_commit: str | None
     head_commit: str | None
     head_tree: str | None
-    state: State10
+    state: State11
     generation: conint(ge=1)
     retention_until: str | None
     last_checkpoint_at: str | None
@@ -713,7 +726,7 @@ class JuicefsGitWorkspace(BaseModel):
     updated_at: str
 
 
-class State11(Enum):
+class State12(Enum):
     creating = 'creating'
     ready = 'ready'
     failed = 'failed'
@@ -729,13 +742,13 @@ class JuicefsGitCheckpoint(BaseModel):
     commit: str | None
     tree: str | None
     message: str
-    state: State11
+    state: State12
     created_at: str
     completed_at: str | None
     restored_at: str | None
 
 
-class State12(Enum):
+class State13(Enum):
     creating = 'creating'
     ready = 'ready'
     conflicted = 'conflicted'
@@ -751,7 +764,7 @@ class JuicefsGitMerge(BaseModel):
     target_branch: str
     commit: str | None
     tree: str | None
-    state: State12
+    state: State13
     conflict_code: str | None
     created_at: str
     completed_at: str | None
@@ -881,7 +894,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State13(Enum):
+class State14(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -900,10 +913,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State13 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State14 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State14(Enum):
+class State15(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -936,7 +949,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State14 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State15 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

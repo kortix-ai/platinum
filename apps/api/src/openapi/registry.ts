@@ -278,6 +278,8 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
       mount_path: { type: 'string' }, subpath: { type: 'string' }, mode: { type: 'string', enum: ['rw', 'ro'] },
+      state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'], description: 'Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.' },
+      error: { type: 'string', nullable: true, description: 'Why the attachment failed, when state is failed. Null otherwise.' },
     },
     required: ['volume_id', 'type', 'mount_path', 'subpath', 'mode'],
     additionalProperties: false,

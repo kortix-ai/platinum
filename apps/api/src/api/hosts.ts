@@ -850,6 +850,18 @@ const CompleteBody = z.object({
     internalIp: z.string().optional(),
     errorMessage: z.string().optional(),
     snapCaptureToken: z.string().min(1).max(80).optional(),
+    // Per-attachment truth for drivers the control plane does not re-drive on a
+    // plain start. JuiceFS replays entirely host-side, so without this the row
+    // read `attached` whatever happened to the transport and a tenant whose
+    // mount was dead had no way to learn it. Only these two states are
+    // accepted: `pending` and `detaching` belong to the dispatcher and the
+    // reconciler under their own epoch fence and are never written from here.
+    volumeAttachments: z.array(z.object({
+      attachmentId: z.string().min(1).max(80),
+      attachEpoch: z.number().int().positive(),
+      state: z.enum(['attached', 'failed']),
+      error: z.string().max(1000).optional(),
+    })).max(32).optional(),
   }).optional(),
 });
 
@@ -3796,6 +3808,35 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // not double-release capacity merely because its guarded UPDATE matched
         // zero rows.
         if (!appliedState.length) return;
+        // PER-ATTACHMENT TRUTH FOR A DRIVER THE CONTROL PLANE DOES NOT RE-DRIVE.
+        //
+        // `failed` here is written with detached_at LEFT NULL, which is a new
+        // meaning for that state: failed in place, still holding its mount
+        // path. Every previous writer of `failed` also stamped detached_at,
+        // which drops the row out of the sandbox manifest — so an attachment
+        // could only ever be `failed` and invisible, and the tenant met a dead
+        // mount with the API still reporting `attached`.
+        //
+        // Fenced three ways: to this host's own sandbox (the enclosing causal
+        // guard), to the exact attach epoch the host published, and to rows
+        // that are currently attached-or-failed. A `pending` or `detaching` row
+        // belongs to the dispatcher and the reconciler and is never touched
+        // from here, so a late start completion cannot resurrect or stomp a
+        // newer attach session.
+        for (const report of body.sandboxStateUpdate?.volumeAttachments ?? []) {
+          await tx.update(volumeAttachments).set({
+            state: report.state,
+            error: report.state === 'failed' ? (report.error ?? 'the volume transport could not be republished into this guest') : null,
+            updatedAt: new Date(),
+          }).where(and(
+            eq(volumeAttachments.id, report.attachmentId),
+            eq(volumeAttachments.sandboxId, u.sandboxId),
+            eq(volumeAttachments.hostId, hostId),
+            eq(volumeAttachments.attachEpoch, report.attachEpoch),
+            isNull(volumeAttachments.detachedAt),
+            inArray(volumeAttachments.state, ['attached', 'failed']),
+          ));
+        }
         const rearmSharedGraph = sandboxStateUpdatePlacementOwned
           && !!origCmd
           && rebuildVolumeGraphOps.has(origCmd.op)
@@ -4449,9 +4490,31 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
     const body = (await c.req.json().catch(() => null)) as null | {
-      ramMb?: number; budgetS?: number; waitedS?: number; cause?: string;
+      ramMb?: number; budgetS?: number; waitedS?: number; cause?: string; detail?: string;
     };
-    const cause = body?.cause === 'unpatched-ch' ? 'unpatched-ch' : 'prefault-timeout';
+    // JuiceFS rides this endpoint rather than a new one. A host→CP route that
+    // is not in hostConfinement.ts ALLOWED 403s silently, and this route is
+    // already there; its contract — "this stop/start did something to the
+    // guest's memory or transport that the tenant will notice and nothing else
+    // records" — is exactly what the two new causes are. The cause picks the
+    // event kind, so they never land as prefault_ram_discarded.
+    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned'; severity: 'warn' | 'error'; message: string }> = {
+      'juicefs-device-unplug-unproven': {
+        kind: 'juicefs_memory_image_discarded', severity: 'warn',
+        message: 'guest RAM discarded on stop — the sandbox\'s JuiceFS virtio-fs device could not be proven removed from the guest before the snapshot, and a memory image that still carries one restores a mount that never answers. The disk is intact and the next start cold-boots; process state is lost',
+      },
+      'juicefs-guest-no-verdict': {
+        kind: 'juicefs_memory_image_discarded', severity: 'warn',
+        message: 'guest RAM discarded on stop — the guest gave no verdict on its JuiceFS mount, so its virtio-fs transport is already wedged and the memory image would restore the same dead mount. The disk is intact and the next start cold-boots; process state is lost',
+      },
+      'juicefs-transport-poisoned': {
+        kind: 'juicefs_transport_poisoned', severity: 'error',
+        message: 'the restored guest held a dead virtio-fs binding for its JuiceFS volume and could not be made to re-probe it. The memory image has been DISCARDED so the next start cold-boots with the disk intact; the attachment is failed in place until then',
+      },
+    };
+    const juicefs = body?.cause ? JUICEFS_CAUSES[body.cause] : undefined;
+    const cause = juicefs ? body!.cause! : (body?.cause === 'unpatched-ch' ? 'unpatched-ch' : 'prefault-timeout');
+    const detail = typeof body?.detail === 'string' ? body.detail.slice(0, 500) : '';
     const ramMb   = Number.isFinite(Number(body?.ramMb))   ? Number(body?.ramMb)   : 0;
     const budgetS = Number.isFinite(Number(body?.budgetS)) ? Number(body?.budgetS) : 0;
     const waitedS = Number.isFinite(Number(body?.waitedS)) ? Number(body?.waitedS) : 0;
@@ -4465,6 +4528,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     if (!(rows as any[]).length) return c.json({ ok: true, recorded: false });
     const { recordHostEvent } = await import('../hostEvents');
+    if (juicefs) {
+      recordHostEvent({
+        hostId, sandboxId: sbxId, kind: juicefs.kind, severity: juicefs.severity,
+        message: detail ? `${juicefs.message} (${detail})` : juicefs.message,
+        context: { cause, detail },
+      });
+      return c.json({ ok: true, recorded: true });
+    }
     recordHostEvent({
       hostId, sandboxId: sbxId, kind: 'prefault_ram_discarded', severity: 'warn',
       message: cause === 'unpatched-ch'

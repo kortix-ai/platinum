@@ -2592,15 +2592,23 @@ function SandboxVolumesPanel({ api, sandbox, running, onChanged }) {
             const name = volumeNames[volumeId] || volumeId;
             const key = volumeId + ':' + attachment.mount_path;
             const shared = attachment.type === 'shared';
-            return h('div', { key, className: 'frame px-3 py-3 flex items-center justify-between gap-4' },
+            // An attachment can now be `failed` while it is still listed here —
+            // failed in place, still holding its mount path. That state exists
+            // precisely so this row can say so: before it, a mount whose
+            // transport was dead was rendered identically to a working one and
+            // the only symptom the user got was I/O that never returned.
+            const failed = attachment.state === 'failed';
+            return h('div', { key, className: 'frame px-3 py-3 flex items-center justify-between gap-4' + (failed ? ' border-red-900/60 bg-red-950/15' : '') },
               h('div', { className: 'min-w-0' },
                 h('div', { className: 'flex items-center gap-2 min-w-0' },
                   h('span', { className: 'text-zinc-200 text-[13px] truncate', title: name }, name),
                   h('span', { className: 'badge shrink-0 ' + (shared ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-400') }, shared ? 'Shared' : 'Local'),
                   h('span', { className: 'badge shrink-0 ' + ((attachment.mode || 'rw') === 'ro' ? 'border-amber-800 text-amber-300' : 'border-emerald-800 text-emerald-300') }, (attachment.mode || 'rw').toUpperCase()),
+                  failed && h('span', { className: 'badge shrink-0 border-red-800 text-red-300' }, 'FAILED'),
                 ),
                 h('div', { className: 'font-mono text-zinc-500 text-[11px] mt-1 truncate', title: attachment.mount_path }, attachment.mount_path),
                 attachment.subpath && h('div', { className: 'text-zinc-600 text-[10px] mt-0.5 truncate', title: attachment.subpath }, 'subpath · ' + attachment.subpath),
+                failed && attachment.error && h('div', { className: 'text-red-300/90 text-[11px] mt-1.5 whitespace-pre-line' }, attachment.error),
               ),
               h('button', {
                 className: 'btn-secondary text-[12px] shrink-0',
@@ -8357,7 +8365,9 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
             h('td', { className: 'font-mono text-zinc-400' }, a.mountPath ?? a.mount_path),
             h('td', { className: 'font-mono text-zinc-500' }, a.subpath || '—'),
             h('td', null, h('span', { className: 'badge ' + ((a.mode || 'rw') === 'ro' ? 'border-amber-800 text-amber-300' : 'border-emerald-800 text-emerald-300') }, a.mode || 'rw')),
-            h('td', null, h('span', { className: 'badge border-zinc-700 text-zinc-400' }, a.state)),
+            h('td', null,
+              h('span', { className: 'badge ' + (a.state === 'failed' ? 'border-red-800 text-red-300' : 'border-zinc-700 text-zinc-400'), title: a.error || undefined }, a.state),
+              a.state === 'failed' && a.error && h('div', { className: 'text-red-300/90 text-[11px] mt-1 whitespace-pre-line' }, a.error)),
             h('td', { className: 'text-right' }, !a.detachedAt && !a.detached_at && h('button', { onClick: () => detach(a), className: 'btn-ghost text-[11px]' }, 'detach')),
           ))),
         )),

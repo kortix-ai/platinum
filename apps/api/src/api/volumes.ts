@@ -2430,14 +2430,20 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (!lockedVolume || lockedVolume.deletedAt) return { kind: 'missing' as const };
           if (lockedVolume.writeLocked || lockedVolume.snapshottingAt) return { kind: 'locked' as const };
           const [a] = await tx.select().from(volumeAttachments).where(and(eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.sandboxId, body.sandbox_id), eq(volumeAttachments.mountPath, body.mount_path), eq(volumeAttachments.driver, 'juicefs'), isNull(volumeAttachments.detachedAt))).limit(1).for('update');
-          if (!a || !a.hostId || a.state !== 'attached') return { kind: 'missing' as const };
+          // `failed` with detached_at still NULL is an attachment that failed IN
+          // PLACE: the host could not republish its transport into this guest and
+          // said so, and the row was kept so the tenant could see it. Detaching
+          // it is the documented recovery, so it must be admitted here — a
+          // failed attachment the tenant cannot clear is a mount path that stays
+          // occupied for ever.
+          if (!a || !a.hostId || (a.state !== 'attached' && a.state !== 'failed')) return { kind: 'missing' as const };
           const [host] = await tx.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint }).from(hosts).where(and(eq(hosts.id, a.hostId), eq(hosts.state, 'ready'), sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(namespaceFingerprint))).limit(1);
           if (!host || !hostSupportsJuicefs(host, namespaceFingerprint)) return { kind: 'host' as const };
           const replay = await getOrCreateJuicefsOperation(tx, { orgId: v.orgId, kind: 'detach', idempotencyKey, request: detachRequest, expected: { ...detachRequest, attachmentId: a.id, volumeGeneration: v.generation, attachEpoch: a.attachEpoch }, volumeId: v.id, attachmentId: a.id, hostId: host.id });
           if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
           const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: a.sandboxId, op: 'volume.juicefs_detach', payload: { attachmentId: a.id, volumeId: v.id, organizationId: v.orgId, sandboxId: a.sandboxId, mountPath: a.mountPath, quotaBytes: v.sizeGb * JUICEFS_GIB, inodeQuota: v.inodeQuota, volumeGeneration: v.generation, attachEpoch: a.attachEpoch, namespaceFingerprint, operationId: replay.row.id } }, tx);
           const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
-          await tx.update(volumeAttachments).set({ state: 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, a.id), eq(volumeAttachments.state, 'attached'), isNull(volumeAttachments.detachedAt)));
+          await tx.update(volumeAttachments).set({ state: 'detaching', operationCommandId: commandId, error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, a.id), inArray(volumeAttachments.state, ['attached', 'failed']), isNull(volumeAttachments.detachedAt)));
           return { kind: 'ok' as const, operation: operation!, hostId: host.id };
         });
       } catch (error) {
