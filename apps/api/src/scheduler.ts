@@ -46,10 +46,42 @@ export async function requiredSecretPolicyVForSandbox(
   return binding ? SECRETS_WIRE_VERSION : 0;
 }
 
+/**
+ * Out-parameter that carries "the inline capacity recompute was WANTED here but
+ * could not be run" back to a caller that is inside a transaction.
+ *
+ * THE DEADLOCK THIS EXISTS TO REMOVE. reconcileHostCapacity runs on the global
+ * request pool by design (committed reads — see its call sites). POST
+ * /v1/sandboxes calls schedule() from inside a transaction that already holds
+ * `pg_advisory_xact_lock(hashtext('sbx-spawn:<org>:<region>'))`, so running it
+ * there asked the same pool for a SECOND connection while the first was reserved
+ * — the class policyApplyGate.ts documents and gates for the two policy-apply
+ * paths, and which the spawn path was open to.
+ *
+ * It is not a partial failure. Every concurrent same-org spawn contends for one
+ * advisory lock, so on a pool of N the steady state is 1 holder + N-1 waiters:
+ * the holder needs a connection nobody can release. Measured on PT_DB_POOL_MAX=8:
+ * twelve concurrent same-org creates, zero completions in 20 s.
+ *
+ * So inside a transaction the recompute is DEFERRED rather than performed. The
+ * caller runs it after the transaction has ended — advisory lock released,
+ * connection returned — and retries once. That keeps the zero-recovery-window
+ * property the recompute exists for while making the nested checkout impossible.
+ */
+export type CapacityReconcileDeferral = { wanted: boolean };
+
+/** A fresh deferral slot for one placement attempt. */
+export const newCapacityReconcileDeferral = (): CapacityReconcileDeferral => ({ wanted: false });
+
 // Inline capacity recompute — when the scheduler is about to 503, run this first to
 // drop any leaked allocations from the host row, then retry. The reconciler does the
 // same job on a 10 s cycle, but we want zero recovery window for user-visible 503s.
-async function reconcileHostCapacity(excludeSandboxId: string | null = null): Promise<void> {
+//
+// Exported so the spawn path can run the DEFERRED recompute itself, after its
+// transaction has committed or rolled back. Never call it from inside a
+// transaction that holds a request-pool connection — see
+// CapacityReconcileDeferral above.
+export async function reconcileHostCapacity(excludeSandboxId: string | null = null): Promise<void> {
   // Exclusion list mirrors reconciler.ts cycle's capacity step + hosts.ts's
   // releaseCapacity trigger states. Stopped/deleted/archived sandboxes do
   // not consume host CPU/RAM/disk — their CH process is gone. Including
@@ -662,6 +694,10 @@ export async function schedule(
     // still defaulting, so the omission cannot outlive the thing that makes it
     // wrong.
     runtime?: string | null;
+    // Set by a caller that passes `tx`: the inline capacity recompute is
+    // deferred into this slot instead of being run on the request pool from
+    // inside the transaction. See CapacityReconcileDeferral.
+    deferCapacityReconcile?: CapacityReconcileDeferral;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -692,7 +728,20 @@ export async function schedule(
     // query (previously the retry used a deterministic ORDER BY that
     // re-introduced the very burst-skew problem the primary path fixed).
     // reconcileHostCapacity uses the global db (committed reads); running
-    // it inside a tx would just lock the hosts table for ourselves.
+    // it inside a tx would just lock the hosts table for ourselves — and,
+    // worse, would ask the request pool for a second connection while this
+    // transaction already reserves one. Inside a transaction it is DEFERRED to
+    // the caller, who runs it after commit and retries. See
+    // CapacityReconcileDeferral for the measured deadlock this removes.
+    if (tx) {
+      if (req.deferCapacityReconcile) req.deferCapacityReconcile.wanted = true;
+      else console.warn(
+        '[scheduler] no capacity inside a transaction and no deferral slot was passed — ' +
+        'skipping the inline recompute (the 10 s reconciler still reclaims leaked allocations). ' +
+        'Pass req.deferCapacityReconcile to keep the zero-recovery-window retry.',
+      );
+      return null;
+    }
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
       dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway, requiredJuicefsVolumeFingerprint,
@@ -727,6 +776,10 @@ export async function scheduleOnHost(
     // See schedule(): the row being (re)placed is excluded from the inline
     // capacity recompute so its own stale allocation cannot be counted twice.
     capacityReconcileExcludeSandboxId?: string | null;
+    // See schedule().deferCapacityReconcile — same rule, same reason: a
+    // transaction on the request pool must never ask that pool for a second
+    // connection.
+    deferCapacityReconcile?: CapacityReconcileDeferral;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -794,6 +847,19 @@ export async function scheduleOnHost(
     // for one leak. A live box's allocation is not touched by the recompute, so
     // a genuinely full host is still refused (claimed in
     // sandboxes.pinned-recompute.int.test.ts).
+    //
+    // Inside a transaction the recompute is DEFERRED, exactly as in schedule():
+    // this function is called with `tx` from the pinned-host spawn path, which
+    // holds the per-org advisory lock, and a second checkout from the request
+    // pool there is the measured whole-pool deadlock.
+    if (tx) {
+      if (req.deferCapacityReconcile) req.deferCapacityReconcile.wanted = true;
+      else console.warn(
+        `[scheduler] host ${hostId} refused inside a transaction and no deferral slot was passed — ` +
+        'skipping the inline recompute (the 10 s reconciler still reclaims leaked allocations).',
+      );
+      return null;
+    }
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     upd = await attempt();
   }

@@ -248,11 +248,36 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
 | `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` for the rate-limit IP. Off by default: nothing proves the origin is only reachable through Cloudflare, and the header is otherwise fully client-controlled. |
-| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*`; `0` disables. Admins exempt. |
+| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*`; `0` disables. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
 | `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |
 | `PT_AUTH_MAX_CONC_INTERNAL` | 8 | reserved lane for `/internal/*` + host bootstrap tokens, so a `/v1` flood cannot stop the fleet authenticating |
 | `PT_AUTH_MAX_CONC_SESSION` | 12 | lane for the better-auth session path (`/api/auth/*` and cookie auth) |
+
+### Confirming a knob actually took effect
+
+**Do not use `systemctl show -p Environment`.** It reports the unit's
+`Environment=` directives and says nothing about `EnvironmentFile=`, whose
+values *override* them. A drop-in can be present, correct, and visible in
+`systemctl` while the process runs the old number — measured on the rig: a unit
+with `EnvironmentFile=` setting `X=from_file` plus a drop-in
+`Environment=X=from_dropin` reports `Environment=X=from_dropin` and hands the
+process `from_file`. This cost an overload experiment two arms' worth of runs,
+whose refusals kept reading `(20/s sustained)` with both knobs raised to 100000.
+
+Two things that do answer the question:
+
+```bash
+# What the running process actually received.
+tr '\0' '\n' < /proc/$(systemctl show <unit> -p MainPID --value)/environ | grep '^PT_'
+
+# What the control plane is enforcing right now, from the control plane.
+curl -s localhost:3000/metrics | grep -E 'platinum_org_mut_(rate_per_s|burst)'
+```
+
+If a value must win over an `EnvironmentFile=`, put it in a *later*
+`EnvironmentFile=` (drop-ins are merged after the main unit, and files override
+`Environment=`), not in an `Environment=` line.
 
 Exempt from the pre-auth gate entirely: CORS preflights, sandbox preview /
 compat service hosts (tenant application traffic), `/health`, `/status`,
@@ -264,9 +289,33 @@ accidents and unsophisticated floods: behind our own reverse proxy the TCP peer
 is loopback and the forwarded chain is client-suppliable, so a determined
 attacker can rotate the bucket key at will. The load-bearing defences are the
 reserved control-loop DB pool (`PT_DB_POOL_CONTROL_MAX`) and the auth
-concurrency lanes, which shed as `503` + `Retry-After: 1` instead of queueing on
+concurrency lanes, which shed as `503` + `Retry-After` instead of queueing on
 the pool. Clients do NOT retry `429`, so a mis-tuned limit surfaces as hard
 errors: that is why `log` mode exists.
+
+**Every refusal decided from memory is braked.** A refusal answered in a
+millisecond invites a retry a millisecond later, so the refusal rate ends up set
+by how fast the control plane can refuse. `sheddingBrake.ts` holds each one for a
+jittered ~250 ms (`PT_SHED_DELAY_MS`, `0` disables) and spreads `Retry-After`
+upward from whatever the limiter itself computed. This covers the `503` shed
+lanes and the `429` lanes alike — the per-org mutation ceiling, both spawn
+buckets, the pre-auth gate, the per-sandbox exec guard, the internal host
+buckets and the verification-email gate. Read `platinum_refusal_braked_total`
+by `lane` to tell an overloaded process (`shed`) from a limiter refusing one
+tenant (`ratelimit`), and `platinum_shed_unbraked_total` to see whether the
+delayed set hit `PT_SHED_MAX_DELAYED` and the brake degraded to answering at
+full speed. A refusal that had to run a query to be decided (template quota,
+create in-flight cap) is deliberately *not* braked: it already paces itself.
+
+`PT_SHED_MAX_DELAYED` (512) is the ceiling on how much the brake can help, and
+it bites at exactly the offered concurrency that equals it. Measured on a
+2 GB-capped control plane: 512 offered survives with `platinum_shed_delayed_peak`
+sitting *on* 512; 768 offered is OOM-killed; 768 offered with
+`PT_SHED_MAX_DELAYED=4096` survives at 1.28 GB. Holding more requests used less
+memory, because the alternative to holding them is answering instantly and
+accepting far more. **`platinum_shed_delayed_peak == platinum_shed_max_delayed`
+is the signal to raise it**, and it moves the surviving concurrency regardless of
+which lanes are braked.
 
 **Rollout procedure.**
 
@@ -332,6 +381,41 @@ In order of how often, in this session:
 5. **Orphan jaildirs on host-agent restart** — accumulated across hours/days. Fixed: heartbeat-driven reap.
 6. **CP restart during in-flight request** — caller sees 502. Fixed: SIGTERM-drain.
 7. **Host hardware loss** — sandboxes stuck `running` forever in DB. Fixed: reconciler step 1.5 auto-failover via S3 backup OR clean `failed-start` flip.
+
+---
+
+## 6a. After a control-plane OOM kill: where the numbers are
+
+The unit carries `MemoryMax`, so the cgroup killer takes the CP alone and
+`Restart=always` brings it back. Two of the three obvious places to look
+afterwards will mislead you.
+
+- **`systemctl show -p MemoryPeak <unit>` is the successor's cgroup.** It reads
+  the unit's *current* invocation. After a restart it describes a process that
+  has been up for seconds. A kill at 2 GB was once triaged from a reported
+  `MemoryPeak=245.3M` this way.
+- **`platinum_cp_memory_peak_bytes` and the `[mem] rssPeak=` journal line are
+  in-process**, so the kill erases them and the successor starts at zero. The
+  journal line is also on a 30 s cadence while an excursion is three seconds
+  long.
+- **What survives:** the CP writes each new high-water mark to
+  `${STATE_DIRECTORY}/cp-memory-peak.json` (`/var/lib/platinum` by default —
+  systemd creates it before `ExecStart` and it outlives the process). The
+  successor reads it at boot, logs `[mem] previous instance of this unit peaked
+  at …`, and publishes `platinum_cp_memory_previous_peak_bytes`. Written from
+  the 1 Hz loop, so it captures the excursion's own samples.
+  `platinum_cp_memory_peak_persist_failed 1` means the state directory is not
+  writable and the next restart will lose the evidence.
+- **The kernel is always right:** `journalctl -k | grep oom-kill:constraint`
+  gives `CONSTRAINT_MEMCG`, the killed pid and its `anon-rss`.
+
+**The excursion alert (`cp.memory.excursion`) is detection, not mitigation.** On
+a measured 250-550 MB/s climb it fires in the same second as the kill. Nothing
+downstream of it — the self-heal handover included, which takes about two
+minutes — can act in time. Treat it as the record of what happened, and look at
+request churn rather than object lifetime: a saturated refusal path answering as
+fast as it can accept is the shape that produces it (`platinum_refusal_braked_total`,
+`platinum_shed_unbraked_total`), a wedge with no throughput is not.
 
 ---
 

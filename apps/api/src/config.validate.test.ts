@@ -277,6 +277,12 @@ describe('the validation hook itself', () => {
       'billing.credit_packs',
       'billing.custom_amount',
       'billing.enforce_org_allowlist',
+      // Which SYSTEM is authoritative for metering and billing. A closed enum
+      // whose acceptable values depend on what the running build can support,
+      // so it is refused at write time with the reason rather than accepted and
+      // then quietly ignored -- a stored value the fleet is not obeying would
+      // show an operator "openmeter" over native billing.
+      'billing.metering_source',
       // The internal resume epoch is a timestamp and must remain parseable for
       // every writer that floors a post-resume interval at it.
       'billing.resume_at',

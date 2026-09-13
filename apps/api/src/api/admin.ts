@@ -21,7 +21,10 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { meteringSourceStatus } from '../openmeter/meteringSource';
+import { WIRED_METERS } from '../openmeter/contract';
+import { usageExportDiagnostics } from '../openmeter/runtime';
 import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
 import { JuicefsHeartbeatMetrics } from './hosts';
 import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
@@ -1215,6 +1218,48 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `the segment half compares only the last ${periods} accrual month(s) (?periods=, max 6) and only from the first segment onward — an earlier period is not examined, and the same bound is applied to both sides so the comparison stays exact`,
         'the segment half can only answer at all while BOTH representations are written (billing.write_mode = dual). Under `accumulators` the raw rows have stopped, there is nothing left to compare against, and a clean answer here means only that nothing new disagreed',
       ],
+    });
+  })
+
+  // GET /internal/admin/billing/metering-source
+  //
+  // What the ONE SWITCH needs, in one read: which system is authoritative for
+  // metering and billing, which values the switch will accept, why it is locked
+  // when it is, and what the shadow export is actually doing underneath so the
+  // panel can say "observing" rather than implying "billing".
+  //
+  // Deliberately carries no endpoint and no token. The panel shows what is in
+  // charge, not how to reach anything.
+  .get('/billing/metering-source', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const status = meteringSourceStatus({
+      source: meteringSource(),
+      captureEnabled: cfgBool(K.USAGE_EXPORT_CAPTURE_ENABLED),
+      deliveryEnabled: cfgBool(K.USAGE_EXPORT_DELIVERY_ENABLED),
+      reconcileEnabled: cfgBool(K.USAGE_EXPORT_RECONCILE_ENABLED),
+      meters: WIRED_METERS,
+    });
+    // The diagnostics are this PROCESS's view. Said plainly rather than
+    // presented as a fleet number, because the sampler is per process by
+    // design and a reader who assumes otherwise would mis-read `shedding`.
+    const ux = usageExportDiagnostics();
+    return c.json({
+      ...status,
+      key: K.METERING_SOURCE,
+      export: {
+        process: `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`,
+        samplerRunning: ux.samplerRunning,
+        exporterRunning: ux.exporterRunning,
+        endpointConfigured: ux.endpointConfigured,
+        pending: ux.pending,
+        pendingCapped: ux.pendingCapped,
+        oldestPendingSec: ux.oldestPendingSec,
+        quarantined: ux.quarantined,
+        shedding: ux.shedding,
+        delivered: ux.delivered,
+        reconcile: ux.reconcile,
+      },
     });
   })
 

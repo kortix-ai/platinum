@@ -1,0 +1,150 @@
+# Platinum shadow-metering evaluation rig (OpenMeter v1.0.0-beta.232).
+#
+# Isolation rules this file exists to enforce:
+#  * Every image is pinned by tag AND digest. No mutable `latest`.
+#  * Ports bind to 127.0.0.1 only. This OpenMeter has no authentication
+#    configured, so it must never be reachable off the host; reach it over an
+#    SSH tunnel, not a public address.
+#  * A dedicated bridge network and named volumes, so the rig cannot collide
+#    with anything else on the box.
+#  * Memory limits and bounded logs on every service, so an evaluation cannot
+#    consume a shared machine.
+#  * Metering only. balance-worker, billing-worker, notification-service,
+#    openmeter-jobs and svix are the commercial billing surface and are absent.
+#
+# Bring up with `./up.sh` (which sets the project name); do not run bare
+# `docker compose up` from this directory.
+
+x-logging: &bounded-logs
+  driver: json-file
+  options: { max-size: "20m", max-file: "3" }
+
+services:
+  openmeter:
+    image: ghcr.io/openmeterio/openmeter:v1.0.0-beta.232@sha256:dd957045cf2fab2e93c69e8f838e2ed5a05d94f80733c62ba2dd30753850f7bc
+    command: openmeter --address 0.0.0.0:8888 --config /etc/openmeter/config.yaml
+    restart: unless-stopped
+    depends_on:
+      kafka: { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    ports: ["127.0.0.1:49888:8888"]
+    volumes: ["./openmeter-config.yaml:/etc/openmeter/config.yaml:ro"]
+    mem_limit: 1g
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "http://openmeter:8888/api/v1/debug/metrics"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+  sink-worker:
+    image: ghcr.io/openmeterio/openmeter:v1.0.0-beta.232@sha256:dd957045cf2fab2e93c69e8f838e2ed5a05d94f80733c62ba2dd30753850f7bc
+    command: openmeter-sink-worker --config /etc/openmeter/config.yaml
+    restart: unless-stopped
+    depends_on:
+      kafka: { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+      openmeter: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    ports: ["127.0.0.1:49000:10000"]
+    volumes: ["./openmeter-config.yaml:/etc/openmeter/config.yaml:ro"]
+    mem_limit: 1g
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "http://localhost:10000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+  kafka:
+    image: confluentinc/cp-kafka:8.0.3@sha256:db5eac24a1d15a1689fa89642ef97a7e3bc4f55ad5159a07b213c4dc7d0114e3
+    restart: unless-stopped
+    environment:
+      CLUSTER_ID: ca497efe-9f82-4b84-890b-d9969a9a2e1c
+      KAFKA_BROKER_ID: 0
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "0@kafka:9093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://0.0.0.0:29092,CONTROLLER://kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS: 9223372036854775807
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx1g"
+    volumes: ["kafka-data:/var/lib/kafka/data"]
+    mem_limit: 2g
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka:9092 --list"]
+      interval: 5s
+      timeout: 10s
+      retries: 40
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.12.3-alpine@sha256:74da41cd61db84f652c6364fd30d59e19b7276d34f7c82515f5f0e70d6f325da
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: default
+      CLICKHOUSE_DB: openmeter
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    ports: ["127.0.0.1:49123:8123"]
+    volumes: ["clickhouse-data:/var/lib/clickhouse"]
+    mem_limit: 4g
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "http://clickhouse:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+  postgres:
+    image: postgres:14.20-alpine3.23@sha256:14f02666642586a64d6fae8ef42d479fd76456a77c73ae8a626b8fe323b76d22
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_HOST_AUTH_METHOD: md5
+    command: ["postgres", "-c", "wal_level=logical"]
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    mem_limit: 1g
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD", "pg_isready", "-d", "postgres", "-U", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  redis:
+    image: redis:7.4.7@sha256:c6e4a82ce60b829a72a21cc4ad4c1c274fa6962eb0d6ac698e8157cbc3fe16a4
+    restart: unless-stopped
+    # noeviction matters: silently evicting dedup keys under memory pressure
+    # would turn a replay into a double count with no signal.
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--save", "60", "1"]
+    volumes: ["redis-data:/data"]
+    mem_limit: 512m
+    logging: *bounded-logs
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+volumes:
+  kafka-data:
+  clickhouse-data:
+  postgres-data:
+  redis-data:
+
+networks:
+  default:
+    name: ptom-shadow-net
