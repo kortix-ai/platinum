@@ -547,6 +547,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         (SELECT COALESCE(sum(logical_bytes), 0)::bigint FROM volume_snapshots WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS snapshot_logical_bytes,
         (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain') AS uncertain_operations,
         (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain' AND manual_required_at IS NOT NULL) AS manual_required_operations,
+        -- Broken out of manual_required_operations on purpose. An operation
+        -- that ran out of bounded retries is a different signal from a host
+        -- receipt that asked for manual recovery: it means the re-drive loop
+        -- gave up, which is the one thing that used to happen silently.
+        (SELECT count(*)::int FROM juicefs_volume_operations
+          WHERE state = 'uncertain' AND manual_required_at IS NOT NULL
+            AND error = 'JuiceFS operation exhausted its bounded retries and requires manual recovery')
+          AS retry_exhausted_operations,
+        -- Terminal failures that are no longer being re-driven. Before bounded
+        -- retry existed every one of these was invisible: nothing selected
+        -- 'failed', and deletion_error reached only a client still polling.
+        (SELECT count(*)::int FROM juicefs_volume_operations
+          WHERE state = 'failed' AND completed_at > NOW() - INTERVAL '24 hours') AS failed_operations_24h,
         (SELECT count(*)::int FROM juicefs_host_enrollments WHERE state = 'uncertain') AS uncertain_enrollments,
         (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state <> 'deleted') AS git_workspaces,
         (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state IN ('retained', 'deleting')) AS git_retained_workspaces,
