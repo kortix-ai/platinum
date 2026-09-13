@@ -299,6 +299,10 @@ var juicefsTrashCache struct {
 	obs       juicefsTrashObservation
 	refreshed time.Time
 	inFlight  atomic.Bool
+	// Bumped by every reset. A refresh goroutine captures it at spawn and
+	// discards its result if it no longer matches, so a measurement that was
+	// already running cannot repopulate a cache somebody has since cleared.
+	gen atomic.Uint64
 }
 
 // juicefsTrashSnapshot returns the cached observation and, when it is stale,
@@ -315,11 +319,17 @@ func juicefsTrashSnapshot(c juicefsConfig, now time.Time) (juicefsTrashObservati
 	}
 	if !have || age >= interval {
 		if juicefsTrashCache.inFlight.CompareAndSwap(false, true) {
+			spawnGen := juicefsTrashCache.gen.Load()
 			go func() {
 				defer juicefsTrashCache.inFlight.Store(false)
 				measured := juicefsMeasureTrash(c, time.Now())
 				juicefsTrashCache.mu.Lock()
-				juicefsTrashCache.have, juicefsTrashCache.obs, juicefsTrashCache.refreshed = true, measured, time.Now()
+				// A reset that landed while this measurement was running wins:
+				// writing anyway republishes an observation of a filesystem the
+				// caller has already declared it is no longer looking at.
+				if juicefsTrashCache.gen.Load() == spawnGen {
+					juicefsTrashCache.have, juicefsTrashCache.obs, juicefsTrashCache.refreshed = true, measured, time.Now()
+				}
 				juicefsTrashCache.mu.Unlock()
 			}()
 		}
@@ -336,6 +346,7 @@ func juicefsTrashSnapshot(c juicefsConfig, now time.Time) (juicefsTrashObservati
 // juicefsResetTrashCacheForTest is test-only plumbing; the cache is otherwise
 // process-lifetime state with no reason to be cleared.
 func juicefsResetTrashCacheForTest() {
+	juicefsTrashCache.gen.Add(1)
 	juicefsTrashCache.mu.Lock()
 	juicefsTrashCache.have, juicefsTrashCache.obs, juicefsTrashCache.refreshed = false, juicefsTrashObservation{}, time.Time{}
 	juicefsTrashCache.mu.Unlock()
