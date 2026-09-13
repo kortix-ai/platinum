@@ -6796,6 +6796,34 @@ func juicefsGuestTransportBackendDead(state juicefsAttachmentState) bool {
 	return err == nil && dead
 }
 
+// PAUSE HAS THE SAME PROBLEM, AND IT IS THE HALF A TENANT ACTUALLY HITS.
+//
+// The budget above covers the first exec into a RESTORED guest. The stop that
+// produced the restore has the identical exposure and did not have the identical
+// treatment: quiesceJuiceFSVolumesForPause asked once, and one unanswered exec
+// failed the whole sandbox.stop. Reproduced end to end on allen-metal against
+// this head, 2026-09-13 11:26:53 —
+//
+//	cmd_01M2D8AAP1DH9YQ5ZZMWA9HNCQ  sandbox.stop  failed  attempts=1 max_attempts=1
+//	  JuiceFS attachment vatt_… pause quiesce: guest mount absence/unmount was
+//	  not confirmed: the guest produced no mount verdict
+//
+// after which the row reverted to `running` with an EMPTY tenant-visible error
+// and the sandbox could not be stopped again by any route.
+//
+// Pause is on a tighter leash than replay: sandbox.stop's visibility timeout is
+// hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S (hostCommandPolicy.ts), and the
+// slack is what the CH pause, the snapshot and this quiesce all come out of. The
+// budget here is therefore deliberately smaller than replay's — three asks a
+// second apart, which is enough for a guest that was merely slow and cheap
+// enough that a sandbox with several attachments still finishes inside the
+// lease.
+const (
+	juicefsGuestPauseUnmountAttempts = 3
+	juicefsGuestPauseUnmountBackoff  = 1 * time.Second
+	juicefsGuestPauseReadyBudget     = 5 * time.Second
+)
+
 func juicefsUnmountGuestForReplay(sandboxID, mountPath string, backendDead bool) (bool, error) {
 	return juicefsUnmountGuestForReplayWith(guestExec, waitForGuestReady, time.Sleep, sandboxID, mountPath, backendDead)
 }
@@ -6807,21 +6835,60 @@ func juicefsUnmountGuestForReplayWith(
 	sandboxID, mountPath string,
 	backendDead bool,
 ) (bool, error) {
+	return juicefsUnmountGuestRetryingUnknownStatus(execFn, readyFn, sleepFn, sandboxID, mountPath, backendDead,
+		juicefsGuestReplayUnmountAttempts, juicefsGuestReplayUnmountBackoff, juicefsGuestReplayReadyBudget)
+}
+
+// juicefsUnmountGuestForPause is the stop-side twin. The backing daemon is still
+// serving at pause — that is the whole point of unmounting here rather than
+// discovering the corpse after the restore — so the teardown is always the
+// strict flush-and-unmount, never the lazy detach.
+func juicefsUnmountGuestForPause(sandboxID, mountPath string) (bool, error) {
+	return juicefsUnmountGuestForPauseWith(guestExec, waitForGuestReady, time.Sleep, sandboxID, mountPath)
+}
+
+func juicefsUnmountGuestForPauseWith(
+	execFn func(string, []string, time.Duration) (any, error),
+	readyFn func(string, time.Duration) bool,
+	sleepFn func(time.Duration),
+	sandboxID, mountPath string,
+) (bool, error) {
+	return juicefsUnmountGuestRetryingUnknownStatus(execFn, readyFn, sleepFn, sandboxID, mountPath, false,
+		juicefsGuestPauseUnmountAttempts, juicefsGuestPauseUnmountBackoff, juicefsGuestPauseReadyBudget)
+}
+
+// juicefsUnmountGuestRetryingUnknownStatus is the one implementation of "ask
+// again only when the guest did not answer". Replay and pause differ in their
+// budgets and in whether the backend is known dead; they must not differ in what
+// counts as an answer, so the classification lives here once.
+//
+// A determinate refusal (exit 82-86) returns on the first attempt with its class
+// intact, and the exhausted-budget return keeps errJuiceFSGuestUnmountIndeterminate
+// wrapped so a caller that can degrade knows it is allowed to.
+func juicefsUnmountGuestRetryingUnknownStatus(
+	execFn func(string, []string, time.Duration) (any, error),
+	readyFn func(string, time.Duration) bool,
+	sleepFn func(time.Duration),
+	sandboxID, mountPath string,
+	backendDead bool,
+	attempts int,
+	backoff, readyBudget time.Duration,
+) (bool, error) {
 	for attempt := 1; ; attempt++ {
 		present, err := juicefsUnmountGuestIfMountedMode(execFn, sandboxID, mountPath, backendDead)
 		if err == nil || !errors.Is(err, errJuiceFSGuestUnmountIndeterminate) {
 			return present, err
 		}
-		if attempt >= juicefsGuestReplayUnmountAttempts {
+		if attempt >= attempts {
 			return false, err
 		}
 		log.Printf("[juicefs] guest %s gave no mount verdict for %s on attempt %d/%d; re-probing readiness and asking again",
-			sandboxID, mountPath, attempt, juicefsGuestReplayUnmountAttempts)
-		sleepFn(juicefsGuestReplayUnmountBackoff)
+			sandboxID, mountPath, attempt, attempts)
+		sleepFn(backoff)
 		// A guest that has gone away answers the readiness probe negatively, so
 		// this also stops the retry loop from spending its whole budget on a VM
 		// that is never going to answer.
-		if !readyFn(sandboxID, juicefsGuestReplayReadyBudget) {
+		if !readyFn(sandboxID, readyBudget) {
 			return false, err
 		}
 	}
@@ -9096,9 +9163,14 @@ func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 // is shared. The persisted attachment state is untouched: start replay sees the
 // placeholder, reads it as "not mounted", and rebuilds the transport.
 //
-// Failing the pause is deliberate and matches the object-FUSE twin: a snapshot
-// taken over a mount we could not flush is not a snapshot anybody should be
-// asked to resume.
+// Failing the pause on a REFUSAL is deliberate and matches the object-FUSE
+// twin: a snapshot taken over a mount umount(8) would not release is not a
+// snapshot anybody should be asked to resume.
+//
+// A guest that produced no verdict at all is a different event and is NOT
+// failed here. It is returned wrapped so pause.go can degrade to a disk-only
+// stop; see the call site there for why that is the only answer that leaves the
+// sandbox stoppable.
 func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 	if v == nil {
 		return nil
@@ -9132,7 +9204,10 @@ func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 		if entry.state.Meta.MountPath == "" {
 			continue
 		}
-		if err := juicefsEnsureGuestUnmounted(sandboxID, entry.state.Meta.MountPath); err != nil {
+		// Retrying, and wrapped: the caller in pause.go classifies this error.
+		// A guest that never produced a verdict is not the same event as a guest
+		// that answered "I still hold it", and only the first one may degrade.
+		if _, err := juicefsUnmountGuestForPause(sandboxID, entry.state.Meta.MountPath); err != nil {
 			return fmt.Errorf("JuiceFS attachment %s pause quiesce: %w", entry.attachmentID, err)
 		}
 	}

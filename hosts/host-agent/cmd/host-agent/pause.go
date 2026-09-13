@@ -26,6 +26,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -768,6 +769,41 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// snapshot. See quiesceJuiceFSVolumesForPause for what that cost.
 	if err := quiesceJuiceFSVolumesForPause(sandboxID, v); err != nil {
 		sharedVolumeSnapshotMu.Unlock()
+		// A GUEST THAT NEVER ANSWERED IS NOT A REFUSAL, AND MUST NOT BRICK THE STOP.
+		//
+		// sandbox.stop is max_attempts=1 (hostCommandPolicy.ts). Returning an
+		// error here is therefore permanent: the row reverts to `running` with
+		// the redacted message the tenant never sees, and every later stop takes
+		// the identical path. Reproduced on allen-metal 2026-09-13 11:26:53 —
+		// cmd_01M2D8AAP1DH9YQ5ZZMWA9HNCQ, "the guest produced no mount verdict",
+		// sandbox unstoppable from then on.
+		//
+		// What is actually wrong in that state is the guest's virtio-fs stack,
+		// not the volume: after a --restore Cloud Hypervisor brings the old fs
+		// device's IDENTIFIER back without its PCI device, the replacement is
+		// add-fs'd with pci_device_id null, the guest never enumerates it, and
+		// the guest's mount stays bound to the dead device. Every I/O to the
+		// mount path then blocks in the kernel for ever — which is exactly why
+		// no exec can ever produce a verdict, and why asking again cannot help
+		// once the retry budget in quiesceJuiceFSVolumesForPause is spent.
+		//
+		// So take the answer the D-state wedge gate above already gives a guest
+		// whose I/O stack is stuck: stop DISK-ONLY. The memory image is poisoned
+		// — it would restore the same wedged mount — and discarding it makes the
+		// next /start cold-boot from the intact overlay, where the attachment is
+		// replayed onto a freshly enumerated device. Nothing is lost that a
+		// successful flush would have saved: the transport those bytes would
+		// have travelled is precisely the one that is gone.
+		//
+		// A DETERMINATE refusal (exit 82-86: umount(8) said no, the barrier
+		// could not be mounted, the mount table was unreadable) still fails the
+		// pause. That is the fence against snapshotting a live RW transport, and
+		// it is untouched.
+		if errors.Is(err, errJuiceFSGuestUnmountIndeterminate) {
+			log.Printf("[juicefs] pause quiesce got no mount verdict from %s: %v; stopping disk-only so the next start cold-boots a clean transport", sandboxID, err)
+			return stopDiskOnly(sandboxID, v,
+				"guest gave no JuiceFS mount verdict (virtio-fs transport wedged); memory snap would restore the same dead mount — cold-boot on next start", token)
+		}
 		return err
 	}
 	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
