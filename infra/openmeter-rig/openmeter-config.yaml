@@ -1,0 +1,83 @@
+# OpenMeter configuration for the Platinum shadow-metering evaluation rig.
+# Pinned to v1.0.0-beta.232. Metering only: ingest and meter query.
+#
+# Entitlements, subscriptions, invoicing, notifications and webhooks are the
+# commercial billing surface and are deliberately not enabled. Platinum's own
+# billing stays authoritative; this stack aggregates physical usage and nothing
+# else. `credits.enabled: false` is what keeps the balance/billing workers out
+# of the picture rather than merely leaving their containers unstarted.
+
+ingest:
+  kafka:
+    broker: kafka:9092
+    brokerAddressFamily: v4
+    socketKeepAliveEnable: true
+    topicMetadataRefreshInterval: 10s
+
+aggregation:
+  clickhouse:
+    address: clickhouse:9000
+
+sink:
+  # The upstream quickstart ships minCommitCount: 1, which commits a Kafka
+  # offset per event. Measured on this rig that caps the sink at roughly one
+  # event per second and a burst of 26k events needs hours to become queryable,
+  # while the sink worker sits at ~1% CPU: the bottleneck is the commit round
+  # trip, not processing. Batch the commits.
+  #
+  # The trade-off is the crash window. A sink crash can re-process up to this
+  # many events since the last commit; that is safe here only because Redis
+  # deduplication is on, which is a second reason it is not optional.
+  minCommitCount: 500
+  minCommitWaitTime: 1s
+  namespaceRefetch: 1s
+  namespaceRefetchTimeout: 1s
+  kafka:
+    brokers: kafka:9092
+    brokerAddressFamily: v4
+    socketKeepAliveEnable: true
+    topicMetadataRefreshInterval: 10s
+  # Deduplication is Redis-backed on purpose. The bare default is an in-process
+  # memory store that a restart erases, which would make replay tests lie.
+  # `expiration` is the hard bound on how long a replayed event id stays
+  # idempotent; past it the sink re-inserts and the aggregate double-counts,
+  # because the ClickHouse events table is plain MergeTree with no storage-level
+  # dedup. This value IS the exactly-once window, so it is set explicitly here
+  # rather than inherited.
+  dedupe:
+    enabled: true
+    driver: redis
+    config:
+      address: redis:6379
+      database: 0
+      expiration: 768h # 32d
+
+postgres:
+  url: postgres://postgres:postgres@postgres:5432/postgres?sslmode=disable
+  autoMigrate: migration
+
+# Commercial billing surface, off.
+credits:
+  enabled: false
+
+meters:
+  # Physical request counts exported from Platinum's native settlement.
+  #
+  # SUM, not COUNT: one event carries the delta settled by one transaction, so
+  # the meter must add quantities rather than count envelopes.
+  #
+  # The version is in the eventType, not only in the payload. A meter binds to
+  # exactly one eventType, so versioning the type is what forces a change in
+  # value semantics to become a new meter instead of silently reinterpreting
+  # history under the old one.
+  #
+  # groupBy carries sandbox only. Organization is already the subject, and
+  # user is deliberately absent: a request served for no particular member has
+  # no user, and an explicit null under a grouped path is rejected at ingest.
+  - slug: platinum_requests_v1
+    description: Platinum sandbox requests (shadow)
+    eventType: platinum.usage.requests.v1
+    aggregation: SUM
+    valueProperty: $.quantity
+    groupBy:
+      sandbox_id: $.sandbox_id
