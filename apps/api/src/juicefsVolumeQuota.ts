@@ -12,6 +12,7 @@ import { juicefsVolumeRateEvents, volumeAttachments, volumeSnapshots, volumes } 
 import { juicefsVolumeLimits, type JuicefsVolumeLimits } from './config';
 import {
   incomingJuicefsRwAttachmentsByVolume,
+  juicefsEffectiveRwAttachmentCap,
   juicefsRwAttachmentCapExceededVolume,
   type JuicefsAttachLimitInput,
 } from './juicefsAttachmentLimits';
@@ -148,7 +149,31 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
     ))
     .groupBy(volumeAttachments.volumeId);
   const existingByVolume = new Map(writers.map((row) => [row.volumeId, Number(row.count ?? 0)]));
-  const exceededVolumeId = juicefsRwAttachmentCapExceededVolume(existingByVolume, incomingByVolume, limits.juicefsVolumeMaxRwAttachments);
+  // Refuse a SECOND writer before the capacity number is consulted, and say so
+  // in its own code. Two sandboxes writing one file on a JuiceFS volume lose
+  // 24-38% of their appends and tear lines at the byte level, with every write
+  // returning success: the append offset is derived from each client's cached
+  // i_size (never atomically, in the JuiceFS client across hosts or in the
+  // guest kernel across virtio-fs), and the guest cannot serialise the writers
+  // itself because flock/fcntl do not cross the virtio-fs boundary. That is a
+  // property of the storage stack, not a quota, so it must not be reachable by
+  // raising juicefsVolumeMaxRwAttachments.
+  if (!limits.allowConcurrentWriters) {
+    const concurrentVolumeId = juicefsRwAttachmentCapExceededVolume(existingByVolume, incomingByVolume, 1);
+    if (concurrentVolumeId) {
+      throw new JuicefsVolumeLimitError(
+        'juicefs_concurrent_writers_unsupported',
+        'this volume already has a read-write attachment. A second concurrent writer is not admitted by default: '
+          + 'two sandboxes writing the SAME FILE lose and tear each other\'s writes with no error, because appends are '
+          + 'not atomic between sandboxes and flock/fcntl are not available inside a guest. Concurrent writers are safe '
+          + 'only while they never write the same file. An operator can grant juicefsVolumeAllowConcurrentWriters for '
+          + 'this organization once that is true of the workload',
+      );
+    }
+  }
+  const exceededVolumeId = juicefsRwAttachmentCapExceededVolume(
+    existingByVolume, incomingByVolume, juicefsEffectiveRwAttachmentCap(limits),
+  );
   if (exceededVolumeId) {
     throw new JuicefsVolumeLimitError('juicefs_rw_attachment_limit', `volume has reached its ${limits.juicefsVolumeMaxRwAttachments} read-write attachment limit`);
   }
