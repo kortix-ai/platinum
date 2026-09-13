@@ -2334,7 +2334,11 @@ app.get('/metrics', async (c) => {
     const juicefsAge = Number.isFinite(juicefsAt) ? Math.max(0, Math.floor((Date.now() - juicefsAt) / 1000)) : -1;
     const juicefsFresh = juicefs !== null && juicefsAge >= 0 && juicefsAge <= 60;
     const juicefsInt = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
-    const juicefsV2 = juicefs?.version === 2 ? juicefs : null;
+    // v3 is v2 plus the trash block, so every v2 series must keep reporting for
+    // a v3 host. `=== 2` here would have silently turned 20 host series to -1
+    // the moment the fleet rolled.
+    const juicefsV2 = juicefs?.version === 2 || juicefs?.version === 3 ? juicefs : null;
+    const juicefsV3 = juicefs?.version === 3 ? juicefs : null;
     const juicefsV2Int = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
     const jlbl = `{host_id="${r.id}"}`;
     juicefsHostLines.push(`platinum_juicefs_host_mount_healthy${jlbl} ${juicefsFresh && typeof juicefs.mountHealthy === 'boolean' ? (juicefs.mountHealthy ? 1 : 0) : -1}`);
@@ -2372,6 +2376,28 @@ app.get('/metrics', async (c) => {
       juicefsHostLines.push(`platinum_juicefs_host_lifecycle_latency_micros_total${kindLabel} ${juicefsV2Int(latency)}`);
       juicefsHostLines.push(`platinum_juicefs_host_lifecycle_failures_total${kindLabel} ${juicefsV2Int(failures)}`);
     }
+    // JuiceFS Trash: bytes a tenant deleted that are still occupying object
+    // storage, outside every volume quota, until the retention expires. -1 is
+    // "not measured", which is a different and much more interesting state than
+    // zero. No label names an org, a volume, or a path: the figure is
+    // filesystem-wide by design, not by omission.
+    //
+    // The series say `filesystem`, not `host`, on purpose, even though they
+    // carry host_id. `.trash` is ONE tree shared by every host that mounts the
+    // filesystem, so every host reports the SAME number from its own vantage
+    // point: `sum()` over these multiplies the reservoir by the fleet size.
+    // `max()` is the reading, and a spread between hosts is a measurement
+    // disagreement worth investigating, not more bytes.
+    const juicefsTrashOk = juicefsFresh && juicefsV3 !== null && juicefsV3.trashMeasured;
+    const juicefsTrashInt = (value: unknown) => juicefsTrashOk && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_measured${jlbl} ${juicefsFresh && juicefsV3 ? (juicefsV3.trashMeasured ? 1 : 0) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_bytes${jlbl} ${juicefsTrashInt(juicefsV3?.trashBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_inodes${jlbl} ${juicefsTrashInt(juicefsV3?.trashInodes)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_buckets${jlbl} ${juicefsTrashInt(juicefsV3?.trashBuckets)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_oldest_bucket_age_hours${jlbl} ${juicefsTrashInt(juicefsV3?.trashOldestBucketAgeHours)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_retention_days_declared${jlbl} ${juicefsFresh && juicefsV3 ? juicefsV3.trashRetentionDaysDeclared : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_retention_days_observed${jlbl} ${juicefsFresh && juicefsV3 && typeof juicefsV3.trashRetentionDaysObserved === 'number' ? juicefsV3.trashRetentionDaysObserved : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_observation_age_ms${jlbl} ${juicefsFresh && juicefsV3 ? juicefsV3.trashObservationAgeMillis : -1}`);
     juicefsHostLines.push(`platinum_juicefs_host_metrics_age_s${jlbl} ${juicefsAge}`);
   }
   const lines = [

@@ -37,6 +37,38 @@ grep -q 'juicefs-safe-log.sh' "$repo/infra/scripts/juicefs-mount.sh"
 grep -q 'PIPESTATUS' "$repo/infra/scripts/juicefs-mount.sh"
 grep -q -- '--heartbeat 1' "$repo/infra/scripts/juicefs-mount.sh"
 grep -Fq '"rmr", "--skip-trash"' "$repo/hosts/host-agent/cmd/host-agent/juicefs_confinement_linux.go"
+
+# JuiceFS Trash retention is DECLARED, not inherited. `juicefs format` used to
+# be called without --trash-days, so every deleted tenant byte was retained for
+# JuiceFS CE's built-in default in a filesystem-wide `.trash` that sits outside
+# every volume's directory quota, counted by nothing.
+grep -Fq ': "${PT_JUICEFS_TRASH_DAYS:=1}"' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -Fq -- '--trash-days "$PT_JUICEFS_TRASH_DAYS"' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -q 'PT_JUICEFS_TRASH_DAYS must be an integer between 0 and 30' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -q 'PT_JUICEFS_TRASH_DAYS must be an integer between 0 and 30' "$repo/infra/env.sh"
+grep -q 'PT_JUICEFS_TRASH_DAYS' "$repo/infra/scripts/apply-host-juicefs-env.sh"
+# Changing retention rewrites a format record every org and every volume share,
+# and lowering it to zero empties the existing trash for all of them at once.
+# It must never ride in as a side effect of a host reboot.
+grep -q 'PT_JUICEFS_TRASH_DAYS_APPLY:=0' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -q '\[ "\$PT_JUICEFS_TRASH_DAYS_APPLY" != 1 \] || \[ "\$PT_JUICEFS_BOOTSTRAP_OWNER" != 1 \]' "$repo/infra/scripts/juicefs-bootstrap.sh"
+# The shared carrier must never carry the apply gate: it is an operator action
+# on the bootstrap owner, not fleet configuration.
+grep -q 'PT_JUICEFS_TRASH_DAYS_APPLY must not be set in the shared carrier' "$repo/infra/env.sh"
+# A divergent retention is a policy problem, not a reason to refuse to mount.
+# reconcile_trash_days must never be able to fail the bootstrap.
+if grep -n 'reconcile_trash_days' "$repo/infra/scripts/juicefs-bootstrap.sh" | grep -q 'exit'; then
+  echo 'trash retention reconciliation can abort the JuiceFS bootstrap' >&2
+  exit 1
+fi
+# Retention is policy, never storage identity: putting it in the fingerprint
+# would cordon the whole fleet the moment an operator edited one number.
+if grep -q 'trash' "$repo/infra/scripts/juicefs-identity.sh"; then
+  echo 'trash retention leaked into the JuiceFS bootstrap identity' >&2
+  exit 1
+fi
+bash -n "$repo/infra/scripts/juicefs-bootstrap.sh"
+bash -n "$repo/infra/scripts/apply-host-juicefs-env.sh"
 grep -q 'restore-staging-' "$repo/hosts/host-agent/cmd/host-agent/juicefs_volumes.go"
 grep -q 'juicefsVersionInternalPath' "$repo/hosts/host-agent/cmd/host-agent/juicefs_volumes.go"
 source "$repo/infra/scripts/juicefs-identity.sh"

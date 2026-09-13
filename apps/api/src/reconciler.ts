@@ -80,6 +80,13 @@ import { validJuicefsCheckpointDrain } from './juicefsCheckpointProtocol';
 import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
 import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefsBootstrap, hostSupportsJuicefsSnapshots, juicefsBootstrapHostSqlGate, juicefsHostSqlGate, juicefsSnapshotHostSqlGate } from './juicefsHostCapability';
 import { getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, juicefsHostStageOperationId } from './juicefsVolumeOperations';
+import {
+  JUICEFS_OPERATION_MAX_ATTEMPTS, JUICEFS_RETRY_BASE_SECONDS, JUICEFS_RETRY_MAX_SECONDS,
+  JUICEFS_RETRY_JITTER_SECONDS, JUICEFS_UNCERTAIN_STUCK_AFTER_MS, JUICEFS_RETRY_PENDING_ERROR,
+  JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, JUICEFS_RETRY_STUCK_ALERT_KEY, JUICEFS_RETRY_EXHAUSTED_ERROR,
+  JUICEFS_RETRY_EXHAUSTED_RESOLUTION, juicefsFailureRetryDecision,
+} from './juicefsOperationRetry';
+import { captureMessage } from './observability';
 import { markJuicefsEvidenceCleanupConfirmed, reconcileJuicefsUsageEvidenceOutbox, recordVerifiedJuicefsUsageEvidence } from './juicefsUsageEvidence';
 import { markJuicefsGitEvidenceCleanupConfirmed, reconcileJuicefsGitUsageEvidenceOutbox, recordVerifiedJuicefsGitUsageEvidence } from './juicefsGitUsageEvidence';
 import { lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
@@ -1492,6 +1499,43 @@ class JuicefsLifecycleCompletionFence extends Error {
 }
 
 /**
+ * Is the resource this operation owns still in exactly the in-flight state the
+ * operation was dispatched against?
+ *
+ * A retry keeps the fence rather than releasing and re-arming it, so the fence
+ * must still be the one we hold. If a concurrent transition moved the volume or
+ * snapshot on, re-driving would be acting on a resource we no longer own: the
+ * correct answer is then the per-kind branch's own CAS, which fails loudly into
+ * `fenceLifecycleCompletion` instead of quietly re-driving.
+ *
+ * These predicates are deliberately the same ones the per-kind delete and
+ * snapshot-delete completion branches assert before they mutate anything.
+ */
+async function juicefsRetryFenceIntact(tx: any, row: {
+  kind: string; org_id: string; volume_id: string | null; snapshot_id: string | null;
+  expected: Record<string, unknown> | null;
+}): Promise<boolean> {
+  if (row.kind === 'delete') {
+    const expectedGeneration = Number(row.expected?.volumeGeneration);
+    if (!row.volume_id || !Number.isSafeInteger(expectedGeneration) || expectedGeneration <= 0) return false;
+    const [volume] = await tx.select({ id: volumes.id }).from(volumes).where(and(
+      eq(volumes.id, row.volume_id), eq(volumes.orgId, row.org_id), eq(volumes.driver, 'juicefs'),
+      eq(volumes.state, 'deleting'), eq(volumes.generation, expectedGeneration), isNull(volumes.deletedAt),
+    )).limit(1);
+    return Boolean(volume);
+  }
+  if (row.kind === 'snapshot_delete') {
+    if (!row.volume_id || !row.snapshot_id) return false;
+    const [snapshot] = await tx.select({ id: volumeSnapshots.id }).from(volumeSnapshots).where(and(
+      eq(volumeSnapshots.id, row.snapshot_id), eq(volumeSnapshots.volumeId, row.volume_id),
+      eq(volumeSnapshots.driver, 'juicefs'), eq(volumeSnapshots.state, 'deleting'), isNull(volumeSnapshots.deletedAt),
+    )).limit(1);
+    return Boolean(snapshot);
+  }
+  return false;
+}
+
+/**
  * Durable JuiceFS command completion is intentionally separate from the
  * legacy object-FUSE attachment reconciler. The operation's current command
  * id is a generation fence: a delayed/replayed terminal command can only
@@ -1621,6 +1665,49 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         await tx.update(juicefsVolumeOperations).set({ state: 'uncertain', error: 'invalid or mismatched JuiceFS completion evidence', updatedAt: new Date() })
           .where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
         return;
+      }
+
+      // A CLEAN host failure -- `done` false, nothing ambiguous, no manual
+      // fence -- used to be the one outcome with no path back: the operation
+      // went `failed`, its command already carried `max_attempts = 1`, and no
+      // query anywhere selected `failed`. Re-drive it instead, on a short
+      // leash, while holding every resource fence exactly as it stands.
+      //
+      // Holding the fence is the whole safety argument. The operation stays the
+      // live owner of its volume/snapshot, so the liveness guards elsewhere
+      // (`state IN ('pending','dispatched','uncertain')`) still refuse a second
+      // delete for the same resource, and nothing is rolled back and then
+      // re-armed -- re-arming is what could resurrect a deletion a tenant had
+      // already been told was abandoned. Release happens only when the bound is
+      // reached, and then it is today's exact terminal behaviour plus an alert.
+      if (!done && !ambiguous && !manualRequired) {
+        const retryDecision = juicefsFailureRetryDecision({
+          kind: row.kind, commandOp, errorMessage: row.error_message, attempt: op.attempt, hostId: row.host_id,
+        });
+        if (retryDecision.retry && !(row.kind === 'delete' && row.payload?.historicalTombstoneProof === true)
+          && await juicefsRetryFenceIntact(tx, row)) {
+          const readmitted = await tx.update(juicefsVolumeOperations).set({
+            state: 'uncertain', error: JUICEFS_RETRY_PENDING_ERROR, updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id),
+            eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
+          if (readmitted.length) return;
+          // The CAS lost to a concurrent transition; fall through so the
+          // per-kind branch applies its own fence rather than guessing.
+        }
+        // The bound is reached (or this failure is deterministic by contract).
+        // Terminalize exactly as before -- the resource is released, so a
+        // tenant can still re-issue the request themselves -- but say so.
+        if (retryDecision.retry === false && retryDecision.reason !== 'kind_not_retryable') {
+          postCommitCallbacks.push(() => captureMessage(
+            'a JuiceFS lifecycle operation stopped retrying and was left terminally failed',
+            'error',
+            {
+              alertKey: JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, operationId: row.id, kind: row.kind,
+              orgId: row.org_id, volumeId: row.volume_id, hostId: row.host_id,
+              attempt: op.attempt, reason: retryDecision.reason,
+            },
+          ));
+        }
       }
 
       if (cancellingUnmaterializedCreate) {
@@ -2845,7 +2932,34 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     SELECT o.id, o.org_id, o.volume_id, o.target_volume_id, o.kind, o.attachment_id, o.host_id, o.command_id, c.op, c.payload, c.sandbox_id
       FROM ${juicefsVolumeOperations} o JOIN ${hostCommands} c ON c.id = o.command_id
      WHERE o.state = 'uncertain' AND o.manual_required_at IS NULL
-       AND o.updated_at < NOW() - INTERVAL '15 seconds'
+       -- Bounded. Without this the loop was unbounded in both directions: a
+       -- status command that itself keeps failing is classified ambiguous, so
+       -- the operation returned to 'uncertain' and was replayed for ever.
+       AND o.attempt < ${JUICEFS_OPERATION_MAX_ATTEMPTS}
+       -- Growing backoff with a stable per-operation offset. The interval is
+       -- 15/30/60/120/240s by attempt (see juicefsRetryBackoffSeconds), and
+       -- hashtext(o.id) & 31 spreads a burst that failed in the same
+       -- millisecond across ~half a minute instead of waking it in lockstep.
+       -- Bitwise & on bigint is defined for negative inputs too: no abs() overflow.
+       AND o.updated_at < NOW() - make_interval(secs =>
+             LEAST(${JUICEFS_RETRY_BASE_SECONDS}::double precision
+                     * POWER(2, GREATEST(o.attempt - 1, 0)), ${JUICEFS_RETRY_MAX_SECONDS}::double precision)
+             -- No jitter on the FIRST re-drive. That is the one that converged
+             -- 122 of 178 commands in the measured run, and delaying it buys
+             -- nothing: a burst smaller than the per-cycle LIMIT goes out in
+             -- one cycle either way, and a burst larger than it is already
+             -- spread by the limit. Jitter exists to stop the same head of the
+             -- queue re-forming the identical burst on every later cycle and
+             -- starving the tail, which is an attempt>=2 problem.
+             + CASE WHEN o.attempt > 1
+                    THEN (hashtext(o.id)::bigint & ${JUICEFS_RETRY_JITTER_SECONDS - 1})::double precision
+                    ELSE 0 END)
+       -- Do not spend the attempt budget on a host that cannot answer. A
+       -- status command enqueued at a dead agent only sits 'pending', but it
+       -- still burns an attempt, so a host outage longer than the budget would
+       -- have manufactured stuck operations out of a host incident.
+       AND EXISTS (SELECT 1 FROM ${hosts} h
+                    WHERE h.id = o.host_id AND h.last_heartbeat > NOW() - INTERVAL '60 seconds')
      ORDER BY o.updated_at LIMIT 25
   `) as Array<{ id: string; org_id: string; volume_id: string | null; target_volume_id: string | null; kind: string; attachment_id: string | null; host_id: string | null; command_id: string; op: string; payload: Record<string, unknown>; sandbox_id: string | null }>;
   for (const row of rows) if (row.host_id) await db.transaction(async (tx) => {
@@ -3025,6 +3139,134 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     }
     wakeHost(row.host_id!);
   });
+}
+
+/**
+ * The loud end of the bounded retry.
+ *
+ * TERMINAL MUST BE LOUD. Before this existed, the two ways a JuiceFS operation
+ * could stop moving were both silent: `failed` (nothing selected it, no alert,
+ * and `deletion_error` was visible only to a client that kept polling a volume
+ * the API had already told it was being deleted) and `uncertain` with a fence
+ * the replayer refuses (attempt frozen, replayed never, listed nowhere an
+ * operator looks by default). This pass is the single place an operation is
+ * allowed to stop, and it is required to say so three ways at once:
+ *
+ *   1. an alert   -- `captureMessage` at `error`, one alertKey per CLASS so a
+ *                    burst is N events on one issue rather than N issues, which
+ *                    is how an alert earns being muted;
+ *   2. a state    -- either today's terminal `failed` with the resource
+ *                    released (so a tenant can still re-issue the request
+ *                    themselves), or `manual_required_at` +
+ *                    `manual_resolution = 'retry_exhausted'`, which
+ *                    `/internal/admin/juicefs` already counts and lists;
+ *   3. the journal -- a reconciler log line carrying the operation id.
+ *
+ * Releasing the resource at the bound, rather than pinning it, is deliberate:
+ * the stuck state a tenant can escape themselves is strictly better than one
+ * only an operator can clear, and it keeps the terminal semantics of this
+ * change identical to the terminal semantics before it.
+ */
+export async function retireExhaustedJuicefsOperations(): Promise<number> {
+  const stuckSeconds = Math.round(JUICEFS_UNCERTAIN_STUCK_AFTER_MS / 1000);
+  const rows = await db.execute(sql`
+    SELECT o.id, o.org_id, o.kind, o.volume_id, o.snapshot_id, o.host_id, o.attempt, o.expected,
+           (o.attempt >= ${JUICEFS_OPERATION_MAX_ATTEMPTS}) AS budget_spent
+      FROM ${juicefsVolumeOperations} o
+     WHERE o.state = 'uncertain' AND o.manual_required_at IS NULL
+       AND (
+         o.attempt >= ${JUICEFS_OPERATION_MAX_ATTEMPTS}
+         -- The frozen-attempt case: the replayer's resource fence refuses this
+         -- operation, so no attempt bound can ever fire for it. Only retire it
+         -- while its host is actually answering -- otherwise a host outage
+         -- would manufacture manual fences out of an incident that already
+         -- has its own alerting.
+         OR (o.updated_at < NOW() - make_interval(secs => ${stuckSeconds}::double precision)
+             AND EXISTS (SELECT 1 FROM ${hosts} h
+                          WHERE h.id = o.host_id AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'))
+       )
+     ORDER BY o.updated_at LIMIT 50
+  `) as Array<{
+    id: string; org_id: string; kind: string; volume_id: string | null; snapshot_id: string | null;
+    host_id: string | null; attempt: number; expected: Record<string, unknown> | null; budget_spent: boolean;
+  }>;
+  let retired = 0;
+  for (const row of rows) {
+    // Same canonical lock order as admission and completion: org -> volume ->
+    // snapshot -> operation. Taking the operation first would deadlock against
+    // a completion holding the resource and waiting for this operation.
+    const outcome = await db.transaction(async (tx): Promise<'released' | 'manual' | 'skipped'> => {
+      await lockJuicefsVolumeOrgInTransaction(tx, row.org_id);
+      if (row.volume_id) await tx.select({ id: volumes.id }).from(volumes)
+        .where(eq(volumes.id, row.volume_id)).for('update');
+      if (row.snapshot_id) await tx.select({ id: volumeSnapshots.id }).from(volumeSnapshots)
+        .where(eq(volumeSnapshots.id, row.snapshot_id)).for('update');
+      const [op] = await tx.select().from(juicefsVolumeOperations)
+        .where(eq(juicefsVolumeOperations.id, row.id)).limit(1).for('update');
+      if (!op || op.state !== 'uncertain' || op.manualRequiredAt) return 'skipped';
+      // The operation may have converged, or been replayed, between the read
+      // above and this lock. Re-check the retirement condition under the lock
+      // rather than retiring on a stale snapshot.
+      const budgetSpent = op.attempt >= JUICEFS_OPERATION_MAX_ATTEMPTS;
+      if (!budgetSpent && op.updatedAt.getTime() > Date.now() - JUICEFS_UNCERTAIN_STUCK_AFTER_MS) return 'skipped';
+      // Identical to the terminal branch in reconcileJuicefsVolumeOperations:
+      // an operation that is retired must land in exactly the state a
+      // single-attempt failure landed in before bounded retry existed.
+      const failure = 'juicefs_host_command_failed';
+      let released = false;
+      if (op.kind === 'delete' && op.volumeId) {
+        const expectedGeneration = Number((op.expected as Record<string, unknown> | null)?.volumeGeneration);
+        const priorState = (op.expected as Record<string, unknown> | null)?.priorState === 'failed' ? 'failed' : 'available';
+        if (Number.isSafeInteger(expectedGeneration) && expectedGeneration > 0) {
+          const applied = await tx.update(volumes).set({ state: priorState, deletionError: failure, deletionStartedAt: null })
+            .where(and(eq(volumes.id, op.volumeId), eq(volumes.orgId, op.orgId), eq(volumes.driver, 'juicefs'),
+              eq(volumes.state, 'deleting'), eq(volumes.generation, expectedGeneration), isNull(volumes.deletedAt)))
+            .returning({ id: volumes.id });
+          released = applied.length === 1;
+        }
+      } else if (op.kind === 'snapshot_delete' && op.snapshotId && op.volumeId) {
+        const applied = await tx.update(volumeSnapshots).set({ state: 'failed', error: failure, stagingCleanupAfter: new Date() })
+          .where(and(eq(volumeSnapshots.id, op.snapshotId), eq(volumeSnapshots.volumeId, op.volumeId),
+            eq(volumeSnapshots.driver, 'juicefs'), eq(volumeSnapshots.state, 'deleting')))
+          .returning({ id: volumeSnapshots.id });
+        released = applied.length === 1;
+      }
+      if (released) {
+        const finished = await tx.update(juicefsVolumeOperations).set({
+          state: 'failed', error: failure, completedAt: new Date(), updatedAt: new Date(),
+        }).where(and(eq(juicefsVolumeOperations.id, op.id), eq(juicefsVolumeOperations.state, 'uncertain'),
+          isNull(juicefsVolumeOperations.manualRequiredAt))).returning({ id: juicefsVolumeOperations.id });
+        return finished.length ? 'released' : 'skipped';
+      }
+      // Nothing could be released against its own resource -- either the kind
+      // owns no volume/snapshot fence, or the fence moved on. Never guess a
+      // rollback for a resource we no longer own: expose it as a durable
+      // operator fence instead, on the surface that already lists them.
+      const fenced = await tx.update(juicefsVolumeOperations).set({
+        manualRequiredAt: new Date(), manualResolution: JUICEFS_RETRY_EXHAUSTED_RESOLUTION,
+        error: JUICEFS_RETRY_EXHAUSTED_ERROR, updatedAt: new Date(),
+      }).where(and(eq(juicefsVolumeOperations.id, op.id), eq(juicefsVolumeOperations.state, 'uncertain'),
+        isNull(juicefsVolumeOperations.manualRequiredAt))).returning({ id: juicefsVolumeOperations.id });
+      return fenced.length ? 'manual' : 'skipped';
+    });
+    if (outcome === 'skipped') continue;
+    retired += 1;
+    const detail = {
+      operationId: row.id, kind: row.kind, orgId: row.org_id, volumeId: row.volume_id,
+      snapshotId: row.snapshot_id, hostId: row.host_id, attempt: row.attempt,
+      budgetSpent: row.budget_spent, maxAttempts: JUICEFS_OPERATION_MAX_ATTEMPTS,
+    };
+    if (outcome === 'released') {
+      console.warn(`[reconciler] JuiceFS ${row.kind} ${row.id} exhausted ${JUICEFS_OPERATION_MAX_ATTEMPTS} attempts; resource released as failed`);
+      captureMessage('a JuiceFS lifecycle operation exhausted its bounded retries', 'error',
+        { alertKey: JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, ...detail });
+    } else {
+      console.warn(`[reconciler] JuiceFS ${row.kind} ${row.id} is stuck and now requires manual recovery`);
+      captureMessage('a JuiceFS lifecycle operation is stuck and cannot be retried or terminalized', 'error',
+        { alertKey: JUICEFS_RETRY_STUCK_ALERT_KEY, ...detail });
+    }
+  }
+  return retired;
 }
 
 /**
@@ -4754,6 +4996,9 @@ async function cycle(): Promise<void> {
   await reconcileSharedVolumeAttachments();
   await reconcileJuicefsVolumeOperations();
   await replayUncertainJuicefsOperations();
+  // Runs after the replayer, never before: an operation that is about to be
+  // re-driven this cycle must get that chance before anything retires it.
+  await retireExhaustedJuicefsOperations();
   await dispatchDeletedSandboxJuicefsDetaches();
   await reconcileJuicefsHostEnrollments();
   await reconcileJuicefsSnapshotRetention();

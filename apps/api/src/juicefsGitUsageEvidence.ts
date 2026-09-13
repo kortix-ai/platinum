@@ -146,7 +146,12 @@ export async function reconcileJuicefsGitUsageEvidenceOutbox(limit = 50): Promis
   for (let i = 0; i < Math.min(Math.max(limit, 0), 100); i++) {
     const item: (PendingDelivery & { skipped?: boolean }) | null = await db.transaction(async (tx) => {
       const rows = await tx.execute(sql`
-        SELECT o.id AS outbox_id, o.org_id, o.project_id, o.sample_id, s.reconciliation_generation
+        -- Same defect as the volume outbox: tx.execute returns raw driver
+        -- rows, so unaliased columns arrive snake_case while the cast below
+        -- promises camelCase. Every field read was undefined, and the one that
+        -- reached a bind parameter killed the whole reconciler cycle.
+        SELECT o.id AS "outboxId", o.org_id AS "orgId", o.project_id AS "projectId",
+               o.sample_id AS "sampleId", s.reconciliation_generation AS "reconciliationGeneration"
           FROM ${juicefsGitUsageEvidenceOutbox} o
           JOIN ${juicefsGitUsageEvidenceSamples} s ON s.id = o.sample_id
          WHERE o.state = 'pending' AND o.available_at <= NOW()

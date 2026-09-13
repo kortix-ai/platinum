@@ -245,6 +245,29 @@ type juicefsHeartbeatMetrics struct {
 	SnapshotFailures       int64 `json:"snapshotFailures,omitempty"`
 	GitLatencyMicros       int64 `json:"gitLatencyMicros,omitempty"`
 	GitFailures            int64 `json:"gitFailures,omitempty"`
+	// v3 adds the JuiceFS Trash reservoir: the bytes a tenant `rm` moved out of
+	// its volume's quota and into the filesystem-wide `.trash`, and the
+	// retention that governs how long they stay there. Every field is a
+	// host-global aggregate; none of them names an org, a volume, a path, or a
+	// file. See juicefs_trash.go, and juicefsTrashAttributionVerdict in
+	// particular, for why there is no per-volume breakdown here.
+	//
+	// TrashMeasured is a pointer so that the ENTIRE v3 block is absent from a
+	// v1/v2 payload, which the control plane validates strictly. When it is
+	// present and false, the numbers below are meaningless and must be
+	// projected as unavailable rather than as zero.
+	TrashMeasured *bool `json:"trashMeasured,omitempty"`
+	TrashPresent  *bool `json:"trashPresent,omitempty"`
+	// Declared is this host's policy; Observed is what the filesystem's own
+	// format record says. A divergence between them is the operator signal that
+	// a declared retention was never applied.
+	TrashRetentionDaysDeclared int64  `json:"trashRetentionDaysDeclared,omitempty"`
+	TrashRetentionDaysObserved *int64 `json:"trashRetentionDaysObserved,omitempty"`
+	TrashBytes                 int64  `json:"trashBytes,omitempty"`
+	TrashInodes                int64  `json:"trashInodes,omitempty"`
+	TrashBuckets               int64  `json:"trashBuckets,omitempty"`
+	TrashOldestBucketAgeHours  *int64 `json:"trashOldestBucketAgeHours,omitempty"`
+	TrashObservationAgeMillis  int64  `json:"trashObservationAgeMillis,omitempty"`
 }
 
 var juicefsMetricCounters struct {
@@ -350,9 +373,45 @@ func juicefsHeartbeatMetricSnapshot() juicefsHeartbeatMetrics {
 			m.DetachLatencyMicros, m.DetachFailures = juicefsMetricCounter(juicefsMetricCounters.detachLatency.Load()), juicefsMetricCounter(juicefsMetricCounters.detachFailures.Load())
 			m.SnapshotLatencyMicros, m.SnapshotFailures = juicefsMetricCounter(juicefsMetricCounters.snapshotLatency.Load()), juicefsMetricCounter(juicefsMetricCounters.snapshotFailures.Load())
 			m.GitLatencyMicros, m.GitFailures = juicefsMetricCounter(juicefsMetricCounters.gitLatency.Load()), juicefsMetricCounter(juicefsMetricCounters.gitFailures.Load())
+			juicefsApplyTrashMetrics(&m, c, time.Now())
 		}
 	}
 	return m
+}
+
+// juicefsApplyTrashMetrics promotes the snapshot to v3 once a trash observation
+// exists. It is v2's exact pattern and carries v2's exact deploy constraint:
+// the control plane validates juicefsMetrics strictly and rejects the WHOLE
+// heartbeat body on an unknown shape, so a v3 agent beating at a v2-only
+// control plane loses every capability and ages out to `lost`. THE CONTROL
+// PLANE SHIPS FIRST. There is no host-side switch for this on purpose — a
+// default-off telemetry flag is how a fix ships dead — the ordering is the
+// deploy's job, exactly as it was for v2.
+//
+// The first beats after a restart carry no observation yet and stay at v2
+// rather than reporting a zero reservoir that has not been looked at.
+func juicefsApplyTrashMetrics(m *juicefsHeartbeatMetrics, c juicefsConfig, now time.Time) {
+	obs, have, age := juicefsTrashSnapshot(c, now)
+	if !have {
+		return
+	}
+	measured, present := obs.Measured, obs.Present
+	m.Version = 3
+	m.TrashMeasured, m.TrashPresent = &measured, &present
+	m.TrashRetentionDaysDeclared = obs.DeclaredRetentionDays
+	if obs.ObservedRetentionKnown {
+		observed := obs.ObservedRetentionDays
+		m.TrashRetentionDaysObserved = &observed
+	}
+	m.TrashObservationAgeMillis = juicefsMetricCounter(uint64(max(age.Milliseconds(), 0)))
+	if !measured {
+		return
+	}
+	m.TrashBytes, m.TrashInodes, m.TrashBuckets = obs.Bytes, obs.Inodes, obs.Buckets
+	if obs.OldestBucketKnown {
+		oldest := obs.OldestBucketAgeHours
+		m.TrashOldestBucketAgeHours = &oldest
+	}
 }
 
 // JuiceFS exposes its client counters only on the host-local metrics listener.
@@ -684,6 +743,15 @@ func juicefsConfigFromEnv() (juicefsConfig, error) {
 	}
 	if gitEnabled := os.Getenv("PT_JUICEFS_GIT_WORKSPACES_ENABLED"); gitEnabled != "" && gitEnabled != "0" && gitEnabled != "1" {
 		return juicefsConfig{}, errors.New("PT_JUICEFS_GIT_WORKSPACES_ENABLED must be 0 or 1")
+	}
+	// Fail closed on a malformed trash retention. A retention that cannot be
+	// parsed is the failure this whole file exists to stop: an unexamined
+	// value silently governing how long every tenant's deleted bytes are kept
+	// outside every quota. `apply-host-juicefs-env.sh` refuses a bad value
+	// before it can ever reach a host, so reaching here means the carrier was
+	// edited by hand. See juicefs_trash.go for the declared default and why.
+	if _, err := juicefsTrashRetentionDays(); err != nil {
+		return juicefsConfig{}, err
 	}
 	var err error
 	if c.CacheSizeMiB, err = strconv.ParseInt(strings.TrimSpace(os.Getenv("PT_JUICEFS_CACHE_SIZE_MIB")), 10, 64); err != nil || c.CacheSizeMiB < 1024 {
