@@ -24,7 +24,8 @@ import { getOrgPeriodUsage } from './billing';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
-import { GATE_MAX_AGE_MS } from './spendGatePolicy';
+import { GATE_MAX_AGE_MS, staleGatePolicy, setStaleGatePolicy, warnStaleGate } from './spendGatePolicy';
+import { cfgString, K } from './config';
 import { capabilityLost } from './capabilityLoss';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
@@ -218,8 +219,22 @@ export function monthStartMs(now = Date.now()): number {
 export function isOverLimit(orgId: string, now = Date.now()): boolean {
   const e = overLimitCache.get(orgId);
   if (!e || !e.over) return false;
+  // A verdict from ANOTHER PERIOD always falls open, under either policy: the
+  // org's spend genuinely reset at the month boundary, so the old answer is not
+  // stale — it is about a different question.
   if (e.periodStart !== monthStartMs(now)) { gateCounters.stalePeriod++; return false; }
-  if (now - e.at > GATE_MAX_AGE_MS) { gateCounters.staleAge++; return false; }
+  if (now - e.at > GATE_MAX_AGE_MS) {
+    gateCounters.staleAge++;
+    const policy = staleGatePolicy();
+    // SAY SO. The counter behind platinum_spend_gate_failopen_total has always
+    // existed and nothing an operator reads ever mentioned it, so a platform
+    // that had stopped enforcing spend limits looked exactly like one with no
+    // org over its limit.
+    warnStaleGate('org', orgId, now - e.at, policy, now);
+    // 'last_known' refuses to FORGET a block; it never invents one, because
+    // this line is only reached for an entry whose verdict was already `over`.
+    return policy === 'last_known';
+  }
   return true;
 }
 
@@ -311,6 +326,11 @@ export async function evaluateSpendLimits(only?: string[], opts?: { notify?: boo
   // an empty cache fails open on every limit it is asked to enforce.
   const notify = opts?.notify !== false;
   const ex: Executor = opts?.ex ?? db;
+  // Pushed in rather than read inside the gate, so spendGatePolicy.ts keeps the
+  // property that made it a separate module: it imports nothing. Every process
+  // runs this sweep once a minute (followers through startSpendLimitRefresher),
+  // so the policy is never more than one cycle stale anywhere in the fleet.
+  setStaleGatePolicy(cfgString(K.SPEND_LIMIT_STALE_POLICY));
   const scopeLit = only ? idArrayLiteral(only) : null;
   if (only && !scopeLit) return;   // explicit-but-unusable scope matches nothing
   const rows = (await ex.execute(sql`
@@ -366,6 +386,30 @@ export async function evaluateSpendLimits(only?: string[], opts?: { notify?: boo
     if (!slowestOrg || ms > slowestOrg.ms) slowestOrg = { orgId: row.org_id, ms };
   }
   noteSweep(Date.now() - sweepStart, perOrgMs, slowestOrg);
+
+  // THE HEARTBEAT, and it is the only thing outside this process that can tell
+  // whether limits are being enforced at all.
+  //
+  // Everything else about this sweep is in-process: the cache, the counters, the
+  // fail-open. A control plane whose evaluator has stopped looks, from the
+  // database, exactly like one where no org is over its limit. Stamping the
+  // completion instant makes "the evaluator is alive" a fact alert-cron can
+  // check (see spendGateStaleSec) without reaching into a process.
+  //
+  // Leader only (notify), one indexed upsert per cycle, and OUTSIDE any
+  // transaction. Deliberately not in the config REGISTRY — it is runtime state,
+  // not an operator setting, and loadConfig ignores unknown keys. Same pattern
+  // alert-cron uses for alert.last_delivered.
+  if (notify && !only) {
+    try {
+      await db.execute(sql`
+        INSERT INTO app_config (key, value, updated_by, updated_at)
+        VALUES ('billing.spend_gate_evaluated_at', to_jsonb(now()::text), 'spend-limits', now())
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
+    } catch (e: any) {
+      console.warn(`[spend-limits] heartbeat write failed: ${e?.message ?? e}`);
+    }
+  }
 
   // Evict stale entries. On a FULL sweep the query above is the complete set of
   // orgs that have any limit at all, so anything still in the cache no longer has

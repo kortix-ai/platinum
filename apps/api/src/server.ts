@@ -78,6 +78,7 @@ import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
+import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed } from './memoryWatch';
@@ -2228,6 +2229,7 @@ app.get('/metrics', async (c) => {
   await ledgerDedupReady().catch(() => {});
   const guard = ledgerGuardReport();
   const bhm = await readBillingHealth(db);
+  const sampler = billingSamplerCounters();
   // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
   // path. The three checks behind it are bounded but they are still three
   // statements against the accounting tables, and running them per scrape would
@@ -2467,9 +2469,27 @@ app.get('/metrics', async (c) => {
     `# TYPE aec_billing_micros_last_hour counter`,
     `aec_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
     // ── billing settlement, admission and accounting health ────────────────
-    `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox. Climbs when the sampler stalls; MAX_SAMPLE_SECS caps what a single cycle can recover, so a sustained climb is lost revenue.`,
+    `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox with a billable cpu/ram shape. MAX_SAMPLE_SECS caps what ONE cycle bills, but the watermark now advances only to the instant billed, so a backlog drains at ~15x wall-clock instead of being forgiven. A climb is deferred revenue and a settlement-latency problem; only platinum_billing_forgiven_secs_total is revenue actually written off.`,
     `# TYPE platinum_billing_oldest_unsettled_compute_s gauge`,
     `platinum_billing_oldest_unsettled_compute_s ${Number(bhm.oldest_unsettled_compute_s ?? 0)}`,
+    `# HELP platinum_billing_oldest_unsettled_storage_s Age of the oldest unsettled STORAGE watermark, including sandboxes in 'stopped' — whose rootfs still accrues while the compute gauge above cannot see them at all.`,
+    `# TYPE platinum_billing_oldest_unsettled_storage_s gauge`,
+    `platinum_billing_oldest_unsettled_storage_s ${Number(bhm.oldest_unsettled_storage_s ?? 0)}`,
+    `# HELP platinum_billing_sample_cycles_total Uptime-sampler cycles this process has completed. Denominator for the batch-stop rate below.`,
+    `# TYPE platinum_billing_sample_cycles_total counter`,
+    `platinum_billing_sample_cycles_total ${sampler.cycles}`,
+    `# HELP platinum_billing_sample_batch_stops_total Cycles that exhausted the per-cycle batch budget with candidates still unread. The unread tail is settled on a later cycle, so this is settlement latency rather than lost revenue — but it means the fleet has outgrown one cycle's scan.`,
+    `# TYPE platinum_billing_sample_batch_stops_total counter`,
+    `platinum_billing_sample_batch_stops_total ${sampler.batchStops}`,
+    `# HELP platinum_billing_capped_intervals_total Intervals clamped to MAX_SAMPLE_SECS. Deferred (the watermark advances only to the instant billed), not destroyed.`,
+    `# TYPE platinum_billing_capped_intervals_total counter`,
+    `platinum_billing_capped_intervals_total ${sampler.cappedIntervals}`,
+    `# HELP platinum_billing_forgiven_secs_total Metered seconds DELIBERATELY written off because a sandbox was further behind than billing.max_arrears_secs. The only place this system destroys billable time. Any increase is a money decision and should be read alongside platinum_billing_forgiven_sandboxes_total.`,
+    `# TYPE platinum_billing_forgiven_secs_total counter`,
+    `platinum_billing_forgiven_secs_total ${sampler.forgivenSecs}`,
+    `# HELP platinum_billing_forgiven_sandboxes_total Sandboxes that carried such a write-off.`,
+    `# TYPE platinum_billing_forgiven_sandboxes_total counter`,
+    `platinum_billing_forgiven_sandboxes_total ${sampler.forgivenSandboxes}`,
     `# HELP platinum_request_meter_backlog Requests captured in PROCESS MEMORY and not yet settled. An abrupt termination loses exactly this (see #933), so it is the size of the accepted data-loss window, not a queue depth.`,
     `# TYPE platinum_request_meter_backlog gauge`,
     `platinum_request_meter_backlog{state="active"} ${meter.active}`,

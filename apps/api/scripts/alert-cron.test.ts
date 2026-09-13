@@ -13,6 +13,9 @@ const cfg: Config = {
   denialWindowMin: 10, denialCountThreshold: 1,
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
+  billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
+  billingUnsettledWarnSec: 900, billingUnsettledCritSec: 3600,
+  spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
@@ -261,12 +264,21 @@ const CHECK_KEYS = [
   // not cut over and cannot fire before one exists.
   'writerFenceHits',
   'fenceMissing',
-  'stuckStopping',
+  // The uptime sampler's own scan budget: the cause (the fleet no longer fits
+  // in one cycle) and the consequence (watermarks ageing). Appended last, so
+  // the positional script above keeps binding every earlier check to the same
+  // metric it always did.
+  'billingSampleCeilingPct',
+  'billingUnsettledSec',
+  // The spend-limit evaluator's heartbeat: the only database-visible evidence
+  // that limits are being enforced at all.
+  'spendGateStaleSec',
   // Shadow-usage retention. Both are one index probe on the partial
   // (delivered_at) WHERE state = 'delivered' index and both return 0 on a fleet
   // that has never captured anything.
   'usageExportRetentionLagSec',
   'usageExportUnprunedAgeSec',
+  'stuckStopping',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -1113,6 +1125,7 @@ test('a sandbox stuck in stopping pages, and the page says where to look', () =>
   expect(hit!.count).toBe(4);
   expect(hit!.message).toContain('409');
   expect(hit!.message).toContain('journalctl -u platinum-host-agent');
+  // The command's own error text was the wrong lead on the day.
   expect(hit!.message).toContain("Do NOT read 'host-agent crash?'");
 });
 

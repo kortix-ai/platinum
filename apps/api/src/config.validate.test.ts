@@ -286,6 +286,11 @@ describe('the validation hook itself', () => {
       // The internal resume epoch is a timestamp and must remain parseable for
       // every writer that floors a post-resume interval at it.
       'billing.resume_at',
+      // Closed enum, and a money decision: it says what the spend-limit gate
+      // answers once a cached verdict has expired. A typo coerced at read time
+      // would silently pick a posture nobody chose, for every org with a hard
+      // limit, in the window where the evaluator is already failing.
+      'billing.spend_limit_stale_policy',
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',

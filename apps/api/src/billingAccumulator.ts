@@ -67,10 +67,53 @@ export function deltaFor(rows: readonly MeteredRow[]): SandboxDelta {
  * MUST stay identical to spendLimits.monthStartMs — 1st of the month, UTC. If
  * these two ever disagree the enforcement reader looks up a period the writer
  * never wrote, and a spend limit silently evaluates against zero.
+ *
+ * THE ARGUMENT IS THE INSTANT THE USAGE ENDS, never the instant it is settled.
+ * They are the same in an ordinary cycle and stopped being the same once a
+ * clamped settlement could cover an interval that ends before the sample: an
+ * interval ending 31 August 23:15 and settled at 00:10 on 1 September is August
+ * usage. billingFinalize passes `endAt` for exactly this reason, and
+ * requestMeter accrues a request captured at 23:00 and settled after midnight
+ * to the OLD period.
  */
 export function periodStartMs(atMs: number): number {
   const d = new Date(atMs);
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+}
+
+/**
+ * Split one sandbox's rows into the periods the intervals they cover END in.
+ *
+ * Ordinarily this returns a single entry: every row of a cycle carries the same
+ * `tsMs`, the sample instant. It returns two when a settlement is CLAMPED across
+ * a month boundary — the row's ts is then the end of the interval actually
+ * billed, which can be in the previous month — or when a sandbox's compute is
+ * clamped into one month while its storage, anchored separately, settles in the
+ * next.
+ *
+ * The caller must keep the split all the way through: one accrual row and one
+ * ledger debit per period, or an August charge is recorded against September.
+ */
+export function deltasByPeriod(
+  rows: readonly (MeteredRow & { tsMs: number })[],
+  fallbackPeriodMs: number,
+): Map<number, SandboxDelta> {
+  const out = new Map<number, SandboxDelta>();
+  for (const r of rows) {
+    // A row whose ts is unusable cannot be attributed to an interval, so it
+    // accrues to the caller's own period rather than being dropped. Money must
+    // never disappear because a timestamp was malformed.
+    const at = Number(r.tsMs);
+    const key = Number.isFinite(at) ? periodStartMs(at) : fallbackPeriodMs;
+    const bucket = out.get(key) ?? { ...ZERO_DELTA };
+    const folded = deltaFor([r]);
+    bucket.cpuSecs += folded.cpuSecs;
+    bucket.ramGibSecs += folded.ramGibSecs;
+    bucket.storageGibSecs += folded.storageGibSecs;
+    bucket.micros += folded.micros;
+    out.set(key, bucket);
+  }
+  return out;
 }
 
 /**
@@ -116,7 +159,7 @@ export function lit(v: string): string {
 }
 
 /** Per-(org, period) totals for one batch, for the period upserts. */
-export type PeriodDelta = { orgId: string; micros: number; settles: number };
+export type PeriodDelta = { orgId: string; periodMs: number; micros: number; settles: number };
 export type PeriodUserDelta = PeriodDelta & { userId: string };
 
 /**
@@ -126,24 +169,39 @@ export type PeriodUserDelta = PeriodDelta & { userId: string };
  * must contribute no accrual either. Sandboxes with a null user_id accrue to the
  * org total only — there is no user to attribute them to, and inventing one
  * would corrupt per-member caps.
+ *
+ * KEYED BY PERIOD, not merely stamped with one afterwards. A batch can settle a
+ * sandbox whose clamped interval ended last month alongside one that ended this
+ * month, and those have to land in different rows; folding them into a single
+ * total and labelling it with the sample's month is how last month's usage gets
+ * recorded against this month.
+ *
+ * `settles` counts (sandbox, period) pairs, which is what the reconciler reads
+ * it as — its tolerance is one microdollar of rounding per settlement that
+ * accrued to the row — so a sandbox contributing to two periods contributes one
+ * to each.
  */
 export function periodDeltas(
   winners: readonly { id: string; orgId: string; userId?: string | null }[],
-  deltaById: ReadonlyMap<string, SandboxDelta>,
+  deltaById: ReadonlyMap<string, ReadonlyMap<number, SandboxDelta>>,
 ): { org: PeriodDelta[]; user: PeriodUserDelta[] } {
   const org = new Map<string, PeriodDelta>();
   const user = new Map<string, PeriodUserDelta>();
   for (const w of winners) {
-    const d = deltaById.get(w.id);
-    if (!d || !Number.isFinite(d.micros) || d.micros === 0) continue;
-    const o = org.get(w.orgId) ?? { orgId: w.orgId, micros: 0, settles: 0 };
-    o.micros += d.micros; o.settles += 1;
-    org.set(w.orgId, o);
-    if (w.userId) {
-      const k = `${w.orgId}\u0000${w.userId}`;
-      const u = user.get(k) ?? { orgId: w.orgId, userId: w.userId, micros: 0, settles: 0 };
-      u.micros += d.micros; u.settles += 1;
-      user.set(k, u);
+    const byPeriod = deltaById.get(w.id);
+    if (!byPeriod) continue;
+    for (const [periodMs, d] of byPeriod) {
+      if (!Number.isFinite(d.micros) || d.micros === 0) continue;
+      const ok = `${w.orgId}\u0000${periodMs}`;
+      const o = org.get(ok) ?? { orgId: w.orgId, periodMs, micros: 0, settles: 0 };
+      o.micros += d.micros; o.settles += 1;
+      org.set(ok, o);
+      if (w.userId) {
+        const k = `${w.orgId}\u0000${w.userId}\u0000${periodMs}`;
+        const u = user.get(k) ?? { orgId: w.orgId, userId: w.userId, periodMs, micros: 0, settles: 0 };
+        u.micros += d.micros; u.settles += 1;
+        user.set(k, u);
+      }
     }
   }
   return { org: [...org.values()], user: [...user.values()] };

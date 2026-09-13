@@ -1133,6 +1133,54 @@ export const REGISTRY: Record<string, CfgDef> = {
   // sampling cadence: a box legitimately runs a little past $0.
   // BOUNDED (0..10080 = 7 days): the reaper's grace window. Unbounded, a typo
   // could park it far enough out that no negative org is ever stopped.
+  // HOW FAR BEHIND A SANDBOX MAY FALL BEFORE THE EXCESS IS WRITTEN OFF.
+  //
+  // The sampler bills at most MAX_SAMPLE_SECS (900) per sandbox per cycle, and
+  // the watermark now advances only to the instant actually billed, so a backlog
+  // DRAINS at roughly 15x wall-clock instead of being forgiven. That is the right
+  // default — the alternative destroyed 9.5% of revenue under ordinary peak load
+  // — but an unbounded catch-up is its own hazard: a fleet that stopped settling
+  // for a month would eventually present one customer with a month of arrears in
+  // a single invoice, for usage they were never charged for as it happened.
+  //
+  // So the catch-up is bounded. Anything older than this is skipped: the
+  // watermark jumps over it, the seconds are NOT billed, and every one of them is
+  // counted into platinum_billing_forgiven_secs_total and logged with the sandbox
+  // id. The loss is explicit and alarmed rather than silent and structural, which
+  // is the whole difference from the behaviour this replaces.
+  //
+  // 24h is deliberately far outside normal operation: at a 15x drain rate a
+  // sandbox only reaches it if settlement has been broken for over a day, at
+  // which point billing a day-and-a-half lump is a decision somebody should make
+  // knowingly. 0 disables the write-off entirely (unbounded catch-up).
+  // WHAT AN EXPIRED SPEND-LIMIT VERDICT MEANS. See spendGatePolicy.ts for the
+  // full argument; in short, the gate caches a per-org verdict for 10 minutes
+  // and then discards it, which means a sweep that stops completing silently
+  // stops enforcing every limit it was computing. 'open' is the shipped
+  // behaviour and stays the default; 'last_known' keeps serving the last
+  // computed verdict instead, so an org already found over its limit is not
+  // un-blocked by the evaluator falling behind.
+  // HOW LONG ONE SETTLEMENT MAY PIN AN ORG'S WALLET ROW.
+  //
+  // The sampler debits every org in a batch inside one transaction, so the first
+  // org's credit_accounts row is locked until COMMIT: measured 679 ms at 500
+  // orgs and 942 ms at 1,000. Live request settlement runs with
+  // lock_timeout = '500ms', so past that it dies 55P03 and rolls back, and its
+  // backlog lives in process memory. At production's 13.75 ms round trip the
+  // crossover is ~18 orgs, because each debit is three statements and each pays
+  // the RTT — hence the default of 16.
+  //
+  // Lower = shorter lock hold, more commits. 0 = one transaction per batch, the
+  // behaviour before this knob existed.
+  'billing.settle_orgs_per_tx': { type: 'number', default: 16, min: 0, max: 100000, category: 'billing', description: 'Maximum organizations one uptime-settlement transaction may debit, and therefore how long it pins the first one\'s credit_accounts row. Bounds the window in which live request settlement (lock_timeout 500ms) is evicted. 0 = no chunking (one transaction per batch).' },
+  // How long a settlement waits for a row lock before giving up on its chunk.
+  // Without a bound the sampler blocks indefinitely behind any other writer of
+  // the same row while HOLDING everything it has already locked, so one stuck
+  // row freezes the batch. 2s is far above the ~20ms a healthy chunk needs and
+  // far below the cycle.
+  'billing.settle_lock_timeout_ms': { type: 'number', default: 2000, min: 100, max: 30000, category: 'billing', description: 'Milliseconds one uptime-settlement transaction waits for a row lock before deferring that chunk to the next cycle (55P03). Bounds how long a single contended row can freeze the sampler.' },
+  'billing.spend_limit_stale_policy': { type: 'string', default: 'open', category: 'billing', description: "What the spend-limit gate answers once a cached verdict is older than 10 minutes: 'open' (discard it, block nobody — the shipped behaviour) or 'last_known' (keep serving the last verdict, so an org already found OVER its limit stays blocked). Never invents a block: an org the evaluator never found over is never blocked under either setting.", validate: (v: unknown) => (v === 'open' || v === 'last_known') ? null : "must be 'open' or 'last_known'" },
+  'billing.max_arrears_secs': { type: 'number', default: 86400, min: 0, max: 2592000, category: 'billing', description: 'Seconds of unsettled usage a sandbox may accumulate before the excess is WRITTEN OFF instead of billed. Bounds how large a catch-up invoice can get after a settlement outage. Every forgiven second is counted in platinum_billing_forgiven_secs_total and logged. 0 = never write off (unbounded catch-up).' },
   'billing.negative_grace_minutes': { type: 'number', default: 60, min: 0, max: 10080, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
   // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
   // enforced (gated + debited + reaped); everyone else stays metering-only.
@@ -1288,6 +1336,10 @@ export const K = {
   TIER_LADDER:              'billing.tier_ladder',
   TIER_RECLAIM:             'billing.tier_reclaim',
   TIER_ELIGIBILITY_STARTED_AT: 'billing.tier_eligibility_started_at',
+  MAX_ARREARS_SECS:      'billing.max_arrears_secs',
+  SPEND_LIMIT_STALE_POLICY: 'billing.spend_limit_stale_policy',
+  SETTLE_ORGS_PER_TX:    'billing.settle_orgs_per_tx',
+  SETTLE_LOCK_TIMEOUT_MS: 'billing.settle_lock_timeout_ms',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
   AUTO_TOPUP:            'flags.auto_topup',
