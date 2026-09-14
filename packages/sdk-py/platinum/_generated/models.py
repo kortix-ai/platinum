@@ -242,21 +242,26 @@ class State1(Enum):
     failed = 'failed'
 
 
-class VolumeAttachment(BaseModel):
-    id: str
-    volume_id: str
-    sandbox_id: str
-    host_id: str | None = None
-    mount_path: str
-    subpath: str
-    mode: Mode1
-    driver: Driver | None = None
-    state: State1
-    error: str | None = None
-    attached_at: str | None = None
-    detached_at: str | None = None
-    created_at: str
-    updated_at: str
+class Model(Enum):
+    close_to_open = 'close-to-open'
+
+
+class SharedFileWrites(Enum):
+    unsafe = 'unsafe'
+
+
+class VolumeAttachmentConsistency(BaseModel):
+    """
+    What this mount actually guarantees. Present for driver=juicefs, where two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl do not reach the guest across virtio-fs. Absent for drivers that hold one live read-write attachment per volume.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    model: Model
+    atomic_append: bool
+    advisory_locks: bool
+    shared_file_writes: SharedFileWrites
+    safe_pattern: str
 
 
 class Type1(Enum):
@@ -317,34 +322,6 @@ class SandboxForkResult(BaseModel):
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
     warning: str | None = None
-
-
-class Volume(BaseModel):
-    id: str
-    name: str
-    type: Type1
-    driver: Driver1 | None = None
-    size_gb: conint(ge=1, le=500)
-    state: str
-    host_id: str | None = None
-    mount_path: str | None = None
-    attachment_count: conint(ge=0) | None = None
-    attachments: list[VolumeAttachment] | None = None
-    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.')
-    inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
-    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count.')
-    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift.')
-    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift.')
-    usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
-    generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
-    write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')
-    object_count: conint(ge=0) | None = None
-    usage_updated_at: str | None = None
-    created_at: str | None = None
-    deleted_at: str | None = None
-    deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
-    deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
-    deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
 
 
 class Local(BaseModel):
@@ -970,3 +947,49 @@ class SandboxState(BaseModel):
     startedAt: str | None = None
     stoppedAt: str | None = None
     deletedAt: str | None = None
+
+
+class VolumeAttachment(BaseModel):
+    id: str
+    volume_id: str
+    sandbox_id: str
+    host_id: str | None = None
+    mount_path: str
+    subpath: str
+    mode: Mode1
+    driver: Driver | None = None
+    state: State1
+    error: str | None = None
+    attached_at: str | None = None
+    detached_at: str | None = None
+    created_at: str
+    updated_at: str
+    consistency: VolumeAttachmentConsistency | None = None
+
+
+class Volume(BaseModel):
+    id: str
+    name: str
+    type: Type1
+    driver: Driver1 | None = None
+    size_gb: conint(ge=1, le=500)
+    state: str
+    host_id: str | None = None
+    mount_path: str | None = None
+    attachment_count: conint(ge=0) | None = None
+    attachments: list[VolumeAttachment] | None = None
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.')
+    inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
+    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count.')
+    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift.')
+    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift.')
+    usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
+    generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
+    write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')
+    object_count: conint(ge=0) | None = None
+    usage_updated_at: str | None = None
+    created_at: str | None = None
+    deleted_at: str | None = None
+    deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
+    deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
+    deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
