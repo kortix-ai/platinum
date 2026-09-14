@@ -283,3 +283,54 @@ dbTest('a first round may adopt an old false-manifest root fence, but no histori
   expect(rounds).toHaveLength(1);
   expect(rounds[0]).toMatchObject({ round_number:1,state:'invalidated' });
 });
+
+// An open incident fences its own source host, a fenced host refuses the
+// retained join by design, and the join is the only route to `succeeded`. So
+// an enrollment that was not already `succeeded` at the moment the incident
+// opened could never become one, the round could never seal, and the epoch sat
+// in `quiescing` for good -- with no operator endpoint, because `/resume`
+// admits only `manual_required`. Membership for the source is therefore taken
+// from its enrollment row plus the participant/heartbeat evidence checked
+// below it, not from a `succeeded` state it is structurally barred from.
+// The epoch is opened first here because `hostMayFenceFilesystemRecovery` is a
+// separate gate with its own routes; these cases are about sealing only.
+dbTest('the source host seals its own round from a non-succeeded enrollment', async () => {
+  await reset();
+  const a = incident(id('source_dispatched'));
+  await observation(hostA, a);
+  await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  await pg`UPDATE juicefs_host_enrollments SET state='dispatched' WHERE host_id=${hostA}`;
+  try {
+    expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(1);
+    const [round] = await pg`SELECT state FROM juicefs_filesystem_recovery_rounds`;
+    expect(round).toMatchObject({ state:'sealed' });
+  } finally {
+    await pg`UPDATE juicefs_host_enrollments SET state='succeeded' WHERE host_id=${hostA}`;
+  }
+});
+
+// The relaxation is for a host that is already an enrolled member of this
+// namespace. A source with no enrollment row at all is not a member and must
+// still be refused, or a heartbeat alone could mint fleet membership.
+dbTest('a source host with no enrollment row still cannot seal a round', async () => {
+  await reset();
+  const a = incident(id('source_unenrolled'));
+  await observation(hostA, a);
+  await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  const rows = await pg`DELETE FROM juicefs_host_enrollments WHERE host_id=${hostA} RETURNING operation_id, state`;
+  try {
+    expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(0);
+    expect(await pg`SELECT id FROM juicefs_filesystem_recovery_rounds`).toHaveLength(0);
+  } finally {
+    for (const row of rows) {
+      await pg`INSERT INTO juicefs_host_enrollments(namespace,host_id,operation_id,state)
+        VALUES ('development',${hostA},${row.operation_id},${row.state})`;
+    }
+  }
+});

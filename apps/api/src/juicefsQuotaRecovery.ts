@@ -227,7 +227,13 @@ async function lockAllFilesystemRecoveryOrgs(tx: any): Promise<void> {
   ]);
 }
 
-async function markFilesystemEpochManual(tx: any, incidentId: string, resolution: 'attachment_transport' | 'namespace_mutation' | 'pre_fence_drain' = 'namespace_mutation'): Promise<void> {
+// How long an epoch may sit in `quiescing` without sealing a round before it
+// is escalated. Generous on purpose: a healthy drain behind live lifecycle
+// work is normal, and escalating one of those would be a false alarm. What is
+// never normal is staying here indefinitely.
+const ROUND_SEAL_STALL_MS = 30 * 60_000;
+
+async function markFilesystemEpochManual(tx: any, incidentId: string, resolution: 'attachment_transport' | 'namespace_mutation' | 'pre_fence_drain' | 'round_seal_stalled' = 'namespace_mutation'): Promise<void> {
   await tx.update(juicefsFilesystemRecoveryEpochs).set({
     state: 'manual_required', manualRequiredAt: new Date(), manualResolution: resolution, updatedAt: new Date(),
   }).where(and(
@@ -750,8 +756,21 @@ async function effectiveRecoveryObligations(tx: any, epoch: typeof juicefsFilesy
  * A peer's own captured incident is valid evidence; only unknown/mismatched
  * peer evidence blocks a seal. */
 async function recoveryRoundSnapshot(tx: any, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect): Promise<RecoveryRoundSnapshot | null> {
+  // The source host is admitted on its enrollment row alone, not on
+  // `succeeded`. Requiring the incident's own host to be a healthy member is
+  // self-contradictory: an open incident fences it, a fenced host refuses the
+  // retained join by design (juicefs_volumes.go validateWitness), and the join
+  // is the only way to reach `succeeded`. An enrollment that was not already
+  // `succeeded` when the incident opened could therefore never become one, so
+  // the round never sealed, the epoch never left `quiescing`, its quota fences
+  // stayed `required` and the host was withheld from scheduling for good --
+  // with no operator exit, because `/resume` only admits `manual_required`.
+  // Membership here is not taken on trust: the source still has to present a
+  // participant record whose incident identity, generations and fingerprints
+  // match this epoch exactly, plus a fresh authenticated heartbeat, below.
   const enrolled = await tx.select({ hostId: juicefsHostEnrollments.hostId }).from(juicefsHostEnrollments).where(and(
-    eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.state, 'succeeded'),
+    eq(juicefsHostEnrollments.namespace, 'development'),
+    or(eq(juicefsHostEnrollments.state, 'succeeded'), eq(juicefsHostEnrollments.hostId, epoch.sourceHostId)),
   )).orderBy(juicefsHostEnrollments.hostId).for('update');
   if (!enrolled.length || !enrolled.some((row: { hostId: string }) => row.hostId === epoch.sourceHostId)) return null;
   const memberIds = enrolled.map((row: { hostId: string }) => row.hostId);
@@ -1180,7 +1199,21 @@ export async function advanceJuicefsFilesystemRecoveryRootFencing(): Promise<num
       await markFilesystemEpochManual(tx, epoch.incidentId);
       return 0;
     }
-    if (!(await sealedRecoveryRound(tx, epoch, true))) return 0;
+    if (!(await sealedRecoveryRound(tx, epoch, true))) {
+      // A round that cannot seal used to return 0 forever: no state change, no
+      // escalation and no log line anywhere, so a permanently wedged namespace
+      // was indistinguishable from one that was merely still draining. There
+      // is no operator endpoint for `quiescing` either -- `/resume` admits only
+      // `manual_required` -- so silence here meant no exit at all. Bound the
+      // wait and escalate, which both names the stall and makes the existing
+      // manual paths reachable.
+      if (Date.now() - epoch.startedAt.getTime() > ROUND_SEAL_STALL_MS) {
+        console.warn(`[juicefs-recovery] epoch ${epoch.incidentId} could not seal a round for `
+          + `${Math.round((Date.now() - epoch.startedAt.getTime()) / 60_000)}m; escalating to manual_required`);
+        await markFilesystemEpochManual(tx, epoch.incidentId, 'round_seal_stalled');
+      }
+      return 0;
+    }
     // Epoch -> every org advisory -> resource roots -> operation rows. Hold
     // the canonical roots before inspecting lifecycle work so a pre-incident
     // writer either finishes first or waits behind this transaction; it cannot

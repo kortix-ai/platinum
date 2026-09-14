@@ -31,7 +31,7 @@
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
 import { reapExpiredHostCommands } from './hostCommandReaper';
-import { dispatchDeletedSandboxJuicefsDetaches } from './juicefsOperationRecovery';
+import { dispatchDeletedSandboxJuicefsDetaches, JuicefsOperationRecoveryError, resumeJuicefsHostJoin } from './juicefsOperationRecovery';
 import { hasUnmaterializedCreateDependencies, safeUnmaterializedCreateResult } from './juicefsUnmaterializedCreate';
 import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, sharedVolumeUsageReconciliation, hosts, auditEvents, sandboxReplicas, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsGitProjects, juicefsGitWorkspaces, juicefsGitCheckpoints, juicefsGitMerges } from './db/schema';
 import { sql, eq, and, or, inArray, isNull, lt, ne, type SQL } from 'drizzle-orm';
@@ -3501,6 +3501,12 @@ function juicefsJoinCompletion(
  * or later upgraded host therefore replays a join receipt instead of racing a
  * second format or allocating a new filesystem identity.
  */
+// Automatic re-drives of an exhausted join receipt before the enrollment is
+// handed to an operator. Deliberately small: a join that fails this many times
+// is failing for a reason a retry will not change, and an unbounded re-drive
+// would just be the 307-attempt spin this replaced, with extra host commands.
+const JOIN_REDRIVE_MAX_ATTEMPTS = 8;
+
 export async function reconcileJuicefsHostEnrollments(): Promise<void> {
   // Default-off gates suppress all background mount enrollment. Existing
   // desired state is preserved for a later explicit re-enable, but no host is
@@ -3542,6 +3548,11 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
     ),
   )).limit(100);
 
+  // Re-driven after the per-host transactions: resumeJuicefsHostJoin owns its
+  // own transaction and re-checks the whole command lineage itself, so it must
+  // not be called from inside one of these.
+  const stuckJoins: Array<{ hostId: string; operationId: string }> = [];
+
   for (const host of candidates) {
     await db.transaction(async (tx) => {
       // Membership and mount availability are separate facts. A root incident
@@ -3582,7 +3593,37 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         // journal reached ready but before the exact operation receipt reached
         // CP. Keep its command lineage until the receipt-completion loop proves
         // it; a heartbeat is availability evidence, not command completion.
-        if (enrollment.state === 'dispatched' && enrollment.commandId) return;
+        //
+        // Wait only while that receipt can still arrive. Every JuiceFS command
+        // carries maxAttempts=1 (hostCommandPolicy.ts), so a join that ends
+        // `retryable` is exhausted on its first attempt and the queue will
+        // never redeliver it. This branch then deferred to the receipt loop
+        // while the receipt loop deferred straight back -- it declines to act
+        // on a non-`done` command for a host that is mounted -- and the
+        // enrollment stayed `dispatched` for good on a host whose mount was
+        // perfectly healthy. Measured on the rig: both hosts parked this way,
+        // one at attempt 3 and one at 307, with zero `done` join receipts ever
+        // recorded. Membership is still only taken from a verified receipt:
+        // when the owning command can no longer produce one, re-drive it.
+        if (enrollment.state === 'dispatched' && enrollment.commandId) {
+          const [owner] = await tx.select({ status: hostCommands.status, attempts: hostCommands.attempts,
+            maxAttempts: hostCommands.maxAttempts, finishedAt: hostCommands.finishedAt })
+            .from(hostCommands).where(eq(hostCommands.id, enrollment.commandId)).limit(1);
+          const exhausted = !!owner && ['failed', 'timeout', 'cancelled', 'retryable'].includes(owner.status)
+            && owner.attempts >= owner.maxAttempts;
+          const settled = !!owner?.finishedAt && Date.now() - owner.finishedAt.getTime() > 60_000;
+          if (!owner || !exhausted || !settled || enrollment.attempt >= JOIN_REDRIVE_MAX_ATTEMPTS) {
+            if (owner && exhausted && settled && enrollment.attempt >= JOIN_REDRIVE_MAX_ATTEMPTS) {
+              console.warn(`[juicefs] host ${host.id} enrollment is stuck in dispatched after `
+                + `${enrollment.attempt} attempts; its join receipt cannot complete and automatic `
+                + 're-drive is exhausted. Operator action: POST /v1/admin/juicefs/filesystem-recovery/hosts/'
+                + `${host.id}/join-retry`);
+            }
+            return;
+          }
+          stuckJoins.push({ hostId: host.id, operationId: enrollment.operationId });
+          return;
+        }
         if (enrollment.state !== 'succeeded') {
           await tx.update(juicefsHostEnrollments).set({
             state: 'succeeded', commandId: null, error: null, completedAt: new Date(), updatedAt: new Date(),
@@ -3685,6 +3726,24 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
       ));
       wakeHost(host.id);
     });
+  }
+
+  // resumeJuicefsHostJoin re-arms only the original command, with the original
+  // payload, under the same operation id -- the host re-verifies rather than
+  // reformatting -- and refuses outright if any part of that lineage is
+  // ambiguous. It is the same call the operator endpoint makes; doing it
+  // automatically for an exhausted receipt just removes the toil.
+  for (const stuck of stuckJoins) {
+    try {
+      const result = await resumeJuicefsHostJoin(stuck.hostId, stuck.operationId);
+      console.log(`[juicefs] re-drove the exhausted join receipt for host ${stuck.hostId} `
+        + `(command ${result.commandId}, replayed=${result.replayed})`);
+    } catch (error) {
+      // A refusal here is the safety check doing its job, not an outage: leave
+      // the enrollment exactly as it is for the operator endpoint.
+      const code = error instanceof JuicefsOperationRecoveryError ? error.code : 'unexpected';
+      console.warn(`[juicefs] could not re-drive the join for host ${stuck.hostId}: ${code}`);
+    }
   }
 
   const terminal = await db.execute(sql`
