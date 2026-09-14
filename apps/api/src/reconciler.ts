@@ -3507,6 +3507,10 @@ function juicefsJoinCompletion(
 // would just be the 307-attempt spin this replaced, with extra host commands.
 const JOIN_REDRIVE_MAX_ATTEMPTS = 8;
 
+// One line per host per interval for an enrollment that needs an operator.
+const STUCK_JOIN_LOG_INTERVAL_MS = 10 * 60_000;
+const stuckJoinLogged = new Map<string, number>();
+
 export async function reconcileJuicefsHostEnrollments(): Promise<void> {
   // Default-off gates suppress all background mount enrollment. Existing
   // desired state is preserved for a later explicit re-enable, but no host is
@@ -3613,7 +3617,12 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
             && owner.attempts >= owner.maxAttempts;
           const settled = !!owner?.finishedAt && Date.now() - owner.finishedAt.getTime() > 60_000;
           if (!owner || !exhausted || !settled || enrollment.attempt >= JOIN_REDRIVE_MAX_ATTEMPTS) {
-            if (owner && exhausted && settled && enrollment.attempt >= JOIN_REDRIVE_MAX_ATTEMPTS) {
+            // Rate-limited: a permanently stuck enrollment is re-examined on
+            // every reconciler tick, and an unconditional warn here buried the
+            // rest of the log within minutes on the rig.
+            if (owner && exhausted && settled && enrollment.attempt >= JOIN_REDRIVE_MAX_ATTEMPTS
+              && Date.now() - (stuckJoinLogged.get(host.id) ?? 0) > STUCK_JOIN_LOG_INTERVAL_MS) {
+              stuckJoinLogged.set(host.id, Date.now());
               console.warn(`[juicefs] host ${host.id} enrollment is stuck in dispatched after `
                 + `${enrollment.attempt} attempts; its join receipt cannot complete and automatic `
                 + 're-drive is exhausted. Operator action: POST /v1/admin/juicefs/filesystem-recovery/hosts/'

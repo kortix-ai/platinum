@@ -294,3 +294,56 @@ func TestJuiceFSJoinRecoveryRejectsFencedOrRecoveringHostBeforeProbe(t *testing.
 		t.Fatal("missing retained-owner marker reached a dependency probe")
 	}
 }
+
+// The control plane mints a fresh `jfenroll_<ulid>` whenever it has no
+// enrollment row for a host. If that row is lost for a host that already
+// joined, every later join arrives under a token the host has never seen, and
+// collapsing "different token" with "different filesystem" refused all of them
+// forever while CP waited for a receipt that could not exist. Observed live: a
+// host mounted, healthy and serving, refusing 11 consecutive joins.
+func TestJuiceFSJoinAdoptsReissuedOperationIdForUnchangedIdentity(t *testing.T) {
+	f := newRetainedJoinRecoveryFixture(t)
+	// Same filesystem, same fingerprints, already `ready` -- only the
+	// control-plane token differs, exactly as a lost enrollment row produces.
+	prior := juicefsBootstrapCommandState{OperationID: "jfenroll_an_older_token", Fingerprint: f.bootstrapFingerprint,
+		ConfigFingerprint: f.configFingerprint, UUID: f.uuid, State: "ready"}
+	if err := writeJuiceFSJSON(f.journalPath, prior); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := joinJuiceFS(f.operationID, f.uuid, f.bootstrapFingerprint, f.configFingerprint, nil); err != nil &&
+		strings.Contains(err.Error(), "conflicts with durable host identity") {
+		t.Fatalf("a re-issued operation id was refused for an unchanged identity: %v", err)
+	}
+	if got := f.journal(t); got.OperationID != f.operationID {
+		t.Fatalf("journal did not adopt the re-issued operation id: %+v", got)
+	}
+}
+
+// The relaxation is only for the token. A journal that names a different
+// filesystem, or different fingerprints, is a real identity change and must
+// still refuse -- that is what this guard exists for.
+func TestJuiceFSJoinStillRefusesChangedDurableIdentity(t *testing.T) {
+	for name, mutate := range map[string]func(s *juicefsBootstrapCommandState){
+		"different filesystem uuid":   func(s *juicefsBootstrapCommandState) { s.UUID = "550e8400-e29b-41d4-a716-4466554409ff" },
+		"different bootstrap digest":  func(s *juicefsBootstrapCommandState) { s.Fingerprint = strings.Repeat("b", 64) },
+		"different config digest":     func(s *juicefsBootstrapCommandState) { s.ConfigFingerprint = strings.Repeat("c", 64) },
+		"journal never reached ready": func(s *juicefsBootstrapCommandState) { s.State = "joining" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRetainedJoinRecoveryFixture(t)
+			prior := juicefsBootstrapCommandState{OperationID: "jfenroll_an_older_token", Fingerprint: f.bootstrapFingerprint,
+				ConfigFingerprint: f.configFingerprint, UUID: f.uuid, State: "ready"}
+			mutate(&prior)
+			if err := writeJuiceFSJSON(f.journalPath, prior); err != nil {
+				t.Fatal(err)
+			}
+			_, err := joinJuiceFS(f.operationID, f.uuid, f.bootstrapFingerprint, f.configFingerprint, nil)
+			if err == nil || !strings.Contains(err.Error(), "conflicts with durable host identity") {
+				t.Fatalf("a changed durable identity was not refused: err=%v", err)
+			}
+			if got := f.journal(t); got.OperationID != "jfenroll_an_older_token" {
+				t.Fatalf("a refused join must not restamp the journal: %+v", got)
+			}
+		})
+	}
+}
