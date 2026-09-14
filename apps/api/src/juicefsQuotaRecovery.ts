@@ -993,6 +993,32 @@ async function markRecoveryRoundWorkIssued(tx: any, epoch: typeof juicefsFilesys
  * abort endpoint. Legacy pre-participant epochs retain their prior fence; all
  * heartbeat-created epochs require the exact sealed current round. */
 export async function juicefsRecoveryRoundAllowsWork(tx: any, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect): Promise<boolean> {
+  // Once the roots are fenced, permission to keep working is a question about
+  // the journal, not about a live witness. Re-deriving the snapshot here made
+  // the last phase unreachable: a source that has finished recovering
+  // correctly reports no incident, which nulls the snapshot (and shifts the
+  // fleet digest), so this returned false forever and
+  // finalizeJuicefsFilesystemRecoveryEpoch could never complete the epoch --
+  // leaving `reattaching` and its namespace-wide admission fence up for good.
+  // Measured on the rig: both hosts healthy and v3, every field of the durable
+  // ACK matching the epoch exactly, and the epoch still unable to finish.
+  //
+  // The sealed round already proved the fleet at the moment the fence went on,
+  // and that proof is immutable. This is the same rule releaseJuicefsTransport
+  // Closure states for closure release: after the ACK is durable, completion
+  // is checked against the journal because released agents have legitimately
+  // cleared their witness. Sealing a NEW round still re-derives the snapshot
+  // and still refuses a changed fleet -- that path is untouched.
+  if (epoch.rootsFencedAt) {
+    const [sealed] = await tx.select({ id: juicefsFilesystemRecoveryRounds.id }).from(juicefsFilesystemRecoveryRounds).where(and(
+      eq(juicefsFilesystemRecoveryRounds.namespace, 'development'),
+      eq(juicefsFilesystemRecoveryRounds.globalIncidentId, epoch.incidentId),
+      eq(juicefsFilesystemRecoveryRounds.recoveryLeaseId, epoch.leaseId),
+      eq(juicefsFilesystemRecoveryRounds.state, 'sealed'),
+      isNull(juicefsFilesystemRecoveryRounds.invalidatedAt),
+    )).limit(1);
+    if (sealed) return true;
+  }
   return sealedRecoveryRound(tx, epoch, false);
 }
 
