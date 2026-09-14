@@ -1,5 +1,5 @@
 diff --git a/cmd/main.go b/cmd/main.go
-index be2ebc1..07b9f84 100644
+index be2ebc10..07b9f840 100644
 --- a/cmd/main.go
 +++ b/cmd/main.go
 @@ -93,6 +93,7 @@ func Main(args []string) error {
@@ -11,7 +11,7 @@ index be2ebc1..07b9f84 100644
  	if calledViaMount(args) {
  		var err error
 diff --git a/cmd/mount.go b/cmd/mount.go
-index 9f141e8..204a0e9 100644
+index 9f141e8f..204a0e97 100644
 --- a/cmd/mount.go
 +++ b/cmd/mount.go
 @@ -685,6 +685,13 @@ func mount(c *cli.Context) error {
@@ -29,7 +29,7 @@ index 9f141e8..204a0e9 100644
  	v.UpdateFormat = updateFormat(c)
  	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
 diff --git a/cmd/mount_unix.go b/cmd/mount_unix.go
-index 4e24855..8ee4c28 100644
+index 4e248559..8ee4c281 100644
 --- a/cmd/mount_unix.go
 +++ b/cmd/mount_unix.go
 @@ -457,6 +457,7 @@ func fuseFlags() []cli.Flag {
@@ -42,7 +42,7 @@ index 4e24855..8ee4c28 100644
  			Aliases: []string{"foreground"},
 diff --git a/cmd/platinum_control_linux.go b/cmd/platinum_control_linux.go
 new file mode 100644
-index 0000000..ec5d3b8
+index 00000000..ec5d3b86
 --- /dev/null
 +++ b/cmd/platinum_control_linux.go
 @@ -0,0 +1,76 @@
@@ -124,7 +124,7 @@ index 0000000..ec5d3b8
 +}
 diff --git a/cmd/platinum_control_other.go b/cmd/platinum_control_other.go
 new file mode 100644
-index 0000000..cfb64a0
+index 00000000..cfb64a05
 --- /dev/null
 +++ b/cmd/platinum_control_other.go
 @@ -0,0 +1,8 @@
@@ -137,7 +137,7 @@ index 0000000..cfb64a0
 +
 +func platinumControlCommands() []*cli.Command { return nil }
 diff --git a/pkg/vfs/internal.go b/pkg/vfs/internal.go
-index c554865..0dacd22 100644
+index c554865b..0dacd22c 100644
 --- a/pkg/vfs/internal.go
 +++ b/pkg/vfs/internal.go
 @@ -300,6 +300,16 @@ type chunkObj struct {
@@ -159,7 +159,7 @@ index c554865..0dacd22 100644
  		done := make(chan struct{})
 diff --git a/pkg/vfs/platinum_clone.go b/pkg/vfs/platinum_clone.go
 new file mode 100644
-index 0000000..dccb0e8
+index 00000000..dccb0e8e
 --- /dev/null
 +++ b/pkg/vfs/platinum_clone.go
 @@ -0,0 +1,332 @@
@@ -497,10 +497,10 @@ index 0000000..dccb0e8
 +}
 diff --git a/pkg/vfs/platinum_control.go b/pkg/vfs/platinum_control.go
 new file mode 100644
-index 0000000..1a35b0c
+index 00000000..97f84057
 --- /dev/null
 +++ b/pkg/vfs/platinum_control.go
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,531 @@
 +// Copyright 2026 Platinum. Licensed under the Apache License, Version 2.0.
 +package vfs
 +
@@ -666,6 +666,32 @@ index 0000000..1a35b0c
 +	}
 +	admitted, leave, eno := v.enterPlatinumMutation(ctx)
 +	return &platinumLogContext{admitted, ctx.Duration}, leave, eno
++}
++
++// The checkpoint fence exists to hold back tenant data mutations. JuiceFS's
++// own internal nodes -- .jfs.config, .stats, .control and friends -- are not
++// tenant data, and every wrapper below already short-circuits them with its
++// own IsSpecialNode check. Gating them *before* that check was not merely
++// redundant, it was fatal: `juicefs mount`'s watchdog proves liveness only by
++// reading <mountpoint>/.jfs.config on a 5s loop, and closing that file goes
++// through Flush and Release. While a fence was held those blocked, the
++// watchdog's lastActive stopped advancing, and at 2 minutes it declared the
++// mountpoint hung and aborted the FUSE connection itself
++// (killMountProcess, cmd/mount_unix.go). The mount died, every path under it
++// returned ENOTCONN, and the host withheld its JuiceFS capability.
++//
++// A sealing fence is durable on disk, so a client that restarts holding an
++// unreleased lease re-armed the fence before serving any request and killed
++// the new mount too -- on every boot, forever. Recovery needs a live mount, so
++// nothing could ever clear the lease. Reproduced on a live host: the mount
++// came up healthy, served reads for ~2 minutes and went ENOTCONN at the
++// watchdog deadline, identically across two kernels, while the same client
++// with this flag omitted stayed healthy indefinitely.
++func (v *VFS) enterPlatinumVFSNode(ctx Context, ino Ino) (Context, func(), syscall.Errno) {
++	if IsSpecialNode(ino) {
++		return ctx, func() {}, 0
++	}
++	return v.enterPlatinumVFS(ctx)
 +}
 +
 +var platinumLeasePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -1008,10 +1034,10 @@ index 0000000..1a35b0c
 +}
 diff --git a/pkg/vfs/platinum_control_test.go b/pkg/vfs/platinum_control_test.go
 new file mode 100644
-index 0000000..4398288
+index 00000000..679c3d4d
 --- /dev/null
 +++ b/pkg/vfs/platinum_control_test.go
-@@ -0,0 +1,824 @@
+@@ -0,0 +1,876 @@
 +// Copyright 2026 Platinum. Licensed under the Apache License, Version 2.0.
 +package vfs
 +
@@ -1836,9 +1862,61 @@ index 0000000..4398288
 +		})
 +	}
 +}
++
++// `juicefs mount`'s watchdog proves the mountpoint is alive only by reading
++// <mountpoint>/.jfs.config every 5s; closing that file goes through Flush and
++// Release. If a held fence blocks those, lastActive stops advancing and at two
++// minutes the watchdog aborts the FUSE connection itself, killing the mount
++// that the fence was protecting. Internal nodes must stay answerable while
++// sealed, so that the fence can be resolved rather than destroying its client.
++func TestPlatinumSealLeavesInternalNodesAnswerable(t *testing.T) {
++	v, _ := createTestVFS(func(c *meta.Config) { c.AtimeMode = meta.NoAtime }, "memkv://")
++	if err := v.EnablePlatinumControl(); err != nil {
++		t.Fatal(err)
++	}
++	g := v.platinum
++	g.statePath = filepath.Join(t.TempDir(), "control.state.json")
++	if err := os.Chmod(filepath.Dir(g.statePath), 0700); err != nil {
++		t.Fatal(err)
++	}
++	seal := PlatinumControlRequest{ProtocolVersion: 1, Action: "seal", Nonce: strings.Repeat("d", 64),
++		ClientGeneration: g.generation, CheckpointLeaseID: "lease_1", TimeoutMS: 1000}
++	if out := v.PlatinumControl(context.Background(), seal); out.Errno != 0 || !out.Drained {
++		t.Fatalf("seal=%d %+v", out.Errno, out)
++	}
++	if g.lease == "" {
++		t.Fatal("expected the writer fence to be held")
++	}
++	// Every one of these blocked indefinitely before the internal-node
++	// exemption, so the whole test would time out rather than fail.
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		ctx := NewLogContext(meta.Background())
++		v.Flush(ctx, controlInode, 0, 0)
++		v.Release(ctx, logInode, 0)
++		v.Fsync(ctx, controlInode, 0, 0)
++	}()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("an internal node blocked on the checkpoint fence; the mount watchdog would abort the connection")
++	}
++	// The fence must still be doing its job for ordinary tenant inodes.
++	blocked := make(chan struct{})
++	go func() {
++		defer close(blocked)
++		v.Fsync(NewLogContext(meta.Background()), Ino(2), 0, 0)
++	}()
++	select {
++	case <-blocked:
++		t.Fatal("an ordinary inode was admitted while the writer fence was held")
++	case <-time.After(300 * time.Millisecond):
++	}
++}
 diff --git a/pkg/vfs/platinum_drain.go b/pkg/vfs/platinum_drain.go
 new file mode 100644
-index 0000000..4c7a8b8
+index 00000000..4c7a8b88
 --- /dev/null
 +++ b/pkg/vfs/platinum_drain.go
 @@ -0,0 +1,89 @@
@@ -1933,7 +2011,7 @@ index 0000000..4c7a8b8
 +}
 diff --git a/pkg/vfs/platinum_socket_linux.go b/pkg/vfs/platinum_socket_linux.go
 new file mode 100644
-index 0000000..0a47347
+index 00000000..0a473476
 --- /dev/null
 +++ b/pkg/vfs/platinum_socket_linux.go
 @@ -0,0 +1,202 @@
@@ -2141,7 +2219,7 @@ index 0000000..0a47347
 +}
 diff --git a/pkg/vfs/platinum_socket_other.go b/pkg/vfs/platinum_socket_other.go
 new file mode 100644
-index 0000000..c02d00d
+index 00000000..c02d00da
 --- /dev/null
 +++ b/pkg/vfs/platinum_socket_other.go
 @@ -0,0 +1,11 @@
@@ -2158,7 +2236,7 @@ index 0000000..c02d00d
 +func (v *VFS) StartPlatinumControl(string) (io.Closer, error) { return nil, syscall.EOPNOTSUPP }
 diff --git a/pkg/vfs/platinum_state.go b/pkg/vfs/platinum_state.go
 new file mode 100644
-index 0000000..74f550d
+index 00000000..74f550dc
 --- /dev/null
 +++ b/pkg/vfs/platinum_state.go
 @@ -0,0 +1,261 @@
@@ -2424,7 +2502,7 @@ index 0000000..74f550d
 +	return nil
 +}
 diff --git a/pkg/vfs/vfs.go b/pkg/vfs/vfs.go
-index 45b557c..a4851b8 100644
+index 45b557c5..39867455 100644
 --- a/pkg/vfs/vfs.go
 +++ b/pkg/vfs/vfs.go
 @@ -239,6 +239,12 @@ func get_filetype(mode uint16) uint8 {
@@ -2551,7 +2629,7 @@ index 45b557c..a4851b8 100644
  
  func (v *VFS) Truncate(ctx Context, ino Ino, size int64, fh uint64, attr *Attr) (err syscall.Errno) {
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2564,7 +2642,7 @@ index 45b557c..a4851b8 100644
  func (v *VFS) Release(ctx Context, ino Ino, fh uint64) {
  	var err syscall.Errno
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2577,7 +2655,7 @@ index 45b557c..a4851b8 100644
  	}
  
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2590,7 +2668,7 @@ index 45b557c..a4851b8 100644
  
  func (v *VFS) Fallocate(ctx Context, ino Ino, mode uint8, off, size int64, fh uint64) (err syscall.Errno) {
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2603,7 +2681,7 @@ index 45b557c..a4851b8 100644
  
  func (v *VFS) CopyFileRange(ctx Context, nodeIn Ino, fhIn, offIn uint64, nodeOut Ino, fhOut, offOut, size uint64, flags uint32) (copied uint64, err syscall.Errno) {
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, nodeOut)
 +	if err != 0 {
 +		return
 +	}
@@ -2616,7 +2694,7 @@ index 45b557c..a4851b8 100644
  
  func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err syscall.Errno) {
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2629,7 +2707,7 @@ index 45b557c..a4851b8 100644
  
  func (v *VFS) Fsync(ctx Context, ino Ino, datasync int, fh uint64) (err syscall.Errno) {
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2642,7 +2720,7 @@ index 45b557c..a4851b8 100644
  
  func (v *VFS) SetXattr(ctx Context, ino Ino, name string, value []byte, flags uint32) (err syscall.Errno) {
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2655,7 +2733,7 @@ index 45b557c..a4851b8 100644
  
  func (v *VFS) RemoveXattr(ctx Context, ino Ino, name string) (err syscall.Errno) {
 +	var platinumLeave func()
-+	ctx, platinumLeave, err = v.enterPlatinumVFS(ctx)
++	ctx, platinumLeave, err = v.enterPlatinumVFSNode(ctx, ino)
 +	if err != 0 {
 +		return
 +	}
@@ -2672,7 +2750,7 @@ index 45b557c..a4851b8 100644
  
  func NewVFS(conf *Config, m meta.Meta, store chunk.ChunkStore, registerer prometheus.Registerer, registry *prometheus.Registry) *VFS {
 diff --git a/pkg/vfs/vfs_unix.go b/pkg/vfs/vfs_unix.go
-index 44cf740..99cc50b 100644
+index 44cf7407..99cc50bf 100644
 --- a/pkg/vfs/vfs_unix.go
 +++ b/pkg/vfs/vfs_unix.go
 @@ -142,6 +142,12 @@ func setattrStr(set int, mode, uid, gid uint32, atime, mtime int64, size uint64)
@@ -2728,7 +2806,7 @@ index 44cf740..99cc50b 100644
  		if len(bufIn) == 8 {
  			iflag = utils.NativeEndian.Uint64(bufIn)
 diff --git a/pkg/vfs/writer.go b/pkg/vfs/writer.go
-index 91297fa..4ff5b82 100644
+index 91297fa4..4ff5b821 100644
 --- a/pkg/vfs/writer.go
 +++ b/pkg/vfs/writer.go
 @@ -47,6 +47,10 @@ type DataWriter interface {

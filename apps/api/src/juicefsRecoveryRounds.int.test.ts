@@ -7,9 +7,13 @@ import {
   juicefsFilesystemRecoveryHeartbeatIntakeToken,
   recordJuicefsFilesystemRecoveryIncident,
   recordJuicefsQuotaRecoverySignals,
+  juicefsRecoveryRoundAllowsWork,
   sealJuicefsFilesystemRecoveryRound,
 } from './juicefsQuotaRecovery';
 import { DB_READY, dbTest, intPg } from './test/integration';
+import { db } from './db/client';
+import { juicefsFilesystemRecoveryEpochs } from './db/schema';
+import { eq } from 'drizzle-orm';
 import { cleanupOrg, makeHost, makeOrg } from './test/factories';
 
 let pg: ReturnType<typeof postgres>;
@@ -282,4 +286,98 @@ dbTest('a first round may adopt an old false-manifest root fence, but no histori
   const rounds = await pg`SELECT round_number,state,work_issued_at FROM juicefs_filesystem_recovery_rounds ORDER BY round_number`;
   expect(rounds).toHaveLength(1);
   expect(rounds[0]).toMatchObject({ round_number:1,state:'invalidated' });
+});
+
+// An open incident fences its own source host, a fenced host refuses the
+// retained join by design, and the join is the only route to `succeeded`. So
+// an enrollment that was not already `succeeded` at the moment the incident
+// opened could never become one, the round could never seal, and the epoch sat
+// in `quiescing` for good -- with no operator endpoint, because `/resume`
+// admits only `manual_required`. Membership for the source is therefore taken
+// from its enrollment row plus the participant/heartbeat evidence checked
+// below it, not from a `succeeded` state it is structurally barred from.
+// The epoch is opened first here because `hostMayFenceFilesystemRecovery` is a
+// separate gate with its own routes; these cases are about sealing only.
+dbTest('the source host seals its own round from a non-succeeded enrollment', async () => {
+  await reset();
+  const a = incident(id('source_dispatched'));
+  await observation(hostA, a);
+  await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  await pg`UPDATE juicefs_host_enrollments SET state='dispatched' WHERE host_id=${hostA}`;
+  try {
+    expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(1);
+    const [round] = await pg`SELECT state FROM juicefs_filesystem_recovery_rounds`;
+    expect(round).toMatchObject({ state:'sealed' });
+  } finally {
+    await pg`UPDATE juicefs_host_enrollments SET state='succeeded' WHERE host_id=${hostA}`;
+  }
+});
+
+// The relaxation is for a host that is already an enrolled member of this
+// namespace. A source with no enrollment row at all is not a member and must
+// still be refused, or a heartbeat alone could mint fleet membership.
+dbTest('a source host with no enrollment row still cannot seal a round', async () => {
+  await reset();
+  const a = incident(id('source_unenrolled'));
+  await observation(hostA, a);
+  await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  const rows = await pg`DELETE FROM juicefs_host_enrollments WHERE host_id=${hostA} RETURNING operation_id, state`;
+  try {
+    expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(0);
+    expect(await pg`SELECT id FROM juicefs_filesystem_recovery_rounds`).toHaveLength(0);
+  } finally {
+    for (const row of rows) {
+      await pg`INSERT INTO juicefs_host_enrollments(namespace,host_id,operation_id,state)
+        VALUES ('development',${hostA},${row.operation_id},${row.state})`;
+    }
+  }
+});
+
+// A source that has finished recovering correctly reports no incident. Before
+// the roots are fenced that withdrawal is fatal -- it is the only evidence the
+// epoch rests on. Afterwards the sealed round and the fence are journaled, and
+// demanding a live incident anyway made the refusal permanent: the snapshot
+// stayed null, juicefsRecoveryRoundAllowsWork never passed again, and the
+// epoch could never leave `reattaching` -- with its namespace-wide admission
+// fence up for good.
+dbTest('a recovered source stops blocking work once its roots are fenced', async () => {
+  await reset();
+  const a = incident(id('recovered_source'));
+  await observation(hostA, a);
+  await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  expect(await certifyObservation(hostA, a)).toBe(true);
+  expect(await certifyObservation(hostB, null)).toBe(true);
+  expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(1);
+  const [fenced] = await pg`SELECT roots_fenced_at FROM juicefs_filesystem_recovery_epochs`;
+  expect(fenced!.roots_fenced_at).not.toBeNull();
+
+  // The source finishes recovering and stops asserting the incident. Work on
+  // the already-fenced epoch must still be permitted from the sealed journal.
+  await observation(hostA, null);
+  const allowed = await db.transaction(async (tx: any) => {
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
+      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    return juicefsRecoveryRoundAllowsWork(tx, epoch);
+  });
+  expect(allowed).toBe(true);
+});
+
+// The same withdrawal before fencing must still refuse: at that point the
+// source's incident is the only thing the epoch rests on.
+dbTest('a source that withdraws its incident before fencing cannot seal', async () => {
+  await reset();
+  const a = incident(id('withdrawn_before_fence'));
+  await observation(hostA, a);
+  await observation(hostB, null);
+  await recordJuicefsFilesystemRecoveryIncident(hostA, a);
+  await observation(hostA, null);
+  expect(await advanceJuicefsFilesystemRecoveryRootFencing()).toBe(0);
+  expect(await pg`SELECT id FROM juicefs_filesystem_recovery_rounds`).toHaveLength(0);
 });

@@ -5532,10 +5532,38 @@ func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigF
 	}
 	statePath := juicefsJoinCommandStatePath()
 	var prior juicefsBootstrapCommandState
-	if err := readJuiceFSJSON(statePath, &prior); err == nil && (prior.OperationID != operationID || prior.Fingerprint != expectedFingerprint || prior.ConfigFingerprint != expectedConfigFingerprint || (prior.UUID != "" && prior.UUID != expectedUUID)) {
+	priorErr := readJuiceFSJSON(statePath, &prior)
+	// A differing operation id and a differing filesystem identity are not the
+	// same event, and collapsing them locked a healthy host out for good. The
+	// operation id is a control-plane idempotency token: CP mints a fresh
+	// `jfenroll_<ulid>` whenever it has no enrollment row, so losing that row
+	// for a host that is already joined leaves the host refusing every future
+	// join under the new token while CP waits for a receipt that can never
+	// arrive. Observed on the rig: a host mounted, healthy and serving at v3,
+	// whose durable journal read `ready` with this filesystem's exact UUID and
+	// both fingerprints, refused 11 consecutive joins.
+	//
+	// Adopt the new token when the identity that actually matters is unchanged
+	// -- same bootstrap fingerprint, same config fingerprint, same filesystem
+	// UUID, and a journal that already reached `ready`. Nothing is reformatted
+	// or remounted; only the token is re-stamped, and the join then proceeds
+	// through the same fresh readbacks as any other, producing the receipt CP
+	// needs. Any genuine identity difference still refuses below.
+	if priorErr == nil && prior.OperationID != operationID && prior.State == "ready" &&
+		prior.Fingerprint == expectedFingerprint && prior.ConfigFingerprint == expectedConfigFingerprint &&
+		prior.UUID != "" && prior.UUID == expectedUUID {
+		adopted := prior
+		adopted.OperationID, adopted.UpdatedAt = operationID, time.Now().UTC()
+		if err := writeJuiceFSJSON(statePath, adopted); err != nil {
+			return nil, err
+		}
+		log.Printf("[juicefs] adopted a re-issued join operation id for an already-joined host (journal state %q, identity unchanged)", prior.State)
+		prior = adopted
+	}
+	if priorErr == nil && (prior.OperationID != operationID || prior.Fingerprint != expectedFingerprint || prior.ConfigFingerprint != expectedConfigFingerprint || (prior.UUID != "" && prior.UUID != expectedUUID)) {
 		return nil, errors.New("JuiceFS join replay conflicts with durable host identity")
-	} else if err != nil && !os.IsNotExist(err) {
-		return nil, err
+	} else if priorErr != nil && !os.IsNotExist(priorErr) {
+		return nil, priorErr
 	}
 	if recovery != nil {
 		// A crash can land after the physical readback and durable local state

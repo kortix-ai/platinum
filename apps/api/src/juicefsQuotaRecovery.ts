@@ -227,7 +227,13 @@ async function lockAllFilesystemRecoveryOrgs(tx: any): Promise<void> {
   ]);
 }
 
-async function markFilesystemEpochManual(tx: any, incidentId: string, resolution: 'attachment_transport' | 'namespace_mutation' | 'pre_fence_drain' = 'namespace_mutation'): Promise<void> {
+// How long an epoch may sit in `quiescing` without sealing a round before it
+// is escalated. Generous on purpose: a healthy drain behind live lifecycle
+// work is normal, and escalating one of those would be a false alarm. What is
+// never normal is staying here indefinitely.
+const ROUND_SEAL_STALL_MS = 30 * 60_000;
+
+async function markFilesystemEpochManual(tx: any, incidentId: string, resolution: 'attachment_transport' | 'namespace_mutation' | 'pre_fence_drain' | 'round_seal_stalled' = 'namespace_mutation'): Promise<void> {
   await tx.update(juicefsFilesystemRecoveryEpochs).set({
     state: 'manual_required', manualRequiredAt: new Date(), manualResolution: resolution, updatedAt: new Date(),
   }).where(and(
@@ -750,8 +756,21 @@ async function effectiveRecoveryObligations(tx: any, epoch: typeof juicefsFilesy
  * A peer's own captured incident is valid evidence; only unknown/mismatched
  * peer evidence blocks a seal. */
 async function recoveryRoundSnapshot(tx: any, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect): Promise<RecoveryRoundSnapshot | null> {
+  // The source host is admitted on its enrollment row alone, not on
+  // `succeeded`. Requiring the incident's own host to be a healthy member is
+  // self-contradictory: an open incident fences it, a fenced host refuses the
+  // retained join by design (juicefs_volumes.go validateWitness), and the join
+  // is the only way to reach `succeeded`. An enrollment that was not already
+  // `succeeded` when the incident opened could therefore never become one, so
+  // the round never sealed, the epoch never left `quiescing`, its quota fences
+  // stayed `required` and the host was withheld from scheduling for good --
+  // with no operator exit, because `/resume` only admits `manual_required`.
+  // Membership here is not taken on trust: the source still has to present a
+  // participant record whose incident identity, generations and fingerprints
+  // match this epoch exactly, plus a fresh authenticated heartbeat, below.
   const enrolled = await tx.select({ hostId: juicefsHostEnrollments.hostId }).from(juicefsHostEnrollments).where(and(
-    eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.state, 'succeeded'),
+    eq(juicefsHostEnrollments.namespace, 'development'),
+    or(eq(juicefsHostEnrollments.state, 'succeeded'), eq(juicefsHostEnrollments.hostId, epoch.sourceHostId)),
   )).orderBy(juicefsHostEnrollments.hostId).for('update');
   if (!enrolled.length || !enrolled.some((row: { hostId: string }) => row.hostId === epoch.sourceHostId)) return null;
   const memberIds = enrolled.map((row: { hostId: string }) => row.hostId);
@@ -974,6 +993,32 @@ async function markRecoveryRoundWorkIssued(tx: any, epoch: typeof juicefsFilesys
  * abort endpoint. Legacy pre-participant epochs retain their prior fence; all
  * heartbeat-created epochs require the exact sealed current round. */
 export async function juicefsRecoveryRoundAllowsWork(tx: any, epoch: typeof juicefsFilesystemRecoveryEpochs.$inferSelect): Promise<boolean> {
+  // Once the roots are fenced, permission to keep working is a question about
+  // the journal, not about a live witness. Re-deriving the snapshot here made
+  // the last phase unreachable: a source that has finished recovering
+  // correctly reports no incident, which nulls the snapshot (and shifts the
+  // fleet digest), so this returned false forever and
+  // finalizeJuicefsFilesystemRecoveryEpoch could never complete the epoch --
+  // leaving `reattaching` and its namespace-wide admission fence up for good.
+  // Measured on the rig: both hosts healthy and v3, every field of the durable
+  // ACK matching the epoch exactly, and the epoch still unable to finish.
+  //
+  // The sealed round already proved the fleet at the moment the fence went on,
+  // and that proof is immutable. This is the same rule releaseJuicefsTransport
+  // Closure states for closure release: after the ACK is durable, completion
+  // is checked against the journal because released agents have legitimately
+  // cleared their witness. Sealing a NEW round still re-derives the snapshot
+  // and still refuses a changed fleet -- that path is untouched.
+  if (epoch.rootsFencedAt) {
+    const [sealed] = await tx.select({ id: juicefsFilesystemRecoveryRounds.id }).from(juicefsFilesystemRecoveryRounds).where(and(
+      eq(juicefsFilesystemRecoveryRounds.namespace, 'development'),
+      eq(juicefsFilesystemRecoveryRounds.globalIncidentId, epoch.incidentId),
+      eq(juicefsFilesystemRecoveryRounds.recoveryLeaseId, epoch.leaseId),
+      eq(juicefsFilesystemRecoveryRounds.state, 'sealed'),
+      isNull(juicefsFilesystemRecoveryRounds.invalidatedAt),
+    )).limit(1);
+    if (sealed) return true;
+  }
   return sealedRecoveryRound(tx, epoch, false);
 }
 
@@ -1180,7 +1225,21 @@ export async function advanceJuicefsFilesystemRecoveryRootFencing(): Promise<num
       await markFilesystemEpochManual(tx, epoch.incidentId);
       return 0;
     }
-    if (!(await sealedRecoveryRound(tx, epoch, true))) return 0;
+    if (!(await sealedRecoveryRound(tx, epoch, true))) {
+      // A round that cannot seal used to return 0 forever: no state change, no
+      // escalation and no log line anywhere, so a permanently wedged namespace
+      // was indistinguishable from one that was merely still draining. There
+      // is no operator endpoint for `quiescing` either -- `/resume` admits only
+      // `manual_required` -- so silence here meant no exit at all. Bound the
+      // wait and escalate, which both names the stall and makes the existing
+      // manual paths reachable.
+      if (Date.now() - epoch.startedAt.getTime() > ROUND_SEAL_STALL_MS) {
+        console.warn(`[juicefs-recovery] epoch ${epoch.incidentId} could not seal a round for `
+          + `${Math.round((Date.now() - epoch.startedAt.getTime()) / 60_000)}m; escalating to manual_required`);
+        await markFilesystemEpochManual(tx, epoch.incidentId, 'round_seal_stalled');
+      }
+      return 0;
+    }
     // Epoch -> every org advisory -> resource roots -> operation rows. Hold
     // the canonical roots before inspecting lifecycle work so a pre-incident
     // writer either finishes first or waits behind this transaction; it cannot
@@ -1267,7 +1326,15 @@ export async function resumeJuicefsFilesystemRecovery(input: {
     // Older namespace_mutation reasons conflate a drain and a second incident.
     // They need the additional fresh all-member proof below, never just retry.
     const legacyDrain = epoch.manualResolution === 'namespace_mutation';
-    if (epoch.manualResolution !== 'pre_fence_drain' && !legacyDrain) {
+    // A stalled seal belongs here for the same reason a pre-fence drain does,
+    // and on strictly weaker evidence: the branch above has already proved
+    // rootsFencedAt is null, so this epoch never fenced a single root. Leaving
+    // it out would make the escalation a dead end -- visible, named, and with
+    // no way back -- which is only marginally better than the silent wedge it
+    // replaced. Resuming re-enters quiescing and re-proves the sealed round
+    // through the same fresh all-member evidence gate below.
+    const stalledSeal = epoch.manualResolution === 'round_seal_stalled';
+    if (epoch.manualResolution !== 'pre_fence_drain' && !legacyDrain && !stalledSeal) {
       return refuse('juicefs_recovery_specific_resolution_required', 'the incident is not a proven interrupted lifecycle drain');
     }
     if (!epoch.previousRootGeneration || !epoch.rootGeneration || !epoch.agentGeneration) {
@@ -1287,9 +1354,17 @@ export async function resumeJuicefsFilesystemRecovery(input: {
     const source = fleet.find(host => host.id === input.sourceHostId && host.state === 'ready'
       && host.lastHeartbeat && host.lastHeartbeat.getTime() > Date.now() - 60_000);
     if (!bootstrap || !source) return refuse('juicefs_recovery_source_unavailable', 'the recovery source and bootstrapped filesystem must be available');
+    // Membership for the source is its enrollment row plus the exact
+    // bootstrap carrier checked below, not a `succeeded` state. An open
+    // incident fences its own source, and a fenced host can reach neither
+    // capability nor a completed join, so demanding `succeeded` here refused
+    // exactly the host this resume exists to recover. The carrier fingerprint
+    // is the real evidence -- a host outside this filesystem cannot produce it
+    // -- and `hostMayFenceFilesystemRecovery` already accepts it alone, so
+    // requiring a row as well keeps this gate the stricter of the two. Same
+    // reasoning as recoveryRoundSnapshot.
     const [enrolled] = await tx.select({ hostId: juicefsHostEnrollments.hostId }).from(juicefsHostEnrollments).where(and(
       eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, source.id),
-      eq(juicefsHostEnrollments.state, 'succeeded'),
     )).limit(1);
     if (!hostSupportsJuicefs(source, bootstrap.configFingerprint)
       && !(enrolled && hostSupportsJuicefsBootstrap(source, bootstrap.bootstrapConfigFingerprint))) {
