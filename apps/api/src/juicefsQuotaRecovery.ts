@@ -1300,7 +1300,15 @@ export async function resumeJuicefsFilesystemRecovery(input: {
     // Older namespace_mutation reasons conflate a drain and a second incident.
     // They need the additional fresh all-member proof below, never just retry.
     const legacyDrain = epoch.manualResolution === 'namespace_mutation';
-    if (epoch.manualResolution !== 'pre_fence_drain' && !legacyDrain) {
+    // A stalled seal belongs here for the same reason a pre-fence drain does,
+    // and on strictly weaker evidence: the branch above has already proved
+    // rootsFencedAt is null, so this epoch never fenced a single root. Leaving
+    // it out would make the escalation a dead end -- visible, named, and with
+    // no way back -- which is only marginally better than the silent wedge it
+    // replaced. Resuming re-enters quiescing and re-proves the sealed round
+    // through the same fresh all-member evidence gate below.
+    const stalledSeal = epoch.manualResolution === 'round_seal_stalled';
+    if (epoch.manualResolution !== 'pre_fence_drain' && !legacyDrain && !stalledSeal) {
       return refuse('juicefs_recovery_specific_resolution_required', 'the incident is not a proven interrupted lifecycle drain');
     }
     if (!epoch.previousRootGeneration || !epoch.rootGeneration || !epoch.agentGeneration) {
@@ -1320,9 +1328,17 @@ export async function resumeJuicefsFilesystemRecovery(input: {
     const source = fleet.find(host => host.id === input.sourceHostId && host.state === 'ready'
       && host.lastHeartbeat && host.lastHeartbeat.getTime() > Date.now() - 60_000);
     if (!bootstrap || !source) return refuse('juicefs_recovery_source_unavailable', 'the recovery source and bootstrapped filesystem must be available');
+    // Membership for the source is its enrollment row plus the exact
+    // bootstrap carrier checked below, not a `succeeded` state. An open
+    // incident fences its own source, and a fenced host can reach neither
+    // capability nor a completed join, so demanding `succeeded` here refused
+    // exactly the host this resume exists to recover. The carrier fingerprint
+    // is the real evidence -- a host outside this filesystem cannot produce it
+    // -- and `hostMayFenceFilesystemRecovery` already accepts it alone, so
+    // requiring a row as well keeps this gate the stricter of the two. Same
+    // reasoning as recoveryRoundSnapshot.
     const [enrolled] = await tx.select({ hostId: juicefsHostEnrollments.hostId }).from(juicefsHostEnrollments).where(and(
       eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, source.id),
-      eq(juicefsHostEnrollments.state, 'succeeded'),
     )).limit(1);
     if (!hostSupportsJuicefs(source, bootstrap.configFingerprint)
       && !(enrolled && hostSupportsJuicefsBootstrap(source, bootstrap.bootstrapConfigFingerprint))) {
