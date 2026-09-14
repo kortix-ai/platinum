@@ -595,7 +595,7 @@ func TestMarkStopSnapDiskOnlyKeepsEverythingButTheMemoryImage(t *testing.T) {
 // mount(8) reports its own exit status. Nothing downstream may overwrite it.
 func TestAFailedMountReportsMountsOwnStatusAndNeverAVerdictAboutTheTransport(t *testing.T) {
 	for _, state := range []string{
-		"/dev/vda / ext4 rw 0 0\n",                                  // nothing at the path
+		"/dev/vda / ext4 rw 0 0\n",                                   // nothing at the path
 		"/dev/vda / ext4 rw 0 0\npt-held /mnt/shared tmpfs ro 0 0\n", // the pause placeholder
 	} {
 		for _, prior := range []bool{false, true} {
