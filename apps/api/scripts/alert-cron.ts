@@ -34,6 +34,7 @@ export interface Alert {
 
 export interface Config {
   stuckProvisioningMin: number;
+  stuckStoppingMin: number;
   hostSilentMin: number;
   queueBacklogMin: number;
   failedWindowMin: number;
@@ -63,6 +64,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
   };
   return {
     stuckProvisioningMin: num('PT_ALERT_STUCK_PROVISIONING_MIN', 3),
+    stuckStoppingMin:     num('PT_ALERT_STUCK_STOPPING_MIN', 2),
     hostSilentMin:        num('PT_ALERT_HOST_SILENT_MIN', 3),
     queueBacklogMin:      num('PT_ALERT_QUEUE_BACKLOG_MIN', 2),
     failedWindowMin:      num('PT_ALERT_FAILED_WINDOW_MIN', 5),
@@ -123,6 +125,8 @@ export function readConfig(env: Record<string, string | undefined> = process.env
 // pure and unit-testable without a database.
 export interface Metrics {
   stuckProvisioning: number;
+  /** sandboxes in 'stopping' whose first stop command of this stop is older than stuckStoppingMin */
+  stuckStopping: number;
   silentHosts: number;
   cpSamplerStaleSec: number;
   /** ready-host population, for the all-silent-at-once discrimination above */
@@ -1064,10 +1068,28 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                                        AND NOT tgisinternal
                                        AND tgenabled = 'A')
                    THEN 1 ELSE 0 END)::int AS n`],
+    // A stop the host never finished. 2026-09-15: four sandboxes sat in
+    // 'stopping' for 30+ minutes on node-4 — the host-agent's stop was queued
+    // behind the previous stop's S3 push, the CP's command timed out
+    // ("host-agent crash?"), and the only page was the tenant's. The state
+    // has no entry timestamp (stopped_at belongs to the PREVIOUS stop and a
+    // fresh stop leaves it NULL), so the age is the FIRST sandbox.stop
+    // command issued after the sandbox last came up — not the newest, which
+    // the reconciler re-enqueues every five minutes and would reset the clock.
+    ['stuckStopping', sql`SELECT count(*)::int AS n FROM sandboxes s
+        WHERE s.deleted_at IS NULL AND s.state = 'stopping'
+          AND (SELECT min(c.created_at) FROM host_commands c
+                WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop'
+                  AND c.created_at > COALESCE((SELECT max(c2.created_at) FROM host_commands c2
+                        WHERE c2.sandbox_id = s.id
+                          AND c2.op IN ('sandbox.create','sandbox.start','sandbox.resume','sandbox.unarchive',
+                                        'sandbox.restore','sandbox.restore_from_backup','sandbox.fetch_snap')),
+                        '-infinity'::timestamptz))
+              < now() - make_interval(mins => ${cfg.stuckStoppingMin})`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1133,6 +1155,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
       message: `${m.stuckProvisioning} sandbox(es) stuck in provisioning >${cfg.stuckProvisioningMin}m (host-agent not completing spawns?)` });
+  if (m.stuckStopping > 0)
+    alerts.push({ key: 'stuck_stopping', severity: 'critical', count: m.stuckStopping,
+      message: `${m.stuckStopping} sandbox(es) stuck in stopping >${cfg.stuckStoppingMin}m — the host has not paused the VM, ` +
+        `or its 'stopped' completion was dropped. Every /start on them answers 409. On the host: ` +
+        `journalctl -u platinum-host-agent | grep <sbx> — a 'cmd … op=sandbox.stop' line with no 'paused' after it is a ` +
+        `stop blocked inside the agent (2026-09-15: behind the previous stop's S3 push); a 'paused+saved' line with the row ` +
+        `still 'stopping' is a completion the CP dropped. Do NOT read 'host-agent crash?' on the command as the cause.` });
   // EVERY ready host silent at once is not a fleet outage — it is us.
   //
   // 2026-08-07 21:15: all 3 hosts read as silent for exactly ONE tick and were

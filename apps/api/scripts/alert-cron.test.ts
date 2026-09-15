@@ -8,13 +8,13 @@ import {
 } from './alert-cron';
 
 const cfg: Config = {
-  stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
+  stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -260,6 +260,7 @@ const CHECK_KEYS = [
   // not cut over and cannot fire before one exists.
   'writerFenceHits',
   'fenceMissing',
+  'stuckStopping',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -1025,4 +1026,21 @@ describe('backup_stale', () => {
     expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
     expect(BACKUP_STALE_MIN).toBe(360);
   });
+});
+
+// ── stuck stopping, 2026-09-15 ────────────────────────────────────────────────
+
+test('a sandbox stuck in stopping pages, and the page says where to look', () => {
+  const a = evaluate({ ...zero, stuckStopping: 4 } as Metrics, cfg);
+  const hit = a.find((x) => x.key === 'stuck_stopping');
+  expect(hit).toBeDefined();
+  expect(hit!.severity).toBe('critical');
+  expect(hit!.count).toBe(4);
+  expect(hit!.message).toContain('409');
+  expect(hit!.message).toContain('journalctl -u platinum-host-agent');
+  expect(hit!.message).toContain("Do NOT read 'host-agent crash?'");
+});
+
+test('no sandbox stuck in stopping is silent', () => {
+  expect(evaluate(zero, cfg).some((x) => x.key === 'stuck_stopping')).toBe(false);
 });
