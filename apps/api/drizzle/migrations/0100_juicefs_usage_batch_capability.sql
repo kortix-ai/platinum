@@ -1,0 +1,1 @@
+ALTER TABLE "hosts" ADD COLUMN "juicefs_usage_batch_v" integer DEFAULT 0 NOT NULL;

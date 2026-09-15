@@ -3388,6 +3388,53 @@ export const JUICEFS_USAGE_MIN_INTERVAL_MINUTES = 15;
 /** Reconciler cycles per minute (cycle=10s), i.e. how the budget is spread. */
 const JUICEFS_USAGE_CYCLES_PER_MINUTE = 6;
 
+// The batched plan, for a fleet whose hosts accept `volume.juicefs_usage_batch`.
+//
+// The per-volume plan above holds the COMMAND rate at 6/min and lets the
+// interval grow, which fixes the queue crowding by paying for it in staleness:
+// 1,000 volumes reach a 2h47m interval and 10,000 reach 27h47m, and a sample
+// that old is not evidence anyone should price from. Batching breaks that
+// trade -- one command carries up to 32 volumes, so the same command budget
+// moves 32x the samples:
+//
+//   volumes | batched interval | commands/min
+//       100 | 15 min (floor)   | 0.2
+//     1,000 | 16 min           | ~2.0
+//    10,000 | 2 h 37 min       | ~2.0
+//
+// Say the remaining cost plainly rather than implying this scales for ever: at
+// 10,000 volumes the binding constraint is no longer the queue but the metadata
+// engine, since every sample walks its volume's subtree and the entries run
+// serially. The one-in-flight fence below is what keeps that honest -- the
+// planned interval is a budget, and a host slower than the budget simply
+// stretches it instead of queueing batches behind itself.
+export const JUICEFS_USAGE_BATCH_MAX_ENTRIES = 32;
+export const JUICEFS_USAGE_BATCH_DISPATCHES_PER_MINUTE = 2;
+
+export function juicefsUsageBatchSamplingPlan(volumeCount: number): { intervalMinutes: number; maxEntries: number } {
+  const volumes = Number.isFinite(volumeCount) && volumeCount > 0 ? Math.floor(volumeCount) : 0;
+  const perMinute = JUICEFS_USAGE_BATCH_MAX_ENTRIES * JUICEFS_USAGE_BATCH_DISPATCHES_PER_MINUTE;
+  return {
+    intervalMinutes: Math.max(JUICEFS_USAGE_MIN_INTERVAL_MINUTES, Math.ceil(volumes / perMinute)),
+    maxEntries: JUICEFS_USAGE_BATCH_MAX_ENTRIES,
+  };
+}
+
+/** Per-host spacing for batch dispatch. In-process like the failure backoff
+ * above: this is rate control, and correctness never depends on it. */
+const juicefsUsageBatchLastDispatch = new Map<string, number>();
+
+export function juicefsUsageBatchDispatchDue(hostId: string, nowMs = Date.now()): boolean {
+  const last = juicefsUsageBatchLastDispatch.get(hostId);
+  const spacingMs = 60_000 / JUICEFS_USAGE_BATCH_DISPATCHES_PER_MINUTE;
+  if (last !== undefined && last > nowMs - spacingMs) return false;
+  juicefsUsageBatchLastDispatch.set(hostId, nowMs);
+  return true;
+}
+
+/** Test-only: clear the in-process batch dispatch spacing. */
+export function __resetJuicefsUsageBatchSpacing(): void { juicefsUsageBatchLastDispatch.clear(); }
+
 export function juicefsUsageSamplingPlan(volumeCount: number): { intervalMinutes: number; perCycleLimit: number } {
   const volumes = Number.isFinite(volumeCount) && volumeCount > 0 ? Math.floor(volumeCount) : 0;
   return {
