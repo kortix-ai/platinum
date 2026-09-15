@@ -299,6 +299,32 @@ export async function forceCollection(reason: string, before: { external: number
   const m = await readOwnMemory();
   console.log(`[mem] forced full collection (${reason}): external ${gb(before.external)} -> ${gb(after.external)}, ` +
     `rss ${gb(before.rss)} -> ${gb(m?.usedBytes ?? before.rss)}, pause ${pauseMs} ms`);
+  // A COLLECTION THAT FREES LITTLE MEANS THE BYTES ARE HELD. Say by whom, on
+  // the same line stream, so the next climb explains itself instead of
+  // costing a night of guessing. Prod 2026-09-15 21:58 UTC: external 2.17 ->
+  // 1.63 GB with the body budget never full - the holder was the via-proxy
+  // GET /files path the budget had not covered. bun:jsc's heap statistics are
+  // an object-type histogram (cheap; no snapshot), joined with what this
+  // process already knows: the body budget and the in-flight probe.
+  if (before.external >= 1 * 1024 ** 3 && after.external > before.external * 0.8) {
+    let types = 'n/a';
+    try {
+      const { heapStats } = await import('bun:jsc');
+      const h = heapStats();
+      types = Object.entries(h.objectTypeCounts as Record<string, number>)
+        .sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}=${v}`).join(' ') +
+        ` extraMemory=${gb(h.extraMemorySize ?? 0)}`;
+    } catch { /* not under Bun */ }
+    let budget = 'n/a';
+    try {
+      const { bodyBudgetStats } = await import('./bodyBudget');
+      const b = bodyBudgetStats();
+      budget = `inUse=${gb(b.inUseBytes)} waiters=${b.waiters} admitted=${b.admitted} refused=${b.refused} peakInUse=${gb(b.peakInUse)}`;
+    } catch { /* absent */ }
+    const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
+    console.warn(`[mem] collection freed <20% of ${gb(before.external)} external — the bytes are HELD. ` +
+      `inFlight=${q.now} peak=${q.peak}; body budget ${budget}; heap types: ${types}`);
+  }
 }
 
 /** Samples used for the growth rate. 10 x 30 s = a 5-minute window. */
