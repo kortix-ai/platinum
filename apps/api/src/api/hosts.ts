@@ -1516,7 +1516,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           internalIp:      body.internalIp,
           cpuTotal:        body.cpuTotal,
           ramTotalMb:      body.ramTotalMb,
-          diskTotalGb:     body.diskTotalGb,
+          // NEVER BELOW THE MEASURED DISK. Until 2026-09-15 the agent registered
+          // its free space as its total, so every restart on a fuller disk
+          // lowered this ceiling (node-1: 1,165 GB registered on a 6,940 GB
+          // disk, every 20 GB create refused). The agent now sends the size;
+          // this keeps an older agent, or any future regression, from
+          // shrinking the ceiling below what the heartbeat has measured.
+          diskTotalGb:     sql`GREATEST(EXCLUDED.disk_total_gb, COALESCE(${hosts.dataDiskTotalGb}, 0))`,
           lastHeartbeat:   new Date(),
           metadata:        md as any,
         },
