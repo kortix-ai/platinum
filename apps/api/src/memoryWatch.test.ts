@@ -10,7 +10,10 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { decideMemoryLevel, etaText, growthRateMbPerMin, type MemoryLevel } from './memoryWatch';
+import {
+  decideMemoryLevel, etaText, growthRateMbPerMin, type MemoryLevel,
+  shouldForceCollection, FORCE_GC_EXTERNAL_BYTES, FORCE_GC_MIN_INTERVAL_MS,
+} from './memoryWatch';
 
 const GB = 1024 ** 3;
 const at = (usedGb: number, prevLevel: MemoryLevel = 'ok') =>
@@ -183,4 +186,40 @@ test('a flat or falling sawtooth projects no ETA rather than a nonsense one', ()
 
 test('the projection matches the real climb: 3.0 GB at 214 MB/min is ~14 min from the cap', () => {
   expect(etaText({ usedBytes: 3 * GB, limitBytes: 6 * GB }, 214)).toBe('~14 min');
+});
+
+// ── forced collection: the reset on demand, prod 2026-09-15 ──────────────────
+
+const GIB = 1024 ** 3;
+const T = 1_800_000_000_000;
+
+test('external under the line is left to the collector', () => {
+  const r = shouldForceCollection({ externalBytes: 0.9 * GIB, now: T, lastAt: 0, sweepRunning: false });
+  expect(r.force).toBe(false);
+  expect(r.reason).toContain('under');
+});
+
+test('external at the line forces a collection — this is the 18:17 climb, caught at 1 GB instead of 3.74', () => {
+  expect(shouldForceCollection({ externalBytes: FORCE_GC_EXTERNAL_BYTES, now: T, lastAt: 0, sweepRunning: false }).force).toBe(true);
+  expect(shouldForceCollection({ externalBytes: 4.25 * GIB, now: T, lastAt: 0, sweepRunning: false }).force).toBe(true);
+});
+
+test('at most one forced collection a minute — a sample loop at 1 s must not become a GC loop', () => {
+  const just = shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS + 1, sweepRunning: false });
+  expect(just.force).toBe(false);
+  expect(just.reason).toContain('ago');
+  expect(shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS, sweepRunning: false }).force).toBe(true);
+});
+
+test('never during a CAS sweep — its live set is not garbage and a full mark over it every minute is a pause for nothing', () => {
+  const r = shouldForceCollection({ externalBytes: 3 * GIB, now: T, lastAt: 0, sweepRunning: true });
+  expect(r.force).toBe(false);
+  expect(r.reason).toContain('CAS sweep');
+});
+
+test('the line sits well under the handover line, or it could never pre-empt it', () => {
+  // 3.0 GB handover line (selfHeal HANDOVER_FRACTION of the 6 GB cgroup). The
+  // healthy peak is ~1.8 GB. 1 GiB is under both, above the ~0.3 GB idle floor.
+  expect(FORCE_GC_EXTERNAL_BYTES).toBe(GIB);
+  expect(FORCE_GC_EXTERNAL_BYTES).toBeLessThan(3 * 1e9);
 });
