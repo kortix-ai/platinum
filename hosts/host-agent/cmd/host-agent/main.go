@@ -7767,7 +7767,17 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 		}
 		return 0
 	}()
-	out, _ := exec.Command("sh", "-c", "df -BG --output=avail /var/platinum/data 2>/dev/null | tail -1 | tr -d 'G '").Output()
+	// THE DISK'S SIZE, NOT ITS FREE SPACE. This read df's AVAILABLE-space column from the
+	// day it was written, so hosts.disk_total_gb - the ceiling the scheduler's
+	// `disk_total_gb - disk_allocated_gb >= disk_gb` predicate places against -
+	// was whatever happened to be free when the agent last started. Each
+	// restart on a fuller disk lowered the ceiling. Prod 2026-09-15 20:47 UTC:
+	// node-1 registered 1,165 GB on a 6,940 GB data disk, had 1,162 GB of live
+	// sandboxes allocated, and refused every 20 GB create - 117 in fifteen
+	// minutes - with 1.4 TB actually free. Real fill is guarded elsewhere (the
+	// live-disk gate and the predictive over-commit guard both read the
+	// measured diskUsage from the heartbeat); this number is the disk.
+	out, _ := exec.Command("sh", "-c", "df -BG --output=size /var/platinum/data 2>/dev/null | tail -1 | tr -d 'G '").Output()
 	fmt.Sscanf(string(bytes.TrimSpace(out)), "%d", &diskGb)
 	return
 }
