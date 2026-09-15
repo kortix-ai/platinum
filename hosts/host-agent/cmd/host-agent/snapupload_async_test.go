@@ -687,3 +687,60 @@ func TestASecondStopSupersedesARealInFlightUpload(t *testing.T) {
 		t.Fatalf("the staging clone survived a superseded push (err=%v)", err)
 	}
 }
+
+// ───────────────── the host-wide cap on concurrent pushes ────────────────────
+//
+// node-4, 2026-09-15 18:4x UTC: 109 pushes in flight against 64 PUT slots, and
+// every PUT deadline blown. The cap is a channel; these pin its two properties.
+
+func TestPushSlotsAreBoundedAndReleased(t *testing.T) {
+	prev := snapPushSlots
+	snapPushSlots = make(chan struct{}, 2)
+	defer func() { snapPushSlots = prev }()
+
+	ctx := context.Background()
+	r1, err := acquireSnapPushSlot(ctx, "sbx_cap_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := acquireSnapPushSlot(ctx, "sbx_cap_2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A third must queue, not proceed.
+	tctx, tcancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer tcancel()
+	if _, err := acquireSnapPushSlot(tctx, "sbx_cap_3"); err == nil {
+		t.Fatal("a third push got a slot with only two configured — the cap is not a cap")
+	}
+	r1()
+	if _, err := acquireSnapPushSlot(ctx, "sbx_cap_4"); err != nil {
+		t.Fatalf("a released slot was not reusable: %v", err)
+	}
+	r2()
+}
+
+func TestAQueuedPushLeavesTheQueueWhenSuperseded(t *testing.T) {
+	prev := snapPushSlots
+	snapPushSlots = make(chan struct{}, 1)
+	defer func() { snapPushSlots = prev }()
+
+	hold, err := acquireSnapPushSlot(context.Background(), "sbx_cap_holder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, e := acquireSnapPushSlot(ctx, "sbx_cap_queued"); done <- e }()
+	time.Sleep(50 * time.Millisecond)
+	cancel() // the newer stop
+	select {
+	case e := <-done:
+		if e == nil {
+			t.Fatal("the queued push proceeded after its stop was superseded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a cancelled push stayed in the queue — a superseding stop would wait on it")
+	}
+}

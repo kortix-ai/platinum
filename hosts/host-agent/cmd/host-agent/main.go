@@ -1355,6 +1355,7 @@ func main() {
 		})
 	}()
 	pollLoop(ctx)
+	drainInFlightCommands(inflightDrainTimeout)
 }
 
 // ───────────────────────── Control plane RPC ─────────────────────────
@@ -2421,7 +2422,15 @@ func pollLoop(ctx context.Context) {
 				continue
 			}
 			go func(c hostCommand) {
-				executeHostCommand(ctx, c)
+				// NOT the shutdown context. SIGTERM cancels `ctx`, and a handler
+				// that was mid-materialize on the old agent died with "context
+				// canceled" (node-1, 2026-09-15 19:17:56) - the create failed
+				// for the tenant so that the roll could proceed a second
+				// sooner. Commands run to completion; drainInFlightCommands
+				// bounds how long main waits for them after the poll loop ends.
+				trackCommandStart(c)
+				defer trackCommandDone(c)
+				executeHostCommand(context.WithoutCancel(ctx), c)
 			}(c)
 		}
 	}
