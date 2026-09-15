@@ -4113,25 +4113,35 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("shared-volume recovery: %v", recoveryErr)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			} else if recoveryErr := recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil {
-				// A guest that never answered is the one failure that keeping the
-				// memory image cannot fix: every later /start restores the same
-				// image, the same guest stays bound to the same dead virtio-fs
-				// device, and the same silence comes back -- a permanently
-				// unstartable sandbox. Discard the image so the next start cold
-				// boots and replay attaches onto a fresh device. This mirrors what
-				// the pause side already does for the same verdict (pause.go).
-				// A guest that ANSWERED and refused is a real refusal: keep the
-				// image, because a retry can still succeed.
-				vmsMu.Lock()
-				v := vms[p.SandboxID]
-				vmsMu.Unlock()
-				if errors.Is(recoveryErr, errJuiceFSGuestUnmountIndeterminate) && v != nil {
-					_ = stopDiskOnly(p.SandboxID, v,
-						"restored guest gave no JuiceFS mount verdict; memory image discarded so the next start cold-boots", "")
-				} else {
-					stopVMKeepDisk(p.SandboxID)
-				}
+				// KEEP THE MEMORY IMAGE. Silence is not proof.
+				//
+				// A no-verdict result here is `errJuiceFSGuestUnmountIndeterminate`,
+				// and its only producer treats a vsock transport error and the
+				// in-VM agent's exec-timeout `-1` as the same thing. That `-1` is
+				// what a HEALTHY guest returns when it is still demand-faulting
+				// its restored RAM under load -- reproduced twice on the two-host
+				// rig, and documented at the retry loop. The three attempts are
+				// 1.5 s apart, so they are one tail of one event, not three
+				// independent samples.
+				//
+				// Discarding on that verdict trades a bounded, recoverable
+				// failure for an unbounded, unrecoverable one: the wedged guest
+				// this would rescue is already startable by cold-booting the
+				// intact overlay (`POST /:id/resize` at the same size), whereas a
+				// discarded image is every process and every unsaved thing the
+				// tenant had, gone silently, on a blip that recurs on any busy
+				// host. The pause side degrades on this verdict because there the
+				// image could never legally be taken; here we already hold it.
+				//
+				// The rest of this file fails OPEN on silence for exactly this
+				// reason -- see the wedge gate and guestWedged in pause.go, which
+				// degrade only on a guest that ANSWERS wedged. A proven-dead
+				// transport is a different verdict with its own handling.
+				stopVMKeepDisk(p.SandboxID)
 				errMsg = fmt.Sprintf("JuiceFS volume recovery: %v", recoveryErr)
+				if errors.Is(recoveryErr, errJuiceFSGuestUnmountIndeterminate) {
+					errMsg += "; the saved memory image has been kept, so starting this sandbox again retries the restore -- resize it at its current size to cold-boot the disk instead"
+				}
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			} else {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}

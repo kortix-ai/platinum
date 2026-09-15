@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -84,11 +86,11 @@ func TestRetirementRefusesAnythingButTheUntouchedIntent(t *testing.T) {
 }
 
 // The start side kept the retry but flattened the sentinel, so its caller could
-// not tell "the guest refused" from "the guest never answered" and preserved the
-// memory image either way. A guest bound to a dead virtio-fs device never
-// answers, so every later /start restored the same image and got the same
-// silence -- permanently unstartable. The wrap is what lets main.go discard the
-// image for that one verdict, exactly as the pause side already does.
+// not tell "the guest refused" from "the guest never answered". The wrap is what
+// lets main.go tell the two apart at all -- today to name the recovery in the
+// tenant-visible message, and for a future proof step to classify a genuinely
+// dead transport. It must NOT be read as licence to discard the memory image;
+// see TestAStartThatGotNoVerdictKeepsTheMemoryImage below for why.
 func TestStartReplayExhaustionKeepsTheIndeterminateSentinel(t *testing.T) {
 	wrapped := fmt.Errorf("JuiceFS desired attachment guest cleanup is uncertain: %w",
 		fmt.Errorf("guest mount absence/unmount was not confirmed: %w", errJuiceFSGuestUnmountIndeterminate))
@@ -100,5 +102,46 @@ func TestStartReplayExhaustionKeepsTheIndeterminateSentinel(t *testing.T) {
 	refused := errors.New("JuiceFS desired attachment guest cleanup is uncertain")
 	if errors.Is(refused, errJuiceFSGuestUnmountIndeterminate) {
 		t.Fatal("a determinate refusal was misread as an indeterminate verdict")
+	}
+}
+
+// SILENCE IS NOT PROOF, and this pins it at the one call site that could act on
+// it.
+//
+// `errJuiceFSGuestUnmountIndeterminate` has a single producer, and it raises on
+// a vsock transport error OR on the in-VM agent's `-1`, which the agent emits
+// only to mean "I killed the command at my 15 s exec timeout, I have no
+// status". A healthy guest returns exactly that while it is still
+// demand-faulting restored RAM on a loaded host -- reproduced twice on the
+// two-host rig. Discarding the image on that verdict destroys every process and
+// every unsaved thing the tenant had, silently, and the condition is correlated:
+// one loaded host restoring many sandboxes loses many of them at once.
+//
+// The guest this would have rescued is not actually stranded -- a resize at the
+// current size cold-boots the intact overlay -- so the trade was an unbounded
+// unrecoverable loss for a bounded recoverable one. The rest of the agent fails
+// OPEN on silence for the same reason (the wedge gate and guestWedged in
+// pause.go both degrade only on a guest that ANSWERS wedged).
+func TestAStartThatGotNoVerdictKeepsTheMemoryImage(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const anchor = "recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil"
+	i := bytes.Index(src, []byte(anchor))
+	if i < 0 {
+		t.Fatal("the start recovery branch moved; this test guards nothing")
+	}
+	branch := string(src[i : i+3000])
+	if strings.Contains(branch, "stopDiskOnly(") {
+		t.Fatal("the start discards the memory image on a guest that merely gave no verdict")
+	}
+	if !strings.Contains(branch, "stopVMKeepDisk(p.SandboxID)") {
+		t.Fatal("the start no longer keeps the disk and its memory image")
+	}
+	// A dead end is not acceptable either: the tenant must be told the image
+	// survived and how to cold-boot on purpose.
+	if !strings.Contains(branch, "resize it at its current size") {
+		t.Fatal("an indeterminate start does not name the recovery for the tenant")
 	}
 }
