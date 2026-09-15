@@ -31,6 +31,8 @@ import {
   MIN_UPTIME_MS,
   SUSTAIN_SAMPLES,
   type HandoverState,
+  classifyHandoverExit,
+  HANDOVER_CLIENT_TERMINATED_EXIT,
 } from './selfHeal';
 
 const GB = 1024 ** 3;
@@ -469,4 +471,34 @@ test('launchHandover waits for the SWAP, not just for systemd-run to fork', () =
   const body = src.slice(i, i + 2500);
   expect(body).toContain("'--wait'");
   expect(body).toContain("'--unit=platinum-cp-handover'");
+});
+
+// ── the swap that worked was paged as a launch failure, prod 2026-09-15 ──────
+
+test('the swap stopping THIS unit is success, not "systemd-run failed"', () => {
+  // 16:19:09 green launched the handover; 16:19:11 blue passed its gate and
+  // cp-swap.sh ran `systemctl stop platinum-control-plane@green`. That stop
+  // SIGTERMs every process in green's cgroup — including the `systemd-run
+  // --wait` client — so the client died 143 while green itself was still
+  // draining, the await resolved, and green paged cp.memory.handover_failed
+  // ("no peer was started, so there is no outage") four seconds before
+  // cp-handover.sh logged SWAP OK. The peer HAD started. Nothing had failed.
+  expect(classifyHandoverExit(143)).toBe('took-us-down');
+  expect(HANDOVER_CLIENT_TERMINATED_EXIT).toBe(128 + 15);
+});
+
+test('a refused or failed swap is still a failure — the abort path must keep paging', () => {
+  // cp-swap.sh exits 1 when a CAS sweep holds the lease or the peer fails its
+  // health gate; systemd-run --wait hands that code back. That is the case
+  // memoryWatch has to report, and the 2026-09-07 page existed because it was
+  // once read as success.
+  expect(classifyHandoverExit(1)).toBe('failed');
+  expect(classifyHandoverExit(2)).toBe('failed');
+  // 137 (128 + 9) is the OOM killer, never the swap; an unknown exit is not success.
+  expect(classifyHandoverExit(137)).toBe('failed');
+  expect(classifyHandoverExit(null)).toBe('failed');
+});
+
+test('exit 0 from the wrapper is success', () => {
+  expect(classifyHandoverExit(0)).toBe('completed');
 });
