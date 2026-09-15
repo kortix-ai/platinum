@@ -24,7 +24,7 @@ process.env.PT_REGION = 'eu-west';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'peerwake-test-admin-token';
 process.env.ADMIN_TOKEN = ADMIN_TOKEN;
 
-const { dbTest, intPg, DB_READY } = await import('./test/integration');
+const { intPg, DB_READY } = await import('./test/integration');
 const { makeHost } = await import('./test/factories');
 const { wakeHost, resetWaiters, setRemoteWakeHook } = await import('./commandWake');
 const { remoteWake, peerWakeStats, resetPeerWakeForTests } = await import('./peerWake');
@@ -95,7 +95,7 @@ function asEuControlPlane(peerOrigin: string | null, token = ADMIN_TOKEN) {
   setRemoteWakeHook(remoteWake);
 }
 
-dbTest('with a peer origin, a us-east host long-polling the us-east CP is released by an EU enqueue within the same second', async () => {
+test.skipIf(!DB_READY)('with a peer origin, a us-east host long-polling the us-east CP is released by an EU enqueue within the same second', async () => {
   const windowMs = 8_000;
   const us = await bootUsEast(windowMs);
   asEuControlPlane(`http://127.0.0.1:${us.port}`);
@@ -115,7 +115,7 @@ dbTest('with a peer origin, a us-east host long-polling the us-east CP is releas
   expect(peerWakeStats.failed).toBe(0);
 }, 120_000);
 
-dbTest('without a peer origin, the same enqueue leaves the us-east host waiting out its whole window', async () => {
+test.skipIf(!DB_READY)('without a peer origin, the same enqueue leaves the us-east host waiting out its whole window', async () => {
   const windowMs = 3_000;
   const us = await bootUsEast(windowMs);
   asEuControlPlane(null);
@@ -132,7 +132,7 @@ dbTest('without a peer origin, the same enqueue leaves the us-east host waiting 
   expect(peerWakeStats.skipped).toBe(1);
 }, 120_000);
 
-dbTest('a nudge with the wrong credential is refused by the real /internal gate and the window runs out', async () => {
+test.skipIf(!DB_READY)('a nudge with the wrong credential is refused by the real /internal gate and the window runs out', async () => {
   const windowMs = 3_000;
   const us = await bootUsEast(windowMs);
   asEuControlPlane(`http://127.0.0.1:${us.port}`, 'not-the-admin-token');
