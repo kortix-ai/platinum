@@ -7458,6 +7458,12 @@ func juicefsProvePersistedAttachmentTransport(expected juicefsAttachmentState, w
 	if err != nil || !guestMounted {
 		return errors.New("JuiceFS persisted guest mount is not live")
 	}
+	return juicefsProveHostTransportExport(state, wantReadOnly)
+}
+
+// juicefsProveHostTransportExport is the host half of the proof above: the bind
+// export exists and carries the write state the caller expects.
+func juicefsProveHostTransportExport(state juicefsAttachmentState, wantReadOnly bool) error {
 	export := filepath.Join(juicefsAttachmentRoot, state.Meta.AttachmentID, "export")
 	_, _, exported, err := juicefsAttachmentExportMountState(export)
 	if err != nil || !exported {
@@ -7470,9 +7476,6 @@ func juicefsProvePersistedAttachmentTransport(expected juicefsAttachmentState, w
 	return nil
 }
 
-// juicefsCheckpointResumeTransportLive applies the shared proof to the two
-// legal attachment lifecycles that can own a lease-bound checkpoint barrier:
-// freshly quiesced active transports and restart-adopted frozen transports.
 func juicefsCheckpointResumeTransportLive(m *juicefsVolumeMount, wantReadOnly bool) error {
 	if m == nil {
 		return errors.New("checkpoint inherited virtiofsd identity is incomplete")
@@ -9590,16 +9593,16 @@ func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 // failed here. It is returned wrapped so pause.go can degrade to a disk-only
 // stop; see the call site there for why that is the only answer that leaves the
 // sandbox stoppable.
-func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
+func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) ([]juicefsSandboxAttachmentState, error) {
 	if v == nil {
-		return nil
+		return nil, nil
 	}
 	vmsMu.Lock()
 	current := vms[sandboxID]
 	stale := current != v || current.epoch != v.epoch
 	vmsMu.Unlock()
 	if stale {
-		return fmt.Errorf("JuiceFS pause quiesce lost sandbox %s ownership", sandboxID)
+		return nil, fmt.Errorf("JuiceFS pause quiesce lost sandbox %s ownership", sandboxID)
 	}
 	// Read the DURABLE attachment state, not the in-memory registry. The map is
 	// empty after an agent restart until adoption repopulates it, and a stop
@@ -9608,7 +9611,7 @@ func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 	// The persisted state is the same source sandbox-start replay reads.
 	persisted, err := juicefsAttachmentStatesForSandbox(sandboxID)
 	if err != nil {
-		return fmt.Errorf("JuiceFS pause quiesce inventory is unavailable: %w", err)
+		return nil, fmt.Errorf("JuiceFS pause quiesce inventory is unavailable: %w", err)
 	}
 	// Deepest path first, so a nested attachment is never orphaned under a
 	// parent that was unmounted before it.
@@ -9619,6 +9622,15 @@ func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 		}
 		return persisted[i].state.Meta.MountPath > persisted[j].state.Meta.MountPath
 	})
+	// What this stop actually took out of the guest, so a failure can put it
+	// back. Every entry reached is reported, including the one a failure stopped
+	// on: by then its guest mount is gone, or its device is, or both, and a
+	// rollback that skipped it would leave exactly the attachment the failure
+	// touched most recently as a placeholder with no device behind it.
+	//
+	// It comes from the DURABLE records above, so the list is complete even in
+	// the window after an agent restart where the in-memory registry is empty.
+	touched := make([]juicefsSandboxAttachmentState, 0, len(persisted))
 	for _, entry := range persisted {
 		if entry.state.Meta.MountPath == "" {
 			continue
@@ -9627,13 +9639,16 @@ func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 		// A guest that never produced a verdict is not the same event as a guest
 		// that answered "I still hold it", and only the first one may degrade.
 		if _, err := juicefsUnmountGuestForPause(sandboxID, entry.state.Meta.MountPath); err != nil {
-			return fmt.Errorf("JuiceFS attachment %s pause quiesce: %w", entry.attachmentID, err)
+			touched = append(touched, entry)
+			return touched, fmt.Errorf("JuiceFS attachment %s pause quiesce: %w", entry.attachmentID, err)
 		}
 		if err := juicefsUnplugForPause(v, entry); err != nil {
-			return err
+			touched = append(touched, entry)
+			return touched, err
 		}
+		touched = append(touched, entry)
 	}
-	return nil
+	return touched, nil
 }
 
 // juicefsUnplugForPause takes the attachment's virtio-fs device out of the LIVE
@@ -9709,36 +9724,42 @@ func juicefsUnplugForPause(v *vmEntry, entry juicefsSandboxAttachmentState) erro
 // second, thinner recovery path that only this branch would ever exercise. The
 // durable attachment record was never touched, so replay has everything it
 // needs.
-func reattachQuiescedJuiceFSVolumes(sandboxID string, v *vmEntry, phase string) error {
-	if v == nil {
+// WHAT the quiesce touched comes from the quiesce itself, which reads the
+// DURABLE attachment records -- never from the in-memory registry.
+//
+// Scanning `juicefsVolumes` for `quiescedForPause` looked equivalent and is not:
+// that map is empty for the whole window after an agent restart, until adoption
+// repopulates it. A stop landing in that window quiesces from durable state (so
+// it really does unmount and unplug), finds nothing in the registry to drop, and
+// returned here having restored nothing at all -- the running guest kept every
+// shared volume as an empty read-only placeholder with its device gone. The
+// registry is still cleared for the entries that DO exist, because replay skips
+// any attachment it finds live there; it just no longer decides whether to run.
+func reattachQuiescedJuiceFSVolumes(sandboxID string, v *vmEntry, touched []juicefsSandboxAttachmentState, phase string) error {
+	if v == nil || len(touched) == 0 {
 		return nil
 	}
-	dropped := 0
-	juicefsVolumes.Range(func(_, value any) bool {
-		m := value.(*juicefsVolumeMount)
-		if m.meta.SandboxID != sandboxID {
-			return true
-		}
-		m.mu.Lock()
-		quiesced := m.quiescedForPause
-		m.mu.Unlock()
-		if !quiesced {
-			return true
-		}
-		unlock := juicefsAttachmentLock(m.meta.AttachmentID)
-		if active, ok := juicefsVolumes.Load(m.meta.AttachmentID); ok && active == m {
-			juicefsVolumes.Delete(m.meta.AttachmentID)
-			dropped++
+	vmsMu.Lock()
+	current := vms[sandboxID]
+	stale := current != v || current.epoch != v.epoch
+	vmsMu.Unlock()
+	if stale {
+		// Another boot owns the sandbox, so its own start replay owns these
+		// attachments; rebuilding into it would fight that.
+		return fmt.Errorf("JuiceFS pause rollback lost sandbox %s ownership; start replay owns the attachments", sandboxID)
+	}
+	for _, entry := range touched {
+		unlock := juicefsAttachmentLock(entry.attachmentID)
+		if active, ok := juicefsVolumes.Load(entry.attachmentID); ok {
+			if m, isMount := active.(*juicefsVolumeMount); isMount && m.meta.SandboxID == sandboxID {
+				juicefsVolumes.Delete(entry.attachmentID)
+			}
 		}
 		unlock()
-		return true
-	})
-	if dropped == 0 {
-		return nil
 	}
-	log.Printf("[host-agent] sandbox %s: %s; replaying %d quiesced JuiceFS attachment(s)", sandboxID, phase, dropped)
+	log.Printf("[host-agent] sandbox %s: %s; replaying %d quiesced JuiceFS attachment(s)", sandboxID, phase, len(touched))
 	if err := recoverJuiceFSVolumesForSandbox(sandboxID); err != nil {
-		return fmt.Errorf("JuiceFS pause rollback left %d attachment(s) degraded: %w", dropped, err)
+		return fmt.Errorf("JuiceFS pause rollback left %d attachment(s) degraded: %w", len(touched), err)
 	}
 	return nil
 }

@@ -3181,10 +3181,27 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
  *                    `/internal/admin/juicefs` already counts and lists;
  *   3. the journal -- a reconciler log line carrying the operation id.
  *
- * Releasing the resource at the bound, rather than pinning it, is deliberate:
- * the stuck state a tenant can escape themselves is strictly better than one
- * only an operator can clear, and it keeps the terminal semantics of this
- * change identical to the terminal semantics before it.
+ * Releasing the resource at the bound is deliberate -- the stuck state a tenant
+ * can escape themselves beats one only an operator can clear -- but it is
+ * allowed ONLY on evidence that the side effect did not happen.
+ *
+ * That qualifier was missing, and for `delete` it inverted the rule. The
+ * release ran unconditionally here, while the in-line terminal branch it was
+ * written to mirror is reachable only when the host affirmatively reported
+ * `failed`; every other verdict is classified `ambiguous` or `manual_required`
+ * upstream and returns before it. In production the two shapes that actually
+ * reach the attempt bound -- a reaped `timeout`/`retryable` delete whose status
+ * probes keep coming back `JuiceFS operation status is unavailable`, and a
+ * receipt held `started` past its grace on a host whose probes time out -- are
+ * exactly the unknown ones. So the release fired precisely where it must not:
+ * the volume went back to `available`, attachable and re-creatable, over a
+ * namespace that may well have been destroyed.
+ *
+ * The discriminator is `juicefsCompletionEvidence` recomputed on the
+ * operation's current command, which is the same classifier the in-line branch
+ * trusts. `!done && !ambiguous && !manualRequired` is the host saying the
+ * effect did not happen; anything else -- including a command still unanswered
+ * -- is unknown and holds the resource behind `manual_required` instead.
  */
 export async function retireExhaustedJuicefsOperations(): Promise<number> {
   const stuckSeconds = Math.round(JUICEFS_UNCERTAIN_STUCK_AFTER_MS / 1000);
@@ -3214,7 +3231,7 @@ export async function retireExhaustedJuicefsOperations(): Promise<number> {
     // Same canonical lock order as admission and completion: org -> volume ->
     // snapshot -> operation. Taking the operation first would deadlock against
     // a completion holding the resource and waiting for this operation.
-    const outcome = await db.transaction(async (tx): Promise<'released' | 'manual' | 'skipped'> => {
+    const outcome = await db.transaction(async (tx): Promise<'released' | 'manual' | 'held' | 'skipped'> => {
       await lockJuicefsVolumeOrgInTransaction(tx, row.org_id);
       if (row.volume_id) await tx.select({ id: volumes.id }).from(volumes)
         .where(eq(volumes.id, row.volume_id)).for('update');
@@ -3233,7 +3250,30 @@ export async function retireExhaustedJuicefsOperations(): Promise<number> {
       // single-attempt failure landed in before bounded retry existed.
       const failure = 'juicefs_host_command_failed';
       let released = false;
-      if (op.kind === 'delete' && op.volumeId) {
+      // Was the side effect PROVEN not to have happened? Read the operation's
+      // own command and run it through the same classifier the in-line
+      // terminal branch uses, so the two sites cannot drift apart. `op.error`
+      // is not usable here: the replayer nulls it on every re-drive, while the
+      // host_commands row is the durable fact. A command that is missing, or
+      // still unanswered, is unknown -- not a proof of absence.
+      const provenNotApplied = await (async () => {
+        if (!op.commandId) return false;
+        const [cmd] = await tx.select({
+          op: hostCommands.op, status: hostCommands.status,
+          errorMessage: hostCommands.errorMessage, result: hostCommands.result, payload: hostCommands.payload,
+        }).from(hostCommands).where(eq(hostCommands.id, op.commandId)).limit(1);
+        if (!cmd) return false;
+        const verdict = juicefsCompletionEvidence({
+          id: op.id, kind: op.kind, org_id: op.orgId, volume_id: op.volumeId,
+          target_volume_id: op.targetVolumeId, attachment_id: op.attachmentId, snapshot_id: op.snapshotId,
+          expected: op.expected as Record<string, unknown> | null,
+          payload: cmd.payload as Record<string, unknown> | null,
+          command_op: cmd.op, command_status: cmd.status,
+          result: cmd.result as Record<string, unknown> | null, error_message: cmd.errorMessage,
+        });
+        return !verdict.done && !verdict.ambiguous && !verdict.manualRequired;
+      })();
+      if (op.kind === 'delete' && op.volumeId && provenNotApplied) {
         const expectedGeneration = Number((op.expected as Record<string, unknown> | null)?.volumeGeneration);
         const priorState = (op.expected as Record<string, unknown> | null)?.priorState === 'failed' ? 'failed' : 'available';
         if (Number.isSafeInteger(expectedGeneration) && expectedGeneration > 0) {
@@ -3257,16 +3297,22 @@ export async function retireExhaustedJuicefsOperations(): Promise<number> {
           isNull(juicefsVolumeOperations.manualRequiredAt))).returning({ id: juicefsVolumeOperations.id });
         return finished.length ? 'released' : 'skipped';
       }
-      // Nothing could be released against its own resource -- either the kind
-      // owns no volume/snapshot fence, or the fence moved on. Never guess a
-      // rollback for a resource we no longer own: expose it as a durable
-      // operator fence instead, on the surface that already lists them.
+      // Nothing was released against its own resource. Either the kind owns no
+      // volume/snapshot fence, the fence moved on, or -- the case this branch
+      // now also carries -- the outcome is simply unknown and releasing would
+      // re-advertise a namespace that may already be gone. Never guess a
+      // rollback: expose it as a durable operator fence instead, on the surface
+      // that already lists them.
       const fenced = await tx.update(juicefsVolumeOperations).set({
         manualRequiredAt: new Date(), manualResolution: JUICEFS_RETRY_EXHAUSTED_RESOLUTION,
         error: JUICEFS_RETRY_EXHAUSTED_ERROR, updatedAt: new Date(),
       }).where(and(eq(juicefsVolumeOperations.id, op.id), eq(juicefsVolumeOperations.state, 'uncertain'),
         isNull(juicefsVolumeOperations.manualRequiredAt))).returning({ id: juicefsVolumeOperations.id });
-      return fenced.length ? 'manual' : 'skipped';
+      if (!fenced.length) return 'skipped';
+      // `held` and `manual` land in the same durable state on purpose; they are
+      // separated only so the alert can say WHY an operator is being called,
+      // and an unknown delete outcome is the more serious of the two.
+      return op.kind === 'delete' && op.volumeId && !provenNotApplied ? 'held' : 'manual';
     });
     if (outcome === 'skipped') continue;
     retired += 1;
@@ -3279,6 +3325,14 @@ export async function retireExhaustedJuicefsOperations(): Promise<number> {
       console.warn(`[reconciler] JuiceFS ${row.kind} ${row.id} exhausted ${JUICEFS_OPERATION_MAX_ATTEMPTS} attempts; resource released as failed`);
       captureMessage('a JuiceFS lifecycle operation exhausted its bounded retries', 'error',
         { alertKey: JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, ...detail });
+    } else if (outcome === 'held') {
+      // The retry loop giving up, so it shares the exhausted alert key and the
+      // admin counter that keys on JUICEFS_RETRY_EXHAUSTED_ERROR. The message
+      // is what differs, because the operator action differs: this volume is
+      // not broken, it is unresolved, and resuming it is how that ends.
+      console.warn(`[reconciler] JuiceFS ${row.kind} ${row.id} exhausted ${JUICEFS_OPERATION_MAX_ATTEMPTS} attempts with an unknown outcome; the volume is held for operator resolution`);
+      captureMessage('a JuiceFS delete exhausted its bounded retries without proving whether it applied; the volume is held', 'error',
+        { alertKey: JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, ...detail, outcomeKnown: false });
     } else {
       console.warn(`[reconciler] JuiceFS ${row.kind} ${row.id} is stuck and now requires manual recovery`);
       captureMessage('a JuiceFS lifecycle operation is stuck and cannot be retried or terminalized', 'error',

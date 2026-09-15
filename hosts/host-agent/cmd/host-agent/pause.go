@@ -806,13 +806,14 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// yields a stale socket/EIO even if a new daemon happens to bind the path.
 	// Quiesce guest writes, wait for rclone's VFS upload queue, and remove the
 	// hotplug device before CH pauses. Metadata survives for clean post-resume
-	// attach; any pause/snapshot failure below reattaches before returning.
+	// attach; any pause/snapshot failure below reattaches BOTH families before returning.
 	sharedVolumeSnapshotMu.Lock()
 	snapshotVolumeFenceHeld := true
 	// JuiceFS attachments first: they are a separate registry and, unlike the
 	// object-FUSE mounts below, were never taken out of the guest before the
 	// snapshot. See quiesceJuiceFSVolumesForPause for what that cost.
-	if err := quiesceJuiceFSVolumesForPause(sandboxID, v); err != nil {
+	juicefsTouched, err := quiesceJuiceFSVolumesForPause(sandboxID, v)
+	if err != nil {
 		sharedVolumeSnapshotMu.Unlock()
 		// A GUEST THAT NEVER ANSWERED IS NOT A REFUSAL, AND MUST NOT BRICK THE STOP.
 		//
@@ -869,20 +870,26 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			return stopDiskOnly(sandboxID, v,
 				"the JuiceFS virtio-fs device could not be proven removed before the snapshot; a memory image carrying it restores a dead binding — cold-boot on next start", token)
 		}
-		if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, "JuiceFS pause quiesce failed"); rollbackErr != nil {
+		if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "JuiceFS pause quiesce failed"); rollbackErr != nil {
 			return fmt.Errorf("JuiceFS pause quiesce failed: %w; %v", err, rollbackErr)
 		}
 		return err
 	}
 	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
 		sharedVolumeSnapshotMu.Unlock()
-		// The JuiceFS attachments above are already unplugged; this guest is
-		// about to keep running, so they have to come back too.
-		if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
-			log.Printf("[juicefs] pause rollback after a shared-volume quiesce failure for %s: %v", sandboxID, rollbackErr)
+		// The JuiceFS attachments above are already unmounted and unplugged;
+		// this guest is about to keep running, so they have to come back too.
+		// Reported, not merely logged: a guest still holding placeholders over
+		// its volumes is the tenant's problem, not just the journal's.
+		juicefsRollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "shared-volume pause quiesce failed")
+		if juicefsRollbackErr != nil {
+			log.Printf("[juicefs] pause rollback after a shared-volume quiesce failure for %s: %v", sandboxID, juicefsRollbackErr)
 		}
 		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
 			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, rollbackErr)
+		}
+		if juicefsRollbackErr != nil {
+			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, juicefsRollbackErr)
 		}
 		return err
 	}
@@ -892,7 +899,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			sharedVolumeSnapshotMu.Unlock()
 		}
 		if restoreQuiescedVolumes {
-			if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, "pause/snapshot did not complete"); rollbackErr != nil {
+			if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "pause/snapshot did not complete"); rollbackErr != nil {
 				if retErr == nil {
 					retErr = rollbackErr
 				} else {

@@ -91,6 +91,30 @@ async function seedFailedDelete(opts: { errorMessage?: string; attempt?: number 
   return { volumeId, operationId, commandId };
 }
 
+/** The same volume mid-delete, but with a command whose outcome NOBODY KNOWS:
+ * reaped for its visibility lease, completed `retryable` (the host crossed the
+ * side-effect boundary), or a status probe whose host cannot find the receipt.
+ * This is the shape that actually reaches the attempt bound in production --
+ * a clean `failed` is terminalized in-line long before retirement sees it. */
+async function seedUnknownDelete(opts: { status?: string; commandOp?: string; errorMessage?: string | null; priorState?: string } = {}) {
+  await reset();
+  const volumeId = unique('vol'), operationId = unique('op'), commandId = unique('cmd');
+  const commandOp = opts.commandOp ?? 'volume.juicefs_delete';
+  await pg`INSERT INTO volumes (id, org_id, size_gb, state, name, type, driver, generation, deletion_started_at)
+    VALUES (${volumeId}, ${orgId}, 1, 'deleting', ${volumeId}, 'shared', 'juicefs', 1, now())`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, error_message, finished_at, attempts, max_attempts)
+    VALUES (${commandId}, ${hostId}, NULL, ${commandOp},
+      ${pg.json({ operationId, volumeId, organizationId: orgId, volumeGeneration: 1, deleteLeaseId: operationId })},
+      ${opts.status ?? 'timeout'}, ${opts.errorMessage ?? null}, now(), 1, 1)`;
+  await pg`INSERT INTO juicefs_volume_operations
+    (id, org_id, volume_id, host_id, kind, idempotency_key, request_hash, state, command_id, attempt, expected)
+    VALUES (${operationId}, ${orgId}, ${volumeId}, ${hostId}, 'delete', ${operationId}, ${'c'.repeat(64)},
+      'uncertain', ${commandId}, ${JUICEFS_OPERATION_MAX_ATTEMPTS},
+      ${pg.json(opts.priorState ? { volumeGeneration: 1, priorState: opts.priorState } : { volumeGeneration: 1 })})`;
+  await pg`UPDATE juicefs_volume_operations SET updated_at = now() - interval '1 hour' WHERE id = ${operationId}`;
+  return { volumeId, operationId, commandId };
+}
+
 const op = async (id: string) => (await pg`SELECT state, attempt, command_id, error, manual_required_at, manual_resolution
   FROM juicefs_volume_operations WHERE id = ${id}`)[0];
 const vol = async (id: string) => (await pg`SELECT state, deletion_error, deleted_at, deletion_started_at
@@ -249,7 +273,7 @@ dbTest('a dead host does not burn the attempt budget', async () => {
   }
 });
 
-dbTest('the exhausted terminal is loud, releases the resource, and is admin-visible', async () => {
+dbTest('the exhausted terminal is loud, releases the resource, and is admin-visible -- when the host PROVED the delete did not happen', async () => {
   const seeded = await seedFailedDelete();
   await pg`UPDATE juicefs_volume_operations SET state = 'uncertain', attempt = ${JUICEFS_OPERATION_MAX_ATTEMPTS},
     updated_at = now() - interval '1 hour' WHERE id = ${seeded.operationId}`;
@@ -349,4 +373,95 @@ dbTest('a non-retryable kind still fails fast', async () => {
   // ...and no alert: a self-healing sampler failure is not an incident, and
   // alerting on it is how the alert that matters gets muted.
   expect(alerts.length).toBe(0);
+});
+
+// THE DEFECT THIS SECTION EXISTS FOR.
+//
+// The release above is correct only because that seed is a host saying "I did
+// not do it". Retirement applied the same release to every exhausted delete,
+// including the ones where nobody knows -- and those are the only ones that
+// actually reach the attempt bound, because a clean failure is terminalized
+// in-line five attempts earlier. A volume whose namespace may already be
+// destroyed went back to `available`: attachable, writable, re-creatable.
+dbTest('a lost delete acknowledgement that exhausts its retries stays blocked until an operator resolves it', async () => {
+  const seeded = await seedUnknownDelete({ status: 'timeout' });
+
+  expect(await retireExhaustedJuicefsOperations()).toBe(1);
+
+  // The volume is untouched: still mid-delete, still fenced, never re-offered.
+  expect(await vol(seeded.volumeId)).toMatchObject({
+    state: 'deleting', deleted_at: null, deletion_error: null,
+  });
+  expect((await vol(seeded.volumeId)).deletion_started_at).not.toBeNull();
+
+  const held = await op(seeded.operationId);
+  expect(held.state).toBe('uncertain');
+  expect(held.manual_required_at).not.toBeNull();
+  expect(held.manual_resolution).toBe('namespace_mutation');
+  expect(held.error).toBe('JuiceFS operation exhausted its bounded retries and requires manual recovery');
+
+  // Loud, and loud about WHY: an operator called for an unknown outcome needs
+  // to know the volume is unresolved rather than broken.
+  const raised = alerts.filter((a) => a.context?.operationId === seeded.operationId);
+  expect(raised.length).toBe(1);
+  expect(raised[0].level).toBe('error');
+  expect(raised[0].context).toMatchObject({ alertKey: JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, outcomeKnown: false });
+
+  // Held, not thrashing: no second alert, and the replayer leaves the durable
+  // operator fence alone.
+  expect(await retireExhaustedJuicefsOperations()).toBe(0);
+  await replayUncertainJuicefsOperations();
+  expect((await op(seeded.operationId)).attempt).toBe(JUICEFS_OPERATION_MAX_ATTEMPTS);
+  expect(alerts.filter((a) => a.context?.operationId === seeded.operationId).length).toBe(1);
+});
+
+// Each of these is a real production shape that classifies as unknown, and
+// each one released the volume before this change.
+dbTest('every unknown delete verdict holds the volume, whatever shape the unknown arrives in', async () => {
+  for (const seed of [
+    // The host crossed the side-effect boundary and could not tell us the outcome.
+    { status: 'retryable' },
+    // The visibility lease expired: the agent may already have deleted it.
+    { status: 'failed', errorMessage: '[reconcile: in_progress past visibility_timeout, host-agent crash?]' },
+    // A status probe whose host no longer has the receipt.
+    { commandOp: 'volume.juicefs_status', status: 'failed', errorMessage: 'JuiceFS operation status is unavailable' },
+    // A status probe that was never answered at all.
+    { commandOp: 'volume.juicefs_status', status: 'in_progress' },
+  ]) {
+    const seeded = await seedUnknownDelete(seed);
+    expect(await retireExhaustedJuicefsOperations()).toBe(1);
+    expect((await vol(seeded.volumeId)).state, `${JSON.stringify(seed)} released the volume`).toBe('deleting');
+    expect((await op(seeded.operationId)).manual_required_at).not.toBeNull();
+  }
+});
+
+// The discriminator must cut both ways, or the fix is just "never release".
+dbTest('a proven failure receipt at the bound still releases the volume to its prior state', async () => {
+  const seeded = await seedUnknownDelete({ status: 'failed', errorMessage: 'JuiceFS command failed' });
+
+  expect(await retireExhaustedJuicefsOperations()).toBe(1);
+
+  expect(await vol(seeded.volumeId)).toMatchObject({
+    state: 'available', deletion_error: 'juicefs_host_command_failed', deletion_started_at: null,
+  });
+  expect((await op(seeded.operationId)).state).toBe('failed');
+});
+
+// A volume whose create failed must go back to `failed`, not be promoted to
+// `available` by its own delete giving up.
+dbTest('a proven failure restores the volume to the state it actually came from', async () => {
+  const seeded = await seedUnknownDelete({ status: 'failed', errorMessage: 'JuiceFS command failed', priorState: 'failed' });
+
+  expect(await retireExhaustedJuicefsOperations()).toBe(1);
+  expect((await vol(seeded.volumeId)).state).toBe('failed');
+});
+
+// An operation with no command at all cannot prove anything, so it must hold.
+dbTest('a delete whose command row is gone is unknown, not proven', async () => {
+  const seeded = await seedUnknownDelete({ status: 'failed', errorMessage: 'JuiceFS command failed' });
+  await pg`UPDATE juicefs_volume_operations SET command_id = NULL WHERE id = ${seeded.operationId}`;
+
+  expect(await retireExhaustedJuicefsOperations()).toBe(1);
+  expect((await vol(seeded.volumeId)).state).toBe('deleting');
+  expect((await op(seeded.operationId)).manual_required_at).not.toBeNull();
 });

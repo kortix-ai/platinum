@@ -1121,7 +1121,11 @@ func TestJuiceFSCheckpointBarrierKeepsGuestMountAndRequiresExactFreezeIdentity(t
 			t.Fatalf("checkpoint resume lacks synchronous adopted-transport proof %q", required)
 		}
 	}
-	resumeProof := funcBody(t, src, "func juicefsProvePersistedAttachmentTransport(")
+	// The export clause lives in its own helper, so read both bodies: this keeps
+	// checking that EVERY link is proven rather than where it happens to be
+	// written, and a further split cannot quietly drop one.
+	resumeProof := funcBody(t, src, "func juicefsProvePersistedAttachmentTransport(") +
+		funcBody(t, src, "func juicefsProveHostTransportExport(")
 	for _, required := range []string{
 		"readJuiceFSAttachmentState", "sharedVolumeRecordedProcessAlive", "juicefsAttachmentScopeGone", "os.Lstat(socket)",
 		"juicefsCHDevicePresent", "juicefsGuestMountPresent", "juicefsAttachmentExportMountState", "juicefsExportReadOnly",

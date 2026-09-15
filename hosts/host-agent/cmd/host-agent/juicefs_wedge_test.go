@@ -268,15 +268,31 @@ func TestPauseStopsDiskOnlyOnAnUnprovenUnplug(t *testing.T) {
 // took out of it has to go back.
 func TestAFailedPauseRebuildsWhatTheQuiesceTookAway(t *testing.T) {
 	body := funcBody(t, readSource(t, "pause.go"), "func pauseAndSave(")
-	if !strings.Contains(body, "reattachQuiescedJuiceFSVolumes(sandboxID, v, \"pause/snapshot did not complete\")") {
+	if !strings.Contains(body, "reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, \"pause/snapshot did not complete\")") {
 		t.Fatal("a pause that fails after the snapshot leaves the guest without its JuiceFS attachments")
 	}
-	if !strings.Contains(body, "reattachQuiescedJuiceFSVolumes(sandboxID, v, \"shared-volume pause quiesce failed\")") {
+	if !strings.Contains(body, "reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, \"shared-volume pause quiesce failed\")") {
 		t.Fatal("a shared-volume quiesce failure leaves the already-unplugged JuiceFS attachments unplugged in a running guest")
+	}
+	// A DETERMINATE quiesce refusal also leaves the guest running, and it is the
+	// exit that has already unmounted or unplugged the most.
+	if !strings.Contains(body, "reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, \"JuiceFS pause quiesce failed\")") {
+		t.Fatal("a determinate quiesce refusal leaves the running guest holding placeholders with no device behind them")
 	}
 	rollback := funcBody(t, readSource(t, "juicefs_volumes.go"), "func reattachQuiescedJuiceFSVolumes(")
 	if !strings.Contains(rollback, "juicefsVolumes.Delete(") || !strings.Contains(rollback, "recoverJuiceFSVolumesForSandbox(") {
 		t.Fatal("the rollback does not go through the ordinary start-time replay; a second, thinner rebuild path would be exercised only by this branch")
+	}
+	// WHAT to rebuild must come from the durable list the quiesce returned, not
+	// from a scan of the in-memory registry: that map is empty for the whole
+	// window after an agent restart, so a registry-driven rollback restored
+	// nothing at all for a stop that landed there -- while the quiesce, which
+	// reads durable state, had really unmounted and unplugged everything.
+	if strings.Contains(rollback, "juicefsVolumes.Range(") {
+		t.Fatal("the rollback decides what to rebuild from the in-memory registry, so it restores nothing in the window after an agent restart")
+	}
+	if !strings.Contains(rollback, "for _, entry := range touched") {
+		t.Fatal("the rollback is not driven by the durable list the quiesce reported")
 	}
 }
 
