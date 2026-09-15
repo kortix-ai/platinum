@@ -18,7 +18,7 @@ const cfg: Config = {
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -251,7 +251,7 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'stuckStopping', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
   'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
@@ -1112,4 +1112,22 @@ describe('backup_stale', () => {
     expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
     expect(BACKUP_STALE_MIN).toBe(360);
   });
+});
+
+// ── stuck stopping, 2026-09-15 ────────────────────────────────────────────────
+
+test('a sandbox stuck in stopping pages, and the page says where to look', () => {
+  const a = evaluate({ ...zero, stuckStopping: 4 } as Metrics, cfg);
+  const hit = a.find((x) => x.key === 'stuck_stopping');
+  expect(hit).toBeDefined();
+  expect(hit!.severity).toBe('critical');
+  expect(hit!.count).toBe(4);
+  expect(hit!.message).toContain('409');
+  expect(hit!.message).toContain('journalctl -u platinum-host-agent');
+  // The command's own error text was the wrong lead on the day.
+  expect(hit!.message).toContain("Do NOT read 'host-agent crash?'");
+});
+
+test('no sandbox stuck in stopping is silent', () => {
+  expect(evaluate(zero, cfg).some((x) => x.key === 'stuck_stopping')).toBe(false);
 });
