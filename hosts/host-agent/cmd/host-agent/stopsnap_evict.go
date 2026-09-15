@@ -56,6 +56,10 @@ const stopSnapPressureAge = 5 * time.Minute
 // stopSnapSweepInterval is the steady-state sweep cadence.
 const stopSnapSweepInterval = 5 * time.Minute
 
+// stopSnapOfferLimit is how many evictable ids one sweep asks the CP for — the
+// endpoint's maximum. See evictPushedStopSnaps for why it is not smaller.
+const stopSnapOfferLimit = 5000
+
 // evictableStopSnaps asks the control plane which of THIS host's stopped
 // sandboxes have a complete, fresh S3 snapshot and have been stopped longer
 // than olderThan. A var so tests can answer without a control plane.
@@ -99,7 +103,15 @@ func stopSnapEvictable(id string) (snapDir string, memBytes int64, ok bool) {
 // evictPushedStopSnaps drops the local memory images the control plane says
 // are in S3. Returns how many were evicted and the logical bytes released.
 func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
-	ids, err := evictableStopSnaps(olderThan, 500)
+	// Ask for the whole eligible population, not the 500 OLDEST. The CP orders
+	// by stopped_at and knows nothing about local state, so once the oldest 500
+	// had been evicted (by an earlier sweep, or by hand on 2026-09-15) every
+	// later sweep was offered exactly those 500 again, skipped all of them, and
+	// never reached the ~1,400 newer images that were actually on disk: node-1
+	// 93 %, node-4 89 %, "skipped 500 of 500 offered" on every sweep while the
+	// disk-pressure cordon held. 5000 is the endpoint's ceiling and comfortably
+	// above any host's stopped population (≤ 2,000 today).
+	ids, err := evictableStopSnaps(olderThan, stopSnapOfferLimit)
 	if err != nil {
 		log.Printf("[stopsnap-evict] %s: could not ask the control plane which snapshots are in S3 — evicting nothing: %v", reason, err)
 		return 0, 0
