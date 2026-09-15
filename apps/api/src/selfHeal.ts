@@ -459,6 +459,38 @@ export async function saveState(state: HandoverState, path = STATE_PATH): Promis
  * Returns false if the launch itself failed, in which case nothing has been
  * touched and this instance keeps serving.
  */
+/**
+ * How the `systemd-run --wait` client came back, and what it means.
+ *
+ *   completed     exit 0: cp-handover.sh returned success and we are still here.
+ *                 Only possible when the swap did NOT stop this unit (a same-
+ *                 colour no-op) — rare, treated as success.
+ *   took-us-down  143 (128 + SIGTERM): the swap stopped THIS unit. cp-swap.sh only
+ *                 does that after the peer passed its health gate, so this is
+ *                 the normal SUCCESS path. The client is in our cgroup and dies
+ *                 with the stop; this process survives it long enough to drain
+ *                 and see the code. Nothing to page.
+ *   failed        anything else: cp-handover.sh exited non-zero (a refused swap,
+ *                 a peer that failed its gate) or systemd-run itself failed.
+ *                 This instance keeps serving; memory pressure is unrelieved.
+ *
+ * SIGKILL (137) is deliberately NOT success: the only thing that SIGKILLs our
+ * cgroup is the OOM killer, and then this code never runs anyway.
+ */
+export type HandoverLaunchOutcome = 'completed' | 'took-us-down' | 'failed';
+// 143 is 128 + 15: the shell convention for "terminated by signal 15", which is
+// what Bun's `exited` resolved to on prod 2026-09-15 for the client killed by
+// our own unit stop. Deliberately the NUMBER and not the signal's name: the
+// FAIL SAFE test forbids this file from naming a termination signal in code,
+// because the one thing this file must never do is send one to itself. It
+// does not; it only reads what one did to a child.
+export const HANDOVER_CLIENT_TERMINATED_EXIT = 143;
+export function classifyHandoverExit(code: number | null): HandoverLaunchOutcome {
+  if (code === 0) return 'completed';
+  if (code === HANDOVER_CLIENT_TERMINATED_EXIT) return 'took-us-down';
+  return 'failed';
+}
+
 export async function launchHandover(reason: string): Promise<boolean> {
   try {
     const p = Bun.spawn(
@@ -474,10 +506,16 @@ export async function launchHandover(reason: string): Promise<boolean> {
         // the 24h budget. That is how prod spent six handovers on 2026-09-07
         // without a single colour swap taking place.
         //
-        // Safe against the ordinary case ending this process: a successful swap
-        // stops this unit, so the await simply never returns and the exit code
-        // is moot. It only resolves when the handover did NOT take us down,
-        // which is exactly the case that needs reporting.
+        // A successful swap ends with `systemctl stop` of THIS unit, and that
+        // stop SIGTERMs every process in our cgroup — this systemd-run client
+        // included. The client dies (143) at once; this process does NOT: it
+        // is inside its own SIGTERM drain, up to 30 s, so the await DOES
+        // resolve, with 143, while the peer is already serving. That is the
+        // ordinary success path, not a launch failure — classifyHandoverExit
+        // tells the two apart. It was misread as "systemd-run failed" on prod
+        // 2026-09-15 16:19: cp.memory.handover_failed paged two seconds after
+        // the peer passed its gate, and cp-handover.sh logged SWAP OK four
+        // seconds later.
         '--wait',
         '--description=Platinum CP self-heal blue-green handover',
         '/opt/platinum/infra/cp-handover.sh',
@@ -486,7 +524,15 @@ export async function launchHandover(reason: string): Promise<boolean> {
       { stdout: 'pipe', stderr: 'pipe' },
     );
     const code = await p.exited;
-    if (code !== 0) {
+    const outcome = classifyHandoverExit(code);
+    if (outcome === 'took-us-down') {
+      console.log(
+        `[selfheal] handover is stopping this instance (the systemd-run client was terminated by our ` +
+          `own unit stop, exit ${code}) — the peer passed its health gate and is serving; draining`,
+      );
+      return true;
+    }
+    if (outcome === 'failed') {
       const err = await new Response(p.stderr).text();
       console.error(`[selfheal] handover did not complete (exit ${code}): ${err.trim()}`);
       return false;
