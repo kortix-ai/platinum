@@ -20,8 +20,15 @@ package main
 // So the local memory image is a CACHE with a lifetime, not the copy of
 // record:
 //   - steady state: evicted once the box has been stopped stopSnapLocalTTL
-//     (3 h) - a resume inside that window is local and ~1 s, after it S3;
-//   - under disk pressure: evicted from 30 minutes, BEFORE the reclaimer
+//     (15 min). Measured the same night: a resume from the local image takes
+//     1.9 s, a resume from S3 through the CAS cache 1.0-2.2 s - the push
+//     already leaves the memory chunks in the local chunk cache, so the raw
+//     4 GiB file buys nothing past the first few minutes. And the churn is
+//     what sets the number: one tenant stops ~300 boxes an hour at 4 GiB each,
+//     1.2 TB/h of new images; after the 857-box hand eviction at 20:10 the
+//     disks were back at 85% by 21:00. A 3 h TTL would settle at ~3.6 TB of
+//     images per host - the line, not an equilibrium.
+//   - under disk pressure: evicted from 5 minutes, BEFORE the reclaimer
 //     touches templates or chunks, which the fleet needs and re-pulls.
 //
 // WHO DECIDES WHAT IS DROPPABLE: the control plane. Only it knows whether the
@@ -40,14 +47,14 @@ import (
 
 // stopSnapLocalTTL: how long a pushed memory image stays on the host after its
 // stop before the steady-state sweep drops it.
-const stopSnapLocalTTL = 3 * time.Hour
+const stopSnapLocalTTL = 15 * time.Minute
 
 // stopSnapPressureAge: under disk pressure, anything pushed and stopped longer
 // than this goes first.
-const stopSnapPressureAge = 30 * time.Minute
+const stopSnapPressureAge = 5 * time.Minute
 
 // stopSnapSweepInterval is the steady-state sweep cadence.
-const stopSnapSweepInterval = 15 * time.Minute
+const stopSnapSweepInterval = 5 * time.Minute
 
 // evictableStopSnaps asks the control plane which of THIS host's stopped
 // sandboxes have a complete, fresh S3 snapshot and have been stopped longer
