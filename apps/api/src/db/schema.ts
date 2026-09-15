@@ -1196,6 +1196,8 @@ export const billingRequestWatermarks = pgTable('billing_request_watermarks', {
   quantity: bigint('quantity', { mode: 'number' }).notNull(),
 }, t => ({
   orgTs: index('billing_request_watermarks_org_ts').on(t.orgId, t.ts),
+  // billing_request_watermarks_native_ts is hand-applied from migrations/2026-09-16-request-watermarks-time-index.sql:
+  // this hot table needs CONCURRENTLY, which cannot run in the transactional drizzle lane.
   nonnegativePrice: check('billing_request_watermarks_unit_price_micros_check', sql`${t.unitPriceMicros} >= 0`),
   nonnegativeQuantity: check('billing_request_watermarks_quantity_check', sql`${t.quantity} >= 0`),
 }));
