@@ -2722,6 +2722,42 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // POST /internal/hosts/:id/evictable-stop-snaps {olderThanMin, limit}
+  //
+  // Which of this host's stopped sandboxes may drop their LOCAL memory image.
+  // The host cannot know that on its own: only this side knows whether the
+  // push for the CURRENT stop landed (snap_refs_uploaded_at >= stopped_at -
+  // the same freshness guard migration.ts applies before trusting refs) and
+  // whether the refs are complete. Prod 2026-09-15: ~9 TB of memory images of
+  // stopped sandboxes, every one already in S3, sat on three 6.8 TB disks and
+  // held them at the 85 % reclaim line; see stopsnap_evict.go on the host.
+  //
+  // Oldest stop first, so a resume soon after a stop stays local as long as
+  // possible. Completeness is the rebalancer's necessary-conditions set; the
+  // resume path fetches by these same keys.
+  .post('/:id/evictable-stop-snaps', async (c) => {
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = z.object({
+      olderThanMin: z.number().int().min(5).max(60 * 24 * 30).default(180),
+      limit: z.number().int().min(1).max(5000).default(500),
+    }).parse(await c.req.json().catch(() => ({})));
+    const rows = await db.execute(sql`
+      SELECT id FROM ${sandboxes}
+       WHERE host_id = ${hostId} AND deleted_at IS NULL AND state = 'stopped'
+         AND stopped_at IS NOT NULL
+         AND stopped_at < now() - make_interval(mins => ${body.olderThanMin})
+         AND snap_refs_uploaded_at IS NOT NULL AND snap_refs_uploaded_at >= stopped_at
+         AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+         AND snap_refs_sidecar_key IS NOT NULL AND snap_refs_descriptor_key IS NOT NULL
+         AND snap_refs_descriptor_etag IS NOT NULL AND snap_refs_bucket IS NOT NULL
+         AND COALESCE(snap_refs_generation, '') <> ''
+         AND COALESCE(snap_refs_mem_size, 0) > 0
+       ORDER BY stopped_at ASC
+       LIMIT ${body.limit}`) as any[];
+    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin: body.olderThanMin });
+  })
+
   .post('/:id/commands/complete', async (c) => {
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
