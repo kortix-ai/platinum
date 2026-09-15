@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -70,6 +71,10 @@ var errStopSuperseded = fmt.Errorf("sandbox stop superseded by a newer boot")
 // cost is rapid-cycle latency proportional to upload time — but
 // no data corruption, no orphan uploads.
 //
+// 2026-09-15: that cost is no longer paid. Pause N+1 CANCELS
+// pause N's upload (snapUploadCancels, below) and takes the lock
+// as it unwinds; see acquireSnapUploadLockForStop for the incident.
+//
 // Mutex ownership is transferred: pauseAndSave acquires, then
 // hands the unlock to the upload goroutine via defer. Production
 // hibernation cycles (minutes-to-hours between stops) never
@@ -99,6 +104,101 @@ var snapUploadLocks sync.Map // sandboxID -> *sync.Mutex
 func getSnapUploadLock(sandboxID string) *sync.Mutex {
 	mu, _ := snapUploadLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	return mu.(*sync.Mutex)
+}
+
+// snapUploadCancels: sandboxID -> the CancelFunc of the upload goroutine that
+// currently OWNS that sandbox's snapUploadLock. Registered by the goroutine the
+// moment its context exists, removed before it releases the lock.
+//
+// WHY A NEW STOP CANCELS THE OLD UPLOAD INSTEAD OF WAITING FOR IT. The lock
+// above serialises pause N+1 behind pause N's push for two reasons that are
+// both about pause N's bytes still being useful. They are not. If a second
+// stop has arrived, the sandbox RAN AGAIN in between, so pause N's rootfs+RAM
+// pair is a session out of date — exactly the image clearStaleSnapRefs exists
+// to keep the CP from pointing at. Finishing that upload buys nothing and
+// costs the user the whole push.
+//
+// Prod 2026-09-15 18:04-18:35 UTC, node-4: S3 PUTs were timing out (30 s each,
+// then retried), so pushes that normally take ~3 minutes ran toward their
+// 30-minute deadline. Four sandboxes were stopped, resumed by their user two
+// minutes later, and stopped again. Every second stop sat at mu.Lock() behind
+// the first stop's upload; cloud-hypervisor never even received a pause. The
+// control plane's command timed out with no message, was marked failed, was
+// re-enqueued every five minutes, and the user's /start answered 409
+// "state stopping" for over half an hour. Nothing was wrong with the VM.
+//
+// So pauseAndSave now cancels the registered upload and takes the lock as it
+// unwinds — milliseconds, or one clone if the goroutine is still staging. The
+// cancelled push publishes nothing and clears the stale refs, the same as a
+// failed one; the next push publishes pause N+1's image. Refs stay in pause
+// order because pause N can no longer publish late.
+var snapUploadCancels sync.Map // sandboxID -> context.CancelFunc
+
+// supersedeInFlightSnapUpload cancels the upload that owns this sandbox's
+// snapUploadLock, if one is registered. Returns whether there was one.
+func supersedeInFlightSnapUpload(sandboxID string) bool {
+	c, ok := snapUploadCancels.Load(sandboxID)
+	if !ok {
+		return false
+	}
+	c.(context.CancelFunc)()
+	return true
+}
+
+// stopLockWait bounds how long a stop waits for the previous upload to yield
+// after being cancelled. Long enough for a staging clone that cannot be
+// interrupted (p95 67 s, max 102 s measured in snapupload_stage.go), short
+// enough to fail before the control plane's own ~5-minute command visibility
+// window — because THAT failure is silent. A var so a test can shrink it.
+var stopLockWait = 150 * time.Second
+
+// acquireSnapUploadLockForStop takes the sandbox's upload lock on behalf of a
+// stop: free → at once; held by an in-flight upload → cancel it and wait for it
+// to unwind; not yielded within stopLockWait → a NAMED error, so the command
+// fails with "still running" and the row goes back to running instead of
+// sitting in 'stopping' until a visibility timeout nobody can read.
+//
+// A sync.Mutex cannot be waited on with a deadline, so a helper goroutine takes
+// it and the two sides race on one atomic: 1 = handed to the caller, 2 = the
+// caller gave up. Whoever loses that race is the one that must not hold the
+// lock, and the helper releases it itself if it arrives late — otherwise a
+// timed-out stop would leave the lock held forever, and THAT sandbox could never
+// be stopped again on this host.
+func acquireSnapUploadLockForStop(sandboxID string, mu *sync.Mutex) error {
+	if mu.TryLock() {
+		return nil
+	}
+	superseded := supersedeInFlightSnapUpload(sandboxID)
+	if superseded {
+		log.Printf("[host-agent] sandbox %s: the previous stop's snapshot upload is still in flight — "+
+			"cancelled; this stop supersedes it (its image is a session out of date)", sandboxID)
+	} else {
+		log.Printf("[host-agent] sandbox %s: waiting for the previous stop to release the upload lock "+
+			"(no upload registered yet — it is staging its clone or already unwinding)", sandboxID)
+	}
+	t0 := time.Now()
+	var state atomic.Int32 // 0 undecided, 1 handed to the caller, 2 caller gave up
+	acquired := make(chan struct{})
+	go func() {
+		mu.Lock()
+		if state.CompareAndSwap(0, 1) {
+			close(acquired)
+			return
+		}
+		mu.Unlock() // the stop already failed; nobody else will release this
+	}()
+	select {
+	case <-acquired:
+		log.Printf("[host-agent] sandbox %s: upload lock acquired after %s", sandboxID, time.Since(t0).Round(time.Millisecond))
+		return nil
+	case <-time.After(stopLockWait):
+		if state.CompareAndSwap(0, 2) {
+			return fmt.Errorf("stop blocked for %s behind this sandbox's previous snapshot upload, which did not "+
+				"yield (cancelled=%v); the sandbox is still running — retry the stop", stopLockWait.Round(time.Second), superseded)
+		}
+		<-acquired // the lock arrived on the deadline; it is ours
+		return nil
+	}
 }
 
 func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
@@ -692,7 +792,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Release happens in the upload goroutine's defer below (or in the
 	// !s3-configured branch at end of pauseAndSave).
 	mu := getSnapUploadLock(sandboxID)
-	mu.Lock()
+	if err := acquireSnapUploadLockForStop(sandboxID, mu); err != nil {
+		return err
+	}
 	holdsMu := true
 	defer func() {
 		if holdsMu {
@@ -1104,8 +1206,21 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 			defer cleanup()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 			defer cancel()
+			// Registered for the life of the push, removed before the lock is
+			// released (defers run last-registered first; mu.Unlock above runs
+			// last of all). A later stop finds it here and cancels us.
+			snapUploadCancels.Store(sandboxID, cancel)
+			defer snapUploadCancels.Delete(sandboxID)
 			refs, err := uploadVMDirToS3(ctx, sandboxID, uploadDir)
 			if err != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					// Not a failure: a newer stop owns this sandbox now and our
+					// image is already out of date. Publish nothing, point at
+					// nothing, get out of its way.
+					log.Printf("[host-agent] sandbox %s: snap→S3 abandoned — superseded by a newer stop", sandboxID)
+					clearStaleSnapRefs(sandboxID, "a newer stop superseded the upload", token)
+					return
+				}
 				log.Printf("[host-agent] sandbox %s snap→S3 failed (no cross-host migration for this "+
 					"sandbox until its next stop uploads; evacuation degrades to archive): %v", sandboxID, err)
 				clearStaleSnapRefs(sandboxID, "the upload failed", token)
