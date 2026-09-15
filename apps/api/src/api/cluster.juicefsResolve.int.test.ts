@@ -789,3 +789,88 @@ for (const changed of ['none', 'host failure', 'wrong receipt', 'new lease', 'ne
   const [after] = await pg`SELECT state,quota_repair_lease_id FROM volume_attachments WHERE id=${f.attachmentId}`;
   expect(after).toMatchObject({ state:'detached',quota_repair_lease_id:lease });
 });
+
+/** A delete held because nobody knows whether it applied, with the host's
+ * receipt gone for good: the status probe answers "unavailable" every time. */
+async function unresolvableDeleteFixture() {
+  const orgId = await org(), hostId = await host();
+  const volumeId = await juicefsVolume(orgId);
+  await pg`UPDATE volumes SET state = 'deleting', deletion_started_at = now() WHERE id = ${volumeId}`;
+  const operationId = uniq('jfop_lost_delete'), commandId = uniq('cmd_lost_status');
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, error_message, finished_at)
+    VALUES (${commandId}, ${hostId}, 'volume.juicefs_status',
+      ${pg.json({ kind: 'delete', operationId })}, 'failed', 'JuiceFS operation status is unavailable', now())`;
+  await pg`INSERT INTO juicefs_volume_operations
+    (id, org_id, volume_id, host_id, kind, idempotency_key, request_hash, state, command_id, attempt,
+     expected, manual_required_at, manual_resolution, error)
+    VALUES (${operationId}, ${orgId}, ${volumeId}, ${hostId}, 'delete', ${operationId}, ${'d'.repeat(64)},
+      'uncertain', ${commandId}, 6, ${pg.json({ volumeGeneration: 1 })}, now(), 'namespace_mutation',
+      'JuiceFS operation exhausted its bounded retries and requires manual recovery')`;
+  return { orgId, hostId, volumeId, operationId, commandId };
+}
+
+// THE DEAD END, AND ITS EXIT.
+//
+// Holding an unknown delete is right -- releasing the volume would re-advertise
+// a namespace that may already be destroyed. But when the host's receipt is gone
+// for good, resume can only ever probe for it, the probe is ambiguous every
+// time, and `abandon` refuses by design. The volume was blocked with no way out
+// at all.
+dbTest('a delete whose receipt is gone can be replayed by an operator, and only by one', async () => {
+  const f = await unresolvableDeleteFixture();
+
+  // `abandon` refuses this shape by design.
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'abandon' } })).status).toBe(409);
+
+  // And `resume` only ever probes for the receipt -- on its OWN fixture, since a
+  // resume leaves the operation dispatched and a second call would be a no-op.
+  const dead = await unresolvableDeleteFixture();
+  expect((await call(`/juicefs/operations/${dead.operationId}/resolve`, { body: { action: 'resume' } })).status).toBe(202);
+  const [probed] = await pg`SELECT c.op FROM host_commands c
+    JOIN juicefs_volume_operations o ON o.command_id = c.id WHERE o.id = ${dead.operationId}`;
+  expect(probed.op, 'resume found something other than another status probe').toBe('volume.juicefs_status');
+
+  // The exit re-runs the delete itself, which converges either way.
+  const replay = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'replay_delete' } });
+  expect(replay.status).toBe(202);
+  const [replayed] = await pg`SELECT c.op, c.payload FROM host_commands c
+    JOIN juicefs_volume_operations o ON o.command_id = c.id WHERE o.id = ${f.operationId}`;
+  expect(replayed.op).toBe('volume.juicefs_delete');
+  // The SAME operation id stays the delete lease, so the host's own admission
+  // still binds this to the transaction that authorised the delete.
+  expect((replayed.payload as any).deleteLeaseId).toBe(f.operationId);
+  expect((replayed.payload as any).volumeId).toBe(f.volumeId);
+
+  // And the volume is still held meanwhile -- a replay is not a release.
+  const [vol] = await pg`SELECT state, deleted_at FROM volumes WHERE id = ${f.volumeId}`;
+  expect(vol.state).toBe('deleting');
+  expect(vol.deleted_at).toBeNull();
+});
+
+dbTest('only an admin may replay a delete', async () => {
+  const f = await unresolvableDeleteFixture();
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`,
+    { role: 'org', body: { action: 'replay_delete' } });
+  expect(response.status).toBeGreaterThanOrEqual(400);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM host_commands
+    WHERE host_id = ${f.hostId} AND op = 'volume.juicefs_delete'`;
+  expect(n).toBe(0);
+});
+
+// The exit is for deletes. Replaying any other kind would be replaying a
+// mutation whose end state is NOT convergent the way a delete's is.
+dbTest('replay is refused for a kind that is not a delete', async () => {
+  const f = await detachFixture();
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'replay_delete' } });
+  expect(response.status).toBe(409);
+  expect((await response.json() as any).code).toBe('juicefs_operation_kind_unsupported');
+});
+
+// A volume that has moved on is not this operation's to delete again.
+dbTest('replay is refused once the volume is no longer mid-delete', async () => {
+  const f = await unresolvableDeleteFixture();
+  await pg`UPDATE volumes SET state = 'available', deletion_started_at = NULL WHERE id = ${f.volumeId}`;
+  const response = await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'replay_delete' } });
+  expect(response.status).toBe(409);
+  expect((await response.json() as any).code).toBe('juicefs_operation_fence_changed');
+});

@@ -482,7 +482,26 @@ export async function retryDeletedSandboxCleanup(sandboxId: string) {
 /** An operator resumes the original receipt and owning host. Minting a new
  * logical operation would bypass a started/manual receipt's ownership and
  * permit two concurrent resolutions to detach the same attachment epoch. */
-export async function resumeJuicefsOperation(operationId: string) {
+/** Operator escape for a delete whose outcome can never be reconstructed.
+ *
+ * An unknown delete is HELD, not released: the volume stays `deleting` behind a
+ * manual fence, because releasing it would re-advertise a namespace that may
+ * already be destroyed. Resume then probes the host for the original receipt --
+ * and when that receipt is gone for good, the probe is ambiguous every time, the
+ * loop re-fences, and there is no way out at all. `abandon` refuses by design.
+ *
+ * Re-running the delete is the exit, and it is the SAFE direction. Delete is
+ * idempotent at the namespace: already gone converges to gone, still there
+ * converges to gone. Either way the outcome stops being unknown, which is the
+ * only thing standing between this volume and a terminal state. What must never
+ * happen -- releasing the row to `available` on no evidence -- is not what this
+ * does.
+ *
+ * It is deliberately an explicit, audited operator action rather than something
+ * the retry loop may decide: replaying a mutation is exactly what the ordinary
+ * path refuses to do on its own.
+ */
+export async function resumeJuicefsOperation(operationId: string, options: { replayDelete?: boolean } = {}) {
   const [candidate] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, operationId)).limit(1);
   const refuse = (code: string, message: string): never => { throw new JuicefsOperationRecoveryError(code, message); };
   if (!candidate) return refuse('juicefs_operation_not_found', 'operation not found');
@@ -622,6 +641,14 @@ export async function resumeJuicefsOperation(operationId: string) {
     };
     let commandOp = 'volume.juicefs_status';
     let recoveryPayload = statusPayload;
+    // The operator asked to re-run the delete rather than keep probing for a
+    // receipt that is not coming back. Admitted only for a delete still holding
+    // its own lease on a volume still mid-delete, so this can never resurrect a
+    // volume that has moved on, and never touches another kind.
+    const replayDelete = options.replayDelete === true && operation.kind === 'delete';
+    if (options.replayDelete === true && operation.kind !== 'delete') {
+      return refuse('juicefs_operation_kind_unsupported', 'only a delete can be replayed by an operator');
+    }
     const retainedCheckpointCancellation = retainedCheckpointResume;
     const deletedCheckpointWriter = checkpointResume && Boolean(attachment?.detachedAt);
     // Older sandbox.delete completion prematurely tombstoned the attachment
@@ -769,12 +796,25 @@ export async function resumeJuicefsOperation(operationId: string) {
       }
     } else if (operation.kind === 'delete') {
       if (historicalTombstoneDelete) {
+        if (replayDelete) return refuse('juicefs_operation_fence_changed', 'a historical tombstone delete has nothing left to replay');
         statusPayload.historicalTombstoneProof = true;
       } else if (!command || volume.state !== 'deleting' || !volume.deletionStartedAt
         || (command.op !== 'volume.juicefs_status' && payload.deleteLeaseId !== operation.id)) {
         return refuse('juicefs_operation_fence_changed', 'the original volume delete lease no longer matches');
       } else {
         statusPayload.deleteLeaseId = operation.id;
+        if (replayDelete) {
+          // The SAME operation id remains the delete lease, so the host's own
+          // admission still binds this to the transaction that authorised it.
+          // Nothing about the volume's fence is relaxed to get here.
+          commandOp = 'volume.juicefs_delete';
+          recoveryPayload = {
+            operationId: operation.id, volumeId: volume.id, organizationId: operation.orgId,
+            quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota,
+            volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
+            deleteLeaseId: operation.id,
+          };
+        }
       }
     } else {
       if (!command || !snapshot || snapshot.volumeId !== volume.id || snapshot.driver !== 'juicefs' || snapshot.deletedAt

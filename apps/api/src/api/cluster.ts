@@ -661,7 +661,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/juicefs/operations/:id/resolve', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const opId = c.req.param('id');
-    const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel']).default('resume'),
+    const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel', 'replay_delete']).default('resume'),
       incident_id: z.string().min(1).max(200).optional(), source_host_id: z.string().min(1).max(200).optional(),
       lease_id: z.string().min(1).max(200).optional() });
     let body: z.infer<typeof Body>;
@@ -716,6 +716,32 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         error: 'resume the exact host cleanup operation; attachment absence must be verified before releasing its lease',
         code: 'juicefs_host_cleanup_required',
       }, 409);
+    }
+    // THE EXIT FOR A DELETE WHOSE RECEIPT IS GONE.
+    //
+    // A delete with an unknown outcome is held rather than released, and resume
+    // then probes the host for the original receipt. When that receipt no longer
+    // exists the probe is ambiguous every time, the loop re-fences, and `abandon`
+    // refuses by design -- so the volume is blocked with no way out.
+    //
+    // Re-running the delete ends that, and is the safe direction: delete is
+    // idempotent at the namespace, so either way the outcome stops being
+    // unknown. Releasing the row on no evidence is the unsafe thing, and this is
+    // not that. Explicit and audited because replaying a mutation is precisely
+    // what the automatic path refuses to decide for itself.
+    if (body.action === 'replay_delete') {
+      try {
+        const recovered = await resumeJuicefsOperation(opId, { replayDelete: true });
+        if (!recovered.replayed) wakeHost(recovered.hostId);
+        await audit(c, 'juicefs.admin_delete_replay_requested', {
+          orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
+          metadata: { volume_id: op.volumeId, attempt: op.attempt }, sync: true,
+        });
+        return c.json({ ok: true, action: 'replay_delete', operation: publicJuicefsOperation(recovered.operation) }, 202);
+      } catch (error) {
+        if (error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
+        throw error;
+      }
     }
     try {
       const recovered = await resumeJuicefsOperation(opId);
