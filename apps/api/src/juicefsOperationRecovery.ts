@@ -813,6 +813,17 @@ export async function resumeJuicefsOperation(operationId: string, options: { rep
             quotaBytes: volume.sizeGb * JUICEFS_GIB, inodeQuota: volume.inodeQuota,
             volumeGeneration: volume.generation, namespaceFingerprint: fingerprint,
             deleteLeaseId: operation.id,
+            // A FAILURE HERE PROVES NOTHING ABOUT THE NAMESPACE.
+            //
+            // Ordinarily a host-reported `failed` on a delete means "I did not
+            // do it", and the completion restores the volume. That inference
+            // does not survive a replay: the outcome being unknown is WHY this
+            // is running, so an earlier attempt may already have removed the
+            // quota or part of the tree, and this attempt can then fail on the
+            // wreckage. Restoring the row would advertise a half-deleted
+            // namespace as usable -- the exact thing the hold exists to stop.
+            // The completion reads this and keeps the volume held instead.
+            operatorReplay: true,
           };
         }
       }

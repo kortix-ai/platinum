@@ -874,3 +874,58 @@ dbTest('replay is refused once the volume is no longer mid-delete', async () => 
   expect(response.status).toBe(409);
   expect((await response.json() as any).code).toBe('juicefs_operation_fence_changed');
 });
+
+// THE REPLAY'S OWN FAILURE MUST NOT RELEASE THE VOLUME.
+//
+// Ordinarily a host-reported `failed` on a delete means "I did not do it", and
+// the completion restores the volume to its prior state. That inference does not
+// survive a replay: the outcome being unknown is WHY the replay runs, so an
+// earlier attempt may already have removed the quota or part of the tree and
+// this one fails on the wreckage. Restoring the row would then advertise a
+// half-deleted namespace as usable -- exactly what the hold exists to prevent.
+dbTest('a replayed delete that fails leaves the volume held, not available', async () => {
+  const f = await unresolvableDeleteFixture();
+  expect((await call(`/juicefs/operations/${f.operationId}/resolve`, { body: { action: 'replay_delete' } })).status).toBe(202);
+
+  const [replayCmd] = await pg`SELECT c.id, c.payload FROM host_commands c
+    JOIN juicefs_volume_operations o ON o.command_id = c.id WHERE o.id = ${f.operationId}`;
+  expect((replayCmd.payload as any).operatorReplay).toBe(true);
+
+  // The host fails it -- the quota was already gone, so it cannot finish.
+  await pg`UPDATE host_commands SET status = 'failed', finished_at = now(),
+    error_message = 'JuiceFS command failed' WHERE id = ${replayCmd.id}`;
+  const { reconcileJuicefsVolumeOperations } = await import('../reconciler');
+  await reconcileJuicefsVolumeOperations();
+
+  // The volume is still exactly where it was.
+  const [vol] = await pg`SELECT state, deleted_at, deletion_started_at, deletion_error FROM volumes WHERE id = ${f.volumeId}`;
+  expect(vol.state, 'a failed replay released a possibly half-deleted volume').toBe('deleting');
+  expect(vol.deleted_at).toBeNull();
+  expect(vol.deletion_started_at).not.toBeNull();
+
+  // And it is back in front of an operator rather than silently terminal.
+  const [op] = await pg`SELECT state, manual_required_at, manual_resolution FROM juicefs_volume_operations WHERE id = ${f.operationId}`;
+  expect(op.state).toBe('uncertain');
+  expect(op.manual_required_at).not.toBeNull();
+  expect(op.manual_resolution).toBe('namespace_mutation');
+});
+
+// A delete that was never replayed keeps the ordinary behaviour: a host-proven
+// failure does restore the volume, because there it really is proof.
+dbTest('an ordinary delete failure still restores the volume', async () => {
+  const f = await unresolvableDeleteFixture();
+  const ordinary = uniq('cmd_ordinary_delete');
+  await pg`INSERT INTO host_commands (id, host_id, op, payload, status, error_message, finished_at)
+    VALUES (${ordinary}, ${f.hostId}, 'volume.juicefs_delete',
+      ${pg.json({ operationId: f.operationId, volumeId: f.volumeId, organizationId: f.orgId,
+                  volumeGeneration: 1, deleteLeaseId: f.operationId })},
+      'failed', 'JuiceFS command failed', now())`;
+  await pg`UPDATE juicefs_volume_operations SET state = 'dispatched', command_id = ${ordinary},
+    manual_required_at = NULL, manual_resolution = NULL WHERE id = ${f.operationId}`;
+
+  const { reconcileJuicefsVolumeOperations } = await import('../reconciler');
+  await reconcileJuicefsVolumeOperations();
+
+  const [vol] = await pg`SELECT state FROM volumes WHERE id = ${f.volumeId}`;
+  expect(vol.state).toBe('available');
+});

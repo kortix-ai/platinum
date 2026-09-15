@@ -2755,6 +2755,26 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           // the strict host tombstone before any later retention cleanup.
           await markJuicefsEvidenceCleanupConfirmed(tx, { orgId: row.org_id, volumeId: row.volume_id });
         }
+        else if ((row.payload as Record<string, unknown> | null)?.operatorReplay === true) {
+          // An operator replay runs BECAUSE the outcome was unknown, so a
+          // failure here is not the host proving it did nothing: an earlier
+          // attempt may already have removed the quota or part of the tree, and
+          // this one can fail on the wreckage. Restoring the row would
+          // advertise a half-deleted namespace as usable.
+          //
+          // Keep the volume exactly where it is -- still `deleting`, still
+          // fenced -- and put the operation back in front of an operator rather
+          // than inventing a resolution from a failure that proves nothing.
+          await tx.update(juicefsVolumeOperations).set({
+            state: 'uncertain', manualRequiredAt: new Date(), manualResolution: JUICEFS_RETRY_EXHAUSTED_RESOLUTION,
+            error: JUICEFS_RETRY_EXHAUSTED_ERROR, updatedAt: new Date(),
+          }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id),
+            eq(juicefsVolumeOperations.state, 'dispatched')));
+          console.warn(`[reconciler] JuiceFS delete ${row.id} replay failed; the volume stays held because a replay failure proves nothing about the namespace`);
+          captureMessage('an operator-replayed JuiceFS delete failed; the volume is still held', 'error',
+            { alertKey: JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, operationId: row.id, orgId: row.org_id, volumeId: row.volume_id, outcomeKnown: false });
+          return;
+        }
         else {
           // `delete` is also the fenced cleanup path for a volume whose
           // create/restore previously failed. Preserve that state on a proven
