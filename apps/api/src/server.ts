@@ -485,7 +485,12 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
       'tar', '-czf', bundlePath,
       '-C', p.dirname(VERSION_FILE_PATH), './VERSION',
       '-C', root, './bin',
+      // The edge proxy (:80) runs on every sandbox host. It used to be missing
+      // from this bundle, so a one-command host came up schedulable with a dead
+      // :80 (prod node-4, 2026-08-03) until a deploy-hosts.sh roll rsync'd it.
+      // Sources + lockfile only; the host installs deps with its own Bun.
       '-C', repoRoot, './infra',
+      './apps/edge/package.json', './apps/edge/bun.lock', './apps/edge/tsconfig.json', './apps/edge/src',
     ]);
     if (proc.exitCode !== 0) throw new Error(`tar exited ${proc.exitCode}`);
     fs.rmSync(binStage, { recursive: true, force: true });
@@ -516,6 +521,7 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
 //   ./infra/                    bootstrap scripts (01-, 02-, 03-, ch/)
 //   ./infra/systemd/            platinum-*.service unit templates
 //   ./infra/scripts/            template-from-docker.sh + helpers
+//   ./apps/edge/                edge proxy sources + bun.lock (deps installed on the host)
 //
 // Total bundle size: ~12 MB (vs ~1.5 MB-broken or ~150 MB if we shipped
 // the whole repo with apps/). Install on a fresh host: ~15 s of bootstrap
@@ -672,6 +678,72 @@ PT_VSOCK_RPC_TOKEN=${vsockToken}
   // TODO(operator): set PT_MIGRATE_SSH_KEY_B64 in /etc/platinum.env on the CP
   // (base64 of the shared cluster migration private key) so one-command hosts get
   // the migration identity. Leave unset to disable (single-host / no drain).
+  // Edge proxy (:80) — the CP already holds everything the edge needs: the
+  // HMAC secret it signs hints with, and the database the edge resolves
+  // sandbox → internal_ip from. PT_EDGE_DATABASE_URL lets the edge ride the
+  // transaction pooler while the CP keeps its own connection; it falls back to
+  // DATABASE_URL. Both secrets are read AFTER the bootstrap gate above.
+  const edgeHmac = process.env.EDGE_HMAC_SECRET ?? '';
+  const edgeDbUrl = process.env.PT_EDGE_DATABASE_URL ?? process.env.DATABASE_URL ?? '';
+  const edgeEnabled = !!edgeHmac && !!edgeDbUrl;
+  if (!edgeEnabled) {
+    // Same failure class as the vsock one: a host that registers with no :80
+    // looks healthy on every dashboard and 502s every preview placed on it.
+    capabilityLost('host.edge.unwired',
+      'EDGE_HMAC_SECRET or DATABASE_URL is missing on the control plane, so the one-command installer '
+      + 'ships no edge proxy. Any host installed from this script will register with a dead :80 — every '
+      + 'preview URL and exposed port placed on it fails until deploy-hosts.sh rolls it.',
+      { edgeHmac: edgeHmac ? 'set' : 'missing', edgeDbUrl: edgeDbUrl ? 'set' : 'missing' });
+  }
+  const onFailureUrl = process.env.PT_ONFAILURE_URL ?? '';
+  const edgeStage = edgeEnabled ? `# ── Edge proxy (:80) — REQUIRED for preview URLs and exposed ports ────────────
+# The CP's host-health probe cordons a ready host whose :80 does not answer, and
+# until then every preview placed here 502s. This path used to ship NO edge at
+# all (prod node-4, 2026-08-03: schedulable with a dead :80 until the next roll).
+# Mirrors host-install.sh step 6 and the deploy-hosts.sh roll: Bun baseline,
+# lockfile-pinned deps as the unprivileged 'platinum' user, the env the CP
+# already holds (EDGE_HMAC_SECRET MUST equal the CP's or every signed hint is
+# rejected), then a loopback gate that FAILS THE INSTALL before the host-agent
+# unit is ever enabled — a broken edge must never reach 'ready'.
+stage "6c/10 edge-proxy (Bun) on :80"
+id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
+bash infra/scripts/install-host-bun.sh
+install -d -o platinum -g platinum "$INSTALL_DIR/apps/edge/node_modules"
+chown -R platinum:platinum "$INSTALL_DIR/apps/edge"
+sudo -u platinum /usr/local/bin/bun install --cwd "$INSTALL_DIR/apps/edge" --frozen-lockfile --production
+umask 077
+cat > /etc/platinum/edge-proxy.env <<EOF
+DATABASE_URL=${heredocLiteral(edgeDbUrl)}
+EDGE_HMAC_SECRET=${heredocLiteral(edgeHmac)}
+EDGE_PORT=80
+${onFailureUrl ? `PT_ONFAILURE_URL=${heredocLiteral(onFailureUrl)}\n` : ''}EOF
+chmod 0600 /etc/platinum/edge-proxy.env
+umask 022
+# CONTROL_PLANE_URL + ADMIN_TOKEN from host.env — without them the edge cannot
+# wake a stopped sandbox. Right now that bearer is the bootstrap token; the
+# platinum-edge-env-sync unit re-renders it from the per-host key the agent
+# adopts on its first register (post-reboot) and restarts the edge.
+bash infra/scripts/render-edge-env.sh /etc/platinum/host.env /etc/platinum/edge-proxy.env
+install -m 0644 \\
+  infra/systemd/platinum-edge-proxy.service \\
+  infra/systemd/platinum-edge-proxy-alert.service \\
+  infra/systemd/platinum-edge-env-sync.service \\
+  /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable platinum-edge-proxy platinum-edge-env-sync
+systemctl restart platinum-edge-proxy
+for _i in \$(seq 1 30); do
+  systemctl is-active --quiet platinum-edge-proxy && ss -ltn | grep -qE ':80[[:space:]]' && break
+  sleep 1
+done
+if ! systemctl is-active --quiet platinum-edge-proxy || ! ss -ltn | grep -qE ':80[[:space:]]'; then
+  systemctl status platinum-edge-proxy --no-pager --full || true
+  echo "[install] FATAL: edge-proxy is not active and listening on :80 — refusing to enable the host-agent (a registered host with a dead :80 502s every preview)" >&2
+  exit 15
+fi
+echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://127.0.0.1/ || echo 000))"
+
+` : '';
   const migrateKeyB64 = process.env.PT_MIGRATE_SSH_KEY_B64 ?? '';
   const migrateStage = migrateKeyB64 ? `# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
 # ONE shared cluster keypair is the whole-fleet migration identity. The private
@@ -968,7 +1040,16 @@ ${[
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
   ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
   ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
-].filter(([_, v]) => v).map(([k, v]) => `${k}=${v}`).join('\n')}
+  // Observability, forwarded from the CP so a whole fleet inherits one config
+  // (host-install.sh does the same). Without PT_SENTRY_ENV every prod host
+  // reported errors as env=dev until 2026-09-16, because only the manual
+  // installer wrote it and a roll never re-renders host.env.
+  ['PT_SENTRY_DSN',           process.env.PT_SENTRY_DSN],
+  ['PT_SENTRY_ENV',           process.env.PT_SENTRY_ENV],
+  ['PT_ONFAILURE_URL',        process.env.PT_ONFAILURE_URL],
+  ['PT_HEARTBEAT_URL',        process.env.PT_HEARTBEAT_URL],
+  ['PT_HEARTBEAT_INTERVAL_S', process.env.PT_HEARTBEAT_INTERVAL_S],
+].filter(([_, v]) => v).map(([k, v]) => `${k}=${heredocLiteral(String(v))}`).join('\n')}
 ${volumeHostEnv}
 # RW admission remains fail-closed after enrollment. Operators deliberately
 # arm exactly one canary through the documented host rollout only after RO.
@@ -986,7 +1067,7 @@ stage "6b/10 Shared Volume runtime (pinned rclone + FUSE + AppArmor)"
 PT_REPO="$INSTALL_DIR" DATA_ROOT="\${DATA_ROOT:-/var/platinum/data}" \\
   bash infra/scripts/reconcile-shared-volume-runtime.sh
 
-${migrateStage}# Authorize the control-plane deploy key (PUBLIC; the private half is the
+${migrateStage}${edgeStage}# Authorize the control-plane deploy key (PUBLIC; the private half is the
 # CP_DEPLOY_SSH_KEY GitHub Actions secret) so this host is rollable via the
 # admin "roll host" button / deploy-hosts.yml the MOMENT it registers. Without
 # this a one-command host installs fine but can never be rolled ("Permission
