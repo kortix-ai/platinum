@@ -3671,12 +3671,13 @@ func handle(ctx context.Context, c hostCommand) {
 			out, _, _, err = runReflink("transfer "+p.SandboxID, true, "cp", "-a", "--reflink=auto", src, p.TargetPath)
 		} else if serr := hostSSHUsable(p.TargetHost); serr != nil {
 			// Cross-host rsync needs host→host ssh, and host-agent runs as ROOT,
-			// so it connects as root@<target>. Production hosts disallow root
-			// login — so this path CANNOT succeed there. Left unprobed it turned
-			// the 2026-07-21 S3 incident into 684 identical
-			// "Permission denied (publickey)" failures that buried the real
-			// cause (archive uploads blowing their deadline) under an error
-			// about ssh keys. Probe, then fail with the truth.
+			// so it connects as root@<target> with the fleet migration key
+			// (rsync-only forced command on the peer — see hostSSHUsable).
+			// Left unprobed, a fleet without that key turned the 2026-07-21 S3
+			// incident into 684 identical "Permission denied (publickey)"
+			// failures that buried the real cause (archive uploads blowing
+			// their deadline) under an error about ssh keys. Probe, then fail
+			// with the truth.
 			errMsg = fmt.Sprintf("transfer: cross-host rsync unavailable on this fleet (%v). "+
 				"The supported cross-host path is S3 CAS (sandbox.fetch_snap); this rsync fallback only works "+
 				"where host→host ssh is permitted. If you are seeing this, the S3 step failed FIRST — "+
@@ -7145,11 +7146,26 @@ func guestReadyTimeout() time.Duration {
 func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
 
 // hostSSHUsable reports whether THIS host can ssh to a peer host-agent box,
-// which is what the cross-host rsync transfer fallback needs. host-agent runs
-// as root and prod hosts refuse root login, so the honest answer there is "no"
-// — and knowing that up front is the whole point: it is advertised on every
-// heartbeat (`transferSsh`) so an operator sees it BEFORE a migration needs it,
-// instead of discovering it inside an incident.
+// which is what the cross-host rsync transfer fallback needs. It is advertised
+// on every heartbeat (`transferSsh`) so an operator sees a broken transport
+// BEFORE a migration needs it, instead of discovering it inside an incident
+// (2026-07-21: 684 identical "Permission denied (publickey)" failures hid the
+// real cause).
+//
+// THE PROBE MUST LOOK LIKE AN RSYNC. host-agent runs as root and connects as
+// root@<peer>; the peer's authorized_keys entry for the fleet migration key
+// (host-install.sh step 5b) is `restrict` plus a forced command that execs the
+// client's command ONLY when its first word is `rsync`, and answers
+// "pt-host-migrate: rsync only" / exit 1 to anything else. This probe used to
+// run `true`, which that forced command refuses — so from the day the key
+// shipped, every probe was a false negative and every cross-host transfer was
+// refused as "rsync unavailable on this fleet" while the transport itself
+// worked. Prod 2026-09-15, node-1 → node-4: `ssh <peer> true` → "pt-host-migrate:
+// rsync only"; `ssh <peer> rsync --version` → exit 0; `rsync --dry-run` to the
+// same peer fine. The 2026-08-04 and 2026-08-17 "fleet does not permit ssh"
+// diagnoses were this probe, not the fleet. `rsync --version` passes the forced
+// command and also proves the peer has rsync at all — the other way a transfer
+// can fail.
 //
 // Result is cached per target (60 s) so a burst of transfers costs one probe.
 // BatchMode=yes guarantees it can never hang on a password prompt.
@@ -7176,10 +7192,7 @@ func hostSSHUsable(target string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ssh",
-		"-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
-		"-o", "StrictHostKeyChecking=accept-new",
-		target, "true").CombinedOutput()
+	out, err := exec.CommandContext(ctx, "ssh", sshProbeArgs(target)...).CombinedOutput()
 	if err != nil {
 		err = fmt.Errorf("ssh %s: %v: %s", target, err, strings.TrimSpace(string(out)))
 	}
@@ -7187,6 +7200,18 @@ func hostSSHUsable(target string) error {
 	sshProbeCache[target] = sshProbeResult{at: time.Now(), err: err}
 	sshProbeMu.Unlock()
 	return err
+}
+
+// sshProbeArgs is the exact ssh invocation hostSSHUsable runs. Kept apart so a
+// test can pin the remote command: its first word has to be `rsync`, or the
+// peer's rsync-only forced command refuses it and the fleet silently loses
+// cross-host transfer again.
+func sshProbeArgs(target string) []string {
+	return []string{
+		"-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+		"-o", "StrictHostKeyChecking=accept-new",
+		target, "rsync", "--version",
+	}
 }
 
 // lastSSHProbe reports the most recent host→host ssh probe result, if any has
