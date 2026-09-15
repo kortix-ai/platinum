@@ -52,11 +52,12 @@ beforeAll(async () => {
     VALUES ('development', ${BOOTSTRAP}, ${FINGERPRINT}, ${'c'.repeat(64)}, 'platinum-dev', '550e8400-e29b-41d4-a716-446655440000', 'ready')`;
   // Sampling is gated on the org's JuiceFS grant and the evidence flag; without
   // both, the dispatcher correctly schedules nothing at all.
-  for (const [key, value] of [
-    ['flags.volumes_enabled', 'true'], ['flags.juicefs_volumes_enabled', 'true'],
-    ['flags.juicefs_billing_evidence_enabled', 'true'],
-  ] as const) {
-    await pg`INSERT INTO app_config (key, value) VALUES (${key}, ${value}::jsonb)
+  // pg.json(true), not a 'true' string cast to jsonb: the registry validates
+  // these as booleans, and a JSON string is rejected -- which a database that
+  // already held the right values hid locally and a fresh one did not.
+  for (const key of ['flags.volumes_enabled', 'flags.juicefs_volumes_enabled',
+    'flags.juicefs_billing_evidence_enabled'] as const) {
+    await pg`INSERT INTO app_config (key, value) VALUES (${key}, ${pg.json(true)})
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
   }
   await pg`INSERT INTO app_config (key, value)
