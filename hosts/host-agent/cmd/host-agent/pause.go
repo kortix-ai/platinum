@@ -134,6 +134,64 @@ func getSnapUploadLock(sandboxID string) *sync.Mutex {
 // order because pause N can no longer publish late.
 var snapUploadCancels sync.Map // sandboxID -> context.CancelFunc
 
+// ── HOST-WIDE CAP ON CONCURRENT SNAPSHOT PUSHES ─────────────────────────────
+//
+// Every stop starts its own push and nothing bounded how many ran at once. On
+// 2026-09-15 18:4x UTC node-4 had 109 staged pushes in flight against 4 and 1
+// on its two siblings: one tenant stop/start-cycling ~40 sandboxes a minute.
+// cas.upload bounds in-flight chunk PUTs at 64 per host (hostInflight), so
+// 109 pushes were 109 goroutines contending for 64 PUT slots, each chunk
+// waiting its turn and then meeting an endpoint whose tail latency had gone
+// past the 60 s per-PUT deadline: `PUT prod/chunks/… context deadline
+// exceeded`, backups timing out on the same endpoint, and pushes that take
+// ~3 min running toward their 30-min deadline — which is what held the
+// snapUploadLock the second stops then queued behind.
+//
+// So pushes now take a slot here before they touch S3. The slot is taken AFTER
+// the staging clone (the /start fence is already released by then — a start
+// still never waits for S3) and INSIDE the push's own context, so a newer stop
+// that cancels this push (snapUploadCancels) also pulls it out of the queue.
+// The queue is logged when it is real, per sandbox, so a host that is
+// saturated says so in its journal rather than in S3's error rate.
+//
+// 16: with 64 PUT slots that is four chunks in flight per push, which keeps
+// each push moving while capping the fan-out at a quarter of what node-4 had.
+// PT_SNAP_PUSH_CONCURRENCY overrides it.
+var snapPushSlots = make(chan struct{}, snapPushConcurrency())
+
+func snapPushConcurrency() int {
+	if v := os.Getenv("PT_SNAP_PUSH_CONCURRENCY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+		log.Printf("[host-agent] PT_SNAP_PUSH_CONCURRENCY=%q is not a positive integer — using 16", v)
+	}
+	return 16
+}
+
+// acquireSnapPushSlot blocks until a push slot is free or ctx ends. Returns a
+// release func, or an error when the context ended first (the push was
+// superseded or hit its deadline while queued — nothing was uploaded).
+func acquireSnapPushSlot(ctx context.Context, sandboxID string) (func(), error) {
+	select {
+	case snapPushSlots <- struct{}{}:
+		return func() { <-snapPushSlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+	t0 := time.Now()
+	log.Printf("[host-agent] sandbox %s: snap→S3 queued — all %d push slots busy", sandboxID, cap(snapPushSlots))
+	select {
+	case snapPushSlots <- struct{}{}:
+		log.Printf("[host-agent] sandbox %s: snap→S3 slot acquired after %s", sandboxID, time.Since(t0).Round(time.Millisecond))
+		return func() { <-snapPushSlots }, nil
+	case <-ctx.Done():
+		log.Printf("[host-agent] sandbox %s: snap→S3 left the push queue after %s: %v", sandboxID, time.Since(t0).Round(time.Millisecond), ctx.Err())
+		return nil, ctx.Err()
+	}
+}
+
 // supersedeInFlightSnapUpload cancels the upload that owns this sandbox's
 // snapUploadLock, if one is registered. Returns whether there was one.
 func supersedeInFlightSnapUpload(sandboxID string) bool {
@@ -1082,6 +1140,19 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 			// last of all). A later stop finds it here and cancels us.
 			snapUploadCancels.Store(sandboxID, cancel)
 			defer snapUploadCancels.Delete(sandboxID)
+			release, serr := acquireSnapPushSlot(ctx, sandboxID)
+			if serr != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					log.Printf("[host-agent] sandbox %s: snap→S3 abandoned while queued — superseded by a newer stop", sandboxID)
+					clearStaleSnapRefs(sandboxID, "a newer stop superseded the queued upload", token)
+					return
+				}
+				log.Printf("[host-agent] sandbox %s snap→S3 failed before it started (queued past its deadline; no cross-host "+
+					"migration for this sandbox until its next stop uploads): %v", sandboxID, serr)
+				clearStaleSnapRefs(sandboxID, "the upload never left the push queue", token)
+				return
+			}
+			defer release()
 			refs, err := uploadVMDirToS3(ctx, sandboxID, uploadDir)
 			if err != nil {
 				if errors.Is(ctx.Err(), context.Canceled) {
