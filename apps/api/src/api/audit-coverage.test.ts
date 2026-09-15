@@ -41,6 +41,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/state': 'machine channel — host self-report',
   'hosts.ts:POST:/:id/commands/poll': 'machine channel — tight poll loop',
   'hosts.ts:POST:/:id/commands/ack': 'machine channel — per command',
+  'hosts.ts:POST:/:id/evictable-stop-snaps': 'machine channel — a read-only query (which stopped sandboxes may drop their local memory image); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
