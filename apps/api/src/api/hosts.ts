@@ -3111,8 +3111,38 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // duplicate can arrive after the command was already finalized. Applying
     // it twice would double-release capacity (releaseCapacity below) and
     // re-fire webhooks. First write wins; duplicates are acknowledged as-is.
-    if (origCmd?.finishedAt) {
+    // A LATE STOP IS NOT A DUPLICATE. The host is telling us the VM it owns is
+    // paused with a snapshot on disk. The command's own deadline is evidence
+    // about the QUEUE, not about the VM.
+    //
+    // Prod 2026-09-15 18:20-18:50 UTC, node-4: a second stop sat on the host
+    // behind the first stop's S3 push (see host-agent pause.go, snapUploadCancels).
+    // The reconciler timed the command out ("in_progress past visibility_timeout,
+    // host-agent crash?"), marked it failed, and re-enqueued a stop every five
+    // minutes - each of which queued on the host behind the same push. When the
+    // push finally failed at 18:43:25 the FIRST queued goroutine paused the VM
+    // (18:43:28) and posted state=stopped under its command id, cmd_01M2K4S7...,
+    // which this handler had marked failed at 18:25. `duplicate: true`, HTTP 200,
+    // nothing applied. The row stayed 'stopping' with the VM paused and the
+    // user's /start answering 409 until an operator UPDATEd it by hand.
+    //
+    // So a finalized sandbox.stop whose completion carries state=stopped is let
+    // through to the transaction below. The finalize UPDATE there matches no
+    // row (finished_at is set), which is fine - lateStop keeps that from being
+    // read as a duplicate race - and the state update then runs through the
+    // SAME ownership gate every completion uses: placement-owned by this host,
+    // and causally owned only while the row is still 'stopping'/'migrating'. A
+    // row the user already started again is 'running' and is left alone.
+    const lateStop = !!origCmd?.finishedAt
+      && origCmd.op === 'sandbox.stop'
+      && body.sandboxStateUpdate?.state === 'stopped'
+      && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
+    if (origCmd?.finishedAt && !lateStop) {
       return c.json({ ok: true, duplicate: true });
+    }
+    if (lateStop) {
+      console.warn(`[commands] late completion for finalized ${origCmd!.op} ${origCmd!.id} (${origCmd!.status} at ` +
+        `${origCmd!.finishedAt?.toISOString()}) carries state=stopped for ${origCmd!.sandboxId} - applying if the row is still stopping`);
     }
 
     if (body.status === 'retryable') {
@@ -3337,7 +3367,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(hostCommands.hostId, hostId),
         sql`${hostCommands.finishedAt} IS NULL`,
       )).returning({ id: hostCommands.id });
-      if (!finalized.length) { duplicateRace = true; return; }
+      if (!finalized.length && !lateStop) { duplicateRace = true; return; }
 
       // Local Volume capacity is released HERE, not when the delete was
       // requested. Until the host confirms the sparse file is gone, the disk
