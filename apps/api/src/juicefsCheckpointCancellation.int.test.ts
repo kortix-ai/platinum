@@ -270,7 +270,12 @@ dbTest('retained legacy checkpoint cancellation restores only its original detac
   const [resume] = await pg`SELECT c.id,o.id AS operation_id,o.expected FROM host_commands c JOIN juicefs_volume_operations o ON o.command_id=c.id
     WHERE o.volume_id=${seeded.volumeId} AND o.expected->>'retainedCheckpointCancellation'='true'`;
   expect(resume.expected).toMatchObject({ retainedCheckpointCancellation:true, displacedDetachOperationId:detachId, displacedDetachCommandId:detachCommandId });
-  await pg`UPDATE juicefs_volume_operations SET state='uncertain',manual_required_at=NULL,updated_at=now()-interval '1 minute' WHERE id=${resume.operation_id}`;
+  // Past the replayer's WHOLE backoff, never just past a guess at it: from
+  // attempt 2 the interval is the exponential base plus a per-operation jitter
+  // of hashtext(id)&31 seconds, and the id is a fresh ULID on every run, so a
+  // one-minute rewind passed or failed on the draw. 10 minutes clears the
+  // 240s ceiling plus the jitter with room to spare.
+  await pg`UPDATE juicefs_volume_operations SET state='uncertain',manual_required_at=NULL,updated_at=now()-interval '10 minutes' WHERE id=${resume.operation_id}`;
   await replayUncertainJuicefsOperations();
   const [automaticStatus] = await pg`SELECT c.id,c.op,c.payload FROM host_commands c JOIN juicefs_volume_operations o ON o.command_id=c.id WHERE o.id=${resume.operation_id}`;
   expect(automaticStatus.op).toBe('volume.juicefs_status');
@@ -400,7 +405,8 @@ for (const recoveryMode of ['status replay', 'manual retry', 'adopted live resum
         await dispatchPendingJuicefsCheckpoints();
         expect((await cancel()).status).toBe(202);
       } else {
-        await pg`UPDATE juicefs_volume_operations SET updated_at=now()-interval '1 minute' WHERE id=${resume.operation_id}`;
+        // See the note above: clear the jittered backoff, do not race it.
+        await pg`UPDATE juicefs_volume_operations SET updated_at=now()-interval '10 minutes' WHERE id=${resume.operation_id}`;
         await replayUncertainJuicefsOperations();
       }
       const [status] = await pg`SELECT c.id,c.op,c.sandbox_id,c.payload FROM host_commands c

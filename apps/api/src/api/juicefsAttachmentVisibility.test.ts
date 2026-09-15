@@ -49,10 +49,20 @@ describe('the host can say an attachment failed, and the control plane believes 
 
   test('the host reports both directions, so a repaired attachment stops reading failed', () => {
     expect(JUICEFS_GO).toContain('func juicefsAttachmentStateReports(');
+    // Bound the slice by the NEXT COMMAND, not by a character count. The branch
+    // is prose as much as code -- the memory-image reasoning alone runs to a
+    // couple of dozen lines -- so a fixed window measures comment length rather
+    // than behaviour, and went red twice for edits that added neither a call
+    // nor a path. What must hold is that both reports live in this command.
     const start = MAIN_GO.slice(MAIN_GO.indexOf('recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil'));
-    const branch = start.slice(0, 3000);
+    const branch = start.slice(0, start.indexOf('\n\tcase "'));
+    expect(branch.length, 'the sandbox.start command no longer ends at a following case').toBeGreaterThan(0);
     const reports = branch.match(/juicefsAttachmentStateReports\(/g) ?? [];
     expect(reports.length, 'the start must report failures AND reaffirm successes, or a row stays failed under a working mount').toBe(2);
+    // And each in its own direction: `true` on the failure path, `false` on the
+    // success path. Two calls on the same side would satisfy a bare count.
+    expect(branch).toContain('juicefsAttachmentStateReports(p.SandboxID, true)');
+    expect(branch).toContain('juicefsAttachmentStateReports(p.SandboxID, false)');
   });
 
   test('a failed attachment is NOT stamped detached_at', () => {
