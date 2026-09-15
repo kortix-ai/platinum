@@ -96,9 +96,111 @@ func (c *Client) KeyPrefix() string { return strings.TrimSuffix(c.cfg.Prefix, "/
 // cover. Treat the returned client as read-only — don't reconfigure it.
 func (c *Client) Mc() *minio.Client { return c.mc }
 
-// Upload streams a local file to s3://<bucket>/<key>. Returns the etag and
-// size. We pass the file size up-front so minio uses a single PUT (cheap)
-// instead of multipart for small archives.
+// UploadPartSize is the multipart part size, and the unit a retry re-sends.
+//
+// 64 MiB, unchanged from the value PutObject was given before this path became
+// explicit: it is a sweet spot for our archive sizes and it keeps the part
+// count for the largest object on the fleet (19.8 GiB, measured over 14 days of
+// prod) at ~317, well inside S3's 10,000-part ceiling.
+const UploadPartSize = 64 << 20
+
+// uploadParallelism is how many parts are in flight at once.
+//
+// 4, which is exactly what minio's PutObject did implicitly on this path
+// (constants.go totalWorkers, reached via putObjectMultipartStreamFromReadAt
+// because an *os.File is an io.ReaderAt). Stated here rather than inherited so
+// that taking the multipart loop into our own hands did not silently serialise
+// the fleet's uploads to a quarter of their throughput.
+const uploadParallelism = 4
+
+// UploadBytesPerSecond is the pessimistic throughput the upload budget assumes.
+//
+// MEASURED, 2026-09-15, over 11,549 successful prod backups in 14 days: the
+// largest objects on the fleet (19.6-19.8 GiB) upload at 45-55 MiB/s and the
+// whole command finishes in 6-7 minutes. 10 MiB/s is therefore ~5x pessimism —
+// deliberately, because the failure this budget exists to survive is not the
+// steady state but a host-wide collapse. On host .124 during the 2026-09-15
+// 18:00-18:40 churn burst (246 sandbox.create + 245 sandbox.stop in 35 minutes)
+// even 2 GiB backups fell to 4.5-7.3 MiB/s, a 6-10x drop.
+//
+// It is NOT sized to ride out that full 10x collapse. A host that degraded
+// cannot finish 20 GiB inside the 60-minute backup interval no matter what this
+// says, and pretending otherwise just queues work onto a host that is already
+// the bottleneck. 5x is the band where a busy host still completes and a broken
+// one still fails.
+const UploadBytesPerSecond = 10 << 20
+
+// UploadBudgetMin / UploadBudgetMax bound the size-derived budget.
+//
+// The minimum protects small objects, where a per-byte rate mints a deadline
+// shorter than one TLS handshake plus a retry. The MAXIMUM is the one that
+// carries real weight: a backup holds one of archiveGate's two host-wide slots
+// (buildio.go) for its whole duration, so an upload allowed to sit for an hour
+// would take half a host's backup capacity out of service for an entire
+// backup_interval_min. Capping below the interval means a genuinely stuck
+// upload gives the slot back in time for the next sandbox's turn.
+const (
+	UploadBudgetMin = 10 * time.Minute
+	UploadBudgetMax = 40 * time.Minute
+)
+
+// uploadPartTimeout / uploadPartAttempts bound ONE part.
+//
+// This pair, not the overall budget, is the stall detector. 64 MiB in 5 minutes
+// is 0.21 MiB/s — a floor no working link is under, so a part that trips it is
+// hung rather than slow, and the retry re-sends 64 MiB instead of discarding
+// the 9 GiB already uploaded. Before this existed the whole object shared one
+// deadline: prod 2026-09-15 lost three consecutive 9 GiB uploads of
+// sbx_01M2GRH45MTSYNQ389XG40D1GW that way, each re-staging a fresh tarball
+// (~2.5 min) before re-sending every byte.
+//
+// var rather than const ONLY so tests can shrink them; nothing in production
+// reassigns these. uploadPartSize shadows the exported UploadPartSize for the
+// same reason — the exported constant is the documented contract, this is the
+// value the loop reads.
+var (
+	uploadPartSize     int64 = UploadPartSize
+	uploadPartTimeout        = 5 * time.Minute
+	uploadPartAttempts       = 3
+)
+
+// completeTimeout bounds CompleteMultipartUpload and the size read-back. Both
+// are small requests; S3 can take a while to assemble a many-part object, which
+// is why this is minutes rather than seconds.
+const completeTimeout = 2 * time.Minute
+
+// UploadBudget is the wall-clock deadline for uploading `size` bytes.
+//
+// Exported because it is half of a CONTRACT: apps/api's backupVisibilityTimeoutS
+// (hostCommandPolicy.ts) sizes the CP's reaper deadline from the same model and
+// must stay strictly greater than this. If the two ever disagree the CP reaps a
+// command the host is still working on — see that function's comment for the 31
+// consecutive restore_clone commands that cost.
+//
+// Fractional on purpose. The previous form, size/(1024*1024*1024)*60 in integer
+// arithmetic, TRUNCATED the GiB term, so a 9.07 GiB object scored 9 → 540 s and
+// was then raised to the 10-minute floor: identical to the budget a 1 GiB object
+// got, with the size term contributing nothing. That is the whole reason the
+// 9 GiB backups above failed while the fleet's 19.8 GiB backups did not.
+func UploadBudget(size int64) time.Duration {
+	if size < 0 {
+		size = 0
+	}
+	d := time.Duration(float64(size) / float64(UploadBytesPerSecond) * float64(time.Second))
+	if d < UploadBudgetMin {
+		return UploadBudgetMin
+	}
+	if d > UploadBudgetMax {
+		return UploadBudgetMax
+	}
+	return d
+}
+
+// Upload streams a local file to s3://<bucket>/<key>. Returns the etag and the
+// number of bytes object storage acknowledged. Objects at or below
+// UploadPartSize go up as a single PUT (cheap, one round trip); anything larger
+// goes through the explicit multipart loop below so one slow part costs one
+// part.
 func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string, size int64, err error) {
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -110,40 +212,167 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 		return "", 0, fmt.Errorf("s3.upload stat: %w", err)
 	}
 
-	// Timeout scales with size — 10 min was an arbitrary cap that bricked
-	// any 13 GB-class archive (Kortix Suna) over a slow link, leaving an
-	// orphan multipart upload in the bucket forever (S3 / minio do not
-	// auto-clean failed multiparts; storage costs accumulate). Allow up to
-	// 1 GiB/min throughput as a floor + a 10-min minimum for small files.
-	timeout := time.Duration(st.Size()/(1024*1024*1024)*60) * time.Second
-	if timeout < 10*time.Minute {
-		timeout = 10 * time.Minute
-	}
-	uctx, cancel := context.WithTimeout(ctx, timeout)
+	uctx, cancel := context.WithTimeout(ctx, UploadBudget(st.Size()))
 	defer cancel()
-	info, err := c.mc.PutObject(uctx, c.cfg.Bucket, key, f, st.Size(), minio.PutObjectOptions{
+
+	if st.Size() <= uploadPartSize {
+		// Single PUT: minio cannot start a multipart at this size, so there is
+		// no upload to abort and no orphan parts to clean up on failure.
+		info, perr := c.mc.PutObject(uctx, c.cfg.Bucket, key, f, st.Size(), minio.PutObjectOptions{
+			ContentType: "application/zstd",
+		})
+		if perr != nil {
+			return "", 0, fmt.Errorf("s3.upload PUT: %w", perr)
+		}
+		return info.ETag, info.Size, nil
+	}
+	return c.uploadMultipart(uctx, f, st.Size(), key)
+}
+
+// uploadMultipart sends one file as explicit multipart parts, retrying each
+// part on its own.
+//
+// WHY NOT minio's PutObject, which does multipart by itself: it owns the upload
+// ID, so a failure anywhere in the object can only be handled by throwing the
+// entire upload away — and it does not expose the ID afterwards, which is why
+// the abort this replaces had to list every incomplete upload under the key and
+// guess. Holding the ID makes the retry granular and the abort exact.
+//
+// The parts are uploaded CONCURRENTLY but completed in part-number order: S3
+// requires the CompleteMultipartUpload part list to be ascending, and `parts` is
+// indexed by part number rather than appended to, so ordering does not depend on
+// which goroutine finished first.
+func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, key string) (string, int64, error) {
+	core := minio.Core{Client: c.mc}
+	uploadID, err := core.NewMultipartUpload(ctx, c.cfg.Bucket, key, minio.PutObjectOptions{
 		ContentType: "application/zstd",
-		// Multipart kicks in on files larger than this. 64 MiB is a sweet spot
-		// for our archive sizes (256 MiB rootfs ext4 → ~30-90 MiB compressed).
-		PartSize: 64 * 1024 * 1024,
 	})
 	if err != nil {
-		// Best-effort: abort any in-flight multipart upload for this key so we
-		// don't accumulate orphan parts. minio's PutObject doesn't expose the
-		// upload ID, so we list+abort all incomplete uploads under this key.
-		// Hidden behind a 30s ceiling so a stuck list call can't pile cancels.
-		actx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer acancel()
-		for in := range c.mc.ListIncompleteUploads(actx, c.cfg.Bucket, key, false) {
-			if in.Err != nil {
-				continue
-			}
-			_ = c.mc.RemoveIncompleteUpload(actx, c.cfg.Bucket, key)
-			break // RemoveIncompleteUpload is exact-key; the loop is just to consume the channel
-		}
-		return "", 0, fmt.Errorf("s3.upload PUT: %w", err)
+		return "", 0, fmt.Errorf("s3.upload create-multipart: %w", err)
 	}
-	return info.ETag, info.Size, nil
+
+	nParts := int((size + uploadPartSize - 1) / uploadPartSize)
+	parts := make([]minio.CompletePart, nParts)
+
+	gctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	idx := make(chan int)
+	go func() {
+		defer close(idx)
+		for i := 0; i < nParts; i++ {
+			select {
+			case idx <- i:
+			case <-gctx.Done():
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, uploadParallelism)
+	for w := 0; w < uploadParallelism; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range idx {
+				off := int64(i) * uploadPartSize
+				n := uploadPartSize
+				if rem := size - off; rem < n {
+					n = rem
+				}
+				p, perr := c.putPart(gctx, core, key, uploadID, i+1, f, off, n)
+				if perr != nil {
+					errCh <- fmt.Errorf("part %d/%d: %w", i+1, nParts, perr)
+					cancel() // stop the other workers; the object is already lost
+					return
+				}
+				parts[i] = minio.CompletePart{PartNumber: p.PartNumber, ETag: p.ETag}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+
+	if perr := <-errCh; perr != nil {
+		// Exact-ID abort, so a failed upload cannot leave parts behind billing
+		// storage forever. Deliberately NOT left in place for a later attempt to
+		// resume: every retry of sandbox.backup re-stages a FRESH tarball whose
+		// bytes differ from this one (prod, same sandbox, consecutive backups:
+		// 9,724,256,891 then 9,736,955,620), so parts from this attempt combined
+		// with parts from the next would complete a corrupt object.
+		c.abortMultipart(key, uploadID)
+		return "", 0, fmt.Errorf("s3.upload PUT: %w", perr)
+	}
+
+	// Completion gets its OWN deadline, off the upload budget rather than inside
+	// it. Otherwise a 20 GiB object whose last part lands with seconds left on
+	// the clock is thrown away at the final small request, which is the one
+	// place where giving up costs the whole transfer and saves nothing.
+	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), completeTimeout)
+	defer ccancel()
+	info, err := core.CompleteMultipartUpload(cctx, c.cfg.Bucket, key, uploadID, parts, minio.PutObjectOptions{})
+	if err != nil {
+		c.abortMultipart(key, uploadID)
+		return "", 0, fmt.Errorf("s3.upload complete-multipart: %w", err)
+	}
+
+	// The size is read back with a HEAD rather than summed from the parts.
+	// S3's UploadPart response carries no length and minio fills ObjectPart.Size
+	// from the request, so totalling the parts would only restate what we meant
+	// to send — it could never detect the short object the caller's own guard
+	// ("wrote N bytes, local backup is M") exists to catch. One HEAD makes that
+	// guard mean what it has always claimed to mean.
+	stored, _, ok, serr := c.Stat(cctx, key)
+	if serr != nil || !ok {
+		// Not fatal: the object completed. Report what we sent and let the
+		// caller's comparison pass, exactly as it did before this read existed.
+		return info.ETag, size, nil
+	}
+	return info.ETag, stored, nil
+}
+
+// putPart uploads one part, retrying it in isolation.
+//
+// A fresh SectionReader per attempt, never a rewound one: PutObjectPart consumes
+// the reader, and a retry that re-sent a partially drained reader would store a
+// short part that CompleteMultipartUpload happily accepts — silent corruption in
+// the middle of an archive, which is the same failure class rangesFor's comment
+// guards against on the download side.
+func (c *Client) putPart(
+	ctx context.Context, core minio.Core, key, uploadID string, partNum int,
+	f *os.File, off, n int64,
+) (minio.ObjectPart, error) {
+	var lastErr error
+	for attempt := 1; attempt <= uploadPartAttempts; attempt++ {
+		// The parent context carries the whole-object budget, so a part can
+		// never outlive it however many attempts remain.
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return minio.ObjectPart{}, fmt.Errorf("%w (after %v)", err, lastErr)
+			}
+			return minio.ObjectPart{}, err
+		}
+		pctx, pcancel := context.WithTimeout(ctx, uploadPartTimeout)
+		p, err := core.PutObjectPart(pctx, c.cfg.Bucket, key, uploadID, partNum,
+			io.NewSectionReader(f, off, n), n, minio.PutObjectPartOptions{})
+		pcancel()
+		if err == nil {
+			return p, nil
+		}
+		lastErr = err
+	}
+	return minio.ObjectPart{}, fmt.Errorf("after %d attempts: %w", uploadPartAttempts, lastErr)
+}
+
+// abortMultipart discards an upload's parts. Best-effort and on its own short
+// deadline: it runs on the failure path, where the parent context is usually
+// already expired, so it deliberately does not inherit it.
+func (c *Client) abortMultipart(key, uploadID string) {
+	actx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer acancel()
+	core := minio.Core{Client: c.mc}
+	_ = core.AbortMultipartUpload(actx, c.cfg.Bucket, key, uploadID)
 }
 
 // Download streams s3://<bucket>/<key> to localPath. Atomic-ish: writes to

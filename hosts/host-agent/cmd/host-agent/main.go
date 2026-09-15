@@ -3585,7 +3585,9 @@ func handle(ctx context.Context, c hostCommand) {
 		bfi, _ := os.Stat(bkPath)
 
 		s3Key := s3Client.Key("backups", p.SandboxID+".tar.zst")
+		uploadStart := time.Now()
 		etag, n, uerr := s3Client.Upload(context.Background(), bkPath, s3Key)
+		uploadMs := time.Since(uploadStart).Milliseconds()
 		if uerr != nil {
 			errMsg = fmt.Sprintf("backup s3 upload: %v", uerr)
 			break
@@ -3597,8 +3599,8 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("backup s3 upload: wrote %d bytes, local backup is %d", n, bfi.Size())
 			break
 		}
-		log.Printf("[host-agent] sandbox %s backup uploaded (clone=%dms live total=%dms %d bytes → s3://%s/%s)",
-			p.SandboxID, cloneMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
+		log.Printf("[host-agent] sandbox %s backup uploaded (clone=%dms upload=%dms live total=%dms %d bytes → s3://%s/%s)",
+			p.SandboxID, cloneMs, uploadMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
 		// Drop local staging — S3 is the master.
 		_ = os.Remove(stagingRootfs)
 		_ = os.Remove(metaPath)
@@ -3610,8 +3612,13 @@ func handle(ctx context.Context, c hostCommand) {
 			"s3ETag":    etag,
 			"sizeBytes": n,
 			"cloneMs":   cloneMs,
-			"pausedMs":  0, // kept, and always 0: the VM is never paused for a backup now
-			"tookMs":    time.Since(t0).Milliseconds(),
+			// The upload on its own, because tookMs minus cloneMs is not it —
+			// tar+zstd sits between them. Sizing the upload budget and its
+			// matching CP deadline (backupVisibilityTimeoutS) needed this number
+			// and had to infer it from the other two.
+			"uploadMs": uploadMs,
+			"pausedMs": 0, // kept, and always 0: the VM is never paused for a backup now
+			"tookMs":   time.Since(t0).Milliseconds(),
 			// TRUE means the guest flush failed and this image is not
 			// crash-consistent. Always present, never omitted: a field that only
 			// appears on failure is one an operator cannot query for absence,
