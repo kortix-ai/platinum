@@ -622,7 +622,15 @@ export async function agentUpgrade(
 // Caps at MAX_BUFFERED_FILE_BYTES — for larger files, callers should add a streaming
 // path (see GAPS.md).
 const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
-export async function readFile(sandboxId: string, path: string, timeoutMs = 120000): Promise<{ size: number; mode: number; data: Uint8Array }> {
+/**
+ * `admit`, when given, is asked for the bytes ABOUT to be held in memory once
+ * the guest has said how big the file is and before they are read - the
+ * control plane's in-memory body budget (bodyBudget.ts). The returned release
+ * is handed back to the caller, who owns the buffer's lifetime.
+ */
+export type AdmitBytes = (bytes: number) => Promise<() => void>;
+
+export async function readFile(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
   if (viaProxy(sandboxId)) return readFileViaProxy(sandboxId, path, timeoutMs);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
@@ -630,8 +638,11 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
     const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; error?: string }>();
     if (!ack.ok) throw new Error(ack.error || "read_file failed");
     if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const data = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0);
-    return { size: ack.size, mode: ack.mode, data };
+    const release = admit ? await admit(ack.size) : undefined;
+    try {
+      const data = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0);
+      return { size: ack.size, mode: ack.mode, data, release };
+    } catch (e) { release?.(); throw e; }
   } finally {
     sess.close();
   }
@@ -691,7 +702,8 @@ export async function readFileRange(
   path: string,
   opts: { offset: number; length: number },
   timeoutMs = 120000,
-): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array }> {
+  admit?: AdmitBytes,
+): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array ; release?: () => void }> {
   const offset = Math.max(0, Math.floor(opts.offset));
   const limit = Math.max(1, Math.floor(opts.length)); // the API route validates the real cap
   if (viaProxy(sandboxId)) return readFileRangeViaProxy(sandboxId, path, offset, limit, timeoutMs);
@@ -708,16 +720,20 @@ export async function readFileRange(
     // whole file is still buffered — but no desync and exact bytes.
     if (ack.returned === undefined) {
       if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
-      const full = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0);
+      const release = admit ? await admit(ack.size) : undefined;
+      let full: Uint8Array;
+      try { full = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0); } catch (e) { release?.(); throw e; }
       const start = Math.min(offset, full.length);
       const end = Math.min(start + limit, full.length);
       const data = full.subarray(start, end);
-      return { totalBytes: full.length, returned: data.length, eof: end >= full.length, mode: ack.mode, data };
+      return { totalBytes: full.length, returned: data.length, eof: end >= full.length, mode: ack.mode, data, release };
     }
     const returned = ack.returned;
     if (returned > MAX_BUFFERED_FILE_BYTES) throw new Error(`ranged read too large: ${returned} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const data = returned > 0 ? await sess.readBytes(returned) : new Uint8Array(0);
-    return { totalBytes: ack.size, returned, eof: !!ack.eof, mode: ack.mode, data };
+    const release = admit ? await admit(returned) : undefined;
+    let data: Uint8Array;
+    try { data = returned > 0 ? await sess.readBytes(returned) : new Uint8Array(0); } catch (e) { release?.(); throw e; }
+    return { totalBytes: ack.size, returned, eof: !!ack.eof, mode: ack.mode, data, release };
   } finally {
     sess.close();
   }
