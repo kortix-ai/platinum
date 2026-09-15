@@ -1257,6 +1257,10 @@ func main() {
 			reclaimUnderDiskPressure()
 		}
 	}()
+	// The steady-state twin: a stopped sandbox's pushed memory image lives on
+	// this host for stopSnapLocalTTL and is then dropped, so the disk settles
+	// at an equilibrium instead of walking to the 85% line (stopsnap_evict.go).
+	go func() { defer guard("stopSnapSweep"); stopSnapSweepLoop() }()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
 	// goroutine inside startVM (100×20 ms = 2 s of polling). This catches
 	// the rare cases where CH took longer than 2 s to bind (heavy host load)

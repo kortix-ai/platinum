@@ -227,6 +227,19 @@ func reclaimUnderDiskPressure() {
 	}
 	log.Printf("[disk-reclaim] data disk at %d%% (>= %d%% high-water) — running aggressive reclaim NOW", usedPct, diskPressureHighWaterPct)
 
+	// 0) FIRST, before templates and chunks: pushed memory images of stopped
+	//    sandboxes. They are the bulk of a full disk on this fleet, they are
+	//    already in S3, and unlike the chunk cache nothing re-pulls them until a
+	//    user resumes that box. See stopsnap_evict.go for the 2026-09-15 numbers.
+	if n, freed := evictPushedStopSnaps(stopSnapPressureAge, "disk pressure"); n > 0 {
+		log.Printf("[disk-reclaim] pushed stop-snap eviction freed %d MiB logical across %d sandbox(es)", freed>>20, n)
+	}
+	sweepOrphanSnapStaging()
+	if now, ok := dataDiskUsedPct(); ok && now < diskPressureHighWaterPct {
+		log.Printf("[disk-reclaim] disk at %d%% after stop-snap eviction — chunk cache and templates left alone", now)
+		return
+	}
+
 	// 1) Deleted-sandbox snapshot dirs first (CP-confirmed gone; frees big blobs
 	//    AND de-references their chunks before cas-gc walks). The jaildir side
 	//    (vms/<id>) is already reaped promptly by the heartbeat reapDisk path; this
