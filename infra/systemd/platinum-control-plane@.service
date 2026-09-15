@@ -10,6 +10,15 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/platinum.env
+# Per-NODE overrides. /etc/platinum.env is rendered from ONE encrypted lane
+# profile onto EVERY node in CP_HOSTS (deploy-bundle.sh), so it cannot say
+# anything that differs between nodes of the same lane — and a second region's
+# control plane differs in exactly a handful of keys: PT_REGION, its own S3
+# endpoint/bucket/credentials, PT_PUBLIC_API_URL, PT_CP_PEER_ORIGINS. Those live
+# here, hand-managed on the box, read AFTER the profile so they win. Later files
+# override earlier ones (systemd.exec). Optional (-): an EU node has no such file
+# and behaves exactly as before. See docs/env-management.md "Per-node values".
+EnvironmentFile=-/etc/platinum/node.env
 # Per-color overrides (PT_HEALTH_PORT). Optional (-) so a missing file is fine.
 EnvironmentFile=-/etc/platinum/cp-%i.env
 WorkingDirectory=/opt/platinum/apps/api
