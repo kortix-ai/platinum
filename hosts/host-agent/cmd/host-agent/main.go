@@ -8132,7 +8132,7 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 		}
 		return 0
 	}()
-	// THE DISK'S SIZE, NOT ITS FREE SPACE. This read `--output=avail` from the
+	// THE DISK'S SIZE, NOT ITS FREE SPACE. This read df's AVAILABLE-space column from the
 	// day it was written, so hosts.disk_total_gb - the ceiling the scheduler's
 	// `disk_total_gb - disk_allocated_gb >= disk_gb` predicate places against -
 	// was whatever happened to be free when the agent last started. Each
