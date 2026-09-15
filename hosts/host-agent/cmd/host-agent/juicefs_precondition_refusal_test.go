@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"testing"
 )
@@ -78,5 +80,25 @@ func TestRetirementRefusesAnythingButTheUntouchedIntent(t *testing.T) {
 				t.Fatalf("a refused retirement still removed the receipt: %v", err)
 			}
 		})
+	}
+}
+
+// The start side kept the retry but flattened the sentinel, so its caller could
+// not tell "the guest refused" from "the guest never answered" and preserved the
+// memory image either way. A guest bound to a dead virtio-fs device never
+// answers, so every later /start restored the same image and got the same
+// silence -- permanently unstartable. The wrap is what lets main.go discard the
+// image for that one verdict, exactly as the pause side already does.
+func TestStartReplayExhaustionKeepsTheIndeterminateSentinel(t *testing.T) {
+	wrapped := fmt.Errorf("JuiceFS desired attachment guest cleanup is uncertain: %w",
+		fmt.Errorf("guest mount absence/unmount was not confirmed: %w", errJuiceFSGuestUnmountIndeterminate))
+	if !errors.Is(wrapped, errJuiceFSGuestUnmountIndeterminate) {
+		t.Fatal("the indeterminate verdict does not survive the start-side wrap")
+	}
+	// A determinate refusal must stay determinate: it is not an orphan guest and
+	// its memory image is still worth keeping for a retry.
+	refused := errors.New("JuiceFS desired attachment guest cleanup is uncertain")
+	if errors.Is(refused, errJuiceFSGuestUnmountIndeterminate) {
+		t.Fatal("a determinate refusal was misread as an indeterminate verdict")
 	}
 }

@@ -4113,7 +4113,24 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("shared-volume recovery: %v", recoveryErr)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			} else if recoveryErr := recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil {
-				stopVMKeepDisk(p.SandboxID)
+				// A guest that never answered is the one failure that keeping the
+				// memory image cannot fix: every later /start restores the same
+				// image, the same guest stays bound to the same dead virtio-fs
+				// device, and the same silence comes back -- a permanently
+				// unstartable sandbox. Discard the image so the next start cold
+				// boots and replay attaches onto a fresh device. This mirrors what
+				// the pause side already does for the same verdict (pause.go).
+				// A guest that ANSWERED and refused is a real refusal: keep the
+				// image, because a retry can still succeed.
+				vmsMu.Lock()
+				v := vms[p.SandboxID]
+				vmsMu.Unlock()
+				if errors.Is(recoveryErr, errJuiceFSGuestUnmountIndeterminate) && v != nil {
+					_ = stopDiskOnly(p.SandboxID, v,
+						"restored guest gave no JuiceFS mount verdict; memory image discarded so the next start cold-boots", "")
+				} else {
+					stopVMKeepDisk(p.SandboxID)
+				}
 				errMsg = fmt.Sprintf("JuiceFS volume recovery: %v", recoveryErr)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			} else {

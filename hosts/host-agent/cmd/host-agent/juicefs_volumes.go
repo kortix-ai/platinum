@@ -8636,7 +8636,15 @@ func recoverJuiceFSVolumesForSandbox(sandboxID string) error {
 		_, guestErr := juicefsUnmountGuestForReplay(sandboxID, state.Meta.MountPath, juicefsGuestTransportBackendDead(state))
 		if guestErr != nil {
 			unlock()
-			return errors.New("JuiceFS desired attachment guest cleanup is uncertain")
+			// Wrap rather than flatten. The pause side already degrades an
+			// indeterminate verdict to a disk-only stop (see pause.go); the start
+			// side kept the retry but dropped the sentinel here, so its caller
+			// could not tell "the guest refused" from "the guest never answered"
+			// and kept the memory image either way. A guest bound to a dead
+			// virtio-fs device never answers, so every later /start restores the
+			// same image, asks the same question, gets the same silence -- the
+			// box is permanently unstartable, which was the original P1.
+			return fmt.Errorf("JuiceFS desired attachment guest cleanup is uncertain: %w", guestErr)
 		}
 		if err := juicefsRemoveStaleCHDevice(api, attachmentID); err != nil {
 			unlock()
