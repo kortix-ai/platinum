@@ -8989,6 +8989,38 @@ type juicefsUsageBatchEntry struct {
 	VolumeGeneration string `json:"volumeGeneration"`
 }
 
+// THE GENERATION ARRIVES AS A JSON NUMBER, and this type carries it as a
+// string, so it needs the same canonical decode every other JuiceFS request
+// has had. `volumes.generation` is an integer column, so the control plane
+// serialises `1`, not `"1"` -- and a plain struct rejects the WHOLE batch on
+// it, before a single volume is measured.
+//
+// juicefsVolumeRequest has taken both spellings through juicefsCanonicalDecimal
+// since it was written; this type simply did not, and the gap was invisible to
+// tests that simulate the host's RESPONSE rather than its decode of the
+// request. See TestTheBatchDecodesTheGenerationTheControlPlaneActuallySends.
+func (e *juicefsUsageBatchEntry) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		OperationID      string          `json:"operationId"`
+		VolumeID         string          `json:"volumeId"`
+		QuotaBytes       int64           `json:"quotaBytes"`
+		InodeQuota       int64           `json:"inodeQuota"`
+		VolumeGeneration json.RawMessage `json:"volumeGeneration"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	generation, err := juicefsCanonicalDecimal(raw.VolumeGeneration)
+	if err != nil {
+		return err
+	}
+	*e = juicefsUsageBatchEntry{
+		OperationID: raw.OperationID, VolumeID: raw.VolumeID,
+		QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota, VolumeGeneration: generation,
+	}
+	return nil
+}
+
 type juicefsUsageBatchRequest struct {
 	BatchID              string                   `json:"batchId"`
 	Version              int                      `json:"version"`
