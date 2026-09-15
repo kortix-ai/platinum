@@ -156,6 +156,49 @@ curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/bootstrap-tokens \
 
 ---
 
+## 5b. One-command install (the path prod hosts actually use)
+
+Steps 5-6 are the manual path. Every prod host since node-2-replacement was
+installed with the CP-served installer instead, and that is the path to use for
+a new box. Mint a token (region **and** zone — the fleet is `eu-west` /
+`nl-ams-2`; the token endpoint's `install_command` carries both):
+
+```sh
+curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/bootstrap-tokens \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"label":"node-7","region":"eu-west","zone":"nl-ams-2","ttl_seconds":3600}' | jq -r .install_command
+```
+
+Paste the printed command on the fresh box as `ubuntu` (it sudo's). It phones
+home immediately (the host shows as `installing` in the admin topology), then:
+RAID0 xfs data volume across the free NVMe partitions (a small-OS Scaleway
+layout; a whole-disk image falls back to a loop file), bridge/NAT, Cloud
+Hypervisor fork, guest kernel, the `:18048` vsock proxy with CP auto-trust,
+`host.env` with the fleet S3 + observability env, the **edge proxy on :80**
+(the install FAILS before enabling the host-agent if :80 does not answer), and
+reboots into the hardened kernel cmdline. After the reboot the agent registers,
+self-tests and promotes the host to `ready` on its own.
+
+To take a host in **without traffic** (verify first, enable later): once the
+row exists (`installing`), set it `draining` — register keeps an operator-set
+state and the self-test's `ready` promotion is declined while it holds:
+
+```sh
+curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/<host_id>/state \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"state":"draining"}'
+# verify: migrate a stopped test sandbox onto it, resume, exec, hit its preview URL
+curl -fsS -X POST https://api.platinum.dev/v1/sandboxes/<sbx>/migrate \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"target_host_id":"<host_id>"}'
+# enable for traffic
+curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/<host_id>/state \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"state":"ready"}'
+```
+
+Then add the public IP to the GitHub `Production` environment's `HOSTS`
+variable so `Deploy Hosts` rolls it with the fleet.
+
+---
+
 ## 6. Install the host (auto-gens the CA:TRUE proxy cert)
 
 The headline footgun this automates: the `:18048` cert **must** be self-signed
