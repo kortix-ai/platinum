@@ -7445,6 +7445,15 @@ function Volumes({ api, me, authedAt }) {
             const deletionError = userFacingStorageError(v.deletionError ?? v.deletion_error);
             const deletionStarted = v.deletionStartedAt ?? v.deletion_started_at;
             const displayState = deletionError ? 'delete failed' : deletionStarted ? 'deleting' : v.state;
+            const attachmentCount = v.attachment_count ?? v.activeAttachmentCount ?? v.active_attachment_count;
+            const deleteBlocked = deletionStarted || ['deleting', 'deleted'].includes(v.state)
+              ? (v.state === 'deleted' ? 'Volume deleted.' : 'Deletion in progress.')
+              : v.state === 'attached' || (v.attachedTo ?? v.attached_to) || Number(attachmentCount) > 0
+                ? 'Detach first.'
+                : v.type === 'shared' && (attachmentCount == null || !Number.isFinite(Number(attachmentCount)) || Number(attachmentCount) < 0)
+                  ? 'Attachment status unavailable. Refresh to try again.'
+                  : v.state !== 'available' && !(v.type === 'shared' && v.state === 'failed')
+                    ? 'Wait for the current operation to finish.' : null;
             return h('tr', { key: v.id },
               h('td', { className: 'text-[13px] max-w-[240px]' },
                 h('div', { className: 'text-zinc-200 truncate', title: v.name || v.id }, v.name || v.id),
@@ -7476,12 +7485,19 @@ function Volumes({ api, me, authedAt }) {
                 !deletionStarted && (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
                 !deletionStarted && v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, juicefs ? 'checkpoints' : 'details'),
                 !deletionStarted && h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
-                !['attached', 'deleting', 'deleted'].includes(v.state)
-                  // Missing attachment telemetry must fail closed: the API also
-                  // rejects deletion, but the UI should not offer a destructive
-                  // action while it cannot prove the Shared Volume is unused.
-                  && (v.type !== 'shared' || Number(v.attachment_count ?? v.activeAttachmentCount ?? v.active_attachment_count ?? 1) === 0)
-                  && h('button', { onClick: () => del(v), className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
+                // Keep the blocked action focusable so keyboard and touch
+                // users can discover why deletion is unavailable.
+                h('button', {
+                  type: 'button',
+                  'aria-label': `Delete ${v.name || 'volume'}${deleteBlocked ? `. ${deleteBlocked}` : ''}`,
+                  'aria-disabled': !!deleteBlocked,
+                  title: deleteBlocked || 'Delete volume',
+                  className: deleteBlocked
+                    ? 'px-2.5 py-1 text-[11px] text-zinc-600 cursor-not-allowed focus-visible:outline focus-visible:outline-1 focus-visible:outline-zinc-500'
+                    : 'btn-ghost text-[11px] text-red-400',
+                  onFocus: (event) => { if (deleteBlocked && event.currentTarget.matches(':focus-visible')) toast.info(deleteBlocked); },
+                  onClick: () => { if (deleteBlocked) { toast.info(deleteBlocked); return; } void del(v); },
+                }, 'delete'),
               ),
             );
           }),
