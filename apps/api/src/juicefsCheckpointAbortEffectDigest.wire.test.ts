@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { GO_WIRE_EMITTER_AVAILABLE } from './test/goWireArtifact';
+import { GO_WIRE_EMITTER_AVAILABLE, runGoWireTest } from './test/goWireArtifact';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,10 +13,7 @@ test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('Go and Bun produce the exact checkpoint
   const dir = supplied ? '' : mkdtempSync(join(tmpdir(), 'platinum-checkpoint-abort-effect-wire-'));
   try {
     if (!supplied) {
-      const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSCheckpointAbortEffectDigestWireFixture$', '-count=1'], {
-        cwd: hostAgent,
-        env: { ...process.env, PT_CHECKPOINT_ABORT_EFFECT_DIGEST_WIRE_DIR: dir },
-      });
+      const result = runGoWireTest(hostAgent, '^TestJuiceFSCheckpointAbortEffectDigestWireFixture$', { ...process.env, PT_CHECKPOINT_ABORT_EFFECT_DIGEST_WIRE_DIR: dir });
       expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
     }
     const artifact = (supplied ? JSON.parse(supplied) : JSON.parse(readFileSync(join(dir, 'checkpoint-abort-effect-digest.json'), 'utf8'))) as {

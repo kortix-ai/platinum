@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { GO_WIRE_EMITTER_AVAILABLE } from './test/goWireArtifact';
+import { GO_WIRE_EMITTER_AVAILABLE, runGoWireTest } from './test/goWireArtifact';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,11 +26,8 @@ function goArtifact(): Artifact {
   if (process.env.PT_RUNTIME_RECOVERY_WIRE_ARTIFACT) return JSON.parse(process.env.PT_RUNTIME_RECOVERY_WIRE_ARTIFACT) as Artifact;
   const dir = mkdtempSync(join(tmpdir(), 'platinum-runtime-recovery-wire-'));
   try {
-    const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSRuntimeRecoveryWireContract$', '-count=1'], {
-      cwd: hostAgent,
-      env: { ...process.env, PT_JUICEFS_RUNTIME_RECOVERY_WIRE_DIR: dir,
-        PT_JUICEFS_RUNTIME_RECOVERY_WIRE_PAYLOAD: JSON.stringify({ probe: probePayload, abort: abortPayload }) },
-    });
+    const result = runGoWireTest(hostAgent, '^TestJuiceFSRuntimeRecoveryWireContract$', { ...process.env, PT_JUICEFS_RUNTIME_RECOVERY_WIRE_DIR: dir,
+        PT_JUICEFS_RUNTIME_RECOVERY_WIRE_PAYLOAD: JSON.stringify({ probe: probePayload, abort: abortPayload }) });
     expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
     return JSON.parse(readFileSync(join(dir, 'go-runtime-recovery-wire.json'), 'utf8')) as Artifact;
   } finally {

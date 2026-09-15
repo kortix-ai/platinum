@@ -400,7 +400,8 @@ jobs:
           # drags in cgo fails HERE, not at the health-gated host roll. The race
           # detector needs cgo, so only the build is static; the test run isn't.
           CGO_ENABLED=0 go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
-          go test -race ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # Reuse compilation, never a cached verdict for these runtime checks.
+          go test -race -count=1 ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
@@ -421,7 +422,7 @@ jobs:
           sudo mkdir -p /mnt/reflink
           sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink
           sudo chown "$(id -u):$(id -g)" /mnt/reflink
-          TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          TMPDIR=/mnt/reflink go test -race -count=1 -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4

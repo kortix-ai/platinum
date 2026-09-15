@@ -36,6 +36,19 @@ import { join, resolve } from 'node:path';
 /** False only where the host-agent package cannot be compiled at all. */
 export const GO_WIRE_EMITTER_AVAILABLE = process.platform === 'linux';
 
+/** CI compiles this checkout once, outside Bun's per-test timeout. Each call
+ * still executes the real Go test and emits a fresh artifact; no test result
+ * or JSON fixture is cached. A missing supplied binary fails, never skips. */
+export function runGoWireTest(hostAgent: string, pattern: string, env: NodeJS.ProcessEnv) {
+  const binary = process.env.PT_GO_WIRE_TEST_BINARY;
+  return Bun.spawnSync(binary
+    ? [binary, `-test.run=${pattern}`, '-test.count=1']
+    : ['go', 'test', './cmd/host-agent', '-run', pattern, '-count=1'], {
+    cwd: binary ? join(hostAgent, 'cmd/host-agent') : hostAgent,
+    env,
+  });
+}
+
 export const goWireSkipReason =
   'the host-agent Go package only builds on Linux (syscall.Stat_t.Atim), so the artifact ' +
   'cannot be emitted here — run this on Linux, or supply a Linux-emitted artifact through ' +
@@ -69,10 +82,7 @@ export function goWireArtifact<T>(opts: {
 
   const dir = mkdtempSync(join(tmpdir(), 'platinum-go-wire-'));
   try {
-    const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', opts.goTest, '-count=1'], {
-      cwd: opts.hostAgent,
-      env: { ...process.env, [opts.dirEnv]: dir },
-    });
+    const result = runGoWireTest(opts.hostAgent, opts.goTest, { ...process.env, [opts.dirEnv]: dir });
     if (result.exitCode !== 0) {
       throw new Error(
         `${opts.goTest} did not emit its wire artifact (exit ${result.exitCode}):\n` +

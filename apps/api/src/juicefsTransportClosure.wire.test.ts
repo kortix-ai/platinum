@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { GO_WIRE_EMITTER_AVAILABLE } from './test/goWireArtifact';
+import { GO_WIRE_EMITTER_AVAILABLE, runGoWireTest } from './test/goWireArtifact';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -31,19 +31,13 @@ function goArtifacts() {
   const dir = mkdtempSync(join(tmpdir(), 'platinum-closure-wire-'));
   try {
     const mountRoot = join(dir, 'mount');
-    const bootstrap = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSTransportClosureWireContract$', '-count=1'], {
-      cwd: hostAgent,
-      env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_BOOTSTRAP_DIR: dir, PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_MOUNT_ROOT: mountRoot },
-    });
+    const bootstrap = runGoWireTest(hostAgent, '^TestJuiceFSTransportClosureWireContract$', { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_BOOTSTRAP_DIR: dir, PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_MOUNT_ROOT: mountRoot });
     expect(bootstrap.exitCode, new TextDecoder().decode(bootstrap.stderr)).toBe(0);
     const bootstrapIdentity = JSON.parse(readFileSync(join(dir, 'go-closure-bootstrap.json'), 'utf8'));
     const configured = { ...closure, namespaceFingerprint: bootstrapIdentity.namespaceFingerprint, filesystemUuid: bootstrapIdentity.filesystemUuid, closureProofDigest: null };
     const releaseConfigured = { ...configured, closureProofDigest: hashC };
     const payload = juicefsTransportClosurePayload(configured, 'host_2', 'prove');
-    const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSTransportClosureWireContract$', '-count=1'], {
-      cwd: hostAgent,
-      env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(payload), PT_JUICEFS_TRANSPORT_CLOSURE_STATUS_PAYLOAD: JSON.stringify(juicefsTransportClosureStatusPayload(configured, 'host_2', 'prove')), PT_JUICEFS_TRANSPORT_CLOSURE_RELEASE_STATUS_PAYLOAD: JSON.stringify(juicefsTransportClosureStatusPayload(releaseConfigured, 'host_2', 'release')), PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_MOUNT_ROOT: mountRoot, PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_DIR: dir },
-    });
+    const result = runGoWireTest(hostAgent, '^TestJuiceFSTransportClosureWireContract$', { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(payload), PT_JUICEFS_TRANSPORT_CLOSURE_STATUS_PAYLOAD: JSON.stringify(juicefsTransportClosureStatusPayload(configured, 'host_2', 'prove')), PT_JUICEFS_TRANSPORT_CLOSURE_RELEASE_STATUS_PAYLOAD: JSON.stringify(juicefsTransportClosureStatusPayload(releaseConfigured, 'host_2', 'release')), PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_MOUNT_ROOT: mountRoot, PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_DIR: dir });
     expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
     return { artifact: JSON.parse(readFileSync(join(dir, 'go-closure-wire.json'), 'utf8')), closure: configured, releaseClosure: releaseConfigured };
   } finally {
@@ -124,10 +118,7 @@ test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('real CP payload is rejected by Go when 
   const invalid = { ...juicefsTransportClosurePayload(closure, 'host_2', 'prove'), closureId: 'closure:colon' };
   const dir = mkdtempSync(join(tmpdir(), 'platinum-closure-colon-'));
   try {
-    const result = Bun.spawnSync(['go', 'test', './cmd/host-agent', '-run', '^TestJuiceFSTransportClosureWireContract$', '-count=1'], {
-      cwd: hostAgent,
-      env: { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(invalid), PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_REJECTION_DIR: dir },
-    });
+    const result = runGoWireTest(hostAgent, '^TestJuiceFSTransportClosureWireContract$', { ...process.env, PT_JUICEFS_TRANSPORT_CLOSURE_PAYLOAD: JSON.stringify(invalid), PT_JUICEFS_TRANSPORT_CLOSURE_WIRE_REJECTION_DIR: dir });
     expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
     expect(JSON.parse(readFileSync(join(dir, 'go-closure-rejection.json'), 'utf8'))).toEqual({
       outcome: 'invalid_identity', closureId: 'closure:colon', error: 'invalid JuiceFS transport closure identity',

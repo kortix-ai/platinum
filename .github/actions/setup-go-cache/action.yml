@@ -37,3 +37,10 @@ runs:
         key: go-build-v2-${{ steps.paths.outputs.image }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.module }}-${{ inputs.flavor }}-${{ hashFiles(format('{0}/**', inputs.module)) }}
         restore-keys: |
           go-build-v2-${{ steps.paths.outputs.image }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.module }}-${{ inputs.flavor }}-
+    - name: Compile the Go wire emitter once for this checkout
+      if: inputs.flavor == 'wire'
+      shell: bash
+      working-directory: ${{ inputs.module }}
+      run: |
+        go test -c -o "$RUNNER_TEMP/host-agent-wire.test" ./cmd/host-agent
+        echo "PT_GO_WIRE_TEST_BINARY=$RUNNER_TEMP/host-agent-wire.test" >> "$GITHUB_ENV"

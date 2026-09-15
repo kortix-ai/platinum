@@ -58,7 +58,12 @@ class RunnerTests(unittest.TestCase):
         file = self.file("src/exit.test.ts", "process.exit(0);")
         result, text = runner.run_file(self.root, file, self.output, False, "bun")
         self.assertNotEqual(result["exit"], 0)
-        self.assertIn("without a nonempty Bun test summary", text)
+        self.assertIn("without a successful nonempty Bun test report", text)
+
+    def test_printed_child_summary_cannot_hide_an_early_exit(self):
+        file = self.file("src/exit-child.test.ts", "console.log('Ran 1 test across 1 file. [1ms]'); process.exit(0);")
+        result, _ = runner.run_file(self.root, file, self.output, False, "bun")
+        self.assertNotEqual(result["exit"], 0)
 
     def test_hung_process_fails_boundedly(self):
         file = self.file("src/hang.test.ts", "await Bun.sleep(60000);")

@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { GO_WIRE_EMITTER_AVAILABLE } from './goWireArtifact';
+import { tmpdir } from 'node:os';
+import { GO_WIRE_EMITTER_AVAILABLE, runGoWireTest } from './goWireArtifact';
 
 // The invariant over the SET of Go→TS wire suites, not over any one of them.
 //
@@ -48,4 +49,40 @@ test('every Go-emitted wire suite runs where it can, and gates on the shared emi
 test('the emitter gate is open on Linux', () => {
   if (process.platform !== 'linux') return;
   expect(GO_WIRE_EMITTER_AVAILABLE).toBe(true);
+});
+
+test('a compiled emitter executes the requested test in the Go package directory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-wire-command-'));
+  const previous = process.env.PT_GO_WIRE_TEST_BINARY;
+  try {
+    mkdirSync(join(dir, 'cmd/host-agent'), { recursive: true });
+    const binary = join(dir, 'emitter');
+    writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\n');
+    chmodSync(binary, 0o700);
+    process.env.PT_GO_WIRE_TEST_BINARY = binary;
+    const result = runGoWireTest(dir, '^TestExactWireFixture$', process.env);
+    expect(result.exitCode).toBe(0);
+    expect(new TextDecoder().decode(result.stdout).trim().split('\n')).toEqual([
+      realpathSync(join(dir, 'cmd/host-agent')), '-test.run=^TestExactWireFixture$', '-test.count=1',
+    ]);
+  } finally {
+    if (previous === undefined) delete process.env.PT_GO_WIRE_TEST_BINARY;
+    else process.env.PT_GO_WIRE_TEST_BINARY = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a missing supplied emitter fails instead of skipping or using a different build', () => {
+  const previous = process.env.PT_GO_WIRE_TEST_BINARY;
+  try {
+    process.env.PT_GO_WIRE_TEST_BINARY = '/nonexistent-platinum-wire-emitter';
+    let failed = false;
+    try {
+      failed = runGoWireTest(join(srcDir, '../../../hosts/host-agent'), '^TestMissing$', process.env).exitCode !== 0;
+    } catch { failed = true; }
+    expect(failed).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env.PT_GO_WIRE_TEST_BINARY;
+    else process.env.PT_GO_WIRE_TEST_BINARY = previous;
+  }
 });

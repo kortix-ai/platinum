@@ -10,11 +10,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 
 def discover(root, lane):
@@ -43,7 +43,8 @@ def partition(files, shard, total):
 def run_file(root, file, output, coverage, bun, timeout=180):
     log = output / (file + ".log")
     log.parent.mkdir(parents=True, exist_ok=True)
-    command = [bun, "test"]
+    report = output / (file + ".junit.xml")
+    command = [bun, "test", "--reporter=junit", "--reporter-outfile=" + str(report)]
     if coverage:
         command += ["--coverage", "--coverage-reporter=lcov",
                     "--coverage-dir=" + str(output / (file + ".coverage"))]
@@ -61,14 +62,21 @@ def run_file(root, file, output, coverage, bun, timeout=180):
             status = 124
             stream.write(f"\nCI file process exceeded {timeout} seconds\n")
     text = log.read_text()
-    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    summary = re.search(r"Ran (\d+) tests? across 1 file\.", clean)
-    # process.exit(0) before Bun's summary must not pass a required check.
-    if status == 0 and (summary is None or int(summary[1]) == 0):
+    try:
+        document = ET.parse(report).getroot()
+        tests = int(document.attrib.get("tests", "0"))
+        failures = int(document.attrib.get("failures", "0")) + int(document.attrib.get("errors", "0"))
+        if document.tag != "testsuites":
+            tests = 0
+    except (OSError, ET.ParseError, ValueError):
+        tests, failures = 0, 0
+    # A nested subprocess can print a valid-looking Bun summary even when its
+    # parent exits early. Require the outer runner's structured report instead.
+    if status == 0 and (tests == 0 or failures):
         status = 1
-        text += "\n::error::file exited without a nonempty Bun test summary\n"
+        text += "\n::error::file exited without a successful nonempty Bun test report\n"
     return {"file": file, "seconds": round(time.monotonic() - start, 3),
-            "exit": status, "tests": int(summary[1]) if summary else 0}, text
+            "exit": status, "tests": tests}, text
 
 
 def verify_reports(root, lane, output, total):
