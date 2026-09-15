@@ -1,4 +1,4 @@
-import { volumeMountPath } from './volume-mount-path';
+import { volumeMountPath, volumeMountPathsCollide, mountRootBlockedBy } from './volume-mount-path';
 
 export type OccupiedMountEntry = { path: string; holder: string; volumeId: string };
 
@@ -43,9 +43,8 @@ const ATTACHMENTS_LOOKUP_TIMEOUT_MS = 8_000;
 /**
  * Reads every live mount of every volume that has one, and answers two
  * questions from the same pass: which sandboxes already have mounts (`map`),
- * and where each volume already lives (`byVolume`) — a second attachment of
- * an already-mounted volume must join the first one, not mint an
- * equally-valid-looking sibling path (see `settledMountPath`).
+ * and its preferred existing location (`byVolume`). A new attachment prefers
+ * that location, falling back only when the selected sandbox has a conflict.
  *
  * `failed` is the point of this shape over a plain `.catch(() => null)`: a
  * refused request stays visible as a refusal all the way to the caller.
@@ -70,34 +69,24 @@ export async function loadOccupiedVolumeMounts(
       failed = true;
       return null;
     }) as AttachmentLike[] | null;
-    for (const a of list || []) {
+    if (!Array.isArray(list)) { failed = true; return; }
+    for (const a of list) {
       const sandboxId = a.sandbox_id ?? a.sandboxId;
       const mountPath = a.mount_path ?? a.mountPath;
       if (!sandboxId || !mountPath || (a.detached_at ?? a.detachedAt)) continue;
       if (!map.has(sandboxId)) map.set(sandboxId, []);
       map.get(sandboxId)!.push({ path: mountPath, holder: v.name || v.id, volumeId: v.id });
-      // First live mount wins. Attachments are read in whatever order the API
-      // returns them; the point is only that a volume with more than one live
-      // attachment (a Shared Volume) keeps reporting the SAME settled path
-      // regardless of which attachment happened to be read first, so pick
-      // deterministically and never overwrite once set.
-      if (!byVolume.has(v.id)) byVolume.set(v.id, mountPath);
+      // API order must not change the preferred location for a new attachment.
+      const previous = byVolume.get(v.id);
+      if (!previous || mountPath < previous) byVolume.set(v.id, mountPath);
     }
   }));
   return { map, byVolume, failed };
 }
 
-/**
- * The guest path a NEW attachment of an EXISTING volume should join.
- *
- * A volume that already lives somewhere keeps living there: a Shared Volume
- * already mounted at `/mnt/shared` on other sandboxes must gain its next
- * attachment at that same path, not at a freshly derived `/mnt/<id>` that
- * would leave the mounts split across two locations. A Local volume with no
- * live attachment still carries its create-time path on the volume row
- * itself. Only a volume with neither falls back to a fresh derivation from
- * its id — which is exactly what a volume with no location yet should get.
- */
+/** Preferred location for a new attachment. Reuse an existing location or
+ * the Local volume's stored path when free; otherwise automaticMountPlan
+ * chooses a sibling for the new attachment without relocating existing ones. */
 export function settledMountPath(opts: {
   volumeId: string;
   shared: boolean;
@@ -107,4 +96,93 @@ export function settledMountPath(opts: {
   return opts.byVolume.get(opts.volumeId)
     ?? (!opts.shared ? (opts.localMountPath ?? null) : null)
     ?? volumeMountPath(opts.volumeId);
+}
+
+export type AutomaticMountPlan =
+  | { kind: 'available'; path: string }
+  | { kind: 'assigned'; path: string }
+  | { kind: 'blocked'; path: null };
+
+/** Prefer an established location, but resolve a collision without moving any
+ * existing attachment. IDs, not names or random values, make retries stable.
+ * The API remains authoritative: it checks overlap while holding the sandbox
+ * lock before reserving the attachment and enqueueing any host work. */
+export function automaticMountPlan(
+  opts: Parameters<typeof settledMountPath>[0] & { occupied?: readonly OccupiedMountEntry[] },
+): AutomaticMountPlan {
+  const occupied = opts.occupied ?? [];
+  const own = occupied.find(entry => entry.volumeId === opts.volumeId);
+  // Includes pending/failed-but-retained attachments. Never mount the same
+  // volume a second time just because an earlier request has no final answer.
+  if (own) return { kind: 'assigned', path: own.path };
+  const free = (path: string) => !occupied.some(entry => entry.path === '/' || volumeMountPathsCollide(entry.path, path));
+  const preferred = settledMountPath(opts);
+  if (free(preferred)) return { kind: 'available', path: preferred };
+  if (mountRootBlockedBy(occupied)) return { kind: 'blocked', path: null };
+  const root = volumeMountPath(opts.volumeId);
+  // An explicit API mount can occupy even an ID-derived folder. Each existing
+  // mount can block at most one of these sibling candidates; N+1 is sufficient.
+  for (let i = 0; i <= occupied.length; i++) {
+    const path = i === 0 ? root : `${root}-${i + 1}`;
+    if (free(path)) return { kind: 'available', path };
+  }
+  return { kind: 'blocked', path: null };
+}
+
+export class AutomaticMountError extends Error {
+  constructor(public readonly reason: 'unverified' | 'blocked') {
+    super(reason === 'unverified'
+      ? 'Couldn’t check storage availability. Please try again.'
+      : 'This sandbox’s storage layout cannot accept another volume. Choose another sandbox.');
+  }
+}
+
+/** Recheck on the explicit user action, not just when the drawer opened.
+ * Retry ONLY a definitive pre-effect mount collision, once. A timeout, 202,
+ * quota refusal or unknown outcome must never cause a second attachment. */
+export async function attachVolumeAutomatically<T>(opts: {
+  api: ApiLike;
+  volumeId: string;
+  sandboxId: string;
+  shared: boolean;
+  localMountPath?: string | null;
+  attach: (mountPath: string) => Promise<T>;
+}): Promise<{ kind: 'assigned'; path: string } | { kind: 'submitted'; path: string; result: T }> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let occupied: OccupiedMountEntry[];
+    let byVolume: Map<string, string>;
+    try {
+      const signal = AbortSignal.timeout(ATTACHMENTS_LOOKUP_TIMEOUT_MS);
+      // The organization volume list is capped. The sandbox manifest includes
+      // ALL retained attachments, including legacy Local volume rows.
+      const [sandbox, inventory] = await Promise.all([
+        opts.api.get(`/v1/sandboxes/${encodeURIComponent(opts.sandboxId)}`, { quiet: true, signal }),
+        loadOccupiedVolumeMounts(opts.api, [{ id: opts.volumeId, attachment_count: 1 }]),
+      ]);
+      const manifest = (sandbox as { volume_attachments?: unknown })?.volume_attachments;
+      if (!Array.isArray(manifest) || inventory.failed) throw new Error('incomplete attachment inventory');
+      occupied = manifest.map((entry: { volume_id?: unknown; mount_path?: unknown }) => {
+        if (typeof entry?.volume_id !== 'string' || !entry.volume_id
+          || typeof entry.mount_path !== 'string' || !entry.mount_path.startsWith('/')) {
+          throw new Error('invalid attachment');
+        }
+        return { volumeId: entry.volume_id, path: entry.mount_path, holder: entry.volume_id };
+      });
+      byVolume = inventory.byVolume;
+    } catch {
+      throw new AutomaticMountError('unverified');
+    }
+    const plan = automaticMountPlan({ ...opts, byVolume, occupied });
+    if (plan.kind === 'blocked') throw new AutomaticMountError('blocked');
+    if (plan.kind === 'assigned') return plan;
+    try {
+      return { kind: 'submitted', path: plan.path, result: await opts.attach(plan.path) };
+    } catch (error) {
+      const response = error as { status?: number; body?: { error?: string } };
+      if (attempt === 0 && response.status === 409
+        && response.body?.error === 'mount path is already attached on this sandbox') continue;
+      throw error;
+    }
+  }
+  throw new AutomaticMountError('blocked');
 }
