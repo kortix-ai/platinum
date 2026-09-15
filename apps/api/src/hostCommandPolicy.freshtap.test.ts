@@ -221,7 +221,13 @@ describe('no-TAP ops are left alone', () => {
   // reap a host that is legitimately inside the UFFD prefault wait (see
   // hostCommandPolicy.stopVisibility.test.ts). That read is not the egress replay
   // and must not become it — the payload assertion below still applies to them.
-  const READS_SANDBOX_ROW = new Set(['sandbox.stop', 'sandbox.pause']);
+  //
+  // sandbox.backup/archive read it for the mirror of that reason: both end in a
+  // whole-rootfs S3 upload whose budget is sized from the object, so their
+  // deadline has to be too or the reaper fires mid-upload (S3_OFFLOAD_OPS).
+  const READS_SANDBOX_ROW = new Set([
+    'sandbox.stop', 'sandbox.pause', 'sandbox.backup', 'sandbox.archive',
+  ]);
   for (const op of ['sandbox.stop', 'sandbox.delete', 'sandbox.exec', 'sandbox.snapshot',
                     'sandbox.archive', 'sandbox.unarchive', 'sandbox.backup', 'sandbox.egress_policy']) {
     test(op, async () => {
