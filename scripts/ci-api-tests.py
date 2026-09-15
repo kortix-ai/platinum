@@ -97,6 +97,8 @@ def verify_reports(root, lane, output, total):
         results = json.loads((path.parent / "results.json").read_text())["results"]
         if sorted(result["file"] for result in results) != selected:
             raise ValueError("shard did not report every selected file exactly once")
+        if any(result.get("exit") != 0 or result.get("tests", 0) < 1 for result in results):
+            raise ValueError("shard contains a failed or empty test report")
     return expected
 
 

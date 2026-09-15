@@ -81,7 +81,16 @@ class RunnerTests(unittest.TestCase):
                 "lane": "coverage", "shard": shard, "shards": 2,
                 "discovered": files, "selected": selected}))
             (directory / "results.json").write_text(json.dumps({"results": [
-                {"file": file, "exit": 0} for file in selected]}))
+                {"file": file, "exit": 0, "tests": 1} for file in selected]}))
+
+    def test_failed_or_empty_results_cannot_publish_coverage(self):
+        self.reports()
+        report = self.output / "1/results.json"
+        for status, tests in [(1, 1), (0, 0)]:
+            report.write_text(json.dumps({"results": [
+                {"file": "src/a.test.ts", "exit": status, "tests": tests}]}))
+            with self.assertRaises(ValueError):
+                runner.verify_reports(self.root, "coverage", self.output, 2)
 
     def test_missing_shard_cannot_produce_a_complete_report(self):
         self.reports()
