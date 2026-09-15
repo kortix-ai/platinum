@@ -21,7 +21,7 @@ import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
-import { cached, evict, evictPrefix, authCacheKey } from './authCache';
+import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
@@ -569,10 +569,22 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     let resolvedOrgId = session.activeOrganizationId as string | null;
     let impersonatedBy: string | undefined = (session.impersonatedBy as string | null) ?? undefined;
     if (session.id) {
-      const [fresh] = await db.select({
-        activeOrganizationId: bauthSession.activeOrganizationId,
-        impersonatedBy: bauthSession.impersonatedBy,
-      }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
+      // Remembered for TTL_SESSION_MS, positive only (authCache.ts explains why a
+      // missing row is never cached). Every write to active_organization_id in
+      // api/auth.ts evicts this key, so a switch made HERE is still visible on
+      // the very next request; one made on another control plane lands within
+      // the TTL. From a US control plane this is the difference between one
+      // transatlantic round trip per dashboard request and none.
+      const loadSession = async () => {
+        const [row] = await db.select({
+          activeOrganizationId: bauthSession.activeOrganizationId,
+          impersonatedBy: bauthSession.impersonatedBy,
+        }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
+        return row ?? null;
+      };
+      const fresh = SESSION_CACHE_ENABLED
+        ? await cachedPositive(authCacheKey.session(session.id), TTL_SESSION_MS, loadSession)
+        : await loadSession();
       // A session that names a row we cannot find is a session that has been
       // REVOKED (signed out everywhere, admin-revoked, or deleted alongside a
       // membership) — the cookie cache above will keep serving its signed
@@ -586,10 +598,16 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     }
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
-      const [m] = await db.select().from(bauthMember).where(and(
-        eq(bauthMember.organizationId, resolvedOrgId),
-        eq(bauthMember.userId, user.id),
-      )).limit(1);
+      // Same key and same row shape as the API-key path above, so the member
+      // removal / role change paths that evict it cover both credential kinds.
+      const orgId = resolvedOrgId;
+      const m = await cached(authCacheKey.member(orgId, user.id), async () => {
+        const [row] = await db.select().from(bauthMember).where(and(
+          eq(bauthMember.organizationId, orgId),
+          eq(bauthMember.userId, user.id),
+        )).limit(1);
+        return row ?? null;
+      });
       orgRole = m?.role as AuthCtx['orgRole'];
     }
     if (!orgRole) {
