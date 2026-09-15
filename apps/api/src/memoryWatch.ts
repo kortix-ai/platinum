@@ -237,6 +237,70 @@ export function readHeap(): { heapUsed: number; heapTotal: number; external: num
 
 const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 
+// ── FORCED COLLECTION: make the reset happen instead of waiting for it ────────
+//
+// The shape of every climb in this file's history is the same: heapTotal sits
+// at 0.05-0.15 GB, `external` carries the gigabytes, and rss follows external.
+// admin.ts (2026-08-14) already named the mechanism — JSC schedules its full
+// collection off the size of the JS OBJECT heap, which stays tiny, while the
+// request and response bodies that actually fill the cgroup are native buffers
+// it only frees as a by-product of that collection. So the CP sawtooths: ~30
+// minutes of growth, then a collapse to ~0.3 GB when a full GC finally runs.
+// "The pathology is not a high number; it is the RESET FAILING TO HAPPEN."
+//
+// Under enough load the reset comes too late. Prod 2026-09-15 17:54-18:17 UTC:
+// one tenant at ~12 req/s (exec, file reads, file writes — 6405 + 5060 + 1405
+// in 17 min) took a freshly-booted instance from external 0.2 GB to 4.25 GB
+// (heapTotal 0.15 GB) in 23 minutes at 150-500 MB/min; rss crossed the 3.0 GB
+// handover line at 18:17:29 and the CP replaced itself. The handover worked,
+// but it is the wrong tool: a 10 s blue-green swap and a page, to do what one
+// full collection does in milliseconds on a 100 MB object heap.
+//
+// So the sample loop now asks for that collection itself, once `external` has
+// reached FORCE_GC_EXTERNAL_BYTES, at most once a minute, and never while a
+// CAS sweep holds its 1.6 GiB live set (a full mark over that every minute is
+// a real pause for nothing — the sweep's memory is live). Bun.gc(true) is
+// synchronous; the line it logs carries external and rss before and after and
+// the pause in ms, so whether this works is on the [mem] lines within an hour
+// of deploying it and not a matter of opinion. If external does NOT fall, the
+// buffers are genuinely referenced and the hunt moves to who holds them; the
+// handover stays underneath either way.
+export const FORCE_GC_EXTERNAL_BYTES = 1 * 1024 ** 3;
+export const FORCE_GC_MIN_INTERVAL_MS = 60_000;
+export function shouldForceCollection(a: {
+  externalBytes: number; now: number; lastAt: number; sweepRunning: boolean;
+}): { force: boolean; reason: string } {
+  if (a.externalBytes < FORCE_GC_EXTERNAL_BYTES) {
+    return { force: false, reason: `external ${gb(a.externalBytes)} is under the ${gb(FORCE_GC_EXTERNAL_BYTES)} line` };
+  }
+  if (a.sweepRunning) {
+    return { force: false, reason: 'a CAS sweep is running — its live set is real memory, not garbage' };
+  }
+  if (a.now - a.lastAt < FORCE_GC_MIN_INTERVAL_MS) {
+    return { force: false, reason: `last forced collection was ${Math.round((a.now - a.lastAt) / 1000)}s ago` };
+  }
+  return { force: true, reason: `external ${gb(a.externalBytes)} at or above the ${gb(FORCE_GC_EXTERNAL_BYTES)} line` };
+}
+
+/** casGC's lease flag, imported lazily so memoryWatch boots on a CP with the GC off. */
+async function sweepInProgressSafe(): Promise<boolean> {
+  try { return (await import('./casGC')).sweepInProgress(); } catch { return false; }
+}
+
+/**
+ * Run the collection and say what it did. Returns what the next sample should
+ * see; the caller logs it on the [mem] stream.
+ */
+export async function forceCollection(reason: string, before: { external: number; rss: number }): Promise<void> {
+  const t0 = performance.now();
+  try { Bun.gc(true); } catch { /* not running under Bun — nothing to force */ }
+  const pauseMs = Math.round(performance.now() - t0);
+  const after = readHeap();
+  const m = await readOwnMemory();
+  console.log(`[mem] forced full collection (${reason}): external ${gb(before.external)} -> ${gb(after.external)}, ` +
+    `rss ${gb(before.rss)} -> ${gb(m?.usedBytes ?? before.rss)}, pause ${pauseMs} ms`);
+}
+
 /** Samples used for the growth rate. 10 x 30 s = a 5-minute window. */
 export const SAMPLES_FOR_RATE = 10;
 
@@ -634,6 +698,7 @@ export function startMemoryWatch(): void {
     // becoming the storm this change is undoing; the first one is immediate
     // because lastBudgetAlertAt starts at 0.
     let lastBudgetAlertAt = 0;
+    let lastForcedGcAt = 0;
     const recent: { t: number; used: number }[] = [];
     let lastReportAt = 0;
     let lastExcursionAlertAt = 0;
@@ -688,6 +753,12 @@ export function startMemoryWatch(): void {
 
       const { level, announce } = decideMemoryLevel({ ...m, prevLevel });
       const heap = readHeap();
+      const sweepRunning = await sweepInProgressSafe();
+      const fc = shouldForceCollection({ externalBytes: heap.external, now, lastAt: lastForcedGcAt, sweepRunning });
+      if (fc.force) {
+        lastForcedGcAt = now;
+        await forceCollection(fc.reason, { external: heap.external, rss: m.usedBytes });
+      }
       // The growth window stays on the REPORT cadence: SAMPLES_FOR_RATE is
       // documented as "10 x 30 s = a 5-minute window", and feeding it one-second
       // samples would quietly turn it into a ten-second one.
@@ -793,8 +864,6 @@ export function startMemoryWatch(): void {
         : Math.floor((now - overSinceMs) / REPORT_INTERVAL_MS) + 1;
       // Ask casGC, not the database. Imported here rather than at module scope
       // so memoryWatch keeps booting on a control plane where the GC is off.
-      let sweepRunning = false;
-      try { sweepRunning = (await import('./casGC')).sweepInProgress(); } catch { /* GC absent */ }
       const d = decideHandover({
         usedBytes: m.usedBytes,
         limitBytes: m.limitBytes,
