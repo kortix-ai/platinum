@@ -773,3 +773,43 @@ func TestOnlyTheDeadBindingVerdictPoisonsTheAttachment(t *testing.T) {
 		t.Fatal("attach no longer tells the guest script whether this tag has ever been published into this guest, so a first attach can diagnose a ghost it cannot have")
 	}
 }
+
+// A CONDEMNED IMAGE MUST BE CONDEMNED EVERYWHERE, NOT JUST HERE.
+//
+// stop-meta.json lives in this host's jail directory, so the disk-only flag
+// binds only a start that lands back on this host. A start scheduled onto a
+// DIFFERENT host never reads it: the control plane hands that host its
+// snap-refs and it pulls the image out of object storage with
+// sandbox.fetch_snap. So condemning an image locally while leaving those
+// pointers live is precisely how the poisoned image comes back -- on a fresh
+// host, restoring the same dead virtio-fs binding the discard existed to escape.
+//
+// The freshness guard does not cover it either: it compares
+// snap_refs_uploaded_at against stopped_at, and a failed start KEEPS the
+// existing stopped_at (COALESCE, api/hosts.ts), so refs written by the last
+// successful stop still read as fresh afterwards.
+func TestCondemningAMemoryImageAlsoClearsItsControlPlanePointers(t *testing.T) {
+	body := funcBody(t, readSource(t, "pause.go"), "func markStopSnapDiskOnly(")
+	if !strings.Contains(body, "postSnapRefsCleared(sandboxID)") {
+		t.Fatal("a poisoned memory image is discarded locally but its control-plane snap-refs stay live, so a cross-host start fetches it from object storage and restores the same dead binding")
+	}
+	// Before the local flag: the pointers carry the cross-host blast radius, and
+	// a failure writing the flag must not skip clearing them.
+	if strings.Index(body, "postSnapRefsCleared(sandboxID)") > strings.Index(body, "os.ReadFile(path)") {
+		t.Fatal("the snap-refs clear is behind the local stop-meta read, so a sandbox with no readable stop-meta keeps its poisoned pointers")
+	}
+	// Best-effort, exactly like the stopDiskOnly twin: the control plane's own
+	// ownership fence decides whether the clear is allowed, and a transport
+	// failure here must not turn a recoverable start into a hard error.
+	if !strings.Contains(body, "log.Printf(") {
+		t.Fatal("a failed snap-refs clear is silent; an operator cannot tell the poisoned image is still reachable cross-host")
+	}
+}
+
+// The twin that was always correct, pinned so the two cannot drift apart.
+func TestADiskOnlyStopAlsoClearsItsPointers(t *testing.T) {
+	body := funcBody(t, readSource(t, "pause.go"), "func stopDiskOnly(")
+	if !strings.Contains(body, "postSnapRefsCleared(sandboxID)") {
+		t.Fatal("a disk-only stop no longer clears its snap-refs; a cross-host resume would restore pre-stop memory")
+	}
+}
