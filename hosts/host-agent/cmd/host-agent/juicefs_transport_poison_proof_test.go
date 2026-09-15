@@ -190,3 +190,66 @@ func TestTheProofOnlyRunsWhereAPoisonedVerdictHasSomewhereToGo(t *testing.T) {
 		t.Fatal("a proven dead binding is not reported as the poisoned-transport class the start path already handles")
 	}
 }
+
+// AN ENTRY WE CANNOT READ IS NOT AN ENTRY THAT DOES NOT MATCH.
+//
+// The scan skipped an unreadable tag and then let "nothing matched" stand as
+// proof the device was gone -- on an inventory that was never fully read. That
+// verdict discards the tenant's memory image, so a permissions or I/O failure
+// on one sysfs file was enough to lose a running sandbox's state. Exactly the
+// inference this proof exists to prevent, in the proof itself.
+func TestAnUnreadableInstanceIsUnknownNotPoisoned(t *testing.T) {
+	root := poisonFixture(t, poisonMount, map[string][2]string{
+		"virtiofs1": {"ptsv-abc", "0x0000000f"},
+	})
+	if code := runPoisonScript(t, root, "/mnt/shared"); code != guestPoisonExitLive {
+		t.Fatalf("precondition: the healthy fixture reported %d", code)
+	}
+	// Change nothing but the readability of the tag.
+	if err := os.Chmod(filepath.Join(root, "sys", "fs", "virtiofs", "virtiofs1", "tag"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	code := runPoisonScript(t, root, "/mnt/shared")
+	if code == guestPoisonExitPoisoned {
+		t.Fatal("an unreadable tag was reported as proven poisoned, which discards the memory image")
+	}
+	if code != guestPoisonExitInventoryUnavailable {
+		t.Fatalf("an unreadable tag reported %d; want inventory-unavailable", code)
+	}
+}
+
+// An unreadable entry belonging to a DIFFERENT device is just as disqualifying:
+// the scan cannot know it was not the one it was looking for.
+func TestAnUnreadableSiblingAlsoStopsTheProof(t *testing.T) {
+	root := poisonFixture(t, poisonMount, map[string][2]string{
+		"virtiofs1": {"ptsv-other", "0x0000000f"},
+		"virtiofs2": {"ptsv-abc", "0x00000000"},
+	})
+	// Without the sibling this is a clean poisoned verdict.
+	if code := runPoisonScript(t, root, "/mnt/shared"); code != guestPoisonExitPoisoned {
+		t.Fatalf("precondition: the dead-device fixture reported %d", code)
+	}
+	if err := os.Chmod(filepath.Join(root, "sys", "fs", "virtiofs", "virtiofs1", "tag"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if code := runPoisonScript(t, root, "/mnt/shared"); code != guestPoisonExitInventoryUnavailable {
+		t.Fatalf("an unreadable sibling still produced verdict %d", code)
+	}
+}
+
+// A device removed mid-scan IS genuinely absent, so a vanished entry is skipped
+// rather than turned into "we cannot tell" -- otherwise an ordinary hot-unplug
+// elsewhere in the guest would block every diagnosis.
+func TestAVanishedEntryIsSkippedNotFatal(t *testing.T) {
+	root := poisonFixture(t, poisonMount, map[string][2]string{
+		"virtiofs1": {"ptsv-abc", "0x0000000f"},
+	})
+	gone := filepath.Join(root, "sys", "fs", "virtiofs", "virtiofs0")
+	if err := os.MkdirAll(gone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A directory with no tag file at all, as a removed instance leaves behind.
+	if code := runPoisonScript(t, root, "/mnt/shared"); code != guestPoisonExitLive {
+		t.Fatalf("a vanished entry blocked the diagnosis: exit %d", code)
+	}
+}

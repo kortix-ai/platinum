@@ -7106,10 +7106,18 @@ func juicefsGuestTransportPoisonScript(mountPath string) string {
 		"[ -d /sys/fs/virtiofs ] || exit " + strconv.Itoa(guestPoisonExitInventoryUnavailable) + "; ",
 		// Find the instance advertising that tag. No instance at all means the
 		// device the mount is bound to is gone: poisoned.
+		//
+		// AN ENTRY WE CANNOT READ IS NOT AN ENTRY THAT DOES NOT MATCH. Skipping
+		// it would let "nothing matched" stand on an inventory that was never
+		// fully read, and the verdict that follows discards the tenant's memory
+		// image. A tag that exists and cannot be read makes the whole inventory
+		// unavailable, which keeps the image. Only a vanished entry is skipped,
+		// because a device removed mid-scan is genuinely not there.
 		"found=''; ",
 		"for d in /sys/fs/virtiofs/*; do ",
-		"  [ -r \"$d/tag\" ] || continue; ",
-		"  t=$(cat \"$d/tag\" 2>/dev/null) || continue; ",
+		"  [ -e \"$d\" ] || continue; ",
+		"  [ -e \"$d/tag\" ] || continue; ",
+		"  t=$(cat \"$d/tag\" 2>/dev/null) || exit " + strconv.Itoa(guestPoisonExitInventoryUnavailable) + "; ",
 		"  if [ \"$t\" = \"$tag\" ]; then found=$d; break; fi; ",
 		"done; ",
 		"[ -n \"$found\" ] || exit " + strconv.Itoa(guestPoisonExitPoisoned) + "; ",
