@@ -637,6 +637,31 @@ export async function resumeJuicefsOperation(operationId: string) {
     }
     const deletedDetach = operation.kind === 'detach' && Boolean(attachment?.detachedAt)
       && !retainedDetachRecovery && !historicalDeletedSandboxDetach;
+    // A sandbox deleted while its attachment was still `pending` never reached
+    // `attached`: it has no detachedAt and no prior command, so every branch
+    // above refuses it and the fallback below refuses it too, because `pending`
+    // is not an admitted live state. dispatchDeletedSandboxJuicefsDetaches
+    // selects exactly this shape -- orphan reason, commandId IS NULL,
+    // detachedAt IS NULL -- so the dispatcher picked these up on every tick,
+    // resumeJuicefsOperation refused every one, and the refusal was swallowed
+    // by that loop's bare catch. Measured on the rig: 12 attachments stuck
+    // `pending` for over an hour behind deleted sandboxes, their volumes
+    // permanently undeletable (409, "volume still has attachments"), with no
+    // log line anywhere. The guest is gone, so unmount-if-mounted is exactly
+    // the right cleanup and the only thing that frees the volume.
+    //
+    // The state test belongs in the DEFINITION, not only in the guard below.
+    // Written as a guard alone it captured every orphan detach whose attachment
+    // simply had no detachedAt yet -- an `attached` row the deleted-sandbox
+    // dispatcher had just picked up, a `detaching` row already carrying its
+    // original command -- and then refused each one for not being `pending`,
+    // taking the ordinary path's admission away from cases that were never
+    // broken. Narrowing it here means this branch adds the two states nothing
+    // else admits and changes nothing about the rest.
+    const orphanPendingDetach = operation.kind === 'detach'
+      && expected.reason === SANDBOX_DELETED_ORPHAN_DETACH && !attachment?.detachedAt
+      && !retainedDetachRecovery && !historicalDeletedSandboxDetach
+      && ['pending', 'failed'].includes(attachment?.state ?? '');
     const retainedDetachCleanup = retainedDetachRecovery && Boolean(attachment?.detachedAt);
     if (retainedDetachRecovery && !retainedDetachCleanup) {
       return refuse('juicefs_operation_fence_changed', 'legacy manual detach admission requires its retained detached attachment');
@@ -676,7 +701,7 @@ export async function resumeJuicefsOperation(operationId: string) {
         ...(deletedCheckpointWriter && !retainedCheckpointCancellation ? { checkpointDeletedAttachment: true } : {}),
         ...(retainedCheckpointCancellation ? { retainedCheckpointCancellation: true } : {}) });
     } else if (operation.kind === 'detach') {
-      const [deletedGuest] = (deletedDetach || historicalDeletedSandboxDetach) && attachment ? await tx.select({ deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId }).from(sandboxes)
+      const [deletedGuest] = (deletedDetach || historicalDeletedSandboxDetach || orphanPendingDetach) && attachment ? await tx.select({ deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId }).from(sandboxes)
         .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
       const [retainedGuest] = retainedDetachCleanup && attachment ? await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId }).from(sandboxes)
         .where(eq(sandboxes.id, attachment.sandboxId)).limit(1) : [];
@@ -684,9 +709,14 @@ export async function resumeJuicefsOperation(operationId: string) {
         || (deletedDetach && (!deletedGuest?.deletedAt || !command || attachment.state !== 'detached'))
         || (historicalDeletedSandboxDetach && (!deletedGuest?.deletedAt || deletedGuest.orgId !== operation.orgId || attachment.state !== 'detached'))
         || (retainedDetachCleanup && (!retainedGuest || retainedGuest.orgId !== operation.orgId || retainedGuest.deletedAt || retainedGuest.state !== 'failed-start' || !command || attachment.state !== 'detached'))
+        // The guest must genuinely be gone and owned by this org. The two states
+        // this branch exists for are already fixed by its definition above;
+        // `detached` is deletedDetach's case and a live `attached` row keeps
+        // the ordinary path, so a running guest can never lose its volume here.
+        || (orphanPendingDetach && (!deletedGuest?.deletedAt || deletedGuest.orgId !== operation.orgId))
         || attachment.hostId !== (historicalDeletedSandboxDetach ? projectionHostId : host.id) || attachment.attachEpoch !== projectionAttachEpoch
         || expected.attachmentId !== attachment.id || expected.sandboxId !== attachment.sandboxId || expected.mountPath !== attachment.mountPath
-        || (!deletedDetach && !historicalDeletedSandboxDetach && !retainedDetachCleanup && !['attached', 'detaching'].includes(attachment.state)) || attachment.checkpointLeaseId || attachment.quotaRepairLeaseId || volume.snapshottingAt) {
+        || (!deletedDetach && !historicalDeletedSandboxDetach && !retainedDetachCleanup && !orphanPendingDetach && !['attached', 'detaching'].includes(attachment.state)) || attachment.checkpointLeaseId || attachment.quotaRepairLeaseId || volume.snapshottingAt) {
         return refuse('juicefs_operation_fence_changed', 'the original attachment epoch, host, or checkpoint lease no longer matches');
       }
       Object.assign(statusPayload, { attachmentId: attachment.id, attachEpoch: historicalDeletedSandboxDetach ? Number(expected.attachEpoch) : attachment.attachEpoch });

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"os"
 	"strings"
 	"testing"
 )
@@ -61,7 +62,18 @@ func TestAMessageOnlyHandlerStillWritesACauseToTheRootJournal(t *testing.T) {
 // ordinary failure left the volume permanently `failed` with nothing to retry
 // it — measured on the two-host rig as two creates and one resize lost to a
 // blip that lasted seconds.
-func TestATransientHostMountRefusalCompletesRetryableRatherThanFailed(t *testing.T) {
+//
+// `retryable` was the first answer and it was the wrong one. That status sends
+// the control plane down the STATUS path, and the started intent is written
+// before the mutating switch runs: reconstruction finds a `started` receipt for
+// an operation that never began, holds it for the manual-resolution grace, and
+// fences it `manual_required` — an operator ticket for a create that never
+// happened. The refusal now retires the intent this invocation wrote and
+// reports `failed` carrying the refusal verbatim, which is the message the
+// control plane's retry decision reads to redeliver the ORIGINAL operation
+// (juicefsOperationRetry.ts). Replay from scratch is what "replay the same
+// operation" was always supposed to mean.
+func TestATransientHostMountRefusalReplaysInsteadOfFencingAnOperationThatNeverBegan(t *testing.T) {
 	oldRoot := juicefsOperationStateRoot
 	oldCreate := juicefsCreateVolume
 	oldURL, oldHost := cpURL, hostID
@@ -84,8 +96,14 @@ func TestATransientHostMountRefusalCompletesRetryableRatherThanFailed(t *testing
 		t.Fatalf("expected one completion, got %#v", *completions)
 	}
 	got := (*completions)[0]
-	if got["status"] != "retryable" {
-		t.Fatalf("a transient host-mount refusal terminalized the create: %#v", got)
+	if got["status"] != "failed" {
+		t.Fatalf("the refusal did not take the replay path: %#v", got)
+	}
+	// The whole point of `failed` here: the receipt this invocation wrote is
+	// gone, so redelivery runs the handler from scratch instead of asking the
+	// status path to reconstruct an effect that never existed.
+	if _, err := os.Stat(juicefsOperationReceiptPath("op_transient_create")); !os.IsNotExist(err) {
+		t.Fatalf("the started intent survived a refusal that changed nothing: %v", err)
 	}
 	// The control plane must be told what to do, and must not be told where.
 	errText, _ := got["errorMessage"].(string)

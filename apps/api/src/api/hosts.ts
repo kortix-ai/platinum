@@ -336,6 +336,20 @@ const JuicefsHeartbeatMetricsV1 = z.object({
   cacheFreeBytes: HeartbeatCounter,
   cachePressure: z.boolean(),
   mountHealthy: z.boolean(),
+  // Tenant-side totals the host reads off the JuiceFS client's own metrics
+  // page. `metadataOps` above counts only the agent's control calls, so a
+  // filesystem under heavy guest load and one doing nothing reported the same
+  // number and tenant load was invisible from here.
+  //
+  // Optional WITHOUT a default, unlike HeartbeatCounterOrZero: the host omits
+  // these when its scrape of the local listener failed, and that is not zero
+  // ops, it is no reading. Defaulting them to 0 would publish a counter reset
+  // on exactly the beats the measurement was missing. Absent stays absent and
+  // projects as -1, the same unavailable sentinel every neighbouring series
+  // already uses.
+  clientFuseOps: HeartbeatCounter.optional(),
+  clientMetaOps: HeartbeatCounter.optional(),
+  clientObjectRequests: HeartbeatCounter.optional(),
 }).strict();
 
 // v2 adds only bounded host-global counters/gauges and explicit dependency

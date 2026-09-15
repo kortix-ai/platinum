@@ -2253,6 +2253,12 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_juicefs_host_command_latency_micros_total counter`,
     `# HELP platinum_juicefs_host_metadata_operations_total Aggregate JuiceFS metadata operations since host-agent start.`,
     `# TYPE platinum_juicefs_host_metadata_operations_total counter`,
+    `# HELP platinum_juicefs_client_fuse_ops_total Guest-driven JuiceFS FUSE operations on this host; -1 = not measured.`,
+    `# TYPE platinum_juicefs_client_fuse_ops_total counter`,
+    `# HELP platinum_juicefs_client_meta_ops_total Guest-driven JuiceFS metadata operations on this host; -1 = not measured.`,
+    `# TYPE platinum_juicefs_client_meta_ops_total counter`,
+    `# HELP platinum_juicefs_client_object_requests_total Guest-driven JuiceFS object-store requests on this host; -1 = not measured.`,
+    `# TYPE platinum_juicefs_client_object_requests_total counter`,
     `# HELP platinum_juicefs_host_metadata_errors_total Aggregate JuiceFS metadata operation errors since host-agent start.`,
     `# TYPE platinum_juicefs_host_metadata_errors_total counter`,
     `# HELP platinum_juicefs_host_metadata_latency_micros_total Aggregate JuiceFS metadata latency in microseconds since host-agent start.`,
@@ -2349,6 +2355,15 @@ app.get('/metrics', async (c) => {
     juicefsHostLines.push(`platinum_juicefs_host_command_errors_total${jlbl} ${juicefsInt(juicefs?.commandErrors)}`);
     juicefsHostLines.push(`platinum_juicefs_host_command_latency_micros_total${jlbl} ${juicefsInt(juicefs?.commandLatencyMicros)}`);
     juicefsHostLines.push(`platinum_juicefs_host_metadata_operations_total${jlbl} ${juicefsInt(juicefs?.metadataOps)}`);
+    // `metadata_operations_total` above is the AGENT's own control calls, which
+    // move with fleet management and not with tenant I/O: a filesystem serving
+    // a heavy guest and one serving nobody produced the same line. These three
+    // are read off the client's metrics page and are the ones that answer "is
+    // anything actually using this filesystem". -1 is the host telling us its
+    // scrape found no reading, which is not the same claim as zero ops.
+    juicefsHostLines.push(`platinum_juicefs_client_fuse_ops_total${jlbl} ${juicefsInt(juicefs?.clientFuseOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_client_meta_ops_total${jlbl} ${juicefsInt(juicefs?.clientMetaOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_client_object_requests_total${jlbl} ${juicefsInt(juicefs?.clientObjectRequests)}`);
     juicefsHostLines.push(`platinum_juicefs_host_metadata_errors_total${jlbl} ${juicefsInt(juicefs?.metadataErrors)}`);
     juicefsHostLines.push(`platinum_juicefs_host_metadata_latency_micros_total${jlbl} ${juicefsInt(juicefs?.metadataLatencyMicros)}`);
     juicefsHostLines.push(`platinum_juicefs_host_object_store_errors_total${jlbl} ${juicefsInt(juicefs?.objectStoreErrors)}`);

@@ -10,7 +10,7 @@
 //
 // Run: `bun test src/hostHealth.edgeaddress.test.ts`
 import { test, expect, describe } from 'bun:test';
-import { probeHostEdgeAddresses } from './hostHealth';
+import { probeHostEdgeAddresses, edgeViaTransition, __resetProxyDebounce } from './hostHealth';
 
 const probeThatAnswers = (...alive: string[]) =>
   async (address: string) => alive.includes(address);
@@ -49,5 +49,45 @@ describe('edge probe address selection', () => {
     const seen: string[] = [];
     await probeHostEdgeAddresses('203.0.113.10', '203.0.113.10', 100, async (a) => { seen.push(a); return false; });
     expect(seen).toEqual(['203.0.113.10']);
+  });
+});
+
+// The private-address fallback is a CONDITION, not an event. A host whose
+// public address is firewalled from this control plane answers on the private
+// one every cycle, and the warning printed once per host per 30s for as long as
+// that stayed true — which is how an operator learns to filter the channel that
+// carries real datapath faults.
+describe('edge fallback is reported on the transition, not on every probe', () => {
+  test('the fallback announces once and the return to public announces once', () => {
+    __resetProxyDebounce();
+    expect(edgeViaTransition('host_a', 'public')).toBe(null);
+    expect(edgeViaTransition('host_a', 'internal')).toBe('entered');
+    // The condition persisting is not news, however long it lasts.
+    for (let i = 0; i < 100; i++) expect(edgeViaTransition('host_a', 'internal')).toBe(null);
+    // The recovery IS news, and the unconditional version never printed it:
+    // a healthy cycle looked exactly like every quiet cycle before the fault.
+    expect(edgeViaTransition('host_a', 'public')).toBe('recovered');
+    expect(edgeViaTransition('host_a', 'public')).toBe(null);
+  });
+
+  test('an edge that goes dark is neither a recovery nor a re-announcement', () => {
+    __resetProxyDebounce();
+    expect(edgeViaTransition('host_b', 'internal')).toBe('entered');
+    // via null is a dead edge: a different fault, with its own cordon path.
+    // Calling it recovery would print "reachable again" for a host that just
+    // went dark; forgetting the fallback would re-announce it on the way back.
+    expect(edgeViaTransition('host_b', null)).toBe(null);
+    expect(edgeViaTransition('host_b', null)).toBe(null);
+    expect(edgeViaTransition('host_b', 'internal')).toBe(null);
+    expect(edgeViaTransition('host_b', 'public')).toBe('recovered');
+  });
+
+  test('hosts are tracked independently', () => {
+    __resetProxyDebounce();
+    expect(edgeViaTransition('host_c', 'internal')).toBe('entered');
+    expect(edgeViaTransition('host_d', 'internal')).toBe('entered');
+    expect(edgeViaTransition('host_c', 'internal')).toBe(null);
+    expect(edgeViaTransition('host_d', 'public')).toBe('recovered');
+    expect(edgeViaTransition('host_c', 'internal')).toBe(null);
   });
 });

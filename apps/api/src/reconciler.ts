@@ -82,7 +82,7 @@ import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefs
 import { getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, juicefsHostStageOperationId } from './juicefsVolumeOperations';
 import {
   JUICEFS_OPERATION_MAX_ATTEMPTS, JUICEFS_RETRY_BASE_SECONDS, JUICEFS_RETRY_MAX_SECONDS,
-  JUICEFS_RETRY_JITTER_SECONDS, JUICEFS_UNCERTAIN_STUCK_AFTER_MS, JUICEFS_RETRY_PENDING_ERROR,
+  JUICEFS_RETRY_JITTER_SECONDS, JUICEFS_UNCERTAIN_STUCK_AFTER_MS, JUICEFS_RETRY_PENDING_ERROR, JUICEFS_PRECONDITION_RETRY_PENDING_ERROR,
   JUICEFS_RETRY_EXHAUSTED_ALERT_KEY, JUICEFS_RETRY_STUCK_ALERT_KEY, JUICEFS_RETRY_EXHAUSTED_ERROR,
   JUICEFS_RETRY_EXHAUSTED_RESOLUTION, juicefsFailureRetryDecision,
 } from './juicefsOperationRetry';
@@ -1687,7 +1687,9 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         if (retryDecision.retry && !(row.kind === 'delete' && row.payload?.historicalTombstoneProof === true)
           && await juicefsRetryFenceIntact(tx, row)) {
           const readmitted = await tx.update(juicefsVolumeOperations).set({
-            state: 'uncertain', error: JUICEFS_RETRY_PENDING_ERROR, updatedAt: new Date(),
+            state: 'uncertain',
+            error: retryDecision.precondition ? JUICEFS_PRECONDITION_RETRY_PENDING_ERROR : JUICEFS_RETRY_PENDING_ERROR,
+            updatedAt: new Date(),
           }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id),
             eq(juicefsVolumeOperations.state, 'dispatched'))).returning({ id: juicefsVolumeOperations.id });
           if (readmitted.length) return;
@@ -3095,6 +3097,23 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     // replay command and can prove absence for detach/delete without reviving
     // an attachment or volume from ambiguous evidence.
     const hostOperationId = typeof row.payload?.operationId === 'string' ? row.payload.operationId : row.id;
+    // A precondition refusal is the one case where status is the wrong question.
+    // The host asserted the operation never began AND retired the started intent
+    // it had just written, so there is no receipt to reconstruct: status would
+    // find nothing, hold `started` for the manual-resolution grace and then fence
+    // the operation `manual_required` -- an operator ticket for work that never
+    // happened. Redeliver the original op with its original payload instead,
+    // under the same host operation id, so the handler runs from scratch exactly
+    // as "replay the same operation" always promised.
+    if (op.error === JUICEFS_PRECONDITION_RETRY_PENDING_ERROR && row.op !== 'volume.juicefs_status') {
+      const redelivered = await enqueueHostCommand({ hostId: row.host_id!, sandboxId: null, op: row.op, payload: row.payload }, tx);
+      await tx.update(juicefsVolumeOperations).set({
+        commandId: redelivered, state: 'dispatched', attempt: op.attempt + 1, error: null, updatedAt: new Date(),
+      }).where(and(eq(juicefsVolumeOperations.id, op.id), eq(juicefsVolumeOperations.state, 'uncertain'),
+        eq(juicefsVolumeOperations.commandId, row.command_id)));
+      wakeHost(row.host_id!);
+      return;
+    }
     const commandId = await enqueueHostCommand({ hostId: row.host_id!, sandboxId: null, op: 'volume.juicefs_status', payload: {
       operationId: hostOperationId, kind: retainedCheckpointCancellation ? 'checkpoint_resume' : row.kind, ...(retainedDetachCleanup || retainedCheckpointCancellation ? { resumeManual: true } : {}), ...(deletedCheckpointWriter && !retainedCheckpointCancellation ? { checkpointDeletedAttachment: true } : {}),
       ...(historicalTombstoneProof ? { resumeManual: true, historicalTombstoneProof: true, organizationId: op.orgId, volumeId: op.volumeId, volumeGeneration: (op.expected as Record<string, unknown>)?.volumeGeneration, namespaceFingerprint: row.payload.namespaceFingerprint } : {}),

@@ -22,6 +22,10 @@ import { regionScope } from './regionSql';
 // Flags a newly-added DC that someone forgot to map, loudly, in the CP log.
 const _warnedUnmappedDcs = new Set<string>();
 
+// Which address last answered each host's edge probe, so the fallback is
+// reported as a TRANSITION and not once per probe cycle. See edgeViaTransition.
+const lastEdgeVia = new Map<string, 'public' | 'internal' | null>();
+
 const PROBE_INTERVAL_MS = 30_000;
 let started = false;
 
@@ -82,6 +86,34 @@ const announcedProxyDown = new Set<string>();
  * host_lost both cover the same condition independently. One missed alert in a
  * narrow race beats a hundred spurious ones.
  */
+/**
+ * Whether this probe's edge verdict is worth a line.
+ *
+ * The private-address fallback is a persistent condition, not an event: a host
+ * whose public address is firewalled from this vantage point answers on the
+ * private one on EVERY cycle, and the warning was printing every 30s per host
+ * for as long as that stayed true. A condition logged at its own rate is how a
+ * channel stops being read.
+ *
+ * So: speak on the change. The fallback announces once when it starts, and the
+ * return to the public address announces once when it ends — which is the line
+ * an operator actually wants and which the unconditional version never printed,
+ * because a recovery looks exactly like every quiet cycle before the fault.
+ *
+ * A dead edge (via null) is UNKNOWN here, not a third state to transition
+ * through: it is a different fault with its own cordon path and its own event.
+ * Recording it would re-announce the fallback every time a host with a
+ * firewalled public address flapped, and a host that went dark from the
+ * fallback would come back claiming it had recovered.
+ */
+export function edgeViaTransition(hostId: string, via: 'public' | 'internal' | null): 'entered' | 'recovered' | null {
+  if (via === null) return null;
+  const prev = lastEdgeVia.get(hostId) ?? null;
+  lastEdgeVia.set(hostId, via);
+  if (via === 'internal') return prev === 'internal' ? null : 'entered';
+  return prev === 'internal' ? 'recovered' : null;
+}
+
 export function decideProxySpeak(hostId: string, reachable: boolean, prevReachable: boolean): boolean {
   if (!consecProxyFail.has(hostId) && !prevReachable) {
     consecProxyFail.set(hostId, UNREACHABLE_PROBES_TO_ALERT);
@@ -103,6 +135,7 @@ export function decideProxySpeak(hostId: string, reachable: boolean, prevReachab
 export function __resetProxyDebounce(): void {
   consecProxyFail.clear();
   announcedProxyDown.clear();
+  lastEdgeVia.clear();
 }
 
 /**
@@ -323,12 +356,16 @@ async function probeAllHosts(): Promise<void> {
     const verdict = await probeHostEdgeAddresses(h.public_ip, h.internal_ip);
     edgeOk.set(h.id, verdict.ok);
     edgeVia.set(h.id, verdict.via);
-    if (verdict.via === 'internal') {
-      // Worth one line: the edge is up, but this control plane could not reach
-      // it on the address that serves public preview URLs. That is real
-      // information about the datapath, and it used to be indistinguishable
-      // from a dead edge because both simply cordoned the host.
+    // Worth one line: the edge is up, but this control plane could not reach it
+    // on the address that serves public preview URLs. That is real information
+    // about the datapath, and it used to be indistinguishable from a dead edge
+    // because both simply cordoned the host. One line per transition, not per
+    // 30s cycle for as long as the condition lasts.
+    const transition = edgeViaTransition(h.id, verdict.via);
+    if (transition === 'entered') {
       console.warn(`[host-health] host ${h.id} edge answered on its private address but not on ${h.public_ip} — public preview URLs from this vantage point may be unreachable; NOT cordoning a live edge`);
+    } else if (transition === 'recovered') {
+      console.log(`[host-health] host ${h.id} edge answers on ${h.public_ip} again — public preview URLs are reachable from this vantage point`);
     }
   }));
   const anyEdgeHealthy = [...edgeOk.values()].some(Boolean);

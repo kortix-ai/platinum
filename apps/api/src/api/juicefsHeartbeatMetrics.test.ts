@@ -173,3 +173,28 @@ test('v3 is a superset of v2 everywhere it is projected', async () => {
     expect(line).not.toContain('path=');
   }
 });
+
+// `metadataOps` is the agent's own control calls, so every filesystem looked
+// equally busy from the control plane no matter what the guests were doing.
+// The tenant-op counts close that hole, but only if absent keeps meaning "the
+// host's scrape found no reading" — defaulting them to zero would publish a
+// counter reset on the beats the measurement was missing, and `rate()` bills a
+// reset as a spike the size of the whole accumulated total.
+test('tenant-op counts are accepted at every version and absent is never zero', () => {
+  const tenant = { clientFuseOps: 4_000_000, clientMetaOps: 900_000, clientObjectRequests: 1_200 } as const;
+
+  expect(JuicefsHeartbeatMetrics.parse({ ...valid, ...tenant })).toMatchObject(tenant);
+  expect(JuicefsHeartbeatMetrics.parse({ ...valid, ...v2Extra, ...tenant, version: 2 })).toMatchObject(tenant);
+
+  // Absent stays absent. `in` and not `=== undefined`, because a zod default
+  // would satisfy the latter while quietly inventing the zero.
+  const scrapeless = JuicefsHeartbeatMetrics.parse(valid) as Record<string, unknown>;
+  expect('clientFuseOps' in scrapeless).toBe(false);
+  expect('clientMetaOps' in scrapeless).toBe(false);
+  expect('clientObjectRequests' in scrapeless).toBe(false);
+
+  // Still an allowlist: the bounds and the no-sink rule hold for these too.
+  expect(() => JuicefsHeartbeatMetrics.parse({ ...valid, clientFuseOps: -1 })).toThrow();
+  expect(() => JuicefsHeartbeatMetrics.parse({ ...valid, clientFuseOps: 1.5 })).toThrow();
+  expect(() => JuicefsHeartbeatMetrics.parse({ ...valid, clientMountPath: '/jfs/orgs/tenant-a' })).toThrow();
+});
