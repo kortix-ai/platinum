@@ -37,6 +37,8 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/commands/poll',
   'POST /internal/hosts/:hostId/commands/ack',
   'POST /internal/hosts/:hostId/commands/complete',
+  // Which stopped sandboxes may drop their local memory image (stopsnap_evict.go).
+  'POST /internal/hosts/:hostId/evictable-stop-snaps',
   // Template build log streaming.
   'POST /internal/hosts/:hostId/build-logs',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
