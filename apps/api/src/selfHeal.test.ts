@@ -31,6 +31,8 @@ import {
   MIN_UPTIME_MS,
   SUSTAIN_SAMPLES,
   type HandoverState,
+  classifyHandoverExit,
+  HANDOVER_CLIENT_TERMINATED_EXIT,
 } from './selfHeal';
 
 const GB = 1024 ** 3;
@@ -129,15 +131,26 @@ test('BOUND 2 — a second handover inside 15 minutes is refused', () => {
   expect(ask({ state: justHandedOver, now: T0 - 60_000 + MIN_INTERVAL_MS }).handover).toBe(true);
 });
 
-const spentState = (n: number, endingHoursAgo = 1): HandoverState => ({
-  // n attempts spaced an hour apart, the most recent `endingHoursAgo` back.
-  attempts: Array.from({ length: n }, (_, i) => T0 - (endingHoursAgo + (n - 1 - i)) * HOUR),
-});
+// n attempts inside the rolling window, the most recent `endingHoursAgo` back.
+//
+// Spacing SCALES with n rather than being a fixed hour. At MAX_PER_DAY = 6 an
+// hour apart fit comfortably; at 96 it would spread the attempts over four days
+// and all but the newest would age out of the 24 h window before the assertion
+// ran — the helper would quietly stop building the state its callers name.
+const spentState = (n: number, endingHoursAgo = 1): HandoverState => {
+  const newest = T0 - endingHoursAgo * HOUR;
+  // 11 h, not 23: the rolling-window test asserts the whole set is STILL in
+  // window half a day later, so the band has to fit inside 24 h counted from
+  // there too. It must also age out completely at T0 + BUDGET_WINDOW_MS.
+  const oldest = T0 - 11 * HOUR;
+  const gap = n > 1 ? (newest - oldest) / (n - 1) : 0;
+  return { attempts: Array.from({ length: n }, (_, i) => Math.round(oldest + i * gap)) };
+};
 
 test('BOUND 3 — the 24h budget stops the self-heal rather than masking a worse leak', () => {
   const r = ask({ state: spentState(MAX_PER_DAY) });
   expect(r.handover).toBe(false);
-  expect(r.reason).toContain('cap of 6');
+  expect(r.reason).toContain(`cap of ${MAX_PER_DAY}`);
   // The last one inside the budget is still allowed.
   expect(ask({ state: spentState(MAX_PER_DAY - 1) }).handover).toBe(true);
 });
@@ -254,6 +267,31 @@ test('the refusal names the constraint that actually bound, not the first one ch
   expect(ask({ state: spentState(MAX_PER_DAY), uptimeMs: 60_000 }).reason).toContain('boot-loop floor');
 });
 
+test('an exhausted budget outranks the minimum interval — the prod 2026-09-07 page', () => {
+  // The state prod was actually in. Handovers had collapsed to a ~30 minute
+  // cadence, so the budget was spent AND the last attempt was seconds old: both
+  // refusals were true at once and only one of them was worth waking someone
+  // for. memoryWatch gates cp.memory.selfheal_exhausted on the budget but takes
+  // its headline from THIS string, so naming the interval here published
+  // "last handover was 30s ago, under the 900s minimum interval" on a page whose
+  // whole subject is that the mitigation has stopped for hours.
+  const spentAndRecent: HandoverState = {
+    attempts: [...spentState(MAX_PER_DAY - 1).attempts, T0 - 30_000],
+  };
+  const r = ask({ state: spentAndRecent });
+  expect(r.handover).toBe(false);
+  expect(r.reason).toContain(`cap of ${MAX_PER_DAY}`);
+  expect(r.reason).toContain('escalated');
+  // The interval is still true; it is simply not the constraint worth naming.
+  expect(r.reason).not.toContain('minimum interval');
+  // And with a slot free, the recent attempt is once again the binding reason —
+  // the interval bound itself is untouched by the reordering.
+  const oneSlotFree: HandoverState = {
+    attempts: [...spentState(MAX_PER_DAY - 2).attempts, T0 - 30_000],
+  };
+  expect(ask({ state: oneSlotFree }).reason).toContain('minimum interval');
+});
+
 // ── The source-level guarantees ─────────────────────────────────────────────
 
 const SRC = readFileSync(join(import.meta.dir, 'selfHeal.ts'), 'utf8');
@@ -351,5 +389,116 @@ test('the constants are the ones the derivation argues for', () => {
   expect(HEALTHY_CEILING_BYTES).toBe(2 * GB);
   expect(SUSTAIN_SAMPLES).toBe(2);
   expect(MIN_INTERVAL_MS).toBe(15 * 60_000);
-  expect(MAX_PER_DAY).toBe(6);
+  expect(MAX_PER_DAY).toBe(96);
+});
+
+test('the budget is the ceiling the minimum interval already imposes, not a policy limit', () => {
+  // 2026-09-07. At 6 the cap was a POLICY limit derived from a leak that reached
+  // the line once per 10 h. The leak now reaches it every ~30 min, so the budget
+  // was spent by 09:29 and prod spent the rest of the day being OOM-killed
+  // hourly — severed in-flight requests, WebSockets reset instead of closed
+  // 1012, and the leader lease left to expire on its 30 s TTL fleet-wide, all in
+  // exchange for a diagnostic the handover alerts already carried.
+  //
+  // So the cap is now pinned to the rate the mechanism can physically reach:
+  // one handover per MIN_INTERVAL_MS. Past that the refusal means the budget
+  // arithmetic itself is wrong, which is the only thing it is still guarding.
+  expect(MAX_PER_DAY).toBe(Math.floor(24 * 3_600_000 / MIN_INTERVAL_MS));
+
+  // The bounds that actually prevent a flap are untouched, and none of them was
+  // ever this number. Proved rather than asserted: at the new cap, a CP that is
+  // permanently over the line still cannot hand over more often than the
+  // interval allows.
+  const t0 = Date.UTC(2026, 8, 7, 12, 0, 0);
+  let state: HandoverState = { attempts: [] };
+  let handovers = 0;
+  for (let minute = 0; minute <= 24 * 60; minute++) {
+    const now = t0 + minute * 60_000;
+    const d = decideHandover({
+      usedBytes: 5 * GB, limitBytes: 6 * GB, now,
+      uptimeMs: 60 * 60_000, consecutiveOver: SUSTAIN_SAMPLES, state, inProgress: false,
+    });
+    if (d.handover) { handovers++; state = recordAttempt(state, now); }
+  }
+  // 24 h at one per 15 min, inclusive of the first — never a tighter loop.
+  expect(handovers).toBe(MAX_PER_DAY + 1);
+  expect(handovers).toBeLessThanOrEqual(24 * 60 / 15 + 1);
+});
+
+// ── the sweep/handover deadlock, prod 2026-09-07 ────────────────────────────
+
+test('a running CAS sweep yields the handover AND SPENDS NO BUDGET', () => {
+  // What actually happened. A CAS sweep took the cas-sweep lease at 04:07. The
+  // CP crossed 3.0 GB — expected during a sweep, whose live set alone is
+  // 1.60 GiB — launched a handover, and cp-swap.sh REFUSED it ("this swap would
+  // kill it") because cp-handover.sh does not pass PT_ALLOW_SWEEP_INTERRUPT.
+  // launchHandover only saw systemd-run's exit code, so the refusal looked like
+  // success; the attempt was counted; and six repeats spent the whole 24h
+  // budget on handovers that never swapped a colour. leader_lease proves it:
+  // one process held 'global' from 04:07 to 13:33 without restarting once.
+  const r = ask({ sweepRunning: true });
+  expect(r.handover).toBe(false);
+  expect(r.reason).toContain('CAS sweep');
+  expect(r.reason).toContain('Not counted against the budget');
+
+  // The budget is the point. Sixty samples over the line during a sweep must
+  // leave every slot intact, because none of them could have swapped anything.
+  let state: HandoverState = { attempts: [] };
+  for (let i = 0; i < 60; i++) {
+    const d = decideHandover({
+      usedBytes: 3.5 * GB, limitBytes: LIMIT, now: T0 + i * 30_000,
+      uptimeMs: 5 * HOUR, consecutiveOver: SUSTAIN_SAMPLES, state,
+      inProgress: false, sweepRunning: true,
+    });
+    if (d.handover) { state = recordAttempt(state, T0 + i * 30_000); }
+  }
+  expect(state.attempts.length).toBe(0);
+
+  // ...and the moment the sweep ends, a real climb hands over as before. The
+  // yield must not become a way to disable the self-heal.
+  expect(ask({ sweepRunning: false }).handover).toBe(true);
+  expect(ask({}).handover).toBe(true);
+});
+
+test('launchHandover waits for the SWAP, not just for systemd-run to fork', () => {
+  // systemd-run without --wait returns 0 as soon as the transient unit starts,
+  // so cp-swap.sh exiting 1 was indistinguishable from a completed handover.
+  // Every refusal — a live sweep, a peer that failed its health gate — reported
+  // success while consuming a budget slot.
+  const src = readFileSync(join(import.meta.dir, 'selfHeal.ts'), 'utf8');
+  const i = src.indexOf('export async function launchHandover');
+  expect(i).toBeGreaterThan(0);
+  const body = src.slice(i, i + 2500);
+  expect(body).toContain("'--wait'");
+  expect(body).toContain("'--unit=platinum-cp-handover'");
+});
+
+// ── the swap that worked was paged as a launch failure, prod 2026-09-15 ──────
+
+test('the swap stopping THIS unit is success, not "systemd-run failed"', () => {
+  // 16:19:09 green launched the handover; 16:19:11 blue passed its gate and
+  // cp-swap.sh ran `systemctl stop platinum-control-plane@green`. That stop
+  // SIGTERMs every process in green's cgroup — including the `systemd-run
+  // --wait` client — so the client died 143 while green itself was still
+  // draining, the await resolved, and green paged cp.memory.handover_failed
+  // ("no peer was started, so there is no outage") four seconds before
+  // cp-handover.sh logged SWAP OK. The peer HAD started. Nothing had failed.
+  expect(classifyHandoverExit(143)).toBe('took-us-down');
+  expect(HANDOVER_CLIENT_TERMINATED_EXIT).toBe(128 + 15);
+});
+
+test('a refused or failed swap is still a failure — the abort path must keep paging', () => {
+  // cp-swap.sh exits 1 when a CAS sweep holds the lease or the peer fails its
+  // health gate; systemd-run --wait hands that code back. That is the case
+  // memoryWatch has to report, and the 2026-09-07 page existed because it was
+  // once read as success.
+  expect(classifyHandoverExit(1)).toBe('failed');
+  expect(classifyHandoverExit(2)).toBe('failed');
+  // 137 (128 + 9) is the OOM killer, never the swap; an unknown exit is not success.
+  expect(classifyHandoverExit(137)).toBe('failed');
+  expect(classifyHandoverExit(null)).toBe('failed');
+});
+
+test('exit 0 from the wrapper is success', () => {
+  expect(classifyHandoverExit(0)).toBe('completed');
 });
