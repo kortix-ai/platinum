@@ -494,24 +494,6 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['stuckProvisioning', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE deleted_at IS NULL AND state = 'provisioning'
           AND created_at < now() - make_interval(mins => ${cfg.stuckProvisioningMin})`],
-    // A stop the host never finished. 2026-09-15: four sandboxes sat in
-    // 'stopping' for 30+ minutes on node-4 — the host-agent's stop was queued
-    // behind the previous stop's S3 push, the CP's command timed out
-    // ("host-agent crash?"), and the only page was the tenant's. The state
-    // has no entry timestamp (stopped_at belongs to the PREVIOUS stop and a
-    // fresh stop leaves it NULL), so the age is the FIRST sandbox.stop
-    // command issued after the sandbox last came up — not the newest, which
-    // the reconciler re-enqueues every five minutes and would reset the clock.
-    ['stuckStopping', sql`SELECT count(*)::int AS n FROM sandboxes s
-        WHERE s.deleted_at IS NULL AND s.state = 'stopping'
-          AND (SELECT min(c.created_at) FROM host_commands c
-                WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop'
-                  AND c.created_at > COALESCE((SELECT max(c2.created_at) FROM host_commands c2
-                        WHERE c2.sandbox_id = s.id
-                          AND c2.op IN ('sandbox.create','sandbox.start','sandbox.resume','sandbox.unarchive',
-                                        'sandbox.restore','sandbox.restore_from_backup','sandbox.fetch_snap')),
-                        '-infinity'::timestamptz))
-              < now() - make_interval(mins => ${cfg.stuckStoppingMin})`],
     ['silentHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND last_heartbeat < now() - make_interval(mins => ${cfg.hostSilentMin})`],
     // How many ready hosts exist at all. Needed to tell "one host died" from
@@ -1289,6 +1271,24 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                      WHERE key = 'flags.usage_export_capture_enabled'), 'false') AS capture,
           COALESCE((SELECT btrim(value #>> '{}', '"')::numeric FROM app_config
                      WHERE key = 'limits.usage_export_retention_days'), 0) AS days) c`],
+    // A stop the host never finished. 2026-09-15: four sandboxes sat in
+    // 'stopping' for 30+ minutes on node-4 — the host-agent's stop was queued
+    // behind the previous stop's S3 push, the CP's command timed out
+    // ("host-agent crash?"), and the only page was the tenant's. The state
+    // has no entry timestamp (stopped_at belongs to the PREVIOUS stop and a
+    // fresh stop leaves it NULL), so the age is the FIRST sandbox.stop
+    // command issued after the sandbox last came up — not the newest, which
+    // the reconciler re-enqueues every five minutes and would reset the clock.
+    ['stuckStopping', sql`SELECT count(*)::int AS n FROM sandboxes s
+        WHERE s.deleted_at IS NULL AND s.state = 'stopping'
+          AND (SELECT min(c.created_at) FROM host_commands c
+                WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop'
+                  AND c.created_at > COALESCE((SELECT max(c2.created_at) FROM host_commands c2
+                        WHERE c2.sandbox_id = s.id
+                          AND c2.op IN ('sandbox.create','sandbox.start','sandbox.resume','sandbox.unarchive',
+                                        'sandbox.restore','sandbox.restore_from_backup','sandbox.fetch_snap')),
+                        '-infinity'::timestamptz))
+              < now() - make_interval(mins => ${cfg.stuckStoppingMin})`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
