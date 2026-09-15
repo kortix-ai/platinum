@@ -31,7 +31,7 @@ const {
   reconcileJuicefsVolumeOperations, reconcileScheduledJuicefsUsage,
   replayUncertainJuicefsOperations, __resetJuicefsUsageBatchSpacing, __resetJuicefsUsageBackoff,
 } = await import('./reconciler');
-const { JUICEFS_USAGE_BATCH_WIRE_VERSION, JUICEFS_VOLUME_WIRE_VERSION, readyJuicefsConfigFingerprint, hostSupportsJuicefsUsageBatch } = await import('./juicefsHostCapability');
+const { JUICEFS_USAGE_BATCH_WIRE_VERSION, JUICEFS_VOLUME_WIRE_VERSION } = await import('./juicefsHostCapability');
 const { loadConfig } = await import('./config');
 const { DB_READY, dbTest, intPg } = await import('./test/integration');
 const { cleanupOrg, makeHost, makeOrg } = await import('./test/factories');
@@ -83,22 +83,26 @@ afterAll(async () => {
  * are keyed by host, so a case that reused a host would inherit the previous
  * case's answer to "may this host be dispatched to right now". */
 async function reset(batchCapable = true) {
-  if (hostId) {
-    await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
-    await pg`DELETE FROM hosts WHERE id = ${hostId}`;
-  }
-  hostId = await makeHost(pg, { state: 'ready' });
-  // Evidence rows reference the operation that produced them, so they go first
-  // or the operation delete trips their foreign keys -- outbox before samples,
-  // samples before operations.
+  // TEAR DOWN CHILDREN BEFORE PARENTS, or the deletes trip a foreign key and
+  // the whole case fails before it has asserted anything -- which is exactly
+  // how this file looked while the host was being dropped first.
+  //
+  // Evidence rows reference the operation that produced them (outbox -> samples
+  // -> operations), operations and volumes reference the org, and commands and
+  // operations both reference the host. So the host goes LAST.
   await pg`DELETE FROM juicefs_usage_evidence_outbox WHERE sample_id IN (
     SELECT id FROM juicefs_usage_evidence_samples
      WHERE source_operation_id IN (SELECT id FROM juicefs_volume_operations WHERE org_id = ${orgId}))`;
   await pg`DELETE FROM juicefs_usage_evidence_samples
     WHERE source_operation_id IN (SELECT id FROM juicefs_volume_operations WHERE org_id = ${orgId})`;
-  await pg`DELETE FROM juicefs_volume_operations WHERE org_id = ${orgId}`;
+  // Watermarks point at the operation that last advanced them, so they come out
+  // BEFORE operations, not after.
   await pg`DELETE FROM juicefs_usage_evidence_watermarks WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = ${orgId})`;
+  await pg`DELETE FROM juicefs_volume_operations WHERE org_id = ${orgId}`;
   await pg`DELETE FROM volumes WHERE org_id = ${orgId}`;
+  // The host is reused, and its two pieces of per-host state are cleared
+  // explicitly instead: its commands (the one-in-flight fence) and the
+  // in-process dispatch spacing at the end of this function.
   await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
   await pg`UPDATE hosts SET last_heartbeat = now(), state = 'ready',
     juicefs_volume_v = ${JUICEFS_VOLUME_WIRE_VERSION}, juicefs_config_fingerprint = ${FINGERPRINT},
@@ -135,7 +139,7 @@ async function completeBatch(commandId: string, entries: Array<Record<string, un
   const [cmd] = await pg`SELECT payload FROM host_commands WHERE id = ${commandId}`;
   await pg`UPDATE host_commands SET status = ${status}, finished_at = now(),
     result = ${pg.json({ batchId: (cmd.payload as any).batchId, version: JUICEFS_USAGE_BATCH_WIRE_VERSION,
-                         organizationId: orgId, entries })}
+                         organizationId: orgId, entries } as any)}
     WHERE id = ${commandId}`;
   await reconcileJuicefsVolumeOperations();
 }
@@ -212,19 +216,7 @@ dbTest('every sampled entry lands on its own volume, with its own evidence', asy
 dbTest('one failed entry costs only its own volume', async () => {
   await reset();
   await seedDueVolumes(3);
-  const dispatchedCount = await reconcileScheduledJuicefsUsage();
-  const [hostRow] = await pg`SELECT juicefs_usage_batch_v AS bv, juicefs_volume_v AS vv, state,
-    (last_heartbeat > now() - interval '60 seconds') AS fresh FROM hosts WHERE id = ${hostId}`;
-  const [dueRow] = await pg`SELECT count(*)::int AS c FROM volumes WHERE org_id = ${orgId}
-    AND state = 'available' AND usage_reconciled_at IS NULL AND juicefs_usage_operation_id IS NULL`;
-  const [cmdRow] = await pg`SELECT count(*)::int AS c FROM host_commands WHERE host_id = ${hostId}`;
-  const fp = await readyJuicefsConfigFingerprint();
-  const [rawHost] = await pg`SELECT * FROM hosts WHERE id = ${hostId}`;
-  console.error('PROBE', JSON.stringify({ dispatchedCount, due: dueRow.c, cmds: cmdRow.c, fp,
-    capable: hostSupportsJuicefsUsageBatch({ juicefsVolumeV: rawHost.juicefs_volume_v,
-      juicefsConfigFingerprint: rawHost.juicefs_config_fingerprint,
-      juicefsUsageBatchV: rawHost.juicefs_usage_batch_v }, fp),
-    envDisabled: process.env.PT_JUICEFS_USAGE_BATCH_DISABLED ?? null }));
+  await reconcileScheduledJuicefsUsage();
   const cmd = await batchCommand();
   const ops = await opsFor(cmd.id);
 
@@ -337,4 +329,35 @@ dbTest('a volume whose fence moved under the batch is refused, not applied', asy
   expect((await vol(ops[0].volume_id)).usage_reconciled_at).toBeNull();
   // Its sibling is untouched by that refusal.
   expect((await pg`SELECT state FROM juicefs_volume_operations WHERE id = ${ops[1].id}`)[0].state).toBe('succeeded');
+});
+
+
+// STARVATION, FOUND BY THIS FILE. The head of the sampling queue is chosen
+// across the whole fleet, and a volume whose org may not be sampled used to
+// take it: the cycle dispatched nothing, then did the same again next cycle,
+// for as long as that volume sat there. One ineligible tenant could hold up
+// every eligible tenant behind it indefinitely, on both paths.
+dbTest('an org that may not be sampled does not block the orgs behind it', async () => {
+  await reset();
+  // Another org's volume, older than everything of ours, so NULLS FIRST puts it
+  // at the very head of the global queue. It has no evidence grant.
+  const strangerOrg = await makeOrg(pg);
+  const strangerVol = unique('vol_stranger');
+  await pg`INSERT INTO volumes (id, org_id, size_gb, state, name, type, driver, generation,
+    inode_quota, storage_config_fingerprint, usage_reconciled_at)
+    VALUES (${strangerVol}, ${strangerOrg}, 1, 'available', ${strangerVol}, 'shared', 'juicefs', 1,
+            10000, ${FINGERPRINT}, NULL)`;
+  const ours = await seedDueVolumes(2);
+
+  try {
+    expect(await reconcileScheduledJuicefsUsage(), 'the ineligible head starved the queue').toBeGreaterThan(0);
+    const cmd = await batchCommand();
+    expect(cmd).toBeDefined();
+    // And it sampled OUR volumes, never the org it may not sample.
+    const entryVolumes = (cmd.payload as any).entries.map((e: any) => e.volumeId).sort();
+    expect(entryVolumes).toEqual([...ours].sort());
+  } finally {
+    await pg`DELETE FROM volumes WHERE org_id = ${strangerOrg}`;
+    await cleanupOrg(pg, strangerOrg);
+  }
 });

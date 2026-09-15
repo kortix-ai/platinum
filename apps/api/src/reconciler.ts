@@ -3502,6 +3502,10 @@ const JUICEFS_USAGE_CYCLES_PER_MINUTE = 6;
 // planned interval is a budget, and a host slower than the budget simply
 // stretches it instead of queueing batches behind itself.
 export const JUICEFS_USAGE_BATCH_MAX_ENTRIES = 32;
+/** How far down the global queue to look for an org that may be sampled. Bounded
+ * so an ineligible tenant cannot cost an unbounded scan, and larger than one
+ * batch so a single such tenant cannot hide every eligible volume behind it. */
+export const JUICEFS_USAGE_BATCH_HEAD_SCAN = 200;
 export const JUICEFS_USAGE_BATCH_DISPATCHES_PER_MINUTE = 2;
 
 export function juicefsUsageBatchSamplingPlan(volumeCount: number): { intervalMinutes: number; maxEntries: number } {
@@ -3597,11 +3601,18 @@ async function dispatchJuicefsUsagePerVolume(
     // never-sampled volume sorts first. It is the one candidate whose usage is
     // completely unknown, so it is the one that must not wait.
   )).orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`)
-    .limit(Math.min(Math.max(limit, 0), plan.perCycleLimit));
+    // Read past the per-cycle limit, then take eligible volumes up to it. With
+    // perCycleLimit of 1, a single volume whose org cannot be sampled sat at the
+    // head of the queue and the cycle dispatched nothing -- every cycle, for as
+    // long as that volume stayed there, starving every eligible tenant behind it.
+    .limit(Math.max(Math.min(Math.max(limit, 0), plan.perCycleLimit), JUICEFS_USAGE_BATCH_HEAD_SCAN));
+  const eligible = candidates
+    .filter((candidate) => juicefsBillingEvidenceEnabled(candidate.orgId)
+      && candidate.storageConfigFingerprint === fingerprint && candidate.inodeQuota)
+    .slice(0, Math.min(Math.max(limit, 0), plan.perCycleLimit));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
   let scheduled = 0;
-  for (const candidate of candidates) {
-    if (!juicefsBillingEvidenceEnabled(candidate.orgId) || candidate.storageConfigFingerprint !== fingerprint || !candidate.inodeQuota) continue;
+  for (const candidate of eligible) {
     if (juicefsUsageSampleDeferred(candidate.id)) continue;
     const hostId = await db.transaction(async (tx) => {
       await lockJuicefsVolumeOrgInTransaction(tx, candidate.orgId);
@@ -3670,12 +3681,19 @@ async function dispatchJuicefsUsageBatch(
     isNull(volumes.juicefsUsageOperationId),
     or(isNull(volumes.usageReconciledAt), lt(volumes.usageReconciledAt, staleBefore)),
   );
-  // The head candidate picks the ORG, and it is chosen by the same ordering the
-  // per-volume path uses -- NULLS FIRST, so a never-sampled volume is still the
-  // first thing sampled anywhere in the fleet rather than queued behind every
-  // volume that already has a reading.
-  const [head] = await db.select().from(volumes).where(stale())
-    .orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`).limit(1);
+  // The head candidate picks the ORG, by the same ordering the per-volume path
+  // uses -- NULLS FIRST, so a never-sampled volume is still the first thing
+  // sampled anywhere in the fleet rather than queued behind every volume that
+  // already has a reading.
+  //
+  // Read SEVERAL heads, not one, and take the first whose org may actually be
+  // sampled. A single head belonging to an org without the evidence grant made
+  // the whole cycle dispatch nothing and then do it again next cycle: one
+  // ineligible tenant at the head of the queue starved every eligible tenant
+  // behind it, indefinitely.
+  const heads = await db.select().from(volumes).where(stale())
+    .orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`).limit(JUICEFS_USAGE_BATCH_HEAD_SCAN);
+  const head = heads.find((candidate) => juicefsBillingEvidenceEnabled(candidate.orgId));
   if (!head) return 0;
   const bucket = Math.floor(Date.now() / (15 * 60_000));
 
