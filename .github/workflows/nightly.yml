@@ -51,11 +51,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: ./.github/actions/setup-go-cache
         with:
-          go-version-file: hosts/host-agent/go.mod
-          cache: true
-          cache-dependency-path: hosts/host-agent/go.sum
+          module: hosts/host-agent
+          flavor: race
       - name: PT_RACE_TEST share TOCTOU + containment stress (-race)
         working-directory: hosts/host-agent
         run: |

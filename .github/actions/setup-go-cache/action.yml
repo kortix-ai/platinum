@@ -1,0 +1,39 @@
+name: Set up Go with refreshable build caches
+description: Keep module downloads and source-dependent compilation separate.
+inputs:
+  module:
+    description: Repository-relative Go module directory
+    required: true
+  flavor:
+    description: Separate race, quality and wire compilation cache writers
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      id: go
+      with:
+        go-version-file: ${{ inputs.module }}/go.mod
+        cache: false
+    - name: Resolve cache directories
+      id: paths
+      shell: bash
+      run: |
+        echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+        echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+        echo "image=${ImageOS:-$RUNNER_OS}" >> "$GITHUB_OUTPUT"
+    - name: Cache module downloads
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.paths.outputs.modules }}
+        key: go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.module }}-${{ hashFiles(format('{0}/go.*', inputs.module)) }}
+    - name: Cache compiled packages
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.paths.outputs.build }}
+        # GitHub caches are immutable. A go.sum-only key restores an old build
+        # indefinitely and discards every newer compilation on an exact hit.
+        # Restore a compatible seed, then save new source under a new key.
+        key: go-build-v2-${{ steps.paths.outputs.image }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.module }}-${{ inputs.flavor }}-${{ hashFiles(format('{0}/**', inputs.module)) }}
+        restore-keys: |
+          go-build-v2-${{ steps.paths.outputs.image }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.module }}-${{ inputs.flavor }}-

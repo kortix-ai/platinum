@@ -204,7 +204,9 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
   return null;
 }
 
-export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Promise<{ ok: true; targetHostId: string; finalState: string }> {
+// The waiter is injectable for deterministic failure/replay tests. Callers use
+// the real database poller and the same production deadlines by default.
+export async function migrateSandbox(sandboxId: string, opts: MigrateOpts, waitForState: typeof waitState = waitState): Promise<{ ok: true; targetHostId: string; finalState: string }> {
   const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
@@ -393,7 +395,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       payload: { sandboxId },
     });
     await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, sandboxId));
-    if (!await waitState(sandboxId, 'stopped', 30000)) throw new Error('stop on source did not complete');
+    if (!await waitForState(sandboxId, 'stopped', 30000)) throw new Error('stop on source did not complete');
   } else {
     // Stopped → cross-host transfer/fetch. The target host writes
     // partial files to its jail during the transfer; if state stays
@@ -622,7 +624,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       // exist for.
       payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
     });
-    if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
+    if (!await waitForState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
     await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId));
   }
@@ -652,7 +654,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
         // is gone from memory and only these two fields bring it back.
         await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
           payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
-        recovered = await waitState(sandboxId, 'running', 30000);
+        recovered = await waitForState(sandboxId, 'running', 30000);
       } catch { recovered = false; }
     }
     if (!recovered) {

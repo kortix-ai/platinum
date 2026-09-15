@@ -71,6 +71,7 @@ jobs:
           echo "test-guards: clean"
       - name: host deployment guards
         run: |
+          python3 -m unittest discover -s scripts -p 'test_ci_*.py'
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
           # DISCOVERED, NOT LISTED. This was a hardcoded list of five files, and a
           # hardcoded list is a silent opt-out: add infra/test/foo.test.sh and it
@@ -140,30 +141,32 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.3.14 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
-      - name: apps/api unit tests (no DB)
-        working-directory: apps/api
-        # One bun process PER FILE: bun's mock.module is process-global and
-        # leaks across test files in a single run (a partial mock of ./config
-        # or ./db/client in one file breaks real imports in the next). The
-        # files are written hermetic; give each the isolation it assumes.
-        # pipefail keeps xargs' exit code failing the step through tee.
+      - uses: ./.github/actions/setup-go-cache
+        with:
+          module: hosts/host-agent
+          flavor: wire
+      - name: apps/api unit tests (isolated processes, two workers)
         run: |
           set -o pipefail
-          bun install
-          # Guard: a glob/rename slip that matches ZERO files must red this
-          # BLOCKING lane, not pass vacuously (xargs -r would exit 0 on empty).
-          n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
-          [ "$n" -gt 0 ] || { echo "::error::api-unit matched no test files — a glob or rename slipped"; exit 1; }
-          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
+          (cd apps/api && bun install --frozen-lockfile)
+          python3 scripts/ci-api-tests.py unit --workers 2 --output "$RUNNER_TEMP/api-unit" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
       - name: upload test log
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: api-unit-logs
-          path: ${{ runner.temp }}/api-unit.log
+          path: |
+            ${{ runner.temp }}/api-unit.log
+            ${{ runner.temp }}/api-unit/manifest.json
+            ${{ runner.temp }}/api-unit/results.json
           retention-days: 14
 
-  api-int:
+  api-int-shards:
+    name: api-int shard ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
@@ -218,17 +221,12 @@ jobs:
           docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret quay.io/minio/minio server /data >/dev/null
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null && break; sleep 1; done
           docker run --rm --network host --entrypoint sh quay.io/minio/mc -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
-      - name: apps/api integration tests (*.int.test.ts)
-        working-directory: apps/api
+      - name: apps/api integration tests (one process per file)
         run: |
           set -o pipefail
-          # Same roots as api-unit (src scripts) so an int test placed under
-          # scripts/ can't fall through the gap between the two lanes. Guard an
-          # empty match so this BLOCKING lane can't pass vacuously.
-          n=$(find src scripts -name '*.int.test.ts' | wc -l)
-          [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
-          find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
+          python3 scripts/ci-api-tests.py integration --shard ${{ matrix.shard }} --shards 3 --output "$RUNNER_TEMP/api-int" 2>&1 | tee "$RUNNER_TEMP/api-int.log"
       - name: absence-evidence suites (one empty database each)
+        if: matrix.shard == 1
         working-directory: apps/api
         # Both suites assert over recovery evidence that is immutable by design
         # and never cleared by a test. The collector refuses to start unless its
@@ -248,12 +246,26 @@ jobs:
           DATABASE_URL="postgres://platinum:platinum@localhost:5432/$PT_ABSENCE_COLLECTOR_DB" \
             PT_ABSENCE_COLLECTOR_DB_TEST=1 bun test src/juicefsRecoveryAbsenceCollector.int.test.ts
       - name: upload test log
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: api-int-logs
-          path: ${{ runner.temp }}/api-int.log
+          name: api-int-logs-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/api-int.log
+            ${{ runner.temp }}/api-int/manifest.json
+            ${{ runner.temp }}/api-int/results.json
           retention-days: 14
+
+  # Preserve the required check name. A skipped/cancelled shard is not success.
+  api-int:
+    needs: api-int-shards
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every integration shard passed
+        env:
+          RESULT: ${{ needs.api-int-shards.result }}
+        run: test "$RESULT" = success
 
   edge:
     runs-on: ubuntu-latest
@@ -373,11 +385,10 @@ jobs:
         module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: ./.github/actions/setup-go-cache
         with:
-          go-version-file: ${{ matrix.module }}/go.mod
-          cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
-          cache-dependency-path: ${{ matrix.module }}/go.sum
+          module: ${{ matrix.module }}
+          flavor: race
       - name: build + test (${{ matrix.module }})
         working-directory: ${{ matrix.module }}
         # MODULE_SLUG: artifact names can't contain '/'.
