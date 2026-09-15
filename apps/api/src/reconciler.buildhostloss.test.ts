@@ -178,6 +178,15 @@ test('records operator-visible host_events for both outcomes', () => {
 
 test('a late duplicate completion from the old host is a safe no-op (finished_at guard already exists in hosts.ts)', () => {
   const HOSTS_SRC = readFileSync(join(import.meta.dir, 'api/hosts.ts'), 'utf8');
-  expect(HOSTS_SRC.includes('if (origCmd?.finishedAt)'),
+  expect(HOSTS_SRC.includes('if (origCmd?.finishedAt && !lateStop)'),
     '/commands/complete must already short-circuit on a finished command — the claim step above relies on this').toBe(true);
+  // The one admitted exception (2026-09-15) is a sandbox.stop whose completion
+  // says the VM is paused — never a build, never anything from a host that no
+  // longer places the sandbox. A build completion from the old host stays a
+  // no-op.
+  const i = HOSTS_SRC.indexOf('const lateStop =');
+  expect(i).toBeGreaterThan(0);
+  const decl = HOSTS_SRC.slice(i, i + 400);
+  expect(decl).toContain("origCmd.op === 'sandbox.stop'");
+  expect(decl).toContain("body.sandboxStateUpdate?.state === 'stopped'");
 });
