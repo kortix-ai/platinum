@@ -32,6 +32,7 @@ import {
   volumes,
 } from './db/schema';
 import { localVolumeLimits, localVolumesEnabled, type LocalVolumeLimits } from './config';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 
 /** Host telemetry older than this is not evidence of anything. Fail closed. */
 export const HOST_DISK_TELEMETRY_MAX_AGE_S = 120;
@@ -122,7 +123,17 @@ async function enforceRate(
       ];
   for (const window of windows) {
     if (window.maximum <= 0) {
-      throw new LocalVolumeLimitError(window.code, `${input.action.replace('_', ' ')} is disabled for this organization`, 429);
+      // Say what is true. This is a RATE limit whose window budget is zero —
+      // the `free` tier ships 0/minute — and it answered "is disabled for this
+      // organization", which names a different thing entirely: the feature
+      // gate (localVolumeAllowCreate / the product grant). A caller reading
+      // "disabled" stops retrying and asks for the feature to be turned on,
+      // when the feature is on and the budget is what needs raising.
+      throw new LocalVolumeLimitError(
+        window.code,
+        `${input.action.replace('_', ' ')} rate limit for this organization is 0 per ${window.interval} — ask the operator to raise it`,
+        429,
+      );
     }
     const orgRows = await tx.execute(sql`
       SELECT count(*)::int AS count FROM local_volume_rate_events
@@ -199,8 +210,9 @@ export async function assertHostCapacityInTransaction(
            data_disk_free_gb, data_disk_total_gb, local_volume_allocated_gb,
            EXTRACT(EPOCH FROM (NOW() - data_disk_reported_at))::int AS telemetry_age_s,
            EXTRACT(EPOCH FROM (NOW() - last_heartbeat))::int AS heartbeat_age_s
-      FROM ${hosts}
+     FROM ${hosts}
      WHERE id = ${input.hostId}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
      FOR UPDATE
   `) as Array<{
     id: string; state: string;
@@ -282,8 +294,9 @@ export async function selectLocalVolumeHostInTransaction(
   }
   const candidates = await tx.execute(sql`
     SELECT id
-      FROM ${hosts}
+     FROM ${hosts}
      WHERE state = 'ready'
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        AND EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) < 30
        AND data_disk_free_gb IS NOT NULL
        AND data_disk_total_gb > 0

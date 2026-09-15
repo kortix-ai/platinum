@@ -613,6 +613,15 @@ if (missing.length) throw new Error(`incomplete Development JuiceFS config; miss
 if (String(env.PT_JUICEFS_ENVIRONMENT) !== 'development') throw new Error('PT_JUICEFS_ENVIRONMENT must be development');
 if (String(env.PT_JUICEFS_BOOTSTRAP_OWNER ?? '0') !== '0') throw new Error('PT_JUICEFS_BOOTSTRAP_OWNER must be 0 in the shared carrier');
 if (!['', '0', '1'].includes(String(env.PT_JUICEFS_GIT_WORKSPACES_ENABLED ?? ''))) throw new Error('PT_JUICEFS_GIT_WORKSPACES_ENABLED must be 0 or 1');
+// JuiceFS Trash retention is optional in the profile: omitting it takes the
+// declared default (1 day) that juicefs-bootstrap.sh and the host agent share.
+// It is validated here so a typo cannot reach a host and silently widen the
+// window in which deleted tenant bytes sit outside every volume's quota.
+if (!/^(|0|[1-9]|[12][0-9]|30)$/.test(String(env.PT_JUICEFS_TRASH_DAYS ?? ''))) throw new Error('PT_JUICEFS_TRASH_DAYS must be an integer between 0 and 30');
+// The apply gate is never rendered into the shared carrier: re-configuring a
+// live filesystem's retention is a deliberate, operator-run action on the
+// bootstrap owner, not fleet configuration.
+if (String(env.PT_JUICEFS_TRASH_DAYS_APPLY ?? '')) throw new Error('PT_JUICEFS_TRASH_DAYS_APPLY must not be set in the shared carrier');
 if (String(env.PT_JUICEFS_S3_PREFIX).trim().replace(/^\/+|\/+$/g, '') !== String(env.PT_JUICEFS_FILESYSTEM_NAME).trim()) {
   throw new Error('PT_JUICEFS_S3_PREFIX must equal PT_JUICEFS_FILESYSTEM_NAME for JuiceFS CE physical object isolation');
 }
@@ -642,7 +651,7 @@ if (configuredVolume === volumeKeys.length && String(env.PT_JUICEFS_S3_BUCKET) =
 if (configuredVolume === volumeKeys.length && sameStore(env.PT_VOLUME_S3_ENDPOINT, env.PT_VOLUME_S3_BUCKET) && namespacesOverlap(jfsPrefix, trimPrefix(env.PT_VOLUME_S3_PREFIX))) {
   throw new Error('JuiceFS physical filesystem-name prefix overlaps the object-FUSE Shared Volume namespace');
 }
-for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID']) {
+for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID', 'PT_JUICEFS_TRASH_DAYS']) {
   const value = String(env[key] ?? '');
   if (value && /[\r\n\0]/.test(value)) throw new Error(`${key} contains an unsafe control character`);
 }
@@ -650,6 +659,7 @@ const lines = keys.map((key) => `${key}=${env[key]}`);
 lines.splice(2, 0, 'PT_JUICEFS_BOOTSTRAP_OWNER=0');
 if (String(env.PT_JUICEFS_FILESYSTEM_UUID ?? '')) lines.push(`PT_JUICEFS_FILESYSTEM_UUID=${env.PT_JUICEFS_FILESYSTEM_UUID}`);
 if (String(env.PT_JUICEFS_GIT_WORKSPACES_ENABLED ?? '')) lines.push(`PT_JUICEFS_GIT_WORKSPACES_ENABLED=${env.PT_JUICEFS_GIT_WORKSPACES_ENABLED}`);
+if (String(env.PT_JUICEFS_TRASH_DAYS ?? '')) lines.push(`PT_JUICEFS_TRASH_DAYS=${env.PT_JUICEFS_TRASH_DAYS}`);
 fs.writeFileSync(output, `${lines.join('\n')}\n`, { mode: 0o600 });
 fs.chmodSync(output, 0o600);
 NODE

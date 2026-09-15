@@ -256,6 +256,23 @@ gh api repos/kortix-ai/platinum/environments/Staging/variables \
   --jq '.variables[].name'
 ```
 
+### Host-agent process-test isolation
+
+Run host-agent process tests on a Linux machine or VM where
+`platinum-host-agent` is not active. The agent's orphan reaper deliberately
+examines host-visible runtime processes; a container on the same live host does
+not provide sufficient isolation because its processes remain visible from the
+ancestor PID namespace. Do not stop a live agent just to run tests—use a
+separate VM or test machine instead.
+
+For race coverage, run the module as an unprivileged user with a real C
+compiler available for cgo:
+
+```bash
+cd hosts/host-agent
+CGO_ENABLED=1 GOMAXPROCS=2 go test -race -p 2 -count=1 ./...
+```
+
 ## Failure and rollback
 
 If a deploy fails, do not advance the next lane. Read the exact downstream

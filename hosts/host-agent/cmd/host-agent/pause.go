@@ -497,6 +497,51 @@ func ramMbFromStopMeta(jailDir string) int {
 	return prev.RamMb
 }
 
+// markStopSnapDiskOnly rewrites a sandbox's stop-meta so its NEXT start cold-
+// boots the kept rootfs instead of restoring the memory image.
+//
+// It is called on exactly one path: a start that restored an image whose guest
+// turned out to hold a dead virtio-fs binding that could not be repaired. That
+// image is not going to become resumable -- the binding is in guest RAM and
+// only a fresh kernel clears it -- so leaving the pointer in place would make
+// the tenant's retry fail identically, for ever. Discarding it makes the retry
+// work. The disk is untouched: the memory is what is thrown away, and the
+// caller says so in a host event and in the sandbox's error message.
+func markStopSnapDiskOnly(sandboxID string) error {
+	path := filepath.Join(dataRoot, "vms", sandboxID, "stop-snap", "stop-meta.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var meta stopSnapMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return err
+	}
+	if meta.DiskOnly {
+		return nil
+	}
+	meta.DiskOnly = true
+	out, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, 0644)
+}
+
+// reportJuiceFSMemoryImageDiscarded makes a JuiceFS-caused disk-only degrade
+// visible somewhere other than this host's journal.
+//
+// Both causes it carries destroy tenant process state on purpose, and until now
+// both were silent: stopDiskOnly logs its reason and nothing else, so the whole
+// event reached the database as a clean `stopped` row. The tenant met it as a
+// start where every process in the guest was gone, with the explanation sitting
+// in one host's journal.
+func reportJuiceFSMemoryImageDiscarded(sandboxID, cause string) {
+	if err := postJuiceFSTransportEvent(sandboxID, cause, ""); err != nil {
+		log.Printf("[juicefs] sandbox %s: could not report the discarded memory image (%s): %v", sandboxID, cause, err)
+	}
+}
+
 // prefaultUnpatchedOnce keeps the unpatched-CH report to one per process. That
 // condition is a property of the installed binary rather than of any sandbox: it
 // is true for every stop until someone replaces cloud-hypervisor, and an alert
@@ -932,13 +977,90 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// yields a stale socket/EIO even if a new daemon happens to bind the path.
 	// Quiesce guest writes, wait for rclone's VFS upload queue, and remove the
 	// hotplug device before CH pauses. Metadata survives for clean post-resume
-	// attach; any pause/snapshot failure below reattaches before returning.
+	// attach; any pause/snapshot failure below reattaches BOTH families before returning.
 	sharedVolumeSnapshotMu.Lock()
 	snapshotVolumeFenceHeld := true
+	// JuiceFS attachments first: they are a separate registry and, unlike the
+	// object-FUSE mounts below, were never taken out of the guest before the
+	// snapshot. See quiesceJuiceFSVolumesForPause for what that cost.
+	juicefsTouched, err := quiesceJuiceFSVolumesForPause(sandboxID, v)
+	if err != nil {
+		sharedVolumeSnapshotMu.Unlock()
+		// A GUEST THAT NEVER ANSWERED IS NOT A REFUSAL, AND MUST NOT BRICK THE STOP.
+		//
+		// sandbox.stop is max_attempts=1 (hostCommandPolicy.ts). Returning an
+		// error here is therefore permanent: the row reverts to `running` with
+		// the redacted message the tenant never sees, and every later stop takes
+		// the identical path. Reproduced on allen-metal 2026-09-13 11:26:53 —
+		// cmd_01M2D8AAP1DH9YQ5ZZMWA9HNCQ, "the guest produced no mount verdict",
+		// sandbox unstoppable from then on.
+		//
+		// What is actually wrong in that state is the guest's virtio-fs stack,
+		// not the volume: after a --restore Cloud Hypervisor brings the old fs
+		// device's IDENTIFIER back without its PCI device, the replacement is
+		// add-fs'd with pci_device_id null, the guest never enumerates it, and
+		// the guest's mount stays bound to the dead device. Every I/O to the
+		// mount path then blocks in the kernel for ever — which is exactly why
+		// no exec can ever produce a verdict, and why asking again cannot help
+		// once the retry budget in quiesceJuiceFSVolumesForPause is spent.
+		//
+		// So take the answer the D-state wedge gate above already gives a guest
+		// whose I/O stack is stuck: stop DISK-ONLY. The memory image is poisoned
+		// — it would restore the same wedged mount — and discarding it makes the
+		// next /start cold-boot from the intact overlay, where the attachment is
+		// replayed onto a freshly enumerated device. Nothing is lost that a
+		// successful flush would have saved: the transport those bytes would
+		// have travelled is precisely the one that is gone.
+		//
+		// A DETERMINATE refusal (exit 82-86: umount(8) said no, the barrier
+		// could not be mounted, the mount table was unreadable) still fails the
+		// pause. That is the fence against snapshotting a live RW transport, and
+		// it is untouched.
+		if errors.Is(err, errJuiceFSGuestUnmountIndeterminate) {
+			log.Printf("[juicefs] pause quiesce got no mount verdict from %s: %v; stopping disk-only so the next start cold-boots a clean transport", sandboxID, err)
+			reportJuiceFSMemoryImageDiscarded(sandboxID, "juicefs-guest-no-verdict")
+			return stopDiskOnly(sandboxID, v,
+				"guest gave no JuiceFS mount verdict (virtio-fs transport wedged); memory snap would restore the same dead mount — cold-boot on next start", token)
+		}
+		// THE DEVICE COULD NOT BE PROVEN OUT OF THE GUEST, SO THERE IS NO IMAGE
+		// TO TAKE. Every memory restore of an image that still advertises a
+		// ptsv-* device wedges: the guest comes back bound to a device Cloud
+		// Hypervisor did not re-create, the replacement lands on that same PCI
+		// slot, the guest never re-probes it, and every I/O on the mount hangs.
+		// Measured 8/8 on a gated harness. A cold boot costs the tenant process
+		// state and says so; a poisoned image costs them a mount that never
+		// answers and says nothing.
+		if errors.Is(err, errJuiceFSDeviceUnplugUnproven) {
+			log.Printf("[juicefs] pause could not prove the virtio-fs device gone for %s: %v; stopping disk-only so no memory image carries it", sandboxID, err)
+			reportJuiceFSMemoryImageDiscarded(sandboxID, "juicefs-device-unplug-unproven")
+			// No rollback: the VM is coming down. Republishing an attachment
+			// into a guest that is about to be torn down would spend a guest
+			// exec and an add-fs out of the stop's own budget to build a
+			// transport nothing will use, and teardown cleans up whatever this
+			// quiesce already took away.
+			return stopDiskOnly(sandboxID, v,
+				"the JuiceFS virtio-fs device could not be proven removed before the snapshot; a memory image carrying it restores a dead binding — cold-boot on next start", token)
+		}
+		if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "JuiceFS pause quiesce failed"); rollbackErr != nil {
+			return fmt.Errorf("JuiceFS pause quiesce failed: %w; %v", err, rollbackErr)
+		}
+		return err
+	}
 	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
 		sharedVolumeSnapshotMu.Unlock()
+		// The JuiceFS attachments above are already unmounted and unplugged;
+		// this guest is about to keep running, so they have to come back too.
+		// Reported, not merely logged: a guest still holding placeholders over
+		// its volumes is the tenant's problem, not just the journal's.
+		juicefsRollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "shared-volume pause quiesce failed")
+		if juicefsRollbackErr != nil {
+			log.Printf("[juicefs] pause rollback after a shared-volume quiesce failure for %s: %v", sandboxID, juicefsRollbackErr)
+		}
 		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
 			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, rollbackErr)
+		}
+		if juicefsRollbackErr != nil {
+			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, juicefsRollbackErr)
 		}
 		return err
 	}
@@ -948,6 +1070,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			sharedVolumeSnapshotMu.Unlock()
 		}
 		if restoreQuiescedVolumes {
+			if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "pause/snapshot did not complete"); rollbackErr != nil {
+				if retErr == nil {
+					retErr = rollbackErr
+				} else {
+					retErr = fmt.Errorf("%v; %w", retErr, rollbackErr)
+				}
+			}
 			if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "pause/snapshot did not complete"); rollbackErr != nil {
 				if retErr == nil {
 					retErr = fmt.Errorf("shared-volume pause rollback left attachment degraded: %w", rollbackErr)
@@ -1518,6 +1647,11 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
 func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return "", err
+	}
+	defer leaveAdmission()
 	resumeStartedAt := time.Now()
 	// FENCE FIRST, before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live

@@ -83,6 +83,11 @@ var (
 	// It is never used for heartbeats, commands, or any other host route.
 	initialRegisterBootstrapToken = validInitialRegisterBootstrapToken(adminToken)
 	persistedHostKeyAtBoot        bool
+	// The control plane recorded alongside the persisted key, and whether it
+	// disagrees with CONTROL_PLANE_URL. Set once at boot; see
+	// hostKeyControlPlaneFile.
+	hostKeyMintedBy            string
+	hostKeyControlPlaneChanged bool
 	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
 	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
 	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
@@ -126,6 +131,85 @@ var (
 	// 401 on the first /commands/poll if we kept using it.
 	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/platinum/host-api-key")
 )
+
+// A host key is minted BY one control plane and is meaningless to any other:
+// it is a row in that control plane's database, bound to a host id in the same
+// database. The key file survives every restart and is preferred over
+// ADMIN_TOKEN, so re-pointing CONTROL_PLANE_URL at a different control plane
+// left the agent presenting a credential the new one had never issued. It then
+// answered 403 "host credential not authorized for this host id" for ever, the
+// host never appeared in its fleet, and the only thing an operator saw was
+// {"error":"no capacity"} from creates.
+//
+// Recording which control plane minted the key is what makes that legible, and
+// it is also what makes a supported re-home possible: a key belonging to
+// somewhere else is not a credential to keep retrying, it is a credential to
+// set aside in favour of the bootstrap token the operator supplied.
+func hostKeyControlPlaneFile() string { return hostKeyFile + ".control-plane" }
+
+func loadHostKeyControlPlane() string {
+	b, err := os.ReadFile(hostKeyControlPlaneFile())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func saveHostKeyControlPlane(url string) {
+	if err := os.WriteFile(hostKeyControlPlaneFile(), []byte(url), 0600); err != nil {
+		log.Printf("[host-agent] could not record the control plane for the host key: %v", err)
+	}
+}
+
+// hostKeyBelongsToAnotherControlPlane is true only when we KNOW the key was
+// minted elsewhere. An absent record means the key predates this bookkeeping,
+// which must keep working exactly as before — a missing file is never evidence
+// of a re-home.
+func hostKeyBelongsToAnotherControlPlane(recorded, current string) bool {
+	recorded, current = strings.TrimRight(strings.TrimSpace(recorded), "/"), strings.TrimRight(strings.TrimSpace(current), "/")
+	return recorded != "" && current != "" && recorded != current
+}
+
+// hostCredentialRehomeAdvice is the one line an operator needs when a control
+// plane refuses this host's own credential. It names the file to remove, the
+// two control planes involved, and the action — nothing else about it is
+// discoverable from either side of the connection.
+// noteHostCredentialRefused turns a repeated 403 on a host-self route into one
+// actionable line a minute. Rate-limited for the same reason the heartbeat
+// failure log is: this loop runs twice a second and the condition persists
+// until an operator acts.
+var hostCredentialRefusedState struct {
+	sync.Mutex
+	last time.Time
+}
+
+func noteHostCredentialRefused(err error) {
+	if !isHTTPStatus(err, http.StatusForbidden) && !isHTTPStatus(err, http.StatusUnauthorized) {
+		return
+	}
+	hostCredentialRefusedState.Lock()
+	speak := time.Since(hostCredentialRefusedState.last) > time.Minute
+	if speak {
+		hostCredentialRefusedState.last = time.Now()
+	}
+	hostCredentialRefusedState.Unlock()
+	if !speak {
+		return
+	}
+	log.Printf("[host-agent] THIS CONTROL PLANE IS REFUSING THIS HOST'S CREDENTIAL — the host will receive no work and creates will report no capacity: %s",
+		hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+}
+
+func hostCredentialRehomeAdvice(recorded, current string) string {
+	from := recorded
+	if from == "" {
+		from = "an unrecorded control plane"
+	}
+	return fmt.Sprintf("this host's persisted key in %s was minted by %s but CONTROL_PLANE_URL is now %s; "+
+		"to re-home, set ADMIN_TOKEN to a fresh htok_ bootstrap token for the new control plane and restart the agent "+
+		"(or remove %s and %s to force a clean registration)",
+		hostKeyFile, from, current, hostKeyFile, hostKeyControlPlaneFile())
+}
 
 var initialRegisterBootstrapTokenShape = regexp.MustCompile(`^htok_[A-Za-z0-9]{8,128}$`)
 
@@ -174,7 +258,11 @@ func saveHostKey(token string) {
 	}
 	if err := os.WriteFile(hostKeyFile, []byte(token), 0600); err != nil {
 		log.Printf("[host-agent] could not persist host key: %v", err)
+		return
 	}
+	// Written second and only after the key itself, so the record can never
+	// claim a control plane for a key that was not stored.
+	saveHostKeyControlPlane(cpURL)
 }
 
 // In-memory registry of running VM processes (by sandbox id).
@@ -675,6 +763,11 @@ func main() {
 		log.Fatalf("[host-agent] REGION and ZONE must be set in /etc/platinum/host.env (got REGION=%q ZONE=%q). They set hosts.region/zone and the snapshot-compat family; a guessed value silently mis-places workloads.", region, zone)
 	}
 	acquireSingletonLock()
+	if err := juicefsLoadClosureAdmissionFence(); err != nil {
+		// Keep the agent alive and registered for repair, but leave closure
+		// admission closed until the corrupt committed record is repaired.
+		log.Printf("[juicefs] closure admission fence unavailable; admission remains closed: %v", err)
+	}
 	// Process-wide memory hygiene, BEFORE anything else runs: PR_SET_DUMPABLE=0
 	// (a dumpable process can be core-dumped into whatever core_pattern names,
 	// and its /proc/PID/mem is readable by the real uid — either is a complete
@@ -867,7 +960,16 @@ func main() {
 	if k := loadHostKey(); k != "" && hostKey == "" {
 		adminToken = k
 		persistedHostKeyAtBoot = true
-		log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
+		hostKeyMintedBy = loadHostKeyControlPlane()
+		if hostKeyBelongsToAnotherControlPlane(hostKeyMintedBy, cpURL) {
+			hostKeyControlPlaneChanged = true
+			// LOUD, once, at boot — before the first 403 that would otherwise be
+			// the only symptom. A silent brick is the defect; a re-home that is
+			// simply not authorized must still say what it tried and what to do.
+			log.Printf("[host-agent] CONTROL PLANE CHANGED: %s", hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+		} else {
+			log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
+		}
 	}
 	id, err := register()
 	if err != nil {
@@ -2258,6 +2360,12 @@ func pollLoop(ctx context.Context) {
 		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
 		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
+			// A 403 on our OWN command queue is not a transport problem and is
+			// never going to clear on its own: this control plane does not
+			// accept this host's credential. Left as a bare `status=403` it is
+			// indistinguishable from a blip, repeated twice a second for ever,
+			// while every create anywhere answers "no capacity".
+			noteHostCredentialRefused(err)
 			noteCPUnreachable(err)
 			time.Sleep(500 * time.Millisecond)
 			continue
@@ -2457,8 +2565,48 @@ func handle(ctx context.Context, c hostCommand) {
 		stateUpdate             map[string]any
 		juicefsOperationErr     error
 		juicefsReceiptUncertain bool
+		// A precondition refusal that changed nothing — see
+		// juicefsTransientHostRefusal. Reported as `retryable` so a brief root
+		// mount blip cannot terminalize a create, resize or delete that never
+		// reached the filesystem.
+		juicefsTransientRefusal bool
+		// True only when THIS invocation wrote the started intent below, which
+		// means no earlier invocation can be relying on it. That is what makes
+		// retiring it safe when the handler then refuses on a precondition.
+		juicefsIntentWrittenHere bool
 	)
 	juicefsReplayed := false
+	// This exclusion covers intent, side effects, and completion together, so
+	// explicit no-effect cancellation cannot race the original create executor.
+	defer juicefsCreateCommandExecutionLock(c.Op, c.Payload)()
+	defer juicefsQuotaCommandExecutionLock(c.Op, c.Payload)()
+	// A source transport closure can permanently retire only these historical
+	// executors. Hold the matching exclusion before replay or intent, through
+	// the handler and completion receipt, so it cannot race a delayed write.
+	defer juicefsClosureHistoricalExecutorLock(c.Op)()
+	if c.Op == "volume.juicefs_bootstrap" || c.Op == "volume.juicefs_join" {
+		leaveAdmission, admissionErr := juicefsClosureAdmissionBegin()
+		if admissionErr != nil {
+			juicefsOperationErr = admissionErr
+			errMsg = "JuiceFS transport closure admission fence is active"
+			goto commandCompletion
+		}
+		defer leaveAdmission()
+	}
+	if guardErr := juicefsQuotaCommandRetirementGuard(c.Op, c.Payload); guardErr != nil {
+		juicefsOperationErr = juicefsPostEffectUncertain("retired quota lease", guardErr)
+		errMsg = "JuiceFS retired quota lease cannot execute or replay"
+		goto commandCompletion
+	}
+	if handoff, handled, handoffErr := juicefsQuotaHandoffCommand(c.Op, c.Payload); handled {
+		juicefsReplayed = true // handoff owns its complete durable journal
+		result = handoff
+		if handoffErr != nil {
+			juicefsOperationErr = handoffErr
+			errMsg = handoffErr.Error()
+		}
+		goto commandCompletion
+	}
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" {
 		if replay, handled, replayErr := juicefsRecoverReceiptReplay(c.Op, c.Payload); handled {
 			// A durable started/manual receipt is itself a replay answer.  Never
@@ -2478,6 +2626,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "JuiceFS operation intent was not durably recorded"
 			goto commandCompletion
 		}
+		juicefsIntentWrittenHere = true
 	}
 	switch c.Op {
 	case "sandbox.create":
@@ -2719,7 +2868,11 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string `json:"sandboxId"`
 			VsockCid  uint32 `json:"vsockCid"`
 		}
-		_ = json.Unmarshal(c.Payload, &p)
+		if json.Unmarshal(c.Payload, &p) != nil || validateSharedID("sandbox_id", p.SandboxID) != nil ||
+			(c.SandboxID != nil && *c.SandboxID != p.SandboxID) {
+			errMsg = "sandbox.delete invalid target identity"
+			break
+		}
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
@@ -2769,6 +2922,27 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
 				break
 			}
+		}
+		// Unconditional on purpose, JuiceFS host or not. This tombstone is the
+		// only durable proof a later checkpoint cancellation or closure has that
+		// an authorized delete finished for this sandbox, and by this line
+		// removeSandboxLocalArtifacts has already removed every attachment state
+		// — so a gate keyed on "does this sandbox have JuiceFS state" is always
+		// false here and would silently stop writing the tombstone on every
+		// delete. It touches nothing JuiceFS-specific: the vms map, one /proc
+		// walk, one small JSON under /var/lib/platinum.
+		//
+		// It refuses only while a hypervisor for this jail may still be alive,
+		// which is precisely when reporting `deleted` would be a lie —
+		// teardownVM returns early on a CH that outlived SIGKILL. Deliberately
+		// NOT phrased as "deferred: another command is still executing": that
+		// string is the benign-retry classifier on both sides (buildfault.go,
+		// buildRetry.ts) and a surviving hypervisor should page, not be filed
+		// as routine.
+		if err := juicefsRecordCheckpointSandboxDeletion(c.ID, p.SandboxID); err != nil {
+			errMsg = fmt.Sprintf("sandbox.delete cleanup finished but completion could not be recorded for %s "+
+				"— a hypervisor for this jail may still be running, or the deletion record was unwritable: %v", p.SandboxID, err)
+			break
 		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
@@ -3974,11 +4148,68 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("shared-volume recovery: %v", recoveryErr)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			} else if recoveryErr := recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil {
+				// KEEP THE MEMORY IMAGE. Silence is not proof.
+				//
+				// A no-verdict result here is `errJuiceFSGuestUnmountIndeterminate`,
+				// and its only producer treats a vsock transport error and the
+				// in-VM agent's exec-timeout `-1` as the same thing. That `-1` is
+				// what a HEALTHY guest returns when it is still demand-faulting
+				// its restored RAM under load -- reproduced twice on the two-host
+				// rig, and documented at the retry loop. The three attempts are
+				// 1.5 s apart, so they are one tail of one event, not three
+				// independent samples.
+				//
+				// Discarding on that verdict trades a bounded, recoverable
+				// failure for an unbounded, unrecoverable one: the wedged guest
+				// this would rescue is already startable by cold-booting the
+				// intact overlay (`POST /:id/resize` at the same size), whereas a
+				// discarded image is every process and every unsaved thing the
+				// tenant had, gone silently, on a blip that recurs on any busy
+				// host. The pause side degrades on this verdict because there the
+				// image could never legally be taken; here we already hold it.
+				//
+				// The rest of this file fails OPEN on silence for exactly this
+				// reason -- see the wedge gate and guestWedged in pause.go, which
+				// degrade only on a guest that ANSWERS wedged. A proven-dead
+				// transport is a different verdict with its own handling.
 				stopVMKeepDisk(p.SandboxID)
 				errMsg = fmt.Sprintf("JuiceFS volume recovery: %v", recoveryErr)
+				if errors.Is(recoveryErr, errJuiceFSGuestUnmountIndeterminate) {
+					errMsg += "; the saved memory image has been kept, so starting this sandbox again retries the restore -- resize it at its current size to cold-boot the disk instead"
+				}
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				// A POISONED TRANSPORT IS NOT A TRANSIENT START FAILURE, and the
+				// difference decides whether the tenant's retry can ever work.
+				//
+				// The guest came back from its memory image bound to a virtio-fs
+				// device that no longer exists, and nothing outside a fresh
+				// kernel can undo that. Restoring the same image again produces
+				// the same dead binding, so a retry that keeps it is a retry
+				// that fails identically for ever. Discard the image, say so on
+				// the sandbox's own timeline, and mark the attachment failed IN
+				// PLACE so it is visible rather than silently still `attached`.
+				// The next /start cold-boots the intact disk and republishes.
+				if errors.Is(recoveryErr, errJuiceFSTransportPoisoned) {
+					if metaErr := markStopSnapDiskOnly(p.SandboxID); metaErr != nil {
+						log.Printf("[host-agent] sandbox %s: could not discard the poisoned memory image: %v", p.SandboxID, metaErr)
+					}
+					if evErr := postJuiceFSTransportEvent(p.SandboxID, "juicefs-transport-poisoned", recoveryErr.Error()); evErr != nil {
+						log.Printf("[host-agent] sandbox %s: could not report the poisoned JuiceFS transport: %v", p.SandboxID, evErr)
+					}
+					errMsg = fmt.Sprintf("JuiceFS volume recovery: %v; the memory image has been discarded, so starting this sandbox again cold-boots it with the disk intact", recoveryErr)
+					stateUpdate["errorMessage"] = errMsg
+					if reports := juicefsAttachmentStateReports(p.SandboxID, true); reports != nil {
+						stateUpdate["volumeAttachments"] = reports
+					}
+				}
 			} else {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+				// Reaffirm every attachment this start actually published, so a
+				// row this host failed closed on a previous start does not stay
+				// `failed` under a working mount.
+				if reports := juicefsAttachmentStateReports(p.SandboxID, false); reports != nil {
+					stateUpdate["volumeAttachments"] = reports
+				}
 			}
 		}
 
@@ -4729,12 +4960,13 @@ func handle(ctx context.Context, c hostCommand) {
 	case "volume.juicefs_join":
 		var p struct {
 			OperationID, FilesystemUUID, BootstrapFingerprint, ConfigFingerprint string
+			Recovery                                                             *juicefsJoinRecoveryContext `json:"recovery,omitempty"`
 		}
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid JuiceFS join payload"
 			break
 		}
-		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint)
+		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint, p.Recovery)
 		if err != nil {
 			juicefsOperationErr = err
 			errMsg = err.Error()
@@ -4812,6 +5044,32 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			juicefsOperationErr = err
 			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_transport_closure":
+		var p juicefsTransportClosureRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS transport closure payload"
+			break
+		}
+		r, err := juicefsTransportClosure(p)
+		if err != nil {
+			juicefsOperationErr, errMsg = err, err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_recovery_absence":
+		var p juicefsRecoveryAbsenceRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS recovery absence payload"
+			break
+		}
+		r, err := juicefsRecoveryAbsenceCommand(p)
+		if err != nil {
+			juicefsOperationErr, errMsg = err, err.Error()
 		} else {
 			result = r
 		}
@@ -4942,6 +5200,47 @@ func handle(ctx context.Context, c hostCommand) {
 			result = r
 		}
 
+	case "volume.juicefs_runtime_recover_abort":
+		var p juicefsRuntimeRecoverAbortRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS runtime recovery abort payload"
+			break
+		}
+		r, err := juicefsRuntimeRecoverAbort(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_runtime_recover_abort_retry":
+		var p juicefsRuntimeRecoverAbortRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS runtime recovery abort retry payload"
+			break
+		}
+		r, err := juicefsRuntimeRecoverAbortRetry(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
+	case "volume.juicefs_runtime_recover_probe":
+		var p juicefsRuntimeRecoverProbeRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS runtime recovery probe payload"
+			break
+		}
+		r, err := juicefsRuntimeRecoverProbe(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
 	case "volume.juicefs_quiesce":
 		// Emergency write lock is deliberately a bounded, proven detach rather
 		// than a live RW->RO remount. A remount can leave a guest with an old RW
@@ -4977,16 +5276,15 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "volume.juicefs_status":
-		var p struct {
-			OperationID string `json:"operationId"`
-		}
+		var p juicefsOperationStatusRequest
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
 			errMsg = "invalid JuiceFS status payload"
 			break
 		}
 		result, errMsg = func() (map[string]any, string) {
-			r, err := juicefsOperationStatus(p.OperationID)
+			r, err := juicefsOperationStatusWithResume(p)
 			if err != nil {
+				juicefsOperationErr = err
 				return nil, "JuiceFS operation receipt is unavailable"
 			}
 			return r, ""
@@ -5197,8 +5495,27 @@ commandCompletion:
 		// on the host either. Keep the raw error in the root-only agent
 		// journal, which already carries mount paths and command lines, so an
 		// operator has one place to look before the CP boundary erases it.
-		log.Printf("[juicefs] %s failed on this host: %v", c.Op, juicefsOperationErr)
-		errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
+		log.Printf("[juicefs] %s failed on this host: %s", c.Op, juicefsHostFailureDiagnosis(errMsg, juicefsOperationErr))
+		if !juicefsReceiptUncertain && juicefsTransientHostRefusal(errMsg, juicefsOperationErr) {
+			errMsg = juicefsTransientRefusalError
+			// This class asserts the side effect did NOT happen: the handler
+			// refused on a precondition (an unhealthy root mount) before it
+			// touched the filesystem. But the started intent is written before
+			// the switch runs, so reporting `retryable` sent CP down the status
+			// path, where reconstruction finds nothing, holds `started` for the
+			// manual-resolution grace and then fences the operation
+			// `manual_required` — an operator ticket for a create that never
+			// began. Retiring the intent this invocation just wrote lets the
+			// ordinary redelivery run the handler again from scratch, which is
+			// what "replay the same operation" was always supposed to mean.
+			if juicefsIntentWrittenHere && !juicefsReplayed && juicefsRetireUnstartedOperationIntent(c.Op, c.Payload) == nil {
+				juicefsTransientRefusal = false
+			} else {
+				juicefsTransientRefusal = true
+			}
+		} else {
+			errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
+		}
 	}
 	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" && !juicefsReplayed && errMsg == "" {
 		if err := juicefsPersistCompletionReceipt(c.Op, c.Payload, result); err != nil {
@@ -5220,7 +5537,7 @@ commandCompletion:
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
-		if juicefsReceiptUncertain {
+		if juicefsReceiptUncertain || juicefsTransientRefusal {
 			status = "retryable"
 		}
 		// Surface command failures in error tracking (Better Stack). Until now a
@@ -5270,7 +5587,10 @@ commandCompletion:
 		// only for a refusal that would genuinely have paged: recording a page that
 		// another predicate then silenced would start a 6h silence nobody was told
 		// about.
-		if !juicefsReceiptUncertain && !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
+		// AND the transient JuiceFS precondition refusal, on the same argument
+		// as the two above: the control plane replays it within seconds, so a
+		// page can only tell on-call about work the retry already does.
+		if !juicefsReceiptUncertain && !juicefsTransientRefusal && !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
 			!isGuestIPConflictRefusal(errMsg) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
@@ -5355,6 +5675,11 @@ func httpStatusForFsErr(err error) int {
 // fresh TAP each attempt) while a concurrent command for the same sandbox is
 // running its own bring-up — see the note above applyEgressPolicyToTap.
 func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach, egress *egresspolicy.Wire) (string, error) {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return "", err
+	}
+	defer leaveAdmission()
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -7013,6 +7338,19 @@ func removeSandboxLocalArtifacts(sandboxID string) error {
 		// deleted here would terminalize the CP row and strand that debt forever.
 		return fmt.Errorf("shared-volume cleanup pending: %w", err)
 	}
+	// JuiceFS attachment metadata gets the identical treatment, and for the
+	// identical reason: this sandbox is never coming back, so nothing should
+	// keep believing it holds a live attachment. deactivateJuiceFSVolumesForSandboxAfterGuestDeath
+	// (the stop/guest-death path) deliberately preserves the attachment state
+	// file and cross-host RW marker so a restarted sandbox can reattach at the
+	// same epoch -- but delete has no restart to reattach for. Left as-is,
+	// those records permanently block every future delete of the volume, on
+	// every host that ever held the attachment ("has active attachment" /
+	// "live read-write attachment on another host", forever, with zero
+	// control-plane attachment rows left to explain why).
+	if err := removeJuiceFSVolumeMetadataForSandbox(sandboxID); err != nil {
+		return fmt.Errorf("JuiceFS volume cleanup pending: %w", err)
+	}
 	for _, tarDir := range []string{"archive", "backups"} {
 		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
@@ -7052,18 +7390,35 @@ func postJSON(path string, body, out any) error {
 // postInitialRegisterWithBootstrapFallback repairs one interrupted/reimaged
 // host state: a stale persisted host key may 401 while the root-only installer
 // still has a live one-time bootstrap htok_. Persisted credentials remain the
-// first choice; only that initial register, only a typed HTTP 401, and only one
-// exact-shape htok_ retry may use the fallback. The CP's bootstrap claim and
+// first choice; only that initial register, only a typed HTTP 401/403, and only
+// one exact-shape htok_ retry may use the fallback. The CP's bootstrap claim and
 // anti-hijack transaction remains the authority for whether it succeeds.
+//
+// 403 IS PART OF THE SAME REPAIR, and it is the RE-HOME case. A key minted by
+// control plane A can still resolve at control plane B — to a different host,
+// or to nothing bound to this host id — and B answers 403 "host credential not
+// authorized for this host id" rather than 401. Without this the agent retried
+// that credential for ever: /register never succeeded, the host never appeared
+// in B's fleet, and the only symptom anywhere was {"error":"no capacity"}.
+// Handing B the operator's fresh bootstrap token is the supported way across,
+// and B's own anti-hijack claim still decides whether the host may have the id.
 func postInitialRegisterWithBootstrapFallback(body, out any) error {
 	err := postJSON("/internal/hosts/register", body, out)
-	if err == nil || !persistedHostKeyAtBoot || hostKey != "" || !isHTTPStatus(err, http.StatusUnauthorized) {
+	if err == nil || !persistedHostKeyAtBoot || hostKey != "" {
+		return err
+	}
+	if !isHTTPStatus(err, http.StatusUnauthorized) && !isHTTPStatus(err, http.StatusForbidden) {
 		return err
 	}
 	bootstrap := initialRegisterBootstrapToken
 	if bootstrap == "" {
+		// Nothing to fall back to. Say what happened in the one line an
+		// operator can act on rather than leaving a bare status=403.
+		log.Printf("[host-agent] register refused this host's persisted credential (%v) — %s",
+			err, hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
 		return err
 	}
+	log.Printf("[host-agent] register refused this host's persisted credential (%v); retrying once with the supplied bootstrap token", err)
 	prior := adminToken
 	adminToken = bootstrap
 	retryErr := postJSON("/internal/hosts/register", body, out)
@@ -7071,6 +7426,9 @@ func postInitialRegisterWithBootstrapFallback(body, out any) error {
 	// the persisted credential on every outcome; register() installs the fresh
 	// response ApiKey after a successful bootstrap claim.
 	adminToken = prior
+	if retryErr != nil {
+		log.Printf("[host-agent] bootstrap retry also refused (%v) — %s", retryErr, hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+	}
 	return retryErr
 }
 

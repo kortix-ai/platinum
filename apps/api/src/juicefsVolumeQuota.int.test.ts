@@ -53,7 +53,17 @@ async function fixture(cap: number, states: Array<'pending' | 'attached' | 'deta
   const overrides = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
   await setConfig(K.ORG_OVERRIDES, {
     ...overrides,
-    [orgId]: { tier: 't2', juicefsVolumeAllowRwMount: true, juicefsVolumeMaxRwAttachments: cap },
+    // juicefsVolumeAllowConcurrentWriters is default-false, and its refusal
+    // sits AHEAD of the capacity check -- so without it every case below is
+    // rejected by the gate and the capacity helper these tests exist to cover
+    // is never reached. Granting it here keeps the subject of the test the
+    // numeric cap; the gate itself is covered separately.
+    [orgId]: {
+      tier: 't2',
+      juicefsVolumeAllowRwMount: true,
+      juicefsVolumeAllowConcurrentWriters: true,
+      juicefsVolumeMaxRwAttachments: cap,
+    },
   }, 'juicefsVolumeQuota.int.test');
   await loadConfig();
 

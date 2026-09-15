@@ -38,6 +38,8 @@ on:
       - 'apps/api/src/sharedVolumeAttachmentDispatch.ts'
       - 'apps/api/src/api/sandboxes.ts'
       - 'infra/build-host-binaries.sh'
+      - 'infra/build-juicefs-runtime.sh'
+      - 'infra/juicefs-runtime/**'
       - 'infra/deploy-hosts.sh'
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-volume-env.sh'
@@ -52,6 +54,7 @@ on:
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
       - 'infra/scripts/install-juicefs.sh'
+      - 'infra/scripts/install-juicefs-runtime.sh'
       - 'infra/scripts/juicefs-bootstrap.sh'
       - 'infra/scripts/juicefs-identity.sh'
       - 'infra/scripts/juicefs-health.sh'
@@ -331,6 +334,13 @@ jobs:
           PT_ENV_NO_ARMOR=1 infra/env.sh host-juicefs dev "$carrier"
           echo "configured=true" >> "$GITHUB_OUTPUT"
           echo "path=$carrier" >> "$GITHUB_OUTPUT"
+
+      - name: Build pinned Platinum JuiceFS runtime (linux/amd64)
+        # This is intentionally before the first host mutation. Configure rolls
+        # fail closed unless every fresh/existing host receives the exact ABI
+        # artifact that the new mount flag requires.
+        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
+        run: infra/build-juicefs-runtime.sh
 
       - name: Verify exact control-plane candidate before host mutation
         # The host bundle/config must not outrun the control-plane protocol.

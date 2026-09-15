@@ -59,6 +59,8 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  await pg`DELETE FROM juicefs_filesystem_recovery_resource_obligations WHERE participant_host_id IN (${strangerHostId}, ${memberHostId})`;
+  await pg`DELETE FROM juicefs_filesystem_recovery_participants WHERE host_id IN (${strangerHostId}, ${memberHostId})`;
   await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
   await pg`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;
   await pg`DELETE FROM juicefs_host_enrollments WHERE host_id IN (${strangerHostId}, ${memberHostId})`;

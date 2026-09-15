@@ -554,6 +554,90 @@
       "when": 1789181658858,
       "tag": "0087_usage_export_retention",
       "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "7",
+      "when": 1789224028341,
+      "tag": "0088_juicefs_recovery_handoffs",
+      "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "7",
+      "when": 1789224030467,
+      "tag": "0089_juicefs_transport_closures",
+      "breakpoints": true
+    },
+    {
+      "idx": 90,
+      "version": "7",
+      "when": 1789224032521,
+      "tag": "0090_juicefs_transport_closure_live_witness",
+      "breakpoints": true
+    },
+    {
+      "idx": 91,
+      "version": "7",
+      "when": 1789224034535,
+      "tag": "0091_juicefs_transport_closure_freeze",
+      "breakpoints": true
+    },
+    {
+      "idx": 92,
+      "version": "7",
+      "when": 1789224036844,
+      "tag": "0092_juicefs_runtime_recovery_abort",
+      "breakpoints": true
+    },
+    {
+      "idx": 93,
+      "version": "7",
+      "when": 1789224038947,
+      "tag": "0093_juicefs_transport_closure_supersede",
+      "breakpoints": true
+    },
+    {
+      "idx": 94,
+      "version": "7",
+      "when": 1789224040815,
+      "tag": "0094_juicefs_recovery_participants",
+      "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "7",
+      "when": 1789224042925,
+      "tag": "0095_juicefs_recovery_obligation_kinds",
+      "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "7",
+      "when": 1789224044903,
+      "tag": "0096_juicefs_recovery_rounds",
+      "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1789224046994,
+      "tag": "0097_juicefs_recovery_maintenance_gate",
+      "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "7",
+      "when": 1789224049320,
+      "tag": "0098_juicefs_recovery_absence_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1789224051632,
+      "tag": "0099_schema_snapshot_resync",
+      "breakpoints": true
     }
   ]
 }

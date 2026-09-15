@@ -169,7 +169,16 @@ const TIER_NUMERIC_FIELDS = new Set([
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
 const TIER_BOOLEAN_FIELDS = new Set([
   'sharedVolumes', 'localVolumes', 'sharedVolumeAllowRwMount', 'localVolumeAllowCreate',
-  'juicefsVolumeAllowRwMount',
+  // juicefsVolumes is the per-org grant juicefsVolumesEnabled() reads, and it
+  // is mandatory — the feature is off for every organization without it. It
+  // was the one product grant that was neither validated as a boolean nor
+  // writable through the scoped patch API.
+  // juicefsVolumeAllowConcurrentWriters is NOT juicefsVolumeAllowRwMount. The
+  // first admits a SECOND simultaneous writer to one volume, which the storage
+  // stack cannot make safe (no atomic O_APPEND across clients, no advisory
+  // locks inside a guest). It is a separate, explicit grant so nobody turns it
+  // on by raising a capacity number.
+  'juicefsVolumes', 'juicefsVolumeAllowRwMount', 'juicefsVolumeAllowConcurrentWriters',
 ]);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
@@ -192,6 +201,23 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'localVolumeAllowCreate', 'localVolumeCreatePerMinute',
   'localVolumeCreatePerHour', 'localVolumeSnapshotPerTenMinutes',
   'localVolumeSnapshotPerDay',
+  // JuiceFS. Every field below was missing, so this endpoint answered
+  // `field "juicefsVolumeMaxRwAttachments" is not patchable` for all of them
+  // while the whole-map PUT is 409-refused by design — leaving direct SQL as
+  // the only way to move a JuiceFS limit on one organization. The values are
+  // validated exactly as the rest of the map is: TIER_NUMERIC_FIELDS bounds
+  // the numbers, TIER_BOOLEAN_FIELDS the two grants, and the bundle rules
+  // below check them against each other before anything is written.
+  'juicefsVolumes',
+  'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
+  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
+  'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
+  'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
+  'juicefsVolumeAllowRwMount', 'juicefsVolumeAllowConcurrentWriters',
+  'juicefsVolumeCreatePerMinute', 'juicefsVolumeCreatePerHour',
+  'juicefsVolumeSnapshotPerTenMinutes', 'juicefsVolumeSnapshotPerDay',
+  'juicefsGitProjectMaxCount', 'juicefsGitProjectMaxSizeGiB',
+  'juicefsGitProjectMaxTotalGiB', 'juicefsGitProjectMaxInodes',
 ]);
 
 /**
@@ -339,11 +365,22 @@ function juicefsVolumeBundleError(at: string, bundle: Record<string, unknown>): 
   if (typeof perVolume === 'number' && typeof total === 'number' && perVolume > total) {
     return `${at}.juicefsVolumeMaxSizeGiB cannot exceed juicefsVolumeMaxTotalGiB`;
   }
-  const mounted = bundle.juicefsVolumeMaxMountedPerSandbox;
-  const rw = bundle.juicefsVolumeMaxRwAttachments;
-  if (typeof mounted === 'number' && typeof rw === 'number' && rw > mounted) {
-    return `${at}.juicefsVolumeMaxRwAttachments cannot exceed juicefsVolumeMaxMountedPerSandbox`;
-  }
+  // juicefsVolumeMaxRwAttachments and juicefsVolumeMaxMountedPerSandbox are
+  // NOT comparable, and the rule that compared them capped the headline
+  // capability with an unrelated number.
+  //
+  //   juicefsVolumeMaxRwAttachments   — how many read-write attachments ONE
+  //                                     VOLUME may carry at once, across every
+  //                                     sandbox and every host
+  //                                     (juicefsRwAttachmentCapExceededVolume)
+  //   juicefsVolumeMaxMountedPerSandbox — how many volumes ONE SANDBOX may
+  //                                     mount at once
+  //
+  // "many sandboxes writing one volume" is the whole point of a shared
+  // filesystem, and refusing rw > mounted meant an organization that mounts one
+  // volume per sandbox could never have more than one writer for it. Each field
+  // is bounded on its own by the hard safety maximum above; there is no
+  // relationship between them to enforce.
   const perMinute = bundle.juicefsVolumeCreatePerMinute;
   const perHour = bundle.juicefsVolumeCreatePerHour;
   if (typeof perMinute === 'number' && typeof perHour === 'number' && perMinute > perHour) {
@@ -366,6 +403,12 @@ function juicefsVolumeBundleError(at: string, bundle: Record<string, unknown>): 
   const retention = bundle.juicefsSnapshotRetentionDays;
   if (typeof retention === 'number' && retention > 30) {
     return `${at}.juicefsSnapshotRetentionDays exceeds the Development safety ceiling`;
+  }
+  // Concurrent writers are writers. Storing the grant without the RW grant
+  // would look applied while admitting nothing, which is the exact failure
+  // mode the tier validator exists to prevent.
+  if (bundle.juicefsVolumeAllowConcurrentWriters === true && bundle.juicefsVolumeAllowRwMount === false) {
+    return `${at}.juicefsVolumeAllowConcurrentWriters requires juicefsVolumeAllowRwMount`;
   }
   return null;
 }
@@ -476,6 +519,12 @@ export const JUICEFS_VOLUME_TIER_DEFAULTS = {
     juicefsSnapshotMaxTotalGiB: 0, juicefsSnapshotMaxTotalInodes: 0, juicefsSnapshotRetentionDays: 0,
     juicefsVolumeMaxMountedPerSandbox: 0, juicefsVolumeMaxRwAttachments: 0,
     juicefsVolumeAllowRwMount: false,
+    // Two sandboxes writing one file on a Shared Volume silently lose and tear
+    // writes: neither the JuiceFS client (cross-host) nor virtio-fs (same-host,
+    // guest-to-guest) makes O_APPEND atomic, and the guest cannot fall back to
+    // flock/fcntl because those do not cross the virtio-fs boundary. Deny by
+    // default; an organization must be granted this knowingly.
+    juicefsVolumeAllowConcurrentWriters: false,
     juicefsVolumeCreatePerMinute: 0, juicefsVolumeCreatePerHour: 0,
     juicefsVolumeSnapshotPerTenMinutes: 0, juicefsVolumeSnapshotPerDay: 0,
     juicefsGitProjectMaxCount: 0, juicefsGitProjectMaxSizeGiB: 0,
@@ -1883,6 +1932,7 @@ export type JuicefsVolumeLimits = {
   juicefsVolumeMaxMountedPerSandbox: number;
   juicefsVolumeMaxRwAttachments: number;
   juicefsVolumeAllowRwMount: boolean;
+  juicefsVolumeAllowConcurrentWriters: boolean;
   juicefsVolumeCreatePerMinute: number;
   juicefsVolumeCreatePerHour: number;
   juicefsVolumeSnapshotPerTenMinutes: number;
@@ -1893,6 +1943,9 @@ export type JuicefsVolumeLimits = {
   juicefsGitProjectMaxInodes: number;
   allowCreate: boolean;
   allowRwMount: boolean;
+  /** More than ONE live RW export of the same volume. See the deny-by-default
+   * note on JUICEFS_VOLUME_TIER_DEFAULTS.free. */
+  allowConcurrentWriters: boolean;
   allowSnapshots: boolean;
   allowGitWorkspaces: boolean;
   emergencyWriteLock: boolean;
@@ -1919,6 +1972,13 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
     : typeof base.juicefsVolumeAllowRwMount === 'boolean'
       ? base.juicefsVolumeAllowRwMount
       : fallback.juicefsVolumeAllowRwMount;
+  // Resolved exactly like tierAllowsRw: explicit org override, else the tier
+  // bundle, else the deny-by-default fallback. Absence is never consent.
+  const tierAllowsConcurrentWriters = typeof entry.juicefsVolumeAllowConcurrentWriters === 'boolean'
+    ? entry.juicefsVolumeAllowConcurrentWriters
+    : typeof base.juicefsVolumeAllowConcurrentWriters === 'boolean'
+      ? base.juicefsVolumeAllowConcurrentWriters
+      : fallback.juicefsVolumeAllowConcurrentWriters;
   const emergencyWriteLock = cfgBool(K.JUICEFS_EMERGENCY_WRITE_LOCK);
   return {
     tier,
@@ -1933,6 +1993,7 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
     juicefsVolumeMaxMountedPerSandbox: numeric('juicefsVolumeMaxMountedPerSandbox'),
     juicefsVolumeMaxRwAttachments: numeric('juicefsVolumeMaxRwAttachments'),
     juicefsVolumeAllowRwMount: tierAllowsRw,
+    juicefsVolumeAllowConcurrentWriters: tierAllowsConcurrentWriters,
     juicefsVolumeCreatePerMinute: numeric('juicefsVolumeCreatePerMinute'),
     juicefsVolumeCreatePerHour: numeric('juicefsVolumeCreatePerHour'),
     juicefsVolumeSnapshotPerTenMinutes: numeric('juicefsVolumeSnapshotPerTenMinutes'),
@@ -1943,6 +2004,10 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
     juicefsGitProjectMaxInodes: numeric('juicefsGitProjectMaxInodes'),
     allowCreate: !emergencyWriteLock,
     allowRwMount: !emergencyWriteLock && cfgBool(K.JUICEFS_MULTI_RW_ENABLED) && tierAllowsRw,
+    // A concurrent writer is a strict superset of a writer: it can never be
+    // admitted where a single RW mount is not.
+    allowConcurrentWriters: !emergencyWriteLock && cfgBool(K.JUICEFS_MULTI_RW_ENABLED)
+      && tierAllowsRw && tierAllowsConcurrentWriters,
     allowSnapshots: !emergencyWriteLock && cfgBool(K.JUICEFS_SNAPSHOTS_ENABLED),
     // A hidden canonical bare repository has its own real JuiceFS directory
     // quota.  Missing/zero policy is a denial, never an implicit unlimited

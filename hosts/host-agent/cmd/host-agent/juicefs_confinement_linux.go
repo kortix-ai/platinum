@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,7 @@ import (
 
 type juicefsConfinedExport struct{ fd int }
 
-// juicefsObjectStoreHealthProbe uses a fixed hidden sentinel rather than an
+// juicefsObjectStoreHealthProbe uses a hidden per-host sentinel rather than an
 // S3 command-line probe.  The root JuiceFS mount is the only caller-visible
 // namespace coordinate, and every lookup below it is pinned by openat2.  The
 // sentinel is intentionally not tenant-derived and can never be exported to a
@@ -59,7 +60,20 @@ func juicefsObjectStoreHealthProbe(c juicefsConfig) error {
 		parent = next
 	}
 	defer unix.Close(parent)
-	const sentinel = ".platinum-object-health-v1"
+	// PER HOST, not one shared name. Every host in the namespace mounts the same
+	// JuiceFS filesystem, so a fixed name is a single shared inode that the whole
+	// fleet writes, truncates and fsyncs on a 60s timer. One host that wedges
+	// that inode wedges it for everyone, and the client's per-inode write lock
+	// serialises the fleet's probes even when nothing is wrong. On the
+	// Development fleet this was inode 4, and a single client-side panic against
+	// it produced 68,731 blocked write-lock waits on one host while a second
+	// host was logging slow operations on the very same inode.
+	//
+	// The suffix is a digest of the host id, not the id itself, so a directory
+	// listing still carries no host identity — the same reason the file's
+	// contents are a fixed digest.
+	hostDigest := sha256.Sum256([]byte(hostID))
+	sentinel := ".platinum-object-health-v1." + hex.EncodeToString(hostDigest[:8])
 	fd, err := unix.Openat2(parent, sentinel, &unix.OpenHow{
 		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_CLOEXEC | unix.O_NOFOLLOW,
 		Mode:    0o600,
@@ -643,6 +657,12 @@ func juicefsWriteRWAttachmentMarker(c juicefsConfig, hostID string, meta juicefs
 	if err := unix.Close(fd); err != nil {
 		return errors.New("JuiceFS attachment fence cannot be closed")
 	}
+	if err := unix.Fsync(dirFD); err != nil {
+		return errors.New("JuiceFS attachment fence directory fsync failed")
+	}
+	if err := unix.Fsync(volumeFD); err != nil {
+		return errors.New("JuiceFS attachment fence parent fsync failed")
+	}
 	return nil
 }
 
@@ -671,6 +691,9 @@ func juicefsRemoveRWAttachmentMarker(c juicefsConfig, orgID, volumeID, attachmen
 	if err := unix.Unlinkat(dirFD, attachmentID, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return errors.New("JuiceFS attachment fence cannot be retracted")
 	}
+	if err := unix.Fsync(dirFD); err != nil {
+		return errors.New("JuiceFS attachment fence retraction fsync failed")
+	}
 	return nil
 }
 
@@ -681,9 +704,10 @@ func juicefsRemoveRWAttachmentMarker(c juicefsConfig, orgID, volumeID, attachmen
 // selfReclaimable bounds the one leak this fence can otherwise create. A host
 // that dies between publishing a marker and completing its detach would fence
 // the volume forever. The caller passes true only once it has proven that this
-// host holds neither an in-memory nor a durable attachment for the volume, so
-// a marker carrying this host's own ID is then provably stale and is removed
-// in place. A marker written by any other host is never reclaimed here.
+// host holds neither an in-memory nor a durable attachment for the volume.
+// That is necessary but not sufficient after older crash windows: each exact
+// marker must additionally prove every transport absent under its attachment
+// lock before its fence is retracted. Foreign markers are never reclaimed.
 func juicefsVolumeHasRWAttachmentMarker(c juicefsConfig, orgID, volumeID, selfHostID string, selfReclaimable bool) (bool, error) {
 	volumeFD, err := juicefsOpenVolumeDir(c, orgID, volumeID)
 	if errors.Is(err, unix.ENOENT) {
@@ -726,23 +750,35 @@ func juicefsVolumeHasRWAttachmentMarker(c juicefsConfig, orgID, volumeID, selfHo
 	}
 	defer unix.Close(reclaimFD)
 	for _, name := range names {
+		if validateSharedID("attachment_id", name) != nil {
+			return false, errors.New("JuiceFS attachment deletion fence has an unsafe identity")
+		}
+		unlock := juicefsAttachmentLock(name)
 		owned, err := juicefsRWAttachmentMarkerOwnedBy(reclaimFD, name, selfHostID)
 		if err != nil {
+			unlock()
 			return false, err
 		}
 		if !owned {
+			unlock()
 			return true, nil
 		}
 		if err := unix.Unlinkat(reclaimFD, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			unlock()
 			return false, errors.New("JuiceFS stale attachment fence cannot be retracted")
 		}
+		if err := unix.Fsync(reclaimFD); err != nil {
+			unlock()
+			return false, errors.New("JuiceFS stale attachment fence retraction was not durable")
+		}
+		unlock()
 	}
 	return false, nil
 }
 
-// juicefsRWAttachmentMarkerOwnedBy reads one marker from a pinned descriptor.
-// An entry that is not a small regular file, or that does not decode, is never
-// treated as owned: uncertainty keeps the fence up.
+// juicefsRWAttachmentMarkerOwnedBy reads one marker from a pinned descriptor
+// under its attachment lock. Host identity is not absence proof: retained
+// scopes/devices/exports must be gone even when legacy JSON was already lost.
 func juicefsRWAttachmentMarkerOwnedBy(dirFD int, name, selfHostID string) (bool, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 		return false, errors.New("JuiceFS attachment deletion fence has an unsafe entry")
@@ -775,14 +811,25 @@ func juicefsRWAttachmentMarkerOwnedBy(dirFD int, name, selfHostID string) (bool,
 	if err := json.Unmarshal(raw, &marker); err != nil || marker.HostID == "" {
 		return false, nil
 	}
-	return marker.HostID == selfHostID, nil
+	if marker.HostID != selfHostID {
+		return false, nil
+	}
+	if marker.AttachmentID != name || marker.AttachEpoch < 1 || validateSharedID("attachment_id", marker.AttachmentID) != nil || validateSharedID("sandbox_id", marker.SandboxID) != nil {
+		return false, errors.New("JuiceFS stale attachment fence identity is incomplete")
+	}
+	if err := juicefsProveRWMarkerTransportAbsent(marker); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// juicefsVolumeHasWorkspaceMarker is a final host-side deletion fence. The
-// control plane normally blocks a volume with live/retained Git workspaces,
-// but a stale/corrupt control-plane row must not let a host recursively erase
-// a guest-visible workspace that still has hidden Git metadata/branch state.
-// Any unreadable/symlinked directory is uncertainty, never an absence proof.
+// juicefsVolumeHasWorkspaceMarker is a final host-side deletion fence. Its
+// authority is the shared hidden Git registry, never `live/workspaces`: the
+// latter is exported to a guest and is therefore data, not lifecycle state.
+// Projects are first scoped by their root-owned .platinum-org marker, so an
+// unrelated/corrupt project cannot wedge another organization's volume delete.
+// A legacy workspace in a matching project without a registry is explicit
+// uncertainty until CP supplies its exact tuple and a host adopts it.
 func juicefsVolumeHasWorkspaceMarker(c juicefsConfig, orgID, volumeID string) (bool, error) {
 	if err := validateJuiceFSIDs(map[string]string{"organization_id": orgID, "volume_id": volumeID}); err != nil {
 		return false, err
@@ -792,7 +839,7 @@ func juicefsVolumeHasWorkspaceMarker(c juicefsConfig, orgID, volumeID string) (b
 		return false, errors.New("JuiceFS mount root is unavailable")
 	}
 	defer unix.Close(rootFD)
-	fd, err := unix.Openat2(rootFD, strings.Join([]string{"orgs", orgID, "volumes", volumeID, "live", "workspaces"}, "/"), &unix.OpenHow{
+	gitFD, err := unix.Openat2(rootFD, strings.Join([]string{"system", "git"}, "/"), &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
 	})
@@ -800,23 +847,136 @@ func juicefsVolumeHasWorkspaceMarker(c juicefsConfig, orgID, volumeID string) (b
 		return false, nil
 	}
 	if err != nil {
-		return false, errors.New("JuiceFS workspace deletion fence cannot be read")
+		return false, errors.New("JuiceFS hidden Git registry cannot be read")
 	}
-	f := os.NewFile(uintptr(fd), "juicefs-workspace-fence")
+	f := os.NewFile(uintptr(gitFD), "juicefs-hidden-git-root")
 	if f == nil {
-		_ = unix.Close(fd)
-		return false, errors.New("JuiceFS workspace deletion fence is unavailable")
+		_ = unix.Close(gitFD)
+		return false, errors.New("JuiceFS hidden Git registry is unavailable")
 	}
 	defer f.Close()
-	entries, err := f.ReadDir(1)
-	// io.EOF is the only empty-directory proof. Any other error is ambiguous.
-	if err != nil && !errors.Is(err, io.EOF) {
-		return false, errors.New("JuiceFS workspace deletion fence cannot be read")
+	projects, err := f.ReadDir(-1)
+	if err != nil {
+		return false, errors.New("JuiceFS hidden Git registry cannot be enumerated")
 	}
-	return len(entries) > 0, nil
+	for _, projectEntry := range projects {
+		if !projectEntry.IsDir() || !strings.HasSuffix(projectEntry.Name(), ".git") {
+			continue
+		}
+		projectID := strings.TrimSuffix(projectEntry.Name(), ".git")
+		if validateSharedID("project_id", projectID) != nil {
+			continue
+		}
+		projectFD, err := unix.Openat2(gitFD, projectEntry.Name(), &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS})
+		if err != nil {
+			return false, errors.New("JuiceFS hidden Git project is unsafe")
+		}
+		markerFD, markerErr := unix.Openat2(projectFD, ".platinum-org", &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS})
+		if markerErr != nil {
+			_ = unix.Close(projectFD)
+			continue // no root-owned organization binding: not this org's authority
+		}
+		marker := os.NewFile(uintptr(markerFD), "juicefs-git-project-org")
+		if marker == nil {
+			_ = unix.Close(projectFD)
+			return false, errors.New("JuiceFS hidden Git project marker is unavailable")
+		}
+		markerInfo, statErr := marker.Stat()
+		if statErr != nil || !markerInfo.Mode().IsRegular() {
+			_ = marker.Close()
+			_ = unix.Close(projectFD)
+			continue // an invalid org marker cannot bind this project to the target org
+		}
+		markerBytes, readErr := io.ReadAll(io.LimitReader(marker, 257))
+		closeErr := marker.Close()
+		if readErr != nil || closeErr != nil || len(markerBytes) > 256 || strings.TrimSpace(string(markerBytes)) != orgID {
+			_ = unix.Close(projectFD)
+			continue // malformed/other-org project cannot fence this organization
+		}
+		workspacesFD, workspaceErr := unix.Openat2(projectFD, "workspaces", &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS})
+		_ = unix.Close(projectFD)
+		if errors.Is(workspaceErr, unix.ENOENT) {
+			continue
+		}
+		if workspaceErr != nil {
+			return false, errors.New("JuiceFS hidden Git workspace registry is unsafe")
+		}
+		workspaces := os.NewFile(uintptr(workspacesFD), "juicefs-git-workspace-registry")
+		if workspaces == nil {
+			_ = unix.Close(workspacesFD)
+			return false, errors.New("JuiceFS hidden Git workspace registry is unavailable")
+		}
+		entries, readErr := workspaces.ReadDir(-1)
+		if readErr != nil {
+			_ = workspaces.Close()
+			return false, errors.New("JuiceFS hidden Git workspace registry cannot be enumerated")
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasSuffix(entry.Name(), ".git") {
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace registry has an unsafe entry")
+			}
+			workspaceID := strings.TrimSuffix(entry.Name(), ".git")
+			if validateSharedID("workspace_id", workspaceID) != nil {
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace registry has an invalid workspace")
+			}
+			workspaceFD, err := unix.Openat2(workspacesFD, entry.Name(), &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS})
+			if err != nil {
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace is unsafe")
+			}
+			registryFD, registryErr := unix.Openat2(workspaceFD, juicefsGitWorkspaceRegistryName, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS})
+			_ = unix.Close(workspaceFD)
+			if errors.Is(registryErr, unix.ENOENT) {
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS legacy workspace requires exact CP adoption before volume deletion")
+			}
+			if registryErr != nil {
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace registry is unsafe")
+			}
+			registryFile := os.NewFile(uintptr(registryFD), "juicefs-git-workspace-registry-entry")
+			if registryFile == nil {
+				_ = unix.Close(registryFD)
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace registry is unavailable")
+			}
+			registryInfo, statErr := registryFile.Stat()
+			if statErr != nil || !registryInfo.Mode().IsRegular() {
+				_ = registryFile.Close()
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace registry is unsafe")
+			}
+			registryBytes, readErr := io.ReadAll(io.LimitReader(registryFile, 4097))
+			closeErr = registryFile.Close()
+			if readErr != nil || closeErr != nil || len(registryBytes) > 4096 {
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace registry cannot be read")
+			}
+			var registry juicefsGitWorkspaceRegistry
+			if json.Unmarshal(registryBytes, &registry) != nil || !registry.valid() || registry.ProjectID != projectID || registry.WorkspaceID != workspaceID || registry.OrganizationID != orgID {
+				_ = workspaces.Close()
+				return false, errors.New("JuiceFS hidden Git workspace registry conflicts with project identity")
+			}
+			if registry.VolumeID == volumeID {
+				_ = workspaces.Close()
+				return true, nil
+			}
+		}
+		if err := workspaces.Close(); err != nil {
+			return false, errors.New("JuiceFS hidden Git workspace registry cannot be closed")
+		}
+	}
+	return false, nil
 }
 
 func bindJuiceFSConfinedExport(source *juicefsConfinedExport, target string, readOnly bool) error {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return err
+	}
+	defer leaveAdmission()
 	if source == nil || source.fd < 0 {
 		return errors.New("JuiceFS attachment source descriptor is unavailable")
 	}

@@ -10,6 +10,7 @@ import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { juicefsHostSqlGate } from './juicefsHostCapability';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 
 export type Placement = { hostId: string; vsockCid: number };
@@ -178,6 +179,62 @@ export const hostHealthGate = () => sql`
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
+
+/**
+ * WHY the fleet had nothing to offer.
+ *
+ * `{"error":"no capacity"}` is the only thing a caller ever sees when every
+ * host is excluded, and it is actively misleading for the exclusions that are
+ * not about capacity at all. A host cordoned `edge_down` — or one this control
+ * plane cannot reach on :18048 — is healthy, idle, and invisible: the create
+ * reads as a resource shortage and an operator goes looking for a bigger
+ * machine. Measured on the two-host rig, where one fully healthy host was
+ * unschedulable for a whole campaign and the refusal never once said so.
+ *
+ * Classification order matches hostHealthGate's predicates so the answer is the
+ * FIRST reason that gate would have refused on. Deliberately bounded and
+ * best-effort: this runs only on the refusal path and must never turn a 503
+ * into a 500.
+ */
+export type PlacementExclusion = { host_id: string; reason: string };
+
+export async function placementExclusions(
+  region?: string | null, dbOrTx: DBOrTx = db,
+): Promise<PlacementExclusion[]> {
+  const dcs = region ? resolveRegionToDatacenters(region) : null;
+  const rows = await dbOrTx.execute(sql`
+    SELECT id AS host_id,
+           CASE
+             WHEN COALESCE(metadata->>'cordoned', '') = 'true'
+               THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
+             WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
+             WHEN COALESCE((metadata->>'cpu_used_pct')::float, 100) >= ${hostCpuRefusePct()} THEN 'cpu_saturated'
+             WHEN COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
+             WHEN COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                              / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 90
+               THEN 'disk_saturated'
+             WHEN COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
+             ELSE NULL
+           END AS reason
+      FROM ${hosts}
+     WHERE state = 'ready'
+       -- Interpolating a JS array straight into ANY() does not bind: drizzle
+       -- renders it as a row constructor and Postgres answers
+       -- "malformed array literal". The throw
+       -- was swallowed by the .catch(() => []) below, so a REGION-SCOPED refusal
+       -- lost every exclusion reason and the operator saw a bare "no capacity"
+       -- with nothing to act on — while the unscoped path, which never built
+       -- this predicate, looked fine. Same ARRAY[...]::text[] form the placement
+       -- query itself uses; it is the only site in this file that differed.
+       AND ${dcs && dcs.length
+         ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])`
+         : sql`TRUE`}
+     LIMIT 64
+  `).catch(() => []);
+  return ((rows ?? []) as Array<{ host_id: string; reason: string | null }>)
+    .filter((r) => Boolean(r.reason))
+    .map((r) => ({ host_id: r.host_id, reason: r.reason as string }));
+}
 
 // Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in
 // runtimes.ts — both answer the same question, so the default lives in exactly
@@ -427,6 +484,7 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
         -- Runner-kind gate: a host may only be offered work it can execute.
         -- Inert while every host runs microVMs (see hostRunnerKindGate).
         AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
@@ -622,6 +680,7 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
@@ -809,6 +868,7 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        -- Same runner-kind gate as schedule(). A NAMED host is still a host that
        -- has to be able to run the thing, and every caller here is NEW work
        -- (seed baker, admin-pinned create, replica placement) with a fallback —
@@ -930,6 +990,11 @@ export async function reserveCapacity(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       -- Explicit recovery maintenance is a stronger, durable host-wide
+       -- containment boundary than a normal cordon.  It applies to existing
+       -- residents too: a stopped sandbox must not restart on a selected host
+       -- while the owned absence/recovery protocol is unresolved.
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}

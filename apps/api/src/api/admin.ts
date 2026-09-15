@@ -407,6 +407,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const parsed = JuicefsHeartbeatMetrics.safeParse(raw);
       if (!parsed.success) return null;
       const metrics = parsed.data;
+      // A v3 host is a v2 host plus the trash block. This used to be
+      // `metrics.version === 2`, which would have projected EVERY v2 field as
+      // null the moment a host shipped v3 — the panel would have looked like a
+      // fleet-wide capability regression caused by adding a field.
+      const v2 = metrics.version === 2 || metrics.version === 3 ? metrics : null;
+      const v3 = metrics.version === 3 ? metrics : null;
+      // Unmeasured trash is unavailable, not zero. Zero is what the defect
+      // looked like from here for the whole of its life.
+      const trashOk = v3 !== null && v3.trashMeasured;
       return {
         wire_version: metrics.version,
         mount_healthy: metrics.mountHealthy, cache_pressure: metrics.cachePressure, cache_free_bytes: metrics.cacheFreeBytes,
@@ -418,23 +427,37 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         quota_reconciliations: metrics.quotaReconciliations, quota_drift: metrics.quotaDrift,
         attach_ops: metrics.attachOps, detach_ops: metrics.detachOps, snapshot_ops: metrics.snapshotOps,
         git_ops: metrics.gitOps, recovery_failures: metrics.recoveryFailures,
-        active_clients: metrics.version === 2 ? metrics.activeClients : null,
-        cache_used_bytes: metrics.version === 2 ? metrics.cacheUsedBytes : null,
-        cache_configured_bytes: metrics.version === 2 ? metrics.cacheConfiguredBytes : null,
-        metadata_db_healthy: metrics.version === 2 ? metrics.metadataDbHealthy : null,
-        metadata_db_age_ms: metrics.version === 2 ? metrics.metadataDbAgeMillis : null,
-        object_store_healthy: metrics.version === 2 ? metrics.objectStoreHealthy : null,
-        object_store_age_ms: metrics.version === 2 ? metrics.objectStoreAgeMillis : null,
-        mount_recovery_attempts: metrics.version === 2 ? metrics.mountRecoveryAttempts : null,
-        mount_recovery_successes: metrics.version === 2 ? metrics.mountRecoverySuccesses : null,
-        attach_latency_micros: metrics.version === 2 ? metrics.attachLatencyMicros : null,
-        attach_failures: metrics.version === 2 ? metrics.attachFailures : null,
-        detach_latency_micros: metrics.version === 2 ? metrics.detachLatencyMicros : null,
-        detach_failures: metrics.version === 2 ? metrics.detachFailures : null,
-        snapshot_latency_micros: metrics.version === 2 ? metrics.snapshotLatencyMicros : null,
-        snapshot_failures: metrics.version === 2 ? metrics.snapshotFailures : null,
-        git_latency_micros: metrics.version === 2 ? metrics.gitLatencyMicros : null,
-        git_failures: metrics.version === 2 ? metrics.gitFailures : null,
+        active_clients: v2 ? v2.activeClients : null,
+        cache_used_bytes: v2 ? v2.cacheUsedBytes : null,
+        cache_configured_bytes: v2 ? v2.cacheConfiguredBytes : null,
+        metadata_db_healthy: v2 ? v2.metadataDbHealthy : null,
+        metadata_db_age_ms: v2 ? v2.metadataDbAgeMillis : null,
+        object_store_healthy: v2 ? v2.objectStoreHealthy : null,
+        object_store_age_ms: v2 ? v2.objectStoreAgeMillis : null,
+        mount_recovery_attempts: v2 ? v2.mountRecoveryAttempts : null,
+        mount_recovery_successes: v2 ? v2.mountRecoverySuccesses : null,
+        attach_latency_micros: v2 ? v2.attachLatencyMicros : null,
+        attach_failures: v2 ? v2.attachFailures : null,
+        detach_latency_micros: v2 ? v2.detachLatencyMicros : null,
+        detach_failures: v2 ? v2.detachFailures : null,
+        snapshot_latency_micros: v2 ? v2.snapshotLatencyMicros : null,
+        snapshot_failures: v2 ? v2.snapshotFailures : null,
+        git_latency_micros: v2 ? v2.gitLatencyMicros : null,
+        git_failures: v2 ? v2.gitFailures : null,
+        // The retained-but-deleted reservoir. `declared` is what this fleet
+        // configured; `observed` is what the filesystem's format record
+        // actually says. A gap between them means a declared retention was
+        // never applied, which is the state this whole change exists to make
+        // visible. Neither is attributed to an org or a volume, on purpose.
+        trash_measured: v3 ? v3.trashMeasured : null,
+        trash_present: v3 ? v3.trashPresent : null,
+        trash_retention_days_declared: v3 ? v3.trashRetentionDaysDeclared : null,
+        trash_retention_days_observed: v3 ? (v3.trashRetentionDaysObserved ?? null) : null,
+        trash_bytes: trashOk ? v3!.trashBytes : null,
+        trash_inodes: trashOk ? v3!.trashInodes : null,
+        trash_buckets: trashOk ? v3!.trashBuckets : null,
+        trash_oldest_bucket_age_hours: trashOk ? (v3!.trashOldestBucketAgeHours ?? null) : null,
+        trash_observation_age_ms: v3 ? v3.trashObservationAgeMillis : null,
       };
     };
     const hostProjection = (rawHosts as any[]).map((host) => {
@@ -474,6 +497,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // storage endpoint, bucket, physical prefix, project ID, or secret is
         // read by or returned from the control plane.
         storage_identity_hash: storageIdentityHash,
+        // The host's own mount fingerprint, beside the expected one below.
+        //
+        // WHY IT IS RETURNED. `compatibility: 'mismatched'` used to be the end
+        // of the trail: an operator learned THAT a host disagreed and nothing
+        // more. The host does not log it either — a host whose configuration is
+        // valid and self-consistent but different believes it is perfectly
+        // healthy and says nothing — so the only remaining move was to read
+        // juicefsConfigFingerprint in Go and diff env by hand across the fleet.
+        // Meanwhile the host is silently unschedulable for shared volumes.
+        //
+        // Non-secret by construction, which is the point of the design: the
+        // metadata URL is reduced to a digest of a REBUILT identity with the
+        // password excluded, and every other framed field is a filesystem name,
+        // a UUID, an endpoint, a region, a bucket, a prefix, a mount root, a
+        // cache size or a CA digest. Super-admin only, like the rest of this
+        // route.
+        juicefs_config_fingerprint: typeof host.juicefs_config_fingerprint === 'string' ? host.juicefs_config_fingerprint : null,
         compatibility, metrics_age_s: metricsAgeS, metrics,
       };
     });
@@ -492,7 +532,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         attachOps: host.metrics.attach_ops, detachOps: host.metrics.detach_ops, snapshotOps: host.metrics.snapshot_ops, gitOps: host.metrics.git_ops,
         recoveryFailures: host.metrics.recovery_failures, activeAttachments: host.metrics.active_attachments, cacheFreeBytes: host.metrics.cache_free_bytes,
         cachePressure: host.metrics.cache_pressure, mountHealthy: host.metrics.mount_healthy,
-        ...(host.metrics.wire_version === 2 ? {
+        ...(host.metrics.wire_version >= 2 ? {
           cacheUsedBytes: host.metrics.cache_used_bytes, cacheConfiguredBytes: host.metrics.cache_configured_bytes,
           metadataDbHealthy: host.metrics.metadata_db_healthy, metadataDbAgeMillis: host.metrics.metadata_db_age_ms,
           objectStoreHealthy: host.metrics.object_store_healthy, objectStoreAgeMillis: host.metrics.object_store_age_ms,
@@ -502,12 +542,71 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           detachFailures: host.metrics.detach_failures, snapshotLatencyMicros: host.metrics.snapshot_latency_micros,
           snapshotFailures: host.metrics.snapshot_failures, gitLatencyMicros: host.metrics.git_latency_micros, gitFailures: host.metrics.git_failures,
         } : {}),
+        ...(host.metrics.wire_version >= 3 ? {
+          trashMeasured: host.metrics.trash_measured, trashPresent: host.metrics.trash_present,
+          trashRetentionDaysDeclared: host.metrics.trash_retention_days_declared,
+          trashRetentionDaysObserved: host.metrics.trash_retention_days_observed ?? undefined,
+          trashBytes: host.metrics.trash_bytes ?? 0, trashInodes: host.metrics.trash_inodes ?? 0,
+          trashBuckets: host.metrics.trash_buckets ?? 0,
+          trashOldestBucketAgeHours: host.metrics.trash_oldest_bucket_age_hours ?? undefined,
+          trashObservationAgeMillis: host.metrics.trash_observation_age_ms ?? 0,
+        } : {}),
       } as any : null,
     })));
     const aggregateProbe = (field: 'metadata_db_healthy' | 'object_store_healthy', age: 'metadata_db_age_ms' | 'object_store_age_ms') => {
       return aggregateJuicefsDependencyProbe(freshV2Metrics,
         field === 'metadata_db_healthy' ? 'metadataDbHealthy' : 'objectStoreHealthy',
         age === 'metadata_db_age_ms' ? 'metadataDbAgeMillis' : 'objectStoreAgeMillis');
+    };
+    // JuiceFS Trash is ONE tree shared by every host that mounts the
+    // filesystem, so this is deliberately NOT a sum over hosts — that would
+    // multiply the reservoir by the fleet size. Each fresh v3 host is an
+    // independent observation of the same thing; take the most recently
+    // measured one and report how many hosts agreed, so a real disagreement is
+    // visible as a disagreement rather than as extra bytes.
+    //
+    // These bytes are not attributed to any organization or volume, and are not
+    // billed. JuiceFS records only `<parentInode>-<inode>-<name>` per trashed
+    // entry and `rm -rf` trashes the parent directories too, so the path back
+    // to a volume is usually already gone; see the host agent's
+    // juicefsTrashAttributionVerdict.
+    const trashObservers = hostProjection.filter((host) => host.metrics?.wire_version === 3
+      && host.heartbeat_age_s !== null && host.heartbeat_age_s <= 60
+      && host.metrics_age_s !== null && host.metrics_age_s <= 60);
+    const trashMeasuredObservers = trashObservers.filter((host) => host.metrics?.trash_measured === true);
+    const freshestTrash = trashMeasuredObservers
+      .slice()
+      .sort((a, b) => (a.metrics?.trash_observation_age_ms ?? 0) - (b.metrics?.trash_observation_age_ms ?? 0))[0]?.metrics ?? null;
+    const declaredRetentions = [...new Set(trashObservers
+      .map((host) => host.metrics?.trash_retention_days_declared)
+      .filter((days): days is number => typeof days === 'number'))];
+    const observedRetentions = [...new Set(trashObservers
+      .map((host) => host.metrics?.trash_retention_days_observed)
+      .filter((days): days is number => typeof days === 'number'))];
+    const filesystemTrash = {
+      // `state` is what an operator reads first. `unavailable` means no host
+      // could look, which is a different and more urgent thing than an empty
+      // reservoir.
+      state: !trashObservers.length ? 'unavailable' : freshestTrash ? 'measured' : 'unmeasured',
+      observing_hosts: trashObservers.length,
+      measuring_hosts: trashMeasuredObservers.length,
+      bytes: freshestTrash?.trash_bytes ?? null,
+      inodes: freshestTrash?.trash_inodes ?? null,
+      hour_buckets: freshestTrash?.trash_buckets ?? null,
+      oldest_bucket_age_hours: freshestTrash?.trash_oldest_bucket_age_hours ?? null,
+      observation_age_ms: freshestTrash?.trash_observation_age_ms ?? null,
+      // Declared is what the fleet configured; observed is what the filesystem
+      // format record actually says. They must be equal. A gap means a declared
+      // retention was never applied, which is the state that let an unexamined
+      // default govern every tenant's deleted bytes in the first place.
+      retention_days_declared: declaredRetentions.length === 1 ? declaredRetentions[0] : null,
+      retention_days_observed: observedRetentions.length === 1 ? observedRetentions[0] : null,
+      retention_converged: declaredRetentions.length === 1 && observedRetentions.length === 1
+        && declaredRetentions[0] === observedRetentions[0],
+      // A fleet whose hosts declare different retentions is misconfigured and
+      // must not be shown one number.
+      retention_declaration_split: declaredRetentions.length > 1,
+      attribution: 'filesystem-wide: not attributed to an organization or volume, and not billed',
     };
     const summaryRows: any = await db.execute(sql`
       SELECT
@@ -530,6 +629,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         (SELECT COALESCE(sum(logical_bytes), 0)::bigint FROM volume_snapshots WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS snapshot_logical_bytes,
         (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain') AS uncertain_operations,
         (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain' AND manual_required_at IS NOT NULL) AS manual_required_operations,
+        -- Broken out of manual_required_operations on purpose. An operation
+        -- that ran out of bounded retries is a different signal from a host
+        -- receipt that asked for manual recovery: it means the re-drive loop
+        -- gave up, which is the one thing that used to happen silently.
+        (SELECT count(*)::int FROM juicefs_volume_operations
+          WHERE state = 'uncertain' AND manual_required_at IS NOT NULL
+            AND error = 'JuiceFS operation exhausted its bounded retries and requires manual recovery')
+          AS retry_exhausted_operations,
+        -- Terminal failures that are no longer being re-driven. Before bounded
+        -- retry existed every one of these was invisible: nothing selected
+        -- 'failed', and deletion_error reached only a client still polling.
+        (SELECT count(*)::int FROM juicefs_volume_operations
+          WHERE state = 'failed' AND completed_at > NOW() - INTERVAL '24 hours') AS failed_operations_24h,
         (SELECT count(*)::int FROM juicefs_host_enrollments WHERE state = 'uncertain') AS uncertain_enrollments,
         (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state <> 'deleted') AS git_workspaces,
         (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state IN ('retained', 'deleting')) AS git_retained_workspaces,
@@ -590,7 +702,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // host-global health/age—not a URL, database role, bucket or endpoint.
       metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
       object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
+      trash: filesystemTrash,
       expected_fingerprint_recorded: Boolean(expectedFingerprint),
+      // The value each host's own fingerprint above is compared against: what
+      // the host that formatted this filesystem recorded at bootstrap. A
+      // boolean alone cannot be diffed against anything.
+      expected_config_fingerprint: expectedFingerprint ?? null,
       hosts: hostProjection,
       summary,
       uncertain_operations: uncertain,

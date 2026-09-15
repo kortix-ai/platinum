@@ -2194,7 +2194,7 @@ func TestMountSharedVolumeInGuestRetriesPCIProbeWithoutTouchingFusePath(t *testi
 		}
 		return map[string]any{"exit_code": 0}, nil
 	}
-	if err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { sleeps++ }, "sbx_1", "/mnt/data", "tag_1", "ro", 5); err != nil {
+	if err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { sleeps++ }, "sbx_1", "/mnt/data", "tag_1", "ro", 5, true); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 || sleeps != 2 {
@@ -2208,7 +2208,7 @@ func TestMountSharedVolumeInGuestDoesNotRetryTransportTimeout(t *testing.T) {
 		calls++
 		return nil, context.DeadlineExceeded
 	}
-	err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { t.Fatal("unexpected retry sleep") }, "sbx_1", "/mnt/data", "tag_1", "rw", 25)
+	err := mountSharedVolumeInGuestWith(execFn, func(time.Duration) { t.Fatal("unexpected retry sleep") }, "sbx_1", "/mnt/data", "tag_1", "rw", 25, true)
 	if !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
 		t.Fatalf("err=%v calls=%d want deadline error after one call", err, calls)
 	}

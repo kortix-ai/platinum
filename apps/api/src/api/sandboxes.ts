@@ -43,7 +43,7 @@ function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
-  hostCpuRefusePct, hostRamRefusePct,
+  hostCpuRefusePct, hostRamRefusePct, placementExclusions,
   reconcileHostCapacity, newCapacityReconcileDeferral,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
@@ -1217,7 +1217,9 @@ function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifest
  * Volumes attached by pre-0052 writers.  Shared rows are authoritative; the
  * legacy projection is only added when no active attachment row represents it.
  */
-async function currentVolumeAttachmentManifest(sandboxId: string): Promise<VolumeAttachmentManifestEntry[]> {
+type LiveVolumeAttachment = VolumeAttachmentManifestEntry & { state: string; error: string | null };
+
+async function currentVolumeAttachmentManifest(sandboxId: string): Promise<LiveVolumeAttachment[]> {
   const rows = await db.select({
     volumeId: volumes.id,
     type: volumes.type,
@@ -1225,6 +1227,8 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     mountPath: volumeAttachments.mountPath,
     subpath: volumeAttachments.subpath,
     mode: volumeAttachments.mode,
+    state: volumeAttachments.state,
+    error: volumeAttachments.error,
   }).from(volumeAttachments)
     .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
     .where(and(
@@ -1240,6 +1244,12 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     subpath: r.subpath,
     mode: r.mode,
   }));
+  // Attachment health, keyed the same way the manifest is. The manifest itself
+  // is a placement contract and is deliberately narrow (and validated), so the
+  // live state rides alongside it rather than inside it.
+  const health = new Map<string, { state: string; error: string | null }>(
+    rows.map((r) => [`${r.volumeId}\u0000${r.mountPath}`, { state: r.state, error: r.error ?? null }]),
+  );
   const seen = new Set(raw.map((a) => `${a.volumeId}\u0000${a.mountPath}`));
   const legacy = await db.select({
     volumeId: volumes.id,
@@ -1256,7 +1266,10 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     } as const;
     if (!seen.has(`${entry.volumeId}\u0000${entry.mountPath}`)) raw.push(entry);
   }
-  return parseVolumeAttachmentManifest(raw);
+  return parseVolumeAttachmentManifest(raw).map((entry) => ({
+    ...entry,
+    ...(health.get(`${entry.volumeId}\u0000${entry.mountPath}`) ?? { state: 'attached', error: null }),
+  }));
 }
 
 /**
@@ -1275,6 +1288,11 @@ async function lockedVolumeAttachmentManifest(tx: any, sandboxId: string): Promi
        AND v.deleted_at IS NULL
      FOR UPDATE OF a
   `) as Array<{ volume_id: string; type: 'local' | 'shared'; driver: 'local' | 'object_fuse' | 'juicefs' | null; mount_path: string; subpath: string; mode: 'rw' | 'ro'; state: string }>;
+  // A `failed` row here is failed IN PLACE and will not become attached on its
+  // own, so "retry after it becomes attached" would be a dead end. Name the
+  // recovery instead.
+  const dead = rows.find((row) => row.state === 'failed');
+  if (dead) throw new VolumePolicyError('attachment_failed', `volume attachment at ${dead.mount_path} has failed and its transport is not usable; detach the volume before capturing this sandbox`);
   const busy = rows.find((row) => row.state !== 'attached');
   if (busy) throw new VolumePolicyError('attachment_busy', `volume attachment at ${busy.mount_path} is ${busy.state}; retry after it becomes attached or detached`);
 
@@ -3599,7 +3617,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (outcome.kind === 'no_capacity') {
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
-      return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
+      // Say which ready hosts were skipped and why. "no capacity" is the same
+      // answer whether the fleet is full or a healthy host is cordoned, and the
+      // second case sends an operator looking for a resource problem that does
+      // not exist. Best-effort and bounded; never blocks the refusal.
+      const excluded = await placementExclusions(effectiveRegion).catch(() => []);
+      return c.json({
+        error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId,
+        ...(excluded.length ? { excluded_hosts: excluded } : {}),
+      }, 503);
     }
 
     // cold-boot post-tx side effects
@@ -3845,12 +3871,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const volumeAttachments = await currentVolumeAttachmentManifest(sbx.id);
     return c.json({
       ...withPublicRegion(fresh),
+      // `state` and `error` are here because without them a hung mount was
+      // indistinguishable from a working one: the host can now fail an
+      // attachment in place (state `failed`, detached_at still NULL, so the row
+      // stays in this list), and this is where the tenant reads that.
       volume_attachments: volumeAttachments.map((attachment) => ({
         volume_id: attachment.volumeId,
         type: attachment.type,
         mount_path: attachment.mountPath,
         subpath: attachment.subpath,
         mode: attachment.mode,
+        state: attachment.state,
+        error: attachment.error,
       })),
     });
   })

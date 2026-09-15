@@ -146,6 +146,14 @@ func snapshotOrphanSweep() {
 		// exactly this. Sent unconditionally, same as the real beat.
 		"casTrashV": cas.TrashWireVersion,
 		"secretsV":  secretsCapability(),
+		// Same contract, third field. The CP DELETES metadata.runnerKinds when
+		// the beat omits it — "a current agent sends this on every beat
+		// unconditionally, so absence means exactly one thing" — and this probe
+		// is a beat as far as that handler is concerned. Omitting it stripped
+		// the list on every sweep cycle, so hostRunnerKindGate fell back to
+		// microVM-only and a cell-capable host stopped being offered isolate
+		// work until the next 5 s beat put the list back.
+		"runnerKinds": advertisedRunnerKinds(),
 	}
 	sharedCapabilityReason := addSharedVolumeCapability(body)
 	// Same replace-on-beat contract as everything above: the CP writes

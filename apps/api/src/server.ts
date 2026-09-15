@@ -39,6 +39,7 @@ import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
+import { juicefsRecoveryAdminRoute } from './api/juicefsRecoveryAdmin';
 import { providersRoute } from './api/providers';
 import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
 import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
@@ -1925,6 +1926,7 @@ app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
+app.route('/v1/admin', juicefsRecoveryAdminRoute);
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // SDK compatibility endpoints carry their own header-aware authentication and
@@ -2320,6 +2322,12 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_juicefs_host_command_latency_micros_total counter`,
     `# HELP platinum_juicefs_host_metadata_operations_total Aggregate JuiceFS metadata operations since host-agent start.`,
     `# TYPE platinum_juicefs_host_metadata_operations_total counter`,
+    `# HELP platinum_juicefs_client_fuse_ops_total Guest-driven JuiceFS FUSE operations on this host; -1 = not measured.`,
+    `# TYPE platinum_juicefs_client_fuse_ops_total counter`,
+    `# HELP platinum_juicefs_client_meta_ops_total Guest-driven JuiceFS metadata operations on this host; -1 = not measured.`,
+    `# TYPE platinum_juicefs_client_meta_ops_total counter`,
+    `# HELP platinum_juicefs_client_object_requests_total Guest-driven JuiceFS object-store requests on this host; -1 = not measured.`,
+    `# TYPE platinum_juicefs_client_object_requests_total counter`,
     `# HELP platinum_juicefs_host_metadata_errors_total Aggregate JuiceFS metadata operation errors since host-agent start.`,
     `# TYPE platinum_juicefs_host_metadata_errors_total counter`,
     `# HELP platinum_juicefs_host_metadata_latency_micros_total Aggregate JuiceFS metadata latency in microseconds since host-agent start.`,
@@ -2401,7 +2409,11 @@ app.get('/metrics', async (c) => {
     const juicefsAge = Number.isFinite(juicefsAt) ? Math.max(0, Math.floor((Date.now() - juicefsAt) / 1000)) : -1;
     const juicefsFresh = juicefs !== null && juicefsAge >= 0 && juicefsAge <= 60;
     const juicefsInt = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
-    const juicefsV2 = juicefs?.version === 2 ? juicefs : null;
+    // v3 is v2 plus the trash block, so every v2 series must keep reporting for
+    // a v3 host. `=== 2` here would have silently turned 20 host series to -1
+    // the moment the fleet rolled.
+    const juicefsV2 = juicefs?.version === 2 || juicefs?.version === 3 ? juicefs : null;
+    const juicefsV3 = juicefs?.version === 3 ? juicefs : null;
     const juicefsV2Int = (value: unknown) => juicefsFresh && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
     const jlbl = `{host_id="${r.id}"}`;
     juicefsHostLines.push(`platinum_juicefs_host_mount_healthy${jlbl} ${juicefsFresh && typeof juicefs.mountHealthy === 'boolean' ? (juicefs.mountHealthy ? 1 : 0) : -1}`);
@@ -2412,6 +2424,15 @@ app.get('/metrics', async (c) => {
     juicefsHostLines.push(`platinum_juicefs_host_command_errors_total${jlbl} ${juicefsInt(juicefs?.commandErrors)}`);
     juicefsHostLines.push(`platinum_juicefs_host_command_latency_micros_total${jlbl} ${juicefsInt(juicefs?.commandLatencyMicros)}`);
     juicefsHostLines.push(`platinum_juicefs_host_metadata_operations_total${jlbl} ${juicefsInt(juicefs?.metadataOps)}`);
+    // `metadata_operations_total` above is the AGENT's own control calls, which
+    // move with fleet management and not with tenant I/O: a filesystem serving
+    // a heavy guest and one serving nobody produced the same line. These three
+    // are read off the client's metrics page and are the ones that answer "is
+    // anything actually using this filesystem". -1 is the host telling us its
+    // scrape found no reading, which is not the same claim as zero ops.
+    juicefsHostLines.push(`platinum_juicefs_client_fuse_ops_total${jlbl} ${juicefsInt(juicefs?.clientFuseOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_client_meta_ops_total${jlbl} ${juicefsInt(juicefs?.clientMetaOps)}`);
+    juicefsHostLines.push(`platinum_juicefs_client_object_requests_total${jlbl} ${juicefsInt(juicefs?.clientObjectRequests)}`);
     juicefsHostLines.push(`platinum_juicefs_host_metadata_errors_total${jlbl} ${juicefsInt(juicefs?.metadataErrors)}`);
     juicefsHostLines.push(`platinum_juicefs_host_metadata_latency_micros_total${jlbl} ${juicefsInt(juicefs?.metadataLatencyMicros)}`);
     juicefsHostLines.push(`platinum_juicefs_host_object_store_errors_total${jlbl} ${juicefsInt(juicefs?.objectStoreErrors)}`);
@@ -2439,6 +2460,28 @@ app.get('/metrics', async (c) => {
       juicefsHostLines.push(`platinum_juicefs_host_lifecycle_latency_micros_total${kindLabel} ${juicefsV2Int(latency)}`);
       juicefsHostLines.push(`platinum_juicefs_host_lifecycle_failures_total${kindLabel} ${juicefsV2Int(failures)}`);
     }
+    // JuiceFS Trash: bytes a tenant deleted that are still occupying object
+    // storage, outside every volume quota, until the retention expires. -1 is
+    // "not measured", which is a different and much more interesting state than
+    // zero. No label names an org, a volume, or a path: the figure is
+    // filesystem-wide by design, not by omission.
+    //
+    // The series say `filesystem`, not `host`, on purpose, even though they
+    // carry host_id. `.trash` is ONE tree shared by every host that mounts the
+    // filesystem, so every host reports the SAME number from its own vantage
+    // point: `sum()` over these multiplies the reservoir by the fleet size.
+    // `max()` is the reading, and a spread between hosts is a measurement
+    // disagreement worth investigating, not more bytes.
+    const juicefsTrashOk = juicefsFresh && juicefsV3 !== null && juicefsV3.trashMeasured;
+    const juicefsTrashInt = (value: unknown) => juicefsTrashOk && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1;
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_measured${jlbl} ${juicefsFresh && juicefsV3 ? (juicefsV3.trashMeasured ? 1 : 0) : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_bytes${jlbl} ${juicefsTrashInt(juicefsV3?.trashBytes)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_inodes${jlbl} ${juicefsTrashInt(juicefsV3?.trashInodes)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_buckets${jlbl} ${juicefsTrashInt(juicefsV3?.trashBuckets)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_oldest_bucket_age_hours${jlbl} ${juicefsTrashInt(juicefsV3?.trashOldestBucketAgeHours)}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_retention_days_declared${jlbl} ${juicefsFresh && juicefsV3 ? juicefsV3.trashRetentionDaysDeclared : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_retention_days_observed${jlbl} ${juicefsFresh && juicefsV3 && typeof juicefsV3.trashRetentionDaysObserved === 'number' ? juicefsV3.trashRetentionDaysObserved : -1}`);
+    juicefsHostLines.push(`platinum_juicefs_filesystem_trash_observation_age_ms${jlbl} ${juicefsFresh && juicefsV3 ? juicefsV3.trashObservationAgeMillis : -1}`);
     juicefsHostLines.push(`platinum_juicefs_host_metrics_age_s${jlbl} ${juicefsAge}`);
   }
   const lines = [

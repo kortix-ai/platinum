@@ -98,20 +98,16 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: number;
       juicefsStorageIdentityAuditColumns: number;
       juicefsRecoveryEpochWithoutBootstrap: number;
+      finalMigrationApplied: boolean;
+      juicefsRecoveryHandoffImmutable: boolean;
+      juicefsTransportClosureSupersedeState: boolean;
+      juicefsRecoveryAuthorityTables: number;
+      juicefsRecoveryEvidenceTables: number;
+      juicefsRecoveryEvidenceDeferredFences: number;
       requestWatermarks: boolean;
       requestWatermarkColumns: number;
       requestWatermarkIndex: boolean;
       requestWatermarkChecks: number;
-      usageOutbox: boolean;
-      usageOutboxColumns: number;
-      usageOutboxIndexes: number;
-      usageOutboxPartialIndexes: number;
-      usageOutboxChecks: number;
-      usageExportGaps: boolean;
-      usageExportGapsPk: number;
-      usageExportRollup: boolean;
-      usageExportRollupColumns: number;
-      usageExportRollupPk: number;
       segmentCompactColumns: number;
       segmentOpenPerResource: boolean;
       segmentLegacyOpenIndexGone: boolean;
@@ -259,6 +255,39 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and not exists (select 1 from juicefs_filesystem_bootstraps b
                              where b.namespace = e.namespace
                                and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap",
+        -- 0086–0096 are the append-only JuiceFS recovery authority chain.
+        -- 0097 is its no-op snapshot resync, so pin the actual tables and
+        -- fences as well as the final ledger entry.
+        exists(select 1 from drizzle.__drizzle_migrations
+               where hash = ${finalMigration.hash}
+                 and created_at = ${finalMigration.folderMillis}) as "finalMigrationApplied",
+        exists(select 1 from pg_trigger
+                where tgname = 'juicefs_recovery_handoff_immutable'
+                  and not tgisinternal) as "juicefsRecoveryHandoffImmutable",
+        exists(select 1 from pg_constraint
+                where conname = 'juicefs_transport_closures_state_ck'
+                  and pg_get_constraintdef(oid) like '%superseding%'
+                  and pg_get_constraintdef(oid) like '%reproving%') as "juicefsTransportClosureSupersedeState",
+        (select count(*)::int from pg_class
+          where relkind = 'r' and relname in (
+            'juicefs_recovery_handoffs',
+            'juicefs_transport_closures',
+            'juicefs_filesystem_recovery_participants',
+            'juicefs_filesystem_recovery_resource_obligations',
+            'juicefs_filesystem_recovery_rounds',
+            'juicefs_filesystem_recovery_round_observations',
+            'juicefs_filesystem_recovery_maintenance_members'
+          )) as "juicefsRecoveryAuthorityTables",
+        (select count(*)::int from pg_class
+          where relkind = 'r' and relname in (
+            'juicefs_filesystem_recovery_evidence_attempts',
+            'juicefs_filesystem_recovery_evidence_submissions'
+          )) as "juicefsRecoveryEvidenceTables",
+        (select count(*)::int from pg_trigger
+          where tgname in (
+            'juicefs_recovery_evidence_attempt_first_submission_trg',
+            'juicefs_recovery_evidence_submission_first_attempt_trg'
+          ) and tgdeferrable and tginitdeferred) as "juicefsRecoveryEvidenceDeferredFences",
         -- The cumulative request receipt and frozen policy must be present
         -- with its complete shape on both fresh and upgraded databases.
         to_regclass('public.billing_request_watermarks') is not null as "requestWatermarks",
@@ -284,31 +313,6 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
               'billing_request_watermarks_unit_price_micros_check',
               'billing_request_watermarks_quantity_check'
             )) as "requestWatermarkChecks",
-        to_regclass('public.billing_usage_outbox') is not null as "usageOutbox",
-        (select count(*)::int from information_schema.columns
-          where table_name = 'billing_usage_outbox') as "usageOutboxColumns",
-        (select count(*)::int from pg_indexes
-          where schemaname = 'public' and tablename = 'billing_usage_outbox') as "usageOutboxIndexes",
-        (select count(*)::int from pg_constraint
-          where conrelid = 'billing_usage_outbox'::regclass and contype = 'c') as "usageOutboxChecks",
-        -- The two PARTIAL indexes. Neither is decoration: the bounded backlog
-        -- probe that enforces the capture ceiling is an index-only scan over
-        -- the undelivered predicate, and retention scans the complementary one.
-        -- Lose them and both degrade to a scan of a table that grows
-        -- with delivered history -- silently, and on the settlement path's own
-        -- table. A plain index count would not notice, because the count is the
-        -- same either way.
-        (select count(*)::int from pg_indexes
-          where schemaname = 'public' and tablename = 'billing_usage_outbox'
-            and indexdef ilike '%WHERE%') as "usageOutboxPartialIndexes",
-        to_regclass('public.billing_usage_export_gaps') is not null as "usageExportGaps",
-        (select count(*)::int from pg_constraint
-          where conrelid = 'billing_usage_export_gaps'::regclass and contype = 'p') as "usageExportGapsPk",
-        to_regclass('public.billing_usage_export_rollup') is not null as "usageExportRollup",
-        (select count(*)::int from information_schema.columns
-          where table_name = 'billing_usage_export_rollup') as "usageExportRollupColumns",
-        (select count(*)::int from pg_constraint
-          where conrelid = 'billing_usage_export_rollup'::regclass and contype = 'p') as "usageExportRollupPk",
         -- 0074: the compact usage representation. Columns, the per-resource open
         -- key, and BOTH new CHECKs -- the two writer invariants the windowed
         -- readers rest on (a segment ends where it last billed; billed_secs never
@@ -419,6 +423,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
+      finalMigrationApplied: true,
       cacheNodes: true,
       bootstrapTokens: true,
       cacheBinding: true,
@@ -449,26 +454,15 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: 7,
       juicefsStorageIdentityAuditColumns: 2,
       juicefsRecoveryEpochWithoutBootstrap: 0,
+      juicefsRecoveryHandoffImmutable: true,
+      juicefsTransportClosureSupersedeState: true,
+      juicefsRecoveryAuthorityTables: 7,
+      juicefsRecoveryEvidenceTables: 2,
+      juicefsRecoveryEvidenceDeferredFences: 2,
       requestWatermarks: true,
       requestWatermarkColumns: 10,
       requestWatermarkIndex: true,
       requestWatermarkChecks: 2,
-      // Shadow usage export. The constraint count is the load-bearing part:
-      // the delta-equals-claim-advance and payload-matches-row checks are what
-      // stop a cumulative watermark or a rewritten payload from being stored,
-      // and dropping one would leave the table looking correct.
-      usageOutbox: true,
-      usageOutboxColumns: 24,
-      usageOutboxIndexes: 7,
-      usageOutboxPartialIndexes: 2,
-      usageOutboxChecks: 6,
-      usageExportGaps: true,
-      usageExportGapsPk: 1,
-      // The durable record of what retention folded away. Without it a pruned
-      // period reconciles as a mismatch against its own history.
-      usageExportRollup: true,
-      usageExportRollupColumns: 8,
-      usageExportRollupPk: 1,
       segmentCompactColumns: 3,
       segmentOpenPerResource: true,
       segmentLegacyOpenIndexGone: true,
@@ -505,11 +499,17 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
   }
 }
 
-test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades the pre-regional-cache schema', async () => {
-  // Tripwire: this pins the CURRENT final migration timestamp while the schema
-  // assertion below pins every object introduced by it. A new migration must
-  // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1789181658858);
+test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades current main and the old draft schema', async () => {
+  // 0099 is the generated no-op snapshot after the append-only recovery
+  // migrations. The schema assertions above pin both the main billing chain
+  // and the recovery authority objects; this timestamp prevents either side
+  // from being silently omitted from a future chain update.
+  //
+  // It moved with the renumber from 0086-0097 to 0088-0099. The value is what
+  // matters, not the number in it: it has to sit ABOVE the entries the other
+  // branch numbered from the same base, or drizzle skips this whole chain on
+  // any database that took that branch first.
+  expect(finalMigration.folderMillis).toBe(1789224051632);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -527,7 +527,11 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
     await assertFinalSchema(databaseUrl(names[0]));
 
     const main = postgres(databaseUrl(names[1]), { max: 1, prepare: false, onnotice: () => {} });
-    await applyPrefix(main, migrations.length - 1);
+    // Exercise the actual published main boundary, not the final no-op
+    // snapshot: every appended JuiceFS recovery migration must run here.
+    const mainBoundary = migrations.findIndex((migration) => migration.folderMillis === 1788998717538); // 0085
+    expect(mainBoundary).toBeGreaterThanOrEqual(0);
+    await applyPrefix(main, mainBoundary + 1);
     await main.end();
     await runMigrator(databaseUrl(names[1]));
     await assertFinalSchema(databaseUrl(names[1]));

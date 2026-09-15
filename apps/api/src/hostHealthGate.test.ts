@@ -98,9 +98,17 @@ test('ram_alloc_ratio can express overcommit, and only while the measured gate e
 test('the measured RAM refuse gates NEW placement only, never the pinned-host paths', () => {
   const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
   const code = SRC.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
-  // Exactly one USE, inside hostHealthGate — every consumer inherits it from
-  // there (candidate WHERE, /status), so there is no second copy to drift.
-  expect((code.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
+  // Two USES, and only two. hostHealthGate is the DECISION — every consumer
+  // inherits it from there (candidate WHERE, /status), so there is no second
+  // copy of the decision to drift. placementExclusions is the REPORT: it
+  // classifies which predicate a ready host failed so a refusal can say why,
+  // and it has to name the same thresholds to do that. Drift there mis-labels
+  // an exclusion; it can never mis-place a sandbox, which is the thing this
+  // test exists to prevent.
+  const uses = code.match(/\$\{hostRamRefusePct\(\)\}/g) ?? [];
+  expect(uses.length).toBe(2);
+  const report = code.slice(code.indexOf('export async function placementExclusions'), code.indexOf('// Can this host EXECUTE this runtime?'));
+  expect((report.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
   const gate = code.slice(code.indexOf('export const hostHealthGate'), code.indexOf('const WORST_CASE_ROOTFS_BYTES'));
   expect(gate).toContain('hostRamRefusePct()');
   // …and no hand-inlined copy on the pinned-host UPDATEs, the way cpu% has one.

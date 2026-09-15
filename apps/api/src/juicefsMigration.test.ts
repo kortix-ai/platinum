@@ -10,6 +10,7 @@ const postDrainRecoveryMigration = await Bun.file(new URL('../drizzle/migrations
 const operationKinds = await Bun.file(new URL('./juicefsVolumeOperations.ts', import.meta.url)).text();
 const journal = await Bun.file(new URL('../drizzle/migrations/meta/_journal.json', import.meta.url)).text();
 const driverValidate = await Bun.file(new URL('../migrations/2026-08-30-juicefs-driver-validate.sql', import.meta.url)).text();
+const transportClosureMigration = await Bun.file(new URL('../drizzle/migrations/0089_juicefs_transport_closures.sql', import.meta.url)).text();
 
 test('JuiceFS migration preserves legacy one-RW fence while scoping it away from the new driver', () => {
   expect(migration).toContain('UPDATE "volumes" SET "driver" = CASE WHEN "type" = \'local\' THEN \'local\' ELSE \'object_fuse\' END');
@@ -20,6 +21,14 @@ test('JuiceFS migration preserves legacy one-RW fence while scoping it away from
   expect(migration).toContain('DROP INDEX IF EXISTS "shared_volume_rw_capabilities_one_open_volume_uq"');
   expect(migration).toContain('CREATE UNIQUE INDEX "shared_volume_rw_capabilities_one_open_object_fuse_volume_uq"');
   expect(migration).toContain('"driver" = \'object_fuse\' AND "state" IN (\'opening\', \'open\', \'closing\')');
+});
+
+test('supplementary transport closure is a separate Development-only immutable journal', () => {
+  expect(transportClosureMigration).toContain('CREATE TABLE "juicefs_transport_closures"');
+  expect(transportClosureMigration).toContain('"namespace" = \'development\'');
+  expect(transportClosureMigration).toContain('"transport_closure_id"');
+  expect(transportClosureMigration).toContain('"juicefs_transport_closure_v" integer NOT NULL DEFAULT 0');
+  expect(transportClosureMigration).not.toContain('UPDATE "juicefs_filesystem_recovery_epochs" SET "root_transport_recovery_manifest_complete"');
 });
 
 test('driver invariants reject mismatch and mutation while preserving the existing Local|Shared type', () => {

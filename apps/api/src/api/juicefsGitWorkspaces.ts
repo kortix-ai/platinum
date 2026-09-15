@@ -1182,7 +1182,14 @@ export async function reconcileJuicefsGitProjectUsage(limit = 20): Promise<numbe
     eq(juicefsGitProjects.state, 'ready'), isNull(juicefsGitProjects.deletedAt),
     isNull(juicefsGitProjects.usageOperationId),
     sql`(${juicefsGitProjects.usageReconciledAt} IS NULL OR ${juicefsGitProjects.usageReconciledAt} < NOW() - INTERVAL '15 minutes')`,
-  )).orderBy(juicefsGitProjects.usageReconciledAt).limit(Math.min(Math.max(limit, 0), 50));
+    // NULLS FIRST for the same reason as the volume sampler
+    // (reconciler.reconcileScheduledJuicefsUsage): a NULL usage_reconciled_at is
+    // "never observed", i.e. the oldest a project can be, and Postgres' default
+    // ASC NULLS LAST sorted exactly those to the back of the queue. Milder here
+    // than for volumes — this drains up to 50 per cycle rather than 1 — but the
+    // priority was still inverted.
+  )).orderBy(sql`${juicefsGitProjects.usageReconciledAt} ASC NULLS FIRST`)
+    .limit(Math.min(Math.max(limit, 0), 50));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
   let scheduled = 0;
   for (const candidate of candidates) {

@@ -195,7 +195,16 @@ export async function reconcileJuicefsUsageEvidenceOutbox(limit = 50): Promise<n
   for (let i = 0; i < Math.min(Math.max(limit, 0), 100); i++) {
     const item: (PendingEvidenceDelivery & { skipped?: boolean }) | null = await db.transaction(async (tx) => {
       const rows = await tx.execute(sql`
-        SELECT o.id AS outbox_id, o.org_id, o.volume_id, o.sample_id, s.reconciliation_generation
+        -- Alias to the exact camelCase keys PendingEvidenceDelivery declares.
+        -- tx.execute returns raw driver rows, so a bare "o.org_id" arrives as
+        -- org_id and every read of next.orgId / next.outboxId is undefined --
+        -- which the as Array<PendingEvidenceDelivery> cast below cannot
+        -- catch. The undefined then reached the UPDATE's WHERE as a bind
+        -- parameter, postgres-js refused it with UNDEFINED_VALUE, and because
+        -- cycle() is a flat await chain that throw took out every reconciler
+        -- step after this one, on every tick that found a pending row.
+        SELECT o.id AS "outboxId", o.org_id AS "orgId", o.volume_id AS "volumeId",
+               o.sample_id AS "sampleId", s.reconciliation_generation AS "reconciliationGeneration"
           FROM ${juicefsUsageEvidenceOutbox} o
           JOIN ${juicefsUsageEvidenceSamples} s ON s.id = o.sample_id
          WHERE o.state = 'pending' AND o.available_at <= NOW()
