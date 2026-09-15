@@ -221,10 +221,23 @@ type juicefsHeartbeatMetrics struct {
 	SnapshotOps           int64 `json:"snapshotOps"`
 	GitOps                int64 `json:"gitOps"`
 	RecoveryFailures      int64 `json:"recoveryFailures"`
-	ActiveAttachments     int64 `json:"activeAttachments"`
-	CacheFreeBytes        int64 `json:"cacheFreeBytes"`
-	CachePressure         bool  `json:"cachePressure"`
-	MountHealthy          bool  `json:"mountHealthy"`
+	// Tenant-side totals read from the client's own /metrics page. MetadataOps
+	// above counts only the AGENT's control calls, so a filesystem under heavy
+	// guest load and one doing nothing at all reported the same number; these
+	// are the counters that actually move with tenant I/O. Optional on the wire
+	// so an older control plane simply ignores them.
+	//
+	// Pointers, because a failed scrape must OMIT them rather than send zero.
+	// These reach millions on a working filesystem, and a zero on the one beat
+	// the local listener refused is a counter reset: `rate()` would bill the
+	// whole accumulated total as a one-scrape spike. Absent is "not measured".
+	ClientFuseOps        *int64 `json:"clientFuseOps,omitempty"`
+	ClientMetaOps        *int64 `json:"clientMetaOps,omitempty"`
+	ClientObjectRequests *int64 `json:"clientObjectRequests,omitempty"`
+	ActiveAttachments    int64  `json:"activeAttachments"`
+	CacheFreeBytes       int64  `json:"cacheFreeBytes"`
+	CachePressure        bool   `json:"cachePressure"`
+	MountHealthy         bool   `json:"mountHealthy"`
 	// v2 is emitted only behind the explicit development carrier switch after
 	// CP's version-gated allowlist is deployed. omitempty preserves the exact
 	// v1 wire shape during a staggered rollout.
@@ -345,11 +358,14 @@ func juicefsHeartbeatMetricSnapshot() juicefsHeartbeatMetrics {
 		return m
 	}
 	m.MountHealthy = juicefsRuntimeHealthy(c)
-	scrapedMetadataErrors, objectStoreErrors := juicefsScrapeMountErrors()
+	scrapedMetadataErrors, objectStoreErrors, clientFuseOps, clientMetaOps, clientObjectRequests := juicefsScrapeMountErrors()
 	if scrapedMetadataErrors > m.MetadataErrors {
 		m.MetadataErrors = scrapedMetadataErrors
 	}
 	m.ObjectStoreErrors = objectStoreErrors
+	if clientFuseOps >= 0 {
+		m.ClientFuseOps, m.ClientMetaOps, m.ClientObjectRequests = &clientFuseOps, &clientMetaOps, &clientObjectRequests
+	}
 	var stat syscall.Statfs_t
 	if syscall.Statfs(c.CacheDir, &stat) == nil && stat.Bavail <= uint64(^uint64(0)>>1)/uint64(stat.Bsize) {
 		m.CacheFreeBytes = int64(stat.Bavail * uint64(stat.Bsize))
@@ -418,8 +434,9 @@ func juicefsApplyTrashMetrics(m *juicefsHeartbeatMetrics, c juicefsConfig, now t
 // Keep scrape interpretation deliberately aggregate-only: labels (which could
 // contain an object key or tenant detail in a future client) are discarded and
 // only the maximum matching error counter is retained. A scrape failure is
-// represented by mount health/capability, never an invented error value.
-func juicefsScrapeMountErrors() (metadataErrors, objectErrors int64) {
+// represented by mount health/capability, never an invented error value; the
+// tenant-op counts come back -1 for the same reason, since zero is a reading.
+func juicefsScrapeMountErrors() (metadataErrors, objectErrors, fuseOps, metaOps, objectRequests int64) {
 	return juicefsScrapeMountErrorsAt("http://127.0.0.1:9567/metrics")
 }
 
@@ -441,7 +458,7 @@ func juicefsScrapeMountMetricName(sample string) string {
 	return sample
 }
 
-func juicefsScrapeMountErrorsAt(url string) (metadataErrors, objectErrors int64) {
+func juicefsScrapeMountErrorsAt(url string) (metadataErrors, objectErrors, fuseOps, metaOps, objectRequests int64) {
 	// Unchanged, and it is the heartbeat's latency contract: this runs on every
 	// beat. The timeout covers the body read too, which is why it is worth
 	// saying what the read now costs — a full streamed read of allen-metal's
@@ -449,11 +466,11 @@ func juicefsScrapeMountErrorsAt(url string) (metadataErrors, objectErrors int64)
 	client := http.Client{Timeout: 250 * time.Millisecond}
 	resp, err := client.Get(url)
 	if err != nil {
-		return 0, 0
+		return 0, 0, -1, -1, -1
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, 0
+		return 0, 0, -1, -1, -1
 	}
 	// ONE Read IS NOT THE BODY. This used to be `buf := make([]byte, 256<<10);
 	// n, _ := resp.Body.Read(buf)`, which returns whatever one chunk the
@@ -472,6 +489,21 @@ func juicefsScrapeMountErrorsAt(url string) (metadataErrors, objectErrors int64)
 			continue
 		}
 		name := strings.ToLower(juicefsScrapeMountMetricName(fields[0]))
+		// Sum the tenant-op histogram counts across every label set before the
+		// error filter below drops them. These are the only series on this page
+		// that move with guest I/O rather than with the agent's own calls.
+		if strings.HasSuffix(name, "_durations_histogram_seconds_count") {
+			if value, err := strconv.ParseFloat(fields[1], 64); err == nil && value >= 0 && value <= float64(juicefsMetricsMaxCounter) {
+				switch {
+				case strings.Contains(name, "fuse_ops"):
+					fuseOps += int64(value)
+				case strings.Contains(name, "meta_ops"):
+					metaOps += int64(value)
+				case strings.Contains(name, "object_request"):
+					objectRequests += int64(value)
+				}
+			}
+		}
 		if !strings.Contains(name, "error") {
 			continue
 		}
@@ -493,7 +525,7 @@ func juicefsScrapeMountErrorsAt(url string) (metadataErrors, objectErrors int64)
 			metadataErrors = count
 		}
 	}
-	return metadataErrors, objectErrors
+	return metadataErrors, objectErrors, fuseOps, metaOps, objectRequests
 }
 
 type juicefsConfig struct {
