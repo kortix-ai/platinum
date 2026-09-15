@@ -20,8 +20,8 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { isDurableJuicefsMutationRoute, isReplayableJuicefsRequest, juicefsIdentityScope, sameJuicefsIdentityScope } from '@/lib/juicefs-durable-request';
 import { userFacingStorageError, volumeKindLabel } from '@/lib/storage-vocabulary';
-import { volumeMountPath, volumeMountPathsCollide, mountRootBlockedBy } from '@/lib/volume-mount-path';
-import { loadOccupiedVolumeMounts, settledMountPath } from '@/lib/volume-mount-lookup';
+import { volumeMountPath, mountRootBlockedBy } from '@/lib/volume-mount-path';
+import { loadOccupiedVolumeMounts, automaticMountPlan, attachVolumeAutomatically, AutomaticMountError } from '@/lib/volume-mount-lookup';
 import { formatFileCount, fileCountNotice } from '@/lib/file-count-usage';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
@@ -7705,7 +7705,7 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
             return;
           }
           setTargetStatus(localTarget.id, { status: 'attached' });
-          toast.success(`Local Volume created · attached at ${mount}`);
+          toast.success(`Local Volume created and attached`);
         } else if (r.warning) toast.success(`volume created (${r.warning})`);
         else toast.success('Local Volume created');
         setCreatedVolume(null); setPartialError('');
@@ -7776,7 +7776,7 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
         // The path does not exist until the server mints an id, so there is
         // nothing to interpolate here — never a bare "/mnt/null".
         h('span', { id: 'new-volume-mount-location', className: 'text-[10px] text-zinc-600 leading-snug' },
-          'Assigned at create: /mnt/<volume id>'),
+          'Storage location is assigned automatically.'),
       ),
       // Volume type picker: one storage volume, with sandbox connections for Shared.
       // Selection accents the connections without recoloring the whole diagram.
@@ -7904,17 +7904,10 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
   const volHost = volume.hostId ?? volume.host_id;
   const driver = volumeDriver(volume);
   const shared = driver === 'object_fuse' || driver === 'juicefs';
-  // The volume's id is known here, unlike at create time, so its path is its
-  // SETTLED one: wherever it already lives, if it lives anywhere. A live
-  // attachment wins first (this join must land next to the others, e.g. a
-  // Shared Volume already mounted at /mnt/shared on two sandboxes), then a
-  // Local volume's own row (attached or not, its mount_path was fixed at
-  // create), and only a volume with no location yet falls back to a fresh
-  // `/mnt/<id>` derivation.
-  const mount = settledMountPath({
+  const mountPlan = automaticMountPlan({
     volumeId: volume.id, shared,
     localMountPath: volume.mountPath ?? volume.mount_path,
-    byVolume: mountsByVolume,
+    byVolume: mountsByVolume, occupied: occupiedMounts.get(target),
   });
   useEffect(() => {
     api.get('/v1/sandboxes?paginated=true&limit=200').then(r => {
@@ -7941,15 +7934,8 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
     });
     return () => { cancelled = true; };
   }, [api, volumes, mountsLoadRevision]);
-  const mountConflict = target
-    ? occupiedMounts.get(target)?.find(entry => volumeMountPathsCollide(entry.path, mount))
-    : null;
   const submit = async () => {
-    if (!target || !mutationsAvailable || mountsLoading) return;
-    if (mountConflict) {
-      toast.error(`${mount} conflicts with ${mountConflict.holder} on that sandbox — detach it first or choose another sandbox`);
-      return;
-    }
+    if (!target || busy || !mutationsAvailable || mountsLoading || mountPlan.kind !== 'available') return;
     // An unverified mount set must never be treated as an empty one — a click
     // beating a failed hydration must not proceed as if the sandbox were clear.
     if (mountsLoadFailed) {
@@ -7957,16 +7943,31 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
       return;
     }
     setBusy(true);
-    const intent = `volume-attach:${volume.id}:${target}:${mount}:${shared ? '' : '-'}:${shared ? mode : '-'}`;
-    try { const path = `/v1/volumes/${volume.id}/attach`; const body = { sandbox_id: target, mount_path: mount, ...(shared ? { subpath: '', mode } : {}) }; const result = await api.post(path, body, driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }) : undefined);
+    try {
+      const outcome = await attachVolumeAutomatically({
+        api, volumeId: volume.id, sandboxId: target, shared,
+        localMountPath: volume.mountPath ?? volume.mount_path,
+        attach: async (mount) => {
+          const intent = `volume-attach:${volume.id}:${target}:${mount}:${shared ? '' : '-'}:${shared ? mode : '-'}`;
+          const path = `/v1/volumes/${volume.id}/attach`;
+          const body = { sandbox_id: target, mount_path: mount, ...(shared ? { subpath: '', mode } : {}) };
+          const result = await api.post(path, body, driver === 'juicefs' ? juicefsRequestOpts(juicefsScope, intent, { method: 'POST', path, body }) : undefined);
           const operationId = driver === 'juicefs' ? trackJuicefsIntent(juicefsScope, intent, result) : null;
           if (operationId) onOperation?.(operationId);
-          toast.success(result?.state === 'pending' ? `attach queued for ${target.slice(0, 22)} at ${mount}` : `attached to ${target.slice(0, 22)} at ${mount}`); onDone();
+          return result;
+        },
+      });
+      toast.success(outcome.kind === 'assigned' ? 'This volume is already assigned to this sandbox.'
+        : outcome.result?.state === 'pending' ? 'Volume attachment queued.' : 'Volume attached.');
+      onDone();
     } catch (e) {
-      // The shared API wrapper intentionally suppresses polling-style 409
-      // toasts. Attach is an explicit user action, so surface collision and
-      // lease conflicts here instead of leaving a failed click unexplained.
-      if (e?.status === 409) toast.error(apiErrorSummary(e?.body) || String(e?.message || 'volume attachment conflicts with an existing mount'));
+      if (e instanceof AutomaticMountError) toast.error(e.message);
+      else if (e?.status === 409) toast.error(e?.body?.error === 'mount path is already attached on this sandbox'
+        ? 'Storage changed while attaching. Please try again.'
+        : apiErrorSummary(e?.body) || 'Volume could not be attached. Please try again.');
+      // Refresh after any failure, including a lost response. A reserved
+      // attachment must not look like a new free slot.
+      setMountsLoadRevision(n => n + 1);
     } finally { setBusy(false); }
   };
   const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;
@@ -7977,19 +7978,11 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
       shared ? (driver === 'juicefs' ? 'This volume attaches only to hosts that can currently serve it. The guest receives no storage credentials.' : 'Shared Volumes may attach to any eligible host. The guest receives no storage credentials.') : 'Local Volumes live on one host, so the sandbox must be on the same host.',
     ),
     h('div', { className: 'text-[11px] text-zinc-500 mb-3', role: 'status' },
-      'This volume will be available at ',
-      // While the existing-mounts lookup is still in flight, `mount` is only
-      // a provisional guess (settledMountPath falls back to an id-derived
-      // path until `byVolume` resolves) — never advertise it as settled. A
-      // hung lookup now times out (see loadOccupiedVolumeMounts) and flips
-      // to the Retry banner instead of hanging this placeholder forever.
-      mountsLoading
-        ? h('span', { className: 'font-mono text-zinc-500 italic' }, 'verifying…')
-        : h('span', { className: 'font-mono text-zinc-400' }, mount)),
+      mountsLoading ? 'Checking storage availability…' : 'Storage location is assigned automatically.'),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
         h('div', { className: 'label' }, shared ? 'sandbox' : `sandbox (${sameHostCount} on the same host)`),
-        h(PlatinumSelect, { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
+        h(PlatinumSelect, { value: target, onChange: e => setTarget(e.target.value), disabled: busy, className: 'input mb-3' },
           sandboxes.length === 0
             ? h('option', { value: '', disabled: true }, 'no running sandboxes')
             : sandboxes.map(s => {
@@ -8001,17 +7994,19 @@ function VolumeAttachModal({ api, volume, volumes, juicefsScope, mutationsAvaila
         ),
         !shared && sameHostCount === 0 && sandboxes.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
           'None of your running sandboxes share a host with this volume. Create a new volume and pick the sandbox there instead.'),
-        mountConflict && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2 mb-3' },
-          `${mount} conflicts with ${mountConflict.holder} on this sandbox. Detach it first or choose another sandbox.`),
+        !mountsLoading && !mountsLoadFailed && mountPlan.kind !== 'available' && h('div', {
+          className: 'frame border-zinc-800 text-zinc-400 text-[11px] px-3 py-2 mb-3', role: 'status',
+        }, mountPlan.kind === 'assigned' ? 'This volume is already assigned to this sandbox.'
+          : 'This sandbox’s storage layout cannot accept another volume. Choose another sandbox.'),
         mountsLoadFailed && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2 mb-3 flex items-center justify-between gap-3', role: 'alert' },
           h('span', null, 'Couldn’t verify existing mounts. Retry before attaching.'),
           h('button', { type: 'button', className: 'btn-ghost text-[11px]', onClick: () => setMountsLoadRevision(n => n + 1) }, 'retry')),
         shared && h('div', { className: 'grid grid-cols-[96px] gap-3 mb-4' },
-          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'mode'), h(PlatinumSelect, { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'mode'), h(PlatinumSelect, { value: mode, onChange: e => setMode(e.target.value), disabled: busy, className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
         ),
         h('div', { className: 'flex justify-end gap-2' },
           h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
-          h('button', { onClick: submit, disabled: busy || mountsLoading || mountsLoadFailed || !!mountConflict || !target || !mutationsAvailable || (!shared && sameHostCount === 0), className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
+          h('button', { onClick: submit, disabled: busy || mountsLoading || mountsLoadFailed || mountPlan.kind !== 'available' || !target || !mutationsAvailable || (!shared && sameHostCount === 0), className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
         ),
       ),
   );
