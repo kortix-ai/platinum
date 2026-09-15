@@ -761,13 +761,14 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// yields a stale socket/EIO even if a new daemon happens to bind the path.
 	// Quiesce guest writes, wait for rclone's VFS upload queue, and remove the
 	// hotplug device before CH pauses. Metadata survives for clean post-resume
-	// attach; any pause/snapshot failure below reattaches before returning.
+	// attach; any pause/snapshot failure below reattaches BOTH families before returning.
 	sharedVolumeSnapshotMu.Lock()
 	snapshotVolumeFenceHeld := true
 	// JuiceFS attachments first: they are a separate registry and, unlike the
 	// object-FUSE mounts below, were never taken out of the guest before the
 	// snapshot. See quiesceJuiceFSVolumesForPause for what that cost.
-	if err := quiesceJuiceFSVolumesForPause(sandboxID, v); err != nil {
+	juicefsTouched, err := quiesceJuiceFSVolumesForPause(sandboxID, v)
+	if err != nil {
 		sharedVolumeSnapshotMu.Unlock()
 		// A GUEST THAT NEVER ANSWERED IS NOT A REFUSAL, AND MUST NOT BRICK THE STOP.
 		//
@@ -804,12 +805,25 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			return stopDiskOnly(sandboxID, v,
 				"guest gave no JuiceFS mount verdict (virtio-fs transport wedged); memory snap would restore the same dead mount — cold-boot on next start", token)
 		}
+		// A determinate refusal leaves the sandbox RUNNING, so every attachment
+		// this quiesce already took out has to go back. Without this the guest
+		// keeps running with the placeholder over each of them.
+		if rollbackErr := restoreQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "JuiceFS pause quiesce failed"); rollbackErr != nil {
+			return fmt.Errorf("%w; rollback left attachment degraded: %v", err, rollbackErr)
+		}
 		return err
 	}
 	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
 		sharedVolumeSnapshotMu.Unlock()
+		// The JuiceFS family was quiesced first, so it is already out of the
+		// guest by the time this one fails: restore both or the sandbox keeps
+		// running with half its volumes replaced by placeholders.
+		juicefsRollbackErr := restoreQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "JuiceFS pause rollback")
 		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
 			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, rollbackErr)
+		}
+		if juicefsRollbackErr != nil {
+			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, juicefsRollbackErr)
 		}
 		return err
 	}
@@ -824,6 +838,15 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 					retErr = fmt.Errorf("shared-volume pause rollback left attachment degraded: %w", rollbackErr)
 				} else {
 					retErr = fmt.Errorf("%v; shared-volume pause rollback left attachment degraded: %w", retErr, rollbackErr)
+				}
+			}
+			// Same flag, same meaning: it is cleared exactly where CH is being
+			// torn down and start recovery takes over the replay instead.
+			if rollbackErr := restoreQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "pause/snapshot did not complete"); rollbackErr != nil {
+				if retErr == nil {
+					retErr = fmt.Errorf("JuiceFS pause rollback left attachment degraded: %w", rollbackErr)
+				} else {
+					retErr = fmt.Errorf("%v; JuiceFS pause rollback left attachment degraded: %w", retErr, rollbackErr)
 				}
 			}
 		}

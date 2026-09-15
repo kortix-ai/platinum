@@ -7417,6 +7417,12 @@ func juicefsProvePersistedAttachmentTransport(expected juicefsAttachmentState, w
 	if err != nil || !guestMounted {
 		return errors.New("JuiceFS persisted guest mount is not live")
 	}
+	return juicefsProveHostTransportExport(state, wantReadOnly)
+}
+
+// juicefsProveHostTransportExport is the host half of the proof above: the bind
+// export exists and carries the write state the caller expects.
+func juicefsProveHostTransportExport(state juicefsAttachmentState, wantReadOnly bool) error {
 	export := filepath.Join(juicefsAttachmentRoot, state.Meta.AttachmentID, "export")
 	_, _, exported, err := juicefsAttachmentExportMountState(export)
 	if err != nil || !exported {
@@ -7427,6 +7433,49 @@ func juicefsProvePersistedAttachmentTransport(expected juicefsAttachmentState, w
 		return errors.New("JuiceFS persisted bind export has unexpected write state")
 	}
 	return nil
+}
+
+// juicefsProveHostTransportLive is the proof MINUS its guest-mount clause.
+//
+// Every other caller wants "the whole path is live, guest included". A pause
+// rollback cannot: the guest mount is the one thing the stop deliberately took
+// away, so requiring it would make the proof fail exactly when the rollback is
+// needed. Everything else in the chain -- the daemon, its scope, the vhost
+// socket, the Cloud Hypervisor device, the bind export and its write state --
+// is host-side and must still hold, because re-mounting onto a dead transport
+// is worse than leaving the placeholder in place.
+func juicefsProveHostTransportLive(state juicefsAttachmentState, wantReadOnly bool) error {
+	if state.Meta.AttachmentID == "" || state.Meta.SandboxID == "" || state.Meta.MountPath == "" ||
+		state.VirtiofsPID <= 0 || state.VirtiofsStart == 0 || state.VirtiofsScope == "" {
+		return errors.New("JuiceFS persisted attachment transport identity is incomplete")
+	}
+	if !sharedVolumeRecordedProcessAlive(state.VirtiofsPID, state.VirtiofsStart) {
+		return errors.New("JuiceFS persisted virtiofsd pid/start identity is not live")
+	}
+	scopeGone, _, err := juicefsAttachmentScopeGone(state.VirtiofsScope)
+	if err != nil || scopeGone {
+		return errors.New("JuiceFS persisted virtiofsd scope is not live")
+	}
+	vmsMu.Lock()
+	vm := vms[state.Meta.SandboxID]
+	api, jail := "", ""
+	if vm != nil {
+		api, jail = vm.apiSock, vm.jailDir
+	}
+	vmsMu.Unlock()
+	if api == "" || jail == "" {
+		return errors.New("JuiceFS persisted virtiofsd socket identity is unavailable")
+	}
+	socket := filepath.Join(jail, "juicefs-"+sharedVolumeTag(state.Meta.AttachmentID)+".sock")
+	socketInfo, err := os.Lstat(socket)
+	if err != nil || socketInfo.Mode()&os.ModeSocket == 0 {
+		return errors.New("JuiceFS persisted virtiofsd socket is not live")
+	}
+	devicePresent, err := juicefsCHDevicePresent(api, state.Meta.AttachmentID)
+	if err != nil || !devicePresent {
+		return errors.New("JuiceFS persisted Cloud Hypervisor device is not live")
+	}
+	return juicefsProveHostTransportExport(state, wantReadOnly)
 }
 
 // juicefsCheckpointResumeTransportLive applies the shared proof to the two
@@ -9378,16 +9427,16 @@ func deleteJuiceFSVolume(p juicefsVolumeRequest) error {
 // failed here. It is returned wrapped so pause.go can degrade to a disk-only
 // stop; see the call site there for why that is the only answer that leaves the
 // sandbox stoppable.
-func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
+func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) ([]juicefsSandboxAttachmentState, error) {
 	if v == nil {
-		return nil
+		return nil, nil
 	}
 	vmsMu.Lock()
 	current := vms[sandboxID]
 	stale := current != v || current.epoch != v.epoch
 	vmsMu.Unlock()
 	if stale {
-		return fmt.Errorf("JuiceFS pause quiesce lost sandbox %s ownership", sandboxID)
+		return nil, fmt.Errorf("JuiceFS pause quiesce lost sandbox %s ownership", sandboxID)
 	}
 	// Read the DURABLE attachment state, not the in-memory registry. The map is
 	// empty after an agent restart until adoption repopulates it, and a stop
@@ -9396,7 +9445,7 @@ func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 	// The persisted state is the same source sandbox-start replay reads.
 	persisted, err := juicefsAttachmentStatesForSandbox(sandboxID)
 	if err != nil {
-		return fmt.Errorf("JuiceFS pause quiesce inventory is unavailable: %w", err)
+		return nil, fmt.Errorf("JuiceFS pause quiesce inventory is unavailable: %w", err)
 	}
 	// Deepest path first, so a nested attachment is never orphaned under a
 	// parent that was unmounted before it.
@@ -9407,6 +9456,14 @@ func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 		}
 		return persisted[i].state.Meta.MountPath > persisted[j].state.Meta.MountPath
 	})
+	// What this stop actually took out of the guest, so a failure can put it
+	// back. Reporting is deliberately generous at the edges: an attachment whose
+	// unmount FAILED determinately is still reported, because exit 85 means
+	// umount(8) succeeded and only the read-only barrier did not go back over
+	// the path -- leaving the guest writing onto its own root disk through a
+	// path it believes is shared, which is the worst of the shapes here and the
+	// one a rollback most needs to cover.
+	touched := make([]juicefsSandboxAttachmentState, 0, len(persisted))
 	for _, entry := range persisted {
 		if entry.state.Meta.MountPath == "" {
 			continue
@@ -9414,9 +9471,128 @@ func quiesceJuiceFSVolumesForPause(sandboxID string, v *vmEntry) error {
 		// Retrying, and wrapped: the caller in pause.go classifies this error.
 		// A guest that never produced a verdict is not the same event as a guest
 		// that answered "I still hold it", and only the first one may degrade.
-		if _, err := juicefsUnmountGuestForPause(sandboxID, entry.state.Meta.MountPath); err != nil {
-			return fmt.Errorf("JuiceFS attachment %s pause quiesce: %w", entry.attachmentID, err)
+		present, err := juicefsUnmountGuestForPause(sandboxID, entry.state.Meta.MountPath)
+		if err != nil {
+			touched = append(touched, entry)
+			return touched, fmt.Errorf("JuiceFS attachment %s pause quiesce: %w", entry.attachmentID, err)
 		}
+		if present {
+			touched = append(touched, entry)
+		}
+	}
+	return touched, nil
+}
+
+// juicefsPauseRestoreGuestExec and juicefsPauseRestoreTransportProof are the
+// seams the rollback tests drive. Production always uses the real ones.
+var (
+	juicefsPauseRestoreGuestExec      = guestExec
+	juicefsPauseRestoreTransportProof = juicefsProveHostTransportLive
+)
+
+// restoreQuiescedJuiceFSVolumes puts back what a FAILED stop took out.
+//
+// A stop quiesces every JuiceFS attachment before the snapshot: it unmounts the
+// guest's virtiofs mount and drops a read-only tmpfs placeholder over the path.
+// If the stop then fails, the sandbox KEEPS RUNNING -- and until this existed
+// nothing ever undid that. The guest went on running with every shared volume
+// replaced by an empty read-only directory, silently, for the rest of its life:
+// no supervisor noticed (they watch virtiofsd liveness and the root generation,
+// neither of which changed), the stop reported `running` to the control plane,
+// and the attachment rows still read `attached`. The object-FUSE twin next door
+// has had `reattachQuiescedSharedVolumes` all along; the comment above the
+// quiesce claimed both families were covered, and only one was.
+//
+// Durable state drives this, not the in-memory registry -- the same rule the
+// quiesce follows, and for the same reason: the map is empty after an agent
+// restart until adoption repopulates it, and a stop that lands in that window
+// would otherwise roll back nothing at all. The registry is consulted only to
+// mark a mount degraded, never to decide whether to restore one.
+func restoreQuiescedJuiceFSVolumes(sandboxID string, v *vmEntry, touched []juicefsSandboxAttachmentState, phase string) error {
+	if v == nil || len(touched) == 0 {
+		return nil
+	}
+	vmsMu.Lock()
+	current := vms[sandboxID]
+	stale := current != v || current.epoch != v.epoch
+	vmsMu.Unlock()
+	if stale {
+		// A different boot owns this sandbox now, so its start replay owns the
+		// attachments too. Publishing into it would be publishing into a guest
+		// that never lost them.
+		return fmt.Errorf("JuiceFS pause rollback lost sandbox %s ownership; start replay owns the attachments", sandboxID)
+	}
+	// Shallowest first: the inverse of the quiesce, so a parent is back before
+	// anything nested under it is mounted inside.
+	ordered := append([]juicefsSandboxAttachmentState(nil), touched...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		li, lj := strings.Count(ordered[i].state.Meta.MountPath, "/"), strings.Count(ordered[j].state.Meta.MountPath, "/")
+		if li != lj {
+			return li < lj
+		}
+		return ordered[i].state.Meta.MountPath < ordered[j].state.Meta.MountPath
+	})
+	var failures []string
+	degrade := func(state juicefsAttachmentState, cause error) {
+		// Mark it on the registry entry when adoption has produced one, so the
+		// supervisor sees it; otherwise write the durable record directly, which
+		// is what a post-restart rollback has to do.
+		if raw, ok := juicefsVolumes.Load(state.Meta.AttachmentID); ok {
+			if m, ok := raw.(*juicefsVolumeMount); ok {
+				juicefsMarkRecovery(m, "replay_required", cause)
+				return
+			}
+		}
+		if err := writeJuiceFSAttachmentRecoveryState(state, "replay_required"); err != nil {
+			log.Printf("[juicefs] attachment %s: could not record the degraded rollback: %v", state.Meta.AttachmentID, err)
+		}
+	}
+	for _, entry := range ordered {
+		func() {
+			// Serialises against startup replay, detach and the supervisor, all
+			// of which take this lock around the same attachment.
+			unlock := juicefsAttachmentLock(entry.attachmentID)
+			defer unlock()
+			// Re-read: the record on disk at rollback time is the authority, not
+			// the copy the quiesce happened to read minutes ago.
+			state, err := readJuiceFSAttachmentState(entry.attachmentID)
+			if err != nil || !juicefsAttachmentIdentityMatches(state.Meta, entry.state.Meta) {
+				failures = append(failures, fmt.Sprintf("%s: attachment identity cannot be reproven", entry.attachmentID))
+				return
+			}
+			if state.RecoveryState != "active" {
+				// Some other lifecycle owns this path now -- a checkpoint
+				// barrier, a parked replay, an attach still in flight. Publishing
+				// over it would break whatever that is mid-flight.
+				failures = append(failures, fmt.Sprintf("%s: lifecycle is %q, not this rollback's to restore", entry.attachmentID, state.RecoveryState))
+				return
+			}
+			if err := juicefsPauseRestoreTransportProof(state, state.Meta.Mode != "rw"); err != nil {
+				// Re-mounting onto a dead daemon or a removed device binds the
+				// guest to a transport that will never answer, which is strictly
+				// worse than the placeholder it has now.
+				degrade(state, err)
+				failures = append(failures, fmt.Sprintf("%s: %v", entry.attachmentID, err))
+				return
+			}
+			if err := mountSharedVolumeInGuestWith(juicefsPauseRestoreGuestExec, time.Sleep,
+				sandboxID, state.Meta.MountPath, sharedVolumeTag(entry.attachmentID), state.Meta.Mode, 3); err != nil {
+				// No verdict is not a restoration. Never escalate to a second
+				// teardown from inside a rollback: the next stop's quiesce reaches
+				// the indeterminate path on its own.
+				degrade(state, err)
+				failures = append(failures, fmt.Sprintf("%s: %v", entry.attachmentID, err))
+				return
+			}
+			present, err := juicefsGuestMountPresentWith(juicefsPauseRestoreGuestExec, sandboxID, state.Meta.MountPath)
+			if err != nil || !present {
+				degrade(state, fmt.Errorf("guest mount was not confirmed after the rollback"))
+				failures = append(failures, fmt.Sprintf("%s: guest mount was not confirmed after the rollback", entry.attachmentID))
+			}
+		}()
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%s: %s", phase, strings.Join(failures, "; "))
 	}
 	return nil
 }

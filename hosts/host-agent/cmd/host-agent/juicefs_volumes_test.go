@@ -1121,7 +1121,12 @@ func TestJuiceFSCheckpointBarrierKeepsGuestMountAndRequiresExactFreezeIdentity(t
 			t.Fatalf("checkpoint resume lacks synchronous adopted-transport proof %q", required)
 		}
 	}
-	resumeProof := funcBody(t, src, "func juicefsProvePersistedAttachmentTransport(")
+	// The export clause lives in its own helper so the pause rollback can reuse
+	// the host-side proof without the guest-mount clause. Read both bodies, so
+	// this keeps checking that EVERY link is proven rather than where it is
+	// written -- and so splitting it again cannot quietly drop one.
+	resumeProof := funcBody(t, src, "func juicefsProvePersistedAttachmentTransport(") +
+		funcBody(t, src, "func juicefsProveHostTransportExport(")
 	for _, required := range []string{
 		"readJuiceFSAttachmentState", "sharedVolumeRecordedProcessAlive", "juicefsAttachmentScopeGone", "os.Lstat(socket)",
 		"juicefsCHDevicePresent", "juicefsGuestMountPresent", "juicefsAttachmentExportMountState", "juicefsExportReadOnly",
@@ -1129,6 +1134,21 @@ func TestJuiceFSCheckpointBarrierKeepsGuestMountAndRequiresExactFreezeIdentity(t
 		if !strings.Contains(resumeProof, required) {
 			t.Fatalf("checkpoint resume liveness proof lacks %q", required)
 		}
+	}
+	// And the rollback's half must prove every host-side link the full proof
+	// does. Only the guest mount may be missing -- it is the one thing a stop
+	// deliberately took away.
+	hostProof := funcBody(t, src, "func juicefsProveHostTransportLive(") + funcBody(t, src, "func juicefsProveHostTransportExport(")
+	for _, required := range []string{
+		"sharedVolumeRecordedProcessAlive", "juicefsAttachmentScopeGone", "os.Lstat(socket)",
+		"juicefsCHDevicePresent", "juicefsAttachmentExportMountState", "juicefsExportReadOnly",
+	} {
+		if !strings.Contains(hostProof, required) {
+			t.Fatalf("the pause-rollback host transport proof lacks %q", required)
+		}
+	}
+	if strings.Contains(funcBody(t, src, "func juicefsProveHostTransportLive("), "juicefsGuestMountPresent") {
+		t.Fatal("the pause-rollback proof requires the guest mount the stop removed, so it can never succeed")
 	}
 	supervision := funcBody(t, recoverySrc, "func juicefsCheckpointRestoreSupervision(")
 	if !strings.Contains(resume, "juicefsCheckpointRestoreSupervision(p.AttachmentID)") || !strings.Contains(supervision, "go juicefsSuperviseAdoptedVirtiofs(m)") || !strings.Contains(supervision, "!m.adoptedWatching") {
