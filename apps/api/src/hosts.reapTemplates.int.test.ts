@@ -24,11 +24,17 @@ app.use('*', async (c, next) => {
 app.route('/h', hostsRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 400));
 
-async function beat(asHost: string, templates: Array<{ name: string; hasRootfs: boolean }>) {
+/** One heartbeat carrying templatePresence exactly as the agent shapes it. */
+async function beat(asHost: string, names: string[]) {
   const res = await app.request(`/h/${asHost}/heartbeat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-test-host-id': asHost },
-    body: JSON.stringify({ templatePresence: { templates } }),
+    body: JSON.stringify({
+      templatePresence: {
+        templates: names.map((name) => ({ name, hasRootfs: true, sizeBytes: 2 * 1024 ** 3 })),
+        casChunksCount: 0, casChunksBytes: 0, kernelPresent: true,
+      },
+    }),
   });
   return { status: res.status, body: await res.json().catch(() => ({})) as any };
 }
@@ -66,12 +72,8 @@ dbTest('a directory named by a live row\'s rootfs_path is kept, even when the ro
   const renamedDir = `${org}__${RENAMED_DIR_SUFFIX}`;
   const freshDir = `${org}__fresh-build`;
   const orphanDir = `${org}__mock-nothing-points-here`;
-  const { status, body } = await beat(hostId, [
-    { name: renamedDir, hasRootfs: true },
-    { name: freshDir, hasRootfs: true },
-    { name: orphanDir, hasRootfs: true },
-  ]);
-  expect(status).toBe(200);
+  const { status, body } = await beat(hostId, [renamedDir, freshDir, orphanDir]);
+  expect(status, JSON.stringify(body)).toBe(200);
   expect(body.reapTemplates, 'the reap list must be present').toBeDefined();
   expect(body.reapTemplates).toContain(orphanDir);
   expect(body.reapTemplates).not.toContain(renamedDir);
