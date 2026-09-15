@@ -1588,7 +1588,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // for the host. Measured on the dev fleet 2026-09-05 12:30Z.
         publicIp: sql`CASE WHEN ${body.publicIp ?? ''}::text = '' THEN ${hosts.publicIp} ELSE ${body.publicIp ?? ''}::text END`,
         internalIp: sql`CASE WHEN ${body.internalIp ?? ''}::text = '' THEN ${hosts.internalIp} ELSE ${body.internalIp ?? ''}::text END`,
-        cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
+        cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: sql`GREATEST(EXCLUDED.disk_total_gb, COALESCE(${hosts.dataDiskTotalGb}, 0))`,
         gpuTotal: body.gpuTotal,
         // Transition installing → verifying when host-agent finally
         // registers post-reboot. Other states (ready/draining/quarantined)
