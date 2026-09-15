@@ -3877,6 +3877,38 @@ func juicefsOperationReceiptPath(operationID string) string {
 	return juicefsStatePath(juicefsOperationStateRoot, operationID)
 }
 
+// Remove the `started` intent for an operation whose handler refused on a
+// precondition without touching the filesystem. Only the caller that wrote the
+// intent in this same invocation may call this, so nothing else can be relying
+// on the receipt; it is at most milliseconds old.
+//
+// Deliberately narrow: it refuses unless the receipt on disk is still exactly
+// the untouched intent for THIS command -- same operation id, same command op,
+// state `started`, and carrying no result. A receipt that has advanced past
+// `started`, or that belongs to another operation, means something did happen
+// and the evidence must survive.
+func juicefsRetireUnstartedOperationIntent(commandOp string, payload json.RawMessage) error {
+	if juicefsCommandKind(commandOp) == "" {
+		return nil
+	}
+	var raw struct {
+		OperationID string `json:"operationId"`
+	}
+	if err := json.Unmarshal(payload, &raw); err != nil || raw.OperationID == "" {
+		return errors.New("JuiceFS operation has no durable operation identity")
+	}
+	path := juicefsOperationReceiptPath(raw.OperationID)
+	var existing juicefsOperationReceipt
+	if err := readJuiceFSJSON(path, &existing); err != nil {
+		return err
+	}
+	if existing.OperationID != raw.OperationID || existing.CommandOp != commandOp ||
+		existing.State != "started" || existing.Result != nil {
+		return errors.New("JuiceFS operation intent is no longer the untouched record this invocation wrote")
+	}
+	return os.Remove(path)
+}
+
 func juicefsCommandKind(commandOp string) string {
 	switch commandOp {
 	case "volume.juicefs_create":

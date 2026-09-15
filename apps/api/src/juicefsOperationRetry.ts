@@ -186,6 +186,25 @@ export const JUICEFS_DETERMINISTIC_HOST_REFUSALS: ReadonlySet<string> = new Set(
 ]);
 
 /**
+ * The host's fixed constant for "I refused on a precondition and changed
+ * nothing", emitted when its root mount was momentarily unhealthy. Like the
+ * deterministic set above this is a constant the host sends on purpose, never
+ * prose, so the CP may act on it.
+ *
+ * It is the exact inverse of that set: deterministic refusals must NOT be
+ * retried because the answer cannot change, while this one must be retried for
+ * EVERY kind because the operation provably never began. The host retires the
+ * started intent it had just written before reporting this, so redelivering the
+ * original op runs the handler from scratch under the same operation identity.
+ *
+ * Without this class such a refusal went down the status path instead: status
+ * reconstruction finds nothing (there is nothing to find), holds `started` for
+ * the manual-resolution grace, and then fences the operation `manual_required`
+ * -- an operator ticket for a create that never touched the filesystem.
+ */
+export const JUICEFS_PRECONDITION_REFUSAL = 'JuiceFS host storage was momentarily unavailable; replay the same operation';
+
+/**
  * `manual_resolution` written when the bound is reached on an operation that
  * cannot be terminalized against its own resource.
  *
@@ -216,6 +235,13 @@ export const JUICEFS_RETRY_EXHAUSTED_ERROR =
  * what happened". */
 export const JUICEFS_RETRY_PENDING_ERROR =
   'host reported a clean failure; re-driving the same operation identity';
+
+/** Marks an operation re-admitted from a precondition refusal. The replayer
+ * reads it to redeliver the ORIGINAL op instead of a status lookup: the host
+ * retired its started intent, so there is no receipt for status to reconstruct
+ * and asking would only fence the operation `manual_required` after the grace. */
+export const JUICEFS_PRECONDITION_RETRY_PENDING_ERROR =
+  'host refused on a precondition and changed nothing; redelivering the original operation';
 
 /** Alert keys. One key per CLASS, never per operation id: 13 operations
  * stranded by one host blip must be 13 events on one issue, not 13 issues.
@@ -248,7 +274,10 @@ export function juicefsRetryBudgetSeconds(maxAttempts = JUICEFS_OPERATION_MAX_AT
 }
 
 export type JuicefsRetryDecision =
-  | { retry: true }
+  /** `precondition` marks the class the host asserts never began. It changes
+   * HOW the retry is driven: the original op is redelivered rather than a
+   * status lookup, because there is no receipt for status to find. */
+  | { retry: true; precondition: boolean }
   | { retry: false; reason: 'kind_not_retryable' | 'deterministic_refusal' | 'attempts_exhausted' | 'no_host' };
 
 /**
@@ -270,15 +299,22 @@ export function juicefsFailureRetryDecision(input: {
   attempt: number;
   hostId: string | null | undefined;
 }): JuicefsRetryDecision {
-  if (!JUICEFS_RETRYABLE_FAILURE_KINDS.has(input.kind)) return { retry: false, reason: 'kind_not_retryable' };
+  // A precondition refusal is admitted for every kind, not just the two above.
+  // The kind allowlist exists because a clean failure leaves a side effect that
+  // may or may not have landed, and only delete/snapshot_delete have a fence
+  // safe to re-drive blindly. This class carries the opposite assertion from
+  // the host -- nothing happened, and the intent has been retired -- so the
+  // usual reason for narrowing does not apply.
+  const preconditionRefusal = input.errorMessage?.trim() === JUICEFS_PRECONDITION_REFUSAL;
+  if (!preconditionRefusal && !JUICEFS_RETRYABLE_FAILURE_KINDS.has(input.kind)) return { retry: false, reason: 'kind_not_retryable' };
   // The re-drive is dispatched at a host. Without one, admitting the retry
   // would park the operation `uncertain` where the replayer skips it for ever.
   if (!input.hostId) return { retry: false, reason: 'no_host' };
-  if (input.errorMessage && JUICEFS_DETERMINISTIC_HOST_REFUSALS.has(input.errorMessage.trim())) {
+  if (!preconditionRefusal && input.errorMessage && JUICEFS_DETERMINISTIC_HOST_REFUSALS.has(input.errorMessage.trim())) {
     return { retry: false, reason: 'deterministic_refusal' };
   }
   if (!Number.isFinite(input.attempt) || input.attempt >= JUICEFS_OPERATION_MAX_ATTEMPTS) {
     return { retry: false, reason: 'attempts_exhausted' };
   }
-  return { retry: true };
+  return { retry: true, precondition: preconditionRefusal };
 }

@@ -7,6 +7,7 @@ import {
   JUICEFS_RETRY_JITTER_SECONDS,
   JUICEFS_RETRY_MAX_SECONDS,
   JUICEFS_RETRYABLE_FAILURE_KINDS,
+  JUICEFS_PRECONDITION_REFUSAL,
   juicefsFailureRetryDecision,
   juicefsRetryBackoffSeconds,
   juicefsRetryBudgetSeconds,
@@ -20,12 +21,12 @@ const failure = (over: Partial<Parameters<typeof juicefsFailureRetryDecision>[0]
 test('the measured stranding shape is now re-driven', () => {
   // The exact row observed 13 times in one 200-volume teardown: kind delete,
   // command volume.juicefs_delete, attempt 1, and the opaque flattened message.
-  expect(failure()).toEqual({ retry: true });
+  expect(failure()).toEqual({ retry: true, precondition: false });
 });
 
 test('the bound is genuinely a bound', () => {
   for (let attempt = 1; attempt < JUICEFS_OPERATION_MAX_ATTEMPTS; attempt += 1) {
-    expect(failure({ attempt })).toEqual({ retry: true });
+    expect(failure({ attempt })).toEqual({ retry: true, precondition: false });
   }
   expect(failure({ attempt: JUICEFS_OPERATION_MAX_ATTEMPTS })).toEqual({ retry: false, reason: 'attempts_exhausted' });
   expect(failure({ attempt: JUICEFS_OPERATION_MAX_ATTEMPTS + 40 })).toEqual({ retry: false, reason: 'attempts_exhausted' });
@@ -115,4 +116,35 @@ test('the jitter span is a power of two so the SQL mask is exact', () => {
   // which only yields a uniform 0..N-1 when N is a power of two.
   expect(JUICEFS_RETRY_JITTER_SECONDS & (JUICEFS_RETRY_JITTER_SECONDS - 1)).toBe(0);
   expect(JUICEFS_RETRY_JITTER_SECONDS).toBeGreaterThan(1);
+});
+
+// A precondition refusal is the inverse of a deterministic one: the host
+// asserts the operation never began, so it must be re-driven for EVERY kind,
+// not just the two whose fences are safe to re-drive blindly. Before this the
+// class went down the status path, which finds no receipt, holds `started` for
+// the manual-resolution grace and then fences the operation `manual_required`
+// -- an operator ticket for a create that never touched the filesystem.
+test('a precondition refusal is retried for kinds the ordinary allowlist excludes', () => {
+  for (const kind of ['create', 'resize', 'attach', 'detach', 'snapshot']) {
+    expect(failure({ kind, commandOp: `volume.juicefs_${kind}`, errorMessage: 'JuiceFS command failed' }))
+      .toEqual({ retry: false, reason: 'kind_not_retryable' });
+    expect(failure({ kind, commandOp: `volume.juicefs_${kind}`, errorMessage: JUICEFS_PRECONDITION_REFUSAL }))
+      .toEqual({ retry: true, precondition: true });
+  }
+});
+
+test('a precondition refusal is still bounded and still needs a host', () => {
+  const precondition = { errorMessage: JUICEFS_PRECONDITION_REFUSAL, kind: 'create', commandOp: 'volume.juicefs_create' };
+  expect(failure({ ...precondition, attempt: JUICEFS_OPERATION_MAX_ATTEMPTS }))
+    .toEqual({ retry: false, reason: 'attempts_exhausted' });
+  expect(failure({ ...precondition, hostId: null })).toEqual({ retry: false, reason: 'no_host' });
+});
+
+// Whitespace aside, only the exact constant counts. Host prose must never be
+// able to buy itself an unbounded re-drive across every kind.
+test('only the exact precondition constant unlocks the wider class', () => {
+  expect(failure({ kind: 'create', commandOp: 'volume.juicefs_create', errorMessage: `${JUICEFS_PRECONDITION_REFUSAL} ` }))
+    .toEqual({ retry: true, precondition: true });
+  expect(failure({ kind: 'create', commandOp: 'volume.juicefs_create', errorMessage: 'JuiceFS host storage was momentarily unavailable' }))
+    .toEqual({ retry: false, reason: 'kind_not_retryable' });
 });

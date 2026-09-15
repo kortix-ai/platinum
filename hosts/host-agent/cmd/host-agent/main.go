@@ -2556,6 +2556,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// mount blip cannot terminalize a create, resize or delete that never
 		// reached the filesystem.
 		juicefsTransientRefusal bool
+		// True only when THIS invocation wrote the started intent below, which
+		// means no earlier invocation can be relying on it. That is what makes
+		// retiring it safe when the handler then refuses on a precondition.
+		juicefsIntentWrittenHere bool
 	)
 	juicefsReplayed := false
 	// This exclusion covers intent, side effects, and completion together, so
@@ -2608,6 +2612,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "JuiceFS operation intent was not durably recorded"
 			goto commandCompletion
 		}
+		juicefsIntentWrittenHere = true
 	}
 	switch c.Op {
 	case "sandbox.create":
@@ -5400,8 +5405,22 @@ commandCompletion:
 		// operator has one place to look before the CP boundary erases it.
 		log.Printf("[juicefs] %s failed on this host: %s", c.Op, juicefsHostFailureDiagnosis(errMsg, juicefsOperationErr))
 		if !juicefsReceiptUncertain && juicefsTransientHostRefusal(errMsg, juicefsOperationErr) {
-			juicefsTransientRefusal = true
 			errMsg = juicefsTransientRefusalError
+			// This class asserts the side effect did NOT happen: the handler
+			// refused on a precondition (an unhealthy root mount) before it
+			// touched the filesystem. But the started intent is written before
+			// the switch runs, so reporting `retryable` sent CP down the status
+			// path, where reconstruction finds nothing, holds `started` for the
+			// manual-resolution grace and then fences the operation
+			// `manual_required` — an operator ticket for a create that never
+			// began. Retiring the intent this invocation just wrote lets the
+			// ordinary redelivery run the handler again from scratch, which is
+			// what "replay the same operation" was always supposed to mean.
+			if juicefsIntentWrittenHere && !juicefsReplayed && juicefsRetireUnstartedOperationIntent(c.Op, c.Payload) == nil {
+				juicefsTransientRefusal = false
+			} else {
+				juicefsTransientRefusal = true
+			}
 		} else {
 			errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
 		}
