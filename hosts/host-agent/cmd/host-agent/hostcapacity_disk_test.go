@@ -20,7 +20,11 @@ func TestHostCapacityRegistersTheDiskSizeNotItsFreeSpace(t *testing.T) {
 	if i < 0 {
 		t.Fatal("hostCapacity not found")
 	}
-	body := string(src)[i : i+4000]
+	end := i + 4000
+	if end > len(src) {
+		end = len(src)
+	}
+	body := string(src)[i:end]
 	if !strings.Contains(body, "df -BG --output=size /var/platinum/data") {
 		t.Fatal("hostCapacity must register the data disk's size (`df --output=size`)")
 	}
