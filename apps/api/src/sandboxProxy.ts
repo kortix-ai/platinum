@@ -1,4 +1,5 @@
 import { reserveRequest } from './requestMeter';
+import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from './bodyBudget';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
@@ -745,9 +746,22 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // without an `error:` handler, so an escaping rejection is a bare 500 plus
   // log noise).
   let reqBodyBytes: Uint8Array | null = null;
+  // The buffered body comes out of the control plane's in-memory body budget
+  // (bodyBudget.ts), shared with PUT/GET /files. Declared length when the
+  // client sent one, the cap otherwise; released once the forward completes.
+  let releaseBodyBudget: (() => void) | undefined;
   if (!['GET', 'HEAD'].includes(req.method) && req.body) {
+    try { releaseBodyBudget = await acquireBodyBudget(budgetBytesFor(Number(req.headers.get('content-length')))); }
+    catch (e) {
+      if (e instanceof BodyBudgetExhausted) {
+        const r = notFound('body-budget-exhausted', 503);
+        r.headers.set('retry-after', String(e.retryAfterS));
+        return r;
+      }
+      throw e;
+    }
     try { reqBodyBytes = new Uint8Array(await req.arrayBuffer()); }
-    catch { return notFound('client-aborted-during-upload', 499); }
+    catch { releaseBodyBudget(); return notFound('client-aborted-during-upload', 499); }
   }
   if (reqBodyBytes) fwdHeaders.set('content-length', String(reqBodyBytes.length));
 
@@ -780,6 +794,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
     });
   } finally {
     reservation.release();
+    releaseBodyBudget?.();
   }
 }
 
