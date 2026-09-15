@@ -33,6 +33,13 @@ import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
+import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from '../bodyBudget';
+
+/** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
+function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
+  c.header('retry-after', String(e.retryAfterS));
+  return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: e.code, retry_after_s: e.retryAfterS }, 503);
+}
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
@@ -4572,7 +4579,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!Number.isInteger(limit) || limit <= 0) return err(c, 400, 'bad_request', 'limit must be a positive integer');
       if (limit > MAX_RANGE_READ_BYTES) return err(c, 400, 'bad_request', `limit exceeds ${MAX_RANGE_READ_BYTES} byte cap`, { max_bytes: MAX_RANGE_READ_BYTES });
       try {
-        const { data, totalBytes, eof, mode } = await readFileRange(sbx.id, path, { offset, length: limit });
+        const { data, totalBytes, eof, mode, release } = await readFileRange(sbx.id, path, { offset, length: limit }, 120000, acquireBodyBudget);
+        release?.();
         return new Response(data, {
           status: 206,
           headers: {
@@ -4590,8 +4598,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    let releaseBudget: (() => void) | undefined;
     try {
-      const { size, mode, data } = await readFile(sbx.id, path);
+      const { size, mode, data, release } = await readFile(sbx.id, path, 120000, acquireBodyBudget);
+      releaseBudget = release;
       return new Response(data, {
         status: 200,
         headers: {
@@ -4601,6 +4611,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         },
       });
     } catch (e: any) {
+      if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
       // able to tell them apart. loadRunning tags a gone box `sandbox_not_found`;
       // here we tag a genuine guest ENOENT `path_not_found`. Only the ENOENT case
@@ -4610,6 +4621,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
       return c.json({ error: msg }, 404);
     }
+    finally { releaseBudget?.(); }
   })
   .put('/:id/files', async (c) => {
     const sbx = await loadRunning(c);
@@ -4629,6 +4641,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
     }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+    // The bytes this upload will hold in process memory come out of one budget
+    // shared with GET /files and the sandbox proxy (bodyBudget.ts). Declared
+    // length when the client sent one, the cap otherwise.
+    let releaseBudget: () => void;
+    try { releaseBudget = await acquireBodyBudget(budgetBytesFor(declaredLen)); }
+    catch (e: any) { if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e); throw e; }
     try {
       // Buffer the full body — simplest correct path for files up to a few hundred MB.
       // For multi-GB transfers the right path is chunked + shared host-disk staging,
@@ -4637,6 +4655,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await writeFile(sbx.id, path, buf, mode);
       return c.json({ ok: true, size: buf.length, mode: mode.toString(8) });
     } catch (e: any) { return c.json({ error: e.message }, 500); }
+    finally { releaseBudget(); }
   })
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
