@@ -239,6 +239,19 @@ export interface VolumeAttachment {
   subpath: string;
   mode: VolumeMode;
   driver?: VolumeDriver | null;
+  /**
+   * What this mount actually guarantees. Sent for `juicefs` attachments, where
+   * two sandboxes appending to one file silently lose and tear writes and
+   * `flock`/`fcntl` are not visible inside a guest. Give each concurrent writer
+   * its own file.
+   */
+  consistency?: {
+    model: 'close-to-open' | string;
+    atomic_append: boolean;
+    advisory_locks: boolean;
+    shared_file_writes: 'unsafe' | string;
+    safe_pattern: string;
+  };
   state: 'pending' | 'attached' | 'detaching' | 'detached' | 'failed' | string;
   error?: string | null;
   attached_at?: string | null;

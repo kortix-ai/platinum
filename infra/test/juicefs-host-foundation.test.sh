@@ -7,20 +7,15 @@ grep -q 'apply-host-juicefs-env.sh' "$repo/infra/scripts/host-install.sh"
 grep -Eq 'install -m 0755 .*juicefs-with-meta-password\.sh .*/opt/platinum/infra/scripts/' "$repo/infra/scripts/host-install.sh"
 ! grep -q 'source /etc/platinum/juicefs.env' "$repo/infra/scripts/install-juicefs.sh"
 ! grep -q '> /etc/platinum/juicefs.env' "$repo/infra/scripts/host-install.sh"
-grep -q 'version=1.4.1' "$repo/infra/scripts/install-juicefs.sh"
 grep -q 'installer is Development-only' "$repo/infra/scripts/install-juicefs.sh"
-# BOTH version checks must tolerate the real binary's output. The CE artifact
-# prints `juicefs version 1.4.1+...` in lowercase with a build suffix; a -F
-# match on "JuiceFS version" rejected it. The post-install check was fixed and
-# the fast path -- taken by every host that already has the right binary -- was
-# not, so a configure roll failed on exactly the hosts that needed no download.
-if grep -q 'grep -Fq "JuiceFS version' "$repo/infra/scripts/install-juicefs.sh"; then
-  echo 'install-juicefs.sh still case-matches "JuiceFS version"; the real binary prints it lowercase' >&2
-  exit 1
-fi
-[ "$(grep -c 'grep -Eqi "\^juicefs version' "$repo/infra/scripts/install-juicefs.sh")" = 2 ] || {
-  echo 'expected both version checks to use the case-insensitive anchored form' >&2; exit 1; }
-grep -q '01ee09a21a9351a465e09906f113845e1c6a19bea70f530e5e2b2125b2dd3b82' "$repo/infra/scripts/install-juicefs.sh"
+grep -q 'install-juicefs-runtime.sh' "$repo/infra/scripts/install-juicefs.sh"
+grep -q 'UPSTREAM_COMMIT=0b90c7db5a929ae6adc5faad948d108efd2c99f9' "$repo/infra/juicefs-runtime/runtime.lock"
+grep -q 'PATCH_SHA256=' "$repo/infra/juicefs-runtime/runtime.lock"
+grep -q 'GO_IMAGE=golang:1.25.7-bookworm@sha256:' "$repo/infra/juicefs-runtime/runtime.lock"
+grep -q 'sha256sum' "$repo/infra/scripts/install-juicefs-runtime.sh"
+grep -q 'platinum-juicefs-control-v1' "$repo/infra/scripts/install-juicefs-runtime.sh"
+grep -q -- '--platform linux/amd64' "$repo/infra/build-juicefs-runtime.sh"
+grep -q 'juicefs platinum-control --capabilities' "$repo/infra/build-juicefs-runtime.sh"
 ! grep -q 'juicefs format --force' "$repo/infra/scripts/juicefs-bootstrap.sh"
 grep -q 'flock -w 45' "$repo/infra/scripts/juicefs-bootstrap.sh"
 grep -q 'META_PASSWORD_FILE' "$repo/infra/scripts/juicefs-bootstrap.sh"
@@ -42,6 +37,38 @@ grep -q 'juicefs-safe-log.sh' "$repo/infra/scripts/juicefs-mount.sh"
 grep -q 'PIPESTATUS' "$repo/infra/scripts/juicefs-mount.sh"
 grep -q -- '--heartbeat 1' "$repo/infra/scripts/juicefs-mount.sh"
 grep -Fq '"rmr", "--skip-trash"' "$repo/hosts/host-agent/cmd/host-agent/juicefs_confinement_linux.go"
+
+# JuiceFS Trash retention is DECLARED, not inherited. `juicefs format` used to
+# be called without --trash-days, so every deleted tenant byte was retained for
+# JuiceFS CE's built-in default in a filesystem-wide `.trash` that sits outside
+# every volume's directory quota, counted by nothing.
+grep -Fq ': "${PT_JUICEFS_TRASH_DAYS:=1}"' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -Fq -- '--trash-days "$PT_JUICEFS_TRASH_DAYS"' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -q 'PT_JUICEFS_TRASH_DAYS must be an integer between 0 and 30' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -q 'PT_JUICEFS_TRASH_DAYS must be an integer between 0 and 30' "$repo/infra/env.sh"
+grep -q 'PT_JUICEFS_TRASH_DAYS' "$repo/infra/scripts/apply-host-juicefs-env.sh"
+# Changing retention rewrites a format record every org and every volume share,
+# and lowering it to zero empties the existing trash for all of them at once.
+# It must never ride in as a side effect of a host reboot.
+grep -q 'PT_JUICEFS_TRASH_DAYS_APPLY:=0' "$repo/infra/scripts/juicefs-bootstrap.sh"
+grep -q '\[ "\$PT_JUICEFS_TRASH_DAYS_APPLY" != 1 \] || \[ "\$PT_JUICEFS_BOOTSTRAP_OWNER" != 1 \]' "$repo/infra/scripts/juicefs-bootstrap.sh"
+# The shared carrier must never carry the apply gate: it is an operator action
+# on the bootstrap owner, not fleet configuration.
+grep -q 'PT_JUICEFS_TRASH_DAYS_APPLY must not be set in the shared carrier' "$repo/infra/env.sh"
+# A divergent retention is a policy problem, not a reason to refuse to mount.
+# reconcile_trash_days must never be able to fail the bootstrap.
+if grep -n 'reconcile_trash_days' "$repo/infra/scripts/juicefs-bootstrap.sh" | grep -q 'exit'; then
+  echo 'trash retention reconciliation can abort the JuiceFS bootstrap' >&2
+  exit 1
+fi
+# Retention is policy, never storage identity: putting it in the fingerprint
+# would cordon the whole fleet the moment an operator edited one number.
+if grep -q 'trash' "$repo/infra/scripts/juicefs-identity.sh"; then
+  echo 'trash retention leaked into the JuiceFS bootstrap identity' >&2
+  exit 1
+fi
+bash -n "$repo/infra/scripts/juicefs-bootstrap.sh"
+bash -n "$repo/infra/scripts/apply-host-juicefs-env.sh"
 grep -q 'restore-staging-' "$repo/hosts/host-agent/cmd/host-agent/juicefs_volumes.go"
 grep -q 'juicefsVersionInternalPath' "$repo/hosts/host-agent/cmd/host-agent/juicefs_volumes.go"
 source "$repo/infra/scripts/juicefs-identity.sh"
@@ -169,6 +196,8 @@ installer_dir=$(mktemp -d)
 installer_carrier="$installer_dir/juicefs.env"
 installer_marker="$installer_dir/should-not-exist"
 installer_copy="$installer_dir/install-juicefs.sh"
+installer_runtime="$installer_dir/install-juicefs-runtime.sh"
+installer_runtime_args="$installer_dir/install-juicefs-runtime.args"
 installer_target="$installer_dir/installed-juicefs"
 installer_archive="$installer_dir/juicefs.tar.gz"
 mkdir -p "$installer_dir/bin"
@@ -182,14 +211,16 @@ chmod 0755 "$installer_dir/good/juicefs"
 installer_archive_sha=$(shasum -a 256 "$installer_archive" | awk '{print $1}')
 installer_binary_sha=$(shasum -a 256 "$installer_dir/good/juicefs" | awk '{print $1}')
 # Start with an executable that self-reports 1.4.1 but has a different digest.
-# The checked installer must replace it only after checking a verified archive;
-# version output alone is never an installation authority.
+# The canonical installer delegates actual installation to the pinned runtime
+# verifier; it must not inspect this legacy version output or source carrier
+# credentials while deciding whether the Development gate is open.
 cat >"$installer_target" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' 'JuiceFS version 1.4.1'
 EOF
 chmod 0755 "$installer_target"
 sed -e "s|/etc/platinum/juicefs.env|$installer_carrier|g" \
+    -e "s|/opt/platinum/infra/scripts/install-juicefs-runtime.sh|$installer_runtime|g" \
     -e "s|/usr/local/bin/juicefs|$installer_target|g" \
     -e "s|01ee09a21a9351a465e09906f113845e1c6a19bea70f530e5e2b2125b2dd3b82|$installer_archive_sha|" \
     -e "s|1e111b642668992e04d62377e218a24e263f76af12370facb9097353e5b8d208|$installer_binary_sha|" \
@@ -224,15 +255,24 @@ done
 /usr/bin/install "${args[@]}"
 EOF
 chmod 0755 "$installer_dir/bin/curl" "$installer_dir/bin/dpkg" "$installer_dir/bin/install"
+cat >"$installer_runtime" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" >"$PT_TEST_RUNTIME_ARGS"
+cp "$PT_TEST_RUNTIME_BINARY" "$PT_TEST_RUNTIME_TARGET"
+EOF
+chmod 0755 "$installer_runtime"
 {
   printf 'PT_JUICEFS_VOLUMES_ENABLED=1\n'
   printf 'PT_JUICEFS_ENVIRONMENT=development\n'
   printf 'PT_JUICEFS_S3_SECRET_KEY=$(touch %s)\n' "$installer_marker"
 } >"$installer_carrier"
-PT_TEST_JUICEFS_ARCHIVE="$installer_archive" env -u PT_JUICEFS_VOLUMES_ENABLED -u PT_JUICEFS_ENVIRONMENT PATH="$installer_dir/bin:$PATH" \
+PT_TEST_JUICEFS_ARCHIVE="$installer_archive" PT_TEST_RUNTIME_ARGS="$installer_runtime_args" PT_TEST_RUNTIME_BINARY="$installer_dir/good/juicefs" PT_TEST_RUNTIME_TARGET="$installer_target" env -u PT_JUICEFS_VOLUMES_ENABLED -u PT_JUICEFS_ENVIRONMENT PATH="$installer_dir/bin:$PATH" \
   bash "$installer_copy"
 test ! -e "$installer_marker"
 "$installer_target" | grep -Fxq verified-client
+grep -Fxq /opt/platinum/dist/juicefs "$installer_runtime_args"
+grep -Fxq /opt/platinum/dist/juicefs.sha256 "$installer_runtime_args"
 rm -rf -- "$installer_dir"
 
 carrier=$(mktemp)

@@ -935,10 +935,6 @@ const Ico = {
   ]),
 };
 
-// The volume chooser needs a larger, quieter glyph than the 16px action icons
-// above. Keep the same Platinum/Lucide line language, but let the number of
-// people explain the storage relationship before the user reads the copy:
-// one sandbox for Local, multiple sandboxes for Shared.
 // ── volume-type catalogue ──────────────────────────────────────────
 // One row per selectable driver. Chips are capability claims, so they have to
 // stay true: "multi-writer locking" was removed because guest flock/fcntl is
@@ -961,63 +957,41 @@ const VOLUME_TYPES = [
 ];
 
 // ── volume-type icon ───────────────────────────────────────────────
-// Isometric voxel figures, ported from the "Volume Type Picker" Claude Design
-// project. One figure = one sandbox, two = many. Each voxel is drawn as three
-// polygons (top / left / right) painted back-to-front by depth, so the solid
-// reads without any lighting model.
-//
-// The palette is passed in rather than read from currentColor: a selected card
-// needs the accent ramp and an idle one the neutral ramp, and both must flip
-// with the theme, so the caller resolves them from CSS custom properties.
-const VOXEL_COS30 = Math.cos(Math.PI / 6);
-
-function voxelFaces(voxels, palette) {
-  const project = (x, y, z) => [(x - y) * VOXEL_COS30, (x + y) * 0.5 - z];
-  const faces = [];
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  const push = (pts, fill) => {
-    for (const p of pts) {
-      if (p[0] < minX) minX = p[0];
-      if (p[0] > maxX) maxX = p[0];
-      if (p[1] < minY) minY = p[1];
-      if (p[1] > maxY) maxY = p[1];
-    }
-    faces.push([pts.map(p => p.join(',')).join(' '), fill]);
-  };
-  // Painter's order: farther voxels (smaller x+y+z) first.
-  for (const [x, y, z] of voxels.slice().sort((a, b) => (a[0] + a[1] + a[2]) - (b[0] + b[1] + b[2]))) {
-    const c = palette[z] || palette.body;
-    push([project(x, y, z + 1), project(x + 1, y, z + 1), project(x + 1, y + 1, z + 1), project(x, y + 1, z + 1)], c[0]);
-    push([project(x, y + 1, z + 1), project(x + 1, y + 1, z + 1), project(x + 1, y + 1, z), project(x, y + 1, z)], c[1]);
-    push([project(x + 1, y, z + 1), project(x + 1, y + 1, z + 1), project(x + 1, y + 1, z), project(x + 1, y, z)], c[2]);
-  }
-  return { faces, minX, minY, maxX, maxY };
-}
-
-// 2x2 footprint, 2 tall, with a single head cube on top.
-function voxelPerson(ox, oy) {
-  const v = [];
-  for (let z = 0; z < 2; z++) for (let x = 0; x < 2; x++) for (let y = 0; y < 2; y++) v.push([ox + x, oy + y, z]);
-  v.push([ox, oy, 2]);
-  return v;
-}
-
-const VolumePeopleIcon = ({ shared = false, active = false, size = 52 }) => {
-  const light = active
-    ? ['var(--vx-a-top)', 'var(--vx-a-left)', 'var(--vx-a-right)']
-    : ['var(--vx-i-top)', 'var(--vx-i-left)', 'var(--vx-i-right)'];
-  const dark = active
-    ? ['var(--vx-a-top-d)', 'var(--vx-a-left-d)', 'var(--vx-a-right-d)']
-    : ['var(--vx-i-top-d)', 'var(--vx-i-left-d)', 'var(--vx-i-right-d)'];
-  const voxels = shared ? [...voxelPerson(0, 2), ...voxelPerson(2, 0)] : voxelPerson(0, 0);
-  // z 0-1 are the body, z 2 is the head: the head takes the lighter ramp.
-  const { faces, minX, minY, maxX, maxY } = voxelFaces(voxels, { 0: dark, 1: dark, 2: light, body: dark });
-  const w = maxX - minX, hgt = maxY - minY, side = Math.max(w, hgt);
-  const viewBox = [minX - (side - w) / 2 - 0.15, minY - (side - hgt) / 2 - 0.15, side + 0.3, side + 0.3].join(' ');
+// Storage follows the sidebar's Database glyph; the small isometric boxes
+// follow its sandbox glyph. One cylinder always means one volume.
+const VolumeTopologyIcon = ({ shared = false }) => {
+  const top = shared ? 16 : 38;
   return h('svg', {
-    viewBox, width: size, height: size, 'aria-hidden': 'true',
-    shapeRendering: 'crispEdges', style: { display: 'block', overflow: 'visible' },
-  }, faces.map((f, i) => h('polygon', { key: i, points: f[0], fill: f[1] })));
+    viewBox: '0 0 160 108', className: 'vol-topology',
+    'aria-hidden': 'true', focusable: 'false',
+    fill: 'none', strokeWidth: 1.25, strokeLinejoin: 'round',
+  },
+    shared && h('path', {
+      className: 'vol-topology-link', strokeDasharray: '3 3',
+      d: 'M60 44 42.6 56.6M80 51.6 77 75M100 43 117.4 61.6',
+    }),
+    h('g', {
+      className: 'vol-topology-storage',
+      transform: shared
+        ? 'translate(80 30) scale(1.2) translate(-80 -28)'
+        : 'translate(80 53) scale(1.7) translate(-80 -53)',
+      strokeWidth: shared ? 1.25 : 0.9,
+    },
+      h('path', {
+        className: 'vol-topology-body',
+        d: `M62 ${top}v24a18 6 0 0 0 36 0v-24`,
+      }),
+      h('ellipse', { className: 'vol-topology-top', cx: 80, cy: top, rx: 18, ry: 6 }),
+      h('path', { d: `M62 ${top + 12}a18 6 0 0 0 36 0` }),
+    ),
+    shared && [[36, 65], [77, 87], [124, 70]].map(([x, y]) => h('g', {
+      key: x, className: 'vol-topology-compute', transform: `translate(${x} ${y}) scale(1.2)`,
+    },
+      h('path', { className: 'vol-topology-top', d: 'M0-10 11-4 0 2-11-4Z' }),
+      h('path', { className: 'vol-topology-body', d: 'M-11-4 0 2v12l-11-6Z' }),
+      h('path', { className: 'vol-topology-side', d: 'M0 2 11-4V8L0 14Z' }),
+    )),
+  );
 };
 
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
@@ -2591,15 +2565,23 @@ function SandboxVolumesPanel({ api, sandbox, running, onChanged }) {
             const name = volumeNames[volumeId] || volumeId;
             const key = volumeId + ':' + attachment.mount_path;
             const shared = attachment.type === 'shared';
-            return h('div', { key, className: 'frame px-3 py-3 flex items-center justify-between gap-4' },
+            // An attachment can now be `failed` while it is still listed here —
+            // failed in place, still holding its mount path. That state exists
+            // precisely so this row can say so: before it, a mount whose
+            // transport was dead was rendered identically to a working one and
+            // the only symptom the user got was I/O that never returned.
+            const failed = attachment.state === 'failed';
+            return h('div', { key, className: 'frame px-3 py-3 flex items-center justify-between gap-4' + (failed ? ' border-red-900/60 bg-red-950/15' : '') },
               h('div', { className: 'min-w-0' },
                 h('div', { className: 'flex items-center gap-2 min-w-0' },
                   h('span', { className: 'text-zinc-200 text-[13px] truncate', title: name }, name),
                   h('span', { className: 'badge shrink-0 ' + (shared ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-400') }, shared ? 'Shared' : 'Local'),
                   h('span', { className: 'badge shrink-0 ' + ((attachment.mode || 'rw') === 'ro' ? 'border-amber-800 text-amber-300' : 'border-emerald-800 text-emerald-300') }, (attachment.mode || 'rw').toUpperCase()),
+                  failed && h('span', { className: 'badge shrink-0 border-red-800 text-red-300' }, 'FAILED'),
                 ),
                 h('div', { className: 'font-mono text-zinc-500 text-[11px] mt-1 truncate', title: attachment.mount_path }, attachment.mount_path),
                 attachment.subpath && h('div', { className: 'text-zinc-600 text-[10px] mt-0.5 truncate', title: attachment.subpath }, 'subpath · ' + attachment.subpath),
+                failed && attachment.error && h('div', { className: 'text-red-300/90 text-[11px] mt-1.5 whitespace-pre-line' }, attachment.error),
               ),
               h('button', {
                 className: 'btn-secondary text-[12px] shrink-0',
@@ -7794,11 +7776,8 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
         h('span', { id: 'new-volume-mount-location', className: 'text-[10px] text-zinc-600 leading-snug' },
           'Assigned at create: /mnt/<volume id>'),
       ),
-      // Volume type picker — square cards, isometric voxel figure, capability
-      // chips instead of prose. One accent marks the selection whichever card
-      // it is, so the eye lands on "which did I pick" before "what is it".
-      // Every colour is a ramp utility, never a literal: the drawer is used in
-      // both themes and a hardcoded dark hex is invisible on white.
+      // Volume type picker: one storage volume, with sandbox connections for Shared.
+      // Selection accents the connections without recoloring the whole diagram.
       //
       // A driver whose backing storage is degraded stays visible but disabled,
       // and its corner tag carries the reason instead of the sandbox count —
@@ -7814,22 +7793,21 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
             key: v.driver,
             type: 'button', onClick: () => setDriver(v.driver), 'aria-pressed': on, disabled: !ready,
             title: ready ? undefined : (probe?.reason || 'This storage type is temporarily unavailable.'),
-            className: 'vol-card group text-left border aspect-square p-3 flex flex-col justify-between transition-colors'
+            className: 'vol-card group text-left border min-w-0 min-h-[208px] p-3 flex flex-col justify-between gap-2 transition-colors'
               + ' focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/70 '
               + (!ready ? 'border-zinc-900 opacity-45 cursor-not-allowed '
-                : on ? 'vol-card-on border-violet-600 ' : 'border-zinc-800 hover:border-zinc-600 '),
+                : on ? 'vol-card-on border-violet-400/50 ' : 'border-zinc-800 hover:border-zinc-600 '),
           },
-            h('div', { className: 'flex items-start justify-between gap-2' },
-              h(VolumePeopleIcon, { shared: v.many, active: on && ready }),
-              h('span', {
-                className: 'text-[8.5px] uppercase tracking-[0.16em] pt-0.5 ' + (on && ready ? 'text-violet-300' : 'text-zinc-600'),
-              }, tag)),
+            h('span', {
+              className: 'text-[8.5px] uppercase tracking-[0.16em] text-zinc-500 text-right',
+            }, tag),
+            h(VolumeTopologyIcon, { shared: v.many }),
             h('div', { className: 'flex flex-col gap-2' },
               h('div', { className: 'text-zinc-100 text-[12.5px]' }, v.label),
               h('div', { className: 'flex flex-wrap gap-1' }, v.chips.map(c => h('span', {
                 key: c,
                 className: 'text-[8.5px] leading-none whitespace-nowrap px-1.5 py-1 border '
-                  + (on && ready ? 'border-violet-500/30 bg-violet-500/12 text-violet-200' : 'border-zinc-800 bg-zinc-900/60 text-zinc-400'),
+                  + 'border-zinc-800 bg-zinc-900/40 text-zinc-400',
               }, c)))),
           );
         })),
@@ -8355,7 +8333,9 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
             h('td', { className: 'font-mono text-zinc-400' }, a.mountPath ?? a.mount_path),
             h('td', { className: 'font-mono text-zinc-500' }, a.subpath || '—'),
             h('td', null, h('span', { className: 'badge ' + ((a.mode || 'rw') === 'ro' ? 'border-amber-800 text-amber-300' : 'border-emerald-800 text-emerald-300') }, a.mode || 'rw')),
-            h('td', null, h('span', { className: 'badge border-zinc-700 text-zinc-400' }, a.state)),
+            h('td', null,
+              h('span', { className: 'badge ' + (a.state === 'failed' ? 'border-red-800 text-red-300' : 'border-zinc-700 text-zinc-400'), title: a.error || undefined }, a.state),
+              a.state === 'failed' && a.error && h('div', { className: 'text-red-300/90 text-[11px] mt-1 whitespace-pre-line' }, a.error)),
             h('td', { className: 'text-right' }, !a.detachedAt && !a.detached_at && h('button', { onClick: () => detach(a), className: 'btn-ghost text-[11px]' }, 'detach')),
           ))),
         )),

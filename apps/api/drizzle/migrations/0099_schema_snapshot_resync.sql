@@ -1,0 +1,12 @@
+-- Snapshot re-sync. Intentionally empty.
+--
+-- The Drizzle snapshot chain stopped at 0069 while the append-only journal
+-- continued through the hand-written 0070–0080 recovery migrations. Generating
+-- from that stale snapshot proposes replaying their CREATE TABLE, ALTER TABLE,
+-- foreign-key, and constraint DDL, which is unsafe for both fresh and upgraded
+-- databases.
+--
+-- This entry carries the generated snapshot equal to the current schema and no
+-- SQL. A fresh database obtains the complete schema from migrations 0000–0080;
+-- an already-upgraded database must not replay those changes. Future db:gen
+-- runs therefore diff from the actual 0080 state.

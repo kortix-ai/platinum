@@ -16,7 +16,7 @@ test('the volume chooser offers only the Local and JuiceFS-backed Shared product
   expect(dashboard).toContain("disabled: !ready");
   expect(dashboard).toContain("inode_quota");
   expect(dashboard).toContain("juicefsVolumesEnabled");
-  expect(dashboard).toContain('h(VolumePeopleIcon, { shared: v.many, active: on && ready })');
+  expect(dashboard).toContain('h(VolumeTopologyIcon, { shared: v.many })');
 });
 
 test('Shared Volumes have no rollout-status label in the customer frontend', () => {

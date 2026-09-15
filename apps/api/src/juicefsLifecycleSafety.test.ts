@@ -111,7 +111,7 @@ test('checkpoint replay is caller-stable and a ready immutable checkpoint surviv
   const routes = volumes.slice(volumes.indexOf(".post('/:id/snapshots'"), volumes.indexOf(".post('/:id/snapshots/:snapshotId/restore'"));
   const restore = volumes.slice(volumes.indexOf(".post('/:id/snapshots/:snapshotId/restore'"), volumes.indexOf(".post('/:id/snapshots/:snapshotId/delete'"));
   expect(routes).toContain('request: { volumeId: v.id }');
-  expect(routes).toContain('expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation }');
+  expect(routes).toContain('expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation, namespaceFingerprint, checkpointProtocolVersion: 2 }');
   expect(restore).not.toContain('eq(volumeSnapshots.sourceGeneration, v.generation)');
   expect(restore).toContain('sourceGeneration: snap.sourceGeneration');
   expect(restore).toContain('const prior = await findJuicefsOperationReplay');

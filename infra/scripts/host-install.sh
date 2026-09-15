@@ -211,6 +211,10 @@ PT_REPO="$REPO_DIR" DATA_ROOT="${DATA_ROOT:-/var/platinum/data}" \
 if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   "$REPO_DIR/infra/scripts/install-juicefs.sh"
   /usr/local/bin/juicefs version | sed -n '1p'
+  # The helpers arrive by rsync owned by the deploy user; the agent runs them
+  # as root and the closure inventory refuses one it does not own
+  # (juicefs_closure_inventory.go rejects st.Uid != 0).
+  PT_REPO="$REPO_DIR" "$REPO_DIR/infra/scripts/own-root-juicefs-scripts.sh"
 fi
 
 # Ubuntu 24.04 confines fusermount3. Reconcile its supported local include on

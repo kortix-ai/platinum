@@ -43,6 +43,7 @@ func newJuiceFSSupervisorRig(t *testing.T) *juicefsSupervisorRig {
 
 	oldAttachment, oldQuota, oldTransport := juicefsAttachmentRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot
 	oldGitQuota, oldIncident, oldGitWriter := juicefsGitQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot, juicefsGitWriterManifestRoot
+	oldWitness, oldWitnessProbe, oldWitnessMount := juicefsRootRecoveryCurrentWitnessStateRoot, juicefsRootRecoveryWitnessClientProbe, juicefsRootRecoveryWitnessMountGeneration
 	oldProbe, oldSystemctl, oldCarrier := juicefsMountGenerationProbe, juicefsSystemctl, juicefsSupervisorCarrier
 	oldGitComplete := juicefsGitRecoveryManifestComplete.Load()
 	juicefsRootMountState.Lock()
@@ -52,6 +53,7 @@ func newJuiceFSSupervisorRig(t *testing.T) *juicefsSupervisorRig {
 	t.Cleanup(func() {
 		juicefsAttachmentRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot = oldAttachment, oldQuota, oldTransport
 		juicefsGitQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot, juicefsGitWriterManifestRoot = oldGitQuota, oldIncident, oldGitWriter
+		juicefsRootRecoveryCurrentWitnessStateRoot, juicefsRootRecoveryWitnessClientProbe, juicefsRootRecoveryWitnessMountGeneration = oldWitness, oldWitnessProbe, oldWitnessMount
 		juicefsMountGenerationProbe, juicefsSystemctl, juicefsSupervisorCarrier = oldProbe, oldSystemctl, oldCarrier
 		juicefsGitRecoveryManifestComplete.Store(oldGitComplete)
 		juicefsRootMountState.Lock()
@@ -65,6 +67,7 @@ func newJuiceFSSupervisorRig(t *testing.T) *juicefsSupervisorRig {
 	juicefsRootRecoveryStateRoot = filepath.Join(base, "transport")
 	juicefsGitQuotaRecoveryStateRoot = filepath.Join(base, "git-quota")
 	juicefsRootRecoveryIncidentStateRoot = filepath.Join(base, "incidents")
+	juicefsRootRecoveryCurrentWitnessStateRoot = filepath.Join(base, "current-witnesses")
 	juicefsGitWriterManifestRoot = filepath.Join(base, "git-writers")
 	for _, dir := range rig.roots() {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -87,6 +90,9 @@ func newJuiceFSSupervisorRig(t *testing.T) *juicefsSupervisorRig {
 		}
 		return rig.results[i].generation, rig.results[i].err
 	}
+	juicefsRootRecoveryWitnessMountGeneration = func(c juicefsConfig) (string, error) {
+		return juicefsMountGenerationProbe(c)
+	}
 	juicefsSystemctl = func(_ context.Context, args ...string) error {
 		rig.systemctlArgs = append(rig.systemctlArgs, args)
 		return rig.systemctlErr
@@ -100,7 +106,7 @@ func newJuiceFSSupervisorRig(t *testing.T) *juicefsSupervisorRig {
 func (r *juicefsSupervisorRig) roots() []string {
 	return []string{
 		juicefsAttachmentRoot, juicefsQuotaRecoveryStateRoot, juicefsRootRecoveryStateRoot,
-		juicefsGitQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot, juicefsGitWriterManifestRoot,
+		juicefsGitQuotaRecoveryStateRoot, juicefsRootRecoveryIncidentStateRoot, juicefsGitWriterManifestRoot, juicefsRootRecoveryCurrentWitnessStateRoot,
 	}
 }
 
@@ -172,6 +178,203 @@ func juicefsWriteFixtureAttachment(t *testing.T, id, rootGeneration string) {
 	}
 	if err := writeJuiceFSJSON(juicefsAttachmentStatePath(id), state); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestJuiceFSStartupPreservesExistingFencedIncidentBeforeChildInventory(t *testing.T) {
+	rig := newJuiceFSSupervisorRig(t)
+	const previous, current, oldAgent, newAgent = "7\x000:50\x00fuse.juicefs", "9\x000:61\x00fuse.juicefs", "agent_before_restart", "agent_after_restart"
+	incidentID := strings.Repeat("c", 64)
+	oldGeneration := juicefsAgentRecoveryGeneration
+	juicefsAgentRecoveryGeneration = newAgent
+	t.Cleanup(func() { juicefsAgentRecoveryGeneration = oldGeneration })
+
+	juicefsWriteFixtureAttachment(t, "attachment_startup", previous)
+	incident := juicefsRootRecoveryIncidentState{
+		IncidentID: incidentID, PreviousRootGeneration: previous, RootGeneration: previous, AgentGeneration: oldAgent,
+		QuotaRecoveryManifestComplete: true, RootTransportRecoveryManifestComplete: true, GitQuotaRecoveryManifestComplete: true,
+		QuotaRecoveryCount: 1, RootTransportRecoveryCount: 0, GitQuotaRecoveryCount: 1,
+		QuotaRecoveryDigest: strings.Repeat("a", 64), RootTransportRecoveryDigest: strings.Repeat("b", 64), GitQuotaRecoveryDigest: strings.Repeat("d", 64),
+		State: "required",
+	}
+	quota := juicefsQuotaRecoveryState{VolumeID: "volume_baseline", OrganizationID: "org_baseline", NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "1", QuotaBytes: 1 << 30, InodeQuota: 1, QuotaRepairIncidentID: incidentID, AgentGeneration: oldAgent, PreviousRootGeneration: previous, RootGeneration: previous, State: "required"}
+	git := juicefsGitQuotaRecoveryState{ProjectID: "project_startup", OrganizationID: "org_baseline", NamespaceFingerprint: strings.Repeat("a", 64), ProjectQuotaBytes: 1 << 30, ProjectInodeQuota: 1, QuotaRepairIncidentID: incidentID, AgentGeneration: oldAgent, PreviousRootGeneration: previous, RootGeneration: previous, State: "required"}
+	manifest := juicefsGitWriterManifest{ProjectID: git.ProjectID, OrganizationID: git.OrganizationID, NamespaceFingerprint: git.NamespaceFingerprint, ProjectQuotaBytes: git.ProjectQuotaBytes, ProjectInodeQuota: git.ProjectInodeQuota, RootGeneration: previous}
+	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(incidentID), incident); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(quota.VolumeID), quota); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsGitQuotaRecoveryStatePath(git.ProjectID), git); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsGitWriterManifestPath(manifest.ProjectID), manifest); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{juicefsRootRecoveryIncidentStatePath(incidentID), juicefsQuotaRecoveryStatePath(quota.VolumeID), juicefsGitQuotaRecoveryStatePath(git.ProjectID)}
+	before := make([][]byte, len(paths))
+	for i, path := range paths {
+		var err error
+		before[i], err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rig.script(juicefsProbeResult{generation: current})
+	rig.setState("", false)
+	juicefsInitializeRootRecoveryFence()
+
+	for i, path := range paths {
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != string(before[i]) {
+			t.Fatalf("startup rewrote durable recovery evidence %s: err=%v before=%s after=%s", filepath.Base(path), err, before[i], after)
+		}
+	}
+	generation, gotIncident, recovering, fenced := rig.state()
+	if generation != current || gotIncident != incidentID || recovering || !fenced {
+		t.Fatalf("startup admitted or lost original fence: generation=%q incident=%q recovering=%v fenced=%v", generation, gotIncident, recovering, fenced)
+	}
+	if len(rig.systemctlArgs) != 0 {
+		t.Fatalf("startup attempted recovery work over preserved incident: %v", rig.systemctlArgs)
+	}
+}
+
+// A root/client restart while an incident remains required must not rewrite the
+// historical root/agent tuple to make it look current. Drive the real fenced
+// supervisor over root 66 -> 77, then prove stale client/root witnesses are
+// rejected before a later healthy tick refreshes current authority. The parent
+// and its quota/Git journals must remain byte-for-byte unchanged throughout.
+func TestJuiceFSFencedSupervisorRefreshesCurrentWitnessWithoutRewritingIncident(t *testing.T) {
+	rig := newJuiceFSSupervisorRig(t)
+	const previous = "65\x000:1\x00fuse.juicefs"
+	const historical = "66\x000:2\x00fuse.juicefs"
+	const current = "77\x000:3\x00fuse.juicefs"
+	const filesystemUUID = "123e4567-e89b-12d3-a456-426614174010"
+	incidentID := strings.Repeat("e", 64)
+	oldAgent := juicefsAgentRecoveryGeneration
+	juicefsAgentRecoveryGeneration = "agent_current_witness"
+	t.Cleanup(func() { juicefsAgentRecoveryGeneration = oldAgent })
+
+	incident := juicefsRootRecoveryIncidentState{
+		IncidentID: incidentID, PreviousRootGeneration: previous, RootGeneration: historical, AgentGeneration: "agent_historical",
+		QuotaRecoveryManifestComplete: true, RootTransportRecoveryManifestComplete: true, GitQuotaRecoveryManifestComplete: true,
+		QuotaRecoveryDigest: strings.Repeat("a", 64), RootTransportRecoveryDigest: strings.Repeat("b", 64), GitQuotaRecoveryDigest: strings.Repeat("c", 64), State: "required",
+	}
+	quota := juicefsQuotaRecoveryState{VolumeID: "volume_current_witness", OrganizationID: "org_current_witness", NamespaceFingerprint: strings.Repeat("a", 64), VolumeGeneration: "1", QuotaBytes: 1 << 30, InodeQuota: 1, QuotaRepairIncidentID: incidentID, AgentGeneration: incident.AgentGeneration, PreviousRootGeneration: previous, RootGeneration: historical, State: "required"}
+	git := juicefsGitQuotaRecoveryState{ProjectID: "project_current_witness", OrganizationID: "org_current_witness", NamespaceFingerprint: strings.Repeat("a", 64), ProjectQuotaBytes: 1 << 30, ProjectInodeQuota: 1, QuotaRepairIncidentID: incidentID, AgentGeneration: incident.AgentGeneration, PreviousRootGeneration: previous, RootGeneration: historical, State: "required"}
+	if err := writeJuiceFSJSON(juicefsRootRecoveryIncidentStatePath(incidentID), incident); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsQuotaRecoveryStatePath(quota.VolumeID), quota); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJuiceFSJSON(juicefsGitQuotaRecoveryStatePath(git.ProjectID), git); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{juicefsRootRecoveryIncidentStatePath(incidentID), juicefsQuotaRecoveryStatePath(quota.VolumeID), juicefsGitQuotaRecoveryStatePath(git.ProjectID)}
+	before := make([][]byte, len(paths))
+	for i, path := range paths {
+		var err error
+		if before[i], err = os.ReadFile(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	juicefsSupervisorCarrier = func() (juicefsConfig, error) {
+		return juicefsConfig{MountRoot: filepath.Join(rig.base, "mount"), FilesystemUUID: filesystemUUID}, nil
+	}
+	mountGeneration := current
+	juicefsMountGenerationProbe = func(juicefsConfig) (string, error) { return mountGeneration, nil }
+	client := "123e4567-e89b-12d3-a456-426614174011"
+	advanceMountDuringProbe := ""
+	juicefsRootRecoveryWitnessClientProbe = func(juicefsConfig) (juicefsRuntimeControlResponse, error) {
+		if advanceMountDuringProbe != "" {
+			mountGeneration, advanceMountDuringProbe = advanceMountDuringProbe, ""
+		}
+		return juicefsRuntimeControlResponse{ClientGeneration: client, FilesystemUUID: filesystemUUID, RuntimeABI: juicefsRuntimeControlABI}, nil
+	}
+	juicefsRootMountState.Lock()
+	// This is the real lost-client shape: the durable incident was captured at
+	// root 66, the agent still remembers that fenced baseline, and the kernel
+	// has remounted root 77.  Do not preseed 77 here: the supervisor must carry
+	// its observed mount through the witness refresh itself.
+	juicefsRootMountState.generation, juicefsRootMountState.incidentID = historical, incidentID
+	juicefsRootMountState.recovering, juicefsRootMountState.fenced = false, true
+	juicefsRootMountState.Unlock()
+
+	juicefsObserveRootMountGeneration()
+	if generation, _, _, fenced := rig.state(); generation != current || !fenced {
+		t.Fatalf("fenced supervisor did not retain remounted current generation: generation=%q fenced=%v", generation, fenced)
+	}
+	c := juicefsConfig{MountRoot: filepath.Join(rig.base, "mount"), FilesystemUUID: filesystemUUID}
+	first, err := juicefsCurrentRootRecoveryWitness(c, incident)
+	if err != nil || first.CurrentRootGeneration != current || first.CurrentClientGeneration != client {
+		t.Fatalf("first current witness = %#v, %v", first, err)
+	}
+	for i, path := range paths {
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != string(before[i]) {
+			t.Fatalf("fenced witness refresh rewrote historical evidence %s: err=%v", filepath.Base(path), err)
+		}
+	}
+
+	client = "123e4567-e89b-12d3-a456-426614174012"
+	if _, err := juicefsCurrentRootRecoveryWitness(c, incident); err == nil {
+		t.Fatal("a client-only restart retained the old current witness")
+	}
+	juicefsObserveRootMountGeneration()
+	second, err := juicefsCurrentRootRecoveryWitness(c, incident)
+	if err != nil || second.CurrentClientGeneration != client || second.CurrentRootGeneration != current || second.RootGeneration != historical || second.AgentGeneration != incident.AgentGeneration {
+		t.Fatalf("refreshed current witness = %#v, %v", second, err)
+	}
+
+	const remounted = "78\x000:4\x00fuse.juicefs"
+	mountGeneration = remounted
+	if _, err := juicefsCurrentRootRecoveryWitness(c, incident); err == nil {
+		t.Fatal("a root remount retained the old current witness")
+	}
+	juicefsObserveRootMountGeneration()
+	third, err := juicefsCurrentRootRecoveryWitness(c, incident)
+	if err != nil || third.CurrentRootGeneration != remounted || third.CurrentClientGeneration != client || third.RootGeneration != historical {
+		t.Fatalf("remounted current witness = %#v, %v", third, err)
+	}
+
+	// A mount switch between the supervisor's first observation and the private
+	// runtime probe must not write a witness that joins two different clients.
+	// The mount->probe->mount sandwich leaves the old receipt stale; a later
+	// stable supervisor tick is the only way to refresh it.
+	const movedDuringProbe = "79\x000:5\x00fuse.juicefs"
+	advanceMountDuringProbe = movedDuringProbe
+	juicefsObserveRootMountGeneration()
+	if _, err := juicefsCurrentRootRecoveryWitness(c, incident); err == nil {
+		t.Fatal("a mount change during the witness probe retained stale authority")
+	}
+	juicefsObserveRootMountGeneration()
+	fourth, err := juicefsCurrentRootRecoveryWitness(c, incident)
+	if err != nil || fourth.CurrentRootGeneration != movedDuringProbe || fourth.CurrentClientGeneration != client || fourth.RootGeneration != historical {
+		t.Fatalf("stable post-probe mount witness = %#v, %v", fourth, err)
+	}
+
+	// The read-only consumer must use the same sandwich. It cannot mint a new
+	// witness, so a mount switch during its private probe leaves authority
+	// stale until the fenced supervisor observes a stable next generation.
+	const movedDuringReaderProbe = "80\x000:6\x00fuse.juicefs"
+	advanceMountDuringProbe = movedDuringReaderProbe
+	if _, err := juicefsCurrentRootRecoveryWitness(c, incident); err == nil {
+		t.Fatal("a root change during current-witness read retained stale authority")
+	}
+	juicefsObserveRootMountGeneration()
+	fifth, err := juicefsCurrentRootRecoveryWitness(c, incident)
+	if err != nil || fifth.CurrentRootGeneration != movedDuringReaderProbe || fifth.CurrentClientGeneration != client || fifth.RootGeneration != historical {
+		t.Fatalf("stable post-reader-probe mount witness = %#v, %v", fifth, err)
+	}
+	for i, path := range paths {
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != string(before[i]) {
+			t.Fatalf("current-witness refresh rewrote historical evidence %s: err=%v", filepath.Base(path), err)
+		}
 	}
 }
 

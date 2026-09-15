@@ -98,6 +98,11 @@ type Site = { readonly file: string; readonly sites: number; readonly safety: Sa
  * DestroyReason below), so an enqueue site cannot exist without an entry here.
  */
 export const DESTROY_SITES = {
+  'juicefs-unmaterialized-create-cancel': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'Retires only the original failed JuiceFS volume generation after exact host cancellation '
+       + 'and directory, quota, and transport absence proof. Does not delete sandbox rows or artifacts.',
+  },
   // ── SAFE: the 08-01 predicate, applied ────────────────────────────────────
   'sweep-failed-start': {
     file: 'sweepFailed.ts', sites: 1, safety: 'restorable-checked',

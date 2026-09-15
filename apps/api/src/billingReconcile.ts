@@ -194,14 +194,29 @@ export async function reconcileAccruals(
          -- Exact lower bound: a usage row is never created BEFORE the period it
          -- pays for. Deliberately no upper bound — a settlement that lands in
          -- the following month is exactly the case this rewrite exists for.
-         AND created_at >= date_trunc('month', now()) - (${periods} || ' months')::interval
+         --
+         -- AT TIME ZONE 'UTC' on both sides, the same way verifySegments' win
+         -- and segmentInvariants' window_start already do it. date_trunc
+         -- truncates in the SESSION TimeZone, so on a server west of UTC this
+         -- bound lands AFTER the UTC month start rather than on it, and the
+         -- oldest period in the requested window is silently excluded: measured
+         -- against the UTC period keys the writer stores, sincePeriods=3 covered
+         -- 4 period rows under UTC and +05:30 and only 3 under America/
+         -- Los_Angeles. A reconcile that quietly checks one month fewer than it
+         -- was asked for reports full coverage over a window it never read.
+         AND created_at >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                           - (${periods} || ' months')::interval
        GROUP BY 1, 2
     ), p AS (
       SELECT o.org_id, o.period_start, o.accrued_micros, o.debited_micros, o.settle_count,
              COALESCE(led.usage, 0)::bigint AS ledger_usage
         FROM billing_usage_period_org o
         LEFT JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start
-       WHERE o.period_start >= date_trunc('month', now()) - (${periods} || ' months')::interval
+       -- period_start is a UTC month start (billingAccumulator.periodStartMs
+       -- uses Date.UTC), so the bound has to be one too — see the note on the
+       -- created_at bound above.
+       WHERE o.period_start >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                               - (${periods} || ' months')::interval
     )
     SELECT org_id, period_start, accrued_micros, debited_micros, settle_count, ledger_usage,
            (SELECT count(*)::bigint FROM p) AS checked

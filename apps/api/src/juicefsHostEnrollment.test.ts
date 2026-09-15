@@ -29,5 +29,11 @@ test('join dispatch only targets a fresh matching bootstrap carrier or an alread
   expect(body).toContain('hostSupportsJuicefsBootstrap(host, bootstrap.bootstrapConfigFingerprint)');
   expect(body).toContain('if (!mounted && !carrier) return;');
   expect(body).toContain('if (mounted) {');
-  expect(body).toContain("state: 'succeeded', commandId: null");
+  // The retained join owner is still held rather than promoted from a
+  // heartbeat, but only while its receipt can still arrive: an exhausted
+  // owning command is re-driven instead of parking the enrollment for good.
+  expect(body).toContain("if (enrollment.state === 'dispatched' && enrollment.commandId) {");
+  expect(body).toContain('JOIN_REDRIVE_MAX_ATTEMPTS');
+  expect(body).toContain('stuckJoins.push({ hostId: host.id, operationId: enrollment.operationId });');
+  expect(body).toContain('resumeJuicefsHostJoin(stuck.hostId, stuck.operationId)');
 });
