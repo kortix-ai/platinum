@@ -10,6 +10,11 @@
 export interface RegionDef {
   label: string;
   datacenters: string[]; // internal DC codes (hosts.region values)
+  /** The API origin clients should pin a sandbox in this region to, e.g.
+   *  `https://us-east.api.platinum.dev`. Optional: absent, regions.ts derives
+   *  `<region>.<PT_API_HOST>` once PT_REGIONAL_API=1. Admin-editable live like
+   *  the rest of the map, so a region's hostname is never a deploy. */
+  api_origin?: string;
 }
 
 // Launch set — the public-region PRESETS. A caller picks a preset (eu-west now,

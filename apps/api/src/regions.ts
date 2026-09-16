@@ -117,6 +117,11 @@ export function apiOriginForRegion(publicRegion: string | null | undefined): str
   const apex = (process.env.PT_API_HOST ?? 'api.platinum.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const scheme = process.env.PT_API_SCHEME ?? 'https';
   if (process.env.PT_REGIONAL_API !== '1') return `${scheme}://${apex}`;
-  if (!publicRegion || !getRegions()[publicRegion]) return `${scheme}://${apex}`;
+  const def = publicRegion ? getRegions()[publicRegion] : undefined;
+  if (!publicRegion || !def) return `${scheme}://${apex}`;
+  // An explicit origin on the region wins over the derived hostname, so a
+  // region can live on any hostname an operator chooses without a deploy.
+  const explicit = def.api_origin?.trim().replace(/\/+$/, '');
+  if (explicit) return explicit;
   return `${scheme}://${publicRegion}.${apex}`;
 }
