@@ -135,6 +135,9 @@ dbTest('only the latest completed stop command can publish or clear snap refs', 
   expect(row.snap_refs_descriptor_key).toContain('/resume-v2.json');
   expect(row.snap_refs_generation).toBe(generation);
   expect(Number(row.snap_version)).toBe(1);
+  // The refs record the stop epoch they were published under.
+  expect((await pg!`SELECT snap_refs_capture_token FROM sandboxes WHERE id = ${sandboxId}`)[0].snap_refs_capture_token)
+    .toBe(captureA);
 
   // A later stop has become current. The first uploader can neither overwrite
   // nor clear what belongs to that newer epoch.
@@ -149,6 +152,9 @@ dbTest('only the latest completed stop command can publish or clear snap refs', 
   [row] = await pg!`SELECT snap_refs_descriptor_key, snap_version FROM sandboxes WHERE id = ${sandboxId}`;
   expect(row.snap_refs_descriptor_key).not.toBeNull();
   expect(Number(row.snap_version)).toBe(1);
+  // The refused publish did not rebind the refs to the newer epoch either.
+  expect((await pg!`SELECT snap_refs_capture_token FROM sandboxes WHERE id = ${sandboxId}`)[0].snap_refs_capture_token)
+    .toBe(captureA);
 
   const currentClear = await post(`/${hostId}/sandboxes/${sandboxId}/snap-refs`, {
     cleared: true,
@@ -164,4 +170,6 @@ dbTest('only the latest completed stop command can publish or clear snap refs', 
   expect(row.snap_refs_descriptor_key).toBeNull();
   expect(row.snap_refs_generation).toBeNull();
   expect(Number(row.snap_version)).toBe(2);
+  expect((await pg!`SELECT snap_refs_capture_token FROM sandboxes WHERE id = ${sandboxId}`)[0].snap_refs_capture_token)
+    .toBeNull();
 });

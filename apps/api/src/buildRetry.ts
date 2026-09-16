@@ -289,6 +289,15 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // a user-facing path would still be a real error, and stays one.
   if (op === 'template.materialize' && /unknown op/.test(msg)) return true;
 
+  // A host roll kills whatever S3 offload was mid-flight and the recovery
+  // marks it failed on startup so it terminalizes now; the visibility-timeout
+  // reconcile is the same event seen from the control plane's side. Both are
+  // retried by design (an archive reverts to 'stopped' and is re-claimed, a
+  // backup is re-queued), so a page here wakes someone for a roll they ran.
+  // 2026-09-16 23:56 CEST: 77 of these from one host's roll paged as errors.
+  if ((op === 'sandbox.archive' || op === 'sandbox.backup')
+    && (/host-agent restarted mid-op/.test(msg) || /past visibility_timeout/.test(msg))) return true;
+
   // Only the background-copy ops: a user never waits on these.
   // EGRESS POLICY loses the same race as backup, for the same reason.
   //
