@@ -44,8 +44,9 @@ function indexOfCRLF(buf: Uint8Array): number {
  * response write-blocked on a slow but progressing reader looks idle: with the
  * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
  * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
- * closed the download silently. A forward given `idle` suspends the server
- * timer while its body is open and bounds the body itself:
+ * closed the download silently. A forward given `idle` holds the server timer
+ * at EDGE_DRAIN_IDLE_TIMEOUT_S (never off) while its body is open and bounds
+ * the body itself:
  *  - paused (EDGE_RESPONSE_HIGH_WATER_BYTES queued, guest paused): the client
  *    must pull within `clientStallMs`. A live reader pulls each time it has
  *    drained its buffers, so this is the slowest reader served
@@ -66,15 +67,17 @@ export type EdgeIdleControl = {
 };
 
 /**
- * Exempt `request` (the Request Bun.serve gave fetch()) from the server idle
- * timeout until the returned function runs; it then re-arms `restoreSeconds`.
- * Idempotent. A no-op when `server` has no timeout().
+ * Put `request` (the Request Bun.serve gave fetch()) under an idle timeout of
+ * `restoreSeconds` instead of the server's; the returned function re-arms it
+ * once the body settles. Idempotent. Never 0, so a client that stops reading is
+ * cut by the timer even if the body's own stall check never fires. A no-op when
+ * `server` has no timeout().
  */
 export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = EDGE_DRAIN_IDLE_TIMEOUT_S): () => void {
   const timeout = (server as { timeout?: (r: Request, s: number) => void } | null | undefined)?.timeout;
   if (typeof timeout !== 'function') return () => {};
   const set = (seconds: number) => { try { timeout.call(server, request, seconds); } catch {} };
-  set(0);
+  set(restoreSeconds);
   let restored = false;
   return () => {
     if (restored) return;

@@ -879,8 +879,8 @@ const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
  * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
  * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
  * closed the download silently (responseStream.ts has the /files account).
- * A forward given `idle` therefore suspends the server timer while its body is
- * open and bounds the body itself:
+ * A forward given `idle` therefore holds the server timer at the 255 s drain
+ * timeout (never off) while its body is open and bounds the body itself:
  *  - paused (PROXY_RESPONSE_HIGH_WATER_BYTES queued, upstream paused): the
  *    client must pull within `clientStallMs`. A live reader pulls each time it
  *    has drained its buffers, so this is the slowest reader served

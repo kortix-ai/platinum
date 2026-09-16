@@ -17,9 +17,10 @@ test.skipIf(!bunAtLeast() || !hasCurl)('a slow guest download outlives the serve
     const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
     expect(code, stderr).toBe(0);
     const r = JSON.parse(stdout.trim().split('\n').at(-1)!);
-    // Without the idle control the server cuts the reader mid-body.
-    expect(r.plain.bytes).toBeLessThan(r.total);
-    // With it, the same reader gets every byte; the timer is restored once.
+    // `plain` (no idle control) is informational only: whether it is cut depends
+    // on how much the kernel send buffer absorbs (Linux autotunes it past the
+    // whole body). With the idle control the reader gets every byte; the timer
+    // is restored once.
     expect(r.exempt).toEqual({ exit: 0, bytes: r.total });
     expect(r.exemptSettled).toBe(true);
     expect(r.exemptRestored).toBe(1);
