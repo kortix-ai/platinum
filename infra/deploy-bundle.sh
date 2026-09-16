@@ -238,8 +238,9 @@ else
 fi
 echo "▶ installing control-plane Bun $PT_CP_BUN_VERSION runtime"
 PT_HOST_BUN_VERSION=$PT_CP_BUN_VERSION \
+PT_HOST_BUN_BUILD=auto \
 PT_HOST_BUN_BIN=/root/.bun/bin/bun \
-PT_HOST_BUN_MARKER=/root/.bun/.platinum-bun-$PT_CP_BUN_VERSION-baseline \
+PT_HOST_BUN_MARKER=/root/.bun/.platinum-bun-$PT_CP_BUN_VERSION \
   bash /opt/platinum/infra/scripts/install-host-bun.sh >/dev/null
 test "\$(/root/.bun/bin/bun --version)" = "$PT_CP_BUN_VERSION"
 echo "▶ installing control-plane dependencies from frozen lockfile"
