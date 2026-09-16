@@ -1,0 +1,70 @@
+#cloud-config
+# Platinum sandbox host on Hivelocity bare metal — Ubuntu 24.04 autoinstall.
+# Layout per docs/host-disk-layout.md (A): small mirrored OS, the rest of BOTH
+# NVMes as one RAID0 xfs volume labelled pt-data. 01-bootstrap.sh finds the label
+# and mounts it natively — no loop, the whole disk.
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard: {layout: us}
+  refresh-installer: {update: false}
+  source: {id: ubuntu-server-minimal, search_drivers: false}
+  network:
+    version: 2
+    renderer: networkd
+    ethernets:
+      enp129s0f0np0: {dhcp4: no}
+      enp129s0f1np1: {dhcp4: no}
+    bonds:
+      bond0:
+        interfaces: [enp129s0f0np0, enp129s0f1np1]
+        addresses: [23.29.127.142/30]
+        routes: [{to: default, via: 23.29.127.141}]
+        parameters: {mode: 802.3ad, lacp-rate: fast, mii-monitor-interval: 1, transmit-hash-policy: layer2+3}
+        nameservers: {addresses: [1.1.1.1, 8.8.8.8]}
+  storage:
+    swap: {size: 0}
+    config:
+      - {type: disk, id: d0, path: /dev/nvme0n1, ptable: gpt, wipe: superblock-recursive, preserve: false}
+      - {type: disk, id: d1, path: /dev/nvme1n1, ptable: gpt, wipe: superblock-recursive, preserve: false}
+      - {type: partition, id: d0p1, device: d0, size: 1G, flag: boot, grub_device: true, wipe: superblock}
+      - {type: partition, id: d1p1, device: d1, size: 1G, flag: boot, grub_device: true, wipe: superblock}
+      - {type: partition, id: d0p2, device: d0, size: 64G, wipe: superblock}
+      - {type: partition, id: d1p2, device: d1, size: 64G, wipe: superblock}
+      - {type: partition, id: d0p3, device: d0, size: -1, wipe: superblock}
+      - {type: partition, id: d1p3, device: d1, size: -1, wipe: superblock}
+      - {type: raid, id: md0, name: md0, raidlevel: raid1, devices: [d0p2, d1p2], metadata: '1.2', preserve: false}
+      - {type: raid, id: md1, name: ptdata, raidlevel: raid0, devices: [d0p3, d1p3], metadata: '1.2', preserve: false}
+      - {type: format, id: fs-efi0, volume: d0p1, fstype: fat32}
+      - {type: format, id: fs-efi1, volume: d1p1, fstype: fat32}
+      - {type: format, id: fs-root, volume: md0, fstype: ext4}
+      - {type: format, id: fs-data, volume: md1, fstype: xfs, label: pt-data}
+      - {type: mount, id: m-root, device: fs-root, path: /}
+      - {type: mount, id: m-efi, device: fs-efi0, path: /boot/efi}
+      - {type: mount, id: m-data, device: fs-data, path: /var/platinum/data, options: 'defaults,noatime,nodiratime'}
+  identity:
+    hostname: pt-us-east-1
+    username: ubuntu
+    # a random, discarded password — login is keys only (allow-pw: false)
+    password: '$6$nTDGiKpFXlq6xoxT$Gr8Mlnxqv4eRGyP7PpyzWiHmC37gVQuODMj7yKOrWow7uZ1b31qObS3OFrl93Kqy.kPNf2r9nLDbHu2OH0E/H0'
+  ssh:
+    install-server: true
+    allow-pw: false
+    authorized-keys:
+      - 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFj0UpSu78LPZZ12pqUaKutx8Fp/PwWERO0jW8Intzo0 platinum-prod-us'
+  apt: {fallback: offline-install}
+  # Every installer step is POSTed here (curtin/subiquity reporting), so a
+  # stuck or failed install is legible from the CP box instead of a console.
+  reporting:
+    platinum: {type: webhook, endpoint: 'http://23.227.187.215:8081/install/node1', level: DEBUG}
+  updates: none
+  late-commands:
+    - curtin in-target --target=/target -- sh -c "echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-ubuntu && chmod 440 /etc/sudoers.d/90-ubuntu"
+    # The ubuntu user's key is only written at FIRST BOOT (cloud-init), so a copy
+    # here lands an empty file (seen on node 1). Write the key itself.
+    - curtin in-target --target=/target -- sh -c "mkdir -p /root/.ssh && chmod 700 /root/.ssh && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFj0UpSu78LPZZ12pqUaKutx8Fp/PwWERO0jW8Intzo0 platinum-prod-us' > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
+    # printf with \n did not survive curtin's quoting on node 1; one echo per line does.
+    - curtin in-target --target=/target -- sh -c "echo PasswordAuthentication no > /etc/ssh/sshd_config.d/10-platinum-keys-only.conf; echo KbdInteractiveAuthentication no >> /etc/ssh/sshd_config.d/10-platinum-keys-only.conf; echo PermitRootLogin prohibit-password >> /etc/ssh/sshd_config.d/10-platinum-keys-only.conf"
+    # Tell Hivelocity the install finished (else the device is held ~3 h). The
+    # iPXE script passes their per-device metadata URL as pt_meta=.
+    - sh -c 'm=$(sed -n "s/.*pt_meta=\([^ ]*\).*/\1/p" /proc/cmdline); [ -z "$m" ] && exit 0; h=$(curl -fsS "$m" | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((v for k,v in d.items() if \"finish\" in k.lower()), \"\"))"); [ -n "$h" ] && curl -fsS -X POST "$h" || true'
