@@ -2192,6 +2192,19 @@ function assertAttachSetPlaceable(
   }
 }
 
+/**
+ * The S3 refs describe the CURRENT stop: their upload landed at or after it.
+ * A stop's upload is asynchronous, so a start issued before it lands still sees
+ * the previous generation's refs alongside the new stop's capture token. Those
+ * refs must not ride along: if the local capture is gone, the host would fetch
+ * and resume the older generation, a silent rollback to before the last stop.
+ * Without refs it fails with the missing stop-meta that restoreLostStopSnap
+ * recovers from. Same predicate as the relocation checks and migration.
+ */
+export function snapRefsFreshForCurrentStop(row: { snapRefsUploadedAt: Date | null; stoppedAt: Date | null }): boolean {
+  return !!(row.snapRefsUploadedAt && (!row.stoppedAt || row.snapRefsUploadedAt >= row.stoppedAt));
+}
+
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
@@ -5881,7 +5894,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
     // self-heal /resume already had; /start was the odd one out and hit
     // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
-    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
+    const startRefsFresh = snapRefsFreshForCurrentStop(fresh!);
+    if (hasCompleteImmutableResumeRefs(fresh!) && !startRefsFresh) {
+      console.log(`[start] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
+    }
+    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) && startRefsFresh ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
@@ -7205,16 +7222,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // the one way to get a policy that is one read out of date.
               // Same fields as the in-place start above — this is the
               // CROSS-HOST arm, which is precisely where they matter.
+              // Refs only when they are complete and describe the current stop
+              // (hasOffHostSnapshot); otherwise the migrated local capture is
+              // the only copy the target may resume.
               await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
                 payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                  snapRefs: {
+                  ...(hasOffHostSnapshot ? { snapRefs: {
                     rootfsManifestKey: sbx.snapRefsRootfsKey, rootfsSizeBytes: sbx.snapRefsRootfsSize ?? 0,
                     memManifestKey: sbx.snapRefsMemKey, memSizeBytes: sbx.snapRefsMemSize ?? 0,
                     sidecarS3Key: sbx.snapRefsSidecarKey ?? '', sidecarSizeBytes: sbx.snapRefsSidecarSize ?? 0,
                     s3Bucket: sbx.snapRefsBucket ?? '', descriptorKey: sbx.snapRefsDescriptorKey ?? '',
                     descriptorETag: sbx.snapRefsDescriptorEtag ?? '', generation: sbx.snapRefsGeneration ?? '',
                     captureToken: sbx.snapCaptureToken ?? '',
-                  } } });
+                  } } : {}) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
@@ -7305,7 +7325,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stop-snap dir is missing (e.g. after a host restart that lost
     // the jaildir, or after a cleanup script). Without this the host
     // would hit "read stop-meta: ENOENT" and fail-start.
-    const snapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
+    const resumeRefsFresh = snapRefsFreshForCurrentStop(fresh!);
+    if (hasCompleteImmutableResumeRefs(fresh!) && !resumeRefsFresh) {
+      console.log(`[resume] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
+    }
+    const snapRefs = hasCompleteImmutableResumeRefs(fresh!) && resumeRefsFresh ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
