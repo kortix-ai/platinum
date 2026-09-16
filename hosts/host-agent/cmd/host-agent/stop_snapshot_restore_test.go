@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -187,7 +188,11 @@ func TestSnapshotRestoreRollbackIsRestartSafeAcrossEveryRename(t *testing.T) {
 }
 
 func TestRestoreJournalRejectsEscapingCandidate(t *testing.T) {
-	jail := t.TempDir()
+	root := t.TempDir()
+	jail := filepath.Join(root, "jail")
+	outside := filepath.Join(root, "outside")
+	writeRestoreTestFile(t, filepath.Join(outside, "keep"), "outside")
+	writeRestoreTestGeneration(t, jail, "old")
 	journal := stopSnapRestoreJournal{
 		Version: stopSnapRestoreVersion, Generation: restoreTestGeneration,
 		CandidateBase: "../outside", Phase: "prepared",
@@ -195,9 +200,31 @@ func TestRestoreJournalRejectsEscapingCandidate(t *testing.T) {
 	if err := writeJSONDurable(snapshotRestoreJournalPath(jail), journal); err != nil {
 		t.Fatal(err)
 	}
-	if err := recoverSnapshotRestoreTransaction("sbx-bad-journal", jail); err == nil {
-		t.Fatal("escaping restore journal was accepted")
+	if err := recoverSnapshotRestoreTransaction("sbx-bad-journal", jail); err != nil {
+		t.Fatalf("escaping journal fenced recovery instead of quarantining: %v", err)
 	}
+	if b, err := os.ReadFile(filepath.Join(outside, "keep")); err != nil || string(b) != "outside" {
+		t.Fatalf("escaping journal reached outside the jail: %q %v", b, err)
+	}
+	broken := onlyBrokenDir(t, jail)
+	if _, err := os.Stat(filepath.Join(broken, "journal.json")); err != nil {
+		t.Fatalf("escaping journal was not quarantined: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(broken, "rootfs.ext4")); string(b) != "old-root" {
+		t.Fatalf("quarantine did not keep the live rootfs: %q", b)
+	}
+	if _, err := os.Stat(snapshotRestoreJournalPath(jail)); !os.IsNotExist(err) {
+		t.Fatalf("journal still fences the jail: %v", err)
+	}
+}
+
+func onlyBrokenDir(t *testing.T, jail string) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(jail, snapshotBrokenStatePrefix+"*"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("want exactly one quarantine dir, got %v (%v)", matches, err)
+	}
+	return matches[0]
 }
 
 func TestAmbiguousRestoreJournalPreservesCandidateBackups(t *testing.T) {
@@ -229,7 +256,7 @@ func TestAmbiguousRestoreJournalPreservesCandidateBackups(t *testing.T) {
 	}
 }
 
-func TestRestoreRecoveryFailsClosedWhenRecordedBackupIsMissing(t *testing.T) {
+func TestMissingBackupQuarantinesInsteadOfFencingForever(t *testing.T) {
 	jail := t.TempDir()
 	writeRestoreTestGeneration(t, jail, "old")
 	candidate, err := newSnapshotRestoreCandidate(jail, restoreTestGeneration)
@@ -248,17 +275,33 @@ func TestRestoreRecoveryFailsClosedWhenRecordedBackupIsMissing(t *testing.T) {
 	if err := publishStagedSnapshot(jail, candidate, SnapRefs{Generation: restoreTestGeneration}); err == nil {
 		t.Fatal("publication unexpectedly completed")
 	}
+	snapshotRestorePublishHook = previousHook
 	if err := os.Remove(filepath.Join(candidate, "old-rootfs.ext4")); err != nil {
 		t.Fatal(err)
 	}
-	if err := recoverSnapshotRestoreTransaction("sbx-missing-backup", jail); err == nil {
-		t.Fatal("recovery cleared a journal whose recorded old rootfs backup was missing")
+	if err := recoverSnapshotRestoreTransaction("sbx-missing-backup", jail); err != nil {
+		t.Fatalf("missing backup fenced recovery: %v", err)
 	}
-	if _, err := os.Stat(snapshotRestoreJournalPath(jail)); err != nil {
-		t.Fatalf("failed recovery removed its journal fence: %v", err)
+	if _, err := os.Stat(snapshotRestoreJournalPath(jail)); !os.IsNotExist(err) {
+		t.Fatalf("journal survived quarantine: %v", err)
 	}
-	if _, err := os.Stat(candidate); err != nil {
-		t.Fatalf("failed recovery removed its candidate evidence: %v", err)
+	root, memory, config := restoreTestContents(t, jail)
+	if root != "<missing>" || memory != "<missing>" || config != "<missing>" {
+		t.Fatalf("quarantine left a live generation: root=%q memory=%q config=%q", root, memory, config)
+	}
+	broken := onlyBrokenDir(t, jail)
+	for _, path := range []string{
+		filepath.Join(broken, "journal.json"),
+		filepath.Join(broken, "reason.txt"),
+		filepath.Join(broken, filepath.Base(candidate), "rootfs.ext4"),
+		filepath.Join(broken, "stop-snap", "memory-ranges"),
+	} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("quarantine lost %s: %v", path, err)
+		}
+	}
+	if err := recoverSnapshotRestoreTransaction("sbx-missing-backup", jail); err != nil {
+		t.Fatalf("recovery after quarantine is not idempotent: %v", err)
 	}
 }
 
@@ -436,12 +479,6 @@ func TestStartRefusesAmbiguousOrDifferentLocalIdentity(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{name: "different generation", marker: func(t *testing.T, snapDir string) {
-			other := SnapRefs{Generation: "1786663000124-ffffffffffffffffffffffffffffffff", CaptureToken: "cmd_current"}
-			if err := writeStopSnapIncarnation(snapDir, other); err != nil {
-				t.Fatal(err)
-			}
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := "sbx-identity-" + tc.name
@@ -528,7 +565,7 @@ func TestLocalDiskOnlySnapshotUsesActualStopOutputShape(t *testing.T) {
 	}
 	t.Run("actual disk-only output", func(t *testing.T) {
 		jail := setupDiskOnly(t)
-		usable, err := localStopSnapshotUsableForRefs(jail, refs)
+		usable, _, err := chooseSnapshotSource(jail, refs)
 		if err != nil || !usable {
 			t.Fatal("valid disk-only stop output was rejected")
 		}
@@ -536,7 +573,7 @@ func TestLocalDiskOnlySnapshotUsesActualStopOutputShape(t *testing.T) {
 	t.Run("corrupt disk-only metadata", func(t *testing.T) {
 		jail := setupDiskOnly(t)
 		writeRestoreTestFile(t, filepath.Join(jail, "stop-snap", "stop-meta.json"), "not-json")
-		usable, _ := localStopSnapshotUsableForRefs(jail, refs)
+		usable, _, _ := chooseSnapshotSource(jail, refs)
 		if usable {
 			t.Fatal("corrupt disk-only metadata was accepted")
 		}
@@ -547,7 +584,7 @@ func TestLocalDiskOnlySnapshotUsesActualStopOutputShape(t *testing.T) {
 		if err := os.Remove(filepath.Join(jail, "stop-snap", "config.json")); err != nil {
 			t.Fatal(err)
 		}
-		usable, _ := localStopSnapshotUsableForRefs(jail, refs)
+		usable, _, _ := chooseSnapshotSource(jail, refs)
 		if usable {
 			t.Fatal("incomplete memory snapshot was accepted")
 		}
@@ -625,19 +662,64 @@ func TestDelayedMigrationCleanupCannotDeleteRunningOrNewerIncarnation(t *testing
 		}
 	})
 
-	t.Run("missing durable fences fail closed", func(t *testing.T) {
+	t.Run("missing cutoff and changed capture fail closed", func(t *testing.T) {
 		jail, cutoff := writeStopped(t, "capture-a")
 		for _, tc := range []struct {
 			cutoff int64
 			token  string
+			reason string
 		}{
-			{0, "capture-a"},
-			{cutoff, ""},
-			{cutoff, "capture-newer"},
+			{0, "capture-a", "missing-cutoff"},
+			{cutoff, "capture-newer", "capture-changed"},
 		} {
-			if allowed, _ := migratedSandboxDirCleanupAllowed(id, jail, tc.cutoff, tc.token); allowed {
-				t.Fatalf("ambiguous cleanup allowed: cutoff=%d token=%q", tc.cutoff, tc.token)
+			if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, tc.cutoff, tc.token); allowed || reason != tc.reason {
+				t.Fatalf("cleanup cutoff=%d token=%q: allowed=%t reason=%q want %q", tc.cutoff, tc.token, allowed, reason, tc.reason)
 			}
+		}
+	})
+
+	t.Run("older control plane without a token uses the mtime guard", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "capture-a")
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff, ""); !allowed {
+			t.Fatalf("tokenless cleanup of an older rootfs refused: %q", reason)
+		}
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff-5*time.Minute.Milliseconds(), ""); allowed || reason != "round-trip-guard" {
+			t.Fatalf("tokenless cleanup of a re-materialized rootfs: allowed=%t reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("dir stopped before capture markers uses the mtime guard", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "")
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff, "capture-a"); !allowed {
+			t.Fatalf("pre-marker dir refused: %q", reason)
+		}
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff-5*time.Minute.Milliseconds(), "capture-a"); allowed || reason != "round-trip-guard" {
+			t.Fatalf("pre-marker re-materialized dir: allowed=%t reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("token mismatch refuses even with an old rootfs", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "capture-b")
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff, "capture-a"); allowed || reason != "capture-changed" {
+			t.Fatalf("token mismatch: allowed=%t reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("corrupt marker with a token refuses", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "capture-a")
+		writeRestoreTestFile(t, snapshotIncarnationPath(filepath.Join(jail, "stop-snap")), "not-json")
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff, "capture-a"); allowed || reason != "capture-ambiguous" {
+			t.Fatalf("corrupt marker: allowed=%t reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("no rootfs has nothing to protect", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "capture-a")
+		if err := os.Remove(filepath.Join(jail, "rootfs.ext4")); err != nil {
+			t.Fatal(err)
+		}
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff, "capture-a"); !allowed {
+			t.Fatalf("rootfs-less dir refused: %q", reason)
 		}
 	})
 
@@ -660,4 +742,424 @@ func TestDelayedMigrationCleanupCannotDeleteRunningOrNewerIncarnation(t *testing
 			t.Fatalf("running cleanup decision: allowed=%t reason=%q", allowed, reason)
 		}
 	})
+}
+
+const (
+	restoreTestGenerationOlder = "1786663000100-11111111111111111111111111111111"
+	restoreTestGenerationNewer = "1786663000999-22222222222222222222222222222222"
+	restoreTestGenerationTie   = "1786663000123-33333333333333333333333333333333"
+)
+
+// restoreTestToken returns a well-formed stop command id; a higher n sorts later.
+func restoreTestToken(n int) string {
+	return "cmd_01J8" + strings.Repeat("0", 21) + string(rune('0'+n))
+}
+
+func writeRestoreTestMarker(t *testing.T, jail, token, generation string) {
+	t.Helper()
+	if err := writeJSONDurable(snapshotIncarnationPath(filepath.Join(jail, "stop-snap")), stopSnapIncarnation{
+		Version: stopSnapRestoreVersion, CaptureToken: token, Generation: generation,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func makeRestoreTestDiskOnly(t *testing.T, jail string) {
+	t.Helper()
+	writeRestoreTestFile(t, filepath.Join(jail, "stop-snap", "stop-meta.json"), `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/x/rootfs.ext4","disk_only":true}`)
+	for _, name := range []string{"config.json", "state.json", "memory-ranges"} {
+		if err := os.Remove(filepath.Join(jail, "stop-snap", name)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+}
+
+// localRestoreTestRefs names refs whose sizes match writeRestoreTestGeneration(.., "local").
+func localRestoreTestRefs(token, generation string) SnapRefs {
+	return SnapRefs{
+		RootfsManifestKey: "x", RootfsSizeBytes: int64(len("local-root")),
+		MemManifestKey: "y", MemSizeBytes: int64(len("local-memory")),
+		Generation: generation, CaptureToken: token,
+	}
+}
+
+func TestChooseSnapshotSourceDecisionTable(t *testing.T) {
+	t1, t2 := restoreTestToken(1), restoreTestToken(2)
+	for _, tc := range []struct {
+		name     string
+		setup    func(t *testing.T, jail string)
+		refs     SnapRefs
+		useLocal bool
+		reason   string
+		wantErr  bool
+	}{
+		{name: "no marker is legacy local", refs: localRestoreTestRefs(t2, restoreTestGenerationNewer), useLocal: true, reason: snapshotSourceLegacyLocal},
+		{name: "corrupt marker with a valid local fails closed", setup: func(t *testing.T, jail string) {
+			writeRestoreTestFile(t, snapshotIncarnationPath(filepath.Join(jail, "stop-snap")), "not-json")
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationNewer), wantErr: true},
+		{name: "corrupt marker with nothing valid to protect fetches", setup: func(t *testing.T, jail string) {
+			writeRestoreTestFile(t, snapshotIncarnationPath(filepath.Join(jail, "stop-snap")), "not-json")
+			_ = os.Remove(filepath.Join(jail, "stop-snap", "state.json"))
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationNewer), reason: snapshotSourceLocalInvalid},
+		{name: "missing local fetches", setup: func(t *testing.T, jail string) {
+			_ = os.RemoveAll(filepath.Join(jail, "stop-snap"))
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationNewer), reason: snapshotSourceLocalInvalid},
+		{name: "same token unpublished", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, "")
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationOlder), useLocal: true, reason: snapshotSourceSameCapture},
+		{name: "same token same generation sizes match", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGeneration)
+		}, refs: localRestoreTestRefs(t2, restoreTestGeneration), useLocal: true, reason: snapshotSourceSameCapture},
+		{name: "same token same generation size mismatch", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGeneration)
+		}, refs: func() SnapRefs { r := localRestoreTestRefs(t2, restoreTestGeneration); r.MemSizeBytes++; return r }(), reason: snapshotSourceSameGenerationMismatch},
+		{name: "same token same generation disk-only downgrade", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGeneration)
+			makeRestoreTestDiskOnly(t, jail)
+		}, refs: localRestoreTestRefs(t2, restoreTestGeneration), useLocal: true, reason: snapshotSourceSameCapture},
+		{name: "same token refs name an older generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGenerationNewer)
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationOlder), useLocal: true, reason: snapshotSourceSameCapture},
+		{name: "same token refs name a newer generation of the same capture", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGenerationOlder)
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationNewer), useLocal: true, reason: snapshotSourceSameCapture},
+		{name: "local capture token newer", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, "")
+		}, refs: localRestoreTestRefs(t1, restoreTestGenerationNewer), useLocal: true, reason: snapshotSourceLocalNewerCapture},
+		{name: "authoritative capture token newer wins over a newer-looking local generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t1, restoreTestGenerationNewer)
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationOlder), reason: snapshotSourceAuthoritativeNewer},
+		{name: "unparseable different tokens fetch", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, "capture-local", "")
+		}, refs: localRestoreTestRefs("capture-remote", restoreTestGenerationNewer), reason: snapshotSourceUnparseableToken},
+		{name: "old control plane with an unpublished local capture", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, "")
+		}, refs: localRestoreTestRefs("", restoreTestGenerationOlder), useLocal: true, reason: snapshotSourceUnpublishedLocal},
+		{name: "old control plane same generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGeneration)
+		}, refs: localRestoreTestRefs("", restoreTestGeneration), useLocal: true, reason: snapshotSourceSameCapture},
+		{name: "old control plane same generation size mismatch", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGeneration)
+		}, refs: func() SnapRefs { r := localRestoreTestRefs("", restoreTestGeneration); r.RootfsSizeBytes++; return r }(), reason: snapshotSourceSameGenerationMismatch},
+		{name: "old control plane newer authoritative generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t1, restoreTestGenerationOlder)
+		}, refs: localRestoreTestRefs("", restoreTestGenerationNewer), reason: snapshotSourceAuthoritativeNewerGen},
+		{name: "old control plane older refs generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGenerationNewer)
+		}, refs: localRestoreTestRefs("", restoreTestGenerationOlder), useLocal: true, reason: snapshotSourceLocalNewerGeneration},
+		{name: "old control plane refs without a generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, t2, restoreTestGenerationOlder)
+		}, refs: localRestoreTestRefs("", ""), useLocal: true, reason: snapshotSourceUnpublishedLocal},
+		{name: "tokenless warm marker same generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, "", restoreTestGeneration)
+		}, refs: localRestoreTestRefs(t2, restoreTestGeneration), useLocal: true, reason: snapshotSourceSameCapture},
+		{name: "tokenless warm marker older generation", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, "", restoreTestGenerationOlder)
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationNewer), reason: snapshotSourceAuthoritativeNewerGen},
+		{name: "generation millisecond tie keeps local", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, "", restoreTestGeneration)
+		}, refs: localRestoreTestRefs("", restoreTestGenerationTie), useLocal: true, reason: snapshotSourceLocalNewerGeneration},
+		{name: "unparseable local generation fetches", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, "", "bogus")
+		}, refs: localRestoreTestRefs("", restoreTestGenerationNewer), reason: snapshotSourceUnparseableGeneration},
+		{name: "marker with neither token nor generation is unpublished local", setup: func(t *testing.T, jail string) {
+			writeRestoreTestMarker(t, jail, "", "")
+		}, refs: localRestoreTestRefs(t2, restoreTestGenerationNewer), useLocal: true, reason: snapshotSourceUnpublishedLocal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jail := t.TempDir()
+			writeRestoreTestGeneration(t, jail, "local")
+			if tc.setup != nil {
+				tc.setup(t, jail)
+			}
+			useLocal, reason, err := chooseSnapshotSource(jail, tc.refs)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got useLocal=%t reason=%q", useLocal, reason)
+				}
+				return
+			}
+			if err != nil || useLocal != tc.useLocal || reason != tc.reason {
+				t.Fatalf("got useLocal=%t reason=%q err=%v; want useLocal=%t reason=%q", useLocal, reason, err, tc.useLocal, tc.reason)
+			}
+		})
+	}
+}
+
+func runRestoreTestStart(t *testing.T, id, jail string, refs *SnapRefs, fetch func() error) (snapshotStartLifecycleResult, int32) {
+	t.Helper()
+	var fetchCalls atomic.Int32
+	result, err := runSnapshotStartLifecycle(id, jail, refs, func() error {
+		fetchCalls.Add(1)
+		if fetch == nil {
+			return errors.New("unexpected fetch")
+		}
+		return fetch()
+	}, func() (string, error) { return "10.42.0.20", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.releaseLifecycle()
+	return result, fetchCalls.Load()
+}
+
+func TestStartResumesSameCaptureWhenRefsNameAnotherGeneration(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "local")
+	token := restoreTestToken(2)
+	writeRestoreTestMarker(t, jail, token, "1786663000124-ffffffffffffffffffffffffffffffff")
+	refs := localRestoreTestRefs(token, restoreTestGeneration)
+	result, fetches := runRestoreTestStart(t, "sbx-same-capture-other-generation", jail, &refs, nil)
+	if fetches != 0 || result.ResumedFrom != resumedFromLocal {
+		t.Fatalf("same capture was refetched: fetches=%d result=%#v", fetches, result)
+	}
+	if root, _, _ := restoreTestContents(t, jail); root != "local-root" {
+		t.Fatalf("local capture changed: %q", root)
+	}
+}
+
+func TestStartWithoutCaptureTokenUsesValidLocalSnapshot(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "local")
+	// The stop wrote the marker with its command id; the older control plane
+	// sends refs for the previous upload without any token.
+	writeRestoreTestMarker(t, jail, restoreTestToken(2), "")
+	refs := localRestoreTestRefs("", restoreTestGenerationOlder)
+	result, fetches := runRestoreTestStart(t, "sbx-old-cp-local", jail, &refs, nil)
+	if fetches != 0 {
+		t.Fatalf("old control plane start refetched a valid local capture %d times", fetches)
+	}
+	if result.IP != "10.42.0.20" || result.ResumedFrom != resumedFromLocal || result.ResumedCaptureToken != restoreTestToken(2) {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
+func TestStartWithoutCaptureTokenFetchesNewerGeneration(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "local")
+	writeRestoreTestMarker(t, jail, restoreTestToken(1), restoreTestGenerationOlder)
+	refs := localRestoreTestRefs("", restoreTestGenerationNewer)
+	result, fetches := runRestoreTestStart(t, "sbx-old-cp-fetch", jail, &refs, func() error {
+		writeRestoreTestGeneration(t, jail, "fetched")
+		return writeStopSnapIncarnation(filepath.Join(jail, "stop-snap"), refs)
+	})
+	if fetches != 1 {
+		t.Fatalf("newer authoritative generation fetched %d times", fetches)
+	}
+	if result.ResumedFrom != resumedFromFetched || result.ResumedGeneration != restoreTestGenerationNewer || result.ResumedCaptureToken != "" {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
+func TestStartNeverResumesAnOlderCaptureThanTheAuthoritativeOne(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "stale")
+	writeRestoreTestMarker(t, jail, restoreTestToken(1), restoreTestGenerationNewer)
+	refs := localRestoreTestRefs(restoreTestToken(2), restoreTestGenerationOlder)
+	result, fetches := runRestoreTestStart(t, "sbx-round-trip-stale", jail, &refs, func() error {
+		writeRestoreTestGeneration(t, jail, "fetched")
+		return writeStopSnapIncarnation(filepath.Join(jail, "stop-snap"), refs)
+	})
+	if fetches != 1 || result.ResumedFrom != resumedFromFetched || result.ResumedCaptureToken != restoreTestToken(2) {
+		t.Fatalf("stale local capture was resumed: fetches=%d result=%#v", fetches, result)
+	}
+}
+
+func TestStartPrefersLocalDiskOnlyDowngradeOverPublishedMemoryImage(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "local")
+	token := restoreTestToken(2)
+	writeRestoreTestMarker(t, jail, token, restoreTestGeneration)
+	makeRestoreTestDiskOnly(t, jail)
+	refs := localRestoreTestRefs(token, restoreTestGeneration)
+	result, fetches := runRestoreTestStart(t, "sbx-disk-only-downgrade", jail, &refs, nil)
+	if fetches != 0 {
+		t.Fatalf("poisoned memory image was refetched over the disk-only downgrade %d times", fetches)
+	}
+	if result.ResumedFrom != resumedFromLocal || result.ResumedGeneration != restoreTestGeneration {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
+func TestStartResultReportsResumedIdentity(t *testing.T) {
+	t.Run("legacy local without marker", func(t *testing.T) {
+		jail := t.TempDir()
+		writeRestoreTestGeneration(t, jail, "local")
+		result, _ := runRestoreTestStart(t, "sbx-identity-legacy", jail, nil, nil)
+		if result.ResumedFrom != resumedFromLegacy || result.ResumedCaptureToken != "" || result.ResumedGeneration != "" {
+			t.Fatalf("unexpected result: %#v", result)
+		}
+	})
+	t.Run("local marker without refs", func(t *testing.T) {
+		jail := t.TempDir()
+		writeRestoreTestGeneration(t, jail, "local")
+		writeRestoreTestMarker(t, jail, restoreTestToken(3), restoreTestGeneration)
+		result, _ := runRestoreTestStart(t, "sbx-identity-local", jail, nil, nil)
+		if result.ResumedFrom != resumedFromLocal || result.ResumedCaptureToken != restoreTestToken(3) || result.ResumedGeneration != restoreTestGeneration {
+			t.Fatalf("unexpected result: %#v", result)
+		}
+	})
+	t.Run("already running makes no claim", func(t *testing.T) {
+		const id = "sbx-identity-running"
+		jail := t.TempDir()
+		writeRestoreTestGeneration(t, jail, "local")
+		writeRestoreTestMarker(t, jail, restoreTestToken(3), restoreTestGeneration)
+		vmsMu.Lock()
+		vms[id] = &vmEntry{ip: "10.42.0.21"}
+		vmsMu.Unlock()
+		t.Cleanup(func() {
+			vmsMu.Lock()
+			delete(vms, id)
+			vmsMu.Unlock()
+		})
+		result, _ := runRestoreTestStart(t, id, jail, nil, nil)
+		if !result.AlreadyRunning || result.ResumedFrom != "" || result.ResumedCaptureToken != "" {
+			t.Fatalf("unexpected result: %#v", result)
+		}
+	})
+}
+
+func TestStopSnapshotMatchesRefsComparesTokenOnlyWhenBothPresent(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "local")
+	writeRestoreTestMarker(t, jail, "", restoreTestGeneration)
+	if !stopSnapshotMatchesRefs(jail, localRestoreTestRefs(restoreTestToken(1), restoreTestGeneration)) {
+		t.Fatal("tokenless warm marker did not match tokened refs of the same generation")
+	}
+	writeRestoreTestMarker(t, jail, restoreTestToken(1), restoreTestGeneration)
+	if !stopSnapshotMatchesRefs(jail, localRestoreTestRefs("", restoreTestGeneration)) {
+		t.Fatal("tokened marker did not match tokenless refs of the same generation")
+	}
+	if stopSnapshotMatchesRefs(jail, localRestoreTestRefs(restoreTestToken(2), restoreTestGeneration)) {
+		t.Fatal("different known tokens matched")
+	}
+	if stopSnapshotMatchesRefs(jail, localRestoreTestRefs(restoreTestToken(1), restoreTestGenerationNewer)) {
+		t.Fatal("different generation matched")
+	}
+}
+
+func TestPoisonedJournalIsQuarantinedAndStartProceeds(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "old")
+	writeRestoreTestMarker(t, jail, restoreTestToken(1), restoreTestGenerationOlder)
+	writeRestoreTestFile(t, snapshotRestoreJournalPath(jail), "not-json")
+	refs := localRestoreTestRefs(restoreTestToken(2), restoreTestGenerationNewer)
+	result, fetches := runRestoreTestStart(t, "sbx-poisoned-journal", jail, &refs, func() error {
+		writeRestoreTestGeneration(t, jail, "fetched")
+		return writeStopSnapIncarnation(filepath.Join(jail, "stop-snap"), refs)
+	})
+	if fetches != 1 || result.ResumedFrom != resumedFromFetched {
+		t.Fatalf("start after a poisoned journal: fetches=%d result=%#v", fetches, result)
+	}
+	broken := onlyBrokenDir(t, jail)
+	if b, _ := os.ReadFile(filepath.Join(broken, "rootfs.ext4")); string(b) != "old-root" {
+		t.Fatalf("quarantine lost the old rootfs: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(broken, "journal.json")); string(b) != "not-json" {
+		t.Fatalf("quarantine lost the journal: %q", b)
+	}
+}
+
+func TestRecoveryNeverQuarantinesARunningSandbox(t *testing.T) {
+	const id = "sbx-quarantine-running"
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "live")
+	writeRestoreTestFile(t, snapshotRestoreJournalPath(jail), "not-json")
+	vmsMu.Lock()
+	vms[id] = &vmEntry{jailDir: jail}
+	vmsMu.Unlock()
+	t.Cleanup(func() {
+		vmsMu.Lock()
+		delete(vms, id)
+		vmsMu.Unlock()
+	})
+	if err := recoverSnapshotRestoreTransaction(id, jail); err == nil {
+		t.Fatal("recovery ran while the sandbox was running")
+	}
+	if root, _, _ := restoreTestContents(t, jail); root != "live-root" {
+		t.Fatalf("running sandbox rootfs moved: %q", root)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(jail, snapshotBrokenStatePrefix+"*")); len(matches) != 0 {
+		t.Fatalf("running sandbox quarantined: %v", matches)
+	}
+}
+
+// findRestoreTestContent reports how many regular files under root hold body.
+func findRestoreTestContent(t *testing.T, root, body string) int {
+	t.Helper()
+	count := 0
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && entry.Type().IsRegular() {
+			if b, readErr := os.ReadFile(path); readErr == nil && string(b) == body {
+				count++
+			}
+		}
+		return nil
+	})
+	return count
+}
+
+// Red team: at every forward crash point, a journal that can no longer be
+// trusted (or a quarantine that itself crashes part-way) must move the old
+// generation aside, never delete it.
+func TestQuarantineNeverDiscardsTheOldGeneration(t *testing.T) {
+	phases := []string{
+		"prepared", "old_rootfs_moved", "old_rootfs_etag_moved", "old_rootfs_sha_moved",
+		"new_rootfs_live", "new_rootfs_etag_live", "new_rootfs_sha_live", "old_snap_moved", "new_snap_live",
+	}
+	for _, phase := range phases {
+		for _, mode := range []string{"poisoned-journal", "quarantine-crashed-after-moving-candidate"} {
+			t.Run(mode+"/"+phase, func(t *testing.T) {
+				jail := t.TempDir()
+				writeRestoreTestGeneration(t, jail, "old")
+				candidate, err := newSnapshotRestoreCandidate(jail, restoreTestGeneration)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRestoreTestGeneration(t, candidate, "new")
+				previousHook := snapshotRestorePublishHook
+				t.Cleanup(func() { snapshotRestorePublishHook = previousHook })
+				snapshotRestorePublishHook = func(at string) error {
+					if at == phase {
+						return errors.New("simulated process interruption")
+					}
+					return nil
+				}
+				if err := publishStagedSnapshot(jail, candidate, SnapRefs{Generation: restoreTestGeneration}); err == nil {
+					t.Fatal("publication unexpectedly completed")
+				}
+				snapshotRestorePublishHook = previousHook
+				switch mode {
+				case "poisoned-journal":
+					writeRestoreTestFile(t, snapshotRestoreJournalPath(jail), "not-json")
+				default:
+					broken, err := newBrokenSnapshotStateDir(jail)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(candidate, filepath.Join(broken, filepath.Base(candidate))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < 2; i++ {
+					if err := recoverSnapshotRestoreTransaction("sbx-quarantine-matrix", jail); err != nil {
+						t.Fatalf("recovery pass %d: %v", i, err)
+					}
+				}
+				if _, err := os.Stat(snapshotRestoreJournalPath(jail)); !os.IsNotExist(err) {
+					t.Fatalf("journal survived: %v", err)
+				}
+				for _, body := range []string{"old-root", "old-memory", "old-etag", "old-sha"} {
+					if n := findRestoreTestContent(t, jail, body); n != 1 {
+						t.Fatalf("%s present %d times after recovery", body, n)
+					}
+				}
+				root, memory, _ := restoreTestContents(t, jail)
+				mixed := (root == "old-root") != (memory == "old-memory") && !(root == "<missing>" && memory == "<missing>")
+				if mixed || root == "new-root" && memory != "new-memory" || memory == "new-memory" && root != "new-root" {
+					t.Fatalf("mixed live generation: root=%q memory=%q", root, memory)
+				}
+			})
+		}
+	}
 }
