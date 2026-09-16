@@ -138,14 +138,21 @@ test('an idle transfer deadline resets stalled sockets and releases the lease', 
   });
   try {
     const client = net.connect({ host: '127.0.0.1', port: front.port });
+    const clientClosed = new Promise<void>((resolve) => client.once('close', () => resolve()));
+    client.on('error', () => {});
     client.pause();
     client.write('GET /v1/sandboxes/x/files?path=/a HTTP/1.1\r\nHost: test\r\n\r\n');
     for (let i = 0; i < 40 && bodyBudgetStats().activeTransfers !== 1; i++) await Bun.sleep(2);
     expect(bodyBudgetStats().activeTransfers).toBe(1);
-    await Bun.sleep(80);
-    expect(client.destroyed).toBe(true);
+    for (let i = 0; i < 200 && front.diagnostics().transfers !== 0; i++) await Bun.sleep(5);
     expect(bodyBudgetStats().activeTransfers).toBe(0);
     expect(front.diagnostics().transfers).toBe(0);
+    client.resume();
+    await Promise.race([
+      clientClosed,
+      Bun.sleep(500).then(() => { throw new Error('client did not observe the stalled transfer reset'); }),
+    ]);
+    expect(client.destroyed).toBe(true);
   } finally {
     await front.close();
     await close(inner);
