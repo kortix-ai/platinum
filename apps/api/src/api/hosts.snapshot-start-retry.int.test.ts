@@ -132,7 +132,11 @@ dbTest('retry transaction and backup reconciler never expose an intermediate fai
   expect(backups).toHaveLength(0);
 });
 
-dbTest('newer capture, running state, and tombstone all fence the stale retry and state update', async () => {
+// A changed capture declines the RETRY only: the start still owns the lifecycle,
+// so its failure is recorded (failed-start) rather than leaving the row parked
+// in 'starting' for the stuck-start reaper. A running row or a tombstone means
+// someone else owns the lifecycle, and nothing is applied.
+dbTest('newer capture declines the retry; running state and tombstone fence the state update too', async () => {
   for (const mutation of ['newer capture', 'running', 'deleted'] as const) {
     const { sandboxId, commandId } = await seedStart();
     if (mutation === 'newer capture') {
@@ -145,7 +149,8 @@ dbTest('newer capture, running state, and tombstone all fence the stale retry an
     const response = await complete(sandboxId, commandId, 'snap fetch before start: sidecar GET: connection reset');
     expect((await response.json() as any).retry).toBeUndefined();
     const [sandbox] = await pg!`SELECT state, deleted_at FROM sandboxes WHERE id = ${sandboxId}` as any[];
-    expect(sandbox.state).toBe(mutation === 'running' ? 'running' : 'starting');
+    expect(sandbox.state).toBe(
+      mutation === 'running' ? 'running' : mutation === 'newer capture' ? 'failed-start' : 'starting');
     if (mutation === 'deleted') expect(sandbox.deleted_at).not.toBeNull();
     await pg!`DELETE FROM host_commands WHERE sandbox_id = ${sandboxId}`;
     await pg!`DELETE FROM sandboxes WHERE id = ${sandboxId}`;
@@ -221,4 +226,28 @@ dbTest('unrelated errors and partial refs are not snapshot retries', () => {
   })).toBeNull();
   expect(retryableSnapshotStartRefs('sandbox.start', 'snap fetch before start: timeout', { sandboxId, snapRefs: refs }))
     .toEqual(refs);
+});
+
+dbTest('permanent snapshot fetch failures are not retried; transport errors on the same objects are', () => {
+  const sandboxId = 'sbx_retry_classifier_permanent';
+  const refs = refsFor(sandboxId);
+  const payload = { sandboxId, snapRefs: refs };
+  for (const permanent of [
+    'snap fetch before start: resume descriptor GET: The specified key does not exist. (NoSuchKey)',
+    'snap fetch before start: resume descriptor ETag mismatch: got "a" want "b"',
+    'snap fetch before start: resume descriptor decode: unexpected EOF',
+    'snap fetch before start: immutable resume object is outside the sandbox generation',
+    'snap fetch before start: sidecar sha256 mismatch',
+    'snap fetch before start: staged snapshot validation: validate staged rootfs.ext4: size=1 want=2 regular=true',
+    'snap fetch before start: chunk 3f/3fab not found',
+  ]) {
+    expect(retryableSnapshotStartRefs('sandbox.start', permanent, payload)).toBeNull();
+  }
+  for (const transient of [
+    'snap fetch before start: resume descriptor GET: connection reset by peer',
+    'snap fetch before start: sidecar GET: i/o timeout',
+    'recover interrupted stop snapshot restore: transient fsync error',
+  ]) {
+    expect(retryableSnapshotStartRefs('sandbox.start', transient, payload)).toEqual(refs);
+  }
 });
