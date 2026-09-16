@@ -57,6 +57,7 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
+import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -5687,7 +5688,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (mustRelocate) {
         let reservedTarget: string | null = null;
         try {
-          const sched = await schedule({
+          // The stop-snap carries the guest IP; a host that already claims it
+          // refuses the resume (guestIpPlacement.ts). Steer around those.
+          const sched = await scheduleAvoidingGuestIp({
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
@@ -5717,7 +5720,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requireS3Configured: true,
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
-          });
+          }, sbx, 'start');
           if (!sched) {
             await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
             invalidateSbx(id);
@@ -7144,7 +7147,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }
         }
         if (!sched) {
-          sched = await schedule({
+          // Same rule as /start: the carried guest IP must be free on the target.
+          sched = await scheduleAvoidingGuestIp({
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
@@ -7166,7 +7170,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredVsockCid: sbx.vsockCid,
             requiredSharedVolumeFingerprint,
             requiredJuicefsVolumeFingerprint,
-          });
+          }, sbx, 'resume');
         }
         if (sched && sched.hostId !== sbx.hostId) {
           const target = sched.hostId;
