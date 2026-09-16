@@ -1,6 +1,9 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { capabilityLost } from './capabilityLoss';
+import { assertSupportedBunRuntime } from './bunRuntime';
+import { bodyBudgetStats } from './bodyBudget';
+import { responseStreamDiagnostics } from './responseStream';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -82,7 +85,7 @@ import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
@@ -105,6 +108,9 @@ import { workersRoute } from './api/workers';
 
 type Variables = { auth: AuthCtx };
 
+// Streamed file responses are only bounded on Bun >= 1.4.2 (bunRuntime.ts).
+// Refuse to serve below the floor rather than stream unbounded.
+assertSupportedBunRuntime();
 const app = new Hono<{ Variables: Variables }>();
 // Request log — one structured line per NON-CHATTY request.
 //
@@ -2251,6 +2257,9 @@ app.get('/metrics', async (c) => {
   // rate; see that module for what it no longer computes and why.
   const meter = requestMeterDiagnostics();
   const proxyMeter = sandboxProxyMeteringDiagnostics();
+  const runtimeMemory = readHeap();
+  const responseStreams = responseStreamDiagnostics();
+  const bodyTransfers = bodyBudgetStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2961,6 +2970,26 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_bytes This control plane's cgroup memory.current at the last sample.`,
     `# TYPE platinum_cp_memory_bytes gauge`,
     `platinum_cp_memory_bytes ${memorySnapshot().usedBytes}`,
+    `# HELP platinum_cp_process_rss_bytes Resident set reported by process.memoryUsage, distinct from cgroup memory.current.`,
+    `# TYPE platinum_cp_process_rss_bytes gauge`,
+    `platinum_cp_process_rss_bytes ${runtimeMemory.rss}`,
+    `# HELP platinum_cp_process_external_bytes Native memory attached to JavaScript objects.`,
+    `# TYPE platinum_cp_process_external_bytes gauge`,
+    `platinum_cp_process_external_bytes ${runtimeMemory.external}`,
+    `# HELP platinum_cp_response_transports Streamed response bodies that have not yet closed, errored or been cancelled.`,
+    `# TYPE platinum_cp_response_transports gauge`,
+    `platinum_cp_response_transports{state="active"} ${responseStreams.active}`,
+    `# HELP platinum_cp_body_transfers Streamed file transfer slots: active and waiting now, refused since boot.`,
+    `# TYPE platinum_cp_body_transfers gauge`,
+    `platinum_cp_body_transfers{state="active"} ${bodyTransfers.activeTransfers}`,
+    `platinum_cp_body_transfers{state="waiting"} ${bodyTransfers.transferWaiters}`,
+    `platinum_cp_body_transfers{state="refused"} ${bodyTransfers.transfersRefused}`,
+    `# HELP platinum_cp_body_transfers_refused_org_cap_total Transfers refused because their organization was at its per-org cap.`,
+    `# TYPE platinum_cp_body_transfers_refused_org_cap_total counter`,
+    `platinum_cp_body_transfers_refused_org_cap_total ${bodyTransfers.transfersRefusedOrgCap}`,
+    `# HELP platinum_cp_body_transfers_busiest_org Active plus waiting transfers of the busiest organization (no org label, by design).`,
+    `# TYPE platinum_cp_body_transfers_busiest_org gauge`,
+    `platinum_cp_body_transfers_busiest_org ${bodyTransfers.perOrg[0] ? bodyTransfers.perOrg[0].active + bodyTransfers.perOrg[0].waiting : 0}`,
     `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
     `# TYPE platinum_cp_memory_peak_bytes gauge`,
     `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
