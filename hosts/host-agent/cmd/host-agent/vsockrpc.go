@@ -460,7 +460,7 @@ func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) 
 		return nil, nil, err
 	}
 	n := binary.BigEndian.Uint32(prefix[:])
-	if n == 0 || n > maxWriteFileHeaderBytes {
+	if n == 0 || n > 16*1024*1024 {
 		return nil, nil, fmt.Errorf("invalid rpc header length %d", n)
 	}
 	raw := make([]byte, n)
@@ -475,6 +475,7 @@ func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) 
 	if request.Op != "write_file" {
 		return frame, nil, nil
 	}
+	if n > maxWriteFileHeaderBytes { return nil, nil, fmt.Errorf("write_file header too large") }
 	if request.Path == "" || request.Size < 0 || request.Size > maxWriteFileBytes {
 		return nil, nil, fmt.Errorf("invalid write_file request")
 	}

@@ -816,7 +816,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // arrive below.
   let releaseTransfer: (() => void) | undefined;
   try {
-    releaseTransfer = await acquireBodyTransfer();
+    releaseTransfer = await acquireBodyTransfer(undefined, req.signal);
   } catch (e) {
     void req.body?.cancel(e).catch(() => {});
     if (e instanceof BodyBudgetExhausted) {
