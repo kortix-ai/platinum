@@ -307,7 +307,7 @@ const server = Bun.serve<WSData>({
   // connection mid-resume. Lift it generously.
   idleTimeout: Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5),
   async fetch(req, srv) {
-    const observedPeer = (frontOwner ? (req.headers.get('x-pt-peer-ip') ?? '') : observedPeer);
+    const observedPeer = srv.requestIP(req)?.address ?? '';
     const frontOwner = (/^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(observedPeer))
       ? transportFrontOwner(req.headers.get('x-pt-transport-front-id')) : undefined;
     if (transportFrontEnabled && !frontOwner) return new Response('private transport ingress required', { status: 503 });

@@ -2,7 +2,13 @@ import { afterEach, expect, test } from 'bun:test';
 import {
   createEdgeTransportAdmission,
   EdgeTransportExhausted,
+  acquireEdgeTransport,
+  edgeTransportDiagnostics,
+  _resetEdgeTransportForTests,
 } from './transportAdmission';
+import { runWithTransportFrontOwner } from './transportFrontContext';
+
+afterEach(() => _resetEdgeTransportForTests());
 
 const abortName = (promise: Promise<unknown>) => expect(promise).rejects.toMatchObject({ name: 'AbortError' });
 
@@ -49,4 +55,19 @@ test('rejects an already-aborted caller without retaining a waiter', async () =>
   abort.abort();
   await abortName(admission.acquire(abort.signal));
   expect(admission.diagnostics()).toMatchObject({ active: 0, waiters: 0 });
+});
+
+
+test('edge admission holds its real slot until the raw front confirms socket ownership ended', async () => {
+  let deferred: (() => void) | undefined;
+  const owner = {
+    markBodyTransfer: () => true,
+    settleBodyTransfer: (release: () => void) => { deferred = release; },
+  };
+  const release = await runWithTransportFrontOwner(owner, () => acquireEdgeTransport());
+  expect(edgeTransportDiagnostics().active).toBe(1);
+  release();
+  expect(edgeTransportDiagnostics().active).toBe(1);
+  deferred?.();
+  expect(edgeTransportDiagnostics().active).toBe(0);
 });
