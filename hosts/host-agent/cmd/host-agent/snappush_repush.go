@@ -62,9 +62,25 @@ func repushStopSnap(sandboxID, token string) (bool, string, error) {
 	snapPushRetryForget(sandboxID)
 	mu := getSnapUploadLock(sandboxID)
 	mu.Lock()
-	if !startSnapUploadInBackground(sandboxID, jail, mu, token) {
-		mu.Unlock()
-		return false, "", errSnapPushDisabled
+	// Re-checked under the lifecycle lock: a start may have resumed (and
+	// consumed) the image while this request waited for the upload lock.
+	started, why := startSnapPushForCapture(sandboxID, jail, mu, token, func() (bool, string) {
+		vmsMu.Lock()
+		_, running := vms[sandboxID]
+		vmsMu.Unlock()
+		if running {
+			return false, "the sandbox is running: its next stop pushes"
+		}
+		if findCHPidForSock(filepath.Join(jail, "api.sock")) > 0 {
+			return false, "a hypervisor still owns this jail"
+		}
+		return true, ""
+	})
+	if started {
+		return true, "", nil
 	}
-	return true, "", nil
+	if why != "" {
+		return false, why, nil
+	}
+	return false, "", errSnapPushDisabled
 }

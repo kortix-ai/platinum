@@ -512,7 +512,7 @@ func fencedCaseBody(t *testing.T, caseLabel string) string {
 
 func TestRestoreIsFencedAgainstTheStagingClone(t *testing.T) {
 	seg := fencedCaseBody(t, `case "sandbox.restore":`)
-	fence := strings.Index(seg, "awaitSnapStaging(p.SandboxID)")
+	fence := strings.Index(seg, "lockSnapLifecycle(p.SandboxID)")
 	work := strings.Index(seg, "restoreVM(p.SandboxID")
 	if fence < 0 {
 		t.Fatal("sandbox.restore does not wait for an in-flight staging clone — restoreVM " +
@@ -528,8 +528,13 @@ func TestRestoreIsFencedAgainstTheStagingClone(t *testing.T) {
 
 func TestRestoreFromBackupIsFencedAgainstTheStagingClone(t *testing.T) {
 	seg := fencedCaseBody(t, `case "sandbox.restore_from_backup":`)
-	if !strings.Contains(seg, "awaitSnapStaging(p.SandboxID)") {
+	lifecycle := strings.Index(seg, "lockSnapLifecycle(p.SandboxID)")
+	heavy := strings.Index(seg, "acquireHeavyOp()")
+	if lifecycle < 0 {
 		t.Fatal("sandbox.restore_from_backup does not wait for an in-flight staging clone")
+	}
+	if heavy < 0 || lifecycle > heavy {
+		t.Fatal("sandbox.restore_from_backup acquires the transfer gate before lifecycle; a staged fetch can hold the gate waiting on lifecycle and deadlock both")
 	}
 }
 
@@ -541,7 +546,7 @@ func TestEveryDoorIntoAStoppedRootfsIsFenced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(raw), "awaitSnapStaging(p.SandboxID)"); n < 3 {
+	if n := strings.Count(string(raw), "lockSnapLifecycle(p.SandboxID)"); n < 3 {
 		t.Fatalf("only %d fenced door(s) in main.go, want at least 3 "+
 			"(resize_boot, restore, restore_from_backup); loadAndResume fences separately", n)
 	}

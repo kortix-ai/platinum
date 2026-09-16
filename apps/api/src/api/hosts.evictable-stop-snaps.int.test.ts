@@ -95,3 +95,19 @@ dbTest('a host cannot ask about another host', async () => {
   });
   expect(res.status).toBeGreaterThanOrEqual(400);
 });
+
+dbTest('refs bound to the current stop epoch are offered even after a stopped_at restamp; a consumed epoch is not', async () => {
+  const token = 'cmd_01KZQFF8GS0000000000EVICT1';
+  const restamped = await stoppedBox({ stoppedAgoMin: 600, pushed: 'stale' });
+  const ran = await stoppedBox({ stoppedAgoMin: 600, pushed: 'stale' });
+  const otherEpoch = await stoppedBox({ stoppedAgoMin: 600, pushed: 'stale' });
+  await pg!`UPDATE sandboxes SET snap_capture_token = ${token}, snap_refs_capture_token = ${token} WHERE id = ${restamped}`;
+  await pg!`UPDATE sandboxes SET snap_capture_token = ${token}, snap_refs_capture_token = ${'ran:' + token} WHERE id = ${ran}`;
+  await pg!`UPDATE sandboxes SET snap_capture_token = ${token}, snap_refs_capture_token = 'cmd_01KZQFF8GS0000000000EVICT0' WHERE id = ${otherEpoch}`;
+
+  const { status, json } = await ask(hostId, { olderThanMin: 180, limit: 500 });
+  expect(status).toBe(200);
+  expect(json.ids).toContain(restamped);
+  expect(json.ids).not.toContain(ran);
+  expect(json.ids).not.toContain(otherEpoch);
+});

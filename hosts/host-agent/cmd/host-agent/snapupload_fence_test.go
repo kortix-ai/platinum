@@ -424,7 +424,7 @@ func TestResizeIsFencedAgainstTheStagingClone(t *testing.T) {
 	if j := strings.Index(seg[10:], "\tcase \""); j >= 0 {
 		seg = seg[:j+10]
 	}
-	fence := strings.Index(seg, "awaitSnapStaging(p.SandboxID)")
+	fence := strings.Index(seg, "lockSnapLifecycle(p.SandboxID)")
 	overlay := strings.Index(seg, `overlay := filepath.Join(jailDir, "rootfs.ext4")`)
 	if fence < 0 {
 		t.Fatal("sandbox.resize_boot does not wait for an in-flight staging clone — " +

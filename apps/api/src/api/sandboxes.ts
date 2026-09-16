@@ -30,7 +30,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
+import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from '../bodyBudget';
@@ -2192,6 +2192,10 @@ function assertAttachSetPlaceable(
     );
   }
 }
+
+// Freshness of the S3 refs for the current stop. Defined next to the other
+// resume-ref predicates in migration.ts; re-exported for existing importers.
+export { snapRefsFreshForCurrentStop };
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -5616,8 +5620,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
         && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint))
         && (!requiredJuicefsVolumeFingerprint || hostSupportsJuicefs(origHost, requiredJuicefsVolumeFingerprint));
-      const refsFresh = !!(sbx.snapRefsUploadedAt
-        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
 
       // A LIVE host can still be unable to resume this box: another sandbox may
@@ -5745,6 +5748,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 descriptorKey:     sbx.snapRefsDescriptorKey ?? '',
                 descriptorETag:    sbx.snapRefsDescriptorEtag ?? '',
                 generation:        sbx.snapRefsGeneration ?? '',
+                captureToken:      sbx.snapCaptureToken ?? '',
               },
             },
           });
@@ -5896,7 +5900,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
     // self-heal /resume already had; /start was the odd one out and hit
     // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
-    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
+    const startRefsFresh = snapRefsFreshForCurrentStop(fresh!);
+    if (hasCompleteImmutableResumeRefs(fresh!) && !startRefsFresh) {
+      console.log(`[start] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
+    }
+    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) && startRefsFresh ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
@@ -5907,6 +5915,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
       descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
       generation:        fresh!.snapRefsGeneration ?? '',
+      captureToken:      fresh!.snapCaptureToken ?? '',
     } : null;
     // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
@@ -7043,8 +7052,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ipConflict = activeIpNeighbour || refusedHereBefore;
       const sourceUnavailable = !srcHost || srcHost.state !== 'ready'
         || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000;
-      const refsFresh = !!(sbx.snapRefsUploadedAt
-        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const hasOffHostSnapshot = refsFresh && hasCompleteImmutableResumeRefs(sbx);
       if (sourceUnavailable && !hasOffHostSnapshot) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
@@ -7220,8 +7228,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // the one way to get a policy that is one read out of date.
               // Same fields as the in-place start above — this is the
               // CROSS-HOST arm, which is precisely where they matter.
+              // Refs only when they are complete and describe the current stop
+              // (hasOffHostSnapshot); otherwise the migrated local capture is
+              // the only copy the target may resume.
               await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
-                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
+                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                  ...(hasOffHostSnapshot ? { snapRefs: {
+                    rootfsManifestKey: sbx.snapRefsRootfsKey, rootfsSizeBytes: sbx.snapRefsRootfsSize ?? 0,
+                    memManifestKey: sbx.snapRefsMemKey, memSizeBytes: sbx.snapRefsMemSize ?? 0,
+                    sidecarS3Key: sbx.snapRefsSidecarKey ?? '', sidecarSizeBytes: sbx.snapRefsSidecarSize ?? 0,
+                    s3Bucket: sbx.snapRefsBucket ?? '', descriptorKey: sbx.snapRefsDescriptorKey ?? '',
+                    descriptorETag: sbx.snapRefsDescriptorEtag ?? '', generation: sbx.snapRefsGeneration ?? '',
+                    captureToken: sbx.snapCaptureToken ?? '',
+                  } } : {}) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
@@ -7312,7 +7331,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stop-snap dir is missing (e.g. after a host restart that lost
     // the jaildir, or after a cleanup script). Without this the host
     // would hit "read stop-meta: ENOENT" and fail-start.
-    const snapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
+    const resumeRefsFresh = snapRefsFreshForCurrentStop(fresh!);
+    if (hasCompleteImmutableResumeRefs(fresh!) && !resumeRefsFresh) {
+      console.log(`[resume] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
+    }
+    const snapRefs = hasCompleteImmutableResumeRefs(fresh!) && resumeRefsFresh ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
@@ -7323,6 +7346,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
       descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
       generation:        fresh!.snapRefsGeneration ?? '',
+      captureToken:      fresh!.snapCaptureToken ?? '',
     } : null;
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
