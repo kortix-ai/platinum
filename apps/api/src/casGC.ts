@@ -447,27 +447,13 @@ function manifestLength(response: Response): number {
 }
 
 async function readManifestBytes(response: Response, length: number): Promise<Uint8Array> {
-  if (!response.body) throw new Error('manifest range response has no body');
-  const reader = response.body.getReader();
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  let complete = false;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        complete = true;
-        if (offset !== length) throw new Error(`manifest range response truncated at ${offset} bytes`);
-        return bytes;
-      }
-      if (value.byteLength > length - offset) throw new Error(`manifest range response exceeds ${length} bytes`);
-      bytes.set(value, offset);
-      offset += value.byteLength;
-    }
-  } finally {
-    if (!complete) await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
+  // A valid S3 byte range bounds the object-store response before Bun allocates
+  // its completed body. Content-Range, rather than Content-Length, is required
+  // so chunked responses are safe too.
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.byteLength < length) throw new Error(`manifest range response truncated at ${bytes.byteLength} bytes`);
+  if (bytes.byteLength > length) throw new Error(`manifest range response exceeds ${length} bytes`);
+  return bytes;
 }
 
 /**
@@ -477,8 +463,8 @@ async function readManifestBytes(response: Response, length: number): Promise<Ui
  */
 export async function readManifestText(client: any, key: string, timeoutMs = MANIFEST_READ_TIMEOUT_MS): Promise<string> {
   // Bun 1.4.2's S3File.stream() grows native response storage across many
-  // reads. Range bounds the S3 reply, and the fixed-size reader enforces that
-  // bound even when an upstream sends chunked framing or lies about its length.
+  // reads. S3 Range bounds the object-store reply before it reaches Bun; the
+  // strict status/Content-Range checks reject ignored or malformed ranges.
   const url = client.file(key).presign({ method: 'GET', expiresIn: 60 });
   const response = await fetch(url, {
     headers: { range: `bytes=0-${MAX_MANIFEST_BYTES - 1}` },
