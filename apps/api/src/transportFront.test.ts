@@ -70,6 +70,31 @@ test('front rejects malformed duplicate framing before forwarding bytes', async 
   }
 });
 
+test('ordinary responses advertise the single-request connection boundary', async () => {
+  const paths: string[] = [];
+  const inner = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      paths.push(path);
+      return new Response(path === '/missing' ? 'missing' : 'ok', { status: path === '/missing' ? 404 : 200 });
+    },
+  });
+  const front = await startTransportFront({ port: 0, innerPort: inner.port! });
+  try {
+    for (const [path, status] of [['/missing', 404], ['/valid', 200], ['/again', 200]] as const) {
+      const response = await fetch(`http://127.0.0.1:${front.port}${path}`, { method: 'POST' });
+      expect(response.status).toBe(status);
+      expect(response.headers.get('connection')).toBe('close');
+      await response.text();
+    }
+    expect(paths).toEqual(['/missing', '/valid', '/again']);
+  } finally {
+    await front.close();
+    inner.stop(true);
+  }
+});
+
 test('a healthy real Bun stream can outlive the transfer idle window', async () => {
   _resetBodyBudgetForTests();
   const inner = Bun.serve({

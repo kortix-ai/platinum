@@ -1,6 +1,7 @@
 import net, { type Socket, type Server } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { Transform } from 'node:stream';
 import { registerTransportFrontOwner, unregisterTransportFrontOwner } from './transportFrontContext';
 
 const DEFAULT_HEADER_BYTES = 64 * 1024;
@@ -132,6 +133,56 @@ function waitForWritable(socket: Socket): Promise<void> {
     const onClose = () => { cleanup(); reject(new Error('inner socket closed before drain')); };
     const onError = (error: Error) => { cleanup(); reject(error); };
     socket.once('drain', onDrain); socket.once('close', onClose); socket.once('error', onError);
+  });
+}
+
+function closeAfterFirstResponse(allowUpgrade: boolean, maxHeaderBytes: number): Transform {
+  let buffered = Buffer.alloc(0);
+  let passthrough = false;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      try {
+        if (passthrough) { callback(null, chunk); return; }
+        buffered = buffered.byteLength ? Buffer.concat([buffered, chunk]) : Buffer.from(chunk);
+        while (!passthrough) {
+          const end = buffered.indexOf('\r\n\r\n');
+          if (end < 0) {
+            if (buffered.byteLength > maxHeaderBytes) throw new Error('backend response headers too large');
+            callback();
+            return;
+          }
+          if (end + 4 > maxHeaderBytes) throw new Error('backend response headers too large');
+          const rawHead = buffered.subarray(0, end + 4);
+          const rest = buffered.subarray(end + 4);
+          const lines = rawHead.toString('latin1').slice(0, -4).split('\r\n');
+          const statusLine = lines.shift() ?? '';
+          const match = /^HTTP\/1\.[01] (\d{3})\b/.exec(statusLine);
+          if (!match) throw new Error('malformed backend response headers');
+          const status = Number.parseInt(match[1]!, 10);
+          if (status >= 100 && status < 200 && status !== 101) {
+            this.push(rawHead);
+            buffered = Buffer.from(rest);
+            continue;
+          }
+          if (status === 101) {
+            if (!allowUpgrade) throw new Error('unexpected backend protocol upgrade');
+            this.push(buffered);
+          } else {
+            const headers = lines.filter((line) => !/^connection\s*:/i.test(line));
+            this.push(Buffer.from(`${statusLine}\r\n${headers.join('\r\n')}\r\nConnection: close\r\n\r\n`, 'latin1'));
+            this.push(rest);
+          }
+          buffered = Buffer.alloc(0);
+          passthrough = true;
+        }
+        callback();
+      } catch (error) {
+        callback(error as Error);
+      }
+    },
+    flush(callback) {
+      callback(buffered.byteLength ? new Error('backend closed before response headers completed') : undefined);
+    },
   });
 }
 
@@ -567,8 +618,13 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
               };
               inner!.on('data', closeRejectedUpgrade);
             }
+            const responseToOuter = closeAfterFirstResponse(head.upgrade, maxHeaderBytes);
+            responseToOuter.on('error', () => {
+              try { inner?.resetAndDestroy(); } catch {}
+              try { outer.resetAndDestroy(); } catch {}
+            });
             outer.pipe(inner!);
-            inner!.pipe(outer);
+            inner!.pipe(responseToOuter).pipe(outer);
             outer.resume();
           } catch {
             initialHead = undefined; initialRest = undefined;
