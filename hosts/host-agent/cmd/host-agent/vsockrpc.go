@@ -267,6 +267,10 @@ func startVsockRPCProxy(addr string) {
 			return
 		}
 		defer conn.Close()
+		// The client may disconnect before the guest produces its framed ack or
+		// file bytes. Closing the vsock unblocks io.Copy immediately instead of
+		// retaining it until the 300s file backstop.
+		go func() { <-r.Context().Done(); _ = conn.Close() }()
 		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
