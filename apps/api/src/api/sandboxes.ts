@@ -19,7 +19,7 @@ import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } 
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm, readFileStream } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm, readFileStream, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
@@ -4526,6 +4526,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (Number.isFinite(declaredLen) && declaredLen > MAX_REQUEST_BODY_BYTES) {
       return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
     }
+    // The host proxy has its own per-write cap (see assertWriteFitsTransport in
+    // invmAgent.ts). Refuse a declared body over it before buffering a single
+    // byte; an undeclared one is caught inside writeFile. Either way the answer is
+    // a 413 carrying the limit — not a 97 s hang and a truncated file on the guest.
+    if (Number.isFinite(declaredLen) && declaredLen > maxWriteFilePayloadBytes()) {
+      return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
+    }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
     // The bytes this upload will hold in process memory come out of one budget
     // shared with GET /files and the sandbox proxy (bodyBudget.ts). Declared
@@ -4540,7 +4547,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const buf = new Uint8Array(await c.req.arrayBuffer());
       await writeFile(sbx.id, path, buf, mode);
       return c.json({ ok: true, size: buf.length, mode: mode.toString(8) });
-    } catch (e: any) { return c.json({ error: e.message }, 500); }
+    } catch (e: any) {
+      if (e instanceof WriteTooLargeForTransport) {
+        return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
+      }
+      return c.json({ error: e.message }, 500);
+    }
     finally { releaseBudget(); }
   })
   .get('/:id/files/stat', async (c) => {
