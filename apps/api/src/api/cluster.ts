@@ -589,6 +589,10 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       label:        z.string().min(1).max(120).optional(),
       region:       z.string().min(1).max(64).optional(),
+      // Zone is a separate axis from region on this fleet (eu-west / nl-ams-2).
+      // Without it the command lands the host in "<region> <region>", which
+      // registers a real machine under a zone that exists nowhere else.
+      zone:         z.string().min(1).max(64).optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
     }).parse(await c.req.json().catch(() => ({})));
     const id = `htok_${ulid()}`;
@@ -617,14 +621,14 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and access logs.
     const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
     const rgnSuffix = body.region
-      ? ` ${body.region} ${body.region}` // zone defaults to region name (e.g. waw-3 → waw-3 if no separate zone in scaleway's flat naming)
+      ? ` ${body.region} ${body.zone ?? body.region}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
       : '';
     const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
     await audit(c, 'host.bootstrap_token_created', { resourceType: 'host', resourceId: id,
-      metadata: { label: body.label ?? null, region: body.region ?? null, expires_at: expiresAt.toISOString() } });
+      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, expires_at: expiresAt.toISOString() } });
     return c.json({
       id, expires_at: expiresAt.toISOString(),
-      label: body.label ?? null, region: body.region ?? null,
+      label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null,
       // ONLY chance to see plaintext — same posture as POST /v1/auth/api-keys.
       token_returned_once: secret,
       install_command: installCmd,

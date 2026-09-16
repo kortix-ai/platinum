@@ -631,7 +631,7 @@ const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
 export type AdmitBytes = (bytes: number) => Promise<() => void>;
 
 export async function readFile(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
-  if (viaProxy(sandboxId)) return readFileViaProxy(sandboxId, path, timeoutMs);
+  if (viaProxy(sandboxId)) return readFileViaProxy(sandboxId, path, timeoutMs, admit);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path }));
@@ -653,7 +653,71 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
 // the HTTP response body, so we get: <4-byte BE len><JSON ack frame><raw N
 // bytes>. Bun's fetch streams the body so we can decode the frame as soon as
 // the first 4 bytes arrive.
-async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number): Promise<{ size: number; mode: number; data: Uint8Array }> {
+/**
+ * Read a /v1/vsock-rpc-stream reply: a 4-byte big-endian length, a JSON ack,
+ * then a payload whose size the ack states. The ack is parsed BEFORE the body
+ * is buffered so the caller's in-memory budget (bodyBudget.ts) can admit
+ * exactly the bytes about to be held - the whole reason this is not
+ * `await r.arrayBuffer()`.
+ *
+ * Prod 2026-09-15 21:58 UTC: the control plane handed over at 3.0 GB with the
+ * body budget never full, because every GET /files on a split-box fleet goes
+ * through this proxy path and it buffered the full reply unbudgeted - 12,635
+ * reads in fourteen minutes, `external` 1.2-2.2 GB live.
+ */
+export async function readProxyReply<A extends { ok: boolean; error?: string }>(
+  r: Response,
+  bodyBytesOf: (ack: A) => number,
+  admit?: AdmitBytes,
+  maxBytes = MAX_BUFFERED_FILE_BYTES,
+): Promise<{ ack: A; data: Uint8Array; release?: () => void }> {
+  if (!r.body) throw new Error('vsock rpc proxy: no response body');
+  const reader = r.body.getReader();
+  let buf = new Uint8Array(0);
+  let done = false;
+  const fill = async (need: number) => {
+    while (buf.length < need && !done) {
+      const { value, done: d } = await reader.read();
+      if (d) { done = true; break; }
+      if (value && value.length) {
+        const next = new Uint8Array(buf.length + value.length);
+        next.set(buf, 0); next.set(value, buf.length);
+        buf = next;
+      }
+    }
+  };
+  await fill(4);
+  if (buf.length < 4) throw new Error(`short rpc reply (${buf.length}B)`);
+  const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+  await fill(4 + n);
+  if (buf.length < 4 + n) throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`);
+  const ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A;
+  if (!ack.ok) { reader.cancel().catch(() => {}); throw new Error(ack.error || 'rpc failed'); }
+  const size = Math.max(0, bodyBytesOf(ack));
+  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
+  let release: (() => void) | undefined;
+  if (admit) {
+    try { release = await admit(size); } catch (e) { reader.cancel().catch(() => {}); throw e; }
+  }
+  try {
+    const data = new Uint8Array(size);
+    let have = Math.min(size, buf.length - (4 + n));
+    data.set(buf.subarray(4 + n, 4 + n + have), 0);
+    buf = new Uint8Array(0);
+    while (have < size) {
+      const { value, done: d } = await reader.read();
+      if (d) throw new Error(`truncated rpc body ${have} < ${size}`);
+      if (!value) continue;
+      const take = Math.min(value.length, size - have);
+      data.set(value.subarray(0, take), have);
+      have += take;
+    }
+    reader.cancel().catch(() => {});
+    return { ack, data, release };
+  } catch (e) { release?.(); throw e; }
+}
+
+async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
   const reqBody = jsonHeader({ op: 'read_file', path });
   const tlsOpts = await vsockProxyTLSOpts();
   const proxyURL = await vsockProxyURLFor(sandboxId);
@@ -672,21 +736,9 @@ async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: numb
       tls: tlsOpts,
     });
     if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-    if (!r.body) throw new Error('vsock read_file proxy: no response body');
-    // Pull the whole body in. We could decode the ack frame on-the-fly and
-    // expose a streaming API to callers, but every existing caller wants the
-    // whole file as a Uint8Array — keep that contract.
-    const raw = new Uint8Array(await r.arrayBuffer());
-    if (raw.length < 4) throw new Error(`short read_file reply (${raw.length}B)`);
-    const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
-    if (raw.length < 4 + n) throw new Error(`truncated read_file ack ${raw.length} < 4+${n}`);
-    const ack = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as { ok: boolean; size: number; mode: number; error?: string };
-    if (!ack.ok) throw new Error(ack.error || 'read_file failed');
-    if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const start = 4 + n;
-    const end = start + ack.size;
-    if (raw.length < end) throw new Error(`truncated read_file body ${raw.length} < ${end}`);
-    return { size: ack.size, mode: ack.mode, data: raw.subarray(start, end) };
+    const { ack, data, release } = await readProxyReply<{ ok: boolean; size: number; mode: number; error?: string }>(
+      r, (a) => a.size, admit);
+    return { size: ack.size, mode: ack.mode, data, release };
   } finally {
     clearTimeout(timer);
   }
@@ -706,7 +758,7 @@ export async function readFileRange(
 ): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array ; release?: () => void }> {
   const offset = Math.max(0, Math.floor(opts.offset));
   const limit = Math.max(1, Math.floor(opts.length)); // the API route validates the real cap
-  if (viaProxy(sandboxId)) return readFileRangeViaProxy(sandboxId, path, offset, limit, timeoutMs);
+  if (viaProxy(sandboxId)) return readFileRangeViaProxy(sandboxId, path, offset, limit, timeoutMs, admit);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path, offset, limit }));
@@ -741,7 +793,7 @@ export async function readFileRange(
 
 // readFileRange-via-proxy — same streaming endpoint as readFileViaProxy, but the
 // ack carries {returned,eof} and only `returned` bytes follow (not `size`).
-async function readFileRangeViaProxy(sandboxId: string, path: string, offset: number, limit: number, timeoutMs: number): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array }> {
+async function readFileRangeViaProxy(sandboxId: string, path: string, offset: number, limit: number, timeoutMs: number, admit?: AdmitBytes): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array; release?: () => void }> {
   const reqBody = jsonHeader({ op: 'read_file', path, offset, limit });
   const tlsOpts = await vsockProxyTLSOpts();
   const proxyURL = await vsockProxyURLFor(sandboxId);
@@ -760,29 +812,17 @@ async function readFileRangeViaProxy(sandboxId: string, path: string, offset: nu
       tls: tlsOpts,
     });
     if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-    if (!r.body) throw new Error('vsock read_file proxy: no response body');
-    const raw = new Uint8Array(await r.arrayBuffer());
-    if (raw.length < 4) throw new Error(`short read_file reply (${raw.length}B)`);
-    const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
-    if (raw.length < 4 + n) throw new Error(`truncated read_file ack ${raw.length} < 4+${n}`);
-    const ack = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as { ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string };
-    if (!ack.ok) throw new Error(ack.error || 'read_file failed');
-    const bodyStart = 4 + n;
-    // Old-agent fallback (see readFileRange): no `returned` → the agent streamed
-    // the whole file; slice the window from the buffered body server-side.
+    type Ack = { ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string };
+    // An older guest streams the WHOLE file and omits `returned`; the body is
+    // then `size` bytes and the window is cut here.
+    const { ack, data: body, release } = await readProxyReply<Ack>(r, (a) => a.returned === undefined ? a.size : a.returned, admit);
     if (ack.returned === undefined) {
-      if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
-      const full = raw.subarray(bodyStart, bodyStart + ack.size);
-      const s = Math.min(offset, full.length);
-      const e = Math.min(s + limit, full.length);
-      const data = full.subarray(s, e);
-      return { totalBytes: full.length, returned: data.length, eof: e >= full.length, mode: ack.mode, data };
+      const s = Math.min(offset, body.length);
+      const e = Math.min(s + limit, body.length);
+      const data = body.subarray(s, e);
+      return { totalBytes: body.length, returned: data.length, eof: e >= body.length, mode: ack.mode, data, release };
     }
-    const returned = ack.returned;
-    if (returned > MAX_BUFFERED_FILE_BYTES) throw new Error(`ranged read too large: ${returned} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const end = bodyStart + returned;
-    if (raw.length < end) throw new Error(`truncated read_file body ${raw.length} < ${end}`);
-    return { totalBytes: ack.size, returned, eof: !!ack.eof, mode: ack.mode, data: raw.subarray(bodyStart, end) };
+    return { totalBytes: ack.size, returned: ack.returned, eof: !!ack.eof, mode: ack.mode, data: body, release };
   } finally {
     clearTimeout(timer);
   }
