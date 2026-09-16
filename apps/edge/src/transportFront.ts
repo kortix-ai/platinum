@@ -229,7 +229,7 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
     let header = Buffer.alloc(0);
     let parsed = false;
     let leaseGranted = false;
-    let appRelease: (() => void) | undefined;
+    const appReleases: Array<() => void> = [];
     let outerClosed = false;
     let innerClosed = false;
     let released = false;
@@ -252,11 +252,10 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
       if (deadline) clearTimeout(deadline);
       if (drainTimer) clearTimeout(drainTimer);
       unregisterTransportFrontOwner(ownerId);
-      appRelease?.();
-      appRelease = undefined;
+      for (const release of appReleases.splice(0)) release();
     };
     const waitForKernelDrain = () => {
-      if (!leaseGranted || released || !appRelease) return;
+      if (!leaseGranted || released || !appReleases.length) return;
       if (options.kernelProbe) {
         const queued = options.kernelProbe(outer);
         if (queued === null) { kernelProbeFailures++; return; }
@@ -295,7 +294,7 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
       // A momentary empty send queue is not completion: Bun/Node may produce
       // later bytes. Only begin final kernel ownership polling after the direct
       // stream settled and both socket wrappers closed their application legs.
-      if (!appRelease || !outerClosed || !innerClosed) return;
+      if (!appReleases.length || !outerClosed || !innerClosed) return;
       waitForKernelDrain();
     };
     const close = () => {
@@ -318,14 +317,15 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
           // leave a kernel send tail after Node marks the wrapper destroyed.
           try { if (!outer.destroyed) outer.resetAndDestroy(); } catch {}
           try { if (inner && !inner.destroyed) inner.resetAndDestroy(); } catch {}
-          waitForKernelDrain();
+          // close handlers establish both application legs before ownership
+          // polling can release; a reset call itself is not that boundary.
+          maybeRelease();
         }, transferDeadlineMs);
         deadline.unref();
         return true;
       },
       settleBodyTransfer: (release: () => void) => {
-        if (appRelease) return;
-        appRelease = release;
+        appReleases.push(release);
         maybeRelease();
       },
     };
