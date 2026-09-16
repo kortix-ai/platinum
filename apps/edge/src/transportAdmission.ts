@@ -1,3 +1,5 @@
+import { currentTransportFrontOwner } from './transportFrontContext';
+
 /**
  * Process-wide admission for raw guest HTTP response transports.
  *
@@ -130,6 +132,14 @@ const processAdmission = createEdgeTransportAdmission({
   waitMs: EDGE_TRANSPORT_WAIT_MS,
 });
 
-export const acquireEdgeTransport = processAdmission.acquire;
+export const acquireEdgeTransport = async (signal?: AbortSignal): Promise<() => void> => {
+  const owner = currentTransportFrontOwner();
+  const rawRelease = await processAdmission.acquire(signal);
+  if (owner?.markBodyTransfer() === false) {
+    rawRelease();
+    throw new EdgeTransportExhausted();
+  }
+  return () => owner ? owner.settleBodyTransfer(rawRelease) : rawRelease();
+};
 export const edgeTransportDiagnostics = processAdmission.diagnostics;
 export const _resetEdgeTransportForTests = processAdmission.resetForTests;

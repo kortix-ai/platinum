@@ -15,6 +15,8 @@ import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket } from './rawHttpForward';
 import { assertDirectResponseRuntime } from './directResponse';
+import { currentTransportFrontOwner, runWithTransportFrontOwner, transportFrontOwner } from './transportFrontContext';
+import { startTransportFront, type TransportFront } from './transportFront';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -24,6 +26,10 @@ initObservability().catch((e) => console.error('[observability] init failed (non
 assertDirectResponseRuntime();
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
+const transportFrontEnabled = process.env.PT_EDGE_TRANSPORT_FRONT !== '0';
+const configuredInnerPort = process.env.PT_EDGE_TRANSPORT_INNER_PORT === undefined ? 0 : Number.parseInt(process.env.PT_EDGE_TRANSPORT_INNER_PORT, 10);
+if (transportFrontEnabled && (!Number.isSafeInteger(configuredInnerPort) || configuredInnerPort < 0 || configuredInnerPort > 65_535 || configuredInnerPort === PORT)) throw new Error('invalid PT_EDGE_TRANSPORT_INNER_PORT');
+let transportFront: TransportFront | undefined;
 // Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
 // transaction pooler (PlanetScale PSBouncer): server-side prepared statements
 // can't be reused across pooled connections. Harmless on a direct connection
@@ -293,13 +299,19 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
 }
 
 const server = Bun.serve<WSData>({
-  port: PORT,
+  port: transportFrontEnabled ? configuredInnerPort : PORT,
+  hostname: transportFrontEnabled ? '127.0.0.1' : undefined,
   maxRequestBodySize: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
   // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
   // sandbox to come back. Default Bun idleTimeout is 10 s, which closes the
   // connection mid-resume. Lift it generously.
   idleTimeout: Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5),
   async fetch(req, srv) {
+    const observedPeer = (frontOwner ? (req.headers.get('x-pt-peer-ip') ?? '') : observedPeer);
+    const frontOwner = (/^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(observedPeer))
+      ? transportFrontOwner(req.headers.get('x-pt-transport-front-id')) : undefined;
+    if (transportFrontEnabled && !frontOwner) return new Response('private transport ingress required', { status: 503 });
+    const dispatch = async () => {
     const start = performance.now();
     // Bun normally gives fetch() an absolute request URL, but direct loopback
     // probes can arrive as only "/" (observed on fresh hosts). The one-argument
@@ -361,7 +373,7 @@ const server = Bun.serve<WSData>({
       const upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
       // Contract lives in forwardHeaders.ts so it is testable and cannot drift
       // from the HTTP path below — they disagreed before.
-      const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
+      const fwHeaders = buildForwardHeadersWs(req.headers, host, (frontOwner ? (req.headers.get('x-pt-peer-ip') ?? '') : observedPeer));
 
       let prepared: PreparedWsProxy;
       try {
@@ -402,7 +414,7 @@ const server = Bun.serve<WSData>({
     // inside forwardViaRawSocket.
     // Contract lives in forwardHeaders.ts — pinned by forwardHeaders.test.ts.
     const fwHeaders = buildForwardHeaders(
-      req.headers, host, { port: parsed.port, shortId: parsed.shortId }, srv.requestIP(req)?.address ?? '',
+      req.headers, host, { port: parsed.port, shortId: parsed.shortId }, (frontOwner ? (req.headers.get('x-pt-peer-ip') ?? '') : observedPeer),
     );
 
     try {
@@ -426,10 +438,20 @@ const server = Bun.serve<WSData>({
       console.log(`[edge] ${req.method} ${host} ERR ${e?.message ?? e}`);
       return edgeVerdict(`Upstream error: ${e?.message ?? e}`, 502, 'upstream-error');
     }
+    };
+    return frontOwner && currentTransportFrontOwner() !== frontOwner
+      ? runWithTransportFrontOwner(frontOwner, dispatch)
+      : dispatch();
   },
 
   // The WebSocket proxy: apps/edge/src/wsProxy.ts, claimed in wsProxy.test.ts.
   websocket: makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }),
 });
 
-console.log(`[edge-proxy] listening on :${server.port}`);
+if (transportFrontEnabled) {
+  const innerPort = (server as any).port as number;
+  const transferDeadlineMs = Number.parseInt(process.env.PT_EDGE_TRANSPORT_TRANSFER_DEADLINE_MS ?? '120000', 10);
+  if (!Number.isSafeInteger(innerPort) || innerPort < 1 || !Number.isSafeInteger(transferDeadlineMs) || transferDeadlineMs < 1_000) throw new Error('invalid edge transport front binding');
+  transportFront = await startTransportFront({ port: PORT, innerPort, transferDeadlineMs });
+}
+console.log(`[edge-proxy] listening on :${transportFront?.port ?? server.port}`);
