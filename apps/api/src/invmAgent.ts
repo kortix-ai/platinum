@@ -752,6 +752,20 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
 // replace the whole-operation deadline: the upstream must deliver bytes within
 // STREAM_IDLE_MS of a pull, and the consumer must pull again within
 // STREAM_CONSUMER_IDLE_MS. A slow client is fine; a stalled one is aborted.
+//
+// The window is a real bound only because this runtime applies backpressure to
+// a fetch response body. Bun 1.3.x does not: it drains the whole response into
+// native memory whether or not JS pulls it (1.3.9 in prod, 2026-09-16: one
+// 1 MiB chunk read from a 300 MB response, then a stall, cost 305 MB of rss;
+// 8-11 in-flight reads under this window carried the CP from 1.9 to 3.75 GB).
+// Measured 2026-09-17 with a Go server sending 256 MiB and a consumer that
+// reads ~1 MiB then pauses 8 s, rss growth / bytes the server got to write:
+//   Bun 1.3.14 Linux: http 546 MiB / 256, https 703 / 256, unix 656 / 256
+//   Bun 1.4.2  Linux: http 6.2 MiB / 7.1, https 9.1 / 6.9, unix 5.8 / 1.8
+//   (macOS alike: 1.3.14 574-730 MiB / 256; 1.4.2 5.8-11.4 MiB / 1.3-3.0)
+// bunRuntime.ts refuses to start below 1.4.2, so a stalled read holds a few
+// MiB of socket buffers, not the file, and charging the file size would only
+// refuse transfers the process can carry.
 export const STREAM_WINDOW_BYTES = 8 * 1024 * 1024;
 export const STREAM_IDLE_MS = 60_000;
 // The runtime drains a response into its own socket buffers, so a client on a
@@ -1323,12 +1337,40 @@ async function sendWriteFileSession(sess: Session, path: string, body: ReadableS
   }
 }
 
+// The host proxy's single-reply request cap. Until host-agent commit
+// "vsock-rpc: request body exceeds …" is rolled, the fleet's proxy silently
+// TRUNCATES a body over 16 MiB (prod 2026-09-16: a 24 MiB PUT hung 97 s, 500,
+// and left 16,777,141 bytes on the guest). Refuse here, whole and at once,
+// with a 413 the client can act on. Raise via PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES
+// once every host runs the higher limit (128 MiB + header room).
+function parseBytesEnv(raw: string | undefined, dflt: number): number {
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
+}
+export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 * 1024 * 1024);
+/** Header room reserved inside VSOCK_RPC_PROXY_MAX_REQUEST_BYTES for the JSON write_file frame. */
+export const WRITE_FILE_HEADER_ROOM_BYTES = 4096;
+export class WriteTooLargeForTransport extends Error {
+  readonly code = 'payload_too_large';
+  constructor(public readonly bytes: number, public readonly maxBytes: number) {
+    super(`file of ${bytes} bytes cannot be written through the host proxy (limit ${maxBytes} bytes per write) — split it or use a smaller file`);
+  }
+}
+/** Largest file payload a single write_file can carry through the proxy. */
+export function maxWriteFilePayloadBytes(): number {
+  return Math.max(0, VSOCK_RPC_PROXY_MAX_REQUEST_BYTES - WRITE_FILE_HEADER_ROOM_BYTES);
+}
+export function assertWriteFitsTransport(payloadBytes: number): void {
+  const max = maxWriteFilePayloadBytes();
+  if (payloadBytes > max) throw new WriteTooLargeForTransport(payloadBytes, max);
+}
+
 /**
  * POST a write_file request (header + payload) to the host's /v1/vsock-rpc
  * proxy and read the framed ack. `timeoutMs` bounds the whole exchange, as it
- * did when the payload was one buffer. Through a host-agent that still reads
- * the request with a 16 MiB ReadAll, payloads up to that size behave exactly
- * as before; anything larger fails at the deadline, as it always did.
+ * did when the payload was one buffer. Callers check the payload against
+ * assertWriteFitsTransport first, so a host proxy with a smaller cap refuses
+ * the write up front instead of receiving part of it.
  */
 async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, timeoutMs: number, signal?: AbortSignal): Promise<void> {
   const ctl = new AbortController();
@@ -1380,6 +1422,8 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     throw abortError('file write aborted');
   }
   if (viaProxy(sandboxId)) {
+    try { assertWriteFitsTransport(size); }
+    catch (error) { body.cancel(error).catch(() => {}); throw error; }
     const upload = prefixedStream(jsonHeader({ op: 'write_file', path, size, mode }), body, size);
     try { await postWriteFile(sandboxId, upload.stream, timeoutMs, signal); }
     catch (error) { upload.abort(error); throw error; }
@@ -1398,6 +1442,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
 export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
   if (viaProxy(sandboxId)) {
     if (body.byteLength > MAX_BUFFERED_FILE_BYTES) throw new Error(`invalid write_file size ${body.byteLength}`);
+    assertWriteFitsTransport(body.byteLength);
     const hdr = jsonHeader({ op: 'write_file', path, size: body.byteLength, mode });
     const merged = new Uint8Array(hdr.length + body.length);
     merged.set(hdr, 0); merged.set(body, hdr.length);

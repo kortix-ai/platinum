@@ -44,6 +44,17 @@ import (
 // are accepted by the API and then killed here mid-flight.
 const execVsockDeadline = 305 * time.Second
 
+// vsockRPCMaxRequestBytes bounds a single-reply request body. It was a bare
+// io.LimitReader(r.Body, 16 MiB), which does not refuse a larger body — it
+// TRUNCATES it. A write_file whose JSON header declares 24 MiB then reaches the
+// guest with 16 MiB of payload; the guest keeps reading for bytes that never
+// come, the CP aborts at its 120 s deadline (Caddy had already answered 504 at
+// 60 s), and the guest is left holding a truncated file. Prod 2026-09-16
+// 17:27Z, measured with a 24 MiB PUT: 97 s, HTTP 500, 16,777,141 bytes on disk.
+// The CP's MAX_REQUEST_BODY_BYTES is 128 MiB; this is that plus header room,
+// and a body over it is refused whole with 413 — never cut.
+const vsockRPCMaxRequestBytes = 128*1024*1024 + 64*1024
+
 // startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
 // plane forward framed-JSON RPCs to a sandbox's vsock socket. It exists so
 // the CP can live on a separate machine — the unix socket only makes sense
@@ -165,9 +176,14 @@ func startVsockRPCProxy(addr string) {
 		if !ok {
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		body, err := io.ReadAll(io.LimitReader(r.Body, int64(vsockRPCMaxRequestBytes)+1))
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(body) > vsockRPCMaxRequestBytes {
+			http.Error(w, fmt.Sprintf("vsock-rpc: request body exceeds %d bytes — refused whole, never truncated", vsockRPCMaxRequestBytes),
+				http.StatusRequestEntityTooLarge)
 			return
 		}
 
