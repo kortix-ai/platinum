@@ -33,6 +33,7 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
+import { samplePersistentStorageBilling } from './persistentStorageBilling';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
@@ -153,6 +154,7 @@ export function startBillingSampler(): void {
       if (metering) {
         try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
         try { await flushRequestUsage(); } catch (e: any) { console.warn(`[billing] request flush err: ${e.message}`); }
+        try { await samplePersistentStorageBilling(); } catch (e: any) { console.warn(`[billing] persistent-storage err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Auto top-up runs immediately after this cycle's debits and BEFORE the
@@ -1534,9 +1536,8 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- The usage source freezes each resource charge in microdollars.
+      SUM(cost_micros) AS micros_total,
       COUNT(*)::int AS rows
     FROM ${usageWindow(since)} usage_events
     WHERE org_id = ${orgId}
@@ -1565,9 +1566,8 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- The usage source freezes each resource charge in microdollars.
+      SUM(cost_micros) AS micros_total,
       COUNT(*)::int AS rows
     FROM ${usagePeriod(since)} usage_events
     WHERE org_id = ${orgId}
@@ -1592,8 +1592,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
   const since = new Date(sinceMs);
   const rows = await ex.execute(sql`
     SELECT COALESCE(SUM(
-      CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-           ELSE quantity * unit_price_micros END
+      cost_micros
     ), 0) AS micros
     FROM ${usagePeriod(since)} usage_events
     WHERE org_id = ${orgId}
@@ -1628,7 +1627,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
   const rows = await db.execute(sql`
     SELECT size_class,
            COALESCE(SUM(quantity), 0)                     AS units,
-           COALESCE(SUM(quantity * unit_price_micros), 0) AS micros
+           COALESCE(SUM(cost_micros), 0) AS micros
       FROM ${usageWindow(since)} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
@@ -1642,8 +1641,8 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     // GiB-second rows (×1024) into MB-seconds; cost (micros) sums either way.
     if (r.size_class === 'ram_mb')  { ramMbSec += Number(r.units) * 10;   ramMicros += Number(r.micros); }
     if (r.size_class === 'ram_gib') { ramMbSec += Number(r.units) * 1024; ramMicros += Number(r.micros); }
-    // storage: quantity is GiB-seconds, price is per GiB-HOUR → micros is ×3600.
-    if (r.size_class === 'storage') { storGibSec = Number(r.units); storMicros = Number(r.micros) / 3600; }
+    // storage quantity is GiB-seconds; cost_micros is already converted to micros.
+    if (r.size_class === 'storage') { storGibSec = Number(r.units); storMicros = Number(r.micros); }
     if (r.size_class === 'requests') { requests = Number(r.units); reqMicros = Number(r.micros); }
   }
   return {
@@ -1685,8 +1684,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
-           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
-                             ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
+           COALESCE(SUM(be.cost_micros), 0)              AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
      WHERE be.org_id = ${orgId}
@@ -1733,9 +1731,8 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
                              WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
-           -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
-           COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                             ELSE quantity * unit_price_micros END), 0) AS micros
+           -- Frozen cost includes org-owned retained storage without a sandbox id.
+           COALESCE(SUM(cost_micros), 0) AS micros
       FROM ${usageSeries(since, Date.now(), b)} usage_events
      WHERE org_id = ${orgId}
      GROUP BY 1

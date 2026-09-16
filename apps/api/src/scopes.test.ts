@@ -13,6 +13,16 @@ import {
 } from './scopes';
 
 describe('requiredScope', () => {
+  test('retained backups require independent read/write scopes', () => {
+    expect(requiredScope('GET', '/v1/retained-backups/rb_1/download'))
+      .toEqual({ resource: 'retained-backups', action: 'read' });
+    expect(requiredScope('POST', '/v1/retained-backups'))
+      .toEqual({ resource: 'retained-backups', action: 'write' });
+    expect(scopeAllows(['sandboxes:*'], 'retained-backups', 'read')).toBe(false);
+    expect(scopeAllows(['sandbox:sbx_1'], 'retained-backups', 'read')).toBe(false);
+    expect(scopeAllows(['retained-backups:read'], 'retained-backups', 'write')).toBe(false);
+    expect(scopeAllows(['retained-backups:write'], 'retained-backups', 'read')).toBe(true);
+  });
   test('GET terminal upgrade requires sandboxes:WRITE (not read)', () => {
     expect(requiredScope('GET', '/v1/sandboxes/sbx_1/terminal'))
       .toEqual({ resource: 'sandboxes', action: 'write' });

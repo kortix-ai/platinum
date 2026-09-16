@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { cfgBool, cfgJson, cfgNumber } from '../config';
+import { cfgBool, cfgJson, cfgNumber, cfgString } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
@@ -211,6 +211,19 @@ function redactForRole(body: any, auth: AuthCtx): any {
 }
 
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  .get('/pricing', async (c) => c.json({
+    persistent_storage: {
+      enabled: cfgBool(K.BILL_PERSISTENT_STORAGE) && cfgString(K.BILLING_WRITE_MODE) !== 'disabled',
+      enforced: await billingEnforcedFor(c.get('auth').orgId),
+      local_volume_usd_per_gib_hour: cfgNumber(K.LOCAL_VOLUME_PRICE) / 1_000_000,
+      shared_volume_usd_per_gib_hour: cfgNumber(K.SHARED_VOLUME_PRICE) / 1_000_000,
+      snapshot_retention_usd_per_gib_hour: cfgNumber(K.SNAPSHOT_RETENTION_PRICE) / 1_000_000,
+      backup_retention_usd_per_gib_hour: cfgNumber(K.SNAPSHOT_RETENTION_PRICE) / 1_000_000,
+      shared_volume_basis: cfgString(K.SHARED_VOLUME_BASIS),
+      retention_grace_hours: cfgNumber(K.SNAPSHOT_RETENTION_GRACE_HOURS),
+    },
+  }))
 
   .get('/account', async (c) => {
     const auth = c.get('auth');

@@ -31,6 +31,9 @@ import {
 } from './oauth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
+import { retainedBackupsRoute } from './api/retainedBackups';
+import { snapshotRetentionRoute } from './snapshotRetention';
+import { startRetainedBackupCleanup } from './retainedBackupCleanup';
 import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
 import { hostsRoute, JuicefsHeartbeatMetrics } from './api/hosts';
 import { templatesRoute } from './api/templates';
@@ -1889,6 +1892,8 @@ app.use('/v1/sandboxes/:id/*', async (c, next) => {
   return forwardToRegion(c, d.origin);
 });
 app.route('/v1/sandboxes', sandboxesRoute);
+app.route('/v1/sandboxes', snapshotRetentionRoute);
+app.route('/v1/retained-backups', retainedBackupsRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
 // git source; nothing else uses it). Gate that single route on flags.apps_enabled
 // — same global switch as the /v1/apps namespace — so it 404s (invisible) when
@@ -2199,8 +2204,7 @@ app.get('/metrics', async (c) => {
       -- revenue by 3600x the moment flags.bill_storage is on, and this gauge is what
       -- an operator watches to decide whether metering looks sane. Same CASE every
       -- reader in billing.ts applies.
-      (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                                ELSE quantity * unit_price_micros END), 0)::bigint
+      (SELECT COALESCE(SUM(cost_micros), 0)::bigint
          FROM ${usageWindow(Date.now() - 3600_000)} usage_events) AS billing_micros_last_hour,
       (SELECT COALESCE(SUM(usage_bytes), 0)::bigint
          FROM ${volumesT} WHERE driver = 'object_fuse' AND deleted_at IS NULL) AS shared_volume_used_bytes,
@@ -3284,6 +3288,7 @@ if (import.meta.main) { guardBillingEnforcement(); void assertLedgerDedupIndex()
 // one elected CP exactly as before.
 globalLeader.runAsLeader(() => {
   startBillingSampler();
+  startRetainedBackupCleanup();
   startStatusSampler();
   startWebhookRetryLoop();
   startCasChunkGc();

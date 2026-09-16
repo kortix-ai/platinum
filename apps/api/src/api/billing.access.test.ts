@@ -130,6 +130,18 @@ test('member CAN GET /account', async () => { as(member); expect((await get('/ac
 test('member CAN GET /limits',  async () => { as(member); expect((await get('/limits')).status).toBe(200); });
 test('member CAN GET /ledger',  async () => { as(member); expect((await get('/ledger')).status).toBe(200); });
 test('member CAN GET /usage',   async () => { as(member); expect((await get('/usage')).status).toBe(200); });
+test('member can read storage pricing before retaining a snapshot', async () => {
+  as(member);
+  const response = await get('/pricing');
+  expect(response.status).toBe(200);
+  const { persistent_storage: pricing } = await response.json() as any;
+  expect(pricing.enabled).toBe(false);
+  expect(pricing.shared_volume_basis).toBe('used');
+  expect(pricing.retention_grace_hours).toBe(24);
+  for (const name of ['local_volume', 'shared_volume', 'snapshot_retention', 'backup_retention']) {
+    expect(typeof pricing[`${name}_usd_per_gib_hour`]).toBe('number');
+  }
+});
 
 // ── owner / admin / platform-admin pass the gate ─────────────────────────────
 for (const [label, auth] of [['owner', orgOwner], ['admin', orgAdmin], ['platform-admin', platformAdmin]] as const) {

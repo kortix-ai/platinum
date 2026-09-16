@@ -120,6 +120,7 @@ async function countAccounts(ex: Executor): Promise<number> {
 // ── 2. accrual vs debits ───────────────────────────────────────────────────
 
 export type AccrualFinding = {
+  meter?: 'compute' | 'persistent_storage';
   orgId: string;
   periodStart: string;
   accruedMicros: number;
@@ -170,6 +171,8 @@ export async function reconcileAccruals(
   const rows = (await ex.execute(sql`
     WITH led AS (
       SELECT org_id,
+             CASE WHEN metadata->>'meter' = 'persistent_storage'
+                  THEN 'persistent_storage' ELSE 'compute' END AS meter,
              COALESCE(
                -- The stamped accrual period. A bare cast would be a denial of
                -- service on the whole reconcile (and the admin endpoint behind
@@ -206,31 +209,61 @@ export async function reconcileAccruals(
          -- was asked for reports full coverage over a window it never read.
          AND created_at >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
                            - (${periods} || ' months')::interval
+       GROUP BY 1, 2, 3
+    ), storage AS (
+      SELECT org_id,
+             (left(usage_day, 7) || '-01T00:00:00Z')::timestamptz AS period_start,
+             SUM(amount_micros)::numeric AS accrued_micros,
+             SUM(debited_micros)::numeric AS debited_micros
+        FROM persistent_storage_usage
+       WHERE usage_day >= to_char((date_trunc('month', now() AT TIME ZONE 'UTC')
+                              - (${periods} || ' months')::interval), 'YYYY-MM-DD')
        GROUP BY 1, 2
     ), p AS (
-      SELECT o.org_id, o.period_start, o.accrued_micros, o.debited_micros, o.settle_count,
+      SELECT 'compute' AS meter, o.org_id, o.period_start, o.accrued_micros, o.debited_micros, o.settle_count,
              COALESCE(led.usage, 0)::bigint AS ledger_usage
         FROM billing_usage_period_org o
-        LEFT JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start
+        LEFT JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start AND led.meter = 'compute'
        -- period_start is a UTC month start (billingAccumulator.periodStartMs
        -- uses Date.UTC), so the bound has to be one too — see the note on the
        -- created_at bound above.
        WHERE o.period_start >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
                                - (${periods} || ' months')::interval
+      UNION ALL
+      -- Storage has its own receipts in every write mode. Mixing it into the
+      -- compute accumulator would create a partial period in events mode and
+      -- falsely report all correctly charged compute as a ledger mismatch.
+      SELECT 'persistent_storage' AS meter,
+             COALESCE(s.org_id, l.org_id), COALESCE(s.period_start, l.period_start),
+             COALESCE(s.accrued_micros, 0), COALESCE(s.debited_micros, 0),
+             0 AS settle_count, COALESCE(l.usage, 0) AS ledger_usage
+        FROM storage s
+        FULL OUTER JOIN (SELECT * FROM led WHERE meter = 'persistent_storage') l
+          ON l.org_id = s.org_id AND l.period_start = s.period_start
+       WHERE COALESCE(s.period_start, l.period_start)
+             >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                - (${periods} || ' months')::interval
+    ), failures AS (
+      SELECT * FROM p
+       WHERE debited_micros <> ledger_usage
+          OR debited_micros > accrued_micros + settle_count
+    ), counts AS (
+      SELECT (SELECT count(*) FROM p) AS checked,
+             (SELECT count(*) FROM failures) AS finding_count
     )
-    SELECT org_id, period_start, accrued_micros, debited_micros, settle_count, ledger_usage,
-           (SELECT count(*)::bigint FROM p) AS checked
-      FROM p
-     WHERE debited_micros <> ledger_usage
-        OR debited_micros > accrued_micros + settle_count
-     ORDER BY ABS(debited_micros - ledger_usage) DESC, period_start DESC
-     LIMIT ${limit}
+    SELECT f.*, counts.checked, counts.finding_count
+      FROM counts LEFT JOIN LATERAL (
+        SELECT * FROM failures
+         ORDER BY ABS(debited_micros - ledger_usage) DESC, period_start DESC, org_id, meter
+         LIMIT ${limit}
+      ) f ON true
   `)) as any[];
 
-  const findings: AccrualFinding[] = rows.map((r) => {
+  const findings: AccrualFinding[] = rows.filter((r) => r.org_id != null).map((r) => {
     const debited = Number(r.debited_micros);
     const ledger = Number(r.ledger_usage);
     return {
+      meter: r.meter,
       orgId: r.org_id,
       periodStart: new Date(r.period_start).toISOString(),
       accruedMicros: Number(r.accrued_micros),
@@ -240,7 +273,8 @@ export async function reconcileAccruals(
     };
   });
   const checked = Number(rows[0]?.checked ?? 0);
-  return { checked, findings, findingCount: findings.length, truncated: findings.length >= limit };
+  const findingCount = Number(rows[0]?.finding_count ?? 0);
+  return { checked, findings, findingCount, truncated: findingCount > limit };
 }
 
 // ── 3. provider vs grants ──────────────────────────────────────────────────

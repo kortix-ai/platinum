@@ -1127,6 +1127,7 @@ export const volumeAttachments = pgTable('volume_attachments', {
 export const snapshots = pgTable('snapshots', {
   id: text('id').primaryKey(),
   sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id, { onDelete: 'cascade' }),
+  billingRetained: boolean('billing_retained').notNull().default(false),
   manifestKey: text('manifest_key').notNull(),
   manifestSignature: text('manifest_signature').notNull(),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
@@ -3553,4 +3554,78 @@ export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
 }, (t) => ({
   pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
   quantityCk:      check('billing_usage_export_rollup_quantity_ck', sql`${t.deliveredQuantity} > 0 and ${t.deliveredEvents} > 0`),
+}));
+
+// Explicit copies of recovery backups retained by the user. Latest automatic
+// backups remain included and are never billed through this inventory.
+export const retainedSandboxBackups = pgTable('retained_sandbox_backups', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  sandboxId: text('sandbox_id').references(() => sandboxes.id, { onDelete: 'set null' }),
+  name: text('name'),
+  bucket: text('bucket').notNull(),
+  objectKey: text('object_key').notNull(),
+  sourceKey: text('source_key').notNull(),
+  sourceEtag: text('source_etag').notNull(),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
+  state: text('state').notNull().default('pending'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  readyAt: timestamp('ready_at', { withTimezone: true }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  objectUq: uniqueIndex('retained_sandbox_backups_object_uq').on(t.bucket, t.objectKey),
+  orgIdx: index('retained_sandbox_backups_org_idx').on(t.orgId, t.createdAt),
+  stateCk: check('retained_sandbox_backups_state_ck', sql`${t.state} in ('pending', 'ready', 'deleting', 'deleted', 'failed')`),
+  bytesCk: check('retained_sandbox_backups_bytes_ck', sql`${t.sizeBytes} >= 0`),
+}));
+
+// Size changes close intervals; deleting a resource never erases its unsettled
+// lifetime. Settled closed intervals are reclaimed by the sampler.
+export const persistentStorageIntervals = pgTable('persistent_storage_intervals', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  resourceId: text('resource_id').notNull(),
+  resourceKind: text('resource_kind').notNull(),
+  sourceKind: text('source_kind').notNull(),
+  capacityBytes: bigint('capacity_bytes', { mode: 'number' }).notNull(),
+  usedBytes: bigint('used_bytes', { mode: 'number' }),
+  measuredAt: timestamp('measured_at', { withTimezone: true }),
+  measuredUntil: timestamp('measured_until', { withTimezone: true }),
+  retainedAt: timestamp('retained_at', { withTimezone: true }),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
+  settledThrough: timestamp('settled_through', { withTimezone: true }).notNull(),
+  lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }).notNull().default(sql`'epoch'::timestamptz`),
+}, (t) => ({
+  openUq: uniqueIndex('persistent_storage_intervals_open_uq').on(t.sourceKind, t.resourceId).where(sql`${t.endedAt} is null`),
+  pendingIdx: index('persistent_storage_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
+}));
+
+export const persistentStorageConfigEpochs = pgTable('persistent_storage_config_epochs', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  effectiveAt: timestamp('effective_at', { withTimezone: true }).notNull(),
+  settings: jsonb('settings').notNull().$type<Record<string, unknown>>(),
+});
+
+export const persistentStorageUsage = pgTable('persistent_storage_usage', {
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  resourceId: text('resource_id').notNull(),
+  resourceKind: text('resource_kind').notNull(),
+  usageDay: text('usage_day').notNull(),
+  gibHours: numeric('gib_hours', { precision: 38, scale: 18 }).notNull().default('0'),
+  costNumerator: numeric('cost_numerator', { precision: 78, scale: 0 }).notNull().default('0'),
+  chargeableNumerator: numeric('chargeable_numerator', { precision: 78, scale: 0 }).notNull().default('0'),
+  exactMicros: numeric('exact_micros', { precision: 38, scale: 12 }).notNull().default('0'),
+  chargeableMicros: numeric('chargeable_micros', { precision: 38, scale: 12 }).notNull().default('0'),
+  amountMicros: bigint('amount_micros', { mode: 'number' }).notNull().default(0),
+  debitedMicros: bigint('debited_micros', { mode: 'number' }).notNull().default(0),
+  uniform: boolean('uniform').notNull().default(true),
+  lastBytes: bigint('last_bytes', { mode: 'number' }).notNull().default(0),
+  lastRate: numeric('last_rate').notNull().default('0'),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+  settledThrough: timestamp('settled_through', { withTimezone: true }).notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.resourceKind, t.resourceId, t.usageDay] }),
+  orgDayIdx: index('persistent_storage_usage_org_day_idx').on(t.orgId, t.usageDay),
+  dayIdx: index('persistent_storage_usage_day_idx').on(t.usageDay),
 }));

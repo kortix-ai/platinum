@@ -6132,6 +6132,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
+    if (cfgBool(K.BILL_PERSISTENT_STORAGE)) {
+      const gateReason = await creditGateBlockReason(sbx.orgId);
+      if (gateReason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+      if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+      if (gateReason === 'insufficient_credits') return err(c, 402, gateReason, 'add credits before retaining another snapshot');
+    }
 
     const snapId = `snap_${ulid()}`;
     let capture: { cmdId: string; hostId: string; manifest: VolumeAttachmentManifestEntry[] };
@@ -6155,6 +6161,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           op: 'sandbox.snapshot',
           payload: {
             sandboxId: id, snapshotId: snapId,
+            billingRetained: true,
             volumeAttachmentManifest,
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
@@ -6199,6 +6206,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
         uniqueBytes: r.sizeBytes ?? 0,
+        billingRetained: true,
         volumeAttachmentManifest: capture.manifest,
       }).onConflictDoNothing();
       await audit(auth, 'sandbox.snapshot', id, c);

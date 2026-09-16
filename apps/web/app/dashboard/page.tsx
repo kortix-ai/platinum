@@ -2764,15 +2764,15 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
           ? logsPanel
         : tab === 'volumes'
           ? h(SandboxVolumesPanel, { api, sandbox: s, running, onChanged: onVolumesChanged })
+        : tab === 'snapshots'
+          ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
         : !running
           ? notRunning
           : tab === 'files'
             ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
             : tab === 'ports'
               ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
-              : tab === 'snapshots'
-                ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
-                : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
+              : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
   );
 
   // Desktop = details column + workspace side by side. Mobile = workspace only,
@@ -3051,9 +3051,29 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
     catch (e) { setErr(String(e?.message || e)); }
   }, [api, sandbox.id]);
   useEffect(() => { refresh(); }, [refresh]);
+  const retentionConsent = async () => {
+    const { persistent_storage: pricing } = await api.get('/v1/billing/pricing');
+    const rate = pricing.snapshot_retention_usd_per_gib_hour.toLocaleString(undefined, { maximumFractionDigits: 9 });
+    const status = pricing.enabled && pricing.enforced
+      ? '' : '\nStorage charges are currently disabled for this organization.';
+    return confirm({ title: 'Retain snapshot?',
+      body: `Retained snapshots use storage at $${rate}/GiB-hour after ${pricing.retention_grace_hours} hours of included retention. Delete the snapshot to end its retention.${status}`,
+      confirmLabel: 'Retain snapshot' });
+  };
+  const retain = async (sid) => {
+    setBusy(true);
+    try {
+      if (!await retentionConsent()) return;
+      await api.post(`/v1/sandboxes/${sandbox.id}/snapshots/${sid}/retain`, {});
+      toast.success('snapshot retained');
+      await refresh();
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
   const take = async () => {
     setBusy(true);
-    try { const r = await api.post(`/v1/sandboxes/${sandbox.id}/snapshot`, {});
+    try {
+      if (!await retentionConsent()) return;
+      const r = await api.post(`/v1/sandboxes/${sandbox.id}/snapshot`, {});
           toast.success(`snapshot ${r.id} (${(r.size_bytes/1024/1024).toFixed(0)}MB · ${r.took_ms}ms${r.signed ? ' · signed' : ''})`);
           await refresh();
     } catch { /* toasted */ } finally { setBusy(false); }
@@ -3098,7 +3118,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
-      h('button', { onClick: take, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : '+ snapshot now'),
+      h('button', { onClick: take, disabled: busy || sandbox.state !== 'running', className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : '+ snapshot now'),
     ),
     rows == null ? h('table', { className: 'w-full data-table text-[12px]' },
         h('thead', { className: 'text-zinc-500' }, h('tr', null,
@@ -3110,10 +3130,12 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
             h('tr', null, h('th', null, 'id'), h('th', null, 'size'), h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'))),
           h('tbody', { className: 'divide-y divide-zinc-900' }, rows.map(s =>
             h('tr', { key: s.id },
-              h('td', { className: 'font-mono text-zinc-300' }, s.id),
+              h('td', { className: 'font-mono text-zinc-300' }, s.id,
+                (s.billingRetained || s.billing_retained) && h('span', { className: 'text-[10px] text-zinc-500 ml-2' }, 'retained')),
               h('td', { className: 'tabular-nums text-zinc-400' }, ((s.sizeBytes ?? s.size_bytes ?? 0) / 1024 / 1024).toFixed(0), ' MiB'),
               h('td', { className: 'text-zinc-500' }, fmtDate(s.createdAt || s.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
+                !(s.billingRetained || s.billing_retained) && h('button', { onClick: () => retain(s.id), disabled: busy, className: 'btn-ghost text-[11px] mr-1' }, 'retain'),
                 h('button', { onClick: () => clone(s.id),   className: 'btn-ghost text-[11px] mr-1' }, 'clone'),
                 h('button', { onClick: () => restore(s.id), className: 'btn-ghost text-[11px] mr-1' }, 'restore'),
                 h('button', { onClick: () => del(s.id),    className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
@@ -6474,6 +6496,9 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     bySandbox?.truncated && h('div', { className: 'text-[11px] text-amber-400/80 mb-2' },
       'Showing the 200 highest-cost sandboxes in this window.'),
     h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr }),
+    Object.keys(byEvent).some(k => k.startsWith('storage.retention/')) &&
+      h('p', { className: 'text-[12px] text-zinc-500 mt-2' },
+        'Volume storage and retained snapshots or backups are billed once to your organization and appear below. Storage charges in hourly charts are approximate.'),
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
     h(BillingByEventTable, { byEvent }),
   );
@@ -6540,6 +6565,13 @@ function BillingBySandboxTable({ rows, error = '' }) {
   );
 }
 
+const RETAINED_STORAGE_LABELS = {
+  'storage.retention/local_volume': 'Local Volume storage',
+  'storage.retention/shared_volume': 'Shared Volume storage',
+  'storage.retention/snapshot_retention': 'Snapshot retention',
+  'storage.retention/backup_retention': 'Backup retention',
+};
+
 // Per-event-class table — sortable. Default sort is micros desc (cost).
 function BillingByEventTable({ byEvent }) {
   const rows = useMemo(
@@ -6554,7 +6586,7 @@ function BillingByEventTable({ byEvent }) {
     h(EmptyState, {
       art: EaArt.card(), delay: -1,
       title: 'Nothing metered yet.',
-      hint: 'per-event costs appear here once sandboxes run',
+      hint: 'usage costs appear here once compute or storage is metered',
     }));
   return h(React.Fragment, null,
     h('div', { className: 'frame overflow-x-auto' },
@@ -6570,8 +6602,9 @@ function BillingByEventTable({ byEvent }) {
         h('tbody', { className: 'divide-y divide-zinc-900' },
           pg.slice.map(r =>
             h('tr', { key: r.k },
-              h('td', { className: 'font-mono text-zinc-300 text-[12px]' }, r.k),
-              h('td', { className: 'text-right tabular-nums' }, r.units.toLocaleString()),
+              h('td', { className: 'font-mono text-zinc-300 text-[12px]' }, RETAINED_STORAGE_LABELS[r.k] || r.k),
+              h('td', { className: 'text-right tabular-nums' }, r.units.toLocaleString(undefined, { maximumFractionDigits: 6 }),
+                RETAINED_STORAGE_LABELS[r.k] ? ' GiB·h' : ''),
               h('td', { className: 'text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
               h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.micros.toFixed(0)),
             ),

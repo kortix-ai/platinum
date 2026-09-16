@@ -955,8 +955,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                       WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
                       ELSE 0 END)::bigint AS ram_mb_seconds,
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
-             SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                      ELSE quantity * unit_price_micros END)::bigint AS micros_total
+             SUM(cost_micros)::bigint AS micros_total
       FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
@@ -1683,9 +1682,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         -- recomputed from a quantity and a current rate the way cpu/ram/storage
         -- are. The µ$ the receipt froze is the only honest figure, and it is
         -- summed here rather than modelled.
-        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN cost_micros END),0)::bigint AS request_micros,
+        COALESCE(SUM(CASE WHEN event_type='storage.retention' THEN cost_micros END),0)::numeric AS retention_micros
       FROM ${usageWindow(fromMs)} usage_events
-      WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${pred}`;
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests','storage.retention') AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
     const useOf = (r: any) => ({
@@ -1693,6 +1693,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       requests: Number(r.requests ?? 0),
       // Already in µ$ at the price each receipt froze — never re-priced.
       requestMicros: Number(r.request_micros ?? 0),
+      retentionMicros: Number(r.retention_micros ?? 0),
     });
     type Usage = ReturnType<typeof useOf>;
     const extUse = useOf(u), intUse = useOf(uin);
@@ -1701,9 +1702,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6. Request revenue is
     // added at its frozen price, so a what-if against competitor/target rates
     // moves the three unit-priced resources and leaves requests where they are —
-    // which is honest: this panel has no request price to model against.
+    // retained storage also stays at its frozen price rather than a compute what-if rate.
     const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
-      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros) / 1e6;
+      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros + us.retentionMicros) / 1e6;
     const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
     const internalSpendUsd = costOf(intUse, cur);
     // per-internal-org spend at current rates, for the finance panel breakdown.
@@ -1714,9 +1715,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                                WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
              COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN cost_micros END),0)::bigint AS request_micros,
+             COALESCE(SUM(CASE WHEN event_type='storage.retention' THEN cost_micros END),0)::numeric AS retention_micros
         FROM ${usageWindow(fromMs)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests','storage.retention') AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1732,10 +1734,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const bucket = hours <= 48 ? 'hour' : 'day';
     const seriesRows = (await db.execute(sql`
       SELECT date_trunc(${bucket}, ts) AS bucket,
-             SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
-                      ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
+             SUM(cost_micros)/1e6 AS revenue_usd
         FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND NOT ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests','storage.retention') AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`
@@ -1769,7 +1770,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         capacity_shape: capacityShape,
       },
       usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600,
-               requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6 },
+               requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6,
+               retention_revenue_usd: extUse.retentionMicros / 1e6 },
       internal: {
         spend_usd: internalSpendUsd,
         org_count: internalRows.length,

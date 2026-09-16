@@ -28,12 +28,10 @@ import { cfgString, K } from './config';
 // All three emit the SAME columns the readers already consume — org_id,
 // sandbox_id, user_id, event_type, size_class, quantity, unit_price_micros, ts —
 // so a caller changes its FROM and drops its own `ts` predicate, and nothing
-// else. Money is deliberately NOT emitted: every reader already multiplies
-// quantity by unit_price_micros (with the /3600 for storage), a segment is
-// single-priced by construction, and `qty * share * price` equals
-// `accrued_micros * share` exactly. Emitting money would create a second way to
-// compute the same number, which is how the two representations start to
-// disagree.
+// else. cost_micros is the authoritative cost expression for every reader:
+// raw rows and sandbox segments derive it from their immutable price; retained
+// storage reads its frozen integer amount directly. This avoids reconstructing
+// rounded storage charges from an average daily unit price.
 //
 // ── ENFORCEMENT MUST NEVER APPORTION ──────────────────────────────────────
 //
@@ -117,7 +115,9 @@ function rawSide(from: SQL, to: SQL | null): SQL {
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, event_type, size_class,
-           quantity::numeric AS quantity, unit_price_micros, ts
+           quantity::numeric AS quantity, unit_price_micros, ts,
+           CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                ELSE quantity * unit_price_micros END AS cost_micros
       FROM billing_events
      WHERE ts >= ${from}${upper}${cut}`;
 }
@@ -127,9 +127,75 @@ function requestSide(from: SQL, to: SQL | null): SQL {
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, 'sandbox.requests' AS event_type,
-           'requests' AS size_class, quantity::numeric AS quantity, unit_price_micros, ts
+           'requests' AS size_class, quantity::numeric AS quantity, unit_price_micros, ts,
+           quantity * unit_price_micros AS cost_micros
       FROM billing_request_watermarks
      WHERE NOT rows_enabled AND ts >= ${from}${upper}`;
+}
+
+/** Persistent resource receipts are independent of the sandbox compaction cutover.
+ * They freeze the billed amount and GiB-hours for each resource/day; volumes are
+ * organisation-owned, so a mount never creates another charge or member owner.
+ * A uniform receipt can be apportioned within its actual charged span. If a
+ * price/size change or metering gap breaks uniformity, arbitrary-window readers
+ * attribute it at settlement instead; they must not invent usage in a gap.
+ * Daily/monthly totals remain exact; sub-day charts are approximate.
+ */
+function retainedStorageSide(where: SQL, share: SQL, ts: SQL): SQL {
+  return sql`
+    SELECT p.org_id, NULL::text AS sandbox_id, NULL::text AS user_id,
+           'storage.retention' AS event_type, p.resource_kind AS size_class,
+           p.gib_hours * (${share}) AS quantity,
+           p.amount_micros::numeric / NULLIF(p.gib_hours, 0) AS unit_price_micros,
+           ${ts} AS ts, p.amount_micros * (${share}) AS cost_micros
+      FROM persistent_storage_usage p
+     WHERE ${where} AND p.gib_hours > 0 AND (${share}) > 0`;
+}
+
+// Settlement ends are exclusive; charge a nonuniform receipt to the final
+// instant it represents, so midnight settlement stays in its actual usage day.
+const RETAINED_END = sql`(p.settled_through - interval '1 microsecond')`;
+
+function retainedStorageWindow(from: SQL, to: SQL | null): SQL {
+  const hi = to ? sql`LEAST(p.settled_through, ${to})` : sql`p.settled_through`;
+  const share = sql`CASE WHEN p.uniform THEN
+      GREATEST(0, EXTRACT(EPOCH FROM (${hi} - GREATEST(p.started_at, ${from}))))
+        / NULLIF(EXTRACT(EPOCH FROM (p.settled_through - p.started_at)), 0)
+      WHEN ${RETAINED_END} >= ${from}${to ? sql` AND ${RETAINED_END} < ${to}` : sql``} THEN 1
+      ELSE 0 END`;
+  return retainedStorageSide(
+    sql`p.usage_day >= to_char((${from} AT TIME ZONE 'UTC') - interval '1 day', 'YYYY-MM-DD')
+        AND p.settled_through >= ${from}${to ? sql` AND p.started_at < ${to}
+        AND p.usage_day <= to_char(${to} AT TIME ZONE 'UTC', 'YYYY-MM-DD')` : sql``}`,
+    share, RETAINED_END,
+  );
+}
+
+function retainedStorageSeries(from: SQL, to: SQL, step: 'hour' | 'day'): SQL {
+  const iv = sql.raw(`interval '1 ${step}'`);
+  const start = sql`(b.bucket_utc AT TIME ZONE 'UTC')`;
+  const end = sql`((b.bucket_utc + ${iv}) AT TIME ZONE 'UTC')`;
+  const share = sql`CASE WHEN p.uniform THEN
+      GREATEST(0, EXTRACT(EPOCH FROM (
+        LEAST(p.settled_through, ${end}, ${to}) - GREATEST(p.started_at, ${start}, ${from}))))
+        / NULLIF(EXTRACT(EPOCH FROM (p.settled_through - p.started_at)), 0)
+      WHEN ${RETAINED_END} >= GREATEST(${start}, ${from})
+       AND ${RETAINED_END} < LEAST(${end}, ${to}) THEN 1
+      ELSE 0 END`;
+  return sql`
+    SELECT p.org_id, NULL::text AS sandbox_id, NULL::text AS user_id,
+           'storage.retention' AS event_type, p.resource_kind AS size_class,
+           p.gib_hours * (${share}) AS quantity,
+           p.amount_micros::numeric / NULLIF(p.gib_hours, 0) AS unit_price_micros,
+           ${start} AS ts, p.amount_micros * (${share}) AS cost_micros
+      FROM persistent_storage_usage p
+      CROSS JOIN LATERAL generate_series(
+        date_trunc(${step}, GREATEST(p.started_at, ${from}) AT TIME ZONE 'UTC'),
+        LEAST(p.settled_through, ${to}) AT TIME ZONE 'UTC', ${iv}) AS b(bucket_utc)
+     WHERE p.usage_day >= to_char((${from} AT TIME ZONE 'UTC') - interval '1 day', 'YYYY-MM-DD')
+       AND p.usage_day <= to_char(${to} AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+       AND p.settled_through >= ${from} AND p.started_at < ${to}
+       AND p.gib_hours > 0 AND (${share}) > 0`;
 }
 
 /**
@@ -146,7 +212,9 @@ function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
            q.size_class,
            (q.qty::numeric * (${share})) AS quantity,
            q.price AS unit_price_micros,
-           ${tsExpr} AS ts
+           ${tsExpr} AS ts,
+           q.qty::numeric * (${share}) * q.price
+             / CASE WHEN q.size_class = 'storage' THEN 3600 ELSE 1 END AS cost_micros
       FROM billing_usage_segments g
       CROSS JOIN LATERAL (VALUES
               ('cpu',     g.cpu_secs,         g.cpu_price_micros),
@@ -193,7 +261,11 @@ export function usagePeriod(periodStart: Date | number | string): SQL {
   // The raw side is bounded to the SAME month, so the two halves answer the same
   // question. Without the upper bound a closed month would have counted every
   // later month's rows as well.
-  return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)}${segs})`;
+  return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)}${segs}
+    UNION ALL ${retainedStorageSide(
+      sql`p.usage_day >= to_char(${from} AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+          AND p.usage_day < to_char(${to} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+      sql`1`, sql`p.settled_through`)})`;
 }
 
 /**
@@ -221,7 +293,7 @@ export function usageWindow(fromMs: Date | number, toMs?: Date | number | null):
   // exactly the "two readers disagreeing about one customer's spend" this module
   // exists to prevent. A window with a real end still passes one.
   const to = toMs == null ? null : tsLit(toMs);
-  if (!C) return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)})`;
+  if (!C) return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)} UNION ALL ${retainedStorageWindow(from, to)})`;
   const hi = to ? sql`LEAST(COALESCE(g.ended_at, g.settled_through), ${to})`
                 : sql`COALESCE(g.ended_at, g.settled_through)`;
   const upperOk = to ? sql` AND COALESCE(g.ended_at, g.settled_through) < ${to}` : sql``;
@@ -233,7 +305,8 @@ export function usageWindow(fromMs: Date | number, toMs?: Date | number | null):
   const where = sql`g.settled_through >= ${tsLit(C)}${to ? sql` AND g.started_at < ${to}` : sql``}
       AND (g.ended_at >= ${from} OR (g.ended_at IS NULL AND g.settled_through >= ${from}))`;
   return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)}
-    UNION ALL ${segmentSide(where, share, sql`COALESCE(g.ended_at, g.settled_through)`)})`;
+    UNION ALL ${segmentSide(where, share, sql`COALESCE(g.ended_at, g.settled_through)`)}
+    UNION ALL ${retainedStorageWindow(from, to)})`;
 }
 
 /**
@@ -250,7 +323,7 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
   const C = compactReadFrom();
   const from = tsLit(fromMs);
   const to = tsLit(toMs);
-  const raw = sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)})`;
+  const raw = sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)} UNION ALL ${retainedStorageSeries(from, to, step)})`;
   if (!C) return raw;
   const iv = sql.raw(`interval '1 ${step}'`);
   // BUCKETS ARE BUILT IN UTC, EXPLICITLY.
@@ -296,7 +369,9 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
            'sandbox.uptime' AS event_type, q.size_class,
            (q.qty::numeric * s.share) AS quantity,
            q.price AS unit_price_micros,
-           s.bucket_start AS ts
+           s.bucket_start AS ts,
+           q.qty::numeric * s.share * q.price
+             / CASE WHEN q.size_class = 'storage' THEN 3600 ELSE 1 END AS cost_micros
       FROM (
         SELECT g.org_id, g.sandbox_id, g.user_id,
                g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs,

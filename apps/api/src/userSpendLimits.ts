@@ -212,8 +212,7 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
     db.execute(sql`
       SELECT user_id,
              COALESCE(SUM(
-               CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                    ELSE quantity * unit_price_micros END
+               cost_micros
              ), 0) AS micros
         FROM ${usagePeriod(startMs)} usage_events
        WHERE org_id = ${orgId}

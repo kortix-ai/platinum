@@ -4223,6 +4223,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
           sizeBytes,
           uniqueBytes: r.sizeBytes ?? 0,
+          billingRetained: payload.billingRetained === true,
           volumeAttachmentManifest: replayVolumeAttachmentManifest(payload.volumeAttachmentManifest),
         }).onConflictDoNothing();
       }

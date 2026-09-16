@@ -144,14 +144,15 @@ dbTest('an org with no caps and no usage returns an empty map, not a throw', asy
   }
 });
 
-// Static fence, no DB needed: the bulk aggregate must keep using the SAME cost
-// formula as billing.ts. If someone changes the storage scaling in one place, this
-// catches the drift (the same guard style as billing.storage.test.ts).
-test('the bulk aggregate mirrors billing.ts storage scaling verbatim', () => {
+// Every reader consumes the authoritative cost from usageSource; copying the
+// old formula would lose frozen storage charges or introduce scaling drift.
+test('bulk and individual readers use the authoritative cost expression', () => {
   const bulk = readFileSync(join(import.meta.dir, 'userSpendLimits.ts'), 'utf8');
   const billing = readFileSync(join(import.meta.dir, 'billing.ts'), 'utf8');
-  const formula = /size_class = 'storage' THEN quantity \* unit_price_micros \/ 3600\.0/;
-  expect(formula.test(bulk), 'userSpendLimits bulk aggregate must /3600 storage').toBe(true);
-  expect(formula.test(billing), 'billing.ts must still be the source of this formula').toBe(true);
+  const source = readFileSync(join(import.meta.dir, 'usageSource.ts'), 'utf8');
+  const frozenCost = /SUM\(\s*cost_micros\s*\)/;
+  expect(frozenCost.test(bulk), 'bulk usage consumes the authoritative cost').toBe(true);
+  expect(frozenCost.test(billing), 'individual usage consumes the same cost').toBe(true);
+  expect(source).toContain("size_class = 'storage' THEN quantity * unit_price_micros / 3600.0");
   expect(bulk.includes('GROUP BY user_id'), 'the spend read must be ONE grouped aggregate').toBe(true);
 });

@@ -187,5 +187,8 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // raised 23503 on this exact row while passing alone. Idempotent, so it is
   // free when nothing raced.
   await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM retained_sandbox_backups WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM persistent_storage_intervals WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM persistent_storage_usage WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

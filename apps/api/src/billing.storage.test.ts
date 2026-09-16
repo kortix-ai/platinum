@@ -24,11 +24,14 @@ test('the storage cost arithmetic is GiB-seconds x perGiBhour / 3600', () => {
   expect(costMicros).toBe(6);         // $0.000006, NOT 21600 (the un-divided value)
 });
 
-test('every reader divides the storage class by 3600 (no 3600x overbill)', () => {
-  // getSandboxUsage (JS) and the two org readers (SQL CASE) must all scale storage.
-  expect(/size_class === 'storage'[\s\S]*?\/ 3600/.test(BILL), 'getSandboxUsage must /3600 storage micros').toBe(true);
-  const sqlDivs = BILL.match(/size_class = 'storage' THEN quantity \* unit_price_micros \/ 3600/g) ?? [];
-  expect(sqlDivs.length, 'both org readers must /3600 storage in SQL').toBeGreaterThanOrEqual(2);
+test('usage source owns storage scaling and billing consumes its authoritative cost', () => {
+  const source = readFileSync(join(import.meta.dir, 'usageSource.ts'), 'utf8');
+  expect(source).toContain("size_class = 'storage' THEN quantity * unit_price_micros / 3600.0");
+  expect(source).toContain("CASE WHEN q.size_class = 'storage' THEN 3600 ELSE 1 END AS cost_micros");
+  expect(BILL).toContain('SUM(cost_micros)');
+  // The shared source scales root disk GiB-seconds, while retained resources
+  // already carry exact settled costs. Readers must not scale those again.
+  expect(BILL).not.toMatch(/SUM\(quantity \* unit_price_micros/);
 });
 
 test('the sampler only meters storage when the flag is on (and stopped only then)', () => {

@@ -993,6 +993,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // locking the entire fleet of watermark rows in an admin transaction.
   'billing.resume_at': { type: 'string', default: '', category: 'billing', validate: validateEligibilityStartedAt, description: 'Internal metering-resume epoch. Do not edit directly.' },
   'billing.compact_read_from': { type: 'string', default: '', category: 'billing', validate: validateCompactReadFrom, description: 'THE COVERAGE BOUNDARY between the per-minute billing_events rows and the compact usage segments. Empty (the default) = the segments are read by nobody and every usage reader behaves exactly as it did before, which is what makes deploying the compact writer a no-op until an operator deliberately cuts over. Once set to an instant C, raw uptime rows count only where ts < C and segments count only where settled_through >= C, so every settlement is counted exactly once by exactly one side. NOT settable through the ordinary config path: setting it without atomically closing every open segment and bumping open_ver would leave in-flight settlements folding pre-C seconds into a post-C segment, which double-counts. Use the cutover action, which does all three in one transaction.' },
+  'flags.bill_persistent_storage': { type: 'boolean', default: false, category: 'flags', description: 'Opt-in metering and charging for Local Volumes, Shared Volumes and explicitly retained snapshots/backups. Rates default to zero; billing enforcement separately controls credit deductions.' },
+  'billing.local_volume_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1000000000, validate: validateMicrosPrice('per GiB-hour'), category: 'billing', description: 'Microdollars per provisioned Local Volume GiB-hour, including detached volumes.' },
+  'billing.shared_volume_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1000000000, validate: validateMicrosPrice('per GiB-hour'), category: 'billing', description: 'Microdollars per Shared Volume GiB-hour; billed once per volume, independent of mount count.' },
+  'billing.snapshot_retention_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1000000000, validate: validateMicrosPrice('per GiB-hour'), category: 'billing', description: 'Microdollars per extra retained snapshot or backup GiB-hour after the included retention window.' },
+  'billing.snapshot_retention_grace_hours': { type: 'number', default: 24, min: 0, max: 8760, category: 'billing', description: 'Included retention hours for user snapshots and explicitly retained backups. Automatic recovery state remains included.' },
+  'billing.shared_volume_basis': { type: 'string', default: 'used', category: 'billing', validate: (v: unknown) => ['reserved', 'used'].includes(String(v)) ? null : 'must be reserved or used', description: 'Shared Volume quantity: reserved uses declared capacity; used uses timestamped logical-byte observations and forgives stale unmeasured time.' },
+  'billing.shared_volume_measurement_max_age_seconds': { type: 'number', default: 1800, min: 1, max: 86400, category: 'billing', description: 'Maximum forward validity of a Shared Volume used-byte observation. Missing or stale telemetry is never estimated or retroactively charged.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
@@ -1347,6 +1354,13 @@ export const K = {
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   BILLING_WRITE_MODE: 'billing.write_mode',
+  BILL_PERSISTENT_STORAGE: 'flags.bill_persistent_storage',
+  LOCAL_VOLUME_PRICE: 'billing.local_volume_gib_hour_micros',
+  SHARED_VOLUME_PRICE: 'billing.shared_volume_gib_hour_micros',
+  SNAPSHOT_RETENTION_PRICE: 'billing.snapshot_retention_gib_hour_micros',
+  SNAPSHOT_RETENTION_GRACE_HOURS: 'billing.snapshot_retention_grace_hours',
+  SHARED_VOLUME_BASIS: 'billing.shared_volume_basis',
+  SHARED_VOLUME_MEASUREMENT_MAX_AGE_SECONDS: 'billing.shared_volume_measurement_max_age_seconds',
   BILLING_RESUME_AT: 'billing.resume_at',
   COMPACT_READ_FROM: 'billing.compact_read_from',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',

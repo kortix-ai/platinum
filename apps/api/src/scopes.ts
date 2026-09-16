@@ -48,6 +48,7 @@ const ACTION_SATISFIED_BY: Record<ScopeAction, readonly ScopeAction[]> = {
 // the auto-derived one-click presets below — see SCOPE_PRESETS.
 export const SCOPE_RESOURCES = [
   { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.',  actions: ['read', 'write'],        presetable: true },
+  { key: 'retained-backups', label: 'Retained backups', blurb: 'Retain, download, and delete backup copies.', actions: ['read', 'write'], presetable: false },
   { key: 'templates', label: 'Templates', blurb: 'Build and version images.',    actions: ['read', 'write'],        presetable: true },
   { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.',   actions: ['read', 'write'],        presetable: true },
   { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'],        presetable: true },
@@ -144,7 +145,7 @@ export function normalizeScopes(input: string[]): string[] {
 // Map a request path to its scopeable resource, or null for account-level routes.
 // e.g. /v1/sandboxes/abc → 'sandboxes', /v1/billing → null.
 export function pathToResource(path: string): ResourceKey | null {
-  const m = /^\/v1\/([a-z]+)(?:\/|$)/.exec(path);
+  const m = /^\/v1\/([a-z]+(?:-[a-z]+)*)(?:\/|$)/.exec(path);
   const seg = m?.[1];
   return seg && RESOURCE_KEYS.has(seg) ? (seg as ResourceKey) : null;
 }
