@@ -21,6 +21,7 @@
 // Run this file on its own (CI: xargs -n1 bun test).
 
 import { test, expect, describe, beforeAll, afterAll } from 'bun:test';
+import { createServer } from 'node:net';
 import {
   readManifestText, sweepMemoryAbort, memAbortPolicy,
 } from './casGC';
@@ -92,9 +93,25 @@ describe('readManifestText', () => {
     await expect(readManifestText(client, 'm/large-error.json')).rejects.toThrow(/error body exceeds/);
     await expect(readManifestText(client, 'm/ignored-range.json')).rejects.toThrow(/expected 206/);
     await expect(readManifestText(client, 'm/oversized.json')).rejects.toThrow(/invalid size/);
-    await expect(readManifestText(client, 'm/truncated.json')).rejects.toThrow(/truncated/);
-    await expect(readManifestText(client, 'm/overflow.json')).rejects.toThrow(/exceeds/);
+    await expect(readManifestText(client, 'm/truncated.json')).rejects.toThrow(/Transfer-Encoding/);
+    await expect(readManifestText(client, 'm/overflow.json')).rejects.toThrow(/Transfer-Encoding/);
     await expect(readManifestText(client, 'm/stall.json', 10)).rejects.toThrow(/timed out|abort/i);
+  });
+
+  test('rejects a truncated fixed-length range response', async () => {
+    const raw = createServer((socket) => socket.once('data', () => {
+      const length = BUF.byteLength;
+      socket.write(`HTTP/1.1 206 Partial Content\r\nContent-Length: ${length}\r\nContent-Range: bytes 0-${length - 1}/${length}\r\nConnection: close\r\n\r\n`);
+      socket.end(BUF.subarray(0, -1));
+    }));
+    await new Promise<void>((resolve) => raw.listen(0, '127.0.0.1', () => resolve()));
+    const port = (raw.address() as any).port;
+    const c = new (Bun as any).S3Client({ bucket: 'b', endpoint: `http://127.0.0.1:${port}`, region: 'us-east-1', accessKeyId: 'k', secretAccessKey: 's' });
+    try {
+      await expect(readManifestText(c, 'm/truncated.json', 50)).rejects.toThrow(/truncated/);
+    } finally {
+      await new Promise<void>((resolve) => raw.close(() => resolve()));
+    }
   });
 
   test('reassembles a character split across two stream chunks', async () => {

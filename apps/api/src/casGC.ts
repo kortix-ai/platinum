@@ -51,6 +51,8 @@
 import { capabilityLost } from './capabilityLoss';
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { sql } from './db/client';
 import { isLeader } from './leader';
 import { readOwnMemory } from './memoryWatch';
@@ -399,39 +401,69 @@ async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promi
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_MANIFEST_ERROR_BYTES = 64 * 1024;
 const MANIFEST_READ_TIMEOUT_MS = 30_000;
+const MANIFEST_RANGE = `bytes=0-${MAX_MANIFEST_BYTES - 1}`;
 
-async function cancelResponse(response: Response): Promise<void> {
-  await response.body?.cancel().catch(() => undefined);
+function header(response: IncomingMessage, name: string): string | undefined {
+  const value = response.headers[name];
+  return Array.isArray(value) ? value[0] : value;
 }
 
-async function boundedResponseText(response: Response): Promise<string> {
-  if (!response.body) return '';
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
+function destroyResponse(response: IncomingMessage, error?: Error): void {
+  if (!response.destroyed) response.destroy(error);
+}
+
+async function readNodeResponseText(response: IncomingMessage, timeoutMs: number): Promise<string> {
+  const timer = setTimeout(() => destroyResponse(response, new Error(`manifest response timed out after ${timeoutMs}ms`)), timeoutMs);
+  const chunks: Buffer[] = [];
   let total = 0;
   let complete = false;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        complete = true;
-        return new TextDecoder().decode(Buffer.concat(chunks));
-      }
-      total += value.byteLength;
+    for await (const raw of response) {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      total += chunk.byteLength;
       if (total > MAX_MANIFEST_ERROR_BYTES) {
         throw new Error(`manifest error body exceeds ${MAX_MANIFEST_ERROR_BYTES} bytes`);
       }
-      chunks.push(value);
+      chunks.push(chunk);
     }
+    complete = true;
+    return Buffer.concat(chunks).toString('utf8');
   } finally {
-    if (!complete) await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
+    clearTimeout(timer);
+    if (!complete) destroyResponse(response);
   }
 }
 
-function manifestLength(response: Response): number {
-  if (response.status !== 206) throw new Error(`manifest range response was ${response.status}, expected 206`);
-  const match = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') ?? '');
+function requestManifest(url: string, timeoutMs: number): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const request = target.protocol === 'https:' ? httpsRequest : target.protocol === 'http:' ? httpRequest : null;
+    if (!request) {
+      reject(new Error(`unsupported manifest URL protocol ${target.protocol}`));
+      return;
+    }
+    const req = request(target, {
+      method: 'GET',
+      headers: { range: MANIFEST_RANGE },
+      // A peer cannot make a single IncomingMessage chunk exceed this bound.
+      highWaterMark: 64 * 1024,
+    } as any, (response) => {
+      clearTimeout(timer);
+      resolve(response);
+    });
+    const timer = setTimeout(() => req.destroy(new Error(`manifest request timed out after ${timeoutMs}ms`)), timeoutMs);
+    req.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    req.end();
+  });
+}
+
+function manifestLength(response: IncomingMessage): number {
+  if (response.statusCode !== 206) throw new Error(`manifest range response was ${response.statusCode ?? 0}, expected 206`);
+  if (header(response, 'transfer-encoding')) throw new Error('manifest range response must not use Transfer-Encoding');
+  const match = /^bytes 0-(\d+)\/(\d+)$/.exec(header(response, 'content-range') ?? '');
   if (!match) throw new Error('manifest range response has invalid Content-Range');
   const end = Number(match[1]);
   const total = Number(match[2]);
@@ -439,49 +471,64 @@ function manifestLength(response: Response): number {
     throw new Error(`manifest range response has invalid size ${match[2]}`);
   }
   const length = end + 1;
-  const contentLength = response.headers.get('content-length');
-  if (contentLength !== null && Number(contentLength) !== length) {
-    throw new Error('manifest range response has mismatched Content-Length');
+  const contentLength = header(response, 'content-length');
+  if (!contentLength || !/^\d+$/.test(contentLength) || Number(contentLength) !== length) {
+    throw new Error('manifest range response requires matching Content-Length');
   }
   return length;
 }
 
-async function readManifestBytes(response: Response, length: number): Promise<Uint8Array> {
-  // A valid S3 byte range bounds the object-store response before Bun allocates
-  // its completed body. Content-Range, rather than Content-Length, is required
-  // so chunked responses are safe too.
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength < length) throw new Error(`manifest range response truncated at ${bytes.byteLength} bytes`);
-  if (bytes.byteLength > length) throw new Error(`manifest range response exceeds ${length} bytes`);
-  return bytes;
+async function readManifestBytes(response: IncomingMessage, length: number, timeoutMs: number): Promise<Uint8Array> {
+  const timer = setTimeout(() => destroyResponse(response, new Error(`manifest response timed out after ${timeoutMs}ms`)), timeoutMs);
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  let complete = false;
+  try {
+    for await (const raw of response) {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      if (chunk.byteLength > length - offset) throw new Error(`manifest range response exceeds ${length} bytes`);
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    complete = true;
+    if (offset !== length) throw new Error(`manifest range response truncated at ${offset} bytes`);
+    return bytes;
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('manifest range response exceeds')) throw error;
+    throw new Error(`manifest range response truncated at ${offset} bytes`);
+  } finally {
+    clearTimeout(timer);
+    if (!complete) destroyResponse(response);
+  }
 }
 
 /**
- * Read one complete manifest without retaining the native S3 response body.
- * The sweep needs the complete JSON string to construct its live set, so this
- * keeps only this manifest's decoded bytes until its caller has parsed it.
+ * Read one complete manifest without retaining an unbounded native response.
+ * A strict S3 range response is copied into one capped buffer, then decoded for
+ * the live-set parser. Unexpected framing fails the sweep closed.
  */
 export async function readManifestText(client: any, key: string, timeoutMs = MANIFEST_READ_TIMEOUT_MS): Promise<string> {
   // Bun 1.4.2's S3File.stream() grows native response storage across many
-  // reads. S3 Range bounds the object-store reply before it reaches Bun; the
-  // strict status/Content-Range checks reject ignored or malformed ranges.
+  // reads. Node's HTTP reader obeys its high-water mark, while fixed framing
+  // and the copy below bound every response before materializing it in JS.
   const url = client.file(key).presign({ method: 'GET', expiresIn: 60 });
-  const response = await fetch(url, {
-    headers: { range: `bytes=0-${MAX_MANIFEST_BYTES - 1}` },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!response.ok) {
-    const detail = await boundedResponseText(response).catch((error) => error instanceof Error ? error.message : '');
-    throw new Error(detail || `manifest GET ${response.status}`);
+  const response = await requestManifest(url, timeoutMs);
+  if (response.statusCode !== 206) {
+    if ((response.statusCode ?? 0) >= 400) {
+      const detail = await readNodeResponseText(response, timeoutMs).catch((error) => error instanceof Error ? error.message : '');
+      throw new Error(detail || `manifest GET ${response.statusCode ?? 0}`);
+    }
+    destroyResponse(response);
+    throw new Error(`manifest range response was ${response.statusCode ?? 0}, expected 206`);
   }
   let length: number;
   try {
     length = manifestLength(response);
   } catch (error) {
-    await cancelResponse(response);
+    destroyResponse(response);
     throw error;
   }
-  return new TextDecoder().decode(await readManifestBytes(response, length));
+  return new TextDecoder().decode(await readManifestBytes(response, length, timeoutMs));
 }
 
 // THE live-manifest set, shared by both sweeps. This used to exist twice —
