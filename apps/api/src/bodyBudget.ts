@@ -32,6 +32,9 @@ function parseBytes(raw: string | undefined, dflt: number): number {
 
 export const BODY_BUDGET_BYTES = parseBytes(process.env.PT_BODY_BUDGET_BYTES, 1280 * 1024 * 1024);
 export const BODY_BUDGET_WAIT_MS = parseBytes(process.env.PT_BODY_BUDGET_WAIT_MS, 15_000);
+/** A queue is itself retained request state; never let an overload turn it unbounded. */
+export const BODY_BUDGET_MAX_WAITERS = parseBytes(process.env.PT_BODY_BUDGET_MAX_WAITERS, 512);
+/** Small application chunks make downstream pull/backpressure visible before Bun owns a large body. */
 
 // What a body with NO declared Content-Length reserves while it is being read.
 //
@@ -101,6 +104,13 @@ function grant(bytes: number): BodyBudgetLease {
     if (released) return;
     const next = Math.min(Math.max(0, Math.floor(actualBytes)), BODY_BUDGET_BYTES);
     if (next === held) return;
+    // A pre-charge is not permission to allocate past the global ceiling.
+    // Callers with an unknown-length source must either stream bounded chunks
+    // or reserve their transport cap before bytes arrive.  Silently growing a
+    // lease here made aggregate `inUse` exceed the budget by gigabytes.
+    if (next > held && inUse - held + next > BODY_BUDGET_BYTES) {
+      throw new BodyBudgetExhausted(next, 0);
+    }
     const shrank = next < held;
     inUse += next - held;
     held = next;
@@ -131,23 +141,14 @@ export function budgetBytesFor(declared: number | null | undefined, fallback = M
  * Admit `bytes` of in-memory body. Resolves to a lease (release is idempotent);
  * rejects with BodyBudgetExhausted after `waitMs` in the queue.
  */
-// THE STALL (prod 2026-09-16 08:10-09:20Z, 170 file writes 503'd per hour, one
-// tenant). Admission is FIFO: a new arrival is granted at once only when the
-// queue is EMPTY, and the queue is drained only on release/settle. Combine
-// that with a timeout path that spliced the waiter out WITHOUT draining, and a
-// queue can form that nothing ever empties: one waiter too large to fit beside
-// a small live lease times out, the waiters behind it (which would fit) stay
-// queued, no lease is ever granted so no release ever calls drain(), and every
-// new arrival joins the tail because the queue is non-empty. Steady state:
-// inUse=0.01 GB, waiters=49, admitted frozen at 652, refused climbing by ~70 a
-// minute — each PUT /files waited the full 15 s and got 503 with the budget
-// sitting idle. Two things break the loop: the timeout path drains, and every
-// arrival re-runs admission before deciding whether it must queue.
 export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): Promise<BodyBudgetLease> {
   const want = Math.min(Math.max(0, Math.floor(bytes)), BODY_BUDGET_BYTES);
-  drain();
   if (!waiters.length && inUse + want <= BODY_BUDGET_BYTES) {
     return Promise.resolve(grant(want));
+  }
+  if (waiters.length >= BODY_BUDGET_MAX_WAITERS) {
+    stats.refused++;
+    return Promise.reject(new BodyBudgetExhausted(want, 0));
   }
   stats.waited++;
   return new Promise<BodyBudgetLease>((resolve, reject) => {
@@ -155,12 +156,12 @@ export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): 
       bytes: want, resolve, reject, since: Date.now(),
       timer: setTimeout(() => {
         const i = waiters.indexOf(w);
-        if (i >= 0) waiters.splice(i, 1);
+        if (i < 0) return;
+        waiters.splice(i, 1);
         stats.refused++;
         reject(new BodyBudgetExhausted(want, Date.now() - w.since));
-        // The waiter that just left may have been the head of the line — the one
-        // whose size kept everyone behind it queued. Re-run admission so the
-        // rest are served now, not at the next release (which may never come).
+        // The expired head may have been blocking a smaller follower behind
+        // it even though capacity was already free.
         drain();
       }, waitMs),
     };

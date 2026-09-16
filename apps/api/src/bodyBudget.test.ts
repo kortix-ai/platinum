@@ -94,6 +94,26 @@ test('a settle that grows is accounted, never refused — the bytes already exis
   expect(bodyBudgetStats().inUseBytes).toBe(0);
 });
 
+test('a late unknown-length settlement never lets aggregate held bytes exceed the budget', async () => {
+  const first = await acquireBodyBudget(BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES);
+  const rest = await acquireBodyBudget(BODY_BUDGET_BYTES - BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES);
+  // This is the real failure mode: bytes exist after the small pre-charge, but
+  // clamping the individual lease hides an aggregate overcommitment.
+  expect(() => first.settle(BODY_BUDGET_BYTES)).toThrow(BodyBudgetExhausted);
+  expect(bodyBudgetStats().inUseBytes).toBeLessThanOrEqual(BODY_BUDGET_BYTES);
+  first(); rest();
+});
+
+test('a timed-out head waiter immediately lets a smaller follower use already-free capacity', async () => {
+  const held = await acquireBodyBudget(BODY_BUDGET_BYTES - 100);
+  const tooLarge = acquireBodyBudget(101, 20);
+  const follower = acquireBodyBudget(100, 500);
+  await expect(tooLarge).rejects.toBeInstanceOf(BodyBudgetExhausted);
+  const admitted = await follower;
+  expect(bodyBudgetStats().waiters).toBe(0);
+  admitted(); held();
+});
+
 test('the budget admits far more than ten concurrent undeclared proxy bodies', async () => {
   const leases = [];
   for (let i = 0; i < 64; i++) {

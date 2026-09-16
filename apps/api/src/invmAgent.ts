@@ -24,6 +24,11 @@ import {
 } from "./hostAgentRestartRetry";
 
 const GUEST_PORT = 18047;
+// A local vsock session must not let Node's flowing-mode `data` listener turn
+// an unread guest response into an unbounded array of Buffers.  Reads below
+// resume only while a caller has asked for bytes; one Node high-water chunk is
+// the most that can remain after it pauses again.
+const VSOCK_SESSION_BUFFER_BYTES = 256 * 1024;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
 const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
@@ -907,20 +912,20 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
   // consume the OK line before any framed-JSON traffic flows.
   await new Promise<void>((resolve, reject) => {
     const cancel = setTimeout(() => reject(new Error('vsock CONNECT timeout')), 2000);
-    let buf = '';
+    let buf = Buffer.alloc(0);
     const onData = (d: Buffer) => {
-      buf += d.toString('utf8');
-      const nl = buf.indexOf('\n');
+      buf = Buffer.concat([buf, d]);
+      const nl = buf.indexOf(0x0a);
       if (nl === -1) return;
       sock.removeListener('data', onData);
       clearTimeout(cancel);
-      const line = buf.slice(0, nl);
-      const rest = buf.slice(nl + 1);
+      const line = buf.subarray(0, nl).toString('utf8');
+      const rest = buf.subarray(nl + 1);
       if (!line.startsWith('OK ')) { reject(new Error(`vsock CONNECT failed: ${line}`)); return; }
       // CH sometimes packs guest payload in the same TCP segment as the OK
       // reply. Re-emit any post-newline bytes so the chunks listener picks
       // them up.
-      if (rest.length > 0) sock.unshift(Buffer.from(rest, 'utf8'));
+      if (rest.length > 0) sock.unshift(rest);
       resolve();
     };
     sock.on('data', onData);
@@ -932,6 +937,10 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
   let total = 0;
   let waiter: { n: number; resolve: (b: Uint8Array) => void; reject: (e: Error) => void } | null = null;
   let endErr: Error | null = null;
+
+  const pauseIfIdle = () => {
+    if (!waiter && !sock.destroyed) sock.pause();
+  };
 
   const tryFulfill = () => {
     if (!waiter) return;
@@ -954,27 +963,54 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
       total -= waiter.n;
       const w = waiter; waiter = null;
       w.resolve(new Uint8Array(out));
+      pauseIfIdle();
     } else if (endErr) {
       const w = waiter; waiter = null;
       w.reject(endErr);
     }
   };
 
-  sock.on("data", (data: Buffer) => { chunks.push(data); total += data.length; tryFulfill(); });
+  sock.on("data", (data: Buffer) => {
+    chunks.push(data); total += data.length;
+    // The peer can hand us one read larger than our desired slice.  Pause
+    // promptly; Node's own bounded socket high-water buffer applies after it.
+    if (total > VSOCK_SESSION_BUFFER_BYTES && !waiter) sock.pause();
+    tryFulfill();
+    pauseIfIdle();
+  });
   sock.on("error", (e) => { endErr = e; tryFulfill(); });
   sock.on("end",   () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });
   sock.on("close", () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });
 
   const send = (buf: Uint8Array) => new Promise<void>((resolve, reject) => {
-    // Node's socket.write returns false on backpressure; wait for 'drain' before resolving.
-    const ok = sock.write(buf, (err) => err ? reject(err) : undefined);
-    if (ok) resolve();
-    else sock.once("drain", () => resolve());
+    // Node's socket.write returns false on backpressure.  Every terminal path
+    // settles the waiter so a peer reset cannot leave an upload promise/live
+    // body lease hanging forever.
+    let settled = false;
+    const finish = (e?: Error) => {
+      if (settled) return;
+      settled = true;
+      sock.removeListener('drain', onDrain);
+      sock.removeListener('error', onError);
+      sock.removeListener('close', onClose);
+      e ? reject(e) : resolve();
+    };
+    const onDrain = () => finish();
+    const onError = (e: Error) => finish(e);
+    const onClose = () => finish(endErr ?? new Error('connection closed while writing'));
+    const ok = sock.write(buf, (err) => { if (err) finish(err); });
+    if (ok) finish();
+    else {
+      sock.once('drain', onDrain);
+      sock.once('error', onError);
+      sock.once('close', onClose);
+    }
   });
 
   const readBytes = (n: number): Promise<Uint8Array> => new Promise<Uint8Array>((resolve, reject) => {
     if (waiter) return reject(new Error("concurrent read"));
     waiter = { n, resolve, reject };
+    if (!sock.destroyed) sock.resume();
     tryFulfill();
   });
 
@@ -990,12 +1026,15 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
   // Idle-timeout protection.
   const timer = setTimeout(() => { if (!sock.destroyed) sock.destroy(new Error("idle timeout")); }, timeoutMs);
   sock.on("close", () => clearTimeout(timer));
+  // Begin paused.  A guest is allowed to stream a file immediately after its
+  // ack, before the next `readBytes` call is registered.
+  sock.pause();
 
   return {
     send,
     readBytes,
     readJSON,
-    close: () => { try { sock.end(); } catch {} },
+    close: () => { try { sock.destroy(); } catch {} },
   };
 }
 
