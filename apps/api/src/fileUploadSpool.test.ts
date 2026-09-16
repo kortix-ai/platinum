@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests,
@@ -37,13 +37,13 @@ test('chunked file uploads spool to disk and replay in bounded chunks', async ()
     expect(merged).toEqual(source);
   } finally { await spool.dispose(); }
   expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
-  expect(readdirSync(root)).toEqual([]);
+  expect(readdirSync(root).some((name) => name.endsWith('.upload'))).toBe(false);
 });
 
 test('a truncated client body is removed before any guest write can begin', async () => {
   await expect(spoolFileUpload(streamOf(new Uint8Array([1, 2])), 3)).rejects.toBeInstanceOf(FileUploadLengthMismatch);
   expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
-  expect(readdirSync(root)).toEqual([]);
+  expect(readdirSync(root).some((name) => name.endsWith('.upload'))).toBe(false);
 });
 
 test('unknown-length chunked uploads are accepted and given their actual replay size', async () => {
@@ -63,7 +63,7 @@ test('a queued disconnected upload is removed immediately', async () => {
 
 test('a body larger than its declared reservation is rejected before it is written', async () => {
   await expect(spoolFileUpload(streamOf(new Uint8Array([1, 2])), 1)).rejects.toBeInstanceOf(FileUploadTooLarge);
-  expect(readdirSync(root)).toEqual([]);
+  expect(readdirSync(root).some((name) => name.endsWith('.upload'))).toBe(false);
 });
 
 
@@ -72,8 +72,26 @@ test('a restart accounts an existing spool file without deleting a possible live
   writeFileSync(orphan, new Uint8Array(123));
   const spool = await spoolFileUpload(streamOf(new Uint8Array([7])), 1);
   try {
-    expect(fileUploadSpoolStats().usedBytes).toBe(124);
+    expect(fileUploadSpoolStats()).toMatchObject({ usedBytes: 1, externalBytes: 123, totalReservedBytes: 124 });
     expect(readdirSync(root)).toContain('other-process.upload');
   } finally { await spool.dispose(); }
-  expect(fileUploadSpoolStats().usedBytes).toBe(123);
+  expect(fileUploadSpoolStats()).toMatchObject({ usedBytes: 0, externalBytes: 123, totalReservedBytes: 123 });
+});
+
+
+test('a dead owner directory is reclaimed but a live owner is preserved and refreshed', async () => {
+  const dead = join(root, '.owner-99999999-crashed');
+  mkdirSync(dead); writeFileSync(join(dead, 'dead.upload'), new Uint8Array(9));
+  const live = join(root, `.owner-${process.pid}-blue`);
+  mkdirSync(live); const liveFile = join(live, 'live.upload'); writeFileSync(liveFile, new Uint8Array(11));
+  const first = await spoolFileUpload(streamOf(new Uint8Array([1])), 1);
+  try {
+    expect(existsSync(dead)).toBe(false);
+    expect(fileUploadSpoolStats().externalBytes).toBe(11);
+    expect(existsSync(liveFile)).toBe(true);
+  } finally { await first.dispose(); }
+  rmSync(liveFile);
+  const release = await acquireFileUploadSpool(1);
+  expect(fileUploadSpoolStats().externalBytes).toBe(0);
+  release();
 });

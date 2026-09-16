@@ -37,41 +37,56 @@ export class FileUploadLengthMismatch extends Error {
 
 type Waiter = { bytes: number; resolve: (release: () => void) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; signal?: AbortSignal; onAbort?: () => void };
 let usedBytes = 0;
+let externalBytes = 0;
 let active = 0;
-let accountedDir: string | undefined;
 let accounting: Promise<void> | undefined;
+const spoolOwner = `${process.pid}-${randomUUID()}`;
+const ownerPrefix = '.owner-';
 const waiters: Waiter[] = [];
 
 /**
- * A process crash can leave a completed or partial upload behind. We never
- * unlink another process's spool (blue/green overlap makes ownership unknown);
- * instead the first admission for a directory accounts existing .upload files
- * against this process's quota. This is deliberately fail-closed: an orphan
- * may consume capacity until an operator removes it, but restarts cannot turn
- * disk usage back into an unbounded unaccounted resource.
+ * Each process writes under a private owner directory. On admission we refresh
+ * other owners: live PIDs are retained, proven-dead owners are reclaimed, and
+ * legacy root files remain counted fail-closed. This avoids deleting a
+ * blue/green peer while letting its released files stop consuming our quota.
  */
+const ownerDir = () => join(fileUploadSpoolDir, `${ownerPrefix}${spoolOwner}`);
+const ownerIsLive = (name: string) => {
+  const match = new RegExp(`^${ownerPrefix}(\\d+)-`).exec(name);
+  if (!match) return true;
+  try { process.kill(Number(match[1]), 0); return true; }
+  catch (error: any) { return error?.code !== 'ESRCH'; }
+};
+async function directoryUploadBytes(dir: string): Promise<number> {
+  let bytes = 0;
+  for (const name of await readdir(dir)) {
+    if (!name.endsWith('.upload')) continue;
+    try { const info = await stat(join(dir, name)); if (info.isFile()) bytes += info.size; } catch {}
+  }
+  return bytes;
+}
 async function accountExistingSpoolFiles(): Promise<void> {
-  if (accountedDir === fileUploadSpoolDir) return;
   if (accounting) return accounting;
-  const dir = fileUploadSpoolDir;
   accounting = (async () => {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await mkdir(fileUploadSpoolDir, { recursive: true, mode: 0o700 });
     let retained = 0;
-    for (const name of await readdir(dir)) {
-      if (!name.endsWith('.upload')) continue;
+    for (const name of await readdir(fileUploadSpoolDir)) {
+      const path = join(fileUploadSpoolDir, name);
       try {
-        const info = await stat(join(dir, name));
-        if (info.isFile()) retained += info.size;
-      } catch { /* raced with a disposer; its in-memory reservation wins */ }
+        const info = await stat(path);
+        if (info.isFile() && name.endsWith('.upload')) { retained += info.size; continue; }
+        if (!info.isDirectory() || !name.startsWith(ownerPrefix) || name === `${ownerPrefix}${spoolOwner}`) continue;
+        if (!ownerIsLive(name)) { await rm(path, { recursive: true, force: true }); continue; }
+        retained += await directoryUploadBytes(path);
+      } catch { /* raced with a peer disposer; next admission refreshes */ }
     }
-    usedBytes += retained;
-    accountedDir = dir;
+    externalBytes = retained;
   })();
   try { await accounting; } finally { accounting = undefined; }
 }
 
 function canGrant(bytes: number) {
-  return active < FILE_UPLOAD_SPOOL_MAX_ACTIVE && usedBytes + bytes <= FILE_UPLOAD_SPOOL_BYTES;
+  return active < FILE_UPLOAD_SPOOL_MAX_ACTIVE && usedBytes + externalBytes + bytes <= FILE_UPLOAD_SPOOL_BYTES;
 }
 function grant(bytes: number) {
   usedBytes += bytes;
@@ -160,8 +175,8 @@ export async function spoolFileUpload(
   };
   try {
     if (signal?.aborted) throw abortError();
-    await mkdir(fileUploadSpoolDir, { recursive: true, mode: 0o700 });
-    path = join(fileUploadSpoolDir, `${randomUUID()}.upload`);
+    await mkdir(ownerDir(), { recursive: true, mode: 0o700 });
+    path = join(ownerDir(), `${randomUUID()}.upload`);
     file = await open(path, 'wx', 0o600);
     const reader = body?.getReader();
     let size = 0;
@@ -225,9 +240,9 @@ export async function spoolFileUpload(
   }
 }
 
-export function fileUploadSpoolStats() { return { usedBytes, active, waiters: waiters.length }; }
+export function fileUploadSpoolStats() { return { usedBytes, externalBytes, totalReservedBytes: usedBytes + externalBytes, active, waiters: waiters.length }; }
 export function _resetFileUploadSpoolForTests() {
   for (const waiter of waiters.splice(0)) { clearTimeout(waiter.timer); waiter.signal?.removeEventListener('abort', waiter.onAbort!); waiter.reject(new FileUploadSpoolExhausted()); }
-  usedBytes = 0; active = 0; accountedDir = undefined; accounting = undefined;
+  usedBytes = 0; externalBytes = 0; active = 0; accounting = undefined;
 }
-export function _setFileUploadSpoolDirForTests(path: string) { fileUploadSpoolDir = path; accountedDir = undefined; accounting = undefined; }
+export function _setFileUploadSpoolDirForTests(path: string) { fileUploadSpoolDir = path; externalBytes = 0; accounting = undefined; }

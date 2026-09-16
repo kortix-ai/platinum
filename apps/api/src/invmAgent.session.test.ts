@@ -56,3 +56,17 @@ test('a stalled guest acknowledgement and a post-connect abort both close the se
   await Bun.sleep(10);
   expect(closed).toBe(true);
 });
+
+test('a CONNECT reply may share a binary guest frame without applying the line cap to that tail', async () => {
+  await listen('sbx_coalesced_tail', (socket) => {
+    socket.once('data', () => {
+      const reply = Buffer.from(JSON.stringify({ ok: true }));
+      const frame = Buffer.alloc(4 + reply.length);
+      frame.writeUInt32BE(reply.length, 0); reply.copy(frame, 4);
+      socket.write(Buffer.concat([Buffer.from('OK 18047\n'), frame]));
+    });
+  });
+  const session = await _openSessionForTests('sbx_coalesced_tail', 100);
+  await expect(session.readJSON()).resolves.toEqual({ ok: true });
+  session.close();
+});

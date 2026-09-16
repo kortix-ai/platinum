@@ -1197,6 +1197,7 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
   const abortError = () => Object.assign(new Error('vsock session aborted'), { name: 'AbortError' });
   if (signal?.aborted) throw abortError();
   let sock: Socket | undefined;
+  let handshakeTail: Buffer | undefined;
   let onAbort = () => {};
   try {
     // Keep this listener for the CONNECT handshake and the whole session. A
@@ -1217,7 +1218,13 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
           reject(error);
         } else resolve(s);
       };
-      onAbort = () => { const error = abortError(); try { s.destroy(error); } catch {} finish(error); };
+      onAbort = () => {
+        const error = abortError();
+        // finish removes the connect listener, but destroy(error) emits later.
+        s.once('error', () => {});
+        try { s.destroy(error); } catch {}
+        finish(error);
+      };
       const timer = setTimeout(() => { const error = new Error(`connect timeout ${timeoutMs}ms to ${sockPath}`); try { s.destroy(error); } catch {} finish(error); }, timeoutMs);
       const onError = (error: Error) => finish(error);
       const onConnect = () => finish();
@@ -1251,19 +1258,28 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
         } else resolve();
       };
       const onData = (data: Buffer) => {
-        if (buf.length + data.length > maxConnectLineBytes) {
+        const newlineInData = data.indexOf(0x0a);
+        if (newlineInData < 0) {
+          if (buf.length + data.length > maxConnectLineBytes) {
+            finish(new Error(`vsock CONNECT reply exceeds ${maxConnectLineBytes} bytes`)); return;
+          }
+          const next = Buffer.allocUnsafe(buf.length + data.length);
+          buf.copy(next); data.copy(next, buf.length); buf = next;
+          return;
+        }
+        // Only the text line is capped. A valid bridge can coalesce an OK
+        // line with an arbitrarily sized binary guest frame in one callback.
+        if (buf.length + newlineInData > maxConnectLineBytes) {
           finish(new Error(`vsock CONNECT reply exceeds ${maxConnectLineBytes} bytes`)); return;
         }
-        const next = Buffer.allocUnsafe(buf.length + data.length);
-        buf.copy(next); data.copy(next, buf.length); buf = next;
-        const newline = buf.indexOf(0x0a);
-        if (newline < 0) return;
-        const line = buf.subarray(0, newline).toString('utf8');
-        const rest = buf.subarray(newline + 1);
+        const lineBytes = Buffer.allocUnsafe(buf.length + newlineInData);
+        buf.copy(lineBytes); data.copy(lineBytes, buf.length, 0, newlineInData);
+        const line = lineBytes.toString('utf8');
+        const rest = data.subarray(newlineInData + 1);
         if (!line.startsWith('OK ')) { finish(new Error(`vsock CONNECT failed: ${line}`)); return; }
         // Keep bytes after the handshake binary-exact; they can already be a
         // framed guest acknowledgement and must never pass through UTF-8.
-        if (rest.length) sock!.unshift(rest);
+        if (rest.length) handshakeTail = Buffer.from(rest);
         finish();
       };
       const onError = (error: Error) => finish(error);
@@ -1314,14 +1330,19 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     }
   };
 
-  activeSock.on("data", (data: Buffer) => {
+  const onIncoming = (data: Buffer) => {
     chunks.push(data); total += data.length;
     // The peer can hand us one read larger than our desired slice.  Pause
     // promptly; Node's own bounded socket high-water buffer applies after it.
     if (total > VSOCK_SESSION_BUFFER_BYTES && !waiter) activeSock.pause();
     tryFulfill();
     pauseIfIdle();
-  });
+  };
+  activeSock.on("data", onIncoming);
+  if (handshakeTail?.length) {
+    const tail = handshakeTail; handshakeTail = undefined;
+    onIncoming(tail);
+  }
   activeSock.on("error", (e) => { endErr = e; tryFulfill(); });
   activeSock.on("end",   () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });
   activeSock.on("close", () => { signal?.removeEventListener('abort', onAbort); endErr = endErr || new Error("connection closed"); tryFulfill(); });
