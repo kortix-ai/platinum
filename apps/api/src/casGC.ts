@@ -396,53 +396,50 @@ async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promi
   return { etag: normalizeEtag(body.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1]) };
 }
 
+const MAX_MANIFEST_ERROR_BYTES = 64 * 1024;
+
+async function boundedResponseText(response: Response): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        return new TextDecoder().decode(Buffer.concat(chunks));
+      }
+      total += value.byteLength;
+      if (total > MAX_MANIFEST_ERROR_BYTES) {
+        throw new Error(`manifest error body exceeds ${MAX_MANIFEST_ERROR_BYTES} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (!complete) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 /**
- * Read one manifest body WITHOUT letting Bun's S3 client materialize it.
- *
- * `S3File.text()` retains its response body for the lifetime of the PROCESS.
- * Not a JS-heap retention — the collector cannot see it and cannot free it.
- *
- * Isolated against a local S3 endpoint serving a 1.05 MB manifest, on Bun
- * 1.3.14 (the version prod runs), 5,390 sequential reads — the fleet's current
- * live-manifest count:
- *
- *   .text()               rss   23.8 MB -> 4942.0 MB   (+1.05 MB per read)
- *   this function         rss   23.8 MB ->  143.1 MB   (flat from ~1,500 on)
- *
- * heapUsed stayed under 53 MB in BOTH — which is exactly why this was invisible
- * for four days and read as "not a leak". It is the same signature prod showed
- * at 04:36 on 2026-08-10, heapUsed falling 0.40 GB while rss rose 0.64 GB.
- *
- * Ruled out as the mechanism, same harness, same body:
- *   - plain fetch() of the identical body: FLAT at 96.6 MB over 2,000 reads.
- *     So it is not HTTP, not the socket pool, and not the JS strings.
- *   - Bun.gc(true) every 250 reads:        still +1.05 MB per read.
- *   - a fresh S3Client every 250 reads:    still +1.05 MB per read.
- *     So it is neither collectable nor held by the client object — dropping the
- *     client does not drop it. That is why this streams instead of batching.
- *   - .arrayBuffer() (+1.12 MB) and .json() (+1.19 MB) retain the same way;
- *     .stat() (no body) does not. It is the body materialization, not the call.
- *
- * The stream path is byte-identical and fail-closed identically — verified on
- * 1.3.14 against the same endpoint: NoSuchKey and AccessDenied both throw the
- * same S3Error here as they do from .text(), and a good object returns the same
- * 1072012 characters. That matters more than the memory: an unreadable manifest
- * MUST keep aborting the sweep, because a short live set deletes live chunks.
- *
- * getReader() rather than `for await`: the reader protocol is stable across Bun
- * versions, and this runs on whatever the CP happens to be deployed with.
+ * Read one complete manifest without retaining the native S3 response body.
+ * The sweep needs the complete JSON string to construct its live set, so this
+ * keeps only this manifest's decoded bytes until its caller has parsed it.
  */
 export async function readManifestText(client: any, key: string): Promise<string> {
-  const reader = client.file(key).stream().getReader();
-  const dec = new TextDecoder();
-  let out = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    // stream:true so a multi-byte character split across two chunks survives.
-    out += dec.decode(value as Uint8Array, { stream: true });
+  // Bun 1.4.2's S3File.stream() grows native response storage across many
+  // reads. A short-lived signed GET preserves S3 authorization/object semantics
+  // while fetch's completed arrayBuffer releases that native response state.
+  const url = client.file(key).presign({ method: 'GET', expiresIn: 60 });
+  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) {
+    const detail = await boundedResponseText(response).catch((error) => error instanceof Error ? error.message : '');
+    throw new Error(detail || `manifest GET ${response.status}`);
   }
-  return out + dec.decode();
+  if (!response.body) throw new Error('manifest GET returned no response body');
+  return new TextDecoder().decode(await response.arrayBuffer());
 }
 
 // THE live-manifest set, shared by both sweeps. This used to exist twice —

@@ -46,6 +46,7 @@ beforeAll(() => {
       // a live set short one manifest deletes chunks that are in use.
       if (p.includes('missing')) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
       if (p.includes('denied')) return new Response('<Error><Code>AccessDenied</Code></Error>', { status: 403 });
+      if (p.includes('large-error')) return new Response('x'.repeat(65 * 1024), { status: 502 });
       return new Response(BUF, { headers: { etag: '"x"' } });
     },
   });
@@ -74,6 +75,7 @@ describe('readManifestText', () => {
     // an abort today, but it would be an accident rather than the contract.
     expect(readManifestText(client, 'm/missing.json')).rejects.toThrow(/NoSuchKey/);
     expect(readManifestText(client, 'm/denied.json')).rejects.toThrow(/AccessDenied/);
+    await expect(readManifestText(client, 'm/large-error.json')).rejects.toThrow(/error body exceeds/);
   });
 
   test('reassembles a character split across two stream chunks', async () => {
@@ -108,13 +110,10 @@ describe('readManifestText', () => {
     for (let i = 0; i < N; i++) await readManifestText(client, `m/x${i}.json`);
     const grew = process.memoryUsage().rss - before;
 
-    // Measured on Bun 1.3.14 (prod's version) over these same 400 reads:
-    //   .text()             +420 MB — the body, every time, kept for ever
-    //   readManifestText      +2 MB
-    // 64 MB sits an order of magnitude clear of both, so this is a statement
-    // about retention and not about allocator jitter.
+    // 64 MiB is far above allocator jitter but below the original native-body
+    // retention on Bun 1.4.2. This reads 400 distinct 1 MiB manifests over
+    // loopback, so passing cannot be explained by a cache hit.
     expect(grew).toBeLessThan(64 * 1024 * 1024);
-    // And prove the bound is not passing because nothing was read.
     expect(BUF.byteLength * N).toBeGreaterThan(400 * 1024 * 1024);
   }, 120_000);
 });
