@@ -138,7 +138,7 @@ test('GET streams the body and releases the transfer once, after the client has 
   expectIdle();
 });
 
-test('GET takes the download out of the server idle timeout until the body settles, then restores a drain timeout', async () => {
+test('GET puts the download under the bounded drain timeout while the body is open, then re-arms it when the body settles', async () => {
   const calls: Array<[Request, number]> = [];
   const server = { timeout: (req: Request, seconds: number) => { calls.push([req, seconds]); } };
   const source = slowSource();
@@ -146,11 +146,11 @@ test('GET takes the download out of the server idle timeout until the body settl
   const req = new Request('http://cp.test/sbx_s/files?path=/tmp/x');
   const res = await app.request(req, undefined, server);
   expect(res.status).toBe(200);
-  expect(calls.map(([, s]) => s)).toEqual([0]);
+  expect(calls.map(([, s]) => s)).toEqual([255]);
   expect(calls[0][0]).toBe(req);
   expect(await res.text()).toBe('abcdefghi');
   await settleTurn();
-  expect(calls.map(([, s]) => s)).toEqual([0, 255]);
+  expect(calls.map(([, s]) => s)).toEqual([255, 255]);
   expect(transferReleases).toBe(1);
 
   // A read that fails before a body exists never touches the timeout.

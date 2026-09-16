@@ -74,6 +74,49 @@ async function stalled(name: string) {
   return { openAt10s, endedByDeadline: ended };
 }
 
-const [plain, exempt, stall] = await Promise.all([curl('plain', false), curl('exempt', true), stalled('stalled')]);
-console.log(JSON.stringify({ bun: Bun.version, total: SLOW_BYTES, plain, exempt, stall, settled }));
+// A client that stops reading a body far larger than the socket buffers: Bun
+// stops pulling, so the body never settles on its own and only the bounded
+// timeout the exemption sets can cut it. On its own server so pendingRequests
+// counts this request alone. Settle must fire and the request must be released
+// within LARGE_BOUND_S plus Bun's idle tick, while the client is still connected.
+const LARGE_BOUND_S = 8;
+const LARGE_BYTES = 64 * 1024 * 1024;
+let largeSettledAt = -1;
+let largeStart = 0;
+const largeServer = Bun.serve({
+  hostname: '127.0.0.1',
+  port: 0,
+  idleTimeout: IDLE_S,
+  fetch(original, srv) {
+    const req = new Request(original, { headers: new Headers(original.headers) });
+    bindServerRequest(req, original);
+    const restore = suspendServerIdleTimeout(srv, req, LARGE_BOUND_S);
+    return new Response(body(LARGE_BYTES, (kind) => {
+      settled.stalledLarge = kind;
+      largeSettledAt = (Date.now() - largeStart) / 1000;
+      restore();
+    }));
+  },
+});
+async function stalledLarge() {
+  largeStart = Date.now();
+  const sock = net.createConnection({ host: '127.0.0.1', port: largeServer.port! });
+  sock.on('error', () => {});
+  sock.write(`GET /stalledLarge HTTP/1.1\r\nHost: x\r\n\r\n`);
+  sock.pause();
+  let pendingAt2s = -1;
+  let releasedAt = -1;
+  for (let i = 0; i < 20 * 4; i++) {
+    await Bun.sleep(250);
+    const t = (Date.now() - largeStart) / 1000;
+    if (pendingAt2s < 0 && t >= 2) pendingAt2s = largeServer.pendingRequests;
+    if (t >= 2 && largeServer.pendingRequests === 0) { releasedAt = t; break; }
+  }
+  sock.destroy();
+  return { pendingAt2s, releasedAt, settledAt: largeSettledAt, bound: LARGE_BOUND_S, heldWhole: settled.stalledLarge === 'all produced' };
+}
+
+const [plain, exempt, stall, large] = await Promise.all([curl('plain', false), curl('exempt', true), stalled('stalled'), stalledLarge()]);
+console.log(JSON.stringify({ bun: Bun.version, total: SLOW_BYTES, plain, exempt, stall, large, settled }));
 server.stop(true);
+largeServer.stop(true);
