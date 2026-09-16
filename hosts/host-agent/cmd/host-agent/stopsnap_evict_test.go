@@ -91,6 +91,26 @@ func TestAStopInFlightIsNeverEvictedUnderneath(t *testing.T) {
 	}
 }
 
+func TestARestoreLifecycleCriticalSectionIsNeverEvictedUnderneath(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	defer func() { dataRoot = prev }()
+	prevFn := evictableStopSnaps
+	defer func() { evictableStopSnaps = prevFn }()
+	id := "sbx_ev_restore_locked"
+	snap := stagedStopped(t, id, true)
+	lifecycle := getSnapStagingLock(id)
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
+	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return []string{id}, nil }
+	if n, _ := evictPushedStopSnaps(time.Hour, "test"); n != 0 {
+		t.Fatalf("evicted %d while restore/start owned the lifecycle lock", n)
+	}
+	if _, err := os.Stat(snap); err != nil {
+		t.Fatal("the restore-owned snapshot was removed")
+	}
+}
+
 func TestNoControlPlaneAnswerEvictsNothing(t *testing.T) {
 	prev := dataRoot
 	dataRoot = t.TempDir()
