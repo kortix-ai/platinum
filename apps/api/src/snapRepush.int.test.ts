@@ -76,6 +76,14 @@ describe('selectStaleStopSnaps', () => {
     expect(ids(await selectStaleStopSnaps())).toEqual([]);
   });
 
+  dbTest('refs published under the current capture token are fresh by epoch — not asked', async () => {
+    await seed(PREFIX + 'epoch', NEW, { stoppedMinAgo: 60, uploadedMinAgo: 120 });
+    await pg!`UPDATE sandboxes SET snap_refs_capture_token = ${STOP_CMD} WHERE id = ${PREFIX + 'epoch'}`;
+    await seed(PREFIX + 'ran', NEW, { stoppedMinAgo: 60, uploadedMinAgo: 120 });
+    await pg!`UPDATE sandboxes SET snap_refs_capture_token = ${'ran:' + STOP_CMD} WHERE id = ${PREFIX + 'ran'}`;
+    expect(ids(await selectStaleStopSnaps())).toEqual([PREFIX + 'ran']);
+  });
+
   dbTest('an agent that does not advertise snapRepushV is never sent the op', async () => {
     await seed(PREFIX + 'oldhost', OLD, { uploadedMinAgo: null });
     expect(ids(await selectStaleStopSnaps())).toEqual([]);

@@ -1300,7 +1300,8 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	return nil
 }
 
-// Test seam; production callers use the *WithLifecycleFence forms.
+// Test seam; production callers use the *WithLifecycleFence forms (pauseAndSave,
+// and startSnapPushForCapture for retries and control-plane re-pushes).
 //
 // startSnapUploadInBackground takes this sandbox's /start fence, hands the clone
 // and the upload to a goroutine, and reports whether it took ownership of the
