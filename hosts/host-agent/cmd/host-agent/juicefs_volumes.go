@@ -7078,6 +7078,88 @@ const (
 	juicefsGuestPauseReadyBudget     = 5 * time.Second
 )
 
+// SILENCE IS NOT PROOF, SO ASK A QUESTION THE GUEST CAN STILL ANSWER.
+//
+// When the replay unmount spends its whole budget without a verdict, two very
+// different things look identical: a guest whose virtio-fs binding is dead (its
+// umount is blocked in the kernel for ever, and no later start can fix it), and
+// a perfectly healthy guest that was too slow to answer -- demand-faulting its
+// restored RAM under load returns the in-VM agent's exec-timeout `-1`, which is
+// the same sentinel. Treating the second as the first destroys a tenant's
+// memory image on a blip.
+//
+// This script is the discriminator, and it is BOTH halves of the proof at once:
+//
+//   - If it answers at all, the guest can still exec, so silence was never the
+//     explanation. If it does not answer, we learn nothing new and the verdict
+//     stays indeterminate -- which keeps the image.
+//   - What it answers says whether the binding is genuinely dead: the path is
+//     mounted virtiofs on a tag whose sysfs instance is gone, or whose PCI
+//     device does not read back the driver-bound status.
+//
+// It NEVER touches the mount path. Every read is /proc/mounts and /sys, because
+// a lookup on a degraded virtio-fs mount is the hazard itself -- it blocks
+// forever, which is exactly the state being diagnosed. `status` is a live read
+// of the device_status register: a driver-bound healthy device reads 0x0000000f.
+const (
+	guestPoisonExitInventoryUnavailable = 90 // /proc or /sys unreadable: nothing can be established
+	guestPoisonExitNotMounted           = 91 // nothing virtiofs at the path; not this failure
+	guestPoisonExitLive                 = 92 // the tag's instance is present and its device reads healthy
+	guestPoisonExitPoisoned             = 93 // mounted on an instance that is gone or not driver-bound
+)
+
+func juicefsGuestTransportPoisonScript(mountPath string) string {
+	quoted := shellQuote(mountPath)
+	return strings.Join([]string{
+		"[ -r /proc/mounts ] || exit " + strconv.Itoa(guestPoisonExitInventoryUnavailable) + "; ",
+		// The tag is the mount SOURCE, read out of the table rather than passed
+		// in, so this cannot be pointed at a tag the guest does not actually use.
+		"tag=$(awk -v p=" + quoted + " '$2 == p && $3 == \"virtiofs\" { print $1; exit }' /proc/mounts) || exit " +
+			strconv.Itoa(guestPoisonExitInventoryUnavailable) + "; ",
+		"[ -n \"$tag\" ] || exit " + strconv.Itoa(guestPoisonExitNotMounted) + "; ",
+		"[ -d /sys/fs/virtiofs ] || exit " + strconv.Itoa(guestPoisonExitInventoryUnavailable) + "; ",
+		// Find the instance advertising that tag. No instance at all means the
+		// device the mount is bound to is gone: poisoned.
+		//
+		// AN ENTRY WE CANNOT READ IS NOT AN ENTRY THAT DOES NOT MATCH. Skipping
+		// it would let "nothing matched" stand on an inventory that was never
+		// fully read, and the verdict that follows discards the tenant's memory
+		// image. A tag that exists and cannot be read makes the whole inventory
+		// unavailable, which keeps the image. Only a vanished entry is skipped,
+		// because a device removed mid-scan is genuinely not there.
+		"found=''; ",
+		"for d in /sys/fs/virtiofs/*; do ",
+		"  [ -e \"$d\" ] || continue; ",
+		"  [ -e \"$d/tag\" ] || continue; ",
+		"  t=$(cat \"$d/tag\" 2>/dev/null) || exit " + strconv.Itoa(guestPoisonExitInventoryUnavailable) + "; ",
+		"  if [ \"$t\" = \"$tag\" ]; then found=$d; break; fi; ",
+		"done; ",
+		"[ -n \"$found\" ] || exit " + strconv.Itoa(guestPoisonExitPoisoned) + "; ",
+		// A live read of the device status register, not a cached attribute.
+		"st=$(cat \"$found/device/status\" 2>/dev/null) || exit " + strconv.Itoa(guestPoisonExitInventoryUnavailable) + "; ",
+		"case \"$st\" in 0x0000000f|0xf|15) exit " + strconv.Itoa(guestPoisonExitLive) + ";; esac; ",
+		"exit " + strconv.Itoa(guestPoisonExitPoisoned) + "; ",
+	}, "")
+}
+
+// juicefsGuestTransportPoisoned runs the discriminator above. It reports true
+// ONLY on the proven-dead verdict; every other answer, and every failure to
+// answer, leaves the caller's indeterminate verdict exactly as it was.
+func juicefsGuestTransportPoisoned(
+	execFn func(string, []string, time.Duration) (any, error),
+	sandboxID, mountPath string,
+) bool {
+	r, err := execFn(sandboxID, []string{"sh", "-c", juicefsGuestTransportPoisonScript(mountPath)}, 15*time.Second)
+	rm, ok := r.(map[string]any)
+	if err != nil || !ok {
+		return false
+	}
+	// The in-VM agent reports its own exec timeout as -1. A guest that cannot
+	// answer THIS either is a guest that cannot exec, which is the transient
+	// case, not the wedged one.
+	return exitCodeOf(rm) == guestPoisonExitPoisoned
+}
+
 func juicefsUnmountGuestForReplay(sandboxID, mountPath string, backendDead bool) (bool, error) {
 	return juicefsUnmountGuestForReplayWith(guestExec, waitForGuestReady, time.Sleep, sandboxID, mountPath, backendDead)
 }
@@ -7134,6 +7216,13 @@ func juicefsUnmountGuestRetryingUnknownStatus(
 			return present, err
 		}
 		if attempt >= attempts {
+			// The budget is spent. Before handing back "no verdict", ask the one
+			// question that separates a dead binding from a slow guest -- and
+			// only on the replay side, where the backend is already known dead
+			// and a poisoned verdict has somewhere to go.
+			if backendDead && juicefsGuestTransportPoisoned(execFn, sandboxID, mountPath) {
+				return false, fmt.Errorf("guest mount %s is bound to a virtio-fs device that is gone: %w", mountPath, errJuiceFSTransportPoisoned)
+			}
 			return false, err
 		}
 		log.Printf("[juicefs] guest %s gave no mount verdict for %s on attempt %d/%d; re-probing readiness and asking again",
