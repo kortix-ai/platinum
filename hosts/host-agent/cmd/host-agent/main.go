@@ -1419,7 +1419,7 @@ func register() (string, error) {
 		// falls. Unlike secretsV this is a build constant, not a runtime probe:
 		// the fallback is a code path with nothing to arm, so it is already
 		// true at register.
-		"casTrashV":   cas.TrashWireVersion,
+		"casTrashV": cas.TrashWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
