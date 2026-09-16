@@ -1,5 +1,4 @@
 import net, { type Socket, type Server } from 'node:net';
-import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { registerTransportFrontOwner, unregisterTransportFrontOwner } from './transportFrontContext';
@@ -87,6 +86,11 @@ function kernelTuple(socket: Socket): KernelTuple {
   const remote = endpointKeys(socket.remoteAddress, socket.remotePort);
   return { keys: local.flatMap((l) => remote.map((r) => `${l}>${r}`)) };
 }
+function reverseKernelTuple(socket: Socket): KernelTuple {
+  const local = endpointKeys(socket.localAddress, socket.localPort);
+  const remote = endpointKeys(socket.remoteAddress, socket.remotePort);
+  return { keys: remote.flatMap((r) => local.map((l) => `${r}>${l}`)) };
+}
 function linuxSocketQueues(): Map<string, number> | null {
   if (process.platform !== 'linux') return null;
   const queues = new Map<string, number>();
@@ -120,6 +124,15 @@ export function linuxSocketSendQueue(socket: Socket): number | null {
 function response(socket: Socket, status: number, text: string): void {
   if (socket.destroyed) return;
   socket.end(`HTTP/1.1 ${status} ${status === 503 ? 'Service Unavailable' : 'Bad Request'}\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(text)}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text}`);
+}
+function waitForWritable(socket: Socket): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => { socket.off('drain', onDrain); socket.off('close', onClose); socket.off('error', onError); };
+    const onDrain = () => { cleanup(); resolve(); };
+    const onClose = () => { cleanup(); reject(new Error('inner socket closed before drain')); };
+    const onError = (error: Error) => { cleanup(); reject(error); };
+    socket.once('drain', onDrain); socket.once('close', onClose); socket.once('error', onError);
+  });
 }
 
 function parseHead(header: Buffer, peerIP: string, ownerId: string): RequestHead | null {
@@ -207,6 +220,11 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
     sockets.add(outer);
     connections++;
     const ownerId = randomBytes(24).toString('base64url');
+    // Capture endpoint identity while Node still owns the wrappers. After close
+    // it may erase addresses even though Linux retains the TCP send tail.
+    const outerTuple = kernelTuple(outer);
+    let innerTuple: KernelTuple | undefined;
+    let innerResponseTuple: KernelTuple | undefined;
     let inner: Socket | null = null;
     let header = Buffer.alloc(0);
     let parsed = false;
@@ -251,7 +269,7 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
         return;
       }
       if (process.platform !== 'linux') { releaseTransfer(); return; }
-      const tuples = [kernelTuple(outer), ...(inner ? [kernelTuple(inner)] : [])];
+      const tuples = [outerTuple, ...(innerTuple ? [innerTuple] : []), ...(innerResponseTuple ? [innerResponseTuple] : [])];
       if (tuples.some((tuple) => !tuple.keys.length)) { kernelProbeFailures++; return; }
       if (waiterKey) return;
       waiterKey = Symbol('kernel-transfer');
@@ -274,6 +292,10 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
         if (outerClosed && (innerClosed || !inner)) { unregisterTransportFrontOwner(ownerId); }
         return;
       }
+      // A momentary empty send queue is not completion: Bun/Node may produce
+      // later bytes. Only begin final kernel ownership polling after the direct
+      // stream settled and both socket wrappers closed their application legs.
+      if (!appRelease || !outerClosed || !innerClosed) return;
       waitForKernelDrain();
     };
     const close = () => {
@@ -377,22 +399,31 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
         if (!outer.destroyed) response(outer, 502, 'control plane backend unavailable');
       });
       inner.once('connect', () => {
+        innerTuple = kernelTuple(inner!);
+        // The socket we own is front -> Bun. Bun's response queue is the
+        // reverse entry in /proc/net/tcp and must be included before release.
+        innerResponseTuple = reverseKernelTuple(inner!);
         void (async () => {
+          let initialHead: Uint8Array | undefined = head.rebuilt;
+          let initialRest: Uint8Array | undefined = rest;
           try {
             // The parser may have coalesced the first body bytes with headers.
             // Do not synchronously copy that tail into a second unbounded Node
             // write queue before resuming the client socket.
-            for (const bytes of [head.rebuilt, rest]) {
+            for (const bytes of [initialHead, initialRest]) {
+              if (!bytes) continue;
               for (let offset = 0; offset < bytes.byteLength;) {
                 const endAt = Math.min(bytes.byteLength, offset + 64 * 1024);
-                if (!inner!.write(bytes.subarray(offset, endAt))) await once(inner!, 'drain');
+                if (!inner!.write(bytes.subarray(offset, endAt))) await waitForWritable(inner!);
                 offset = endAt;
               }
             }
+            initialHead = undefined; initialRest = undefined;
             outer.pipe(inner!);
             inner!.pipe(outer);
             outer.resume();
           } catch {
+            initialHead = undefined; initialRest = undefined;
             try { inner?.destroy(); } catch {}
             try { outer.resetAndDestroy(); } catch {}
           }
