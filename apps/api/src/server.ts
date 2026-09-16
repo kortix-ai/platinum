@@ -3,7 +3,8 @@
 import { capabilityLost } from './capabilityLoss';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
-import { bindServerRequest, responseStreamDiagnostics } from './responseStream';
+import { proxyAdmissionStats } from './proxyAdmission';
+import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -2248,6 +2249,7 @@ app.get('/metrics', async (c) => {
   const runtimeMemory = readHeap();
   const responseStreams = responseStreamDiagnostics();
   const bodyTransfers = bodyBudgetStats();
+  const proxyResponses = proxyAdmissionStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2975,6 +2977,16 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_body_transfers_busiest_org Active plus waiting transfers of the busiest organization (no org label, by design).`,
     `# TYPE platinum_cp_body_transfers_busiest_org gauge`,
     `platinum_cp_body_transfers_busiest_org ${bodyTransfers.perOrg[0] ? bodyTransfers.perOrg[0].active + bodyTransfers.perOrg[0].waiting : 0}`,
+    `# HELP platinum_cp_proxy_responses Proxied sandbox responses: admitted and not yet settled now, refused since boot.`,
+    `# TYPE platinum_cp_proxy_responses gauge`,
+    `platinum_cp_proxy_responses{state="active"} ${proxyResponses.active}`,
+    `platinum_cp_proxy_responses{state="refused"} ${proxyResponses.refused}`,
+    `# HELP platinum_cp_proxy_responses_refused_sandbox_cap_total Proxied responses refused because their sandbox was at its per-sandbox cap.`,
+    `# TYPE platinum_cp_proxy_responses_refused_sandbox_cap_total counter`,
+    `platinum_cp_proxy_responses_refused_sandbox_cap_total ${proxyResponses.refusedSandboxCap}`,
+    `# HELP platinum_cp_proxy_responses_busiest_sandbox Active proxied responses of the busiest sandbox (no sandbox label, by design).`,
+    `# TYPE platinum_cp_proxy_responses_busiest_sandbox gauge`,
+    `platinum_cp_proxy_responses_busiest_sandbox ${proxyResponses.busiestSandbox}`,
     `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
     `# TYPE platinum_cp_memory_peak_bytes gauge`,
     `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
@@ -3364,8 +3376,9 @@ const server = Bun.serve({
   // Second consumer, added later: this value is also the sandbox preview
   // proxy's effective upstream deadline. Bun aborts req.signal at
   // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort instead of running its own timer. Retuning this number for API
-  // reasons moves that bound too.
+  // that abort. Once a proxied body is open the timer is suspended and
+  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
+  // value for a silent upstream. Retuning this number moves that bound too.
   // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
@@ -3499,7 +3512,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal);
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 
@@ -3531,7 +3544,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal);
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 

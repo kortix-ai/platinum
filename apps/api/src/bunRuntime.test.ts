@@ -45,6 +45,17 @@ test('the escape hatch continues and warns loudly', () => {
   expect(warnings[0]).toContain('PT_ALLOW_UNSUPPORTED_BUN=1');
 });
 
+test("onUnsupported 'warn' continues below the floor without the escape hatch, and never warns above it", () => {
+  const warnings: string[] = [];
+  expect(assertSupportedBunRuntime('1.3.14', {}, (m) => warnings.push(m), { onUnsupported: 'warn' })).toBe(false);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toMatch(/WARNING Bun 1\.3\.14 is below the 1\.4\.2 floor/);
+  expect(assertSupportedBunRuntime('1.4.2', {}, (m) => warnings.push(m), { onUnsupported: 'warn' })).toBe(true);
+  expect(warnings).toHaveLength(1);
+  // The default stays a refusal.
+  expect(() => assertSupportedBunRuntime('1.3.14', {}, () => {}, {})).toThrow();
+});
+
 test('a supported runtime passes silently', () => {
   const warnings: string[] = [];
   expect(assertSupportedBunRuntime('1.4.2', {}, (m) => warnings.push(m))).toBe(true);

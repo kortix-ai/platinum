@@ -1,0 +1,157 @@
+/**
+ * Admission for raw guest HTTP transports on this host's edge.
+ *
+ * A slot is one forwarded request, from before the guest is dialled until its
+ * response settles (rawHttpForward.ts: at the headers for a refusal or a
+ * bodyless response, otherwise when the body closes, errors or is cancelled).
+ * Response bodies are pull-coupled, so a slot costs a bounded amount of memory;
+ * this bounds how many exist at once.
+ *
+ * Count-only and never waiting: over a cap the request gets an immediate 503
+ * with retry-after. A queue is state a flood fills.
+ *
+ * Per sandbox as well as per process. The edge listens on the guest bridge, so
+ * a guest can open requests here itself; the per-sandbox cap keeps one sandbox
+ * (whoever is driving its traffic) to its own share, and every other sandbox
+ * on the host keeps being served.
+ *
+ * WebSocket upgrades take wsProxy.ts, not this path, and are not counted: a
+ * few open terminals must never refuse preview HTTP.
+ *
+ * Defaults: 1024 per process, 256 per sandbox (PT_EDGE_TRANSPORT_MAX_ACTIVE,
+ * PT_EDGE_MAX_ACTIVE_PER_SANDBOX), clamped to [1, 65536] and per-sandbox ≤
+ * process. An open SSE stream holds its slot while open; 256 leaves room for
+ * a few hundred concurrent viewers of one sandbox.
+ */
+
+// Cost of the per-sandbox cap: a slot is held for as long as its response is
+// open, and nothing bounds how slowly a client reads. 256 slow readers (e.g.
+// `curl --limit-rate 1`) against one preview, or a guest opening requests on
+// the bridge with another sandbox's Host, make every other viewer of that
+// sandbox 503 until they go away. That is the trade for keeping every OTHER
+// sandbox on the host served; watch the refusal log line below, and cap per
+// source address in front of the edge if it fires.
+export const EDGE_TRANSPORT_DEFAULT_MAX_ACTIVE = 1024;
+export const EDGE_TRANSPORT_DEFAULT_MAX_PER_SANDBOX = 256;
+export const EDGE_TRANSPORT_CEILING = 65_536;
+export const EDGE_TRANSPORT_RETRY_AFTER_S = 1;
+
+export type EdgeTransportLimits = { maxActive: number; maxPerSandbox: number };
+
+function parseCap(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Math.floor(Number(raw));
+  if (!Number.isSafeInteger(value) || value < 1) return fallback;
+  return Math.min(value, EDGE_TRANSPORT_CEILING);
+}
+
+/** Resolve the caps from an environment. Pure, so the parsing is testable. */
+export function edgeTransportLimitsFromEnv(env: Record<string, string | undefined>): EdgeTransportLimits {
+  const maxActive = parseCap(env.PT_EDGE_TRANSPORT_MAX_ACTIVE, EDGE_TRANSPORT_DEFAULT_MAX_ACTIVE);
+  const maxPerSandbox = Math.min(maxActive, parseCap(env.PT_EDGE_MAX_ACTIVE_PER_SANDBOX, EDGE_TRANSPORT_DEFAULT_MAX_PER_SANDBOX));
+  return { maxActive, maxPerSandbox };
+}
+
+export class EdgeTransportExhausted extends Error {
+  readonly retryAfterS = EDGE_TRANSPORT_RETRY_AFTER_S;
+  constructor(readonly scope: 'process' | 'sandbox') {
+    super(scope === 'process' ? 'edge transport at the process cap' : 'edge transport at the per-sandbox cap');
+    this.name = 'EdgeTransportExhausted';
+  }
+}
+
+export type EdgeTransportDiagnostics = {
+  active: number;
+  sandboxes: number;
+  busiestSandbox: number;
+  refused: number;
+  refusedSandboxCap: number;
+  maxActive: number;
+  maxPerSandbox: number;
+};
+
+export type EdgeTransportAdmission = {
+  /** A release function (idempotent), or a thrown EdgeTransportExhausted. Never waits. */
+  acquire(sandboxKey: string): () => void;
+  diagnostics(): EdgeTransportDiagnostics;
+  resetForTests(): void;
+};
+
+export type EdgeTransportRefusal = { scope: 'process' | 'sandbox'; diagnostics: EdgeTransportDiagnostics };
+
+/**
+ * A refusal reporter that logs at most once per `intervalMs`, with the totals
+ * since boot, so a flood is visible in the journal without one line per 503.
+ */
+export function rateLimitedRefusalLog(
+  log: (line: string) => void = console.warn,
+  intervalMs = 10_000,
+  now: () => number = Date.now,
+): (refusal: EdgeTransportRefusal) => void {
+  let last = -Infinity;
+  let suppressed = 0;
+  return ({ scope, diagnostics: d }) => {
+    const t = now();
+    if (t - last < intervalMs) { suppressed++; return; }
+    last = t;
+    const also = suppressed ? ` (+${suppressed} since the last line)` : '';
+    suppressed = 0;
+    log(`[edge] transport refused at the ${scope} cap${also}: refused=${d.refused} refused_sandbox_cap=${d.refusedSandboxCap} ` +
+      `active=${d.active}/${d.maxActive} busiest_sandbox=${d.busiestSandbox}/${d.maxPerSandbox}`);
+  };
+}
+
+export function createEdgeTransportAdmission(
+  limits: EdgeTransportLimits,
+  onRefused?: (refusal: EdgeTransportRefusal) => void,
+): EdgeTransportAdmission {
+  const { maxActive, maxPerSandbox } = limits;
+  let active = 0;
+  let refused = 0;
+  let refusedSandboxCap = 0;
+  // Only keys holding a slot are present: bounded by `active`.
+  const perSandbox = new Map<string, number>();
+
+  const refuse = (scope: 'process' | 'sandbox') => {
+    refused++;
+    if (scope === 'sandbox') refusedSandboxCap++;
+    onRefused?.({ scope, diagnostics: diagnostics() });
+    return new EdgeTransportExhausted(scope);
+  };
+  const diagnostics = (): EdgeTransportDiagnostics => {
+    let busiestSandbox = 0;
+    for (const n of perSandbox.values()) if (n > busiestSandbox) busiestSandbox = n;
+    return { active, sandboxes: perSandbox.size, busiestSandbox, refused, refusedSandboxCap, maxActive, maxPerSandbox };
+  };
+
+  const acquire = (sandboxKey: string): (() => void) => {
+    const held = perSandbox.get(sandboxKey) ?? 0;
+    if (held >= maxPerSandbox) throw refuse('sandbox');
+    if (active >= maxActive) throw refuse('process');
+    active++;
+    perSandbox.set(sandboxKey, held + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      active--;
+      const left = (perSandbox.get(sandboxKey) ?? 1) - 1;
+      if (left <= 0) perSandbox.delete(sandboxKey);
+      else perSandbox.set(sandboxKey, left);
+    };
+  };
+
+  return {
+    acquire,
+    diagnostics,
+    resetForTests: () => { active = 0; refused = 0; refusedSandboxCap = 0; perSandbox.clear(); },
+  };
+}
+
+// The edge has no metrics endpoint: refusals are counted in diagnostics() and
+// logged (rate-limited) to the journal.
+const processAdmission = createEdgeTransportAdmission(edgeTransportLimitsFromEnv(process.env), rateLimitedRefusalLog());
+
+export const acquireEdgeTransport = (sandboxKey: string) => processAdmission.acquire(sandboxKey);
+export const edgeTransportDiagnostics = processAdmission.diagnostics;
+export const _resetEdgeTransportForTests = processAdmission.resetForTests;
