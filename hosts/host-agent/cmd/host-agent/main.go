@@ -2875,16 +2875,28 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "sandbox.delete invalid target identity"
 			break
 		}
-		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
-		defer unlockSnapshotLifecycle()
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
 		// Leaving the tombstoned directory for a retry/reaper is recoverable;
 		// tearing it out from under active work is not.
+		//
+		// Checked BEFORE the snapshot lifecycle lock as well as after it. A
+		// sandbox.start holds that lock across a fetch of up to 30 minutes; a
+		// delete that queued behind it would sit there instead of returning the
+		// deferral the control plane retries. The second check, under the lock,
+		// closes the window in between: a start that took the lock first and has
+		// since released it (post-resume steps) is still a command in flight, and
+		// a start that arrives after the second check waits on the lock and then
+		// finds the jail gone.
 		if sandboxBusyElsewhere(p.SandboxID) {
-			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
-				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
+			errMsg = sandboxDeleteDeferral(p.SandboxID)
+			break
+		}
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
+		if sandboxBusyElsewhere(p.SandboxID) {
+			errMsg = sandboxDeleteDeferral(p.SandboxID)
 			break
 		}
 		// Revoke this sandbox's storage credential before anything else, and
@@ -3071,6 +3083,15 @@ func handle(ctx context.Context, c hostCommand) {
 		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
 		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
+		// Converge an interrupted stop snapshot publication and drop orphaned
+		// restore candidates before the jail is tarred: the archive must never
+		// carry a half-published pair, nor a multi-GB candidate nothing will
+		// read. Quarantine directories stay in (see prepareJailForCopy).
+		archiveExcludes, prepErr := prepareJailForCopy(p.SandboxID, src)
+		if prepErr != nil {
+			errMsg = fmt.Sprintf("archive: %v", prepErr)
+			break
+		}
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
 		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
@@ -3133,7 +3154,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
-		out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
+		out, err := exec.Command("nice", archiveTarArgs(archPath, filepath.Join(dataRoot, "vms"), p.SandboxID, archiveExcludes)...).CombinedOutput()
 		if err != nil {
 			errMsg = fmt.Sprintf("archive tar: %v: %s", err, string(out))
 			break
@@ -3872,6 +3893,13 @@ func handle(ctx context.Context, c hostCommand) {
 		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
 		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
+		// Same preparation as sandbox.archive: the target must receive a
+		// converged pair, not a journal mid-rename or orphaned candidates.
+		transferExcludes, prepErr := prepareJailForCopy(p.SandboxID, src)
+		if prepErr != nil {
+			errMsg = fmt.Sprintf("transfer: %v", prepErr)
+			break
+		}
 		var out []byte
 		var err error
 		if p.TargetHost == "" || p.TargetHost == publicIP {
@@ -3903,7 +3931,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// /vms/. With src bare, rsync recreates /vms/SBX/ remotely (matching
 			// the same-box cp -a path).
 			dst := fmt.Sprintf("%s:%s/", p.TargetHost, p.TargetPath)
-			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes", src, dst).CombinedOutput()
+			out, err = exec.Command("rsync", transferRsyncArgs(src, dst, p.SandboxID, transferExcludes)...).CombinedOutput()
 		}
 		if err != nil {
 			errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out))
@@ -3926,6 +3954,15 @@ func handle(ctx context.Context, c hostCommand) {
 		// must NOT wipe a dir the sandbox round-tripped back to (A→B→A) and
 		// re-materialized. If the rootfs was (re)written AFTER the migration
 		// scheduled this cleanup, the dir is the fresh copy — skip the delete.
+		// A command in flight on this sandbox here (for instance a sandbox.start
+		// in its post-resume steps, which run after the lifecycle lock is
+		// released) means the dir is not a migration leftover right now. Skip;
+		// the heartbeat disk reaper still collects a dir that really is one.
+		if sandboxBusyElsewhere(p.SandboxID) {
+			log.Printf("[host-agent] delete_dir %s SKIPPED: sandbox-busy", p.SandboxID)
+			result = map[string]any{"ok": true, "skipped": "sandbox-busy"}
+			break
+		}
 		if allowed, reason := migratedSandboxDirCleanupAllowed(p.SandboxID, dir, p.NotAfterMs, p.ExpectedCaptureToken); !allowed {
 			log.Printf("[host-agent] delete_dir %s SKIPPED: %s", p.SandboxID, reason)
 			result = map[string]any{"ok": true, "skipped": reason}
@@ -4134,14 +4171,27 @@ func handle(ctx context.Context, c hostCommand) {
 		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
 			return loadAndResumeLocked(p.SandboxID, p.Egress)
 		})
+		// Safety net only: both success branches release the lock themselves as
+		// soon as the guest is restored, and releaseLifecycle is idempotent.
 		defer startLifecycle.releaseLifecycle()
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if startLifecycle.AlreadyRunning {
-			result = map[string]any{"ok": true, "ip": startLifecycle.IP, "alreadyRunning": true}
+			startLifecycle.releaseLifecycle()
+			result = snapshotStartCompletionResult(startLifecycle)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": startLifecycle.IP}
 		} else {
+			// CH has restored from the published files: the lock's guarantee
+			// (no cleanup between source selection and CH readiness) is met.
+			// Release it now rather than at handler exit, so the next stop's
+			// staging clone, a delete and eviction do not wait out the CA sync
+			// and volume replays below. Those steps stay protected without it:
+			// this command is still in flight, and sandbox.delete, stop-snap
+			// eviction and migration cleanup all refuse a sandbox with a command
+			// in flight (sandboxBusy / sandboxBusyElsewhere), while
+			// markStopSnapDiskOnly only rewrites stop-meta.json in place.
+			startLifecycle.releaseLifecycle()
 			ip := startLifecycle.IP
 			// A restored guest carries the trust store from the snapshot it was
 			// taken with; re-import so a rotated authority still verifies.
@@ -4213,6 +4263,7 @@ func handle(ctx context.Context, c hostCommand) {
 					}
 				}
 			} else {
+				result = snapshotStartCompletionResult(startLifecycle)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 				// Reaffirm every attachment this start actually published, so a
 				// row this host failed closed on a previous start does not stay
@@ -4335,23 +4386,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Failure model: best-effort. A failed materialize means /resume
 		// falls back to the existing fetch_snap path on the same peer
 		// (which re-runs the same materialize). No correctness risk.
-		var p struct {
-			SandboxID   string `json:"sandboxId"`
-			SnapVersion int64  `json:"snapVersion"`
-			Refs        struct {
-				RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
-				RootfsSizeBytes   int64  `json:"rootfsSizeBytes,omitempty"`
-				MemManifestKey    string `json:"memManifestKey,omitempty"`
-				MemSizeBytes      int64  `json:"memSizeBytes,omitempty"`
-				SidecarS3Key      string `json:"sidecarS3Key,omitempty"`
-				SidecarSizeBytes  int64  `json:"sidecarSizeBytes,omitempty"`
-				S3Bucket          string `json:"s3Bucket,omitempty"`
-				DescriptorKey     string `json:"descriptorKey,omitempty"`
-				DescriptorETag    string `json:"descriptorETag,omitempty"`
-				Generation        string `json:"generation,omitempty"`
-			} `json:"refs"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
+		p := parseWarmChunksPayload(c.Payload)
 		if casMat == nil {
 			errMsg = "s3/cas not configured on this host"
 			break
@@ -4360,18 +4395,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "warm_chunks: empty manifest refs"
 			break
 		}
-		refs := SnapRefs{
-			RootfsManifestKey: p.Refs.RootfsManifestKey,
-			RootfsSizeBytes:   p.Refs.RootfsSizeBytes,
-			MemManifestKey:    p.Refs.MemManifestKey,
-			MemSizeBytes:      p.Refs.MemSizeBytes,
-			SidecarS3Key:      p.Refs.SidecarS3Key,
-			SidecarSizeBytes:  p.Refs.SidecarSizeBytes,
-			S3Bucket:          p.Refs.S3Bucket,
-			DescriptorKey:     p.Refs.DescriptorKey,
-			DescriptorETag:    p.Refs.DescriptorETag,
-			Generation:        p.Refs.Generation,
-		}
+		refs := p.snapRefs()
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		// Generous timeout — 24 GiB cold fetch at our prior measured
 		// throughput is ~3-4 min, plus disk-write tail. The host_commands
@@ -8215,4 +8239,167 @@ func detectPublicIP() string {
 		return ip
 	}
 	return ""
+}
+
+// sandboxDeleteDeferral is the sandbox.delete refusal while another command is
+// executing on the sandbox. The "deferred: another command is still executing"
+// wording is the benign-retry classifier on both sides (buildfault.go,
+// buildRetry.ts); keep it.
+func sandboxDeleteDeferral(sandboxID string) string {
+	return fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
+		"— refusing to remove its on-disk state underneath a live operation", sandboxID)
+}
+
+// snapshotStartCompletionResult is the sandbox.start completion result. Next to
+// ok/ip it reports which capture the guest was resumed from, so the control
+// plane can tell a legitimately newer local capture from a resume of the wrong
+// stop epoch. The fields are free-form result JSON: an older control plane
+// stores them opaquely. Empty values are omitted (an AlreadyRunning start
+// makes no identity claim).
+func snapshotStartCompletionResult(lifecycle snapshotStartLifecycleResult) map[string]any {
+	result := map[string]any{"ok": true, "ip": lifecycle.IP}
+	if lifecycle.AlreadyRunning {
+		result["alreadyRunning"] = true
+	}
+	for key, value := range map[string]string{
+		"resumedCaptureToken": lifecycle.ResumedCaptureToken,
+		"resumedGeneration":   lifecycle.ResumedGeneration,
+		"resumedFrom":         lifecycle.ResumedFrom,
+	} {
+		if value != "" {
+			result[key] = value
+		}
+	}
+	return result
+}
+
+// warmChunksPayload is the sandbox.warm_chunks payload: the refs of a
+// published stop generation a peer should materialize ahead of a /resume.
+type warmChunksPayload struct {
+	SandboxID   string `json:"sandboxId"`
+	SnapVersion int64  `json:"snapVersion"`
+	Refs        struct {
+		RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
+		RootfsSizeBytes   int64  `json:"rootfsSizeBytes,omitempty"`
+		MemManifestKey    string `json:"memManifestKey,omitempty"`
+		MemSizeBytes      int64  `json:"memSizeBytes,omitempty"`
+		SidecarS3Key      string `json:"sidecarS3Key,omitempty"`
+		SidecarSizeBytes  int64  `json:"sidecarSizeBytes,omitempty"`
+		S3Bucket          string `json:"s3Bucket,omitempty"`
+		DescriptorKey     string `json:"descriptorKey,omitempty"`
+		DescriptorETag    string `json:"descriptorETag,omitempty"`
+		Generation        string `json:"generation,omitempty"`
+		// The stop epoch the generation was published under. Carried into the
+		// replica's incarnation marker, so a later /resume with the same token
+		// recognizes the replica instead of materializing it again. An older
+		// control plane omits it; generation equality alone then matches.
+		CaptureToken string `json:"captureToken,omitempty"`
+	} `json:"refs"`
+}
+
+// parseWarmChunksPayload ignores decode errors on purpose, as the handler
+// always has: a malformed payload yields empty refs and fails as such.
+func parseWarmChunksPayload(raw json.RawMessage) warmChunksPayload {
+	var p warmChunksPayload
+	_ = json.Unmarshal(raw, &p)
+	return p
+}
+
+func (p warmChunksPayload) snapRefs() SnapRefs {
+	return SnapRefs{
+		RootfsManifestKey: p.Refs.RootfsManifestKey,
+		RootfsSizeBytes:   p.Refs.RootfsSizeBytes,
+		MemManifestKey:    p.Refs.MemManifestKey,
+		MemSizeBytes:      p.Refs.MemSizeBytes,
+		SidecarS3Key:      p.Refs.SidecarS3Key,
+		SidecarSizeBytes:  p.Refs.SidecarSizeBytes,
+		S3Bucket:          p.Refs.S3Bucket,
+		DescriptorKey:     p.Refs.DescriptorKey,
+		DescriptorETag:    p.Refs.DescriptorETag,
+		Generation:        p.Refs.Generation,
+		CaptureToken:      p.Refs.CaptureToken,
+	}
+}
+
+// prepareJailForCopy readies a stopped sandbox's jail for sandbox.archive or
+// sandbox.transfer. The caller holds the snapshot lifecycle lock.
+//
+//  1. An interrupted stop snapshot publication is converged
+//     (recoverSnapshotRestoreTransaction): rolled back, finished, or
+//     quarantined. Its only remaining error, a running sandbox, fails the
+//     command as before.
+//  2. Restore candidates (.stop-snap-restore-*) are removed: with no journal
+//     left none of them can ever be published. A standalone fetch or warm
+//     replica materializes its candidate WITHOUT the lifecycle lock, so while
+//     another command is in flight on the sandbox nothing is removed; those
+//     candidates are returned instead, for the caller to leave out of the copy.
+//     A candidate that unexpectedly holds an old generation backup is
+//     quarantined, never deleted (removeOrphanRestoreCandidate).
+//  3. Quarantine directories (.stop-snap-broken-*) are left alone and ride
+//     along with the copy. One can hold the only copy of the guest's newest
+//     disk, and both callers lose the source: archive removes the jail once
+//     the tarball is in object storage, and a migration's delete_dir removes
+//     the source jail after a transfer. Nothing on the receiving side reads
+//     them (resume only looks at rootfs.ext4 and stop-snap/ at the jail root),
+//     so shipping them costs bytes, not correctness.
+func prepareJailForCopy(sandboxID, jailDir string) (excludes []string, err error) {
+	if _, statErr := os.Lstat(jailDir); os.IsNotExist(statErr) {
+		return nil, nil
+	}
+	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+		return nil, fmt.Errorf("recover interrupted stop snapshot restore: %w", err)
+	}
+	leftovers := listSnapshotRestoreLeftovers(jailDir)
+	if len(leftovers.candidates) == 0 {
+		return nil, nil
+	}
+	journalPresent := false
+	if _, statErr := os.Lstat(snapshotRestoreJournalPath(jailDir)); !os.IsNotExist(statErr) {
+		journalPresent = true
+	}
+	busy := sandboxBusyElsewhere(sandboxID)
+	removed := 0
+	for _, candidate := range leftovers.candidates {
+		if !busy && !journalPresent {
+			if rmErr := removeOrphanRestoreCandidate(jailDir, candidate); rmErr == nil {
+				removed++
+				continue
+			} else {
+				log.Printf("[host-agent] sandbox %s: restore candidate %s not removed before copy: %v", sandboxID, filepath.Base(candidate), rmErr)
+			}
+		}
+		excludes = append(excludes, filepath.Base(candidate))
+	}
+	if removed > 0 {
+		log.Printf("[host-agent] sandbox %s: removed %d orphaned restore candidate(s) before copying the jail", sandboxID, removed)
+	}
+	return excludes, nil
+}
+
+// archiveTarArgs are the arguments to `nice` for the archive tarball. nice +
+// idle-ionice + bounded zstd threads so archiving a stopped box cannot
+// CPU-starve serving VMs on the host. Excludes are jail-root entry names,
+// matched anchored and literally so an entry of the same name nested inside a
+// quarantine directory is still archived.
+func archiveTarArgs(archPath, vmsRoot, sandboxID string, excludes []string) []string {
+	args := []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath}
+	if len(excludes) > 0 {
+		args = append(args, "--anchored", "--no-wildcards")
+		for _, name := range excludes {
+			args = append(args, "--exclude="+sandboxID+"/"+name)
+		}
+	}
+	return append(args, "-C", vmsRoot, sandboxID)
+}
+
+// transferRsyncArgs are the rsync arguments for a cross-host transfer of the
+// bare jail directory (no trailing slash: rsync recreates vms/<id>/ remotely).
+// Exclude patterns are anchored at the transfer root, so they only match
+// jail-root entries.
+func transferRsyncArgs(src, dst, sandboxID string, excludes []string) []string {
+	args := []string{"-a", "-e", "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"}
+	for _, name := range excludes {
+		args = append(args, "--exclude=/"+sandboxID+"/"+name)
+	}
+	return append(args, src, dst)
 }

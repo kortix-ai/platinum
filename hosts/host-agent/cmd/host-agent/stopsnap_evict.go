@@ -119,6 +119,10 @@ func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
 	evicted, skipped := 0, 0
 	var freed int64
 	for _, id := range ids {
+		if sandboxBusy(id) {
+			skipped++ // a command is in flight; see below
+			continue
+		}
 		mu := getSnapUploadLock(id)
 		if !mu.TryLock() {
 			skipped++ // a stop or push owns this sandbox right now
@@ -132,6 +136,19 @@ func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
 				return
 			}
 			defer lifecycle.Unlock()
+			// Checked again under both locks. A sandbox.start releases the
+			// lifecycle lock as soon as CH has restored, then runs its
+			// post-resume steps (CA sync, volume replays, and on failure a
+			// stopVMKeepDisk + disk-only downgrade that rewrites stop-meta.json)
+			// with only its in-flight hold. A start that has not reached the lock
+			// yet marks itself busy at dispatch and will wait on the lock we hold,
+			// then fetch what this eviction removed, which is the eviction
+			// contract anyway. Skipping cannot starve: a hold lasts one command,
+			// and the next sweep (stopSnapSweepInterval) offers the id again.
+			if sandboxBusy(id) {
+				skipped++
+				return
+			}
 			jailDir := filepath.Join(dataRoot, "vms", id)
 			if err := recoverSnapshotRestoreTransaction(id, jailDir); err != nil {
 				log.Printf("[stopsnap-evict] %s: restore transaction recovery failed; evicting nothing: %v", id, err)
@@ -199,11 +216,33 @@ func sweepOrphanSnapStaging() int {
 
 // stopSnapSweepLoop is the steady-state half: every stopSnapSweepInterval,
 // drop pushed images older than stopSnapLocalTTL and any orphan staging.
+//
+// Orphaned stop snapshot restore candidates are swept on the same loop, but
+// only every snapshotRestoreSweepInterval: a candidate becomes removable after
+// hours (staleSnapshotRestoreCandidateAge), and the sweep reads every jail.
 func stopSnapSweepLoop() {
 	t := time.NewTicker(stopSnapSweepInterval)
 	defer t.Stop()
-	for range t.C {
+	var lastRestoreSweep time.Time
+	for now := range t.C {
 		evictPushedStopSnaps(stopSnapLocalTTL, "steady-state")
 		sweepOrphanSnapStaging()
+		lastRestoreSweep = sweepSnapshotRestoreLeftoversIfDue(now, lastRestoreSweep)
 	}
+}
+
+// snapshotRestoreSweepInterval is how often the steady-state loop sweeps
+// orphaned restore candidates and expired quarantine directories.
+const snapshotRestoreSweepInterval = time.Hour
+
+// sweepSnapshotRestoreLeftoversIfDue runs sweepStaleSnapshotRestoreCandidates
+// when snapshotRestoreSweepInterval has passed since last (the zero time is
+// always due) and returns the new last-run time. The sweep logs its own
+// summary.
+func sweepSnapshotRestoreLeftoversIfDue(now, last time.Time) time.Time {
+	if !last.IsZero() && now.Sub(last) < snapshotRestoreSweepInterval {
+		return last
+	}
+	sweepStaleSnapshotRestoreCandidates()
+	return now
 }

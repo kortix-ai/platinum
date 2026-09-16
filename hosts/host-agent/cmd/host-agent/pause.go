@@ -309,9 +309,31 @@ func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
 // merely makes it likelier. Go permits the hand-off; the tests
 // pin it.
 //
-// LOCK ORDER, for anyone adding a third: pause takes
-// snapUploadLocks then snapStagingLocks, and loadAndResume takes
-// snapStagingLocks alone. Nothing takes them the other way round.
+// IT IS ALSO THE SNAPSHOT LIFECYCLE LOCK (lockSnapLifecycle,
+// stop_snapshot_restore.go), and there it is a HOLD, not a
+// barrier. sandbox.start takes it before choosing between the
+// local pair and the authoritative generation and keeps it through
+// the fetch, the journaled publication and CH's restore, then
+// releases it as soon as the guest is restored, before the CA sync
+// and volume replays. Cleanup that could remove the files CH is
+// about to open (sandbox.delete, stop-snap eviction, delete_dir,
+// archive, transfer, the restore candidate sweep) takes the same
+// lock, so none of it can enter between publication and CH
+// readiness. The post-resume steps are covered by the start's
+// in-flight hold instead: every one of those actors refuses a
+// sandbox with a command in flight (sandboxBusy /
+// sandboxBusyElsewhere). A start queued behind a stop's clone
+// waits for the clone, as before; a start never waits for S3.
+//
+// LOCK ORDER, for anyone adding another: pause takes
+// snapUploadLocks then snapStagingLocks (the upload goroutine
+// likewise holds its upload lock and briefly takes the lifecycle
+// lock to write the incarnation marker); a download holds the
+// lifecycle lock then heavyOpsGate, never the reverse, and releases
+// the gate before publication re-enters the lifecycle lock.
+// Eviction try-locks the upload lock before the lifecycle lock;
+// sandbox.delete never takes the upload lock. Nothing takes them
+// the other way round.
 var snapStagingLocks sync.Map // sandboxID -> *sync.Mutex
 
 func getSnapStagingLock(sandboxID string) *sync.Mutex {
@@ -320,10 +342,12 @@ func getSnapStagingLock(sandboxID string) *sync.Mutex {
 }
 
 // awaitSnapStaging blocks until no stop-snapshot staging clone is in flight for
-// this sandbox, then returns. A BARRIER, not a hold: it unlocks immediately,
-// because the guarantee needed is only that the clone happens-before the guest
-// runs again. Holding it across the resume would make the next stop's staging
-// wait out a boot, and a failed resume can take minutes.
+// this sandbox, then returns: the barrier half of the fence, which is what the
+// clone ordering needs (the clone happens-before the guest runs again).
+// Production starts no longer call it: they take the same lock as a hold
+// through lockSnapLifecycle (see snapStagingLocks above), which subsumes the
+// barrier. It stays as the smallest statement of the fence, and the staging
+// tests drive it to prove a queued clone already holds the lock.
 //
 // The wait is logged when it is real, and it is no longer an anomaly: since the
 // staging clone moved off the stop path, a start dispatched shortly after its own
@@ -1276,6 +1300,8 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	return nil
 }
 
+// Test seam; production callers use the *WithLifecycleFence forms.
+//
 // startSnapUploadInBackground takes this sandbox's /start fence, hands the clone
 // and the upload to a goroutine, and reports whether it took ownership of the
 // caller's snapUploadLock (false = S3 is not configured and the caller keeps it).
@@ -1667,6 +1693,8 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // into the sandbox.start command, nil when it sent none. Passed down rather than
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
+//
+// Test seam; production callers use loadAndResumeLocked under the lifecycle lock.
 func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
 	unlock := lockSnapLifecycle(sandboxID)
 	defer unlock()
