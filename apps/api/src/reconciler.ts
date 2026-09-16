@@ -5819,6 +5819,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
   if (!(draining as any[]).length) return;
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
   const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
+  const { archiveSlots, openArchiveCommands, DRAIN_ARCHIVE_INFLIGHT_MAX } = await import('./drainArchiveBackpressure');
   const { recordHostEvent } = await import('./hostEvents');
   const allHosts = await db.select().from(hosts);
   const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
@@ -5899,13 +5900,21 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // rootfs goes to S3 and the sandbox starts on ANY host afterwards. Doing it
     // here just stops the box waiting out its retention window (up to
     // auto_archive_days, default 7) while sitting on hardware we have condemned.
+    // Back-pressure (drainArchiveBackpressure.ts): claim only what the host's
+    // open archive queue has room for, so a slow archiver does not pile up
+    // rows in 'archiving' that answer the tenant's /start with 409.
+    const openArchives = await openArchiveCommands(dh.id);
+    const archiveClaims = archiveSlots(openArchives, DRAIN_MIGRATIONS_PER_CYCLE);
+    if (archiveClaims === 0) {
+      console.log(`[reconciler] drain ${dh.id}: ${openArchives} archive(s) still open on the host (max ${DRAIN_ARCHIVE_INFLIGHT_MAX}) — not claiming more this cycle`);
+    }
     const unmovable = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND (snap_refs_rootfs_key IS NULL OR snap_refs_mem_key IS NULL)
          AND archive_s3_key IS NULL
-       LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
+       LIMIT ${archiveClaims}
     `);
     for (const s of (unmovable as any[])) {
       try {
