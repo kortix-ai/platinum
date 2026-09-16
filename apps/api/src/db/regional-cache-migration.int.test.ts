@@ -505,11 +505,15 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // and the recovery authority objects; this timestamp prevents either side
   // from being silently omitted from a future chain update.
   //
-  // It moved with the renumber from 0086-0097 to 0088-0099. The value is what
-  // matters, not the number in it: it has to sit ABOVE the entries the other
-  // branch numbered from the same base, or drizzle skips this whole chain on
-  // any database that took that branch first.
-  expect(finalMigration.folderMillis).toBe(1789224051632);
+  // It moved with the renumber from 0086-0097 to 0088-0099, and again for 0100
+  // (the JuiceFS usage-batch capability column). The value is what matters, not
+  // the number in it: it has to sit ABOVE the entries the other branch numbered
+  // from the same base, or drizzle skips this whole chain on any database that
+  // took that branch first. 1789467736487 > 1789224051632, so that holds.
+  //
+  // Updating this pin is the deliberate act the guard exists to force: a chain
+  // update that did not mean to move the tail will fail here first.
+  expect(finalMigration.folderMillis).toBe(1789467736487);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

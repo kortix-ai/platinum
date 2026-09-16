@@ -145,6 +145,11 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.juicefs_snapshot_delete': { visibilityTimeoutS: 300, maxAttempts: 1 },
   'volume.juicefs_restore':       { visibilityTimeoutS: 900, maxAttempts: 1 },
   'volume.juicefs_usage':         { visibilityTimeoutS: 120, maxAttempts: 1 },
+  // One command, up to 32 volumes, sampled serially. The host bounds itself to
+  // 600 s and returns partial results rather than running past it, so 900 s
+  // leaves room for the last entry to finish before the reaper would fire.
+  // maxAttempts stays 1 like every JuiceFS command: re-drive is the CP's job.
+  'volume.juicefs_usage_batch':   { visibilityTimeoutS: 900, maxAttempts: 1 },
   'volume.juicefs_status':        { visibilityTimeoutS: 60, maxAttempts: 1 },
   // Independent normal-clone Git workspaces. Mutations have durable host
   // receipts and CP reconciliation; read commands are bounded interactive
@@ -793,6 +798,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.juicefs_snapshot_delete': 'no-tap',
   'volume.juicefs_restore':       'no-tap',
   'volume.juicefs_usage':         'no-tap',
+  'volume.juicefs_usage_batch':   'no-tap',
   'volume.juicefs_status':        'no-tap',
   'volume.juicefs_runtime_recover_probe': 'no-tap',
   'volume.juicefs_runtime_recover_abort': 'no-tap',

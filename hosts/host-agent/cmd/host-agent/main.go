@@ -5261,6 +5261,24 @@ func handle(ctx context.Context, c hostCommand) {
 			result = r
 		}
 
+	// Deliberately NOT in juicefsCommandKind: a batch carries no single
+	// operation id, writes no intent and leaves no receipt. Adding it there
+	// would wake the whole reconstruct/retire/manual-resolution machinery for a
+	// read-only command whose per-volume rows already carry their own fences.
+	case "volume.juicefs_usage_batch":
+		var p juicefsUsageBatchRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS usage batch payload"
+			break
+		}
+		r, err := juicefsUsageBatch(p)
+		if err != nil {
+			juicefsOperationErr = err
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
 	case "volume.juicefs_status":
 		var p juicefsOperationStatusRequest
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
