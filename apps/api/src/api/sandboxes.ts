@@ -19,7 +19,7 @@ import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } 
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm, readFileStream, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, shareRequest, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
@@ -33,12 +33,19 @@ import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
-import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from '../bodyBudget';
+import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
+import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
+import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
 function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
   c.header('retry-after', String(e.retryAfterS));
   return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: e.code, retry_after_s: e.retryAfterS }, 503);
+}
+
+/** The client went away mid-transfer (nginx's 499); nobody reads this body. */
+function fileClientGone(message: string) {
+  return new Response(JSON.stringify({ error: message }), { status: 499, headers: { 'content-type': 'application/json' } });
 }
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
@@ -4583,29 +4590,41 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Optional ranged read: when `offset` and/or `limit` query params are present
     // we transfer only that byte window from the guest instead of the whole file
-    // (P1-2: a 1 KiB page no longer pulls the entire file). ABSENT → the unchanged
-    // full-file path below (200, byte-for-byte identical to before).
+    // (P1-2: a 1 KiB page no longer pulls the entire file). ABSENT → the full-file
+    // read (200).
     const offsetRaw = c.req.query('offset');
     const limitRaw = c.req.query('limit');
+    let range: { offset: number; length: number } | undefined;
     if (offsetRaw !== undefined || limitRaw !== undefined) {
       const offset = Number(offsetRaw ?? '0');
       const limit = Number(limitRaw);
       if (!Number.isInteger(offset) || offset < 0) return err(c, 400, 'bad_request', 'offset must be a non-negative integer');
       if (!Number.isInteger(limit) || limit <= 0) return err(c, 400, 'bad_request', 'limit must be a positive integer');
       if (limit > MAX_RANGE_READ_BYTES) return err(c, 400, 'bad_request', `limit exceeds ${MAX_RANGE_READ_BYTES} byte cap`, { max_bytes: MAX_RANGE_READ_BYTES });
+      range = { offset, length: limit };
+    }
+
+    // HEAD is answered from stat metadata. HTTP suppresses the body of an
+    // automatically-handled HEAD without cancelling it, so opening a file
+    // stream here would hold a transfer slot and a guest session for nothing.
+    if (c.req.method === 'HEAD') {
       try {
-        const { data, totalBytes, eof, mode, release } = await readFileRange(sbx.id, path, { offset, length: limit }, 120000, acquireBodyBudget);
-        release?.();
-        return new Response(data, {
-          status: 206,
-          headers: {
-            'content-type': 'application/octet-stream',
-            'content-length': String(data.byteLength),
-            'x-total-bytes': String(totalBytes),
-            'x-pt-eof': eof ? 'true' : 'false',
-            'x-pt-mode': (mode ?? 0o644).toString(8),
-          },
-        });
+        const stat = await statFile(sbx.id, path);
+        if (!stat.ok) throw new Error(stat.error || 'stat_file failed');
+        if (stat.is_dir) throw new Error(`is a directory: ${path}`);
+        const size = stat.size ?? 0;
+        const mode = (stat.mode ?? 0o644).toString(8);
+        if (range) {
+          const returned = Math.max(0, Math.min(range.length, size - range.offset));
+          return new Response(null, { status: 206, headers: {
+            'content-type': 'application/octet-stream', 'content-length': String(returned),
+            'x-total-bytes': String(size), 'x-pt-eof': range.offset + returned >= size ? 'true' : 'false',
+            'x-pt-mode': mode,
+          } });
+        }
+        return new Response(null, { status: 200, headers: {
+          'content-type': 'application/octet-stream', 'content-length': String(size), 'x-pt-mode': mode,
+        } });
       } catch (e: any) {
         const msg = e?.message ?? String(e);
         if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
@@ -4613,21 +4632,45 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Streamed, not buffered: the payload is piped from the guest as the client
+    // consumes it. The caller's org holds one transfer slot (and the reader its
+    // window) until the response settles: fully sent, errored, or cancelled by a
+    // client disconnect. Every path below releases both exactly once.
+    const signal = c.req.raw.signal;
+    let releaseTransfer: (() => void) | undefined;
+    let releaseRead: (() => void) | undefined;
+    let released = false;
+    const releaseAll = () => {
+      if (released) return;
+      released = true;
+      try { releaseRead?.(); } finally { releaseTransfer?.(); }
+    };
     try {
-      // Streamed, not buffered: the payload is piped from the host as the client
-      // consumes it and the budget holds a small window for the stream's life.
-      // The buffered form held the whole file until the client finished and had
-      // released its budget on construction — see readFileStream.
-      const { size, mode, stream } = await readFileStream(sbx.id, path, 120000, acquireBodyBudget);
-      return new Response(stream, {
-        status: 200,
-        headers: {
+      releaseTransfer = await acquireBodyTransfer(c.get('auth')?.orgId, BODY_BUDGET_WAIT_MS, signal);
+      const file = await readFileStream(sbx.id, path, 120000, undefined, range, signal);
+      releaseRead = file.release;
+      // A slow reader leaves the socket write-blocked for longer than Bun's
+      // idleTimeout while still making progress; see responseStream.ts.
+      const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+      const body = releaseOnSettle(file.body, () => { try { releaseAll(); } finally { restoreIdle(); } });
+      const mode = (file.mode ?? 0o644).toString(8);
+      if (range) {
+        return new Response(body, { status: 206, headers: {
           'content-type': 'application/octet-stream',
-          'content-length': String(size),
-          'x-pt-mode': (mode ?? 0o644).toString(8),
-        },
-      });
+          'content-length': String(file.returned),
+          'x-total-bytes': String(file.size),
+          'x-pt-eof': file.eof ? 'true' : 'false',
+          'x-pt-mode': mode,
+        } });
+      }
+      return new Response(body, { status: 200, headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': String(file.size),
+        'x-pt-mode': mode,
+      } });
     } catch (e: any) {
+      releaseAll();
+      if (e?.name === 'AbortError') return fileClientGone('download aborted');
       if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
       // able to tell them apart. loadRunning tags a gone box `sandbox_not_found`;
@@ -4648,42 +4691,56 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // validation by encoding %00 mid-path. Reject at the API edge.
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
-    // Reject oversize up front on Content-Length: this handler buffers the WHOLE
-    // body via arrayBuffer(), so without this an oversized upload either pins RAM
-    // or trips the Bun transport cap mid-read and 500s. The cap is the global body
-    // limit (same backstop the share put uses).
-    const declaredLen = Number(c.req.header('content-length') ?? '');
-    if (Number.isFinite(declaredLen) && declaredLen > MAX_REQUEST_BODY_BYTES) {
+    // Reject oversize up front on Content-Length. The cap is the global body
+    // limit (same backstop the share put uses); the spool enforces it again
+    // on the bytes actually received.
+    const declaredHeader = c.req.header('content-length');
+    const declaredLen = declaredHeader === undefined ? null : Number(declaredHeader);
+    if (declaredLen !== null && (!Number.isSafeInteger(declaredLen) || declaredLen < 0)) {
+      return c.json({ error: 'invalid Content-Length' }, 400);
+    }
+    if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
       return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
     }
     // The host proxy has its own per-write cap (see assertWriteFitsTransport in
     // invmAgent.ts). Refuse a declared body over it before buffering a single
-    // byte; an undeclared one is caught inside writeFile. Either way the answer is
-    // a 413 carrying the limit — not a 97 s hang and a truncated file on the guest.
-    if (Number.isFinite(declaredLen) && declaredLen > maxWriteFilePayloadBytes()) {
+    // byte; an undeclared one is spooled and then caught inside writeFileStream.
+    // Either way the answer is a 413 carrying the limit — not a 97 s hang and a
+    // truncated file on the guest.
+    if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
       return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
     }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
-    // The bytes this upload will hold in process memory come out of one budget
-    // shared with GET /files and the sandbox proxy (bodyBudget.ts). Declared
-    // length when the client sent one, the cap otherwise.
-    let releaseBudget: () => void;
-    try { releaseBudget = await acquireBodyBudget(budgetBytesFor(declaredLen)); }
-    catch (e: any) { if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e); throw e; }
+    const signal = c.req.raw.signal;
+    let spool: FileUploadSpool | undefined;
+    let upload: ReadableStream<Uint8Array> | undefined;
     try {
-      // Buffer the full body — simplest correct path for files up to a few hundred MB.
-      // For multi-GB transfers the right path is chunked + shared host-disk staging,
-      // tracked in GAPS.md.
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      await writeFile(sbx.id, path, buf, mode);
-      return c.json({ ok: true, size: buf.length, mode: mode.toString(8) });
+      // Receive the whole body into a bounded disk spool first. Only a complete,
+      // length-checked spool reaches write_file: the guest truncates its
+      // destination before copying, so replaying an interrupted client body
+      // would corrupt an existing file.
+      spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+      upload = await spool.openReadable();
+      await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal);
+      return c.json({ ok: true, size: spool.size, mode: mode.toString(8) });
     } catch (e: any) {
-      if (e instanceof WriteTooLargeForTransport) {
-        return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
+      if (e instanceof WriteTooLargeForTransport) return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
+      if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+      if (e instanceof FileUploadLengthMismatch) return c.json({ error: e.message, code: 'content_length_mismatch' }, 400);
+      if (e instanceof FileUploadSpoolExhausted) {
+        c.header('retry-after', String(e.retryAfterS));
+        return c.json({ error: e.message, code: e.code, retry_after_s: e.retryAfterS }, 503);
       }
-      return c.json({ error: e.message }, 500);
+      if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
+      if (e?.name === 'AbortError') return fileClientGone('upload aborted');
+      return c.json({ error: e?.message ?? String(e) }, 500);
+    } finally {
+      // A guest write that failed before draining the spool reader must not
+      // leave its file handle open; cancel is a no-op on a closed stream and
+      // rejects (ignored) while writeFileStream still holds the lock.
+      if (upload) await upload.cancel().catch(() => {});
+      await spool?.dispose();
     }
-    finally { releaseBudget(); }
   })
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
