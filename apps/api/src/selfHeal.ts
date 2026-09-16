@@ -392,10 +392,17 @@ export function decideHandover(args: {
   if (usedBytes < t.triggerBytes) {
     return { handover: false, reason: 'below the handover line', triggerBytes: t.triggerBytes };
   }
+  // "Imminent" is either measure: at or above OOM_IMMINENT_FRACTION of the
+  // limit, OR the watcher's growth rate projects the cap within
+  // HANDOVER_LEAD_MS. Prod 2026-09-16 11:58: a 182 s old process at 4.65 GB
+  // (77 %) climbing 1.78 GB/min was refused by the floor — below 80 % — and
+  // the cgroup killed it 28 s later. Both the floor and the interval yield to
+  // either signal; the sustain check below uses the projection alone.
   const growth = args.growthBytesPerMin ?? null;
   const etaToCapMs = growth !== null && growth > 0
     ? ((limitBytes - usedBytes) / growth) * 60_000
     : Number.POSITIVE_INFINITY;
+  const imminent = usedBytes >= OOM_IMMINENT_FRACTION * limitBytes || etaToCapMs < HANDOVER_LEAD_MS;
   if (consecutiveOver < SUSTAIN_SAMPLES && etaToCapMs >= HANDOVER_LEAD_MS) {
     return {
       handover: false,
@@ -407,7 +414,7 @@ export function decideHandover(args: {
   // closer than HANDOVER_LEAD_MS (see the constant); the sustain requirement
   // guards against a one-sample spike, and a spike does not come with a
   // sustained multi-GB/min growth rate behind it.
-  if (uptimeMs < MIN_UPTIME_MS && usedBytes < OOM_IMMINENT_FRACTION * limitBytes) {
+  if (uptimeMs < MIN_UPTIME_MS && !imminent) {
     return {
       handover: false,
       reason: `uptime ${Math.round(uptimeMs / 1000)}s is below the ${Math.round(MIN_UPTIME_MS / 1000)}s boot-loop floor`,
@@ -454,7 +461,7 @@ export function decideHandover(args: {
   // ago, under the 900s minimum interval", and the cgroup killed the process at
   // 08:00:01. The budget (MAX_PER_DAY) stays the hard bound above; the interval
   // only paces swaps that are not racing a kill.
-  if (last !== null && now - last < MIN_INTERVAL_MS && usedBytes < OOM_IMMINENT_FRACTION * limitBytes) {
+  if (last !== null && now - last < MIN_INTERVAL_MS && !imminent) {
     const waited = Math.round((now - last) / 1000);
     return {
       handover: false,
