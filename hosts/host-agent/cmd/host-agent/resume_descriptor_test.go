@@ -158,8 +158,8 @@ func TestUntarResumeSidecarRejectsUnexpectedDuplicateAndNonRegularEntries(t *tes
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
 	}
 	if err := untarBytesInto(tarBody(t, valid), t.TempDir()); err != nil {
@@ -188,8 +188,8 @@ func TestUntarResumeSidecarRequiresCompleteValidJSONTrio(t *testing.T) {
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
 	}
 
@@ -205,6 +205,8 @@ func TestUntarResumeSidecarRequiresCompleteValidJSONTrio(t *testing.T) {
 		"invalid config json": {{"config.json", tar.TypeReg, `{not json`}, valid[1], valid[2]},
 		"invalid state json":  {valid[0], {"state.json", tar.TypeReg, `{not json`}, valid[2]},
 		"invalid stop meta":   {valid[0], valid[1], {"stop-meta.json", tar.TypeReg, `{not json`}},
+		"empty config object": {{"config.json", tar.TypeReg, `{}`}, valid[1], valid[2]},
+		"empty state object":  {valid[0], {"state.json", tar.TypeReg, `{}`}, valid[2]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := untarBytesInto(tarBody(t, entries), t.TempDir()); err == nil {
@@ -222,8 +224,8 @@ func TestDownloadRejectsHashValidIncompleteSidecarWithoutTouchingLiveGeneration(
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 		// stop-meta.json deliberately absent. The archive itself is well formed
 		// and its exact SHA is pinned by the immutable descriptor.
 	})
@@ -310,8 +312,8 @@ func TestDownloadMaterializeFailurePreservesLiveGeneration(t *testing.T) {
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
 	})
 	sidecarSum := sha256.Sum256(sidecar)
@@ -395,8 +397,8 @@ func TestDownloadReleasesTransferGateBeforeLifecyclePublication(t *testing.T) {
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
 	})
 	sidecarSum := sha256.Sum256(sidecar)
@@ -486,8 +488,8 @@ func TestCompleteSidecarSurvivesCleanupBetweenUntarAndMemoryMaterialize(t *testi
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
 	})
 	sidecarSum := sha256.Sum256(sidecar)
@@ -555,6 +557,38 @@ func TestCompleteSidecarSurvivesCleanupBetweenUntarAndMemoryMaterialize(t *testi
 		close(releaseMemoryManifest)
 		t.Fatal("memory materialization did not reach its deterministic barrier")
 	}
+	// Materialization and sidecar extraction are parallel. Wait until the full
+	// trio is visible either in the old live destination or in the patched
+	// candidate before simulating cleanup, so this proves the precise incident
+	// window: complete untar succeeded, then metadata vanished before CAS ended.
+	sidecarReady := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		dirs := []string{filepath.Join(jail, "stop-snap")}
+		candidates, _ := filepath.Glob(filepath.Join(jail, ".stop-snap-restore-*", "stop-snap"))
+		dirs = append(dirs, candidates...)
+		for _, dir := range dirs {
+			complete := true
+			for _, name := range []string{"config.json", "state.json", "stop-meta.json"} {
+				if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+					complete = false
+					break
+				}
+			}
+			if complete {
+				sidecarReady = true
+				break
+			}
+		}
+		if sidecarReady {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sidecarReady {
+		close(releaseMemoryManifest)
+		t.Fatal("complete sidecar was not untarred before the materialization barrier")
+	}
 	// This is the old eviction window: the complete sidecar has been untarred,
 	// but memory CAS has not yet created/published memory-ranges. The old path
 	// wrote both directly into live stop-snap, so cleanup removed the metadata
@@ -567,10 +601,14 @@ func TestCompleteSidecarSurvivesCleanupBetweenUntarAndMemoryMaterialize(t *testi
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	missing := make([]string, 0, 4)
 	for _, name := range []string{"config.json", "state.json", "stop-meta.json", "memory-ranges"} {
 		if _, err := os.Stat(filepath.Join(jail, "stop-snap", name)); err != nil {
-			t.Fatalf("complete downloaded generation lost %s across cleanup race: %v", name, err)
+			missing = append(missing, name)
 		}
+	}
+	if len(missing) != 0 {
+		t.Fatalf("complete downloaded generation lost files across cleanup race: %s", strings.Join(missing, ", "))
 	}
 }
 
@@ -606,8 +644,8 @@ func TestDownloadRejectsDescriptorAndSidecarIdentityMismatchWithoutTouchingLiveG
 				typeflag byte
 				body     string
 			}{
-				{"config.json", tar.TypeReg, `{}`},
-				{"state.json", tar.TypeReg, `{}`},
+				{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+				{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 				{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx/rootfs.ext4"}`},
 			})
 			sidecarSum := sha256.Sum256(sidecar)

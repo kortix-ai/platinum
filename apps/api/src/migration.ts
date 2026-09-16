@@ -302,6 +302,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   let fastPathOk = false;
   let fetchMs = 0;
   let fetchResult: any = null;
+  let cleanupCaptureToken = sbx.snapCaptureToken ?? '';
 
   // Wrap the byte-moving steps: any failure after we flip to a transient state
   // ('migrating'/'starting') would otherwise strand the row there forever — no
@@ -495,6 +496,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       await Bun.sleep(250);
     }
   }
+  cleanupCaptureToken = cur.snapCaptureToken ?? '';
   const refsFresh = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt));
   const haveS3Refs = hasCompleteImmutableResumeRefs(cur) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
@@ -680,7 +682,14 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // host-agent skips the delete if the dir's rootfs was (re)written after it.
   await enqueueHostCommand({
     hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
-    payload: { sandboxId, notAfterMs: Date.now() },
+    payload: {
+      sandboxId,
+      notAfterMs: Date.now(),
+      // A delayed at-least-once cleanup may arrive after A -> B -> A and a
+      // second stop. The source agent deletes only if its durable local marker
+      // still names this exact stopped incarnation.
+      expectedCaptureToken: cleanupCaptureToken,
+    },
   });
 
   const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);

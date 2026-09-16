@@ -1,9 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -30,6 +32,7 @@ type stopSnapRestoreJournal struct {
 	CaptureToken         string `json:"capture_token"`
 	CandidateBase        string `json:"candidate_base"`
 	Phase                string `json:"phase"`
+	RollbackFromPhase    string `json:"rollback_from_phase,omitempty"`
 	OldRootfs            bool   `json:"old_rootfs"`
 	OldRootfsETag        bool   `json:"old_rootfs_etag"`
 	OldRootfsManifestSHA bool   `json:"old_rootfs_manifest_sha"`
@@ -37,9 +40,7 @@ type stopSnapRestoreJournal struct {
 }
 
 type localStopSnapshotObservation struct {
-	RootfsExists   bool
-	StopMetaExists bool
-	Incarnation    string
+	Identity string
 }
 
 type snapshotStartLifecycleResult struct {
@@ -259,13 +260,69 @@ func localStopSnapshotUsableForRefs(jailDir string, refs SnapRefs) (bool, error)
 }
 
 func observeLocalStopSnapshot(jailDir string) localStopSnapshotObservation {
-	rootfs, _ := statExists(filepath.Join(jailDir, "rootfs.ext4"))
-	stopMeta, _ := statExists(filepath.Join(jailDir, "stop-snap", "stop-meta.json"))
-	b, _ := os.ReadFile(snapshotIncarnationPath(filepath.Join(jailDir, "stop-snap")))
-	return localStopSnapshotObservation{RootfsExists: rootfs, StopMetaExists: stopMeta, Incarnation: string(b)}
+	// Standalone fetch releases the lifecycle lock while bytes materialize. A
+	// local stop may replace a legacy snapshot (which has no incarnation marker)
+	// in that interval, so existence + marker text is not a sufficient optimistic
+	// fence. Hash the small identity files and record size/mtime for the large
+	// disk and memory image. Publication rechecks this exact observation under
+	// the lifecycle lock and refuses to overwrite anything that changed.
+	h := sha256.New()
+	for _, path := range []string{
+		filepath.Join(jailDir, "rootfs.ext4"),
+		filepath.Join(jailDir, "rootfs.ext4.manifest-etag"),
+		filepath.Join(jailDir, "rootfs.ext4.manifest-sha256"),
+		filepath.Join(jailDir, "stop-snap", "memory-ranges"),
+		snapshotIncarnationPath(filepath.Join(jailDir, "stop-snap")),
+		filepath.Join(jailDir, "stop-snap", "config.json"),
+		filepath.Join(jailDir, "stop-snap", "state.json"),
+		filepath.Join(jailDir, "stop-snap", "stop-meta.json"),
+	} {
+		info, err := os.Lstat(path)
+		fmt.Fprintf(h, "%s\x00", filepath.Base(path))
+		if err != nil {
+			fmt.Fprintf(h, "error=%v\x00", err)
+			continue
+		}
+		fmt.Fprintf(h, "mode=%d size=%d mtime=%d\x00", info.Mode(), info.Size(), info.ModTime().UnixNano())
+		if info.Mode().IsRegular() && info.Size() <= 16<<20 {
+			f, openErr := os.Open(path)
+			if openErr != nil {
+				fmt.Fprintf(h, "open=%v\x00", openErr)
+				continue
+			}
+			_, copyErr := io.Copy(h, f)
+			closeErr := f.Close()
+			fmt.Fprintf(h, "copy=%v close=%v\x00", copyErr, closeErr)
+		}
+	}
+	return localStopSnapshotObservation{Identity: fmt.Sprintf("%x", h.Sum(nil))}
 }
 
 func sameLocalStopSnapshot(a, b localStopSnapshotObservation) bool { return a == b }
+
+func migratedSandboxDirCleanupAllowed(sandboxID, jailDir string, notAfterMs int64, expectedCaptureToken string) (bool, string) {
+	if notAfterMs <= 0 {
+		return false, "missing-cutoff"
+	}
+	if expectedCaptureToken == "" {
+		return false, "missing-capture-fence"
+	}
+	if snapshotSandboxRunning(sandboxID, jailDir) {
+		return false, "sandbox-running"
+	}
+	marker, err := readStopSnapMarker(filepath.Join(jailDir, "stop-snap"))
+	if err != nil || marker.CaptureToken != expectedCaptureToken {
+		return false, "capture-changed"
+	}
+	rootfs, err := os.Lstat(filepath.Join(jailDir, "rootfs.ext4"))
+	if err != nil || !rootfs.Mode().IsRegular() {
+		return false, "rootfs-ambiguous"
+	}
+	if rootfs.ModTime().UnixMilli() > notAfterMs {
+		return false, "round-trip-guard"
+	}
+	return true, ""
+}
 
 // runSnapshotStartLifecycle is the host command's stopped->running critical
 // section. It owns one uninterrupted lifecycle lock from journal recovery and
@@ -338,6 +395,25 @@ func validateStopSnapshotSidecar(snapDir string) (stopSnapMeta, error) {
 				err = errors.New("expected JSON object")
 			}
 			return stopSnapMeta{}, fmt.Errorf("required sidecar %s: %w", name, err)
+		}
+		switch name {
+		case "config.json":
+			// These two objects are stable CH restore inputs across the supported
+			// versions. Requiring their presence rejects `{}` before replacing a
+			// usable local generation without pinning optional/device fields that
+			// legitimately vary by runtime and CH release.
+			for _, field := range []string{"cpus", "memory"} {
+				var value map[string]json.RawMessage
+				if raw, ok := object[field]; !ok || json.Unmarshal(raw, &value) != nil || len(value) == 0 {
+					return stopSnapMeta{}, fmt.Errorf("required sidecar config.json has no %s object", field)
+				}
+			}
+		case "state.json":
+			// CH's serialized state keys have changed over time, but an empty
+			// object cannot describe any resumable VM on any supported version.
+			if len(object) == 0 {
+				return stopSnapMeta{}, errors.New("required sidecar state.json is empty")
+			}
 		}
 	}
 	var meta stopSnapMeta
@@ -439,12 +515,19 @@ func validateRestoreJournal(jailDir string, journal stopSnapRestoreJournal) (str
 		journal.Generation == "" || !resumeGenerationPattern.MatchString(journal.Generation) {
 		return "", errors.New("invalid stop snapshot restore journal")
 	}
-	knownPhase := journal.Phase == "prepared" || journal.Phase == "committed"
+	knownForwardPhase := journal.Phase == "prepared" || journal.Phase == "committed"
 	for _, phase := range []string{"old_rootfs_moved", "old_rootfs_etag_moved", "old_rootfs_sha_moved", "new_rootfs_live", "new_rootfs_etag_live", "new_rootfs_sha_live", "old_snap_moved", "new_snap_live"} {
-		knownPhase = knownPhase || journal.Phase == phase
+		knownForwardPhase = knownForwardPhase || journal.Phase == phase
 	}
-	if !knownPhase {
+	knownRollbackPhase := false
+	for _, phase := range []string{"rollback_rootfs", "rollback_rootfs_etag", "rollback_rootfs_sha", "rollback_snap"} {
+		knownRollbackPhase = knownRollbackPhase || journal.Phase == phase
+	}
+	if !knownForwardPhase && !knownRollbackPhase {
 		return "", errors.New("invalid stop snapshot restore journal phase")
+	}
+	if knownRollbackPhase && !restoreForwardPhaseKnown(journal.RollbackFromPhase) {
+		return "", errors.New("rollback journal is missing its forward publication phase")
 	}
 	candidate := filepath.Join(jailDir, journal.CandidateBase)
 	rel, err := filepath.Rel(jailDir, candidate)
@@ -503,7 +586,37 @@ func restorePhaseReached(current, target string) bool {
 	return currentIndex >= targetIndex && targetIndex >= 0
 }
 
-func restoreOldComponent(live, backup string, oldPresent, moveRecorded bool) error {
+func restoreForwardPhaseKnown(phase string) bool {
+	for _, known := range []string{"prepared", "old_rootfs_moved", "old_rootfs_etag_moved", "old_rootfs_sha_moved", "new_rootfs_live", "new_rootfs_etag_live", "new_rootfs_sha_live", "old_snap_moved", "new_snap_live"} {
+		if phase == known {
+			return true
+		}
+	}
+	return false
+}
+
+func validateOldComponentForRollback(live, backup string, oldPresent, moveRecorded bool) error {
+	backupPresent, err := statExists(backup)
+	if err != nil {
+		return err
+	}
+	if backupPresent || !oldPresent {
+		return nil
+	}
+	livePresent, err := statExists(live)
+	if err != nil {
+		return err
+	}
+	if moveRecorded {
+		return errors.New("journal records old component moved but backup is missing")
+	}
+	if !livePresent {
+		return errors.New("old component is missing from both live and backup paths")
+	}
+	return nil
+}
+
+func restoreOldComponent(live, backup string, oldPresent bool) error {
 	backupPresent, err := statExists(backup)
 	if err != nil {
 		return err
@@ -518,10 +631,10 @@ func restoreOldComponent(live, backup string, oldPresent, moveRecorded bool) err
 		return syncRenameParents(backup, live)
 	}
 	if !oldPresent {
-		return os.RemoveAll(live)
-	}
-	if moveRecorded {
-		return errors.New("journal records old component moved but backup is missing")
+		if err := os.RemoveAll(live); err != nil {
+			return err
+		}
+		return syncDirectory(filepath.Dir(live))
 	}
 	livePresent, err := statExists(live)
 	if err != nil {
@@ -546,17 +659,47 @@ func recoverSnapshotRestoreTransaction(sandboxID, jailDir string) error {
 	}
 	if journal.Phase != "committed" {
 		components := []struct {
-			live, backup, movedPhase string
-			old                      bool
+			live, backup, movedPhase, rollbackPhase string
+			old                                     bool
 		}{
-			{filepath.Join(jailDir, "rootfs.ext4"), filepath.Join(candidate, "old-rootfs.ext4"), "old_rootfs_moved", journal.OldRootfs},
-			{filepath.Join(jailDir, "rootfs.ext4.manifest-etag"), filepath.Join(candidate, "old-rootfs.ext4.manifest-etag"), "old_rootfs_etag_moved", journal.OldRootfsETag},
-			{filepath.Join(jailDir, "rootfs.ext4.manifest-sha256"), filepath.Join(candidate, "old-rootfs.ext4.manifest-sha256"), "old_rootfs_sha_moved", journal.OldRootfsManifestSHA},
-			{filepath.Join(jailDir, "stop-snap"), filepath.Join(candidate, "old-stop-snap"), "old_snap_moved", journal.OldSnapDir},
+			{filepath.Join(jailDir, "rootfs.ext4"), filepath.Join(candidate, "old-rootfs.ext4"), "old_rootfs_moved", "rollback_rootfs", journal.OldRootfs},
+			{filepath.Join(jailDir, "rootfs.ext4.manifest-etag"), filepath.Join(candidate, "old-rootfs.ext4.manifest-etag"), "old_rootfs_etag_moved", "rollback_rootfs_etag", journal.OldRootfsETag},
+			{filepath.Join(jailDir, "rootfs.ext4.manifest-sha256"), filepath.Join(candidate, "old-rootfs.ext4.manifest-sha256"), "old_rootfs_sha_moved", "rollback_rootfs_sha", journal.OldRootfsManifestSHA},
+			{filepath.Join(jailDir, "stop-snap"), filepath.Join(candidate, "old-stop-snap"), "old_snap_moved", "rollback_snap", journal.OldSnapDir},
 		}
-		for _, component := range components {
-			if err := restoreOldComponent(component.live, component.backup, component.old, restorePhaseReached(journal.Phase, component.movedPhase)); err != nil {
+		start := 0
+		for i, component := range components {
+			if journal.Phase == component.rollbackPhase {
+				start = i
+				break
+			}
+		}
+		forwardPhase := journal.RollbackFromPhase
+		if forwardPhase == "" {
+			forwardPhase = journal.Phase
+		}
+		for i := start; i < len(components); i++ {
+			component := components[i]
+			intentAlreadyDurable := journal.Phase == component.rollbackPhase
+			if !intentAlreadyDurable {
+				// Before recording rollback intent, preserve the old fail-closed
+				// check: a forward journal that says an old component moved must
+				// still have either its backup or an un-moved live original.
+				if err := validateOldComponentForRollback(component.live, component.backup, component.old, restorePhaseReached(forwardPhase, component.movedPhase)); err != nil {
+					return fmt.Errorf("rollback preflight %s: %w", filepath.Base(component.live), err)
+				}
+				if journal.RollbackFromPhase == "" {
+					journal.RollbackFromPhase = forwardPhase
+				}
+				if err := updateRestoreJournal(jailDir, &journal, component.rollbackPhase); err != nil {
+					return fmt.Errorf("record rollback intent for %s: %w", filepath.Base(component.live), err)
+				}
+			}
+			if err := restoreOldComponent(component.live, component.backup, component.old); err != nil {
 				return fmt.Errorf("rollback %s: %w", filepath.Base(component.live), err)
+			}
+			if err := snapshotRestorePublishHook("after_" + component.rollbackPhase); err != nil {
+				return err
 			}
 		}
 	}

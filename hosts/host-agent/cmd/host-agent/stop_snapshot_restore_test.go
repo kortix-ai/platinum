@@ -27,7 +27,7 @@ func writeRestoreTestGeneration(t *testing.T, base, label string) {
 	writeRestoreTestFile(t, filepath.Join(base, "rootfs.ext4.manifest-etag"), label+"-etag")
 	writeRestoreTestFile(t, filepath.Join(base, "rootfs.ext4.manifest-sha256"), label+"-sha")
 	snap := filepath.Join(base, "stop-snap")
-	writeRestoreTestFile(t, filepath.Join(snap, "config.json"), `{"generation":"`+label+`"}`)
+	writeRestoreTestFile(t, filepath.Join(snap, "config.json"), `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576},"generation":"`+label+`"}`)
 	writeRestoreTestFile(t, filepath.Join(snap, "state.json"), `{"generation":"`+label+`"}`)
 	writeRestoreTestFile(t, filepath.Join(snap, "stop-meta.json"), `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/x/rootfs.ext4"}`)
 	writeRestoreTestFile(t, filepath.Join(snap, "memory-ranges"), label+"-memory")
@@ -100,11 +100,11 @@ func TestSnapshotRestoreCrashRecoveryNeverLeavesMixedGeneration(t *testing.T) {
 				}
 				root, memory, config := restoreTestContents(t, jail)
 				if phase == "committed" {
-					if root != "new-root" || memory != "new-memory" || config != `{"generation":"new"}` {
+					if root != "new-root" || memory != "new-memory" || config != `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576},"generation":"new"}` {
 						t.Fatalf("committed generation not preserved: root=%q memory=%q config=%q", root, memory, config)
 					}
 				} else if oldPresent {
-					if root != "old-root" || memory != "old-memory" || config != `{"generation":"old"}` {
+					if root != "old-root" || memory != "old-memory" || config != `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576},"generation":"old"}` {
 						t.Fatalf("old generation not restored: root=%q memory=%q config=%q", root, memory, config)
 					}
 				} else if root != "<missing>" || memory != "<missing>" || config != "<missing>" {
@@ -112,6 +112,74 @@ func TestSnapshotRestoreCrashRecoveryNeverLeavesMixedGeneration(t *testing.T) {
 				}
 				if _, err := os.Stat(snapshotRestoreJournalPath(jail)); !os.IsNotExist(err) {
 					t.Fatalf("journal survived recovery: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshotRestoreRollbackIsRestartSafeAcrossEveryRename(t *testing.T) {
+	phases := []string{
+		"rollback_rootfs", "after_rollback_rootfs",
+		"rollback_rootfs_etag", "after_rollback_rootfs_etag",
+		"rollback_rootfs_sha", "after_rollback_rootfs_sha",
+		"rollback_snap", "after_rollback_snap",
+	}
+	for _, oldPresent := range []bool{false, true} {
+		for _, phase := range phases {
+			name := phase
+			if oldPresent {
+				name = "old_present/" + name
+			} else {
+				name = "old_absent/" + name
+			}
+			t.Run(name, func(t *testing.T) {
+				jail := t.TempDir()
+				if oldPresent {
+					writeRestoreTestGeneration(t, jail, "old")
+				}
+				candidate, err := newSnapshotRestoreCandidate(jail, restoreTestGeneration)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRestoreTestGeneration(t, candidate, "new")
+				previousHook := snapshotRestorePublishHook
+				t.Cleanup(func() { snapshotRestorePublishHook = previousHook })
+				snapshotRestorePublishHook = func(at string) error {
+					if at == "new_snap_live" {
+						return errors.New("interrupt completed forward publication before commit")
+					}
+					return nil
+				}
+				if err := publishStagedSnapshot(jail, candidate, SnapRefs{Generation: restoreTestGeneration}); err == nil {
+					t.Fatal("forward publication unexpectedly committed")
+				}
+				snapshotRestorePublishHook = func(at string) error {
+					if at == phase {
+						return errors.New("simulated rollback process interruption")
+					}
+					return nil
+				}
+				if err := recoverSnapshotRestoreTransaction("sbx-rollback-test", jail); err == nil {
+					t.Fatalf("rollback reached completion instead of interrupting at %s", phase)
+				}
+				snapshotRestorePublishHook = previousHook
+				if err := recoverSnapshotRestoreTransaction("sbx-rollback-test", jail); err != nil {
+					t.Fatalf("resume rollback after %s: %v", phase, err)
+				}
+				if err := recoverSnapshotRestoreTransaction("sbx-rollback-test", jail); err != nil {
+					t.Fatalf("idempotent recovery after %s: %v", phase, err)
+				}
+				root, memory, config := restoreTestContents(t, jail)
+				if oldPresent {
+					if root != "old-root" || memory != "old-memory" || config != `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576},"generation":"old"}` {
+						t.Fatalf("old generation not restored after %s: root=%q memory=%q config=%q", phase, root, memory, config)
+					}
+				} else if root != "<missing>" || memory != "<missing>" || config != "<missing>" {
+					t.Fatalf("rollback invented a generation after %s: root=%q memory=%q config=%q", phase, root, memory, config)
+				}
+				if _, err := os.Stat(snapshotRestoreJournalPath(jail)); !os.IsNotExist(err) {
+					t.Fatalf("journal survived resumed rollback after %s: %v", phase, err)
 				}
 			})
 		}
@@ -529,4 +597,66 @@ func TestLocalSnapshotStartBypassesSaturatedHeavyGate(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("local snapshot start waited behind an unrelated saturated transfer gate")
 	}
+}
+
+func TestDelayedMigrationCleanupCannotDeleteRunningOrNewerIncarnation(t *testing.T) {
+	const id = "sbx-delayed-migration-cleanup"
+	writeStopped := func(t *testing.T, token string) (string, int64) {
+		t.Helper()
+		jail := t.TempDir()
+		writeRestoreTestGeneration(t, jail, "source")
+		if err := writeLocalStopCapture(filepath.Join(jail, "stop-snap"), token); err != nil {
+			t.Fatal(err)
+		}
+		rootfs := filepath.Join(jail, "rootfs.ext4")
+		old := time.Now().Add(-time.Minute)
+		if err := os.Chtimes(rootfs, old, old); err != nil {
+			t.Fatal(err)
+		}
+		return jail, time.Now().UnixMilli()
+	}
+
+	t.Run("exact stopped incarnation is eligible", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "capture-a")
+		allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff, "capture-a")
+		if !allowed || reason != "" {
+			t.Fatalf("exact stopped incarnation refused: allowed=%t reason=%q", allowed, reason)
+		}
+	})
+
+	t.Run("missing durable fences fail closed", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "capture-a")
+		for _, tc := range []struct {
+			cutoff int64
+			token  string
+		}{
+			{0, "capture-a"},
+			{cutoff, ""},
+			{cutoff, "capture-newer"},
+		} {
+			if allowed, _ := migratedSandboxDirCleanupAllowed(id, jail, tc.cutoff, tc.token); allowed {
+				t.Fatalf("ambiguous cleanup allowed: cutoff=%d token=%q", tc.cutoff, tc.token)
+			}
+		}
+	})
+
+	t.Run("running sandbox is never cleanup eligible", func(t *testing.T) {
+		jail, cutoff := writeStopped(t, "capture-a")
+		vmsMu.Lock()
+		previous := vms[id]
+		vms[id] = &vmEntry{jailDir: jail}
+		vmsMu.Unlock()
+		t.Cleanup(func() {
+			vmsMu.Lock()
+			if previous == nil {
+				delete(vms, id)
+			} else {
+				vms[id] = previous
+			}
+			vmsMu.Unlock()
+		})
+		if allowed, reason := migratedSandboxDirCleanupAllowed(id, jail, cutoff, "capture-a"); allowed || reason != "sandbox-running" {
+			t.Fatalf("running cleanup decision: allowed=%t reason=%q", allowed, reason)
+		}
+	})
 }

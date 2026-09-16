@@ -143,8 +143,8 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
 		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx-warm/rootfs.ext4"}`},
 	})
 	sidecarSum := sha256.Sum256(sidecarBody)

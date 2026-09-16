@@ -3914,8 +3914,9 @@ func handle(ctx context.Context, c hostCommand) {
 	case "sandbox.delete_dir":
 		// Remove a sandbox's jail dir on this host. Used for cleanup after migration.
 		var p struct {
-			SandboxID  string `json:"sandboxId"`
-			NotAfterMs int64  `json:"notAfterMs"`
+			SandboxID            string `json:"sandboxId"`
+			NotAfterMs           int64  `json:"notAfterMs"`
+			ExpectedCaptureToken string `json:"expectedCaptureToken"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		dir := filepath.Join(dataRoot, "vms", p.SandboxID)
@@ -3925,12 +3926,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// must NOT wipe a dir the sandbox round-tripped back to (A→B→A) and
 		// re-materialized. If the rootfs was (re)written AFTER the migration
 		// scheduled this cleanup, the dir is the fresh copy — skip the delete.
-		if p.NotAfterMs > 0 {
-			if fi, err := os.Stat(filepath.Join(dir, "rootfs.ext4")); err == nil && fi.ModTime().UnixMilli() > p.NotAfterMs {
-				log.Printf("[host-agent] delete_dir %s SKIPPED: rootfs re-materialized after cleanup was scheduled (round-trip guard)", p.SandboxID)
-				result = map[string]any{"ok": true, "skipped": "round-trip-guard"}
-				break
-			}
+		if allowed, reason := migratedSandboxDirCleanupAllowed(p.SandboxID, dir, p.NotAfterMs, p.ExpectedCaptureToken); !allowed {
+			log.Printf("[host-agent] delete_dir %s SKIPPED: %s", p.SandboxID, reason)
+			result = map[string]any{"ok": true, "skipped": reason}
+			break
 		}
 		_ = os.RemoveAll(dir)
 		releaseStoppedIPHold(p.SandboxID) // the box lives on another host now
