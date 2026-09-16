@@ -13,7 +13,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
-import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
@@ -2526,11 +2526,39 @@ const CasTierPanel = ({ token }) => {
     </div>`;
 };
 
+// Native dialog supplies focus containment, Escape dismissal, and focus return.
+const CacheStatisticsModal = ({ token, onClose }) => {
+  const dialogRef = useRef(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  return html`
+    <dialog ref=${dialogRef} aria-labelledby="cache-statistics-title"
+      class="m-auto p-0 border-0 bg-transparent text-inherit backdrop:bg-black/80"
+      style=${{ width: 'calc(100% - 2rem)', maxWidth: '960px', maxHeight: 'calc(100dvh - 2rem)' }}
+      onCancel=${(e) => { e.preventDefault(); onClose(); }}
+      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="modal-shell" style=${{ maxWidth: 'none', maxHeight: 'calc(100dvh - 2rem)' }}>
+        <div class="modal-head">
+          <h2 id="cache-statistics-title" class="text-[11px] uppercase tracking-wider text-zinc-400">cache statistics</h2>
+          <button type="button" onClick=${onClose} class="icon-btn" aria-label="Close cache statistics">
+            <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+          </button>
+        </div>
+        <div class="overflow-y-auto min-h-0"><${CasTierPanel} token=${token} /></div>
+      </div>
+    </dialog>`;
+};
+
 const CacheNodesTab = ({ token, onAdd, hosts }) => {
   const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
   const rows = data?.nodes || [];
   const [editing, setEditing] = useState(null);
   const [planning, setPlanning] = useState(null);
+  const [showStatistics, setShowStatistics] = useState(false);
   const isPending = (row) => CACHE_PENDING_STATES.has(row.state);
   const registered = rows.filter((r) => !isPending(r));
 
@@ -2556,13 +2584,13 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
 
   return html`
     <div>
-      <${CasTierPanel} token=${token} />
       <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
         <div class="text-[11px] text-zinc-500 sm:mr-auto">
           ${registered.length} registered · immutable CAS only · disposable L2 · S3 remains authoritative
           <div class="text-[9px] text-zinc-600 mt-0.5">endpoint and capacity are bound when you choose a disk, not typed on the box</div>
         </div>
         <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
+        <${Btn} onClick=${() => setShowStatistics(true)} aria-haspopup="dialog"><${TrendingUp} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />cache statistics<//>
         <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add cache node<//>
       </div>
       ${darkRegions.map((rg) => html`
@@ -2581,6 +2609,7 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
             ? html`<${PendingCacheNodeCard} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`
             : html`<${CacheNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} />`)}
         </div>`}
+      ${showStatistics && html`<${CacheStatisticsModal} token=${token} onClose=${() => setShowStatistics(false)} />`}
       ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
       ${planning && html`<${DiskPickerModal} token=${token} tokenId=${planning.token_id} nodeId=${planning.node_id ?? planning.id} inventory=${planning.inventory} inventorySourceIp=${planning.inventory_source_ip} inventoryReportedAt=${planning.inventory_reported_at} onClose=${() => setPlanning(null)} onPlanned=${() => { setPlanning(null); reload(); }} />`}
     </div>`;
