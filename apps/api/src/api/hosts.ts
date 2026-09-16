@@ -2,6 +2,7 @@
 // The host agent uses these to register, heartbeat, and poll/complete commands.
 
 import { Hono } from 'hono';
+import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db } from '../db/client';
@@ -4023,6 +4024,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
+    // The transaction above is COMMITTED. Anyone holding a request open for
+    // this command (waitForCommand) or for this sandbox's state (maybeWait)
+    // can re-read now instead of on their next poll tick — sandboxEvents.ts.
+    notifyCommand(body.commandId);
+    const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
+    if (changedSandboxId) notifySandbox(changedSandboxId);
 
     // Shared Volume handoff is intentionally after the completion transaction:
     // the host must observe a committed running row before it receives a

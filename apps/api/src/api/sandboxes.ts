@@ -2,6 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { Hono } from 'hono';
+import { waitForSandboxEvent, SANDBOX_STATE_BACKSTOP_MS } from '../sandboxEvents';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
@@ -1081,7 +1082,10 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
     if (!s) return state;
     state = s.state;
     if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
-    await Bun.sleep(50);
+    // Sleep until the host's completion handler says this row changed, or the
+    // backstop passes — then re-read. One create used to spend 18 of its ~35
+    // database round trips in this loop (sandboxEvents.ts).
+    await waitForSandboxEvent(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
   }
   return state;
 }
@@ -1220,22 +1224,36 @@ function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifest
 type LiveVolumeAttachment = VolumeAttachmentManifestEntry & { state: string; error: string | null };
 
 async function currentVolumeAttachmentManifest(sandboxId: string): Promise<LiveVolumeAttachment[]> {
-  const rows = await db.select({
-    volumeId: volumes.id,
-    type: volumes.type,
-    driver: volumes.driver,
-    mountPath: volumeAttachments.mountPath,
-    subpath: volumeAttachments.subpath,
-    mode: volumeAttachments.mode,
-    state: volumeAttachments.state,
-    error: volumeAttachments.error,
-  }).from(volumeAttachments)
-    .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
-    .where(and(
-      eq(volumeAttachments.sandboxId, sandboxId),
-      isNull(volumeAttachments.detachedAt),
+  // The two reads are independent (live attachments; legacy `attached_to`
+  // volumes), so they go out together: one round-trip latency, not two. GET
+  // /:id runs this on every call.
+  const [rows, legacy] = await Promise.all([
+    db.select({
+      volumeId: volumes.id,
+      type: volumes.type,
+      driver: volumes.driver,
+      mountPath: volumeAttachments.mountPath,
+      subpath: volumeAttachments.subpath,
+      mode: volumeAttachments.mode,
+      state: volumeAttachments.state,
+      error: volumeAttachments.error,
+    }).from(volumeAttachments)
+      .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
+      .where(and(
+        eq(volumeAttachments.sandboxId, sandboxId),
+        isNull(volumeAttachments.detachedAt),
+        isNull(volumes.deletedAt),
+      )),
+    db.select({
+      volumeId: volumes.id,
+      type: volumes.type,
+      mountPath: volumes.mountPath,
+    }).from(volumes).where(and(
+      eq(volumes.attachedTo, sandboxId),
+      eq(volumes.type, 'local'),
       isNull(volumes.deletedAt),
-    ));
+    )),
+  ]);
   const raw = rows.map((r) => ({
     volumeId: r.volumeId,
     type: r.type,
@@ -1251,15 +1269,6 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<LiveV
     rows.map((r) => [`${r.volumeId}\u0000${r.mountPath}`, { state: r.state, error: r.error ?? null }]),
   );
   const seen = new Set(raw.map((a) => `${a.volumeId}\u0000${a.mountPath}`));
-  const legacy = await db.select({
-    volumeId: volumes.id,
-    type: volumes.type,
-    mountPath: volumes.mountPath,
-  }).from(volumes).where(and(
-    eq(volumes.attachedTo, sandboxId),
-    eq(volumes.type, 'local'),
-    isNull(volumes.deletedAt),
-  ));
   for (const row of legacy) {
     const entry = {
       volumeId: row.volumeId, type: row.type, driver: 'local', mountPath: row.mountPath ?? '/mnt/data', subpath: '', mode: 'rw',
@@ -3909,17 +3918,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
-    if (sbx.templateId) {
-      const [t] = await db.select({ name: templates.name })
-        .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-      if (t) (sbx as any).templateName = t.name;
-    }
-    // Ask the guest directly when readiness is still pending and the sandbox is
-    // young — otherwise this answers from a cache the host only refreshes every
-    // 30s, which is what made a 6s-ready sandbox report not-ready for 30s.
-    // Single-sandbox GET only: the LIST endpoint must never fan out guest RPCs.
-    const fresh = await freshenReadinessIfPending(sbx as any);
-    const volumeAttachments = await currentVolumeAttachmentManifest(sbx.id);
+    // Three independent lookups, ONE round-trip latency instead of three. This
+    // route was six sequential database reads (150 ms on prod at 14 ms each;
+    // ~550 ms from a US control plane on the Frankfurt database), and nothing
+    // after the row load depends on anything else after it.
+    //   - the template's name (the list endpoint adds the same field)
+    //   - the guest readiness probe, only while readiness is pending and the
+    //     sandbox is young — otherwise this answers from a cache the host only
+    //     refreshes every 30 s, which is what made a 6 s-ready sandbox report
+    //     not-ready for 30 s. Single-sandbox GET only: LIST must never fan out
+    //     guest RPCs.
+    //   - the volume attachment manifest
+    const [tpl, fresh, volumeAttachments] = await Promise.all([
+      sbx.templateId
+        ? db.select({ name: templates.name }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1).then((r) => r[0] ?? null)
+        : Promise.resolve(null),
+      freshenReadinessIfPending(sbx as any),
+      currentVolumeAttachmentManifest(sbx.id),
+    ]);
+    if (tpl) (fresh as any).templateName = tpl.name;
     return c.json({
       ...withPublicRegion(fresh),
       // `state` and `error` are here because without them a hung mount was
