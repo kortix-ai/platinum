@@ -74,6 +74,17 @@ test('pump is idempotent once complete — a late drain does not re-send', () =>
   expect(sock.received()).toBe(afterFirst);
 });
 
+test('does not concatenate the request body into a second full-size allocation', () => {
+  const preamble = new Uint8Array([1, 2, 3]);
+  const body = new Uint8Array(1024 * 1024).fill(4);
+  const offered: Uint8Array[] = [];
+  const writer = createBackpressuredWriter([preamble, body]);
+  expect(writer.pump((b) => { offered.push(b); return b.length; })).toBe(true);
+  expect(offered[0].buffer).toBe(preamble.buffer);
+  expect(offered[1].buffer).toBe(body.buffer);
+  expect(writer.remaining()).toBe(0);
+});
+
 test('a write() that returns 0 (buffer full) pauses without dropping bytes', () => {
   const preamble = new TextEncoder().encode('POST /x HTTP/1.1\r\n\r\n');
   const body = new Uint8Array(500).fill(9);
