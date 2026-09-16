@@ -3,8 +3,8 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests,
-  fileUploadSpoolStats, FILE_UPLOAD_SPOOL_CHUNK_BYTES,
-  FileUploadLengthMismatch, spoolFileUpload,
+  acquireFileUploadSpool, fileUploadSpoolStats, FILE_UPLOAD_SPOOL_BYTES, FILE_UPLOAD_SPOOL_CHUNK_BYTES,
+  FileUploadLengthMismatch, FileUploadTooLarge, spoolFileUpload,
 } from './fileUploadSpool';
 
 let root = '';
@@ -49,4 +49,19 @@ test('a truncated client body is removed before any guest write can begin', asyn
 test('unknown-length chunked uploads are accepted and given their actual replay size', async () => {
   const spool = await spoolFileUpload(streamOf(new Uint8Array([1]), new Uint8Array([2, 3])), null);
   try { expect(spool.size).toBe(3); } finally { await spool.dispose(); }
+});
+
+test('a queued disconnected upload is removed immediately', async () => {
+  const held = await Promise.all([acquireFileUploadSpool(FILE_UPLOAD_SPOOL_BYTES / 2), acquireFileUploadSpool(FILE_UPLOAD_SPOOL_BYTES / 2)]);
+  const abort = new AbortController();
+  const waiting = acquireFileUploadSpool(1, 500, abort.signal);
+  abort.abort();
+  await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+  expect(fileUploadSpoolStats().waiters).toBe(0);
+  for (const release of held) release();
+});
+
+test('a body larger than its declared reservation is rejected before it is written', async () => {
+  await expect(spoolFileUpload(streamOf(new Uint8Array([1, 2])), 1)).rejects.toBeInstanceOf(FileUploadTooLarge);
+  expect(readdirSync(root)).toEqual([]);
 });

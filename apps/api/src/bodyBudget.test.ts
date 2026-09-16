@@ -105,8 +105,8 @@ test('a late unknown-length settlement never lets aggregate held bytes exceed th
 });
 
 test('non-finite admission and settlement values cannot poison global accounting', async () => {
-  const lease = await acquireBodyBudget(Number.NaN);
-  expect(bodyBudgetStats().inUseBytes).toBe(0);
+  await expect(acquireBodyBudget(Number.NaN)).rejects.toThrow('invalid body size');
+  const lease = await acquireBodyBudget(0);
   expect(() => lease.settle(Number.POSITIVE_INFINITY)).toThrow('invalid settled body size');
   lease();
   expect(bodyBudgetStats().inUseBytes).toBe(0);

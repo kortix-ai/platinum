@@ -89,9 +89,11 @@ type TransferWaiter = { resolve: (release: () => void) => void; reject: (e: Erro
 let activeTransfers = 0;
 const transferWaiters: TransferWaiter[] = [];
 const stats = { admitted: 0, waited: 0, refused: 0, settled: 0, peakInUse: 0, peakWaiters: 0 };
+const effectiveBudget = () => Math.max(BODY_BUDGET_BYTES, BODY_BUDGET_TRANSFER_ENVELOPE_BYTES);
 
 function finiteBytes(bytes: number): number {
-  return Number.isFinite(bytes) && bytes >= 0 ? Math.floor(bytes) : 0;
+  if (!Number.isFinite(bytes) || bytes < 0) throw new RangeError(`invalid body size ${bytes}`);
+  return Math.floor(bytes);
 }
 
 function grant(bytes: number): BodyBudgetLease {
@@ -105,7 +107,7 @@ function grant(bytes: number): BodyBudgetLease {
     released = true;
     inUse -= held;
     held = 0;
-    drain();
+    drain(); drainTransfers();
   }) as BodyBudgetLease;
   // The reservation was a guess (a declared content-length, or the pre-charge
   // below when nothing was declared). `settle` corrects it once bytes exist.
@@ -120,7 +122,7 @@ function grant(bytes: number): BodyBudgetLease {
     // Callers with an unknown-length source must either stream bounded chunks
     // or reserve their transport cap before bytes arrive.  Silently growing a
     // lease here made aggregate `inUse` exceed the budget by gigabytes.
-    if (next > held && inUse - held + next > BODY_BUDGET_BYTES) {
+    if (next > held && inUse - held + next + activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES > effectiveBudget()) {
       throw new BodyBudgetExhausted(next, 0);
     }
     const shrank = next < held;
@@ -129,14 +131,14 @@ function grant(bytes: number): BodyBudgetLease {
     if (inUse > stats.peakInUse) stats.peakInUse = inUse;
     stats.settled++;
     // Only a shrink frees capacity, and only then is there anything to wake.
-    if (shrank) drain();
+    if (shrank) { drain(); drainTransfers(); }
   };
   Object.defineProperty(release, 'heldBytes', { get: () => held });
   return release;
 }
 
 function drain() {
-  while (waiters.length && inUse + waiters[0].bytes <= BODY_BUDGET_BYTES) {
+  while (waiters.length && inUse + waiters[0].bytes + activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES <= effectiveBudget()) {
     const w = waiters.shift()!;
     clearTimeout(w.timer);
     w.signal?.removeEventListener('abort', w.onAbort!);
@@ -196,8 +198,10 @@ export function budgetBytesFor(declared: number | null | undefined, fallback = M
  */
 export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS, signal?: AbortSignal): Promise<BodyBudgetLease> {
   if (signal?.aborted) return Promise.reject(Object.assign(new Error('body admission aborted'), { name: 'AbortError' }));
-  const want = Math.min(finiteBytes(bytes), BODY_BUDGET_BYTES);
-  if (!waiters.length && inUse + want <= BODY_BUDGET_BYTES) {
+  let want: number;
+  try { want = Math.min(finiteBytes(bytes), BODY_BUDGET_BYTES); }
+  catch (error) { return Promise.reject(error); }
+  if (!waiters.length && inUse + want + activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES <= effectiveBudget()) {
     return Promise.resolve(grant(want));
   }
   if (waiters.length >= BODY_BUDGET_MAX_WAITERS) {
@@ -247,12 +251,20 @@ function grantTransfer(): () => void {
     if (released) return;
     released = true;
     activeTransfers--;
-    const next = transferWaiters.shift();
-    if (!next) return;
+    drainTransfers();
+  };
+}
+function canGrantTransfer() {
+  return activeTransfers < BODY_BUDGET_MAX_ACTIVE_TRANSFERS &&
+    inUse + (activeTransfers + 1) * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES <= effectiveBudget();
+}
+function drainTransfers() {
+  while (transferWaiters.length && canGrantTransfer()) {
+    const next = transferWaiters.shift()!;
     clearTimeout(next.timer);
     next.signal?.removeEventListener('abort', next.onAbort!);
     next.resolve(grantTransfer());
-  };
+  }
 }
 
 /**
@@ -263,7 +275,7 @@ function grantTransfer(): () => void {
  */
 export function acquireBodyTransfer(waitMs = BODY_BUDGET_WAIT_MS, signal?: AbortSignal): Promise<() => void> {
   if (signal?.aborted) return Promise.reject(Object.assign(new Error('transport admission aborted'), { name: 'AbortError' }));
-  if (!transferWaiters.length && activeTransfers < BODY_BUDGET_MAX_ACTIVE_TRANSFERS) return Promise.resolve(grantTransfer());
+  if (!transferWaiters.length && canGrantTransfer()) return Promise.resolve(grantTransfer());
   if (transferWaiters.length >= BODY_BUDGET_MAX_WAITERS) return Promise.reject(new BodyBudgetExhausted(0, 0));
   return new Promise<() => void>((resolve, reject) => {
     const w: TransferWaiter = { resolve, reject, since: Date.now(), timer: undefined as any, signal };
