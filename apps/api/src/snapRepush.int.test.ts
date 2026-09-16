@@ -6,7 +6,7 @@ import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { makeHost, makeHostCommand, makeOrg, makeTemplate } from './test/factories';
 import {
-  planRepush, selectStaleStopSnaps, SNAP_REPUSH_OPEN_PER_HOST, SNAP_REPUSH_PER_HOST_PER_PASS, SNAP_REPUSH_PRESSURED_BOOST, type StaleStopSnap,
+  planRepush, selectStaleStopSnaps, SNAP_REPUSH_OPEN_PER_HOST, SNAP_REPUSH_PER_HOST_PER_PASS, SNAP_REPUSH_PRESSURED_BOOST, SNAP_REPUSH_SELECT_PER_HOST, type StaleStopSnap,
 } from './snapRepush';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -91,6 +91,13 @@ describe('selectStaleStopSnaps', () => {
     const rows = await selectStaleStopSnaps();
     expect(ids(rows)).toEqual([PREFIX + 'longago']);
     expect(rows.find((r) => r.id === PREFIX + 'longago')!.open).toBe(1); // the in_progress one counts as open on the host
+  });
+
+  dbTest('at most the per-host window per host, oldest first — one host cannot starve another', async () => {
+    for (let i = 0; i < 12; i++) await seed(`${PREFIX}many${i}`, NEW, { stoppedMinAgo: 60 + i, uploadedMinAgo: null });
+    const mine = (await selectStaleStopSnaps()).filter((r) => r.host_id === NEW);
+    expect(mine.length).toBe(SNAP_REPUSH_SELECT_PER_HOST);
+    expect(mine[0].id).toBe(`${PREFIX}many11`); // the oldest stop first
   });
 
   dbTest('the disk_pressure cordon of the host comes through as pressured', async () => {

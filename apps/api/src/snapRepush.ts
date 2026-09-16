@@ -37,15 +37,26 @@ export const SNAP_REPUSH_INTERVAL_MS = 60_000;
 
 export type StaleStopSnap = { id: string; host_id: string; snap_capture_token: string; open: number; pressured: boolean };
 
-/** Stopped rows whose latest stop never published its refs, on hosts that can re-push. */
-export async function selectStaleStopSnaps(limit = 200): Promise<StaleStopSnap[]> {
+/** Rows a host may be asked about per pass, pressured pace included. */
+export const SNAP_REPUSH_SELECT_PER_HOST = SNAP_REPUSH_PER_HOST_PER_PASS * SNAP_REPUSH_PRESSURED_BOOST;
+
+/**
+ * Stopped rows whose latest stop never published its refs, on hosts that can
+ * re-push — the oldest few PER HOST. A single fleet-wide window ordered by
+ * stopped_at starved the host that mattered: on 2026-09-16 the 200 oldest
+ * stale rows were all on node-1/4/2r, so node-6 — the one on the disk floor —
+ * was never asked at all.
+ */
+export async function selectStaleStopSnaps(): Promise<StaleStopSnap[]> {
   return await db.execute(sql`
     WITH open AS (
       SELECT host_id, count(*)::int AS n FROM ${hostCommands}
        WHERE op = 'sandbox.push_snap' AND finished_at IS NULL
-       GROUP BY host_id)
+       GROUP BY host_id),
+    stale AS (
     SELECT s.id, s.host_id, s.snap_capture_token, COALESCE(o.n, 0)::int AS open,
-           ((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure') AS pressured
+           COALESCE((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure', false) AS pressured,
+           row_number() OVER (PARTITION BY s.host_id ORDER BY s.stopped_at ASC) AS rn
       FROM ${sandboxes} s
       JOIN ${hosts} h ON h.id = s.host_id
       LEFT JOIN open o ON o.host_id = s.host_id
@@ -62,8 +73,10 @@ export async function selectStaleStopSnaps(limit = 200): Promise<StaleStopSnap[]
          SELECT 1 FROM ${hostCommands} hc
           WHERE hc.sandbox_id = s.id AND hc.op = 'sandbox.push_snap'
             AND (hc.finished_at IS NULL OR hc.finished_at > now() - make_interval(mins => ${SNAP_REPUSH_RETRY_AFTER_MIN})))
-     ORDER BY s.stopped_at ASC
-     LIMIT ${limit}
+    )
+    SELECT id, host_id, snap_capture_token, open, pressured FROM stale
+     WHERE rn <= ${SNAP_REPUSH_SELECT_PER_HOST}
+     ORDER BY host_id, rn
   `) as unknown as StaleStopSnap[];
 }
 
