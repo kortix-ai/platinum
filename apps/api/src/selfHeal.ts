@@ -215,7 +215,8 @@ export const MIN_INTERVAL_MS = 15 * 60_000;
  * loudest signal this file can raise (handoverCountLast24h on every alert).
  * The leak is still the bug; this number is still not the fix.
  */
-export const MAX_PER_DAY = 288;
+export const BUDGET_SUSTAINED_INTERVAL_MS = 5 * 60_000;
+export const MAX_PER_DAY = Math.floor((24 * 3_600_000) / BUDGET_SUSTAINED_INTERVAL_MS);
 
 /** The window MAX_PER_DAY is counted over. */
 export const BUDGET_WINDOW_MS = 24 * 3_600_000;
