@@ -15,6 +15,7 @@ const spoolDir = mkdtempSync(join(tmpdir(), 'pt-files-stream-'));
 process.env.PT_FILE_UPLOAD_SPOOL_DIR = spoolDir;
 process.env.PT_BODY_BUDGET_MAX_TRANSFERS_PER_ORG = '2';
 process.env.PT_MAX_REQUEST_BODY_BYTES = String(64 * 1024);
+process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = String(32 * 1024);
 afterAll(() => rmSync(spoolDir, { recursive: true, force: true }));
 
 const { Hono } = await import('hono');
@@ -271,6 +272,33 @@ test('PUT whose body overruns the cap mid-stream is 413 and never reaches the gu
   const res = await app.request('/sbx_s/files?path=/tmp/up', { method: 'PUT', body: big, duplex: 'half' } as any);
   expect(res.status).toBe(413);
   expect(writes).toBe(0);
+  expect(transferReleases).toBe(transferCalls.length);
+  expectIdle();
+  expectSpoolIdle();
+});
+
+test('PUT declaring more than the host proxy carries in one write is 413 before anything is admitted', async () => {
+  let writes = 0;
+  writeImpl = async () => { writes++; };
+  const max = actualInvm.maxWriteFilePayloadBytes();
+  const payload = new Uint8Array(max + 1);
+  const res = await app.request('/sbx_s/files?path=/tmp/up', { method: 'PUT', body: payload, headers: { 'content-length': String(payload.byteLength) } });
+  expect(res.status).toBe(413);
+  expect(await res.json()).toMatchObject({ code: 'payload_too_large', max_bytes: max });
+  expect(writes).toBe(0);
+  expect(transferCalls.length).toBe(0);
+  expectIdle();
+  expectSpoolIdle();
+});
+
+test('PUT refused by the write transport guard after spooling is 413 and releases everything', async () => {
+  writeImpl = async (body, size) => {
+    await body.cancel();
+    throw new actualInvm.WriteTooLargeForTransport(size, 10);
+  };
+  const res = await app.request('/sbx_s/files?path=/tmp/up', { method: 'PUT', body: 'hello world' });
+  expect(res.status).toBe(413);
+  expect(await res.json()).toMatchObject({ code: 'payload_too_large', max_bytes: 10 });
   expect(transferReleases).toBe(transferCalls.length);
   expectIdle();
   expectSpoolIdle();
