@@ -1339,6 +1339,11 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 		// fence exists to prevent, just reached through a scheduling window instead
 		// of through the upload. Acquire on the caller; the worker owns the unlock
 		// (stageSnapUnderFence releases it the moment the clone is on disk).
+		//
+		// The fence is already held (pauseAndSave, or a retry that re-checked its
+		// capture under it). A retry still pending for an older capture of this
+		// sandbox must not fire into this one.
+		snapPushRetrySupersede(sandboxID, token)
 		go func() {
 			defer mu.Unlock()
 			uploadDir, cleanup, cerr := stageSnapUnderFence(sandboxID, jailDirSnap, fence)
@@ -1347,6 +1352,7 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 					"(this sandbox cannot be live-migrated off this host until its next stop uploads; "+
 					"evacuation degrades to archive): %v", sandboxID, cerr)
 				clearStaleSnapRefs(sandboxID, "the staging clone failed", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, cerr)
 				return
 			}
 			defer cleanup()
@@ -1367,6 +1373,7 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 				log.Printf("[host-agent] sandbox %s snap→S3 failed before it started (queued past its deadline; no cross-host "+
 					"migration for this sandbox until its next stop uploads): %v", sandboxID, serr)
 				clearStaleSnapRefs(sandboxID, "the upload never left the push queue", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, serr)
 				return
 			}
 			defer release()
@@ -1383,6 +1390,7 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 				log.Printf("[host-agent] sandbox %s snap→S3 failed (no cross-host migration for this "+
 					"sandbox until its next stop uploads; evacuation degrades to archive): %v", sandboxID, err)
 				clearStaleSnapRefs(sandboxID, "the upload failed", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, err)
 				return
 			}
 			// Only persist refs once BOTH the rootfs + memory manifests
@@ -1393,6 +1401,7 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 				log.Printf("[host-agent] sandbox %s snap→S3 partial (rootfs=%v mem=%v), not persisting refs",
 					sandboxID, refs.HasRootfs(), refs.HasMemory())
 				clearStaleSnapRefs(sandboxID, "the upload was partial", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, fmt.Errorf("partial upload rootfs=%v mem=%v", refs.HasRootfs(), refs.HasMemory()))
 				return
 			}
 			refs.CaptureToken = token
@@ -1406,7 +1415,10 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 			lifecycleUnlock()
 			if perr := postSnapRefs(sandboxID, refs, token); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, fmt.Errorf("snap-refs POST: %w", perr))
+				return
 			}
+			snapPushRetryForget(sandboxID)
 		}()
 		return true
 	}
