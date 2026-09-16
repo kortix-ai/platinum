@@ -957,6 +957,15 @@ function snapshotStartRefs(op: string | undefined, payload: unknown): SnapshotSt
   return refs as SnapshotStartRetryRefs;
 }
 
+// A second fetch cannot fix a failure that is a property of the published
+// generation itself: a missing object, a descriptor that does not match its
+// pointer, or bytes that fail validation. Retrying those only repeats the
+// download and delays the failed-start that restoreLostStopSnap keys on.
+// Transport errors on the same objects ("descriptor GET: connection reset")
+// stay retryable, so the match is on the permanent wording, not the object.
+const PERMANENT_SNAPSHOT_FETCH_FAILURE =
+  /NoSuchKey|not found|does not exist|no such key|invalid immutable|immutable resume|descriptor ETag mismatch|descriptor exceeds|descriptor decode|sidecar (?:size|sha256) mismatch|sidecar exceeds|sidecar tar missing|staged snapshot validation/i;
+
 export function retryableSnapshotStartRefs(
   op: string | undefined,
   errorMessage: string | undefined,
@@ -964,10 +973,13 @@ export function retryableSnapshotStartRefs(
 ): SnapshotStartRetryRefs | null {
   if (!(errorMessage?.startsWith('snap fetch before start:') ||
         errorMessage?.startsWith('recover interrupted stop snapshot restore:'))) return null;
+  if (PERMANENT_SNAPSHOT_FETCH_FAILURE.test(errorMessage)) return null;
   return snapshotStartRefs(op, payload);
 }
 
-function snapshotStartRefsStillCurrent(refs: SnapshotStartRetryRefs, row: any): boolean {
+// Pure identity: the row still names exactly the generation and stop epoch the
+// command was dispatched with.
+function snapshotStartRefsUnchanged(refs: SnapshotStartRetryRefs, row: any): boolean {
   return row?.snapCaptureToken === refs.captureToken &&
     row.snapRefsGeneration === refs.generation &&
     row.snapRefsRootfsKey === refs.rootfsManifestKey &&
@@ -978,9 +990,36 @@ function snapshotStartRefsStillCurrent(refs: SnapshotStartRetryRefs, row: any): 
     row.snapRefsSidecarSize === refs.sidecarSizeBytes &&
     row.snapRefsBucket === refs.s3Bucket &&
     row.snapRefsDescriptorKey === refs.descriptorKey &&
-    row.snapRefsDescriptorEtag === refs.descriptorETag &&
-    row.snapRefsUploadedAt instanceof Date &&
+    row.snapRefsDescriptorEtag === refs.descriptorETag;
+}
+
+// The refs describe the current stop: their upload landed at or after it.
+// /start and /resume only dispatch refs that satisfy this, and nothing can
+// move either timestamp while the row is 'starting' without also changing the
+// generation, so on a replay this is a no-op for every command this control
+// plane enqueued. It still refuses to re-fetch an older generation for a
+// command dispatched before refs were freshness-gated.
+function snapshotRefsFreshForStop(row: any): boolean {
+  return row?.snapRefsUploadedAt instanceof Date &&
     (!(row.stoppedAt instanceof Date) || row.snapRefsUploadedAt.getTime() >= row.stoppedAt.getTime());
+}
+
+// What the host says it actually resumed. Carried in the free-form completion
+// result so an older control plane stores it as opaque JSON; older hosts omit
+// it. Only well-formed short strings are read, and the values are used for
+// nothing but an operator event.
+type ResumedSnapshotIdentity = { captureToken: string; generation: string; from: string };
+type SnapshotEpochMismatch = { reported: string; expected: string; generation: string | null; resumedFrom: string | null };
+export function resumedSnapshotIdentity(result: unknown): ResumedSnapshotIdentity | null {
+  if (!result || typeof result !== 'object') return null;
+  const r = result as Record<string, unknown>;
+  const read = (value: unknown, pattern: RegExp) =>
+    typeof value === 'string' && value.length <= 80 && pattern.test(value) ? value : '';
+  const captureToken = read(r.resumedCaptureToken, /^[A-Za-z0-9_-]+$/);
+  const generation = read(r.resumedGeneration, /^\d{10,16}-[0-9a-f]{32}$/);
+  const from = read(r.resumedFrom, /^(?:local|fetched|legacy)$/);
+  if (!captureToken && !generation && !from) return null;
+  return { captureToken, generation, from };
 }
 
 // The absence protocol has a stricter envelope ceiling than generic host
@@ -3390,7 +3429,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const snapshotStartRetryRefs = body.status === 'failed'
       ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload)
       : null;
-    const snapshotStartCompletionRefs = snapshotStartRefs(origCmd?.op, origCmd?.payload);
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
       : snapshotStartRetryRefs ? 2
       : (origCmd?.maxAttempts ?? 1);
@@ -3406,6 +3444,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const willRetry = body.status === 'failed' && !!origCmd
       && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure;
     let staleSnapshotStartCompletion = false;
+    let snapshotEpochMismatch: SnapshotEpochMismatch | null = null;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and
@@ -3457,7 +3496,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             )).orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
           if (!owner || owner.deletedAt || owner.hostId !== hostId || owner.state !== 'starting' ||
               latestStart?.id !== body.commandId ||
-              !snapshotStartRefsStillCurrent(snapshotStartRetryRefs, owner)) {
+              !snapshotStartRefsUnchanged(snapshotStartRetryRefs, owner) ||
+              !snapshotRefsFreshForStop(owner)) {
             staleSnapshotStartCompletion = true;
             return false;
           }
@@ -3532,7 +3572,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             message: isBuild
               ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
-            context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300) },
+            context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
+              ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
         return c.json({ ok: true, retry: true, attempts: attemptsAfter });
@@ -3663,19 +3704,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.sandboxStateUpdate?.sandboxId) {
         const [lockedSandbox] = await tx.select({
           hostId: sandboxes.hostId, state: sandboxes.state,
-          deletedAt: sandboxes.deletedAt, stoppedAt: sandboxes.stoppedAt,
+          deletedAt: sandboxes.deletedAt,
           snapCaptureToken: sandboxes.snapCaptureToken,
-          snapRefsGeneration: sandboxes.snapRefsGeneration,
-          snapRefsRootfsKey: sandboxes.snapRefsRootfsKey,
-          snapRefsRootfsSize: sandboxes.snapRefsRootfsSize,
-          snapRefsMemKey: sandboxes.snapRefsMemKey,
-          snapRefsMemSize: sandboxes.snapRefsMemSize,
-          snapRefsSidecarKey: sandboxes.snapRefsSidecarKey,
-          snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
-          snapRefsBucket: sandboxes.snapRefsBucket,
-          snapRefsDescriptorKey: sandboxes.snapRefsDescriptorKey,
-          snapRefsDescriptorEtag: sandboxes.snapRefsDescriptorEtag,
-          snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
         })
           .from(sandboxes)
           .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
@@ -3684,15 +3714,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Finalize the old command, but never let its state payload cross a
         // placement generation. A late completion from source host A must not
         // mutate a sandbox now on B, release B's capacity, or alter B's mounts.
-        if (snapshotStartCompletionRefs && origCmd?.sandboxId) {
+        //
+        // A sandbox.start is recorded by LIFECYCLE OWNERSHIP alone: the row is
+        // live, still 'starting', and this is its newest start. Every route
+        // that enqueues a start claims 'starting' first, so a delete, a later
+        // stop or a newer start moves one of those and fences this completion.
+        // The snapshot refs are deliberately not part of it. By the time this
+        // arrives the host has already resumed whatever it resumed, and a
+        // refs upload landing mid-start (or refs that predate a stop whose
+        // upload has not landed) says nothing about that VM. Dropping the
+        // report would strand a running guest in 'starting' with no address.
+        // What the host resumed is checked below and made loud instead.
+        if (origCmd?.op === 'sandbox.start') {
           const [latestStart] = await tx.select({ id: hostCommands.id }).from(hostCommands)
             .where(and(
-              eq(hostCommands.sandboxId, origCmd.sandboxId),
+              eq(hostCommands.sandboxId, body.sandboxStateUpdate.sandboxId),
               eq(hostCommands.op, 'sandbox.start'),
             )).orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
           staleSnapshotStartCompletion = !lockedSandbox || !!lockedSandbox.deletedAt || lockedSandbox.state !== 'starting' ||
-            latestStart?.id !== body.commandId ||
-            !snapshotStartRefsStillCurrent(snapshotStartCompletionRefs, lockedSandbox);
+            (!!origCmd.sandboxId && origCmd.sandboxId !== body.sandboxStateUpdate.sandboxId) ||
+            latestStart?.id !== body.commandId;
         }
         sandboxStateUpdatePlacementOwned = lockedSandbox?.hostId === hostId;
         sandboxStateUpdateCausallyOwned = sandboxStateUpdatePlacementOwned
@@ -3700,6 +3741,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && (origCmd?.op !== 'sandbox.stop'
             || lockedSandbox?.state === 'stopping'
             || lockedSandbox?.state === 'migrating');
+        // Epoch check on a start this completion is about to record. Same
+        // stop epoch with a different or empty generation is the normal case
+        // of resuming a capture whose upload has not landed, so only the token
+        // is compared. A row with no token has no epoch to compare against
+        // (stopped by an older host or control plane): that stays silent, as
+        // before.
+        if (origCmd?.op === 'sandbox.start' && sandboxStateUpdateCausallyOwned
+            && body.status === 'done' && lockedSandbox?.snapCaptureToken) {
+          const resumed = resumedSnapshotIdentity(body.result);
+          if (resumed?.captureToken && resumed.captureToken !== lockedSandbox.snapCaptureToken) {
+            snapshotEpochMismatch = {
+              reported: resumed.captureToken,
+              expected: lockedSandbox.snapCaptureToken,
+              generation: resumed.generation || null,
+              resumedFrom: resumed.from || null,
+            };
+          }
+        }
       }
 
       // Bridge a successful exact materialization to placement immediately.
@@ -4170,6 +4229,25 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
+
+    // The start was recorded above; this only makes a resumed capture that is
+    // not the row's current stop epoch visible. Severity error: it means the
+    // guest may be running on bytes older than its latest stop.
+    // (Assigned inside the transaction callback, which narrowing cannot see.)
+    const epochMismatch = snapshotEpochMismatch as SnapshotEpochMismatch | null;
+    if (epochMismatch && origCmd) {
+      const { recordHostEvent } = await import('../hostEvents');
+      const m = epochMismatch;
+      console.error(`[hosts] snapshot epoch mismatch on ${origCmd.op} ${origCmd.id} sbx=${body.sandboxStateUpdate?.sandboxId}: `
+        + `resumed capture ${m.reported} (generation=${m.generation ?? 'unpublished'} from=${m.resumedFrom ?? 'unknown'}) `
+        + `but the row's stop epoch is ${m.expected ?? 'none'}`);
+      recordHostEvent({
+        hostId, sandboxId: body.sandboxStateUpdate?.sandboxId ?? origCmd.sandboxId,
+        kind: 'snapshot_epoch_mismatch', severity: 'error',
+        message: `${origCmd.op}: resumed capture ${m.reported} but the current stop is ${m.expected ?? 'none'}`,
+        context: { commandId: origCmd.id, ...m },
+      });
+    }
 
     // Shared Volume handoff is intentionally after the completion transaction:
     // the host must observe a committed running row before it receives a
@@ -5077,6 +5155,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 descriptorKey:     body.descriptorKey     ?? '',
                 descriptorETag:    body.descriptorETag    ?? '',
                 generation:        body.generation        ?? '',
+                // The stop epoch this generation was published under. The
+                // peer stamps it into its local incarnation marker, so a later
+                // /resume carrying the same token recognizes the replica
+                // instead of re-materializing it. Older agents ignore it.
+                captureToken:      body.captureToken      ?? '',
               },
             },
           });
