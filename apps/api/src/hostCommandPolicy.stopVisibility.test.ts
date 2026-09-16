@@ -548,11 +548,18 @@ describe('the host formula this test mirrors has not moved', () => {
     // blocks. If the fence ever leaves loadAndResume, this term belongs somewhere
     // else (and the corruption #617 closed is back).
     const src = strippedSrc(PAUSE_GO);
-    const fn = src.slice(src.indexOf('func loadAndResume('));
-    expect(fn.length, 'loadAndResume not found in pause.go').toBeGreaterThan(100);
-    expect(fn.slice(0, fn.indexOf('\n\tjailDir')),
-      'loadAndResume no longer fences on the staging clone before it touches the jaildir')
-      .toContain('awaitSnapStaging(sandboxID)');
+    const wrapper = src.slice(src.indexOf('func loadAndResume('), src.indexOf('func loadAndResumeLocked('));
+    expect(wrapper.length, 'loadAndResume wrapper not found in pause.go').toBeGreaterThan(100);
+    expect(wrapper, 'loadAndResume must keep its lifecycle lock and delegate to the locked resume path')
+      .toContain('return loadAndResumeLocked(sandboxID, egress)');
+    expect(wrapper, 'loadAndResume must hold the lifecycle fence while the locked resume path runs')
+      .toContain('unlock := lockSnapLifecycle(sandboxID)');
+    const lifecycle = strippedSrc(join(HOST_AGENT_DIR, 'stop_snapshot_restore.go'));
+    const fence = lifecycle.slice(lifecycle.indexOf('func lockSnapLifecycle('), lifecycle.indexOf('func snapshotRestoreJournalPath('));
+    expect(fence, 'the lifecycle fence must acquire the same staging lock used by the stop clone')
+      .toContain('mu := getSnapStagingLock(sandboxID)');
+    expect(fence, 'the lifecycle fence must retain the staging lock until resume completes')
+      .toContain('return mu.Unlock');
   });
 
   test('the migration poll waits out the clone too, on a running-migrate', () => {

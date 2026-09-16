@@ -97,8 +97,7 @@ func TestStartReplayExhaustionKeepsTheIndeterminateSentinel(t *testing.T) {
 	if !errors.Is(wrapped, errJuiceFSGuestUnmountIndeterminate) {
 		t.Fatal("the indeterminate verdict does not survive the start-side wrap")
 	}
-	// A determinate refusal must stay determinate: it is not an orphan guest and
-	// its memory image is still worth keeping for a retry.
+	// A determinate refusal must stay determinate: it is not an orphan guest.
 	refused := errors.New("JuiceFS desired attachment guest cleanup is uncertain")
 	if errors.Is(refused, errJuiceFSGuestUnmountIndeterminate) {
 		t.Fatal("a determinate refusal was misread as an indeterminate verdict")
@@ -113,16 +112,14 @@ func TestStartReplayExhaustionKeepsTheIndeterminateSentinel(t *testing.T) {
 // only to mean "I killed the command at my 15 s exec timeout, I have no
 // status". A healthy guest returns exactly that while it is still
 // demand-faulting restored RAM on a loaded host -- reproduced twice on the
-// two-host rig. Discarding the image on that verdict destroys every process and
-// every unsaved thing the tenant had, silently, and the condition is correlated:
-// one loaded host restoring many sandboxes loses many of them at once.
+// two-host rig, so this branch must not take the poisoned-transport handling
+// (stopDiskOnly, attachment failed) on that verdict.
 //
-// The guest this would have rescued is not actually stranded -- a resize at the
-// current size cold-boots the intact overlay -- so the trade was an unbounded
-// unrecoverable loss for a bounded recoverable one. The rest of the agent fails
-// OPEN on silence for the same reason (the wedge gate and guestWedged in
-// pause.go both degrade only on a guest that ANSWERS wedged).
-func TestAStartThatGotNoVerdictKeepsTheMemoryImage(t *testing.T) {
+// The disk is what this branch keeps. The memory image is not: the guest ran
+// after the restore, so the resume already consumed it
+// (consumeStopSnapMemoryImage) and the tenant must not be promised a stateful
+// retry.
+func TestAStartThatGotNoVerdictKeepsTheDisk(t *testing.T) {
 	src, err := os.ReadFile("main.go")
 	if err != nil {
 		t.Fatal(err)
@@ -137,11 +134,11 @@ func TestAStartThatGotNoVerdictKeepsTheMemoryImage(t *testing.T) {
 		t.Fatal("the start discards the memory image on a guest that merely gave no verdict")
 	}
 	if !strings.Contains(branch, "stopVMKeepDisk(p.SandboxID)") {
-		t.Fatal("the start no longer keeps the disk and its memory image")
+		t.Fatal("the start no longer keeps the disk")
 	}
-	// A dead end is not acceptable either: the tenant must be told the image
-	// survived and how to cold-boot on purpose.
-	if !strings.Contains(branch, "resize it at its current size") {
-		t.Fatal("an indeterminate start does not name the recovery for the tenant")
+	// The tenant must be told what the next start does, and never that the
+	// consumed image will be restored again.
+	if !strings.Contains(branch, "starting this sandbox again cold-boots it") || strings.Contains(branch, "retries the restore") {
+		t.Fatal("an indeterminate start misstates what the next start does")
 	}
 }

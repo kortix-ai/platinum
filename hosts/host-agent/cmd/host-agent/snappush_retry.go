@@ -32,6 +32,9 @@ package main
 // PT_SNAP_PUSH_RETRIES=0 disables the retries.
 
 import (
+	"encoding/json"
+	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -141,10 +144,90 @@ func runSnapPushRetry(sandboxID, jailDirSnap, token string, mtime time.Time, att
 		log.Printf("[host-agent] sandbox %s: snap→S3 retry %d dropped — %s", sandboxID, attempt, why)
 		return
 	}
-	log.Printf("[host-agent] sandbox %s: snap→S3 retry %d starting", sandboxID, attempt)
-	if !startSnapUploadInBackground(sandboxID, jailDirSnap, mu, token) {
-		mu.Unlock()
+	started, why := startSnapPushForCapture(sandboxID, jailDirSnap, mu, token, func() (bool, string) {
+		return snapPushRetryStillWanted(sandboxID, mtime)
+	})
+	if started {
+		log.Printf("[host-agent] sandbox %s: snap→S3 retry %d started", sandboxID, attempt)
+		return
 	}
+	snapPushRetryForget(sandboxID)
+	if why != "" {
+		log.Printf("[host-agent] sandbox %s: snap→S3 retry %d dropped — %s", sandboxID, attempt, why)
+	}
+}
+
+// startSnapPushForCapture re-pushes a capture that is already on disk (a retry,
+// or the control plane's push_snap). The caller holds the sandbox's upload lock.
+//
+// The checks the caller made under the upload lock are not enough: a start
+// does not take the upload lock, it takes the lifecycle lock, and it consumes
+// the memory image (consumeStopSnapMemoryImage) and launches the guest under
+// it. A push that checked, then queued behind that start, would clone the
+// running guest's disk and pair it with a consumed image. So the lifecycle lock
+// is taken here, in the pauseAndSave order (upload → lifecycle), everything is
+// re-checked under it, and it is handed to the fenced push path exactly as a
+// stop hands it over.
+//
+// started=true: both locks belong to the push goroutine. started=false: both
+// are released; why says what made the capture unpushable, "" means pushes are
+// disabled on this host.
+func startSnapPushForCapture(sandboxID, jailDir string, mu *sync.Mutex, token string, stillWanted func() (bool, string)) (bool, string) {
+	fence := getSnapStagingLock(sandboxID)
+	fence.Lock()
+	ok, why := stillWanted()
+	if ok {
+		ok, why = localCaptureStillPushable(jailDir, token)
+	}
+	if !ok {
+		fence.Unlock()
+		mu.Unlock()
+		return false, why
+	}
+	if startSnapUploadWithLifecycleFence(sandboxID, jailDir, mu, fence, token) {
+		return true, ""
+	}
+	fence.Unlock()
+	mu.Unlock()
+	return false, ""
+}
+
+// localCaptureStillPushable: is the stop snapshot in jailDir still a memory
+// capture that token may publish? Called under the lifecycle lock.
+//   - a restore transaction in flight owns the pair;
+//   - disk_only covers both a degraded stop and an image a resume consumed:
+//     the rootfs may be newer than memory-ranges, so it is never published as
+//     a pair with memory;
+//   - the local identity marker, when present, must name this capture.
+func localCaptureStillPushable(jailDir, token string) (bool, string) {
+	if _, err := os.Lstat(snapshotRestoreJournalPath(jailDir)); err == nil {
+		return false, "a snapshot restore is in progress"
+	}
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	raw, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
+	if err != nil {
+		return false, "its stop-snap is gone"
+	}
+	var meta stopSnapMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return false, "its stop-meta is unreadable"
+	}
+	if meta.DiskOnly {
+		return false, "disk-only stop: no memory image (or a resume consumed it)"
+	}
+	if _, err := os.Stat(filepath.Join(snapDir, "memory-ranges")); err != nil {
+		return false, "disk-only stop: no memory image"
+	}
+	marker, err := readStopSnapMarker(snapDir)
+	switch {
+	case err == nil:
+		if token != "" && marker.CaptureToken != "" && marker.CaptureToken != token {
+			return false, "a different capture is on disk"
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return false, "its capture identity is unreadable"
+	}
+	return true, ""
 }
 
 // snapPushRetryForget: the capture is settled (pushed, superseded, or gone).
