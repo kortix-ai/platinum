@@ -745,6 +745,12 @@ export const sandboxes = pgTable('sandboxes', {
   snapRefsDescriptorEtag:text('snap_refs_descriptor_etag'),
   snapRefsGeneration:    text('snap_refs_generation'),
   snapCaptureToken:      text('snap_capture_token'),         // host command id for the latest completed stop
+  // The stop epoch (snap_capture_token) the current snap_refs_* were published
+  // under. Equal to snap_capture_token = the refs describe the current stop,
+  // independent of any later stopped_at restamp. Becomes 'ran:<token>' once the
+  // guest runs again, so it never matches after the disk moved on. NULL =
+  // unknown (older host, or refs published before this column): time fallback.
+  snapRefsCaptureToken:  text('snap_refs_capture_token'),
   snapRefsUploadedAt:    timestamp('snap_refs_uploaded_at', { withTimezone: true }),
   // Monotonic version number bumped on every /stop. The /internal/hosts/:hostId
   // /sandboxes/:sbxId/snap-refs endpoint bumps this atomically when the source
