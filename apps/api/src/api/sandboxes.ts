@@ -19,7 +19,7 @@ import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } 
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm, readFileStream } from '../invmAgent';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
@@ -4608,11 +4608,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    let releaseBudget: (() => void) | undefined;
     try {
-      const { size, mode, data, release } = await readFile(sbx.id, path, 120000, acquireBodyBudget);
-      releaseBudget = release;
-      return new Response(data, {
+      // Streamed, not buffered: the payload is piped from the host as the client
+      // consumes it and the budget holds a small window for the stream's life.
+      // The buffered form held the whole file until the client finished and had
+      // released its budget on construction — see readFileStream.
+      const { size, mode, stream } = await readFileStream(sbx.id, path, 120000, acquireBodyBudget);
+      return new Response(stream, {
         status: 200,
         headers: {
           'content-type': 'application/octet-stream',
@@ -4631,7 +4633,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
       return c.json({ error: msg }, 404);
     }
-    finally { releaseBudget?.(); }
   })
   .put('/:id/files', async (c) => {
     const sbx = await loadRunning(c);
