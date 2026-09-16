@@ -396,7 +396,13 @@ async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promi
   return { etag: normalizeEtag(body.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1]) };
 }
 
+const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_MANIFEST_ERROR_BYTES = 64 * 1024;
+const MANIFEST_READ_TIMEOUT_MS = 30_000;
+
+async function cancelResponse(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
 
 async function boundedResponseText(response: Response): Promise<string> {
   if (!response.body) return '';
@@ -423,23 +429,73 @@ async function boundedResponseText(response: Response): Promise<string> {
   }
 }
 
+function manifestLength(response: Response): number {
+  if (response.status !== 206) throw new Error(`manifest range response was ${response.status}, expected 206`);
+  const match = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') ?? '');
+  if (!match) throw new Error('manifest range response has invalid Content-Range');
+  const end = Number(match[1]);
+  const total = Number(match[2]);
+  if (!Number.isSafeInteger(end) || !Number.isSafeInteger(total) || total < 1 || end !== total - 1 || total > MAX_MANIFEST_BYTES) {
+    throw new Error(`manifest range response has invalid size ${match[2]}`);
+  }
+  const length = end + 1;
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null && Number(contentLength) !== length) {
+    throw new Error('manifest range response has mismatched Content-Length');
+  }
+  return length;
+}
+
+async function readManifestBytes(response: Response, length: number): Promise<Uint8Array> {
+  if (!response.body) throw new Error('manifest range response has no body');
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        if (offset !== length) throw new Error(`manifest range response truncated at ${offset} bytes`);
+        return bytes;
+      }
+      if (value.byteLength > length - offset) throw new Error(`manifest range response exceeds ${length} bytes`);
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+  } finally {
+    if (!complete) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 /**
  * Read one complete manifest without retaining the native S3 response body.
  * The sweep needs the complete JSON string to construct its live set, so this
  * keeps only this manifest's decoded bytes until its caller has parsed it.
  */
-export async function readManifestText(client: any, key: string): Promise<string> {
+export async function readManifestText(client: any, key: string, timeoutMs = MANIFEST_READ_TIMEOUT_MS): Promise<string> {
   // Bun 1.4.2's S3File.stream() grows native response storage across many
-  // reads. A short-lived signed GET preserves S3 authorization/object semantics
-  // while fetch's completed arrayBuffer releases that native response state.
+  // reads. Range bounds the S3 reply, and the fixed-size reader enforces that
+  // bound even when an upstream sends chunked framing or lies about its length.
   const url = client.file(key).presign({ method: 'GET', expiresIn: 60 });
-  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+  const response = await fetch(url, {
+    headers: { range: `bytes=0-${MAX_MANIFEST_BYTES - 1}` },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (!response.ok) {
     const detail = await boundedResponseText(response).catch((error) => error instanceof Error ? error.message : '');
     throw new Error(detail || `manifest GET ${response.status}`);
   }
-  if (!response.body) throw new Error('manifest GET returned no response body');
-  return new TextDecoder().decode(await response.arrayBuffer());
+  let length: number;
+  try {
+    length = manifestLength(response);
+  } catch (error) {
+    await cancelResponse(response);
+    throw error;
+  }
+  return new TextDecoder().decode(await readManifestBytes(response, length));
 }
 
 // THE live-manifest set, shared by both sweeps. This used to exist twice —

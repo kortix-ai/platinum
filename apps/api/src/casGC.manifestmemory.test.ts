@@ -40,14 +40,28 @@ beforeAll(() => {
   server = Bun.serve({
     port: 0, // ephemeral: never collide with a real service on a dev box
     hostname: '127.0.0.1',
-    fetch(req) {
+    async fetch(req) {
       const p = new URL(req.url).pathname;
       // The two ways a manifest read fails in the field. Both MUST still throw:
       // a live set short one manifest deletes chunks that are in use.
       if (p.includes('missing')) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
       if (p.includes('denied')) return new Response('<Error><Code>AccessDenied</Code></Error>', { status: 403 });
       if (p.includes('large-error')) return new Response('x'.repeat(65 * 1024), { status: 502 });
-      return new Response(BUF, { headers: { etag: '"x"' } });
+      if (p.includes('stall')) { await Bun.sleep(100); return new Response(BUF); }
+      if (!req.headers.get('range')) return new Response(BUF, { headers: { etag: '"x"' } });
+      if (p.includes('ignored-range')) return new Response(BUF);
+      const length = BUF.byteLength;
+      const headers = { etag: '"x"', 'content-range': `bytes 0-${length - 1}/${length}`, 'content-length': String(length) };
+      if (p.includes('oversized')) return new Response(BUF, { status: 206, headers: { ...headers, 'content-range': `bytes 0-${64 * 1024 * 1024 - 1}/${64 * 1024 * 1024 + 1}` } });
+      if (p.includes('truncated')) {
+        const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(BUF.subarray(0, -1)); controller.close(); } });
+        return new Response(stream, { status: 206, headers: { etag: '"x"', 'content-range': `bytes 0-${length - 1}/${length}` } });
+      }
+      if (p.includes('overflow')) {
+        const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(BUF); controller.enqueue(new Uint8Array([0])); controller.close(); } });
+        return new Response(stream, { status: 206, headers: { etag: '"x"', 'content-range': `bytes 0-${length - 1}/${length}` } });
+      }
+      return new Response(BUF, { status: 206, headers });
     },
   });
   client = new (Bun as any).S3Client({
@@ -76,6 +90,11 @@ describe('readManifestText', () => {
     expect(readManifestText(client, 'm/missing.json')).rejects.toThrow(/NoSuchKey/);
     expect(readManifestText(client, 'm/denied.json')).rejects.toThrow(/AccessDenied/);
     await expect(readManifestText(client, 'm/large-error.json')).rejects.toThrow(/error body exceeds/);
+    await expect(readManifestText(client, 'm/ignored-range.json')).rejects.toThrow(/expected 206/);
+    await expect(readManifestText(client, 'm/oversized.json')).rejects.toThrow(/invalid size/);
+    await expect(readManifestText(client, 'm/truncated.json')).rejects.toThrow(/truncated/);
+    await expect(readManifestText(client, 'm/overflow.json')).rejects.toThrow(/exceeds/);
+    await expect(readManifestText(client, 'm/stall.json', 10)).rejects.toThrow(/timed out|abort/i);
   });
 
   test('reassembles a character split across two stream chunks', async () => {
@@ -90,7 +109,13 @@ describe('readManifestText', () => {
     // live failure. It is here because that contract is the reason the live set
     // stays exact, and a decoder that mangles input is not a cheap bug to find.
     const text = '€'.repeat(350_000); // ~1.05 MB, every position multi-byte
-    const s = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response(Buffer.from(text, 'utf8')) });
+    const bytes = Buffer.from(text, 'utf8');
+    const s = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch: (req) => req.headers.get('range')
+        ? new Response(bytes, { status: 206, headers: { 'content-range': `bytes 0-${bytes.byteLength - 1}/${bytes.byteLength}`, 'content-length': String(bytes.byteLength) } })
+        : new Response(bytes),
+    });
     try {
       const c = new (Bun as any).S3Client({
         bucket: 'b', endpoint: `http://127.0.0.1:${s.port}`, region: 'us-east-1',
