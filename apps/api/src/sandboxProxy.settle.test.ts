@@ -1,11 +1,11 @@
 import { afterAll, expect, mock, test } from 'bun:test';
 
-// A proxied body with no content-length is admitted on a small pre-charge and
-// settled to its real length once read. When the real length no longer fits,
-// settle() ends the lease and throws BodyBudgetExhausted. That throw used to
-// escape proxySandboxRequest (Bun.serve has no error handler), so the client
-// got a bare 500 instead of the 503 + retry-after every other budget refusal
-// returns. This drives the real handler with the route lookup faked.
+// A proxied request body is streamed to the host edge, never buffered, so it
+// takes nothing from the control plane's in-memory body budget and cannot
+// overflow it. It used to be read whole and pre-charged; a body whose real
+// length outgrew its pre-charge then had to be refused at settle time. Here a
+// body bigger than the budget's remaining room (no content-length) reaches the
+// upstream byte for byte while the budget is untouched.
 //
 // Run on its own (CI does: xargs -n1 bun test): the env and module mock below
 // are process-global.
@@ -15,11 +15,37 @@ process.env.PT_BODY_BUDGET_BYTES = String(2 * MiB);
 process.env.PT_BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES = String(1 * MiB);
 process.env.PT_SBX_DOMAIN = 'sbx-test.example';
 
-// Nothing listens here: a request that got past admission would fail to dial,
-// which is a different status than the one asserted.
-const dead = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-process.env.PT_EDGE_PORT = String(dead.port);
-dead.stop(true);
+// The "host edge": a raw listener that reads a chunked request and replies
+// with the decoded byte count once the terminating chunk arrives.
+let budgetDuringUpload = -1;
+let bodyBudgetStatsRef: (() => { inUseBytes: number }) | undefined;
+const edge = Bun.listen({
+  hostname: '127.0.0.1', port: 0,
+  socket: {
+    open(s) { (s as any).buf = ''; },
+    data(s, chunk) {
+      const st = s as any;
+      st.buf += Buffer.from(chunk).toString('latin1');
+      if (budgetDuringUpload < 0 && bodyBudgetStatsRef) budgetDuringUpload = bodyBudgetStatsRef().inUseBytes;
+      const head = st.buf.indexOf('\r\n\r\n');
+      if (head < 0 || !st.buf.endsWith('0\r\n\r\n')) return;
+      let rest = st.buf.slice(head + 4);
+      let received = 0;
+      for (;;) {
+        const nl = rest.indexOf('\r\n');
+        const n = parseInt(rest.slice(0, nl), 16);
+        if (n === 0) break;
+        received += n;
+        rest = rest.slice(nl + 2 + n + 2);
+      }
+      const body = JSON.stringify({ received, chunked: /transfer-encoding: chunked/i.test(st.buf.slice(0, head)) });
+      s.write(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`);
+      s.end();
+    },
+    close() {}, error() {},
+  },
+});
+process.env.PT_EDGE_PORT = String(edge.port);
 
 const real = await import('./db/client');
 const ROUTE = {
@@ -34,8 +60,10 @@ mock.module('./db/client', () => ({
 
 const { proxySandboxRequest } = await import('./sandboxProxy');
 const { acquireBodyBudget, bodyBudgetStats, _resetBodyBudgetForTests } = await import('./bodyBudget');
+const { proxyAdmissionStats } = await import('./proxyAdmission');
+bodyBudgetStatsRef = bodyBudgetStats;
 
-afterAll(() => _resetBodyBudgetForTests());
+afterAll(() => { _resetBodyBudgetForTests(); edge.stop(true); });
 
 const host = '8080-01settle.eu-west.sbx-test.example';
 
@@ -51,21 +79,24 @@ function undeclaredBody(bytes: number): ReadableStream<Uint8Array> {
   });
 }
 
-test('a settle that overflows the budget is a 503 with retry-after, not a thrown 500', async () => {
+test('an undeclared body larger than the budget has room for is streamed, not charged or refused', async () => {
   // Another body already holds a quarter of the budget.
   const other = await acquireBodyBudget(MiB / 2);
   try {
+    const bytes = Math.floor(1.8 * MiB);
     const req = new Request(`http://${host}/upload`, {
-      method: 'POST', headers: { host }, body: undeclaredBody(1.8 * MiB), duplex: 'half',
+      method: 'POST', headers: { host }, body: undeclaredBody(bytes), duplex: 'half',
     } as RequestInit);
     expect(req.headers.get('content-length')).toBeNull();
 
     const res = await proxySandboxRequest(req);
-    expect(res.status).toBe(503);
-    expect(res.headers.get('retry-after')).toBe('1');
-    expect(await res.text()).toContain('body-budget-exhausted');
-    // The refused lease is gone; only the other body is still held.
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: bytes, chunked: true });
+    // Only the other body was ever held, during the upload as after it.
+    expect(budgetDuringUpload).toBe(MiB / 2);
     expect(bodyBudgetStats().inUseBytes).toBe(MiB / 2);
+    expect(bodyBudgetStats().activeTransfers).toBe(0);
+    expect(proxyAdmissionStats().active).toBe(0);
   } finally {
     other();
   }
