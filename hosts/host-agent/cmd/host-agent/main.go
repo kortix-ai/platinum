@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1656,6 +1657,35 @@ func heartbeatLoop(ctx context.Context) {
 	}
 }
 
+// ownedSandboxSnapshot is the set of sandboxes this host owns right now: every
+// VM in the vms map plus every VM held for re-adoption, sorted. inMap holds the
+// same ids for membership checks.
+//
+// Held VMs are alive and this host owns them, so they must be advertised too.
+// Without them the control plane flips them to failed-start, releases their
+// capacity, and then hands them back as stale, which reaps the very VMs
+// recovery just spared. Deletion authority is unaffected: a genuinely deleted
+// sandbox is still returned as stale and still reaped.
+func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
+	vmsMu.Lock()
+	owned = make([]string, 0, len(vms))
+	inMap = make(map[string]struct{}, len(vms))
+	for id := range vms {
+		owned = append(owned, id)
+		inMap[id] = struct{}{}
+	}
+	vmsMu.Unlock()
+	for _, id := range pendingIDs() {
+		if _, dup := inMap[id]; dup {
+			continue
+		}
+		owned = append(owned, id)
+		inMap[id] = struct{}{}
+	}
+	sort.Strings(owned)
+	return owned, inMap
+}
+
 // heartbeatBeforeSend runs after the beat's telemetry has been gathered and
 // immediately before the owned set is captured and posted. Tests use it to
 // change the vms map mid-beat; in production it does nothing.
@@ -1665,28 +1695,13 @@ var heartbeatBeforeSend = func() {}
 // answer. tick counts beats since the loop started and gates the slower
 // telemetry cadences.
 func heartbeatOnce(tick int) {
-	vmsMu.Lock()
-	owned := make([]string, 0, len(vms))
-	inMap := make(map[string]struct{}, len(vms))
-	for id := range vms {
-		owned = append(owned, id)
-		inMap[id] = struct{}{}
-	}
-	vmsMu.Unlock()
-	// VMs held for re-adoption are alive and this host owns them, so
-	// they must be advertised too. Without this the control plane
-	// flips them to failed-start, releases their capacity, and then
-	// hands them back as stale, which reaps the very VMs recovery
-	// just spared. Deletion authority is unaffected: a genuinely
-	// deleted sandbox is still returned as stale and still reaped.
-	for _, id := range pendingIDs() {
-		if _, dup := inMap[id]; dup {
-			continue
-		}
-		owned = append(owned, id)
-		inMap[id] = struct{}{}
-	}
-	body := map[string]any{"ownedSandboxes": owned, "agentInstanceId": agentInstanceID}
+	buildStart := time.Now()
+	// The VMs the per-sandbox probes below walk. This is NOT the owned set the
+	// beat reports: that is captured again at send time (see below), because
+	// the probes can take far longer than the control plane's 60 s phantom
+	// window.
+	probeIDs, _ := ownedSandboxSnapshot()
+	body := map[string]any{"agentInstanceId": agentInstanceID}
 	// A successful heartbeat is the CP's authoritative receipt for an
 	// in-place agent roll. Register only runs on process bootstrap, so
 	// without this the database could keep reporting an older candidate
@@ -1815,9 +1830,8 @@ func heartbeatOnce(tick int) {
 		body["memUsedPct"] = pct
 	}
 	if tick%6 == 0 {
-		if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
-			body["diskJailDirs"] = dirs
-		}
+		// diskJailDirs is filled at send time, against the same owned
+		// snapshot the beat reports.
 		// Template-presence snapshot for the admin dashboard's
 		// topology view. Cheap (one stat per template + walk of
 		// cas-chunks shards) so 30 s cadence is plenty. Sent under
@@ -1896,7 +1910,7 @@ func heartbeatOnce(tick int) {
 			vmDiskEveryN = n
 		}
 	}
-	if tick%vmDiskEveryN == 0 && len(owned) > 0 {
+	if tick%vmDiskEveryN == 0 && len(probeIDs) > 0 {
 		type sbxDiskEntry struct {
 			SandboxID  string `json:"sandboxId"`
 			TotalBytes int64  `json:"totalBytes"`
@@ -1920,9 +1934,9 @@ func heartbeatOnce(tick int) {
 		}
 		const concurrency = 8
 		sem := make(chan struct{}, concurrency)
-		results := make(chan sbxProbe, len(owned))
+		results := make(chan sbxProbe, len(probeIDs))
 		var wg sync.WaitGroup
-		for _, sid := range owned {
+		for _, sid := range probeIDs {
 			wg.Add(1)
 			sem <- struct{}{}
 			go func(id string) {
@@ -1943,8 +1957,8 @@ func heartbeatOnce(tick int) {
 		}
 		wg.Wait()
 		close(results)
-		out := make([]sbxDiskEntry, 0, len(owned))
-		agents := make([]sbxAgentEntry, 0, len(owned))
+		out := make([]sbxDiskEntry, 0, len(probeIDs))
+		agents := make([]sbxAgentEntry, 0, len(probeIDs))
 		for r := range results {
 			if r.disk != nil {
 				out = append(out, *r.disk)
@@ -1969,8 +1983,8 @@ func heartbeatOnce(tick int) {
 			// in either order.
 			MemLimitBytes int64 `json:"memLimitBytes,omitempty"`
 		}
-		res := make([]sbxResEntry, 0, len(owned))
-		for _, sid := range owned {
+		res := make([]sbxResEntry, 0, len(probeIDs))
+		for _, sid := range probeIDs {
 			cpu, mem, memMax, ok := cgroupResStatsFor(sid)
 			if !ok {
 				continue
@@ -1996,7 +2010,6 @@ func heartbeatOnce(tick int) {
 	if v := readInstalledVersion(); v != "" {
 		body["installedVersion"] = v
 	}
-	heartbeatBeforeSend()
 	var resp struct {
 		Stale         []string `json:"stale"`
 		ReapDisk      []string `json:"reapDisk"`
@@ -2037,6 +2050,31 @@ func heartbeatOnce(tick int) {
 		// which is exactly today's behaviour.
 		PeerGroups []peerGroupWire `json:"peerGroups"`
 	}
+	heartbeatBeforeSend()
+	// The owned set is captured HERE, after every probe above, and not at the
+	// top of the beat. The control plane evaluates it against the moment the
+	// beat arrives: a running sandbox started over 60 s ago that is absent from
+	// the list is marked failed-start, and the next beat reaps its VM as stale.
+	// A list taken at the top of a beat that then stalled in telemetry left out
+	// every VM launched during the stall, and those healthy VMs were killed.
+	// vms holds a VM from cmd.Start() on, so a send-time list cannot miss one
+	// the control plane already considers running. A VM torn down after this
+	// snapshot is listed once more; the CP answers stale and reapStaleVM finds
+	// nothing to do.
+	owned, inMap := ownedSandboxSnapshot()
+	ownedAt := time.Now()
+	body["ownedSandboxes"] = owned
+	if tick%6 == 0 {
+		if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
+			body["diskJailDirs"] = dirs
+		}
+	}
+	buildMs := time.Since(buildStart).Milliseconds()
+	// How old the owned list is when it leaves, and how long the whole beat
+	// took to build, so the control plane can judge the list against when it
+	// was captured instead of when it arrived.
+	body["ownedSandboxesAgeMs"] = time.Since(ownedAt).Milliseconds()
+	body["heartbeatBuildMs"] = buildMs
 	if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 		// A silently dropped heartbeat is indistinguishable from a
 		// healthy agent: the loop keeps ticking, the process keeps
