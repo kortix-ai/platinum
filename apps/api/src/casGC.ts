@@ -445,7 +445,8 @@ function requestManifest(url: string, timeoutMs: number): Promise<IncomingMessag
     const req = request(target, {
       method: 'GET',
       headers: { range: MANIFEST_RANGE },
-      // A peer cannot make a single IncomingMessage chunk exceed this bound.
+      // Keep the reader's requested high-water mark small; the copy below
+      // independently rejects any chunk that would exceed the fixed body cap.
       highWaterMark: 64 * 1024,
     } as any, (response) => {
       clearTimeout(timer);
@@ -494,7 +495,7 @@ async function readManifestBytes(response: IncomingMessage, length: number, time
     if (offset !== length) throw new Error(`manifest range response truncated at ${offset} bytes`);
     return bytes;
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith('manifest range response exceeds')) throw error;
+    if (error instanceof Error && (error.message.startsWith('manifest range response exceeds') || /timed out/i.test(error.message))) throw error;
     throw new Error(`manifest range response truncated at ${offset} bytes`);
   } finally {
     clearTimeout(timer);
