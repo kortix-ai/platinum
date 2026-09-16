@@ -483,6 +483,104 @@ export function startVisibilityTimeoutS(diskGb: number | null | undefined): numb
   return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb);
 }
 
+// ── Backup deadline (sandbox.backup) ────────────────────────────────────────
+//
+// THIS IS ONE HALF OF A CROSS-LANGUAGE CONTRACT. The host sizes its own S3
+// upload deadline from the same model (UploadBudget, hosts/host-agent/internal/
+// s3/s3.go) and this MUST stay strictly above it, staging included. Nothing
+// enforces that across the language boundary but the numbers below and the test
+// that pins them, so the two sets of constants are written to mirror each other
+// line for line.
+//
+// WHAT GOES WRONG IF THEY DISAGREE, and it is not a slow backup. The reaper
+// (reconciler.ts §3.1) declares a command whose visibility timeout has passed a
+// dead host-agent. Raise the host's upload budget past this number and the CP
+// starts reaping backups that are still uploading: the row is marked failed
+// with attempts+1 and re-enqueued, the duplicate blocks on the per-sandbox
+// staging lock (backup_staging_lock.go) behind the original, and three such
+// reaps exhaust max_attempts and put a running customer sandbox into a
+// BACKUP_FAILURE_BACKOFF_MAX_MIN pause — while every one of its uploads was
+// succeeding. Prod has already bought this lesson once at the spawn deadline:
+// 31 consecutive restore_clone commands reaped at 180-203 s while the host was
+// finishing them at 112-512 s (see spawnVisibilityTimeoutS below).
+//
+// THE NUMBERS, measured 2026-09-15 over 11,549 successful prod backups in 14
+// days. The largest objects on the fleet are 19.6-19.8 GiB and upload at
+// 45-55 MiB/s; the slowest complete command took 892 s and p99 was 459 s. The
+// 10 MiB/s rate is therefore ~5x pessimism, chosen because the failure being
+// covered is a host-wide collapse rather than the steady state: during the
+// 2026-09-15 18:00-18:40 churn burst on host .124 (246 sandbox.create + 245
+// sandbox.stop in 35 minutes) even 2 GiB backups fell to 4.5-7.3 MiB/s.
+//
+// THE CAP IS LOAD-BEARING, and it is bounded by the backup interval rather than
+// by politeness. A backup occupies one of the host's two archiveGate slots
+// (buildio.go) and one of BACKUP_INFLIGHT_PER_HOST for its whole life, so a
+// deadline longer than backup_interval_min lets one sandbox's stuck upload push
+// the host's other sandboxes past the staleBackups alert window
+// (PT_BACKUP_STALE_MULTIPLIER x interval). At the maximum this function returns
+// 3000 s, comfortably inside the 3600 s default interval.
+export const BACKUP_UPLOAD_BYTES_PER_S = 10 * 1024 * 1024;
+export const BACKUP_UPLOAD_BUDGET_MIN_S = 600;
+export const BACKUP_UPLOAD_BUDGET_MAX_S = 2400;
+/** Clone + tar + zstd, which run BEFORE the upload and are inside the command
+ *  but outside the host's upload budget. Measured worst case is ~2.5 min
+ *  (cloneMs 13 s on a 20 GiB-output sandbox, the rest tar+zstd); 600 s is ~4x
+ *  that, and it is the term that keeps this strictly above the host's budget. */
+export const BACKUP_STAGING_HEADROOM_S = 600;
+
+/** The host's S3 upload budget for `bytes`, mirroring UploadBudget in
+ *  hosts/host-agent/internal/s3/s3.go. Exported for the test that pins the two
+ *  together; callers want backupVisibilityTimeoutS. */
+export function backupUploadBudgetS(bytes: number): number {
+  const estS = Math.ceil(bytes / BACKUP_UPLOAD_BYTES_PER_S);
+  return Math.min(BACKUP_UPLOAD_BUDGET_MAX_S, Math.max(BACKUP_UPLOAD_BUDGET_MIN_S, estS));
+}
+
+/** Visibility timeout for an op that ENDS IN AN S3 UPLOAD of a whole rootfs —
+ *  sandbox.backup and sandbox.archive, the only two callers of the host's
+ *  s3.Client.Upload — on a sandbox whose last such object weighed
+ *  `uploadSizeBytes` on a `diskGb` rootfs. Strictly greater than the host's
+ *  upload budget by construction, and never below the op table's flat value so
+ *  this can only ever widen the window a backup already had.
+ *
+ *  SIZED FROM THE LAST BACKUP, not the disk: the upload moves the COMPRESSED
+ *  tarball, and backup sizes are stable enough between runs to predict it (the
+ *  same sandbox measured 9,724,256,891 then 9,736,955,620 bytes an hour apart).
+ *  A sandbox with no backup yet has no such number, and falls back to disk_gb —
+ *  an over-estimate, since the tarball is compressed, and deliberately so: the
+ *  first backup of a large sandbox is exactly the case with no history to be
+ *  wrong about, and the direction of that error is the cheap one. Being late to
+ *  call a dead agent dead costs an archiveGate slot; being early costs a full
+ *  re-clone and re-upload of a rootfs, three times, and then a backoff. */
+export function s3OffloadVisibilityTimeoutS(
+  uploadSizeBytes: number | null | undefined,
+  diskGb: number | null | undefined,
+): number {
+  const measured = Number(uploadSizeBytes);
+  const fromDisk = Number(diskGb) * 1024 * 1024 * 1024;
+  const bytes = Number.isFinite(measured) && measured > 0
+    ? measured
+    : (Number.isFinite(fromDisk) && fromDisk > 0 ? fromDisk : 0);
+  if (bytes <= 0) return POLICIES['sandbox.backup'].visibilityTimeoutS;
+  return Math.max(
+    POLICIES['sandbox.backup'].visibilityTimeoutS,
+    BACKUP_STAGING_HEADROOM_S + backupUploadBudgetS(bytes),
+  );
+}
+
+/** The ops whose host-side handler finishes with a whole-rootfs S3 upload, and
+ *  which therefore get the size-derived deadline instead of the flat table
+ *  value. Both reach s3.Client.Upload (main.go), so both are bounded by the
+ *  same UploadBudget and both are reaped by the same rule.
+ *
+ *  sandbox.archive is here for a reason that is easy to miss: it has its own
+ *  four enqueue sites and none of them were the one that failed, but it shares
+ *  the upload budget with backup. Raising that budget for backups alone would
+ *  have quietly narrowed archive's margin — a 15.4 GiB archive (the largest
+ *  measured over 30 days of prod) goes from a 900 s upload allowance under a
+ *  1800 s deadline to a 1577 s one, which staging can push past the reaper. */
+export const S3_OFFLOAD_OPS = new Set(['sandbox.backup', 'sandbox.archive']);
+
 // ── Spawn deadline (sandbox.create AND sandbox.restore_clone) ───────────────
 //
 // Both arms of the spawn enqueue in api/sandboxes.ts pull a chunked template
@@ -936,11 +1034,21 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
  */
 async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string): Promise<number> {
   const forStart = STAGE_FENCED_OPS.has(op);
+  const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb" FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
+      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb",
+             backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes"
+        FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
     `);
     const row = (rows as any[])[0];
+    if (forOffload) {
+      // Each op is sized by the object IT writes: a backup by the last backup
+      // tarball, an archive by the last archive. They compress differently and
+      // a sandbox can have one without the other.
+      const measured = op === 'sandbox.archive' ? row?.archivedSizeBytes : row?.backupSizeBytes;
+      return s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb);
+    }
     return forStart ? startVisibilityTimeoutS(row?.diskGb) : stopVisibilityTimeoutS(row?.ramMb);
   } catch (e: any) {
     // Say so. A degrade that is silent is a degrade nobody fixes: if this query
@@ -949,6 +1057,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
     // a single symptom.
     console.warn(`[enqueue] ram_mb/disk_gb lookup failed for ${sandboxId}, using the unknown-size ${op} deadline: ${e?.message ?? e}`);
     // Unknown size → the ceiling-based deadline on whichever side we are on.
+    if (forOffload) return s3OffloadVisibilityTimeoutS(null, null);
     return forStart ? startVisibilityTimeoutS(null) : stopVisibilityTimeoutS(null);
   }
 }
@@ -965,7 +1074,8 @@ export async function enqueueHostCommand<O extends string>(
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
   if (args.visibilityTimeoutS === undefined && args.sandboxId
-      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op))) {
+      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op)
+          || S3_OFFLOAD_OPS.has(args.op))) {
     visibilityTimeoutS = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
   }
   const command = {

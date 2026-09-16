@@ -1,0 +1,64 @@
+import { test, expect } from 'bun:test';
+import { readProxyReply } from './invmAgent';
+
+// The proxy reply is [u32 len][json ack][body]. The ack must be parsed and
+// the body ADMITTED before the body is buffered - prod 2026-09-15 21:58 UTC
+// handed over at 3.0 GB with the body budget never full because this path
+// buffered every GET /files reply unbudgeted.
+
+function reply(ack: object, body: Uint8Array, chunk: number): Response {
+  const a = new TextEncoder().encode(JSON.stringify(ack));
+  const all = new Uint8Array(4 + a.length + body.length);
+  new DataView(all.buffer).setUint32(0, a.length, false);
+  all.set(a, 4); all.set(body, 4 + a.length);
+  let off = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (off >= all.length) { c.close(); return; }
+      c.enqueue(all.subarray(off, Math.min(off + chunk, all.length)));
+      off += chunk;
+    },
+  });
+  return new Response(stream);
+}
+
+test('the ack is parsed first, the body is admitted for exactly its size, then buffered whole', async () => {
+  const body = new Uint8Array(10_000).map((_, i) => i % 251);
+  const admitted: number[] = [];
+  let released = 0;
+  const admit = async (n: number) => { admitted.push(n); return () => { released++; }; };
+  for (const chunk of [3, 7, 4096, 100_000]) {
+    const { ack, data, release } = await readProxyReply<{ ok: boolean; size: number; mode: number }>(
+      reply({ ok: true, size: body.length, mode: 420 }, body, chunk), (a) => a.size, admit);
+    expect(ack.mode).toBe(420);
+    expect(data.length).toBe(body.length);
+    expect(Array.from(data.subarray(0, 8))).toEqual(Array.from(body.subarray(0, 8)));
+    expect(data[9_999]).toBe(body[9_999]);
+    release?.();
+  }
+  expect(admitted).toEqual([10_000, 10_000, 10_000, 10_000]);
+  expect(released).toBe(4);
+});
+
+test('a failed ack throws before anything is admitted', async () => {
+  let admits = 0;
+  await expect(readProxyReply(reply({ ok: false, error: 'no such file' }, new Uint8Array(0), 8), () => 0,
+    async () => { admits++; return () => {}; })).rejects.toThrow('no such file');
+  expect(admits).toBe(0);
+});
+
+test('a truncated body releases the admitted bytes', async () => {
+  const body = new Uint8Array(500);
+  let released = 0;
+  await expect(readProxyReply<{ ok: boolean; size: number }>(
+    reply({ ok: true, size: 5_000 }, body, 64), (a) => a.size, async () => () => { released++; })).rejects.toThrow('truncated');
+  expect(released).toBe(1);
+});
+
+test('an over-cap body is refused before the budget is touched', async () => {
+  let admits = 0;
+  await expect(readProxyReply<{ ok: boolean; size: number }>(
+    reply({ ok: true, size: 10 }, new Uint8Array(10), 8), (a) => a.size, async () => { admits++; return () => {}; }, 5))
+    .rejects.toThrow('file too large');
+  expect(admits).toBe(0);
+});
