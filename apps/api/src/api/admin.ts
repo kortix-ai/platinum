@@ -2899,6 +2899,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!tpl.manifestS3Key)    return c.json({ error: 'template is not chunked — POST .../chunkify first', code: 'template_not_chunked' }, 409);
     try {
       const r = await replicateTemplate({ id: tpl.id, manifestS3Key: tpl.manifestS3Key, manifestS3Bucket: tpl.manifestS3Bucket ?? null }, region);
+      await audit(c, 'template.replicated', { resourceType: 'template', resourceId: tpl.id,
+        metadata: { region, bucket: r.bucket, chunksCopied: r.chunksCopied, chunksSkipped: r.chunksSkipped, bytesCopied: r.bytesCopied, ms: r.ms } });
       return c.json({ ok: true, ...r });
     } catch (e: any) {
       const msg = String(e?.message ?? e);
