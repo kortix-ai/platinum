@@ -1,0 +1,8 @@
+#!ipxe
+# Hivelocity custom iPXE → Ubuntu 24.04 live-server autoinstall, served from the
+# US control-plane box. {metadata_url} is substituted by Hivelocity per device and
+# forwarded to the installer as pt_meta= so late-commands can call the finish hook.
+set base http://23.227.187.215/pxe
+kernel ${base}/vmlinuz initrd=initrd ip=dhcp url=${base}/ubuntu-24.04.5-live-server-amd64.iso autoinstall ds=nocloud-net;s=${base}/node1/ pt_meta={metadata_url} console=tty0 console=ttyS1,115200n8 ---
+initrd ${base}/initrd
+boot
