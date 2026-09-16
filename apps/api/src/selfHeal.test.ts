@@ -222,6 +222,35 @@ test('BOUND 5b — the boot-loop floor yields once the cgroup kill is imminent (
   expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT, inProgress: true }).handover).toBe(false);
 });
 
+test('BOUND 5d — one sample over the line is enough when the cap is projected within the lead time (prod 2026-09-16 11:55)', () => {
+  // 3.2 GB used, cap 6 GB. At 1.8 GB/min the cap is ~93 s away: hand over now.
+  // At 0.5 GB/min it is ~5.6 min away: wait for the confirming sample as before.
+  const fast = 1.8 * GB, slow = 0.5 * GB;
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: fast }).handover).toBe(true);
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: slow }).handover).toBe(false);
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: slow }).reason).toContain('required samples');
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: null }).handover).toBe(false);
+  // Below the line the projection changes nothing.
+  expect(ask({ usedBytes: 2.0 * GB, consecutiveOver: 0, growthBytesPerMin: fast }).handover).toBe(false);
+  // The other bounds still hold for a fast climber.
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: fast, inProgress: true }).handover).toBe(false);
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: fast, state: spentState(MAX_PER_DAY) }).handover).toBe(false);
+});
+
+test('BOUND 5e — the floor and the interval also yield to a short projection, not only to 80% (prod 2026-09-16 11:58)', () => {
+  // 4.65 GB of 6 GB (77%), 182 s old, climbing 1.78 GB/min: the cap is ~45 s
+  // away. The floor must yield. Same for the interval. A slow climber at the
+  // same level still honours both.
+  const fast = 1.78 * GB, slow = 0.2 * GB;
+  expect(ask({ uptimeMs: 182_000, usedBytes: 4.65 * GB, growthBytesPerMin: fast }).handover).toBe(true);
+  expect(ask({ uptimeMs: 182_000, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).handover).toBe(false);
+  expect(ask({ uptimeMs: 182_000, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).reason).toContain('boot-loop floor');
+  const recent: HandoverState = { attempts: [T0 - 32_000] };
+  expect(ask({ state: recent, usedBytes: 4.65 * GB, growthBytesPerMin: fast }).handover).toBe(true);
+  expect(ask({ state: recent, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).handover).toBe(false);
+  expect(ask({ state: recent, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).reason).toContain('minimum interval');
+});
+
 test('BOUND 5c — the minimum interval yields once the cgroup kill is imminent (prod 2026-09-16 08:00)', () => {
   // A swap 182 s ago, rss at 5.5 of 6 GB and climbing 1.7 GB/min. Below 80% the
   // interval still paces; at or above it the swap goes ahead. A spent budget

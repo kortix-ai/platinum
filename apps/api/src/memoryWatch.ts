@@ -74,8 +74,7 @@ import {
   recordAttempt,
   saveState,
   MAX_PER_DAY,
-  type HandoverState,
-} from './selfHeal';
+  type HandoverState, handoverTookUsDown } from './selfHeal';
 
 /** Set by server.ts so the memory sample can report queue depth beside it. */
 let inFlightProbe: (() => { now: number; peak: number }) | null = null;
@@ -897,8 +896,12 @@ export function startMemoryWatch(): void {
         uptimeMs: process.uptime() * 1000,
         consecutiveOver,
         state,
-        inProgress: handoverInProgress,
+        // A draining instance (its own handover client already terminated by
+        // the unit stop) must never launch again — systemd would refuse the
+        // duplicate and page cp.memory.handover_failed for nothing.
+        inProgress: handoverInProgress || handoverTookUsDown(),
         sweepRunning,
+        growthBytesPerMin: growthMbMin === null ? null : growthMbMin * 1024 ** 2,
       });
       if (d.handover) {
         handoverInProgress = true;
