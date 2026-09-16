@@ -80,7 +80,7 @@ function expectNothingHeld() {
 
 test('limits: 32 active / 4 GiB defaults, per-org share, and clamps', () => {
   expect(fileUploadSpoolLimitsFromEnv({})).toMatchObject({
-    capacityBytes: 4 * GiB, maxActive: 32, maxPerOrg: 8, idleReceiveMs: 120_000, absoluteReceiveMs: 900_000,
+    capacityBytes: 4 * GiB, maxActive: 32, maxPerOrg: 24, idleReceiveMs: 120_000, absoluteReceiveMs: 900_000,
     minFreeBytes: GiB, inputEnvelopeBytes: 2 * MiB, dir: '/var/lib/platinum/file-upload-spool',
   });
   const clamped = fileUploadSpoolLimitsFromEnv({
@@ -242,22 +242,95 @@ test('uploads beyond the spool slots wait for a slot instead of refusing at once
   expectNothingHeld();
 });
 
-test('one org cannot take every spool slot: its extra upload is refused, another org is admitted', async () => {
+test('one org cannot take every spool slot: its extra upload waits, another org is admitted past it', async () => {
   _setFileUploadSpoolLimitsForTests({ maxActive: 4, maxPerOrg: 2 });
   const abort = new AbortController();
   const held = [0, 1].map(() => spoolFileUpload(stalledStream(), null, abort.signal, { orgId: 'noisy' }));
+  const heldSettled = Promise.allSettled(held);
   await until(() => fileUploadSpoolStats().active === 2);
-  const refused = await spoolFileUpload(streamOf(new Uint8Array([1])), 1, undefined, { orgId: 'noisy' }).catch((e) => e);
-  expect(refused).toBeInstanceOf(FileUploadSpoolExhausted);
-  expect(refused.reason).toBe('org-cap');
-  expect(bodyBudgetStats().activeTransfers).toBe(2);
-  const other = await spoolFileUpload(streamOf(new Uint8Array([1])), 1, undefined, { orgId: 'quiet' });
+  const queued = spoolFileUpload(streamOf(new Uint8Array([1])), 1, undefined, { orgId: 'noisy' });
+  await until(() => fileUploadSpoolStats().waiters === 1);
+  // A capped org's waiter is not head-of-line: another org is admitted at once.
+  const other = await spoolFileUpload(streamOf(new Uint8Array([2])), 1, undefined, { orgId: 'quiet' });
+  expect(fileUploadSpoolStats()).toMatchObject({ waiters: 1, active: 3 });
   await other.dispose();
+  expect(fileUploadSpoolStats().waiters).toBe(1);
+  // One of the org's own slots frees: its queued upload proceeds.
   abort.abort();
-  const settled = await Promise.allSettled(held);
+  const spool = await queued;
+  expect(spool.size).toBe(1);
+  await spool.dispose();
+  const settled = await heldSettled;
   expect(settled.map((r) => r.status === 'rejected' && (r.reason as Error).name)).toEqual(['AbortError', 'AbortError']);
   expectNothingHeld();
 });
+
+test('an org still capped when its wait ends is refused as org-cap', async () => {
+  _setFileUploadSpoolLimitsForTests({ maxActive: 4, maxPerOrg: 1 });
+  const held = await acquireFileUploadSpool(1, 0, undefined, 'noisy');
+  const refused = await acquireFileUploadSpool(1, 30, undefined, 'noisy').catch((e) => e);
+  expect(refused).toBeInstanceOf(FileUploadSpoolExhausted);
+  expect(refused.reason).toBe('org-cap');
+  expect(fileUploadSpoolStats()).toMatchObject({ waiters: 0, refusedOrgCap: 1 });
+  held();
+  expect(fileUploadSpoolStats()).toMatchObject({ active: 0, orgs: 0 });
+});
+
+test('one org may queue at most half the waiter list', async () => {
+  _setFileUploadSpoolLimitsForTests({ maxActive: 1, maxPerOrg: 1, maxWaiters: 4 });
+  const held = await acquireFileUploadSpool(1, 0, undefined, 'noisy');
+  const abort = new AbortController();
+  const queued = [0, 1].map(() => acquireFileUploadSpool(1, 5_000, abort.signal, 'noisy'));
+  const queuedSettled = Promise.allSettled(queued);
+  await until(() => fileUploadSpoolStats().waiters === 2);
+  await expect(acquireFileUploadSpool(1, 5_000, abort.signal, 'noisy')).rejects.toMatchObject({ reason: 'org-cap' });
+  const quiet = acquireFileUploadSpool(1, 5_000, abort.signal, 'quiet');
+  const quietSettled = Promise.allSettled([quiet]);
+  await until(() => fileUploadSpoolStats().waiters === 3);
+  abort.abort();
+  const settled = [...await queuedSettled, ...await quietSettled];
+  expect(settled.every((r) => r.status === 'rejected' && (r.reason as Error).name === 'AbortError')).toBe(true);
+  held();
+  expect(fileUploadSpoolStats()).toMatchObject({ active: 0, waiters: 0, orgs: 0 });
+});
+
+test('default limits: 16 parallel 10 MiB uploads from one org all run at once, and a second org is still admitted', async () => {
+  _resetFileUploadSpoolForTests();
+  _setFileUploadSpoolDirForTests(spoolRoot, join(root, 'fallback'));
+  _setFileUploadSpoolLimitsForTests({ minFreeBytes: 0 });
+  const size = 10 * MiB;
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => { open = resolve; });
+  const gated = (fill: number) => {
+    let sent = 0;
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await gate;
+        if (sent >= size) { controller.close(); return; }
+        const n = Math.min(MiB, size - sent);
+        sent += n;
+        controller.enqueue(new Uint8Array(n).fill(fill));
+      },
+    });
+  };
+  // Each upload releases its slot as soon as it completes, as the route's `finally` does.
+  const run = (fill: number) => spoolFileUpload(gated(fill), size, undefined, { orgId: 'fanout' })
+    .then(async (spool) => { const n = spool.size; await spool.dispose(); return n; });
+  const uploads = Array.from({ length: 16 }, (_, i) => run(i));
+  await until(() => fileUploadSpoolStats().active === 16, 5_000);
+  expect(fileUploadSpoolStats()).toMatchObject({ waiters: 0, refusedOrgCap: 0, refusedBusy: 0 });
+  // The same org floods past its share: the extra uploads queue, they do not fail.
+  const flood = Array.from({ length: 12 }, (_, i) => run(100 + i));
+  await until(() => fileUploadSpoolStats().active === 24 && fileUploadSpoolStats().waiters === 4, 5_000);
+  // Another org is admitted while the flood waits.
+  const other = await spoolFileUpload(streamOf(new Uint8Array([7])), 1, undefined, { orgId: 'other' });
+  expect(fileUploadSpoolStats()).toMatchObject({ active: 25, waiters: 4 });
+  await other.dispose();
+  open();
+  expect(await Promise.all([...uploads, ...flood])).toEqual(Array(28).fill(size));
+  expect(fileUploadSpoolStats()).toMatchObject({ refusedOrgCap: 0, refusedBusy: 0 });
+  expectNothingHeld();
+}, 30_000);
 
 test('a queued disconnected upload is removed immediately', async () => {
   _setFileUploadSpoolLimitsForTests({ maxActive: 2, maxPerOrg: 3 });

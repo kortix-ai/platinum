@@ -13,7 +13,8 @@
 //      transport cap when nothing was declared. The reservation settles to the
 //      real size at EOF. Spool slots are capped per org too, because the
 //      transfer pool is much larger than the spool and one org could otherwise
-//      hold every spool slot.
+//      hold every spool slot. The per-org cap queues (it does not refuse): a
+//      capped org's waiters are skipped, not head-of-line, so other orgs pass.
 // Every stage waits (bounded, abortable) instead of refusing at once.
 //
 // Disk: the reservation must also fit the filesystem's real free space minus
@@ -68,7 +69,10 @@ export function fileUploadSpoolLimitsFromEnv(env: Record<string, string | undefi
   // A spool smaller than one transport-cap body would refuse every undeclared upload.
   const capacityBytes = Math.max(MAX_REQUEST_BODY_BYTES, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_BYTES, 4 * GiB));
   const maxActive = Math.min(4096, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_MAX_ACTIVE, 32));
-  const maxPerOrg = Math.min(maxActive, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_MAX_PER_ORG, Math.max(4, Math.floor(maxActive / 4))));
+  // Three quarters of the slots (24 of 32): one org's scripted fan-out of 16+
+  // parallel uploads still runs at once, while a quarter always stays free for
+  // every other org. A capped org waits in the queue rather than failing.
+  const maxPerOrg = Math.min(maxActive, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_MAX_PER_ORG, Math.max(4, Math.floor(maxActive * 3 / 4))));
   const idleReceiveMs = parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_IDLE_MS ?? env.PT_FILE_UPLOAD_SPOOL_RECEIVE_MS, 120_000);
   const absoluteReceiveMs = Math.max(idleReceiveMs, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_ABSOLUTE_MS, 900_000));
   // Envelope never above the whole memory budget (it would never be admitted).
@@ -179,6 +183,9 @@ const retainedBytes = () => { let n = 0; for (const r of retained.values()) n +=
 const orgKey = (orgId: string | null | undefined) => (typeof orgId === 'string' ? orgId : '');
 const orgEntry = (org: string) => { let e = orgs.get(org); if (!e) { e = { active: 0, waiting: 0 }; orgs.set(org, e); } return e; };
 const orgForget = (org: string) => { const e = orgs.get(org); if (e && e.active <= 0 && e.waiting <= 0) orgs.delete(org); };
+const orgAtCap = (org: string) => (orgs.get(org)?.active ?? 0) >= L.maxPerOrg;
+/** One org may queue at most half the waiter list, so a flood cannot lock other orgs out of the queue. */
+const orgWaiterLimit = () => Math.max(1, Math.floor(L.maxWaiters / 2));
 
 // ── directory ───────────────────────────────────────────────────────────────
 const FALLBACK_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR']);
@@ -378,18 +385,30 @@ function removeWaiter(w: Waiter): boolean {
   return true;
 }
 
+/**
+ * FIFO over waiters whose org is under its cap. A capped org's waiters are
+ * skipped (they keep their place for when a slot of theirs frees); the first
+ * eligible waiter that does not fit stops the scan, so a large reservation is
+ * never starved by smaller ones behind it.
+ */
 function drain() {
-  while (waiters.length && canGrant(waiters[0].bytes)) {
-    const w = waiters[0];
+  for (let i = 0; i < waiters.length;) {
+    const w = waiters[i];
+    if (orgAtCap(w.org)) { i++; continue; }
+    if (!canGrant(w.bytes)) return;
     removeWaiter(w);
     w.resolve(grant(w.bytes, w.org));
   }
 }
 
+const hasEligibleWaiter = () => waiters.some((w) => !orgAtCap(w.org));
+
 /**
  * Reserve a spool slot and `bytes` of spool quota (the transport cap when
  * `bytes` is not a valid size). Waits up to `waitMs`, abortable. An org that
- * already holds or awaits FILE_UPLOAD_SPOOL_MAX_PER_ORG slots is refused at once.
+ * already holds FILE_UPLOAD_SPOOL_MAX_PER_ORG slots waits too (refused as
+ * 'org-cap' if still capped when the wait ends); only an org already queueing
+ * half the waiter list is refused at once.
  */
 export async function acquireFileUploadSpool(
   bytes: number, waitMs = L.waitMs, signal?: AbortSignal, orgId?: string | null,
@@ -405,21 +424,25 @@ export async function acquireFileUploadSpool(
   }
   if (signal?.aborted) throw abortError();
   const org = orgKey(orgId);
-  const current = orgs.get(org);
-  if (current && current.active + current.waiting >= L.maxPerOrg) {
+  if ((orgs.get(org)?.waiting ?? 0) >= orgWaiterLimit()) {
     counters.refusedOrgCap++;
     throw new FileUploadSpoolExhausted('org-cap');
   }
   drain();
-  if (!waiters.length && canGrant(reserve)) return grant(reserve, org);
-  if (!(waitMs > 0) || waiters.length >= L.maxWaiters) { counters.refusedBusy++; throw new FileUploadSpoolExhausted('busy'); }
+  if (!orgAtCap(org) && !hasEligibleWaiter() && canGrant(reserve)) return grant(reserve, org);
+  if (!(waitMs > 0) || waiters.length >= L.maxWaiters) {
+    const capped = orgAtCap(org);
+    if (capped) counters.refusedOrgCap++; else counters.refusedBusy++;
+    throw new FileUploadSpoolExhausted(capped ? 'org-cap' : 'busy');
+  }
   counters.waited++;
   return new Promise<SpoolGrant>((resolve, reject) => {
     const w: Waiter = { bytes: reserve, org, resolve, reject, signal, timer: undefined as unknown as ReturnType<typeof setTimeout> };
     w.timer = setTimeout(() => {
       if (!removeWaiter(w)) return;
-      counters.refusedBusy++;
-      reject(new FileUploadSpoolExhausted('busy'));
+      const capped = orgAtCap(w.org);
+      if (capped) counters.refusedOrgCap++; else counters.refusedBusy++;
+      reject(new FileUploadSpoolExhausted(capped ? 'org-cap' : 'busy'));
       drain();
     }, Math.min(waitMs, 2 ** 31 - 1));
     if (signal) {
@@ -431,7 +454,17 @@ export async function acquireFileUploadSpool(
   });
 }
 
-/** Refuse when the filesystem cannot hold this reservation plus what other uploads may still write. */
+/**
+ * Refuse when the filesystem cannot hold this reservation plus what other uploads may still write.
+ *
+ * Free-space requirement: an upload without Content-Length reserves the whole
+ * transport cap (128 MiB) up front, so a full spool of undeclared uploads
+ * (32 by default) needs capacity (4 GiB) plus PT_FILE_UPLOAD_SPOOL_MIN_FREE_BYTES
+ * (1 GiB) free on the spool filesystem, or the later ones 503 'disk-short'.
+ * Size the CP's /var/lib/platinum for that, or lower the spool knobs. The
+ * reservation is deliberately not grown in steps as bytes arrive: a step that
+ * failed mid-body would refuse an upload after the client had already sent it.
+ */
 async function checkDiskFree(dir: string, own: SpoolGrant): Promise<void> {
   let free: number;
   try {
