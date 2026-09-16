@@ -34,6 +34,14 @@
 // hundred concurrent viewers of one app, while a single sandbox still cannot
 // hold more than a quarter of the process. Both are env-tunable and clamped.
 
+// Cost of the per-sandbox cap: a slot is held for as long as its response is
+// open, and nothing bounds how slowly a client reads. 256 slow readers (e.g.
+// `curl --limit-rate 1`) against one public preview make every other viewer of
+// that sandbox 503 until they go away; SSE-heavy apps can also reach the
+// process cap. That is the trade for keeping every OTHER sandbox served.
+// Refusals are exported as platinum_cp_proxy_responses{state="refused"} and
+// platinum_cp_proxy_responses_refused_sandbox_cap_total on /metrics: alert on
+// their rate, and cap per client address in front of the CP if they climb.
 export const PROXY_ADMISSION_DEFAULT_MAX_ACTIVE = 1024;
 export const PROXY_ADMISSION_DEFAULT_MAX_PER_SANDBOX = 256;
 /** Upper bound on either knob; a typo must not remove the cap. */

@@ -4,6 +4,8 @@ import {
   edgeTransportLimitsFromEnv,
   EdgeTransportExhausted,
   EDGE_TRANSPORT_CEILING,
+  rateLimitedRefusalLog,
+  type EdgeTransportRefusal,
 } from './transportAdmission';
 
 test('defaults: 1024 per process, 256 per sandbox', () => {
@@ -48,4 +50,32 @@ test('the process cap refuses without waiting, and releases are idempotent', () 
   admission.acquire('c');
   r2();
   expect(admission.diagnostics()).toMatchObject({ active: 1, sandboxes: 1, refused: 1 });
+});
+
+test('every refusal reaches the reporter with its scope and the totals', () => {
+  const seen: EdgeTransportRefusal[] = [];
+  const admission = createEdgeTransportAdmission({ maxActive: 2, maxPerSandbox: 1 }, (r) => seen.push(r));
+  const r1 = admission.acquire('a');
+  expect(() => admission.acquire('a')).toThrow(EdgeTransportExhausted);
+  const r2 = admission.acquire('b');
+  expect(() => admission.acquire('c')).toThrow(EdgeTransportExhausted);
+  expect(seen.map((r) => r.scope)).toEqual(['sandbox', 'process']);
+  expect(seen[1].diagnostics).toMatchObject({ refused: 2, refusedSandboxCap: 1, active: 2 });
+  r1(); r2();
+});
+
+test('the refusal log writes at most one line per interval and says how many it folded', () => {
+  const lines: string[] = [];
+  let t = 0;
+  const report = rateLimitedRefusalLog((l) => lines.push(l), 10_000, () => t);
+  const admission = createEdgeTransportAdmission({ maxActive: 1, maxPerSandbox: 1 }, report);
+  const held = admission.acquire('victim');
+  for (let i = 0; i < 5; i++) expect(() => admission.acquire('victim')).toThrow(EdgeTransportExhausted);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('refused at the sandbox cap: refused=1 refused_sandbox_cap=1 active=1/1');
+  t = 10_000;
+  expect(() => admission.acquire('other')).toThrow(EdgeTransportExhausted);
+  expect(lines).toHaveLength(2);
+  expect(lines[1]).toContain('refused at the process cap (+4 since the last line): refused=6 refused_sandbox_cap=5');
+  held();
 });

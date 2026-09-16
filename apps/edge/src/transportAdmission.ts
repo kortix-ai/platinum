@@ -24,6 +24,13 @@
  * a few hundred concurrent viewers of one sandbox.
  */
 
+// Cost of the per-sandbox cap: a slot is held for as long as its response is
+// open, and nothing bounds how slowly a client reads. 256 slow readers (e.g.
+// `curl --limit-rate 1`) against one preview, or a guest opening requests on
+// the bridge with another sandbox's Host, make every other viewer of that
+// sandbox 503 until they go away. That is the trade for keeping every OTHER
+// sandbox on the host served; watch the refusal log line below, and cap per
+// source address in front of the edge if it fires.
 export const EDGE_TRANSPORT_DEFAULT_MAX_ACTIVE = 1024;
 export const EDGE_TRANSPORT_DEFAULT_MAX_PER_SANDBOX = 256;
 export const EDGE_TRANSPORT_CEILING = 65_536;
@@ -70,7 +77,34 @@ export type EdgeTransportAdmission = {
   resetForTests(): void;
 };
 
-export function createEdgeTransportAdmission(limits: EdgeTransportLimits): EdgeTransportAdmission {
+export type EdgeTransportRefusal = { scope: 'process' | 'sandbox'; diagnostics: EdgeTransportDiagnostics };
+
+/**
+ * A refusal reporter that logs at most once per `intervalMs`, with the totals
+ * since boot, so a flood is visible in the journal without one line per 503.
+ */
+export function rateLimitedRefusalLog(
+  log: (line: string) => void = console.warn,
+  intervalMs = 10_000,
+  now: () => number = Date.now,
+): (refusal: EdgeTransportRefusal) => void {
+  let last = -Infinity;
+  let suppressed = 0;
+  return ({ scope, diagnostics: d }) => {
+    const t = now();
+    if (t - last < intervalMs) { suppressed++; return; }
+    last = t;
+    const also = suppressed ? ` (+${suppressed} since the last line)` : '';
+    suppressed = 0;
+    log(`[edge] transport refused at the ${scope} cap${also}: refused=${d.refused} refused_sandbox_cap=${d.refusedSandboxCap} ` +
+      `active=${d.active}/${d.maxActive} busiest_sandbox=${d.busiestSandbox}/${d.maxPerSandbox}`);
+  };
+}
+
+export function createEdgeTransportAdmission(
+  limits: EdgeTransportLimits,
+  onRefused?: (refusal: EdgeTransportRefusal) => void,
+): EdgeTransportAdmission {
   const { maxActive, maxPerSandbox } = limits;
   let active = 0;
   let refused = 0;
@@ -78,17 +112,22 @@ export function createEdgeTransportAdmission(limits: EdgeTransportLimits): EdgeT
   // Only keys holding a slot are present: bounded by `active`.
   const perSandbox = new Map<string, number>();
 
+  const refuse = (scope: 'process' | 'sandbox') => {
+    refused++;
+    if (scope === 'sandbox') refusedSandboxCap++;
+    onRefused?.({ scope, diagnostics: diagnostics() });
+    return new EdgeTransportExhausted(scope);
+  };
+  const diagnostics = (): EdgeTransportDiagnostics => {
+    let busiestSandbox = 0;
+    for (const n of perSandbox.values()) if (n > busiestSandbox) busiestSandbox = n;
+    return { active, sandboxes: perSandbox.size, busiestSandbox, refused, refusedSandboxCap, maxActive, maxPerSandbox };
+  };
+
   const acquire = (sandboxKey: string): (() => void) => {
     const held = perSandbox.get(sandboxKey) ?? 0;
-    if (held >= maxPerSandbox) {
-      refused++;
-      refusedSandboxCap++;
-      throw new EdgeTransportExhausted('sandbox');
-    }
-    if (active >= maxActive) {
-      refused++;
-      throw new EdgeTransportExhausted('process');
-    }
+    if (held >= maxPerSandbox) throw refuse('sandbox');
+    if (active >= maxActive) throw refuse('process');
     active++;
     perSandbox.set(sandboxKey, held + 1);
     let released = false;
@@ -104,16 +143,14 @@ export function createEdgeTransportAdmission(limits: EdgeTransportLimits): EdgeT
 
   return {
     acquire,
-    diagnostics: () => {
-      let busiestSandbox = 0;
-      for (const n of perSandbox.values()) if (n > busiestSandbox) busiestSandbox = n;
-      return { active, sandboxes: perSandbox.size, busiestSandbox, refused, refusedSandboxCap, maxActive, maxPerSandbox };
-    },
+    diagnostics,
     resetForTests: () => { active = 0; refused = 0; refusedSandboxCap = 0; perSandbox.clear(); },
   };
 }
 
-const processAdmission = createEdgeTransportAdmission(edgeTransportLimitsFromEnv(process.env));
+// The edge has no metrics endpoint: refusals are counted in diagnostics() and
+// logged (rate-limited) to the journal.
+const processAdmission = createEdgeTransportAdmission(edgeTransportLimitsFromEnv(process.env), rateLimitedRefusalLog());
 
 export const acquireEdgeTransport = (sandboxKey: string) => processAdmission.acquire(sandboxKey);
 export const edgeTransportDiagnostics = processAdmission.diagnostics;
