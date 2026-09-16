@@ -4208,34 +4208,24 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("shared-volume recovery: %v", recoveryErr)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			} else if recoveryErr := recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil {
-				// KEEP THE MEMORY IMAGE. Silence is not proof.
+				// Silence is not proof, so this branch never takes the poisoned-
+				// transport handling below on a no-verdict result.
 				//
 				// A no-verdict result here is `errJuiceFSGuestUnmountIndeterminate`,
 				// and its only producer treats a vsock transport error and the
 				// in-VM agent's exec-timeout `-1` as the same thing. That `-1` is
 				// what a HEALTHY guest returns when it is still demand-faulting
 				// its restored RAM under load -- reproduced twice on the two-host
-				// rig, and documented at the retry loop. The three attempts are
-				// 1.5 s apart, so they are one tail of one event, not three
-				// independent samples.
+				// rig, and documented at the retry loop.
 				//
-				// Discarding on that verdict trades a bounded, recoverable
-				// failure for an unbounded, unrecoverable one: the wedged guest
-				// this would rescue is already startable by cold-booting the
-				// intact overlay (`POST /:id/resize` at the same size), whereas a
-				// discarded image is every process and every unsaved thing the
-				// tenant had, gone silently, on a blip that recurs on any busy
-				// host. The pause side degrades on this verdict because there the
-				// image could never legally be taken; here we already hold it.
-				//
-				// The rest of this file fails OPEN on silence for exactly this
-				// reason -- see the wedge gate and guestWedged in pause.go, which
-				// degrade only on a guest that ANSWERS wedged. A proven-dead
-				// transport is a different verdict with its own handling.
+				// The memory image cannot be offered again either way: the guest
+				// has run since the restore and may have written its disk, so the
+				// resume already consumed it (consumeStopSnapMemoryImage). Keep the
+				// disk; the next start cold-boots it.
 				stopVMKeepDisk(p.SandboxID)
 				errMsg = fmt.Sprintf("JuiceFS volume recovery: %v", recoveryErr)
 				if errors.Is(recoveryErr, errJuiceFSGuestUnmountIndeterminate) {
-					errMsg += "; the saved memory image has been kept, so starting this sandbox again retries the restore -- resize it at its current size to cold-boot the disk instead"
+					errMsg += "; the guest ran after its memory image was restored, so that image cannot be restored again -- the disk has been kept and starting this sandbox again cold-boots it"
 				}
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 				// A POISONED TRANSPORT IS NOT A TRANSIENT START FAILURE, and the

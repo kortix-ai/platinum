@@ -1913,12 +1913,28 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		"--restore", "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
+	// Consume the memory image BEFORE the guest can run: resume=true lets CH
+	// start the vCPUs on its own, and from then on the disk may move past the
+	// image. Every failure below this point therefore leaves a disk-only stop
+	// snapshot, and a retry cold-boots the kept rootfs. Failures above it never
+	// launched the guest and keep the image resumable.
+	undoConsume, cerr := consumeStopSnapMemoryImage(snapDir)
+	if cerr != nil {
+		teardownTAP(meta.Tap)
+		if ipIdx >= 0 {
+			holdStoppedIP(sandboxID, ipIdx)
+		}
+		return "", fmt.Errorf("mark stop snapshot memory image consumed: %w", cerr)
+	}
 	timing.begin("hypervisor_spawn")
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
 	chLog := openLogShared(jailDir, "ch.log")
 	cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		if uerr := undoConsume(); uerr != nil {
+			log.Printf("[host-agent] resume %s: CH never started but the memory image stays consumed (next start cold-boots the disk): %v", sandboxID, uerr)
+		}
 		teardownTAP(meta.Tap)
 		if ipIdx >= 0 {
 			holdStoppedIP(sandboxID, ipIdx)

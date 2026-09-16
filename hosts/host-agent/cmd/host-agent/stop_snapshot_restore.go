@@ -216,6 +216,41 @@ func writeStopSnapIncarnation(snapDir string, refs SnapRefs) error {
 	})
 }
 
+// consumeStopSnapMemoryImage durably downgrades the local stop snapshot to
+// disk-only before a guest restored from its memory image can run.
+//
+// A memory image is only valid over the disk it was captured with. Once the
+// resumed guest runs it may write that disk, and nothing guarantees a fresh
+// stop capture follows: the VM can be reaped as stale, crash, fail its
+// readiness check or lose its host. Restoring the same image again would pair
+// old RAM (page cache, filesystem metadata) with a newer disk. So the image is
+// consumed by the resume itself, not by a later event that may never happen:
+// every later start of this pair cold-boots the current rootfs, or fetches a
+// strictly newer capture (chooseSnapshotSource). The next successful stop
+// writes a fresh stop-meta.json and a new capture.
+//
+// Fsynced before CH is spawned, so a crash at any point after the guest could
+// have run finds the downgrade on disk; a crash between this write and the
+// spawn loses RAM that could still have been used, never the reverse. undo
+// restores the original stop-meta.json and is only for a spawn that provably
+// never happened (exec failed).
+func consumeStopSnapMemoryImage(snapDir string) (undo func() error, err error) {
+	path := filepath.Join(snapDir, "stop-meta.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, err
+	}
+	meta["disk_only"] = json.RawMessage("true")
+	if err := writeJSONDurable(path, meta); err != nil {
+		return nil, err
+	}
+	return func() error { return writeJSONDurable(path, json.RawMessage(raw)) }, nil
+}
+
 // stopSnapshotMatchesRefs reports whether the local pair is byte-for-byte the
 // generation refs name ("already have it"). Generation is globally unique and
 // immutable, so it is the identity. The capture token is an epoch, not an

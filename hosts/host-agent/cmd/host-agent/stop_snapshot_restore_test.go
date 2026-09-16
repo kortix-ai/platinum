@@ -1163,3 +1163,117 @@ func TestQuarantineNeverDiscardsTheOldGeneration(t *testing.T) {
 		}
 	}
 }
+
+// A guest resumed from a local stop snapshot may write its disk before any new
+// stop capture exists: it can be reaped as stale (a start that outlived the
+// control plane's stuck-start reaper), crash, or fail readiness. The resume
+// itself consumes the memory image, so no later start pairs that RAM with the
+// newer disk.
+func TestResumedMemoryImageIsNeverRestoredAgain(t *testing.T) {
+	token := restoreTestToken(2)
+	consumed := func(t *testing.T) (string, func() error) {
+		t.Helper()
+		jail := t.TempDir()
+		writeRestoreTestGeneration(t, jail, "local")
+		writeRestoreTestMarker(t, jail, token, restoreTestGeneration)
+		undo, err := consumeStopSnapMemoryImage(filepath.Join(jail, "stop-snap"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jail, undo
+	}
+
+	t.Run("the downgrade keeps what a cold boot needs", func(t *testing.T) {
+		jail, _ := consumed(t)
+		snapDir := filepath.Join(jail, "stop-snap")
+		if valid, diskOnly := localStopSnapshotValid(jail); !valid || !diskOnly {
+			t.Fatalf("consumed snapshot valid=%t diskOnly=%t, want a valid disk-only pair", valid, diskOnly)
+		}
+		if err := validateDiskOnlyStopSnapshot(snapDir); err != nil {
+			t.Fatal(err)
+		}
+		if validateResumeSidecarDir(snapDir) == nil {
+			t.Fatal("a consumed memory image still validates for a memory restore")
+		}
+		if marker, err := readStopSnapIncarnation(snapDir); err != nil || marker.CaptureToken != token {
+			t.Fatalf("capture identity lost: %#v %v", marker, err)
+		}
+	})
+
+	t.Run("the same capture cold-boots the local disk instead of refetching", func(t *testing.T) {
+		jail, _ := consumed(t)
+		refs := localRestoreTestRefs(token, restoreTestGeneration)
+		if stopSnapshotMatchesRefs(jail, refs) {
+			t.Fatal("a consumed memory image still matches its refs as a restorable pair")
+		}
+		result, fetches := runRestoreTestStart(t, "sbx-consumed-same-capture", jail, &refs, nil)
+		if fetches != 0 || result.ResumedFrom != resumedFromLocal {
+			t.Fatalf("fetches=%d result=%#v", fetches, result)
+		}
+		if _, diskOnly := localStopSnapshotValid(jail); !diskOnly {
+			t.Fatal("the start handed the consumed memory image back to the resume")
+		}
+	})
+
+	t.Run("without refs the local disk-only pair is used", func(t *testing.T) {
+		jail, _ := consumed(t)
+		runRestoreTestStart(t, "sbx-consumed-no-refs", jail, nil, nil)
+		if _, diskOnly := localStopSnapshotValid(jail); !diskOnly {
+			t.Fatal("the consumed memory image became restorable again")
+		}
+	})
+
+	t.Run("a strictly newer capture is fetched", func(t *testing.T) {
+		jail, _ := consumed(t)
+		refs := localRestoreTestRefs(restoreTestToken(3), restoreTestGenerationNewer)
+		result, fetches := runRestoreTestStart(t, "sbx-consumed-newer", jail, &refs, func() error {
+			writeRestoreTestGeneration(t, jail, "fetched")
+			return writeStopSnapIncarnation(filepath.Join(jail, "stop-snap"), refs)
+		})
+		if fetches != 1 || result.ResumedFrom != resumedFromFetched {
+			t.Fatalf("fetches=%d result=%#v", fetches, result)
+		}
+	})
+
+	t.Run("undo restores the image when the hypervisor never started", func(t *testing.T) {
+		jail, undo := consumed(t)
+		if err := undo(); err != nil {
+			t.Fatal(err)
+		}
+		if valid, diskOnly := localStopSnapshotValid(jail); !valid || diskOnly {
+			t.Fatalf("after undo valid=%t diskOnly=%t, want the memory snapshot back", valid, diskOnly)
+		}
+		if b, _ := os.ReadFile(filepath.Join(jail, "stop-snap", "stop-meta.json")); !strings.Contains(string(b), `"tap":"pt-tap-2"`) || strings.Contains(string(b), "disk_only") {
+			t.Fatalf("undo did not restore the original stop-meta: %s", b)
+		}
+	})
+
+	t.Run("a fresh stop capture is restorable again", func(t *testing.T) {
+		jail, _ := consumed(t)
+		writeRestoreTestGeneration(t, jail, "local")
+		if valid, diskOnly := localStopSnapshotValid(jail); !valid || diskOnly {
+			t.Fatalf("fresh capture valid=%t diskOnly=%t", valid, diskOnly)
+		}
+	})
+}
+
+// The resume must consume the image before cloud-hypervisor exists (resume=true
+// runs the vCPUs without waiting for our ch-remote call), and may undo it only
+// when the process never started.
+func TestResumeConsumesTheMemoryImageBeforeTheHypervisorStarts(t *testing.T) {
+	body := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
+	diskOnly := strings.Index(body, "if meta.DiskOnly {")
+	consume := strings.Index(body, "consumeStopSnapMemoryImage(snapDir)")
+	launch := strings.Index(body, "launchCH(")
+	start := strings.Index(body, "cmd.Start()")
+	undo := strings.Index(body, "undoConsume()")
+	if diskOnly < 0 || consume < 0 || launch < 0 || start < 0 || undo < 0 {
+		t.Fatalf("anchors moved: diskOnly=%d consume=%d launch=%d start=%d undo=%d", diskOnly, consume, launch, start, undo)
+	}
+	if !(diskOnly < consume && consume < launch && launch < start && start < undo) {
+		t.Fatalf("memory image is not consumed before CH starts: diskOnly=%d consume=%d launch=%d start=%d undo=%d", diskOnly, consume, launch, start, undo)
+	}
+	if strings.Count(body, "undoConsume()") != 1 {
+		t.Fatal("the consumed image may only be restored on the exec-failure branch")
+	}
+}
