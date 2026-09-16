@@ -1419,7 +1419,8 @@ func register() (string, error) {
 		// falls. Unlike secretsV this is a build constant, not a runtime probe:
 		// the fallback is a code path with nothing to arm, so it is already
 		// true at register.
-		"casTrashV": cas.TrashWireVersion,
+		"casTrashV":   cas.TrashWireVersion,
+		"snapRepushV": snapRepushWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -3709,6 +3710,23 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"ok": true}
 		}
 
+	case "sandbox.push_snap":
+		var p struct {
+			SandboxID    string `json:"sandboxId"`
+			CaptureToken string `json:"captureToken"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		pushed, reason, err := repushStopSnap(p.SandboxID, p.CaptureToken)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			if pushed {
+				log.Printf("[host-agent] push_snap %s: memory image re-push handed to the background path (token %s)", p.SandboxID, p.CaptureToken)
+			} else {
+				log.Printf("[host-agent] push_snap %s: nothing to push — %s", p.SandboxID, reason)
+			}
+			result = map[string]any{"ok": true, "pushed": pushed, "reason": reason}
+		}
 	case "sandbox.delete_dir":
 		// Remove a sandbox's jail dir on this host. Used for cleanup after migration.
 		var p struct {

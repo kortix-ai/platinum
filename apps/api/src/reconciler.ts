@@ -3705,6 +3705,12 @@ async function cycle(): Promise<void> {
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
 
+  try {
+    await (await import('./snapRepush')).repushStaleStopSnaps();
+  } catch (e: any) {
+    console.warn(`[reconciler] snap re-push pass failed: ${e.message}`);
+  }
+
   // 1.6c) Fleet rebalance. Move stopped sandboxes DOWN the disk gradient so a
   // host never climbs alone into the 90% cordon, and so a newly added host
   // absorbs EXISTING load instead of only future placements. Declines on its own
