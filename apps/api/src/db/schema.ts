@@ -116,6 +116,34 @@ export const cacheNodes = pgTable('cache_nodes', {
 // only once the box has reported its real disks/NICs — see cacheNodes.ts's
 // POST .../plan. A token minted in legacy (both-supplied) mode still fills
 // them in at mint time and behaves exactly as before.
+// Where a template's bytes are RESIDENT, per public region.
+//
+// A template is built once, in one region, into that region's bucket
+// (templates.manifest_s3_bucket). A host materializes only from its own
+// region's bucket (one S3 client, one credential set — a US host never holds
+// EU keys). So before a sandbox can be placed in another region, the template's
+// manifest and chunks must have been copied into that region's bucket, and this
+// table is the record that says so. The create path refuses placement into a
+// region where the template is not `ready` here, instead of placing a sandbox
+// that will fail at materialize (templateResidency.ts). Rows are written only
+// by the replicate job; the home region needs no row.
+export const templateRegions = pgTable('template_regions', {
+  templateId:   text('template_id').notNull().references(() => templates.id, { onDelete: 'cascade' }),
+  region:       text('region').notNull(),               // public region key (regions.ts)
+  bucket:       text('bucket').notNull(),               // the bucket the copy lives in
+  manifestKey:  text('manifest_key').notNull(),         // same key as the home copy (CAS keyspace is global)
+  state:        text('state').notNull(),                // replicating | ready | failed
+  chunksTotal:  integer('chunks_total'),
+  chunksCopied: integer('chunks_copied'),
+  bytesCopied:  bigint('bytes_copied', { mode: 'number' }),
+  error:        text('error'),
+  startedAt:    timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt:    timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.templateId, t.region] }),
+  byRegionState: index('template_regions_region_state_idx').on(t.region, t.state),
+}));
+
 export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
   id:                text('id').primaryKey(),
   tokenHash:         text('token_hash').notNull().unique('cache_node_bootstrap_tokens_token_hash_key'),

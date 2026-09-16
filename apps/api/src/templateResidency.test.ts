@@ -1,0 +1,206 @@
+// Template residency: refuse what a host could not read, copy what it needs.
+//
+// Pins three things. (1) The gate is INERT until a region declares its own
+// bucket — every existing deployment keeps placing exactly as before. (2) With
+// buckets declared, a template is resident at home, resident where a `ready`
+// copy exists, and refused elsewhere with the state that explains why. (3) The
+// copy writes chunks before the manifest, skips chunks the target already has,
+// resumes after a failure, and records what happened.
+
+import { test, expect, describe, mock, beforeEach } from 'bun:test';
+
+// ── mocks ────────────────────────────────────────────────────────────────────
+let regionMap: Record<string, { label: string; datacenters: string[]; bucket?: string }> = {};
+const realConfig = await import('./config');
+mock.module('./config', () => ({
+  ...realConfig,
+  cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
+}));
+
+type Row = Record<string, unknown>;
+const table = new Map<string, Row>();           // template_regions keyed by `${templateId}:${region}`
+const statements: string[] = [];
+mock.module('./db/client', () => ({
+  db: {
+    execute: async (q: any) => {
+      const text: string = (q?.queryChunks ?? []).map((c: any) => (typeof c === 'string' ? '?' : (c?.value?.join?.('') ?? ''))).join('');
+      const params: unknown[] = (q?.queryChunks ?? []).filter((c: any) => typeof c !== 'object' || Array.isArray(c) === false && !('value' in (c ?? {})));
+      statements.push(text.trim().split(/\s+/).slice(0, 2).join(' '));
+      const vals = (q?.queryChunks ?? []).filter((c: any) => typeof c === 'string' || typeof c === 'number' || c === null);
+      if (/^\s*SELECT bucket, state, error FROM template_regions/.test(text)) {
+        const [templateId, region] = vals as string[];
+        const r = table.get(`${templateId}:${region}`);
+        return r ? [{ bucket: r.bucket, state: r.state, error: r.error ?? null }] : [];
+      }
+      if (/^\s*INSERT INTO template_regions/.test(text)) {
+        const [templateId, region, bucket, manifestKey] = vals as string[];
+        table.set(`${templateId}:${region}`, { templateId, region, bucket, manifestKey, state: 'replicating', chunks_copied: 0, bytes_copied: 0, error: null });
+        return [];
+      }
+      if (/^\s*UPDATE template_regions SET state = 'ready'/.test(text)) {
+        const [chunksTotal, chunksCopied, bytesCopied, templateId, region] = vals as any[];
+        const r = table.get(`${templateId}:${region}`)!; Object.assign(r, { state: 'ready', chunks_total: chunksTotal, chunks_copied: chunksCopied, bytes_copied: bytesCopied, error: null });
+        return [];
+      }
+      if (/^\s*UPDATE template_regions SET state = 'failed'/.test(text)) {
+        const [chunksTotal, chunksCopied, bytesCopied, error, templateId, region] = vals as any[];
+        const r = table.get(`${templateId}:${region}`)!; Object.assign(r, { state: 'failed', chunks_total: chunksTotal, chunks_copied: chunksCopied, bytes_copied: bytesCopied, error });
+        return [];
+      }
+      if (/^\s*UPDATE template_regions SET chunks_total/.test(text)) return [];   // progress
+      void params;
+      throw new Error(`unexpected statement: ${text}`);
+    },
+  },
+  sql: {}, url: '',
+}));
+
+const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate } = await import('./templateResidency');
+
+/** In-memory object store with the surface replicateTemplate uses. */
+function memStore(initial: Record<string, string> = {}) {
+  const objects = new Map<string, Uint8Array>(Object.entries(initial).map(([k, v]) => [k, new TextEncoder().encode(v)]));
+  const writes: string[] = [];
+  let failOn: string | null = null;
+  return {
+    objects, writes,
+    failNextWriteOf(key: string) { failOn = key; },
+    file(key: string) {
+      return {
+        exists: async () => objects.has(key),
+        arrayBuffer: async () => { const b = objects.get(key); if (!b) throw new Error(`NoSuchKey: ${key}`); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer; },
+        text: async () => { const b = objects.get(key); if (!b) throw new Error(`NoSuchKey: ${key}`); return new TextDecoder().decode(b); },
+      };
+    },
+    async write(key: string, data: ArrayBuffer | Uint8Array | string) {
+      if (failOn === key) { failOn = null; throw new Error(`injected write failure at ${key}`); }
+      const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data instanceof Uint8Array ? data : new Uint8Array(data);
+      objects.set(key, bytes); writes.push(key); return bytes.byteLength;
+    },
+    async list({ prefix }: { prefix: string }) {
+      return { contents: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key, size: objects.get(key)!.byteLength })), isTruncated: false };
+    },
+  };
+}
+
+const TPL = { id: 'tpl_1', manifestS3Key: 'prod/templates/tpl_1/manifest.json', manifestS3Bucket: 'platinum-production' };
+
+beforeEach(() => {
+  table.clear();
+  statements.length = 0;
+  regionMap = {
+    'eu-west': { label: 'EU', datacenters: ['eu-west', 'nl-ams'], bucket: 'platinum-production' },
+    'us-east': { label: 'US', datacenters: ['us-east'], bucket: 'platinum-prod-us' },
+  };
+  delete process.env.PT_S3_BUCKET;
+});
+
+describe('inert until a region declares a bucket', () => {
+  test('no buckets anywhere → every region is resident and the database is never asked', async () => {
+    regionMap = { 'eu-west': { label: 'EU', datacenters: ['eu-west'] }, 'us-east': { label: 'US', datacenters: ['us-east'] } };
+    for (const r of ['eu-west', 'us-east', null]) {
+      const d = await residencyFor(TPL, r);
+      expect(d.resident).toBe(true);
+      if (d.resident) expect(d.bucket).toBe('platinum-production');
+    }
+    expect(statements).toEqual([]);
+  });
+
+  test('a legacy host-pinned template (no manifest) is never refused', async () => {
+    const d = await residencyFor({ ...TPL, manifestS3Key: null }, 'us-east');
+    expect(d.resident).toBe(true);
+    expect(statements).toEqual([]);
+  });
+});
+
+describe('with buckets declared', () => {
+  test('at home: resident, payload bucket = home bucket, no query', async () => {
+    const d = await residencyFor(TPL, 'eu-west');
+    expect(d).toEqual({ resident: true, bucket: 'platinum-production' });
+    expect(statements).toEqual([]);
+  });
+
+  test('elsewhere with no copy: refused as absent, naming the regional bucket', async () => {
+    const d = await residencyFor(TPL, 'us-east');
+    expect(d).toEqual({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null });
+  });
+
+  test('elsewhere mid-copy: refused as replicating; after failure: refused with the error', async () => {
+    table.set('tpl_1:us-east', { bucket: 'platinum-prod-us', state: 'replicating', error: null });
+    expect((await residencyFor(TPL, 'us-east') as any).state).toBe('replicating');
+    table.set('tpl_1:us-east', { bucket: 'platinum-prod-us', state: 'failed', error: 'chunk prod/chunks/abc is missing in the source bucket' });
+    const d = await residencyFor(TPL, 'us-east') as any;
+    expect(d.state).toBe('failed');
+    expect(d.error).toContain('NoSuchKey');
+  });
+
+  test('elsewhere with a ready copy: resident, payload bucket = the COPY\'s bucket', async () => {
+    table.set('tpl_1:us-east', { bucket: 'platinum-prod-us', state: 'ready', error: null });
+    expect(await residencyFor(TPL, 'us-east')).toEqual({ resident: true, bucket: 'platinum-prod-us' });
+  });
+
+  test('a template with no bucket column falls back to this control plane\'s bucket as home', async () => {
+    process.env.PT_S3_BUCKET = 'platinum-production';
+    process.env.PT_S3_ENDPOINT = 's3.example'; process.env.PT_S3_ACCESS_KEY = 'a'; process.env.PT_S3_SECRET_KEY = 's';
+    expect(await residencyFor({ ...TPL, manifestS3Bucket: null }, 'eu-west')).toEqual({ resident: true, bucket: 'platinum-production' });
+    expect((await residencyFor({ ...TPL, manifestS3Bucket: null }, 'us-east')).resident).toBe(false);
+    delete process.env.PT_S3_ENDPOINT; delete process.env.PT_S3_ACCESS_KEY; delete process.env.PT_S3_SECRET_KEY;
+  });
+});
+
+describe('chunk keys', () => {
+  test('sit under the same global prefix as the manifest, like the host derives them', () => {
+    expect(chunkKeysFor('prod/templates/tpl_1/manifest.json', ['aa', 'bb'])).toEqual(['prod/chunks/aa', 'prod/chunks/bb']);
+    expect(chunkKeysFor('templates/tpl_1/manifest.json', ['aa'])).toEqual(['chunks/aa']);
+    expect(chunkKeysFor('/prod/templates/tpl_1/manifest.json', ['aa'])).toEqual(['prod/chunks/aa']);
+    expect(chunkKeysFor('prod/vms/sbx_1/gen/3/manifest.json', ['aa'])).toEqual(['prod/chunks/aa']);
+    expect(templateDirOf('prod/templates/tpl_1/manifest.json')).toBe('prod/templates/tpl_1/');
+  });
+});
+
+describe('the copy', () => {
+  const manifest = JSON.stringify({ version: 1, chunkSize: 4, totalSize: 12, chunkCount: 3, hashAlgo: 'sha256', chunks: ['c1', 'c2', 'c3'] });
+  const sourceObjects = {
+    'prod/templates/tpl_1/manifest.json': manifest,
+    'prod/templates/tpl_1/meta.json': '{"cpu":2}',
+    'prod/chunks/c1': 'AAAA', 'prod/chunks/c2': 'BBBB', 'prod/chunks/c3': 'CCCC',
+    'prod/chunks/unrelated': 'ZZZZ',
+  };
+
+  test('copies chunks, then the directory, then the manifest LAST; skips chunks the target already holds', async () => {
+    const source = memStore(sourceObjects);
+    const target = memStore({ 'prod/chunks/c2': 'BBBB' });          // shared with another template
+    const r = await replicateTemplate(TPL, 'us-east', { source, target });
+    expect(r.chunksTotal).toBe(3); expect(r.chunksCopied).toBe(2); expect(r.chunksSkipped).toBe(1);
+    expect(r.objectsCopied).toBe(2);                                  // meta.json + manifest
+    expect(r.bytesCopied).toBe(8 + '{"cpu":2}'.length + manifest.length);
+    expect(target.writes.at(-1)).toBe('prod/templates/tpl_1/manifest.json');
+    expect(target.writes.indexOf('prod/templates/tpl_1/manifest.json')).toBeGreaterThan(target.writes.indexOf('prod/chunks/c3'));
+    expect(target.objects.has('prod/chunks/unrelated')).toBe(false);  // only what the manifest references
+    expect(table.get('tpl_1:us-east')!.state).toBe('ready');
+    expect(await residencyFor(TPL, 'us-east')).toEqual({ resident: true, bucket: 'platinum-prod-us' });
+  });
+
+  test('a failure is recorded with its reason, the manifest is NOT written, and a re-run resumes', async () => {
+    const source = memStore(sourceObjects);
+    const target = memStore();
+    target.failNextWriteOf('prod/chunks/c3');
+    await expect(replicateTemplate(TPL, 'us-east', { source, target })).rejects.toThrow('injected write failure');
+    const row = table.get('tpl_1:us-east')!;
+    expect(row.state).toBe('failed');
+    expect(String(row.error)).toContain('prod/chunks/c3');
+    expect(target.objects.has('prod/templates/tpl_1/manifest.json')).toBe(false);
+    expect((await residencyFor(TPL, 'us-east')).resident).toBe(false);
+
+    const again = await replicateTemplate(TPL, 'us-east', { source, target });
+    expect(again.chunksSkipped).toBe(2);                              // c1, c2 survived the first attempt
+    expect(again.chunksCopied).toBe(1);
+    expect(table.get('tpl_1:us-east')!.state).toBe('ready');
+  });
+
+  test('refuses to copy a template into its own home bucket, and into a region with no bucket', async () => {
+    await expect(replicateTemplate(TPL, 'eu-west', { source: memStore(), target: memStore() })).rejects.toThrow('already lives');
+    regionMap['us-east'] = { label: 'US', datacenters: ['us-east'] };
+    await expect(replicateTemplate(TPL, 'us-east', { source: memStore(), target: memStore() })).rejects.toThrow('no bucket configured');
+  });
+});
