@@ -26,6 +26,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -46,6 +47,17 @@ import (
 const execVsockDeadline = 305 * time.Second
 const maxWriteFileBytes = 128 * 1024 * 1024
 const maxWriteFileHeaderBytes = 64 * 1024
+
+// vsockRPCMaxRequestBytes bounds a single-reply request body. It was a bare
+// io.LimitReader(r.Body, 16 MiB), which does not refuse a larger body — it
+// TRUNCATES it. A write_file whose JSON header declares 24 MiB then reaches the
+// guest with 16 MiB of payload; the guest keeps reading for bytes that never
+// come, the CP aborts at its 120 s deadline (Caddy had already answered 504 at
+// 60 s), and the guest is left holding a truncated file. Prod 2026-09-16
+// 17:27Z, measured with a 24 MiB PUT: 97 s, HTTP 500, 16,777,141 bytes on disk.
+// The CP's MAX_REQUEST_BODY_BYTES is 128 MiB; this is that plus header room,
+// and a body over it is refused whole with 413 — never cut.
+const vsockRPCMaxRequestBytes = 128*1024*1024 + 64*1024
 
 // startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
 // plane forward framed-JSON RPCs to a sandbox's vsock socket. It exists so
@@ -176,10 +188,34 @@ func startVsockRPCProxy(addr string) {
 		// guest-side connection it is feeding.
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(execVsockDeadline))
+		refuseTooLarge := func() {
+			http.Error(w, fmt.Sprintf("vsock-rpc: request body exceeds %d bytes — refused whole, never truncated", vsockRPCMaxRequestBytes),
+				http.StatusRequestEntityTooLarge)
+		}
 		frame, request, err := readWriteFileFrame(r.Body)
+		if errors.Is(err, errVsockRPCRequestTooLarge) {
+			refuseTooLarge()
+			return
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		// Non-file RPCs keep the buffered request/reply wire. Read the rest of
+		// the body to the cap + 1 before dialing so an oversized one is refused
+		// whole with 413 and never reaches the guest cut short.
+		var body []byte
+		if request == nil {
+			tail, err := io.ReadAll(io.LimitReader(r.Body, int64(vsockRPCMaxRequestBytes-len(frame))+1))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if len(frame)+len(tail) > vsockRPCMaxRequestBytes {
+				refuseTooLarge()
+				return
+			}
+			body = append(frame, tail...)
 		}
 
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
@@ -219,13 +255,6 @@ func startVsockRPCProxy(addr string) {
 			_, _ = w.Write(reply)
 			return
 		}
-		// Non-file RPCs preserve the historical buffered request/reply wire.
-		tail, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024-int64(len(frame))))
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		body := append(frame, tail...)
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
@@ -449,6 +478,11 @@ type writeFileUploadHeader struct {
 	Size int64  `json:"size"`
 }
 
+// errVsockRPCRequestTooLarge marks a request whose frame header, or whose
+// write_file header plus declared payload, exceeds vsockRPCMaxRequestBytes. The
+// handler answers it with 413 before dialing the guest.
+var errVsockRPCRequestTooLarge = errors.New("vsock-rpc: request exceeds the proxy cap")
+
 // readWriteFileFrame consumes only the bounded framed request header. A
 // non-write frame is returned intact so /v1/vsock-rpc keeps its old behavior.
 func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) {
@@ -457,8 +491,11 @@ func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) 
 		return nil, nil, err
 	}
 	n := binary.BigEndian.Uint32(prefix[:])
-	if n == 0 || n > 16*1024*1024 {
+	if n == 0 {
 		return nil, nil, fmt.Errorf("invalid rpc header length %d", n)
+	}
+	if int64(n) > int64(vsockRPCMaxRequestBytes-4) {
+		return nil, nil, errVsockRPCRequestTooLarge
 	}
 	raw := make([]byte, n)
 	if _, err := io.ReadFull(body, raw); err != nil {
@@ -475,8 +512,13 @@ func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) 
 	if n > maxWriteFileHeaderBytes {
 		return nil, nil, fmt.Errorf("write_file header too large")
 	}
-	if request.Path == "" || request.Size < 0 || request.Size > maxWriteFileBytes {
+	if request.Path == "" || request.Size < 0 {
 		return nil, nil, fmt.Errorf("invalid write_file request")
+	}
+	// The declared payload is the body the relay will copy; refuse it up front
+	// rather than stream part of it and leave the guest waiting on the tail.
+	if request.Size > maxWriteFileBytes || int64(len(frame))+request.Size > int64(vsockRPCMaxRequestBytes) {
+		return nil, nil, errVsockRPCRequestTooLarge
 	}
 	return frame, &request, nil
 }
