@@ -64,6 +64,9 @@ export async function selectStaleStopSnaps(): Promise<StaleStopSnap[]> {
        AND s.stopped_at IS NOT NULL
        AND s.stopped_at < now() - make_interval(mins => ${SNAP_REPUSH_STALE_MIN})
        AND (s.snap_refs_uploaded_at IS NULL OR s.snap_refs_uploaded_at < s.stopped_at)
+       -- Refs published under this stop's capture token are fresh by epoch even
+       -- when their upload timestamp trails stopped_at.
+       AND s.snap_refs_capture_token IS DISTINCT FROM s.snap_capture_token
        AND s.snap_capture_token IS NOT NULL
        AND h.state IN ('ready', 'draining')
        AND h.last_heartbeat > now() - interval '60 seconds'
