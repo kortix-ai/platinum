@@ -1,5 +1,6 @@
 import { createBackpressuredWriter } from './socketWrite';
 import { createDirectResponseBridge, DIRECT_RESPONSE_MAX_CHUNK_BYTES } from './directResponse';
+import { acquireEdgeTransport, EdgeTransportExhausted } from './transportAdmission';
 import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './verdict';
 
 const EDGE_MAX_HEADER_BYTES = Number.parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
@@ -30,7 +31,7 @@ function indexOfCRLF(buf: Uint8Array): number {
  * responses use Bun's direct stream and pause the guest socket at the bridge's
  * fixed high-water mark. Bun 1.4.2 is required for native HTTP drain support.
  */
-export function forwardViaRawSocket(opts: {
+function forwardViaRawSocketInner(opts: {
   method: string;
   hostname: string;
   port: number;
@@ -38,9 +39,11 @@ export function forwardViaRawSocket(opts: {
   headers: Headers;
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
+  onSettled?: () => void;
 }): Promise<Response> {
   if (opts.signal?.aborted) {
     void opts.body?.cancel(new Error('client aborted before edge forward')).catch(() => {});
+    opts.onSettled?.();
     return Promise.resolve(edgeVerdict('client aborted', 499, 'client-aborted'));
   }
 
@@ -49,11 +52,13 @@ export function forwardViaRawSocket(opts: {
   if (rawLength !== null) {
     if (!/^\d+$/.test(rawLength) || !Number.isSafeInteger(Number(rawLength))) {
       void opts.body?.cancel(new Error('invalid content-length')).catch(() => {});
+      opts.onSettled?.();
       return Promise.resolve(edgeVerdict('invalid content-length', 400, 'invalid-content-length'));
     }
     declaredLength = Number(rawLength);
     if (declaredLength > EDGE_MAX_REQUEST_BODY_BYTES) {
       void opts.body?.cancel(new Error('request body too large')).catch(() => {});
+      opts.onSettled?.();
       return Promise.resolve(edgeVerdict('request body too large', 413, 'request-body-too-large'));
     }
   }
@@ -102,6 +107,12 @@ export function forwardViaRawSocket(opts: {
     let readingTrailers = false;
     let pendingIdentity = new Uint8Array(0);
     let onAbort = () => {};
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      opts.onSettled?.();
+    };
 
     const cleanup = () => { try { opts.signal?.removeEventListener('abort', onAbort); } catch {} };
     const closeSocket = (abrupt = false) => {
@@ -121,6 +132,7 @@ export function forwardViaRawSocket(opts: {
       if (bridge) bridge.error(new Error(reason));
       else if (!resolved) {
         resolved = true;
+        settle();
         resolve(edgeVerdict(reason, status, reason));
       }
       closeSocket(true);
@@ -277,6 +289,9 @@ export function forwardViaRawSocket(opts: {
       const rest = new Uint8Array(raw.subarray(end + 4));
       const lines = new TextDecoder('windows-1252').decode(raw.subarray(0, end)).split('\r\n');
       const status = Number.parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
+      if (!Number.isSafeInteger(status) || status < 200 || status > 599) {
+        return fail('upstream-invalid-status'), true;
+      }
       const headers = new Headers();
       let upstreamLength = -1;
       for (let i = 1; i < lines.length; i++) {
@@ -305,6 +320,7 @@ export function forwardViaRawSocket(opts: {
       const noBody = opts.method.toUpperCase() === 'HEAD' || status === 204 || status === 304;
       if (noBody) {
         bodyComplete = true;
+        settle();
         resolve(new Response(null, { status, headers }));
         closeSocket();
         return true;
@@ -317,6 +333,7 @@ export function forwardViaRawSocket(opts: {
           finishClosedResponse();
           resumeSocket();
         },
+        onSettled: settle,
         onCancel() {
           dead = true;
           cleanup();
@@ -360,6 +377,7 @@ export function forwardViaRawSocket(opts: {
           } else if (!resolved) {
             dead = true;
             resolved = true;
+            settle();
             resolve(edgeVerdict('upstream closed before headers', 502, 'upstream-closed-before-headers'));
           } else {
             dead = true;
@@ -372,6 +390,7 @@ export function forwardViaRawSocket(opts: {
           if (bridge) bridge.error(error);
           else if (!resolved) {
             resolved = true;
+            settle();
             resolve(edgeVerdict(`upstream error: ${error?.message ?? error}`, 502, 'upstream-error'));
           }
         },
@@ -385,19 +404,58 @@ export function forwardViaRawSocket(opts: {
       cancelUpload(error);
       if (!resolved) {
         resolved = true;
+        settle();
         resolve(edgeVerdict(`upstream unreachable: ${error?.message ?? error}`, 502, 'upstream-unreachable'));
       }
     });
 
     onAbort = () => {
-      if (dead) return;
+      // A socket error may have marked the forward dead while the returned
+      // direct stream is still waiting for its native consumer. Cancellation
+      // must still settle that stream and release its admission slot.
+      if (dead && !bridge) return;
       dead = true;
       cleanup();
       cancelUpload(new Error('client-aborted'));
       if (bridge) bridge.cancel(new Error('client-aborted'));
-      else if (!resolved) { resolved = true; resolve(edgeVerdict('client aborted', 499, 'client-aborted')); }
+      else if (!resolved) { resolved = true; settle(); resolve(edgeVerdict('client aborted', 499, 'client-aborted')); }
       closeSocket(true);
     };
     opts.signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+
+/**
+ * Admit raw guest transports before connecting. The slot remains held until
+ * the direct response bridge reports native HTTP settlement.
+ */
+export async function forwardViaRawSocket(opts: {
+  method: string;
+  hostname: string;
+  port: number;
+  pathAndQs: string;
+  headers: Headers;
+  body: ReadableStream<Uint8Array> | null;
+  signal?: AbortSignal;
+}): Promise<Response> {
+  let release: (() => void) | undefined;
+  try {
+    release = await acquireEdgeTransport(opts.signal);
+  } catch (error) {
+    void opts.body?.cancel(error).catch(() => {});
+    if ((error as Error).name === 'AbortError') {
+      return edgeVerdict('client aborted', 499, 'client-aborted');
+    }
+    const reason = error instanceof EdgeTransportExhausted ? 'edge-transport-overloaded' : 'edge-transport-unavailable';
+    return edgeVerdict('guest transport overloaded', 503, reason);
+  }
+
+  return forwardViaRawSocketInner({
+    ...opts,
+    onSettled: () => {
+      release?.();
+      release = undefined;
+    },
   });
 }
