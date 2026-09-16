@@ -41,6 +41,7 @@ import {
   cacheDeviceMembers,
   cacheDeviceSignatureLabel,
 } from '@/lib/cache-device';
+import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
 import { patchOrgOverride } from './org-override-client';
 import { resolvedTierBoolean, resolvedTierNumber } from './volume-tier-defaults';
 
@@ -2416,6 +2417,115 @@ const SkelCacheNodeCard = () => html`
     </div>
   </div>`;
 
+// Where compute hosts' CAS chunks were served from over a window, from the
+// host-agents' own per-chunk attribution (GET /v1/admin/cache-nodes/tier-stats).
+// This is the only place L2 timeouts show up: the cache node never sees a read
+// the client abandoned or the circuit breaker skipped, so its error counter
+// stays at 0 while those chunks quietly come from S3 instead.
+const CAS_TIER_BAR = { l1: 'bg-emerald-500', l2: 'bg-violet-500', s3: 'bg-amber-500', trash: 'bg-red-500' };
+const CAS_TIER_TONE_TEXT = { ok: 'text-zinc-300', warn: 'text-amber-400', bad: 'text-red-400' };
+const CasTierBar = ({ shares }) => html`
+  <div class="flex h-2 w-full overflow-hidden bg-zinc-900">
+    ${shares.tiers.filter((t) => t.count > 0).map((t) => html`
+      <div key=${t.key} class=${CAS_TIER_BAR[t.key]}
+           style=${{ width: `${Math.max(0.5, t.pct)}%` }}
+           title=${`${t.label}: ${t.count.toLocaleString()} chunks (${formatCasTierPct(t.pct)})`} />`)}
+  </div>`;
+
+const CasTierPanel = ({ token }) => {
+  const [win, setWin] = useState('24h');
+  const { data, err, loading } = useFetch(`/v1/admin/cache-nodes/tier-stats?window=${win}`, token, 30000);
+  const shares = data ? casTierShares(data.totals) : null;
+  const hostRows = data?.hosts || [];
+  const reporting = hostRows.filter((h) => h.reporting);
+  const l2 = shares?.l2;
+  const outcome = (label, o, tone = 'text-zinc-300') => html`
+    <div class="frame px-3 py-2">
+      <div class="text-[9px] uppercase text-zinc-600">${label}</div>
+      <div class=${`text-sm tabular-nums mt-0.5 ${tone}`}>${formatCasTierPct(o.pct)}</div>
+      <div class="text-[10px] text-zinc-600 tabular-nums">${o.count.toLocaleString()}</div>
+    </div>`;
+
+  return html`
+    <div class="border-b border-zinc-800">
+      <div class="flex flex-wrap items-center gap-2 px-3 py-2">
+        <div class="text-[11px] text-zinc-500 sm:mr-auto">
+          where chunks come from
+          <div class="text-[9px] text-zinc-600 mt-0.5">measured by each compute host per chunk, so reads L2 never saw still count</div>
+        </div>
+        <div class="inline-flex frame bg-black/40 overflow-hidden">
+          ${[['24h', '24h'], ['7d', '7d']].map(([k, l], i) => html`
+            <button key=${k} onClick=${() => setWin(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+        </div>
+      </div>
+      ${err ? html`<div class="px-3 pb-3 text-red-400 text-xs">${err}</div>` :
+        loading && !data ? html`<div class="px-3 pb-3"><${SkelLine} w=${100} /></div>` :
+        reporting.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no host reports chunk sources yet. hosts start reporting once their agent is rolled.</div>` :
+        shares.served === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no chunks served in the last ${win}.</div>` : html`
+        <div class="px-3 pb-3 space-y-3">
+          <div class="space-y-1.5">
+            <${CasTierBar} shares=${shares} />
+            <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
+              ${shares.tiers.map((t) => html`
+                <span key=${t.key} class="inline-flex items-center gap-1.5">
+                  <span class=${`inline-block w-2 h-2 ${CAS_TIER_BAR[t.key]}`}></span>
+                  <span class="text-zinc-400">${t.label}</span>
+                  <span class="text-zinc-200 tabular-nums">${formatCasTierPct(t.pct)}</span>
+                  <span class="text-zinc-600 tabular-nums">${t.count.toLocaleString()}</span>
+                </span>`)}
+            </div>
+            <div class="text-[10px] text-zinc-600 tabular-nums">
+              ${shares.served.toLocaleString()} chunks served · ${shares.zeroed.toLocaleString()} zero chunks skipped ·
+              fetched ${fmtBytes(Number(data.totals.bytes_l2 || 0))} from L2, ${fmtBytes(Number(data.totals.bytes_s3 || 0))} from S3
+            </div>
+          </div>
+
+          <div>
+            <div class="text-[10px] text-zinc-500 mb-1">L2 reads · ${l2.attempts.toLocaleString()} requests</div>
+            ${l2.attempts === 0 ? html`<div class="text-[11px] text-zinc-600">no L2 requests in this window</div>` : html`
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              ${outcome('hit', l2.hits, 'text-emerald-400')}
+              ${outcome('miss', l2.misses)}
+              ${outcome('timeout → S3', l2.timeouts, CAS_TIER_TONE_TEXT[l2.fallthroughTone])}
+              ${outcome('error / breaker → S3', l2.errors, CAS_TIER_TONE_TEXT[l2.fallthroughTone])}
+            </div>`}
+          </div>
+
+          <div class="table-scroll"><table class="w-full text-xs data-table">
+            <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+              <th>host</th><th class="w-40">sources</th><th>L1</th><th>L2</th><th>S3</th>
+              <th>L2 requests</th><th>L2 → S3</th><th>last sample</th>
+            </tr></thead>
+            <tbody class="divide-y divide-zinc-900">${hostRows.map((h) => {
+              const hs = casTierShares(h);
+              const pct = (k) => formatCasTierPct(hs.tiers.find((t) => t.key === k).pct);
+              const hostCell = html`
+                <td class="text-zinc-300">
+                  ${h.id.slice(0, 24)}
+                  <div class="text-[10px] text-zinc-600">${h.region}/${h.zone}</div>
+                </td>`;
+              if (!h.reporting) return html`
+              <tr key=${h.id} class="opacity-50">
+                ${hostCell}
+                <td colSpan=${7} class="text-zinc-600">agent predates chunk-source reporting, or S3 is off on this host</td>
+              </tr>`;
+              return html`
+              <tr key=${h.id}>
+                ${hostCell}
+                <td>${hs.served > 0 ? html`<${CasTierBar} shares=${hs} />` : html`<span class="text-zinc-600">idle</span>`}</td>
+                <td class="tabular-nums">${pct('l1')}</td>
+                <td class="tabular-nums">${pct('l2')}</td>
+                <td class="tabular-nums">${pct('s3')}</td>
+                <td class="tabular-nums text-zinc-400">${hs.l2.attempts.toLocaleString()}</td>
+                <td class=${`tabular-nums ${CAS_TIER_TONE_TEXT[hs.l2.fallthroughTone]}`}>${formatCasTierPct(hs.l2.fallthroughPct)}</td>
+                <td class="text-zinc-500">${h.last_sample_at ? `${ageStr(h.last_sample_at)} ago` : 'none in window'}</td>
+              </tr>`;
+            })}</tbody>
+          </table></div>
+        </div>`}
+    </div>`;
+};
+
 const CacheNodesTab = ({ token, onAdd, hosts }) => {
   const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
   const rows = data?.nodes || [];
@@ -2446,6 +2556,7 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
 
   return html`
     <div>
+      <${CasTierPanel} token=${token} />
       <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
         <div class="text-[11px] text-zinc-500 sm:mr-auto">
           ${registered.length} registered · immutable CAS only · disposable L2 · S3 remains authoritative
