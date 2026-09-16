@@ -717,6 +717,183 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
   } catch (e) { release?.(); throw e; }
 }
 
+// ── Streaming file reads ──────────────────────────────────────────────────────
+//
+// readFile/readProxyReply buffer the WHOLE payload in one Uint8Array and hand
+// it to the route, which returns `new Response(data)`. The body budget covered
+// only the vsock read: the route released it the moment the Response was
+// constructed, while `data` stayed alive until the client had downloaded it.
+// Prod 2026-09-16, one tenant reading 100-256 MiB files over slow links: 8-70
+// such reads in flight for 15-120 s each, 4-10 GB of live Uint8Array the
+// collector could not free, rss to the 6 GB cgroup cap every 10-25 minutes,
+// three OOM kills before the self-heal swaps caught up, and a budget that
+// reported 0.2 GB in use while holding none of it.
+//
+// A streamed read parses the ack exactly as before (size, mode) and then pulls
+// the payload from the proxy response on demand as the client consumes it, so
+// no JS copy of the file exists. The budget admits the FULL size and holds it
+// until the stream closes, errors or is cancelled. Not a window: Bun's fetch
+// (1.3.9, measured 2026-09-16) buffers a response body natively without
+// backpressure — a client that read one 1 MiB chunk of a 300 MB response and
+// stalled cost the process 305 MB of rss — so the bytes of every in-flight read
+// are in memory whether or not JS has pulled them. An 8 MiB window let 8-11
+// in-flight reads carry the CP from 1.9 to 3.75 GB in 90 s at 17:34Z with the
+// budget reporting 0.07 GB; admitting the size makes the budget the bound
+// again (BODY_BUDGET_BYTES of file bytes in flight, 15 s wait, then 503) and,
+// unlike the buffered path, the lease is now released when the client is
+// DONE, not when the Response was constructed. An idle timer replaces the
+// whole-operation deadline: a slow client is fine, a stalled one is aborted.
+export const STREAM_IDLE_MS = 60_000;
+
+export type ProxyReplyStream<A> = { ack: A; size: number; stream: ReadableStream<Uint8Array>; release?: () => void };
+
+/**
+ * Turn a proxy reply (4-byte BE ack length, JSON ack, raw payload of exactly
+ * `bodyBytesOf(ack)` bytes) into an ack plus a payload stream. Pure over the
+ * Response so it can be tested with a synthetic body. `onAbort` runs when the
+ * consumer cancels or the payload stalls, so the caller can abort its fetch.
+ */
+export async function openProxyReplyStream<A extends { ok: boolean; error?: string }>(
+  r: Response,
+  bodyBytesOf: (ack: A) => number,
+  admit?: AdmitBytes,
+  opts: { maxBytes?: number; idleMs?: number; onAbort?: () => void } = {},
+): Promise<ProxyReplyStream<A>> {
+  const maxBytes = opts.maxBytes ?? MAX_BUFFERED_FILE_BYTES;
+  const idleMs = opts.idleMs ?? STREAM_IDLE_MS;
+  if (!r.body) throw new Error('vsock rpc proxy: no response body');
+  const reader = r.body.getReader();
+  // Header phase: only the ack is accumulated (a few hundred bytes), never the
+  // payload — whatever payload bytes arrive in the same chunk are kept as the
+  // stream's first enqueue.
+  let buf = new Uint8Array(0);
+  let done = false;
+  const fill = async (need: number) => {
+    while (buf.length < need && !done) {
+      const { value, done: d } = await reader.read();
+      if (d) { done = true; break; }
+      if (value && value.length) {
+        const next = new Uint8Array(buf.length + value.length);
+        next.set(buf, 0); next.set(value, buf.length);
+        buf = next;
+      }
+    }
+  };
+  await fill(4);
+  if (buf.length < 4) throw new Error(`short rpc reply (${buf.length}B)`);
+  const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+  await fill(4 + n);
+  if (buf.length < 4 + n) throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`);
+  const ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A;
+  if (!ack.ok) { reader.cancel().catch(() => {}); throw new Error(ack.error || 'rpc failed'); }
+  const size = Math.max(0, bodyBytesOf(ack));
+  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
+  let release: (() => void) | undefined;
+  if (admit) {
+    try { release = await admit(size); } catch (e) { reader.cancel().catch(() => {}); throw e; }
+  }
+  let leftover: Uint8Array | null = buf.subarray(4 + n, 4 + n + Math.min(size, buf.length - 4 - n));
+  buf = new Uint8Array(0);
+  let have = 0;
+  let finished = false;
+  let idle: ReturnType<typeof setTimeout> | null = null;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (idle) clearTimeout(idle);
+    release?.();
+  };
+  const armIdle = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    if (idle) clearTimeout(idle);
+    idle = setTimeout(() => {
+      opts.onAbort?.();
+      reader.cancel().catch(() => {});
+      controller.error(new Error(`file stream stalled: no bytes for ${idleMs} ms at ${have}/${size}`));
+      finish();
+    }, idleMs);
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (have >= size) {
+        reader.cancel().catch(() => {});
+        controller.close();
+        finish();
+        return;
+      }
+      armIdle(controller);
+      try {
+        if (leftover) {
+          const first = leftover; leftover = null;
+          if (first.length) { controller.enqueue(first); have += first.length; }
+          if (have >= size) { reader.cancel().catch(() => {}); controller.close(); finish(); }
+          return;
+        }
+        const { value, done: d } = await reader.read();
+        if (d) {
+          controller.error(new Error(`truncated rpc body ${have} < ${size}`));
+          finish();
+          return;
+        }
+        if (!value || !value.length) return;
+        const take = Math.min(value.length, size - have);
+        controller.enqueue(take === value.length ? value : value.subarray(0, take));
+        have += take;
+        if (have >= size) { reader.cancel().catch(() => {}); controller.close(); finish(); }
+      } catch (e) {
+        controller.error(e);
+        finish();
+      }
+    },
+    cancel() {
+      opts.onAbort?.();
+      reader.cancel().catch(() => {});
+      finish();
+    },
+  });
+  return { ack, size, stream, release };
+}
+
+/**
+ * Stream a guest file: {size, mode, stream}. Over the split-box proxy the payload
+ * is piped from the host as the client consumes it; on a single-box host the
+ * buffered readFile is wrapped in a one-chunk stream (memory profile unchanged
+ * there, and the route stays one code path).
+ */
+export async function readFileStream(
+  sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes,
+): Promise<{ size: number; mode: number; stream: ReadableStream<Uint8Array> }> {
+  if (!viaProxy(sandboxId)) {
+    const { size, mode, data, release } = await readFile(sandboxId, path, timeoutMs, admit);
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) { if (data.length) c.enqueue(data); c.close(); release?.(); },
+      cancel() { release?.(); },
+    });
+    return { size, mode, stream };
+  }
+  const reqBody = jsonHeader({ op: 'read_file', path });
+  const tlsOpts = await vsockProxyTLSOpts();
+  const proxyURL = await vsockProxyURLFor(sandboxId);
+  const ctl = new AbortController();
+  // The whole-operation deadline covers the ack only; the payload is governed by
+  // the stream's idle timer (a slow client must not be cut off mid-download).
+  const ackTimer = setTimeout(() => ctl.abort(), timeoutMs);
+  const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
+      'content-type': 'application/octet-stream',
+    },
+    body: reqBody,
+    signal: ctl.signal,
+    // @ts-ignore Bun pin
+    tls: tlsOpts,
+  }).finally(() => clearTimeout(ackTimer));
+  if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+  const { ack, size, stream } = await openProxyReplyStream<{ ok: boolean; size: number; mode: number; error?: string }>(
+    r, (a) => a.size, admit, { onAbort: () => ctl.abort() });
+  return { size, mode: ack.mode, stream };
+}
+
 async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
   const reqBody = jsonHeader({ op: 'read_file', path });
   const tlsOpts = await vsockProxyTLSOpts();
@@ -828,12 +1005,41 @@ async function readFileRangeViaProxy(sandboxId: string, path: string, offset: nu
   }
 }
 
+// The host proxy's single-reply request cap. Until host-agent commit
+// "vsock-rpc: request body exceeds …" is rolled, the fleet's proxy silently
+// TRUNCATES a body over 16 MiB (prod 2026-09-16: a 24 MiB PUT hung 97 s, 500,
+// and left 16,777,141 bytes on the guest). Refuse here, whole and at once,
+// with a 413 the client can act on. Raise via PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES
+// once every host runs the higher limit (128 MiB + header room).
+function parseBytesEnv(raw: string | undefined, dflt: number): number {
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
+}
+export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 * 1024 * 1024);
+/** Header room reserved inside VSOCK_RPC_PROXY_MAX_REQUEST_BYTES for the JSON write_file frame. */
+export const WRITE_FILE_HEADER_ROOM_BYTES = 4096;
+export class WriteTooLargeForTransport extends Error {
+  readonly code = 'payload_too_large';
+  constructor(public readonly bytes: number, public readonly maxBytes: number) {
+    super(`file of ${bytes} bytes cannot be written through the host proxy (limit ${maxBytes} bytes per write) — split it or use a smaller file`);
+  }
+}
+/** Largest file payload a single write_file can carry through the proxy. */
+export function maxWriteFilePayloadBytes(): number {
+  return Math.max(0, VSOCK_RPC_PROXY_MAX_REQUEST_BYTES - WRITE_FILE_HEADER_ROOM_BYTES);
+}
+export function assertWriteFitsTransport(payloadBytes: number): void {
+  const max = maxWriteFilePayloadBytes();
+  if (payloadBytes > max) throw new WriteTooLargeForTransport(payloadBytes, max);
+}
+
 // writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
 // When VSOCK_PROXY_URL is set the whole `<json-hdr><data>` payload goes in one
 // HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
 // replies with a single framed-JSON ack which our proxy returns.
 export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
   if (viaProxy(sandboxId)) {
+    assertWriteFitsTransport(body.length);
     const hdr = jsonHeader({ op: "write_file", path, size: body.length, mode });
     const merged = new Uint8Array(hdr.length + body.length);
     merged.set(hdr, 0); merged.set(body, hdr.length);
