@@ -199,8 +199,23 @@ export const MIN_INTERVAL_MS = 15 * 60_000;
  * in every cp.memory.handover alert is still the number that says so. The
  * change is only that we stop paying for that escalation in dropped customer
  * requests.
+ *
+ * ── 2026-09-16: 96 -> 288, because the interval is no longer the bound ──────
+ *
+ * 96 was "24 h / the 15-minute interval": the cap sat exactly where the
+ * mechanism already bounded itself. Today the interval learned to yield when
+ * the cgroup kill is imminent (OOM_IMMINENT_FRACTION, HANDOVER_LEAD_MS), and
+ * one tenant's file bursts made that the common case: 30 handovers in the
+ * 24 h to 15:30Z, two of them 2.5 minutes apart at 15:22 and 15:24 — each one
+ * a fresh process taken from 0.5 to 3.2 GB in 90 s. At that rate 96 is spent
+ * in ~10 h, and the day after this budget was first spent (2026-09-07) is on
+ * record above: hourly OOM kills. The backstop must sit above what the
+ * mechanism can now physically do. A handover takes ~40 s end to end; one per
+ * five minutes sustained for a day is 288, and a CP doing that is already the
+ * loudest signal this file can raise (handoverCountLast24h on every alert).
+ * The leak is still the bug; this number is still not the fix.
  */
-export const MAX_PER_DAY = 96;
+export const MAX_PER_DAY = 288;
 
 /** The window MAX_PER_DAY is counted over. */
 export const BUDGET_WINDOW_MS = 24 * 3_600_000;
