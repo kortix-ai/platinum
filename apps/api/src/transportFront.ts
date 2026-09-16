@@ -423,6 +423,28 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
               }
             }
             initialHead = undefined; initialRest = undefined;
+            if (head.upgrade) {
+              // A rejected WebSocket upgrade is an ordinary HTTP response. The
+              // client may otherwise reuse this raw-tunnel socket and send a
+              // second request without a newly injected owner id. Preserve a
+              // real 101 tunnel, but close after the first non-101 response.
+              let responseHead = Buffer.alloc(0);
+              const closeRejectedUpgrade = (chunk: Buffer) => {
+                if (responseHead.byteLength > 8192) return;
+                responseHead = Buffer.concat([responseHead, chunk]);
+                const end = responseHead.indexOf('\r\n\r\n');
+                if (end < 0) return;
+                inner!.off('data', closeRejectedUpgrade);
+                if (!/^HTTP\/1\.[01] 101\b/.test(responseHead.subarray(0, end).toString('latin1'))) {
+                  // Let the pipe's listener forward this first (bounded header
+                  // plus normal rejection body) before closing the reusable
+                  // raw tunnel. Ending from this earlier listener would enqueue
+                  // FIN ahead of the response bytes.
+                  setImmediate(() => { try { outer.end(); inner?.end(); } catch {} });
+                }
+              };
+              inner!.on('data', closeRejectedUpgrade);
+            }
             outer.pipe(inner!);
             inner!.pipe(outer);
             outer.resume();
