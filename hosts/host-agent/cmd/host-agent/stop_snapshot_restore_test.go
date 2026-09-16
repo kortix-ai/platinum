@@ -447,6 +447,7 @@ func TestStartRefusesAmbiguousOrDifferentLocalIdentity(t *testing.T) {
 			id := "sbx-identity-" + tc.name
 			jail := t.TempDir()
 			writeRestoreTestGeneration(t, jail, "local")
+			oldRoot, oldMemory, oldConfig := restoreTestContents(t, jail)
 			tc.marker(t, filepath.Join(jail, "stop-snap"))
 			refs := SnapRefs{
 				RootfsManifestKey: "x", RootfsSizeBytes: 1,
@@ -462,7 +463,7 @@ func TestStartRefusesAmbiguousOrDifferentLocalIdentity(t *testing.T) {
 				t.Fatalf("ambiguous identity err=%v fetch calls=%d", err, fetchCalls.Load())
 			}
 			root, memory, config := restoreTestContents(t, jail)
-			if root != "local-root" || memory != "local-memory" || config != `{"generation":"local"}` {
+			if root != oldRoot || memory != oldMemory || config != oldConfig {
 				t.Fatalf("refusal changed local snapshot: root=%q memory=%q config=%q", root, memory, config)
 			}
 		})

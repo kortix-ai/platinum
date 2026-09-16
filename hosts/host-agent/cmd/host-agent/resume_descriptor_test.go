@@ -438,14 +438,15 @@ func TestDownloadReleasesTransferGateBeforeLifecyclePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previousS3, previousMaterializer := s3Client, casMat
+	previousS3, previousMaterializer, previousChunkDir := s3Client, casMat, cas.LocalChunkDir
 	previousHook := snapshotRestorePublishHook
 	t.Cleanup(func() {
-		s3Client, casMat = previousS3, previousMaterializer
+		s3Client, casMat, cas.LocalChunkDir = previousS3, previousMaterializer, previousChunkDir
 		snapshotRestorePublishHook = previousHook
 	})
 	s3Client = client
 	casMat = cas.NewMaterializer(client.Mc(), refs.S3Bucket, "")
+	cas.LocalChunkDir = t.TempDir()
 	publicationObserved := false
 	snapshotRestorePublishHook = func(phase string) error {
 		if phase == "before_old_rootfs_moved" {
