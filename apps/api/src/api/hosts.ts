@@ -1426,6 +1426,13 @@ async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<vo
   }
 }
 
+// The directory a template's rootfs lives in, as the host names it in
+// templatePresence: the path component right after `/templates/` in
+// rootfs_path (`/var/platinum/data/templates/<dir>/rootfs.ext4` → `<dir>`).
+// Empty when rootfs_path has no `/templates/` segment (legacy `/x/rootfs.ext4`
+// fixtures), so callers can filter it out.
+const templateDirFromRootfsPath = sql`split_part(split_part(rootfs_path, '/templates/', 2), '/', 1)`;
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -2766,6 +2773,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // materializes it), so "present on host but absent from DB" is a safe
     // orphan signal. Fail-closed: only reap when the keep-set is non-empty, so
     // a failed/empty query can never instruct a host to wipe live templates.
+    //
+    // The keep-set is keyed TWO ways, and both are load-bearing. `org__name` is
+    // how a fresh build names its directory — but a template's on-disk dir is
+    // whatever `rootfs_path` says, and the two drift the moment a template is
+    // renamed (Kortix CI: 25 ready `kortix-ci-v14-*` rows whose rootfs_path
+    // still points at `…__kortix-ci-v12-*-base/`). Keyed on name alone, this
+    // told every host to delete those live dirs on every heartbeat: the next
+    // spawn re-fetched 7 GB from S3 (~75 s, the tenant's "slow boots"), and on
+    // a freshly added host the reap landed mid-materialize and the create died
+    // `cas.materialize rename: … no such file or directory` (prod node-5/6,
+    // 2026-09-15 23:20Z, four creates). A dir named by ANY live row's
+    // rootfs_path is not an orphan.
     let reapTemplates: string[] = [];
     try {
       const present = (body.templatePresence?.templates ?? [])
@@ -2775,7 +2794,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const known = await db.execute(sql`
           SELECT DISTINCT CASE WHEN org_id IS NULL THEN name
                                ELSE lower(org_id) || '__' || name END AS dir
-            FROM templates`);
+            FROM templates
+          UNION
+          SELECT DISTINCT ${templateDirFromRootfsPath} AS dir
+            FROM templates
+           WHERE ${templateDirFromRootfsPath} <> ''`);
         const keep = new Set((known as any[]).map((r: any) => r.dir));
         if (keep.size > 0) reapTemplates = present.filter(n => !keep.has(n));
       }
@@ -2807,14 +2830,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .map(t => t.name)
         .filter(n => n && n !== '_kernel' && /^[a-zA-Z0-9._-]+$/.test(n));
       if (present.length) {
+        // Same two keys as the reap keep-set above: the dir a host actually
+        // holds is the rootfs_path one, so a renamed template's manifest must be
+        // reachable under that name too or its rootfs can never be evicted.
         const rows = await db.execute(sql`
           SELECT manifest_s3_key AS key,
                  CASE WHEN org_id IS NULL THEN name
-                      ELSE lower(org_id) || '__' || name END AS dir
+                      ELSE lower(org_id) || '__' || name END AS dir,
+                 ${templateDirFromRootfsPath} AS path_dir
             FROM templates
            WHERE state = 'ready' AND manifest_s3_key IS NOT NULL`);
         const byDir = new Map<string, string>();
-        for (const r of rows as any[]) if (r.dir && r.key) byDir.set(r.dir, r.key);
+        for (const r of rows as any[]) {
+          if (!r.key) continue;
+          if (r.dir) byDir.set(r.dir, r.key);
+          if (r.path_dir) byDir.set(r.path_dir, r.key);
+        }
         for (const n of present) {
           const k = byDir.get(n);
           if (k) templateManifests.push({ name: n, manifestS3Key: k });
