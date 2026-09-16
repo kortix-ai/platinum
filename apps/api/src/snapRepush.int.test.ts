@@ -6,7 +6,7 @@ import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { makeHost, makeHostCommand, makeOrg, makeTemplate } from './test/factories';
 import {
-  planRepush, selectStaleStopSnaps, SNAP_REPUSH_OPEN_PER_HOST, SNAP_REPUSH_PER_HOST_PER_PASS, type StaleStopSnap,
+  planRepush, selectStaleStopSnaps, SNAP_REPUSH_OPEN_PER_HOST, SNAP_REPUSH_PER_HOST_PER_PASS, SNAP_REPUSH_PRESSURED_BOOST, SNAP_REPUSH_SELECT_PER_HOST, type StaleStopSnap,
 } from './snapRepush';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -100,10 +100,25 @@ describe('selectStaleStopSnaps', () => {
     expect(ids(rows)).toEqual([PREFIX + 'longago']);
     expect(rows.find((r) => r.id === PREFIX + 'longago')!.open).toBe(1); // the in_progress one counts as open on the host
   });
+
+  dbTest('at most the per-host window per host, oldest first — one host cannot starve another', async () => {
+    for (let i = 0; i < 12; i++) await seed(`${PREFIX}many${i}`, NEW, { stoppedMinAgo: 60 + i, uploadedMinAgo: null });
+    const mine = (await selectStaleStopSnaps()).filter((r) => r.host_id === NEW);
+    expect(mine.length).toBe(SNAP_REPUSH_SELECT_PER_HOST);
+    expect(mine[0].id).toBe(`${PREFIX}many11`); // the oldest stop first
+  });
+
+  dbTest('the disk_pressure cordon of the host comes through as pressured', async () => {
+    await seed(PREFIX + 'p', NEW, { uploadedMinAgo: null });
+    expect((await selectStaleStopSnaps()).find((r) => r.id === PREFIX + 'p')!.pressured).toBe(false);
+    await pg!`UPDATE hosts SET metadata = metadata || '{"cordoned": true, "cordonReason": "disk_pressure"}'::jsonb WHERE id = ${NEW}`;
+    expect((await selectStaleStopSnaps()).find((r) => r.id === PREFIX + 'p')!.pressured).toBe(true);
+    await pg!`UPDATE hosts SET metadata = metadata - 'cordoned' - 'cordonReason' WHERE id = ${NEW}`;
+  });
 });
 
 describe('planRepush', () => {
-  const c = (id: string, host: string, open: number): StaleStopSnap => ({ id, host_id: host, snap_capture_token: STOP_CMD, open });
+  const c = (id: string, host: string, open: number, pressured = false): StaleStopSnap => ({ id, host_id: host, snap_capture_token: STOP_CMD, open, pressured });
 
   test('takes the per-pass number per host when the host has room', () => {
     const cands = Array.from({ length: 10 }, (_, i) => c(`s${i}`, 'h1', 0));
@@ -114,6 +129,13 @@ describe('planRepush', () => {
   test('only fills the room left under the open cap', () => {
     const cands = Array.from({ length: 10 }, (_, i) => c(`s${i}`, 'h1', SNAP_REPUSH_OPEN_PER_HOST - 1));
     expect(planRepush(cands).map((x) => x.id)).toEqual(['s0']);
+  });
+
+  test('a host cordoned for disk_pressure gets twice the pace — its stranded images are the pressure', () => {
+    const cands = Array.from({ length: 20 }, (_, i) => c(`s${i}`, 'h1', 0, true));
+    expect(planRepush(cands).length).toBe(SNAP_REPUSH_PER_HOST_PER_PASS * SNAP_REPUSH_PRESSURED_BOOST);
+    const nearCap = Array.from({ length: 20 }, (_, i) => c(`s${i}`, 'h1', SNAP_REPUSH_OPEN_PER_HOST * SNAP_REPUSH_PRESSURED_BOOST - 1, true));
+    expect(planRepush(nearCap).length).toBe(1);
   });
 
   test('a host at the cap gets nothing; another host is unaffected', () => {
