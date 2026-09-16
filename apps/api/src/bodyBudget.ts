@@ -39,7 +39,10 @@ export const BODY_BUDGET_STREAM_CHUNK_BYTES = parseBytes(process.env.PT_BODY_BUD
 /** Even zero-byte responses consume an HTTP socket and native transport state. */
 export const BODY_BUDGET_MAX_ACTIVE_TRANSFERS = parseBytes(process.env.PT_BODY_BUDGET_MAX_ACTIVE_TRANSFERS, 32);
 /** Per direct response: native sink, bridge queue, and one producer chunk. */
-export const BODY_BUDGET_TRANSFER_ENVELOPE_BYTES = parseBytes(process.env.PT_BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, 2 * 1024 * 1024);
+// Linux stalled-reader probe on Bun 1.4.2 observed up to roughly 6MiB before
+// native/socket flow control stopped the producer; reserve 8MiB for that tail,
+// the direct bridge, parser state, and one producer chunk.
+export const BODY_BUDGET_TRANSFER_ENVELOPE_BYTES = parseBytes(process.env.PT_BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, 8 * 1024 * 1024);
 
 // What a body with NO declared Content-Length reserves while it is being read.
 //

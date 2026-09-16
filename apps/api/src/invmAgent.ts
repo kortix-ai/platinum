@@ -1076,8 +1076,12 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     const ctl = new AbortController(); const onAbort = () => ctl.abort(); signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
-      const legacy = size <= LEGACY_PROXY_WRITE_MAX_BYTES;
-      const r = await fetch(`${proxyURL}/${legacy ? 'v1/vsock-rpc' : 'v1/vsock-rpc-upload'}/${encodeURIComponent(sandboxId)}`, {
+      // The existing RPC endpoint detects write_file from its bounded frame and
+      // streams its raw payload. Keeping this URL avoids a CP-first rollout
+      // dependency on a new host route; old hosts retain their historical
+      // 16MiB limitation while the CP itself never re-buffers the spool.
+      const legacy = true;
+      const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
@@ -1090,7 +1094,6 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
         // @ts-ignore Bun pin
         tls: tlsOpts,
       });
-      if (!legacy && r.status === 404) throw new Error('host vsock-rpc streaming upload endpoint is unavailable; update the host agent before uploading files');
       if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
       const raw = new Uint8Array(await r.arrayBuffer());
       if (raw.length < 4) throw new Error('write_file: short ack');

@@ -169,7 +169,7 @@ func startVsockRPCProxy(addr string) {
 		if !ok {
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		frame, request, err := readWriteFileFrame(r.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -181,6 +181,7 @@ func startVsockRPCProxy(addr string) {
 			return
 		}
 		defer conn.Close()
+		go func() { <-r.Context().Done(); _ = conn.Close() }()
 		// Backstop only — the CP owns the per-request deadline (it aborts at
 		// the caller's timeout_ms + 2s). This just stops a wedged guest from
 		// pinning the connection forever.
@@ -200,6 +201,24 @@ func startVsockRPCProxy(addr string) {
 		// 300s since it was written, and the PTY path sets no deadline at all,
 		// so a long-lived connection is well within what this process handles.
 		conn.SetDeadline(time.Now().Add(execVsockDeadline))
+		if request != nil {
+			reply, err := relayWriteFileUploadFrame(conn, frame, *request, r.Body)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("vsock write_file upload: %v", err), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Pt-Sandbox", sandboxID)
+			_, _ = w.Write(reply)
+			return
+		}
+		// Non-file RPCs preserve the historical buffered request/reply wire.
+		tail, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024-int64(len(frame))))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		body := append(frame, tail...)
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
@@ -418,6 +437,7 @@ func startVsockRPCProxy(addr string) {
 		Handler:           mux,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       125 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
 	log.Printf("[vsock-rpc] proxy listening on %s (TLS, bearer-auth, cert=%s)", addr, certFile)
@@ -432,34 +452,49 @@ type writeFileUploadHeader struct {
 	Size int64  `json:"size"`
 }
 
+// readWriteFileFrame consumes only the bounded framed request header. A
+// non-write frame is returned intact so /v1/vsock-rpc keeps its old behavior.
+func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) {
+	var prefix [4]byte
+	if _, err := io.ReadFull(body, prefix[:]); err != nil {
+		return nil, nil, err
+	}
+	n := binary.BigEndian.Uint32(prefix[:])
+	if n == 0 || n > maxWriteFileHeaderBytes {
+		return nil, nil, fmt.Errorf("invalid rpc header length %d", n)
+	}
+	raw := make([]byte, n)
+	if _, err := io.ReadFull(body, raw); err != nil {
+		return nil, nil, err
+	}
+	frame := append(prefix[:], raw...)
+	var request writeFileUploadHeader
+	if err := json.Unmarshal(raw, &request); err != nil {
+		return frame, nil, nil
+	}
+	if request.Op != "write_file" {
+		return frame, nil, nil
+	}
+	if request.Path == "" || request.Size < 0 || request.Size > maxWriteFileBytes {
+		return nil, nil, fmt.Errorf("invalid write_file request")
+	}
+	return frame, &request, nil
+}
+
 // relayWriteFileUpload validates the tiny framed RPC header, then copies the
 // exact declared payload directly from HTTP to vsock. It deliberately has no
 // knowledge of the destination path beyond the guest protocol: the guest is
 // still the authority for path validation and the final write acknowledgement.
 func relayWriteFileUpload(conn net.Conn, body io.Reader) ([]byte, error) {
-	var prefix [4]byte
-	if _, err := io.ReadFull(body, prefix[:]); err != nil {
-		return nil, fmt.Errorf("read write_file header length: %w", err)
+	frame, request, err := readWriteFileFrame(body)
+	if err != nil || request == nil {
+		return nil, fmt.Errorf("invalid write_file header")
 	}
-	headerLen := binary.BigEndian.Uint32(prefix[:])
-	if headerLen == 0 || headerLen > maxWriteFileHeaderBytes {
-		return nil, fmt.Errorf("invalid write_file header length %d", headerLen)
-	}
-	headerBody := make([]byte, headerLen)
-	if _, err := io.ReadFull(body, headerBody); err != nil {
-		return nil, fmt.Errorf("read write_file header: %w", err)
-	}
-	var request writeFileUploadHeader
-	if err := json.Unmarshal(headerBody, &request); err != nil {
-		return nil, fmt.Errorf("parse write_file header: %w", err)
-	}
-	if request.Op != "write_file" || request.Path == "" || request.Size < 0 || request.Size > maxWriteFileBytes {
-		return nil, fmt.Errorf("invalid write_file request")
-	}
-	if err := writeAll(conn, prefix[:]); err != nil {
-		return nil, fmt.Errorf("write guest header length: %w", err)
-	}
-	if err := writeAll(conn, headerBody); err != nil {
+	return relayWriteFileUploadFrame(conn, frame, *request, body)
+}
+
+func relayWriteFileUploadFrame(conn net.Conn, frame []byte, request writeFileUploadHeader, body io.Reader) ([]byte, error) {
+	if err := writeAll(conn, frame); err != nil {
 		return nil, fmt.Errorf("write guest header: %w", err)
 	}
 	if copied, err := io.CopyN(conn, body, request.Size); err != nil {
