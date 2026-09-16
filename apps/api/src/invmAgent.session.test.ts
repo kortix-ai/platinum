@@ -5,13 +5,18 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const root = await mkdtemp(join(tmpdir(), 'pt-vsock-session-'));
+const previousVmDataRoot = process.env.PT_VM_DATA_ROOT;
 process.env.PT_VM_DATA_ROOT = root;
 const { _openSessionForTests } = await import('./invmAgent');
 const servers: Server[] = [];
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
 });
-afterAll(async () => { await rm(root, { recursive: true, force: true }); });
+afterAll(async () => {
+  if (previousVmDataRoot === undefined) delete process.env.PT_VM_DATA_ROOT;
+  else process.env.PT_VM_DATA_ROOT = previousVmDataRoot;
+  await rm(root, { recursive: true, force: true });
+});
 
 async function listen(sandboxId: string, handler: (socket: Socket) => void) {
   const dir = join(root, sandboxId);
