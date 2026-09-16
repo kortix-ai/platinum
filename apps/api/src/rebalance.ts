@@ -75,6 +75,8 @@ export const REBALANCE_MIN_SOURCE_PCT = 55;
 
 /** Migrations started per pass. Each is an S3 CAS transfer; this is not a race. */
 export const REBALANCE_MIGRATIONS_PER_CYCLE = 2;
+/** Candidates fetched per rebalance cycle, so a guest-IP skip (reconciler) has a stand-in. */
+export const REBALANCE_GUEST_IP_OVERFETCH = 4;
 
 /**
  * The critical safety property.

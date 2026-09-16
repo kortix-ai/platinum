@@ -5054,7 +5054,8 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   source?: string; target?: string; spreadPct?: number | null;
 }> {
   const { migrateSandbox } = await import('./migration');
-  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { hostsHoldingGuestIp } = await import('./guestIpPlacement');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
   // the lowest-CPU host while this targets the emptiest-disk host. Running both
@@ -5162,8 +5163,11 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // sizes) stays in hasCompleteImmutableResumeRefs, which migration still
   // applies. Narrowing here can only skip rows that would have failed anyway;
   // it can never block a sandbox that was movable.
+  // Over-fetch: a candidate whose guest IP the target already claims is
+  // skipped this cycle (the target would refuse its resume) and the next
+  // candidate takes its slot, so one colliding address cannot stall a batch.
   const movable = await db.execute(sql`
-    SELECT id FROM ${sandboxes}
+    SELECT id, internal_ip FROM ${sandboxes}
      WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
        AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
        AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -5171,7 +5175,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
        AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
        AND COALESCE(snap_refs_generation, '') <> ''
      ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
-     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE}`) as any[];
+     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE * REBALANCE_GUEST_IP_OVERFETCH}`) as any[];
 
   if (!movable.length) {
     return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
@@ -5180,8 +5184,16 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
 
   const { recordHostEvent } = await import('./hostEvents');
   let moved = 0;
+  let attempted = 0;
   for (const s of movable) {
+    if (attempted >= REBALANCE_MIGRATIONS_PER_CYCLE) break;
     try {
+      const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
+      if (holders.includes(plan.target.id)) {
+        console.log(`[reconciler] rebalance: ${s.id} skipped — guest IP ${s.internal_ip} is claimed on ${plan.target.id}`);
+        continue;
+      }
+      attempted++;
       await migrateSandbox(s.id as string, { targetHostId: plan.target.id, keepStopped: true });
       moved++;
       console.log(`[reconciler] rebalance: ${s.id} ${plan.describe}`);
@@ -5806,6 +5818,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
   const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)}`);
   if (!(draining as any[]).length) return;
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
+  const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
   const { recordHostEvent } = await import('./hostEvents');
   const allHosts = await db.select().from(hosts);
   const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
@@ -5919,7 +5932,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
     // S3 (rootfs + mem refs) — the rest were just archived above.
     const stopped = await db.execute(sql`
-      SELECT id FROM ${sandboxes}
+      SELECT id, internal_ip FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -5927,11 +5940,19 @@ export async function reconcileDrainingHosts(): Promise<void> {
     `);
     for (const s of (stopped as any[])) {
       try {
-        await migrateSandbox(s.id as string, { targetHostId: targets[0].id, keepStopped: true });
+        // The stop-snap carries the guest IP: a target that already claims it
+        // refuses the resume and the user's start bounces (guestIpPlacement.ts).
+        // Prefer the least-loaded target that does not hold it.
+        const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
+        const pick = pickTargetAvoidingGuestIp(targets, holders)!;
+        if (pick.avoided) {
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${targets[0].id} — target ${pick.target.id} instead`);
+        }
+        await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
         // moved off the draining host → the maintenance notice is fulfilled.
         await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
           .where(eq(sandboxes.id, s.id as string)).catch(() => {});
-        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${targets[0].id}`);
+        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${pick.target.id}`);
       } catch (e: any) {
         console.warn(`[reconciler] drain ${dh.id}: ${s.id} cold-migrate failed (will retry): ${e.message}`);
       }
