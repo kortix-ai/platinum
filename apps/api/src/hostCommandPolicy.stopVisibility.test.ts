@@ -436,11 +436,27 @@ describe('enqueueHostCommand applies the per-row deadline', () => {
 
   test('non-gated ops keep the table value and grow NO query', async () => {
     // sandbox.exec is a hot path; a per-call sandbox lookup would be a real cost.
-    for (const op of ['sandbox.exec', 'sandbox.delete', 'sandbox.snapshot', 'sandbox.archive']) {
+    //
+    // sandbox.archive is NO LONGER in this list. It ends in the same whole-rootfs
+    // s3.Client.Upload as sandbox.backup and is bounded by the same UploadBudget,
+    // so it takes the same size-derived deadline (S3_OFFLOAD_OPS) — see the test
+    // below. The cost argument that keeps exec here does not reach it: prod ran
+    // 2,494 archives in 30 days, about three an hour.
+    for (const op of ['sandbox.exec', 'sandbox.delete', 'sandbox.snapshot']) {
       executes = 0; enqueued = null;
       await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload: { sandboxId: 'sbx_1' } });
       expect(executes, `${op} must not query the sandbox row`).toBe(0);
       expect(enqueued.visibilityTimeoutS, op).toBe(policyFor(op).visibilityTimeoutS);
+    }
+  });
+
+  test('the upload ops DO take the size-derived deadline', async () => {
+    // The pair that must not be reaped mid-upload. Both read the sandbox row;
+    // neither keeps the flat table value once the row has a size to go on.
+    for (const op of ['sandbox.backup', 'sandbox.archive']) {
+      executes = 0; enqueued = null;
+      await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload: { sandboxId: 'sbx_1' } });
+      expect(executes, `${op} must size its deadline from the sandbox row`).toBeGreaterThan(0);
     }
   });
 
