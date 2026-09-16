@@ -87,7 +87,7 @@ func TestRepushIsWiredAndAdvertised(t *testing.T) {
 	if !strings.Contains(s, `case "sandbox.push_snap":`) {
 		t.Fatal("the dispatcher no longer handles sandbox.push_snap")
 	}
-	if !strings.Contains(s, `"snapRepushV": snapRepushWireVersion,`) {
-		t.Fatal("the heartbeat no longer advertises snapRepushV — the control plane would never send a re-push")
+	if !strings.Contains(s, `body["snapRepushV"] = snapRepushWireVersion`) {
+		t.Fatal("the HEARTBEAT body no longer advertises snapRepushV (the register body is not what the control plane reads) — it would never send a re-push")
 	}
 }

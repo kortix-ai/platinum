@@ -1420,7 +1420,6 @@ func register() (string, error) {
 		// the fallback is a code path with nothing to arm, so it is already
 		// true at register.
 		"casTrashV":   cas.TrashWireVersion,
-		"snapRepushV": snapRepushWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -1657,6 +1656,7 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
+			body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
 			// Which executors this host can run, for the CP's placement gate.
 			// Unconditional, same discipline as secretsV and casTrashV above: a
 			// field that is sometimes present would make "absent" ambiguous
