@@ -30,7 +30,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
+import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from '../bodyBudget';
@@ -2192,18 +2192,9 @@ function assertAttachSetPlaceable(
   }
 }
 
-/**
- * The S3 refs describe the CURRENT stop: their upload landed at or after it.
- * A stop's upload is asynchronous, so a start issued before it lands still sees
- * the previous generation's refs alongside the new stop's capture token. Those
- * refs must not ride along: if the local capture is gone, the host would fetch
- * and resume the older generation, a silent rollback to before the last stop.
- * Without refs it fails with the missing stop-meta that restoreLostStopSnap
- * recovers from. Same predicate as the relocation checks and migration.
- */
-export function snapRefsFreshForCurrentStop(row: { snapRefsUploadedAt: Date | null; stoppedAt: Date | null }): boolean {
-  return !!(row.snapRefsUploadedAt && (!row.stoppedAt || row.snapRefsUploadedAt >= row.stoppedAt));
-}
+// Freshness of the S3 refs for the current stop. Defined next to the other
+// resume-ref predicates in migration.ts; re-exported for existing importers.
+export { snapRefsFreshForCurrentStop };
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -5628,8 +5619,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
         && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint))
         && (!requiredJuicefsVolumeFingerprint || hostSupportsJuicefs(origHost, requiredJuicefsVolumeFingerprint));
-      const refsFresh = !!(sbx.snapRefsUploadedAt
-        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
 
       // A LIVE host can still be unable to resume this box: another sandbox may
@@ -7059,8 +7049,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ipConflict = activeIpNeighbour || refusedHereBefore;
       const sourceUnavailable = !srcHost || srcHost.state !== 'ready'
         || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000;
-      const refsFresh = !!(sbx.snapRefsUploadedAt
-        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const hasOffHostSnapshot = refsFresh && hasCompleteImmutableResumeRefs(sbx);
       if (sourceUnavailable && !hasOffHostSnapshot) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));

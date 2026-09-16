@@ -118,6 +118,23 @@ dbTest('latest immutable snapshot fetch gets one exact retry without exposing fa
   expect((await pg!`SELECT state FROM sandboxes WHERE id = ${sandboxId}` as any[])[0].state).toBe('failed-start');
 });
 
+// A reconciler converge restamps stopped_at past the upload without the guest
+// ever running. Refs bound to the current stop epoch still describe it, so the
+// retry proceeds; refs with no recorded epoch fall back to time and decline.
+dbTest('a restamped stopped_at keeps the retry when the refs are bound to the current stop epoch', async () => {
+  for (const bound of [true, false]) {
+    const { sandboxId, commandId } = await seedStart();
+    await pg!`UPDATE sandboxes SET stopped_at = now() + interval '1 minute',
+      snap_refs_capture_token = ${bound ? captureToken : null} WHERE id = ${sandboxId}`;
+    const response = await complete(sandboxId, commandId, 'snap fetch before start: sidecar GET: connection reset');
+    const json = await response.json() as any;
+    if (bound) expect(json).toMatchObject({ retry: true, attempts: 1 });
+    else expect(json.retry).toBeUndefined();
+    await pg!`DELETE FROM host_commands WHERE sandbox_id = ${sandboxId}`;
+    await pg!`DELETE FROM sandboxes WHERE id = ${sandboxId}`;
+  }
+});
+
 dbTest('retry transaction and backup reconciler never expose an intermediate failed-start', async () => {
   const { sandboxId, commandId } = await seedStart();
   const errorMessage = 'recover interrupted stop snapshot restore: transient fsync error';

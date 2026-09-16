@@ -45,6 +45,34 @@ export type ImmutableResumeRefs = {
   snapRefsGeneration?: string | null;
 };
 
+/**
+ * The S3 refs describe the CURRENT stop, so a start or relocation may hand them
+ * to a host. A stop's upload is asynchronous: a start issued before it lands
+ * still sees the previous generation's refs next to the new stop's capture
+ * token, and those must not ride along (the host would resume the older
+ * generation, a silent rollback to before the last stop).
+ *
+ * Identity first: the refs POST records the stop epoch it published under
+ * (snap_refs_capture_token), and a matching snap_capture_token means these are
+ * that stop's refs no matter how often stopped_at was restamped since. The
+ * reconciler restamps stopped_at when it converges a start that never ran,
+ * which on the time predicate alone voided the snapshot of every such box.
+ * Once the guest runs again the column reads 'ran:<token>' and never matches.
+ *
+ * Time is the fallback for rows the column cannot vouch for (older hosts post
+ * no token; refs published before the column existed): the upload landed at or
+ * after the stop.
+ */
+export function snapRefsFreshForCurrentStop(row: {
+  snapRefsUploadedAt: Date | null;
+  stoppedAt: Date | null;
+  snapRefsCaptureToken?: string | null;
+  snapCaptureToken?: string | null;
+}): boolean {
+  if (row.snapRefsCaptureToken && row.snapCaptureToken && row.snapRefsCaptureToken === row.snapCaptureToken) return true;
+  return !!(row.snapRefsUploadedAt && (!row.stoppedAt || row.snapRefsUploadedAt >= row.stoppedAt));
+}
+
 export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
   const generation = refs.snapRefsGeneration ?? '';
   if (!/^\d{10,16}-[0-9a-f]{32}$/.test(generation)) return false;
@@ -482,7 +510,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // immediately to the source-host transfer. A running migration (or stale
     // refs after a new stop) still waits for the new immutable upload.
     const currentLegacyRefs = !startedRunning
-      && !!(sbx.snapRefsUploadedAt && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt))
+      && snapRefsFreshForCurrentStop(sbx)
       && !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)
       && !hasCompleteImmutableResumeRefs(sbx);
     const deadline = Date.now() + (!srcS3Capable || currentLegacyRefs
@@ -490,14 +518,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r) cur = r;
-      const ok = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt)
-        && hasCompleteImmutableResumeRefs(cur));
+      const ok = snapRefsFreshForCurrentStop(cur) && hasCompleteImmutableResumeRefs(cur);
       if (ok || Date.now() >= deadline) break;
       await Bun.sleep(250);
     }
   }
   cleanupCaptureToken = cur.snapCaptureToken ?? '';
-  const refsFresh = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt));
+  const refsFresh = snapRefsFreshForCurrentStop(cur);
   const haveS3Refs = hasCompleteImmutableResumeRefs(cur) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   if (haveS3Refs && tgtS3Capable) {

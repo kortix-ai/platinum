@@ -8071,7 +8071,9 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // it bills the whole stopped gap (bounded by MAX_SAMPLE_SECS, so ~15min
         // per occurrence), and a clone/fork whose stateUpdate was lost keeps a
         // NULL started_at and repeats that over-bill on every later cycle.
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+        // The guest ran: the stop epoch the snap refs were bound to is consumed
+        // (same 'ran:' marker as the host-reported running transition, hosts.ts).
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'

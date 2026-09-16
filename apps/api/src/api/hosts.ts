@@ -9,6 +9,7 @@ import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAtt
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
+import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal } from '../buildRetry';
@@ -993,15 +994,14 @@ function snapshotStartRefsUnchanged(refs: SnapshotStartRetryRefs, row: any): boo
     row.snapRefsDescriptorEtag === refs.descriptorETag;
 }
 
-// The refs describe the current stop: their upload landed at or after it.
-// /start and /resume only dispatch refs that satisfy this, and nothing can
-// move either timestamp while the row is 'starting' without also changing the
-// generation, so on a replay this is a no-op for every command this control
-// plane enqueued. It still refuses to re-fetch an older generation for a
-// command dispatched before refs were freshness-gated.
+// The refs describe the current stop (snapRefsFreshForCurrentStop: published
+// under the current capture token, or uploaded at or after the stop). /start and
+// /resume only dispatch refs that satisfy this, so on a replay it is a no-op for
+// every command this control plane enqueued, including after a reconciler
+// restamp of stopped_at on a start that never ran. It still refuses to re-fetch
+// an older generation for a command dispatched before refs were gated.
 function snapshotRefsFreshForStop(row: any): boolean {
-  return row?.snapRefsUploadedAt instanceof Date &&
-    (!(row.stoppedAt instanceof Date) || row.snapRefsUploadedAt.getTime() >= row.stoppedAt.getTime());
+  return !!row && snapRefsFreshForCurrentStop(row);
 }
 
 // What the host says it actually resumed. Carried in the free-form completion
@@ -3268,8 +3268,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //
   // Which of this host's stopped sandboxes may drop their LOCAL memory image.
   // The host cannot know that on its own: only this side knows whether the
-  // push for the CURRENT stop landed (snap_refs_uploaded_at >= stopped_at -
-  // the same freshness guard migration.ts applies before trusting refs) and
+  // push for the CURRENT stop landed (published under the current capture token,
+  // or snap_refs_uploaded_at >= stopped_at for rows without one - the same
+  // snapRefsFreshForCurrentStop guard /start and migration.ts apply) and
   // whether the refs are complete. Prod 2026-09-15: ~9 TB of memory images of
   // stopped sandboxes, every one already in S3, sat on three 6.8 TB disks and
   // held them at the 85 % reclaim line; see stopsnap_evict.go on the host.
@@ -3289,7 +3290,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE host_id = ${hostId} AND deleted_at IS NULL AND state = 'stopped'
          AND stopped_at IS NOT NULL
          AND stopped_at < now() - make_interval(mins => ${body.olderThanMin})
-         AND snap_refs_uploaded_at IS NOT NULL AND snap_refs_uploaded_at >= stopped_at
+         AND snap_refs_uploaded_at IS NOT NULL
+         AND (snap_refs_uploaded_at >= stopped_at OR snap_refs_capture_token = snap_capture_token)
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
          AND snap_refs_sidecar_key IS NOT NULL AND snap_refs_descriptor_key IS NOT NULL
          AND snap_refs_descriptor_etag IS NOT NULL AND snap_refs_bucket IS NOT NULL
@@ -3538,6 +3540,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             snapRefsDescriptorKey: sandboxes.snapRefsDescriptorKey,
             snapRefsDescriptorEtag: sandboxes.snapRefsDescriptorEtag,
             snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
+            snapRefsCaptureToken: sandboxes.snapRefsCaptureToken,
           }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1).for('update');
           const [latestStart] = await tx.select({ id: hostCommands.id }).from(hostCommands)
             .where(and(
@@ -3888,6 +3891,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           upd.metadata = sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) - 'resize_prev'`;
         }
         if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
+        // The guest runs again, so the disk moves on from the stop the refs were
+        // published under. Mark that epoch consumed: 'ran:<token>' never equals
+        // snap_capture_token, and the snap-refs POST will not re-bind it if the
+        // upload for that stop lands later. A crash converged to stopped /
+        // failed-start then falls back to the stopped_at time fence, as before.
+        if (u.state === 'running') upd.snapRefsCaptureToken = sql`'ran:' || ${sandboxes.snapCaptureToken}`;
         // error_message describes the latest failed transition, not permanent
         // sandbox identity. In particular /start uses a preserved duplicate-IP
         // refusal to avoid the same host on the next retry; once a start works,
@@ -3932,10 +3941,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // is the freshness fence for the sandbox's off-host memory image, and
           // moving it forward VOIDS the snapshot.
           //
-          // refsFresh (`snap_refs_uploaded_at >= stopped_at`, api/sandboxes.ts
-          // §start and §resume) and crossHostTransferRefusal (migration.ts) all
-          // read it to answer one question: does the S3 stop-snap still describe
-          // this box? The upload happens once, seconds after a real stop. Stamping
+          // refsFresh (snapRefsFreshForCurrentStop, migration.ts: used by
+          // api/sandboxes.ts §start and §resume and by crossHostTransferRefusal)
+          // reads it to answer one question: does the S3 stop-snap still describe
+          // this box? Identity answers first now (refs published under the current
+          // capture token, and the guest has not run since), so this stamp only
+          // decides for rows without that binding: older hosts, pre-column refs. The upload happens once, seconds after a real stop. Stamping
           // NOW() on a failed-start makes the answer permanently NO — nothing ever
           // moves snap_refs_uploaded_at forward again for a stopped box.
           //
@@ -4933,7 +4944,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // guest's memory or transport that the tenant will notice and nothing else
     // records" — is exactly what the two new causes are. The cause picks the
     // event kind, so they never land as prefault_ram_discarded.
-    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned'; severity: 'warn' | 'error'; message: string }> = {
+    // snapshot-state-quarantined rides the same map for the same reason: the
+    // host changed the sandbox's snapshot state underneath the tenant, and this
+    // route is already allowed.
+    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned' | 'snapshot_state_quarantined'; severity: 'warn' | 'error'; message: string }> = {
       'juicefs-device-unplug-unproven': {
         kind: 'juicefs_memory_image_discarded', severity: 'warn',
         message: 'guest RAM discarded on stop — the sandbox\'s JuiceFS virtio-fs device could not be proven removed from the guest before the snapshot, and a memory image that still carries one restores a mount that never answers. The disk is intact and the next start cold-boots; process state is lost',
@@ -4945,6 +4959,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       'juicefs-transport-poisoned': {
         kind: 'juicefs_transport_poisoned', severity: 'error',
         message: 'the restored guest held a dead virtio-fs binding for its JuiceFS volume and could not be made to re-probe it. The memory image has been DISCARDED so the next start cold-boots with the disk intact; the attachment is failed in place until then',
+      },
+      'snapshot-state-quarantined': {
+        kind: 'snapshot_state_quarantined', severity: 'error',
+        message: 'stop snapshot state quarantined on the host — no local generation remains; the next start fetches the published one. Salvage or delete the .stop-snap-broken-* directory',
       },
     };
     const juicefs = body?.cause ? JUICEFS_CAUSES[body.cause] : undefined;
@@ -5091,6 +5109,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                snap_refs_descriptor_etag = NULL,
                snap_refs_generation = NULL,
                snap_refs_uploaded_at = NULL,
+               snap_refs_capture_token = CASE WHEN snap_refs_capture_token LIKE 'ran:%'
+                                              THEN snap_refs_capture_token END,
                snap_version          = snap_version + 1
 		 WHERE ${clearWhere}
 		 RETURNING id
@@ -5122,6 +5142,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              snap_refs_descriptor_etag = ${body.descriptorETag ?? null},
              snap_refs_generation = ${body.generation ?? null},
              snap_refs_uploaded_at  = NOW(),
+             -- The stop epoch these refs describe (the WHERE already requires it
+             -- to be the current one). Not re-bound once the guest has run since
+             -- that stop: the rootfs moved on, so the time fence must decide.
+             snap_refs_capture_token = CASE
+               WHEN ${body.captureToken ?? null}::text IS NULL THEN NULL
+               WHEN snap_refs_capture_token = 'ran:' || ${body.captureToken ?? null}::text THEN snap_refs_capture_token
+               ELSE ${body.captureToken ?? null}::text END,
              snap_version           = snap_version + 1
 	   WHERE ${publishWhere}
        RETURNING snap_version, host_id, snap_refs_bucket, snap_refs_rootfs_key, snap_refs_mem_key

@@ -332,10 +332,13 @@ describe('sandbox.start failure: the owned failure always lands', () => {
 });
 
 describe('/start and /resume only dispatch refs that describe the current stop', () => {
+  // Distinct addresses: a row left 'starting' by an earlier case with the same
+  // address reads as a guest-IP conflict and sends /start down the relocation arm.
+  let nextIp = 10;
   async function stoppedWithRefs(uploaded: 'now' | 'before-stop') {
     const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'stopped' });
     await pg!`UPDATE sandboxes SET state = 'stopped', cpu = 1, ram_mb = 512, disk_gb = 2, region = 'test-dc',
-      internal_ip = ${`10.42.9.${Math.floor(Math.random() * 200) + 10}`}, error_message = NULL,
+      internal_ip = ${`10.42.9.${nextIp++}`}, error_message = NULL,
       vsock_cid = ${710_000 + Math.floor(Math.random() * 10_000)},
       stopped_at = now() - interval '1 minute', snap_capture_token = ${currentToken}
       WHERE id = ${sandboxId}`;
@@ -365,5 +368,225 @@ describe('/start and /resume only dispatch refs that describe the current stop',
       expect(payloads).toHaveLength(1);
       expect(payloads[0].snapRefs).toMatchObject({ generation: olderGeneration, captureToken: currentToken });
     });
+
+    // A reconciler converge of a start that never ran restamps stopped_at=NOW().
+    // Refs published under the current stop epoch still describe it.
+    dbTest(`/${route}: refs bound to the current stop epoch survive a stopped_at restamp`, async () => {
+      const sandboxId = await stoppedWithRefs('now');
+      await pg!`UPDATE sandboxes SET snap_refs_capture_token = ${currentToken},
+        stopped_at = now() + interval '1 minute' WHERE id = ${sandboxId}`;
+      const res = await userApp.request(`/v1/sandboxes/${sandboxId}/${route}`, { method: 'POST' });
+      expect(res.status, await res.clone().text()).toBe(200);
+      const payloads = await startPayload(sandboxId);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0].snapRefs).toMatchObject({ generation: olderGeneration, captureToken: currentToken });
+    });
+
+    dbTest(`/${route}: a restamp with no recorded refs epoch falls back to time and withholds`, async () => {
+      const sandboxId = await stoppedWithRefs('now');
+      await pg!`UPDATE sandboxes SET snap_refs_capture_token = NULL,
+        stopped_at = now() + interval '1 minute' WHERE id = ${sandboxId}`;
+      const res = await userApp.request(`/v1/sandboxes/${sandboxId}/${route}`, { method: 'POST' });
+      expect(res.status, await res.clone().text()).toBe(200);
+      const payloads = await startPayload(sandboxId);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0].snapRefs).toBeUndefined();
+    });
+
+    dbTest(`/${route}: an older refs epoch with an upload after the stop is still fresh by time`, async () => {
+      const sandboxId = await stoppedWithRefs('now');
+      await pg!`UPDATE sandboxes SET snap_refs_capture_token = ${olderToken} WHERE id = ${sandboxId}`;
+      const res = await userApp.request(`/v1/sandboxes/${sandboxId}/${route}`, { method: 'POST' });
+      expect(res.status, await res.clone().text()).toBe(200);
+      const payloads = await startPayload(sandboxId);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0].snapRefs).toMatchObject({ captureToken: currentToken });
+    });
+
+    dbTest(`/${route}: an older refs epoch uploaded before the stop is withheld`, async () => {
+      const sandboxId = await stoppedWithRefs('before-stop');
+      await pg!`UPDATE sandboxes SET snap_refs_capture_token = ${olderToken} WHERE id = ${sandboxId}`;
+      const res = await userApp.request(`/v1/sandboxes/${sandboxId}/${route}`, { method: 'POST' });
+      expect(res.status, await res.clone().text()).toBe(200);
+      const payloads = await startPayload(sandboxId);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0].snapRefs).toBeUndefined();
+    });
+
+    dbTest(`/${route}: once the guest ran on the current epoch, a restamp withholds the refs`, async () => {
+      const sandboxId = await stoppedWithRefs('now');
+      await pg!`UPDATE sandboxes SET snap_refs_capture_token = ${'ran:' + currentToken},
+        stopped_at = now() + interval '1 minute' WHERE id = ${sandboxId}`;
+      const res = await userApp.request(`/v1/sandboxes/${sandboxId}/${route}`, { method: 'POST' });
+      expect(res.status, await res.clone().text()).toBe(200);
+      const payloads = await startPayload(sandboxId);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0].snapRefs).toBeUndefined();
+    });
   }
+});
+
+// The refs epoch through the real write paths: stop completion, snap-refs POST,
+// start completion, synthetic death, then the next /start.
+describe('the refs stop epoch follows the real lifecycle writes', () => {
+  let seq = 0;
+  const token = () => `cmd_01KZQFF8GS${process.pid.toString().padStart(10, '0')}E${(seq++).toString().padStart(5, '0')}`;
+
+  let nextIp = 10;
+  async function stoppedAndPublished() {
+    const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'stopping' });
+    await pg!`UPDATE sandboxes SET cpu = 1, ram_mb = 512, disk_gb = 2, region = 'test-dc',
+      internal_ip = ${`10.42.8.${nextIp++}`}, error_message = NULL,
+      vsock_cid = ${720_000 + Math.floor(Math.random() * 10_000)}, started_at = now() - interval '1 hour'
+      WHERE id = ${sandboxId}`;
+    const stop = token();
+    await stopWith(sandboxId, stop);
+    const published = await publish(sandboxId, olderGeneration, stop);
+    expect(published.status, await published.clone().text()).toBe(200);
+    return { sandboxId, stop };
+  }
+  async function stopWith(sandboxId: string, stop: string) {
+    await makeHostCommand(pg!, { hostId, sandboxId }, { id: stop, op: 'sandbox.stop', status: 'in_progress' });
+    const res = await complete(hostId, {
+      commandId: stop, status: 'done', result: { ok: true },
+      sandboxStateUpdate: { sandboxId, state: 'stopped', snapCaptureToken: stop },
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+  }
+  const publish = (sandboxId: string, generation: string, captureToken?: string) => {
+    hostAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId, scopes: ['host:*'] };
+    const body: any = refsFor(sandboxId, generation, captureToken ?? '');
+    // An older host: no capture token, so a legacy (descriptor-less) publish.
+    if (!captureToken) for (const k of ['captureToken', 'descriptorKey', 'descriptorETag', 'generation']) delete body[k];
+    return hostApp.request(`/${hostId}/sandboxes/${sandboxId}/snap-refs`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+  };
+  const epoch = async (id: string) => (await pg!`
+    SELECT snap_capture_token, snap_refs_capture_token, snap_refs_uploaded_at, stopped_at
+      FROM sandboxes WHERE id = ${id}`)[0] as any;
+  const startNow = async (sandboxId: string) => {
+    const res = await userApp.request(`/v1/sandboxes/${sandboxId}/start`, { method: 'POST' });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const [cmd] = await pg!`SELECT id, payload FROM host_commands
+      WHERE sandbox_id = ${sandboxId} AND op = 'sandbox.start' AND finished_at IS NULL
+      ORDER BY created_at DESC LIMIT 1` as any[];
+    return cmd as { id: string; payload: any };
+  };
+  // A running report that keeps the row's own address, so no other test's
+  // running row makes this one look like a guest-IP conflict.
+  const ranOnHost = async (sandboxId: string, commandId: string) => {
+    await pg!`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${commandId}`;
+    const [{ internal_ip }] = await pg!`SELECT internal_ip FROM sandboxes WHERE id = ${sandboxId}` as any[];
+    const res = await complete(hostId, {
+      commandId, status: 'done',
+      sandboxStateUpdate: { sandboxId, state: 'running', internalIp: internal_ip },
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect((await row(sandboxId)).state).toBe('running');
+  };
+  const finishCommand = (id: string) =>
+    pg!`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${id}`;
+
+  dbTest('F1: a start the reconciler converged without running keeps its refs for the next start', async () => {
+    const { sandboxId, stop } = await stoppedAndPublished();
+    expect((await epoch(sandboxId)).snap_refs_capture_token).toBe(stop);
+    const first = await startNow(sandboxId);
+    expect(first.payload.snapRefs).toMatchObject({ captureToken: stop });
+    // reconciler.ts stuck-start converge: the box never ran.
+    await Bun.sleep(5);
+    await pg!`UPDATE sandboxes SET state = 'stopped', stopped_at = NOW()
+      WHERE id = ${sandboxId} AND state IN ('starting','resuming')`;
+    await finishCommand(first.id);
+    const e = await epoch(sandboxId);
+    expect(e.snap_refs_uploaded_at.getTime()).toBeLessThan(e.stopped_at.getTime());
+    const second = await startNow(sandboxId);
+    expect(second.payload.snapRefs).toMatchObject({ generation: olderGeneration, captureToken: stop });
+  });
+
+  dbTest('a guest that ran and died is not resumed from the pre-run refs; a late republish does not re-bind', async () => {
+    const { sandboxId, stop } = await stoppedAndPublished();
+    const first = await startNow(sandboxId);
+    await ranOnHost(sandboxId, first.id);
+    expect((await epoch(sandboxId)).snap_refs_capture_token).toBe(`ran:${stop}`);
+    // The same stop's upload lands again while the guest runs: refs update, epoch stays consumed.
+    expect((await publish(sandboxId, newerGeneration, stop)).status).toBe(200);
+    expect((await epoch(sandboxId)).snap_refs_capture_token).toBe(`ran:${stop}`);
+    // CH dies: synthetic death restamps stopped_at.
+    await Bun.sleep(5);
+    const died = await complete(hostId, {
+      commandId: `synthetic-death-${sandboxId}`, status: 'failed', errorMessage: 'host-agent: CH process exited',
+      sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage: 'host-agent: CH process exited' },
+    });
+    expect(died.status, await died.clone().text()).toBe(200);
+    expect((await row(sandboxId)).state).toBe('failed-start');
+    const second = await startNow(sandboxId);
+    expect(second.payload.snapRefs).toBeUndefined();
+  });
+
+  dbTest('cleared then republished refs re-bind the epoch; an untokened publish leaves it unknown', async () => {
+    const { sandboxId, stop } = await stoppedAndPublished();
+    hostAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId, scopes: ['host:*'] };
+    const cleared = await hostApp.request(`/${hostId}/sandboxes/${sandboxId}/snap-refs`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cleared: true, captureToken: stop }),
+    });
+    expect(cleared.status, await cleared.clone().text()).toBe(200);
+    expect((await epoch(sandboxId)).snap_refs_capture_token).toBeNull();
+    expect((await publish(sandboxId, newerGeneration, stop)).status).toBe(200);
+    expect((await epoch(sandboxId)).snap_refs_capture_token).toBe(stop);
+    expect((await publish(sandboxId, newerGeneration)).status).toBe(200);
+    expect((await epoch(sandboxId)).snap_refs_capture_token).toBeNull();
+  });
+
+  dbTest('an upload for the previous stop landing after a new stop is refused and never counts as fresh', async () => {
+    const { sandboxId, stop: first } = await stoppedAndPublished();
+    // Start, run, and stop again: the new capture is current, its upload is still in flight.
+    const start = await startNow(sandboxId);
+    await ranOnHost(sandboxId, start.id);
+    await pg!`UPDATE sandboxes SET state = 'stopping' WHERE id = ${sandboxId}`;
+    await Bun.sleep(5);
+    const second = token();
+    await stopWith(sandboxId, second);
+    // The previous stop's uploader finishes now.
+    expect((await publish(sandboxId, newerGeneration, first)).status).toBe(409);
+    const e = await epoch(sandboxId);
+    expect(e.snap_capture_token).toBe(second);
+    expect(e.snap_refs_capture_token).not.toBe(second);
+    const next = await startNow(sandboxId);
+    expect(next.payload.snapRefs).toBeUndefined();
+    // The current stop's upload binds and dispatches.
+    await finishCommand(next.id);
+    await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sandboxId}`;
+    expect((await publish(sandboxId, newerGeneration, second)).status).toBe(200);
+    expect((await epoch(sandboxId)).snap_refs_capture_token).toBe(second);
+    const last = await startNow(sandboxId);
+    expect(last.payload.snapRefs).toMatchObject({ generation: newerGeneration, captureToken: second });
+  });
+});
+
+describe('quarantined snapshot state is visible to operators', () => {
+  dbTest('cause snapshot-state-quarantined records its own kind at error severity', async () => {
+    const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'stopped' });
+    hostAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId, scopes: ['host:*'] };
+    const detail = '4096 bytes in .stop-snap-broken-1789584515900856543: unreadable or invalid restore journal';
+    const res = await hostApp.request(`/${hostId}/sandboxes/${sandboxId}/prefault-ram-discarded`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cause: 'snapshot-state-quarantined', detail }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, recorded: true });
+    const deadline = Date.now() + 3000;
+    let rows: any[] = [];
+    while (Date.now() < deadline) {
+      rows = await pg!`SELECT kind, severity, message, context FROM host_events
+        WHERE sandbox_id = ${sandboxId}` as any[];
+      if (rows.length) break;
+      await Bun.sleep(50);
+    }
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'snapshot_state_quarantined', severity: 'error' });
+    expect(rows[0].message).toContain(detail);
+    expect(rows[0].context).toMatchObject({ cause: 'snapshot-state-quarantined', detail });
+  });
 });
