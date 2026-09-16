@@ -15,6 +15,12 @@ export interface RegionDef {
    *  `<region>.<PT_API_HOST>` once PT_REGIONAL_API=1. Admin-editable live like
    *  the rest of the map, so a region's hostname is never a deploy. */
   api_origin?: string;
+  /** The object-storage bucket this region's hosts materialize from (their
+   *  PT_S3_BUCKET). Optional: absent means "the same bucket as everywhere",
+   *  i.e. a single-bucket deployment, and the template residency gate stays
+   *  inert. Set it per region once a second region has its own bucket, so the
+   *  create path can refuse a placement the host could not materialize. */
+  bucket?: string;
 }
 
 // Launch set — the public-region PRESETS. A caller picks a preset (eu-west now,

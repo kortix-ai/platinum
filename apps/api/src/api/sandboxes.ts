@@ -54,6 +54,7 @@ import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
+import { residencyFor } from '../templateResidency';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -2733,6 +2734,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const effectiveRegion = normalizeToPublicRegion(body.region) ?? normalizeToPublicRegion((tpl as any).region) ?? null;
 
+    // Can a host in that region READ this template? A host materializes only
+    // from its own region's bucket, so a template built elsewhere is invisible
+    // there until it has been copied (templateResidency.ts). Refuse here with
+    // the fix in the message, rather than place a sandbox that dies at
+    // materialize. Inert until a region declares its own bucket.
+    const residency = await residencyFor(
+      { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null },
+      effectiveRegion,
+    );
+    if (!residency.resident) {
+      return c.json({
+        error: residency.state === 'replicating'
+          ? `template ${tpl.id} is being copied to region '${residency.region}' — retry shortly`
+          : residency.state === 'failed'
+            ? `template ${tpl.id} failed to copy to region '${residency.region}': ${residency.error ?? 'unknown error'}`
+            : `template ${tpl.id} is not available in region '${residency.region}' yet`,
+        code: 'template_not_resident',
+        template: tpl.id,
+        region: residency.region,
+        state: residency.state,
+        hint: `POST /internal/admin/templates/${tpl.id}/replicate?region=${residency.region} on that region's control plane, or create in the template's home region`,
+      }, 409);
+    }
+    // The bucket the spawn payload names: the home bucket at home, the regional
+    // copy's bucket elsewhere. Falls back to the column (possibly NULL → the
+    // host's own bucket) exactly as before on a single-bucket deployment.
+    const manifestBucketForPlacement = residency.bucket ?? tpl.manifestS3Bucket ?? null;
+
     // Everything below — cap check, warm-claim attempt, cold-boot placement +
     // INSERTs — happens inside ONE transaction with a per-org advisory lock.
     // The lock serializes concurrent same-org spawns so:
@@ -3427,7 +3456,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // PT_S3_BUCKET — today's behaviour, unchanged. Once a second
               // region exists this is what stops a US host resolving an
               // EU-built key against the wrong bucket.
-              manifestS3Bucket: tpl.manifestS3Bucket ?? undefined,
+              manifestS3Bucket: manifestBucketForPlacement ?? undefined,
               totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
 

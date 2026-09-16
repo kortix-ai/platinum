@@ -645,6 +645,13 @@
       "when": 1789467736487,
       "tag": "0100_juicefs_usage_batch_capability",
       "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1789550827228,
+      "tag": "0101_template_regions",
+      "breakpoints": true
     }
   ]
 }

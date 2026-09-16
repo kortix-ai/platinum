@@ -88,6 +88,15 @@ export function normalizeToPublicRegion(input: string | null | undefined): strin
 export const listRegions = () =>
   Object.entries(getRegions()).map(([key, d]) => ({ key, label: d.label, datacenters: d.datacenters }));
 
+/** The bucket a public region's hosts materialize from, or null when the map
+ *  does not say (single-bucket deployment, or an unknown region). See
+ *  RegionDef.bucket and templateResidency.ts. */
+export function bucketForRegion(publicRegion: string | null | undefined): string | null {
+  if (!publicRegion) return null;
+  const b = getRegions()[publicRegion]?.bucket?.trim();
+  return b || null;
+}
+
 /**
  * The API origin a client should use for a sandbox in `publicRegion`.
  *
