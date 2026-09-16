@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
-import { authenticate, authenticateRequest, type AuthCtx } from './auth';
+import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters } from './commandWake';
@@ -1519,9 +1519,28 @@ const authMiddleware = async (c: any, next: any) => {
   const path = new URL(c.req.url).pathname;
   if (PUBLIC_AUTH_PATHS.has(path)) return next();
   if (PUBLIC_AUTH_PATTERNS.some((re) => re.test(path))) return next();
-  const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+  const authHeader = c.req.header('authorization');
+  const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
     c.header('WWW-Authenticate', 'Bearer resource_metadata="https://api.platinum.dev/.well-known/oauth-protected-resource"');
+    // A refused HOST BOOTSTRAP token says why. The install flow hands out a
+    // single-use token; when it is spent or expired the agent crash-loops on a
+    // bare `unauthorized` and reprints it on every restart, with nothing telling
+    // the operator to mint a new one. The actionable message that exists
+    // (bootstrapClaimDenied's 409) is in the /register handler, which a token
+    // that cannot authenticate never reaches.
+    //
+    // The bearer is extracted with the SAME rule authenticateRequest uses —
+    // exact `Bearer ` prefix, case-sensitive. A looser parser here would have
+    // described tokens the real authenticator never looked at.
+    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : undefined;
+    if (bearer?.startsWith('htok_')) {
+      const why = await classifyBootstrapToken(bearer).catch(() => null);
+      if (why) {
+        console.warn(`[host-auth] bootstrap token refused (${why.reason}) from ${path}`);
+        return c.json({ error: why.hint, code: `bootstrap_token_${why.reason}` }, 401);
+      }
+    }
     return c.json({ error: 'unauthorized' }, 401);
   }
   // Host-credential confinement. A `host:*` key / `htok_` bootstrap token is a
