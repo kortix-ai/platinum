@@ -1,0 +1,8 @@
+# This is the complete reproducibility identity for the supported checkpoint
+# client. Do not replace any value with a tag or a floating image reference.
+UPSTREAM_REPOSITORY=https://github.com/juicedata/juicefs.git
+UPSTREAM_COMMIT=0b90c7db5a929ae6adc5faad948d108efd2c99f9
+PATCH=patches/0001-platinum-checkpoint-control.patch
+PATCH_SHA256=116a1560a65be41b135d151bfeb80e0e17cf2b72a1cb0d5652676286ed25895a
+GO_IMAGE=golang:1.25.7-bookworm@sha256:564e366a28ad1d70f460a2b97d1d299a562f08707eb0ecb24b659e5bd6c108e1
+RUNTIME_ABI=platinum-juicefs-control-v1

@@ -1380,6 +1380,17 @@ export interface components {
             detached_at?: string | null;
             created_at: string;
             updated_at: string;
+            consistency?: components["schemas"]["VolumeAttachmentConsistency"];
+        };
+        /** @description What this mount actually guarantees. Present for driver=juicefs, where two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl do not reach the guest across virtio-fs. Absent for drivers that hold one live read-write attachment per volume. */
+        VolumeAttachmentConsistency: {
+            /** @enum {string} */
+            model: "close-to-open";
+            atomic_append: boolean;
+            advisory_locks: boolean;
+            /** @enum {string} */
+            shared_file_writes: "unsafe";
+            safe_pattern: string;
         };
         /** @description Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot. */
         SandboxVolumeAttachment: {
@@ -1392,6 +1403,13 @@ export interface components {
             subpath: string;
             /** @enum {string} */
             mode: "rw" | "ro";
+            /**
+             * @description Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.
+             * @enum {string}
+             */
+            state?: "pending" | "attached" | "detaching" | "detached" | "failed";
+            /** @description Why the attachment failed, when state is failed. Null otherwise. */
+            error?: string | null;
         };
         /** @description A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded. */
         VolumePolicyError: {

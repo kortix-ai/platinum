@@ -5,6 +5,7 @@ import type { AuthCtx } from '../auth';
 import { orgLimits } from '../config';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
+import { db } from '../db/client';
 import { resolveImageSpecToTemplate, templatesRoute } from './templates';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -237,6 +238,47 @@ dbTest('parallel same-name from-build requests adopt one building template idemp
   expect(outcomes.filter(({ body }) => body.existing === undefined)).toHaveLength(1);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
+});
+
+dbTest('same-name admission rechecks under its lock after a prelude collision miss', async () => {
+  const { orgId, cap } = await fixture();
+  await seedToOneBelowCap(orgId, cap);
+
+  // Coordinate the real routes, not a mocked admission: request B has already
+  // read no collision when it reaches its next DB operation. Commit request A
+  // while B is paused there, then let B continue. The old prelude performed its
+  // quota read at that point and returned 429; authoritative admission instead
+  // takes the per-org lock, sees A's building row, and adopts it.
+  const originalExecute = db.execute.bind(db);
+  let releaseB!: () => void;
+  const releaseBPromise = new Promise<void>((resolve) => { releaseB = resolve; });
+  let bReachedNextDb!: () => void;
+  const bReachedNextDbPromise = new Promise<void>((resolve) => { bReachedNextDb = resolve; });
+  let pauseFirstExecute = true;
+  (db as any).execute = async (...args: any[]) => {
+    if (pauseFirstExecute) {
+      pauseFirstExecute = false;
+      bReachedNextDb();
+      await releaseBPromise;
+    }
+    return (originalExecute as any)(...args);
+  };
+
+  try {
+    const delayed = fromBuild('coordinated-same-name');
+    await bReachedNextDbPromise;
+    const creator = await fromSpec('coordinated-same-name');
+    releaseB();
+    const adopter = await delayed;
+
+    expect(creator.status).toBe(202);
+    expect(adopter.status).toBe(202);
+    expect(adopter.body).toMatchObject({ id: creator.body.id, existing: true, state: 'building' });
+    expect(await baseTemplateCount(orgId)).toBe(cap);
+    expect(await buildCommandCount(orgId)).toBe(1);
+  } finally {
+    (db as any).execute = originalExecute;
+  }
 });
 
 dbTest('same-name adoption succeeds when the existing template already fills the cap', async () => {

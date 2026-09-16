@@ -269,8 +269,25 @@ export const COMPONENTS: Record<string, JSON> = {
       state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'] },
       error: { type: ['string', 'null'] }, attached_at: { type: ['string', 'null'] }, detached_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, updated_at: { type: 'string' },
+      consistency: { $ref: '#/components/schemas/VolumeAttachmentConsistency' },
     },
     required: ['id', 'volume_id', 'sandbox_id', 'mount_path', 'subpath', 'mode', 'state', 'created_at', 'updated_at'],
+  },
+  VolumeAttachmentConsistency: {
+    type: 'object',
+    description:
+      'What this mount actually guarantees. Present for driver=juicefs, where two sandboxes writing one file '
+      + 'silently lose and tear writes: appends are not atomic between clients, and flock/fcntl do not reach '
+      + 'the guest across virtio-fs. Absent for drivers that hold one live read-write attachment per volume.',
+    properties: {
+      model: { type: 'string', enum: ['close-to-open'] },
+      atomic_append: { type: 'boolean' },
+      advisory_locks: { type: 'boolean' },
+      shared_file_writes: { type: 'string', enum: ['unsafe'] },
+      safe_pattern: { type: 'string' },
+    },
+    required: ['model', 'atomic_append', 'advisory_locks', 'shared_file_writes', 'safe_pattern'],
+    additionalProperties: false,
   },
   SandboxVolumeAttachment: {
     type: 'object',
@@ -278,6 +295,8 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
       mount_path: { type: 'string' }, subpath: { type: 'string' }, mode: { type: 'string', enum: ['rw', 'ro'] },
+      state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'], description: 'Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.' },
+      error: { type: 'string', nullable: true, description: 'Why the attachment failed, when state is failed. Null otherwise.' },
     },
     required: ['volume_id', 'type', 'mount_path', 'subpath', 'mode'],
     additionalProperties: false,

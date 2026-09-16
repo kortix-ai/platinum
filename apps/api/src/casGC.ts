@@ -1012,6 +1012,9 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     renew = setInterval(() => { void leaseGuard?.renew(); }, SWEEP_LEASE_RENEW_MS);
     renew.unref?.();
   }
+  // Set only for a real sweep. A dry run classifies without moving anything and
+  // holds no lease, so cp-swap would not refuse a swap during one either.
+  if (!opts.dryRun) sweepActive = true;
   try {
     const res = await runCasChunkGcInner(opts, t0, leaseGuard);
     // Dry runs classify without moving anything and are operator-triggered, so
@@ -1019,6 +1022,7 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     if (!opts.dryRun) memAbort = memAbortPolicy(memAbort.streak, res);
     return res;
   } finally {
+    sweepActive = false;
     if (!opts.dryRun) {
       if (renew) clearInterval(renew);
       // Scoped to `holder`, so a run that already lost its lease to a takeover
@@ -1029,6 +1033,24 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     }
   }
 }
+
+/**
+ * Is a CAS sweep running IN THIS PROCESS right now?
+ *
+ * The self-heal needs this and there is no other honest way to ask. A sweep
+ * legitimately carries the control plane to ~2.6 GiB (see
+ * SWEEP_MEM_ABORT_FRACTION's derivation: 1.60 GiB for the live set on top of
+ * the CP's own 0.26-0.99 GB), which is high enough to look exactly like the
+ * leak that memoryWatch exists to catch, and is not one.
+ *
+ * In-process rather than a leader_lease read, and that is not a shortcut: the
+ * sweep only ever runs on the leader, so the process being asked is the same
+ * process that would hand over. A DB round trip in the 30 s memory loop would
+ * add a failure mode (what does a timeout mean here?) to answer a question this
+ * process already knows the answer to.
+ */
+let sweepActive = false;
+export function sweepInProgress(): boolean { return sweepActive; }
 
 // Scope key in leader_lease. Distinct from leader.ts's 'global' / 'region:<dc>'
 // rows, which is the whole reason that table keys on an opaque scope string.

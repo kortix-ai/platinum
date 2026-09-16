@@ -4,7 +4,11 @@
 
 import type { JuicefsHeartbeatMetric } from './api/hosts';
 
-type V2Metric = Extract<JuicefsHeartbeatMetric, { version: 2 }>;
+// v3 is v2 plus the trash block, so a v3 host is a valid source for every v2
+// probe. Filtering on `version === 2` alone would have made the metadata-database
+// and object-storage health rails read `unavailable` for the whole fleet the
+// moment hosts rolled forward — a dependency blackout caused by adding a gauge.
+type V2Metric = Extract<JuicefsHeartbeatMetric, { version: 2 } | { version: 3 }>;
 type ProbeField = 'metadataDbHealthy' | 'objectStoreHealthy';
 type AgeField = 'metadataDbAgeMillis' | 'objectStoreAgeMillis';
 
@@ -16,7 +20,7 @@ export function freshJuicefsV2Metrics(hosts: Array<{
   return hosts
     .filter((host) => host.heartbeatAgeS !== null && host.heartbeatAgeS <= 60
       && host.metricsAgeS !== null && host.metricsAgeS <= 60
-      && host.metrics?.version === 2)
+      && (host.metrics?.version === 2 || host.metrics?.version === 3))
     .map((host) => host.metrics as V2Metric);
 }
 

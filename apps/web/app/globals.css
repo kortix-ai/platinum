@@ -616,36 +616,48 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .icon-btn.danger { color: #dc2626; }
 .pt-light .icon-btn.danger:hover:not(:disabled) { color: #b91c1c; background: rgba(220,38,38,0.08); }
 
-/* ── volume type cards ─────────────────────────────────────────────────────
- * The selected card gets an accent wash plus an inset glow, and the voxel
- * figure swaps to the accent ramp. Both are declared as custom properties so
- * the same markup carries the dark and light palettes — the design is authored
- * dark, and a literal hex here would be invisible on white (see the portal /
- * violet notes above for the two ways that has already bitten).
- * `--vx-*` are the voxel face colours: -top/-left/-right per figure, with the
- * `-d` suffix for the darker body ramp under the lighter head. */
+/* Volume diagrams keep the sidebar's storage and sandbox shapes. Neutral
+ * shaded faces supply depth; only the connection gets the selection accent. */
 .vol-card {
-  --vx-i-top:#d7dae3;   --vx-i-left:#8a90a0;   --vx-i-right:#5c6272;
-  --vx-i-top-d:#b3b9c6; --vx-i-left-d:#6c7383; --vx-i-right-d:#464c5a;
-  --vx-a-top:#e9e3ff;   --vx-a-left:#a794ea;   --vx-a-right:#7a63d8;
-  --vx-a-top-d:#c6b9f6; --vx-a-left-d:#8570dd; --vx-a-right-d:#5e48c4;
+  --vol-line: #71717a;
+  --vol-top: #33333b;
+  --vol-body: #24242b;
+  --vol-side: #19191f;
+  --vol-link: #52525b;
   border-radius: 3px;
 }
 .vol-card-on {
-  background: linear-gradient(180deg, rgba(139,115,255,.11), rgba(139,115,255,.05));
-  box-shadow: 0 0 0 1px rgba(139,115,255,.16), inset 0 0 18px rgba(139,115,255,.05);
+  --vol-link: #a78bfa;
+  background: rgba(139,115,255,.035);
 }
-/* Light mode: the same wash over white needs far less alpha to read, and the
- * idle voxel ramp has to darken or the figure vanishes on a white card. */
+.vol-topology {
+  display: block;
+  width: 100%;
+  height: 98px;
+  flex-shrink: 0;
+  stroke: var(--vol-line);
+}
+.vol-topology-top { fill: var(--vol-top); }
+.vol-topology-body { fill: var(--vol-body); }
+.vol-topology-side { fill: var(--vol-side); }
+.vol-topology-link {
+  stroke: var(--vol-link);
+  transition: stroke 160ms ease;
+}
+.vol-card-on .vol-topology-storage { stroke: var(--vol-link); }
 .pt-light .vol-card, html.pt-boot-light .vol-card {
-  --vx-i-top:#c2c6d1;   --vx-i-left:#8d94a4;   --vx-i-right:#666d7d;
-  --vx-i-top-d:#a8aebc; --vx-i-left-d:#767d8d; --vx-i-right-d:#525968;
-  --vx-a-top:#b9a7f5;   --vx-a-left:#7c5fe0;   --vx-a-right:#5b3fc4;
-  --vx-a-top-d:#9d86ee; --vx-a-left-d:#6b4dd6; --vx-a-right-d:#4c31ad;
+  --vol-line: #71717a;
+  --vol-top: #fafafa;
+  --vol-body: #ededf0;
+  --vol-side: #dedee4;
+  --vol-link: #a1a1aa;
 }
 .pt-light .vol-card-on, html.pt-boot-light .vol-card-on {
-  background: linear-gradient(180deg, rgba(109,40,217,.055), rgba(109,40,217,.02));
-  box-shadow: 0 0 0 1px rgba(109,40,217,.13), inset 0 0 18px rgba(109,40,217,.028);
+  --vol-link: #8b5cc7;
+  background: rgba(109,40,217,.025);
+}
+@media (prefers-reduced-motion: reduce) {
+  .vol-topology-link { transition: none; }
 }
 
 /* modal shell — light surface, flat (no drop shadow anywhere in the chrome) */

@@ -208,17 +208,44 @@ describe('readLadder', () => {
     expect(ladder[1].requires).toEqual({ emailVerified: false, savedCard: false, cashPaidCents: 1000, window: 'cumulative' });
   });
 
-  test('one malformed rung invalidates the WHOLE array (fail-closed) — readLadder() falls back to the default, never a partial/garbage ladder', async () => {
-    await seed([{
-      key: K.TIER_LADDER,
-      value: [
-        { tier: 'good', rank: 5, requires: { emailVerified: true } },
-        { tier: 'bad-rank', rank: 'oops' },  // one non-numeric rank...
-      ],
-    }]);
-    // ...taints the whole array: validateTierLadder rejects it wholesale rather
-    // than dropping just the bad rung, so 'good' is lost too.
+  const TAINTED = [
+    { tier: 'good', rank: 5, requires: { emailVerified: true } },
+    { tier: 'bad-rank', rank: 'oops' },  // one non-numeric rank...
+  ];
+
+  test('one malformed rung invalidates the WHOLE array (fail-closed) — never a partial/garbage ladder', async () => {
+    // WHOLESALE REJECTION is the property. validateTierLadder rejects the array
+    // rather than dropping just the bad rung, so 'good' is lost too — a ladder
+    // assembled from the rungs that happened to parse is not a ladder anybody
+    // wrote.
+    //
+    // From a cache with no previously loaded ladder there is nothing to keep, so
+    // the code default stands.
+    await seed([]);
+    await seed([{ key: K.TIER_LADDER, value: TAINTED }]);
     expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
+  });
+
+  test('a malformed row does not revert a ladder that was already in force', async () => {
+    // WHAT CHANGED, and why. loadConfig used to drop a rejected row and apply
+    // the SHIPPED DEFAULT. For this key that is the wrong direction: an operator
+    // who deliberately shortened the ladder — to stop auto-granting tiers — had
+    // a later bad edit silently restore the full five-rung default and resume
+    // granting. A refused row must change nothing, so the ladder already in
+    // force stays in force.
+    //
+    // The fail-closed property is untouched: the malformed rung never reaches
+    // readLadder() by either route, and the ladder is always one somebody wrote
+    // in full.
+    await seed([]);
+    await seed([{ key: K.TIER_LADDER, value: [{ tier: 'free', rank: 0 }, { tier: 'paid', rank: 1 }] }]);
+    expect(readLadder().map((r) => r.tier)).toEqual(['free', 'paid']);
+
+    await seed([{ key: K.TIER_LADDER, value: TAINTED }]);
+    const after = readLadder().map((r) => r.tier);
+    expect(after).toEqual(['free', 'paid']);
+    expect(after).not.toContain('bad-rank');
+    expect(after).not.toContain('good');
   });
 
   test('a value that makes the validator itself throw is rejected, never propagates, never a partial/garbage ladder', async () => {
@@ -226,6 +253,10 @@ describe('readLadder', () => {
     // round-trip). configValidationError's own try/catch around the validator
     // call catches this — proving the fail-safe holds even when the validator
     // itself misbehaves, not just when it returns a normal rejection.
+    // Cleared first: with nothing previously loaded there is nothing to keep, so
+    // the code default is what stands. (The "already in force" half of this
+    // policy has its own case above.)
+    await seed([]);
     await seed([{ key: K.TIER_LADDER, value: [{ tier: 'x', get rank() { throw new Error('boom'); } }] }]);
     expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
   });

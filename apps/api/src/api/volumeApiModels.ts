@@ -50,6 +50,37 @@ export function publicVolume(row: any) {
   };
 }
 
+/**
+ * What a caller may actually rely on from a mounted volume.
+ *
+ * A JuiceFS attachment looks like a POSIX filesystem to the guest and is not
+ * one in two specific, measured ways, both of which fail silently — the write
+ * returns success and no error counter moves:
+ *
+ *  - `atomic_append`: appending to one file from two sandboxes loses and tears
+ *    writes. The append offset comes from each client's cached `i_size`, and
+ *    nothing serialises that: not the JuiceFS client between hosts, and not the
+ *    guest kernel between two guests on ONE host over virtio-fs (virtio-fs
+ *    carries an explicit-offset write, never an append).
+ *  - `advisory_locks`: `flock`/`fcntl` ARE correct on the host JuiceFS mount and
+ *    across hosts, and are dropped at the virtio-fs re-export into the guest.
+ *    So the workaround for the first item is unavailable from inside a sandbox.
+ *
+ * Emitted only for `juicefs`: the local and object-FUSE drivers hold one live
+ * RW attachment per volume by database constraint, so the question does not
+ * arise for them and inventing an answer here would be a claim, not a fact.
+ */
+export function volumeAttachmentConsistency(driver: string | null) {
+  if (driver !== 'juicefs') return undefined;
+  return {
+    model: 'close-to-open',
+    atomic_append: false,
+    advisory_locks: false,
+    shared_file_writes: 'unsafe',
+    safe_pattern: 'give each concurrent writer its own file',
+  };
+}
+
 export function publicVolumeAttachment(row: any) {
   return {
     id: row.id,
@@ -60,6 +91,8 @@ export function publicVolumeAttachment(row: any) {
     subpath: row.subpath,
     mode: row.mode,
     driver: row.driver ?? null,
+    // Absent for drivers whose single-writer fence makes the question moot.
+    consistency: volumeAttachmentConsistency(row.driver ?? null),
     // A checkpoint recovery must preserve this durable session fence. It is an
     // opaque integer, never a host path or capability, and lets callers prove
     // an automatic reattach did not silently mint a replacement attachment.

@@ -61,25 +61,63 @@ remote URL, gitdir, credential, or storage coordinate.
 
 ## Advisory locks do not cross the guest boundary
 
-Measured on two hosts, 2026-09-02.
+Measured on two hosts, 2026-09-02, and re-measured cell by cell 2026-09-13.
 
 `flock` and `fcntl` coordinate correctly **between hosts** when taken directly on
 the JuiceFS mount: one host holds the lock and the other blocks until it is
-released (`flock -w 3` exits 1). Run the same test from inside two sandboxes on
-those same two hosts and both acquire the lock immediately.
+released (`flock -w 6` exits 1 after the full timeout). Run the same test from
+inside two sandboxes and both acquire the lock immediately. All four guest cells
+behave the same way, because they are all the same failure:
 
 ```
-host level   allen-metal holds -> jang blocked        exit=1   correct
-guest level  sandbox A holds   -> sandbox B acquires  exit=0   unprotected
+                                  holder proven held   peer
+host  <-> host      flock         yes                  blocked after 6027 ms   correct
+guest <-> guest     flock  1 host yes (6040 ms refusal) GRANTED in 9 ms         unprotected
+guest <-> guest     flock  2 hosts yes                  GRANTED in 9 ms         unprotected
+guest <-> guest     fcntl  1 host yes                   ACQUIRED in 19 ms       unprotected
+guest <-> guest     fcntl  2 hosts yes                  ACQUIRED in 15 ms       unprotected
+two processes, one guest, either API                     refused                correct
 ```
 
-The holder's grip was evidenced, not assumed: it writes a flag file from inside
-the critical section, and that flag is present when the peer succeeds.
+The holder's grip is evidenced, not assumed: every cell re-attempts the lock from
+inside the *holding* guest first and requires that attempt to be refused.
 
-So the gap is not JuiceFS. The virtio-fs export does not carry guest lock
-operations through to the backing filesystem, and each sandbox gets its own
-`virtiofsd`, so their lock state is unrelated. Two sandboxes that both take an
-advisory lock on the same file will both believe they hold it.
+### Why: the guest kernel never asks
+
+The last line of that table is the diagnosis. A lock taken in a guest excludes
+another process **in that same guest**, so the guest kernel is enforcing it — and
+enforcing it alone. virtio-fs's FUSE server does not negotiate `FUSE_POSIX_LOCKS`
+or `FUSE_FLOCK_LOCKS`, so the guest kernel falls back to satisfying `flock(2)` and
+`fcntl(F_SETLK)` locally and never sends a lock request across the boundary at
+all. Two independent confirmations, taken while a guest held an exclusive `flock`:
+
+- `virtiofsd` has the file **open** on the host (`lsof` shows fds `17u` and `18r`
+  on the very same inode), so the guest's `open` did cross the boundary. The host
+  then took `flock` on that same file in **40 ms**.
+- The host's own JuiceFS mount does enforce it — host against host on that file
+  blocks and is refused after 6027 ms. JuiceFS is not the gap.
+
+### It is not a `virtiofsd` option that is switched off
+
+Neither build on the fleet exposes any lock knob. Both accept only the *negative*
+spelling, so there is nothing to turn on:
+
+```
+virtiofsd 1.13.2 / 1.10.0
+  -o no_flock        accepted (deprecation warning only)
+  -o no_posix_lock   accepted (deprecation warning only)
+  -o flock           error: Invalid compat argument '-o flock'
+  -o posix_lock      error: Invalid compat argument '-o posix_lock'
+```
+
+`--posix-acl` is ACLs, not locks; do not mistake it for the knob. Two corollaries
+matter for anyone planning a fix: giving several sandboxes **one shared
+`virtiofsd`** would not help, because no lock request reaches any daemon; and
+neither would a host-agent or Cloud Hypervisor change. Carrying locks across the
+boundary means forwarding `FUSE_GETLK`/`FUSE_SETLK` in the FUSE server itself.
+
+Two sandboxes that both take an advisory lock on the same file will both believe
+they hold it, and neither is told.
 
 **Consequence for callers.** Do not rely on advisory locks for mutual exclusion
 between sandboxes. Coordinate through something that is genuinely shared —
@@ -87,6 +125,31 @@ atomic `rename(2)`, which is proven to work across hosts, or exclusive `O_EXCL`
 creation — or serialise the work outside the sandboxes. This is the same class
 of caveat as uncoordinated overlapping writes to one byte range, which are not
 merged; the difference is that locking *looks* like it works.
+
+### Confirmed again on two hosts, 2026-09-12
+
+The layer was isolated rather than inferred. On a host's own mount BSD `flock(2)`
+and POSIX `fcntl(F_SETLKW)` both serialise, and they serialise **across hosts** —
+one host waited 4.1 s for the other to release. Inside two sandboxes on those
+same hosts, both acquired immediately. Concurrent `O_APPEND` from two sandboxes
+lost nothing: 400 lines written, 400 lines present.
+
+So the locks are lost precisely at the virtio-fs re-export into the guest, and
+nowhere else. Passing guest lock operations through is deliberately not
+attempted here; until it is, the caller-facing rule above is the contract.
+
+## Restoring a checkpoint is refused before the checkpoint is looked up
+
+Checkpoints are gated off: the host pins the snapshot wire version to 0 with
+the comment that checkpoint v2 is not routed until the sealed clone/restart
+proof suite is an explicit release gate, so every checkpoint answers `503`
+`juicefs_snapshot_host_incompatible`. The refusal is clean — attachments and
+data are untouched — and it is the intended state, not a defect.
+
+Restoring a checkpoint that **does not exist** now answers `404`
+`juicefs_snapshot_not_found` rather than that same `503`: the checkpoint is
+looked up before the host-capability gate, so a typo is distinguishable from an
+unrolled fleet.
 
 ## A checkpoint whose quiesce returns `retryable` never finishes
 

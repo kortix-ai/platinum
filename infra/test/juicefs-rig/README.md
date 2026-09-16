@@ -62,6 +62,17 @@ records non-sensitive elapsed timings. It proves from distinct clients:
 - atomic rename and `flock`-guarded counter behavior;
 - the observed (not asserted) result of intentionally unlocked same-file
   writes;
+- `flock`-guarded cross-client `O_APPEND`, which is **asserted** complete: this
+  is the only multi-writer append pattern the filesystem supports;
+- the observed (not asserted) result of unguarded cross-client `O_APPEND`, with
+  intact/torn line counts. `O_APPEND` is not atomic between clients — the kernel
+  derives the offset from the inode's cached length and sends an ordinary offset
+  write — so two clients land on each other while every write returns success.
+  The rig's clients mount with `--attr-cache 0 --entry-cache 0
+  --dir-entry-cache 0`, which is tighter than the deployed host mount's `1 1 1`
+  (`infra/scripts/juicefs-mount.sh`), so the loss recorded here is a **lower
+  bound** on the deployed loss and not a measurement of it. A run reporting no
+  loss is a result to investigate, not a result to trust;
 - read-only write denial;
 - JuiceFS per-directory hard capacity/inode quota enforcement, whole-GiB quota
   reduction that blocks new growth while reads/deletes remain usable, and

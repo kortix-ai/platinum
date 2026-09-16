@@ -13,6 +13,7 @@ import (
 // the delete handler removed vms/<id> and snapshots/<id> but left the archive
 // tarball orphaned forever → ~394 GB pileup on prod .119.
 func TestDeleteRemovesLocalArchiveTarball(t *testing.T) {
+	withAttachmentRoot(t, t.TempDir())
 	prev := dataRoot
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()
@@ -31,7 +32,9 @@ func TestDeleteRemovesLocalArchiveTarball(t *testing.T) {
 	mustMkFile(t, archTar, "fake archive tarball")
 	mustMkFile(t, backupTar, "fake backup tarball")
 
-	removeSandboxLocalArtifacts(id)
+	if err := removeSandboxLocalArtifacts(id); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, p := range []string{jail, snaps, archTar, backupTar} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
@@ -44,17 +47,21 @@ func TestDeleteRemovesLocalArchiveTarball(t *testing.T) {
 // queue semantics) on a box whose files are already gone is a clean no-op, not a
 // panic or error.
 func TestDeleteArtifactsIdempotent(t *testing.T) {
+	withAttachmentRoot(t, t.TempDir())
 	prev := dataRoot
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()
 	// Nothing on disk — must not panic / must not error.
-	removeSandboxLocalArtifacts("sbx_never_existed")
+	if err := removeSandboxLocalArtifacts("sbx_never_existed"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestDeleteArtifactsIsIDScoped guards that removeSandboxLocalArtifacts refuses a
 // path-traversal id and only ever deletes files under its own id — a sibling
 // sandbox's archive tarball must survive.
 func TestDeleteArtifactsIsIDScoped(t *testing.T) {
+	withAttachmentRoot(t, t.TempDir())
 	prev := dataRoot
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()
@@ -70,7 +77,9 @@ func TestDeleteArtifactsIsIDScoped(t *testing.T) {
 	removeSandboxLocalArtifacts("../../etc")
 	removeSandboxLocalArtifacts("a/b")
 
-	removeSandboxLocalArtifacts(victim)
+	if err := removeSandboxLocalArtifacts(victim); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := os.Stat(victimTar); !os.IsNotExist(err) {
 		t.Fatalf("victim tarball should be gone")

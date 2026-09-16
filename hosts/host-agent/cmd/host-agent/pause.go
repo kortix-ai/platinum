@@ -26,6 +26,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -35,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -69,6 +71,10 @@ var errStopSuperseded = fmt.Errorf("sandbox stop superseded by a newer boot")
 // cost is rapid-cycle latency proportional to upload time — but
 // no data corruption, no orphan uploads.
 //
+// 2026-09-15: that cost is no longer paid. Pause N+1 CANCELS
+// pause N's upload (snapUploadCancels, below) and takes the lock
+// as it unwinds; see acquireSnapUploadLockForStop for the incident.
+//
 // Mutex ownership is transferred: pauseAndSave acquires, then
 // hands the unlock to the upload goroutine via defer. Production
 // hibernation cycles (minutes-to-hours between stops) never
@@ -98,6 +104,159 @@ var snapUploadLocks sync.Map // sandboxID -> *sync.Mutex
 func getSnapUploadLock(sandboxID string) *sync.Mutex {
 	mu, _ := snapUploadLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	return mu.(*sync.Mutex)
+}
+
+// snapUploadCancels: sandboxID -> the CancelFunc of the upload goroutine that
+// currently OWNS that sandbox's snapUploadLock. Registered by the goroutine the
+// moment its context exists, removed before it releases the lock.
+//
+// WHY A NEW STOP CANCELS THE OLD UPLOAD INSTEAD OF WAITING FOR IT. The lock
+// above serialises pause N+1 behind pause N's push for two reasons that are
+// both about pause N's bytes still being useful. They are not. If a second
+// stop has arrived, the sandbox RAN AGAIN in between, so pause N's rootfs+RAM
+// pair is a session out of date — exactly the image clearStaleSnapRefs exists
+// to keep the CP from pointing at. Finishing that upload buys nothing and
+// costs the user the whole push.
+//
+// Prod 2026-09-15 18:04-18:35 UTC, node-4: S3 PUTs were timing out (30 s each,
+// then retried), so pushes that normally take ~3 minutes ran toward their
+// 30-minute deadline. Four sandboxes were stopped, resumed by their user two
+// minutes later, and stopped again. Every second stop sat at mu.Lock() behind
+// the first stop's upload; cloud-hypervisor never even received a pause. The
+// control plane's command timed out with no message, was marked failed, was
+// re-enqueued every five minutes, and the user's /start answered 409
+// "state stopping" for over half an hour. Nothing was wrong with the VM.
+//
+// So pauseAndSave now cancels the registered upload and takes the lock as it
+// unwinds — milliseconds, or one clone if the goroutine is still staging. The
+// cancelled push publishes nothing and clears the stale refs, the same as a
+// failed one; the next push publishes pause N+1's image. Refs stay in pause
+// order because pause N can no longer publish late.
+var snapUploadCancels sync.Map // sandboxID -> context.CancelFunc
+
+// ── HOST-WIDE CAP ON CONCURRENT SNAPSHOT PUSHES ─────────────────────────────
+//
+// Every stop starts its own push and nothing bounded how many ran at once. On
+// 2026-09-15 18:4x UTC node-4 had 109 staged pushes in flight against 4 and 1
+// on its two siblings: one tenant stop/start-cycling ~40 sandboxes a minute.
+// cas.upload bounds in-flight chunk PUTs at 64 per host (hostInflight), so
+// 109 pushes were 109 goroutines contending for 64 PUT slots, each chunk
+// waiting its turn and then meeting an endpoint whose tail latency had gone
+// past the 60 s per-PUT deadline: `PUT prod/chunks/… context deadline
+// exceeded`, backups timing out on the same endpoint, and pushes that take
+// ~3 min running toward their 30-min deadline — which is what held the
+// snapUploadLock the second stops then queued behind.
+//
+// So pushes now take a slot here before they touch S3. The slot is taken AFTER
+// the staging clone (the /start fence is already released by then — a start
+// still never waits for S3) and INSIDE the push's own context, so a newer stop
+// that cancels this push (snapUploadCancels) also pulls it out of the queue.
+// The queue is logged when it is real, per sandbox, so a host that is
+// saturated says so in its journal rather than in S3's error rate.
+//
+// 16: with 64 PUT slots that is four chunks in flight per push, which keeps
+// each push moving while capping the fan-out at a quarter of what node-4 had.
+// PT_SNAP_PUSH_CONCURRENCY overrides it.
+var snapPushSlots = make(chan struct{}, snapPushConcurrency())
+
+func snapPushConcurrency() int {
+	if v := os.Getenv("PT_SNAP_PUSH_CONCURRENCY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+		log.Printf("[host-agent] PT_SNAP_PUSH_CONCURRENCY=%q is not a positive integer — using 16", v)
+	}
+	return 16
+}
+
+// acquireSnapPushSlot blocks until a push slot is free or ctx ends. Returns a
+// release func, or an error when the context ended first (the push was
+// superseded or hit its deadline while queued — nothing was uploaded).
+func acquireSnapPushSlot(ctx context.Context, sandboxID string) (func(), error) {
+	select {
+	case snapPushSlots <- struct{}{}:
+		return func() { <-snapPushSlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+	t0 := time.Now()
+	log.Printf("[host-agent] sandbox %s: snap→S3 queued — all %d push slots busy", sandboxID, cap(snapPushSlots))
+	select {
+	case snapPushSlots <- struct{}{}:
+		log.Printf("[host-agent] sandbox %s: snap→S3 slot acquired after %s", sandboxID, time.Since(t0).Round(time.Millisecond))
+		return func() { <-snapPushSlots }, nil
+	case <-ctx.Done():
+		log.Printf("[host-agent] sandbox %s: snap→S3 left the push queue after %s: %v", sandboxID, time.Since(t0).Round(time.Millisecond), ctx.Err())
+		return nil, ctx.Err()
+	}
+}
+
+// supersedeInFlightSnapUpload cancels the upload that owns this sandbox's
+// snapUploadLock, if one is registered. Returns whether there was one.
+func supersedeInFlightSnapUpload(sandboxID string) bool {
+	c, ok := snapUploadCancels.Load(sandboxID)
+	if !ok {
+		return false
+	}
+	c.(context.CancelFunc)()
+	return true
+}
+
+// stopLockWait bounds how long a stop waits for the previous upload to yield
+// after being cancelled. Long enough for a staging clone that cannot be
+// interrupted (p95 67 s, max 102 s measured in snapupload_stage.go), short
+// enough to fail before the control plane's own ~5-minute command visibility
+// window — because THAT failure is silent. A var so a test can shrink it.
+var stopLockWait = 150 * time.Second
+
+// acquireSnapUploadLockForStop takes the sandbox's upload lock on behalf of a
+// stop: free → at once; held by an in-flight upload → cancel it and wait for it
+// to unwind; not yielded within stopLockWait → a NAMED error, so the command
+// fails with "still running" and the row goes back to running instead of
+// sitting in 'stopping' until a visibility timeout nobody can read.
+//
+// A sync.Mutex cannot be waited on with a deadline, so a helper goroutine takes
+// it and the two sides race on one atomic: 1 = handed to the caller, 2 = the
+// caller gave up. Whoever loses that race is the one that must not hold the
+// lock, and the helper releases it itself if it arrives late — otherwise a
+// timed-out stop would leave the lock held forever, and THAT sandbox could never
+// be stopped again on this host.
+func acquireSnapUploadLockForStop(sandboxID string, mu *sync.Mutex) error {
+	if mu.TryLock() {
+		return nil
+	}
+	superseded := supersedeInFlightSnapUpload(sandboxID)
+	if superseded {
+		log.Printf("[host-agent] sandbox %s: the previous stop's snapshot upload is still in flight — "+
+			"cancelled; this stop supersedes it (its image is a session out of date)", sandboxID)
+	} else {
+		log.Printf("[host-agent] sandbox %s: waiting for the previous stop to release the upload lock "+
+			"(no upload registered yet — it is staging its clone or already unwinding)", sandboxID)
+	}
+	t0 := time.Now()
+	var state atomic.Int32 // 0 undecided, 1 handed to the caller, 2 caller gave up
+	acquired := make(chan struct{})
+	go func() {
+		mu.Lock()
+		if state.CompareAndSwap(0, 1) {
+			close(acquired)
+			return
+		}
+		mu.Unlock() // the stop already failed; nobody else will release this
+	}()
+	select {
+	case <-acquired:
+		log.Printf("[host-agent] sandbox %s: upload lock acquired after %s", sandboxID, time.Since(t0).Round(time.Millisecond))
+		return nil
+	case <-time.After(stopLockWait):
+		if state.CompareAndSwap(0, 2) {
+			return fmt.Errorf("stop blocked for %s behind this sandbox's previous snapshot upload, which did not "+
+				"yield (cancelled=%v); the sandbox is still running — retry the stop", stopLockWait.Round(time.Second), superseded)
+		}
+		<-acquired // the lock arrived on the deadline; it is ours
+		return nil
+	}
 }
 
 func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
@@ -336,6 +495,51 @@ func ramMbFromStopMeta(jailDir string) int {
 		return 0
 	}
 	return prev.RamMb
+}
+
+// markStopSnapDiskOnly rewrites a sandbox's stop-meta so its NEXT start cold-
+// boots the kept rootfs instead of restoring the memory image.
+//
+// It is called on exactly one path: a start that restored an image whose guest
+// turned out to hold a dead virtio-fs binding that could not be repaired. That
+// image is not going to become resumable -- the binding is in guest RAM and
+// only a fresh kernel clears it -- so leaving the pointer in place would make
+// the tenant's retry fail identically, for ever. Discarding it makes the retry
+// work. The disk is untouched: the memory is what is thrown away, and the
+// caller says so in a host event and in the sandbox's error message.
+func markStopSnapDiskOnly(sandboxID string) error {
+	path := filepath.Join(dataRoot, "vms", sandboxID, "stop-snap", "stop-meta.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var meta stopSnapMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return err
+	}
+	if meta.DiskOnly {
+		return nil
+	}
+	meta.DiskOnly = true
+	out, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, 0644)
+}
+
+// reportJuiceFSMemoryImageDiscarded makes a JuiceFS-caused disk-only degrade
+// visible somewhere other than this host's journal.
+//
+// Both causes it carries destroy tenant process state on purpose, and until now
+// both were silent: stopDiskOnly logs its reason and nothing else, so the whole
+// event reached the database as a clean `stopped` row. The tenant met it as a
+// start where every process in the guest was gone, with the explanation sitting
+// in one host's journal.
+func reportJuiceFSMemoryImageDiscarded(sandboxID, cause string) {
+	if err := postJuiceFSTransportEvent(sandboxID, cause, ""); err != nil {
+		log.Printf("[juicefs] sandbox %s: could not report the discarded memory image (%s): %v", sandboxID, cause, err)
+	}
 }
 
 // prefaultUnpatchedOnce keeps the unpatched-CH report to one per process. That
@@ -646,7 +850,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Release happens in the upload goroutine's defer below (or in the
 	// !s3-configured branch at end of pauseAndSave).
 	mu := getSnapUploadLock(sandboxID)
-	mu.Lock()
+	if err := acquireSnapUploadLockForStop(sandboxID, mu); err != nil {
+		return err
+	}
 	holdsMu := true
 	defer func() {
 		if holdsMu {
@@ -760,13 +966,90 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// yields a stale socket/EIO even if a new daemon happens to bind the path.
 	// Quiesce guest writes, wait for rclone's VFS upload queue, and remove the
 	// hotplug device before CH pauses. Metadata survives for clean post-resume
-	// attach; any pause/snapshot failure below reattaches before returning.
+	// attach; any pause/snapshot failure below reattaches BOTH families before returning.
 	sharedVolumeSnapshotMu.Lock()
 	snapshotVolumeFenceHeld := true
+	// JuiceFS attachments first: they are a separate registry and, unlike the
+	// object-FUSE mounts below, were never taken out of the guest before the
+	// snapshot. See quiesceJuiceFSVolumesForPause for what that cost.
+	juicefsTouched, err := quiesceJuiceFSVolumesForPause(sandboxID, v)
+	if err != nil {
+		sharedVolumeSnapshotMu.Unlock()
+		// A GUEST THAT NEVER ANSWERED IS NOT A REFUSAL, AND MUST NOT BRICK THE STOP.
+		//
+		// sandbox.stop is max_attempts=1 (hostCommandPolicy.ts). Returning an
+		// error here is therefore permanent: the row reverts to `running` with
+		// the redacted message the tenant never sees, and every later stop takes
+		// the identical path. Reproduced on allen-metal 2026-09-13 11:26:53 —
+		// cmd_01M2D8AAP1DH9YQ5ZZMWA9HNCQ, "the guest produced no mount verdict",
+		// sandbox unstoppable from then on.
+		//
+		// What is actually wrong in that state is the guest's virtio-fs stack,
+		// not the volume: after a --restore Cloud Hypervisor brings the old fs
+		// device's IDENTIFIER back without its PCI device, the replacement is
+		// add-fs'd with pci_device_id null, the guest never enumerates it, and
+		// the guest's mount stays bound to the dead device. Every I/O to the
+		// mount path then blocks in the kernel for ever — which is exactly why
+		// no exec can ever produce a verdict, and why asking again cannot help
+		// once the retry budget in quiesceJuiceFSVolumesForPause is spent.
+		//
+		// So take the answer the D-state wedge gate above already gives a guest
+		// whose I/O stack is stuck: stop DISK-ONLY. The memory image is poisoned
+		// — it would restore the same wedged mount — and discarding it makes the
+		// next /start cold-boot from the intact overlay, where the attachment is
+		// replayed onto a freshly enumerated device. Nothing is lost that a
+		// successful flush would have saved: the transport those bytes would
+		// have travelled is precisely the one that is gone.
+		//
+		// A DETERMINATE refusal (exit 82-86: umount(8) said no, the barrier
+		// could not be mounted, the mount table was unreadable) still fails the
+		// pause. That is the fence against snapshotting a live RW transport, and
+		// it is untouched.
+		if errors.Is(err, errJuiceFSGuestUnmountIndeterminate) {
+			log.Printf("[juicefs] pause quiesce got no mount verdict from %s: %v; stopping disk-only so the next start cold-boots a clean transport", sandboxID, err)
+			reportJuiceFSMemoryImageDiscarded(sandboxID, "juicefs-guest-no-verdict")
+			return stopDiskOnly(sandboxID, v,
+				"guest gave no JuiceFS mount verdict (virtio-fs transport wedged); memory snap would restore the same dead mount — cold-boot on next start", token)
+		}
+		// THE DEVICE COULD NOT BE PROVEN OUT OF THE GUEST, SO THERE IS NO IMAGE
+		// TO TAKE. Every memory restore of an image that still advertises a
+		// ptsv-* device wedges: the guest comes back bound to a device Cloud
+		// Hypervisor did not re-create, the replacement lands on that same PCI
+		// slot, the guest never re-probes it, and every I/O on the mount hangs.
+		// Measured 8/8 on a gated harness. A cold boot costs the tenant process
+		// state and says so; a poisoned image costs them a mount that never
+		// answers and says nothing.
+		if errors.Is(err, errJuiceFSDeviceUnplugUnproven) {
+			log.Printf("[juicefs] pause could not prove the virtio-fs device gone for %s: %v; stopping disk-only so no memory image carries it", sandboxID, err)
+			reportJuiceFSMemoryImageDiscarded(sandboxID, "juicefs-device-unplug-unproven")
+			// No rollback: the VM is coming down. Republishing an attachment
+			// into a guest that is about to be torn down would spend a guest
+			// exec and an add-fs out of the stop's own budget to build a
+			// transport nothing will use, and teardown cleans up whatever this
+			// quiesce already took away.
+			return stopDiskOnly(sandboxID, v,
+				"the JuiceFS virtio-fs device could not be proven removed before the snapshot; a memory image carrying it restores a dead binding — cold-boot on next start", token)
+		}
+		if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "JuiceFS pause quiesce failed"); rollbackErr != nil {
+			return fmt.Errorf("JuiceFS pause quiesce failed: %w; %v", err, rollbackErr)
+		}
+		return err
+	}
 	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
 		sharedVolumeSnapshotMu.Unlock()
+		// The JuiceFS attachments above are already unmounted and unplugged;
+		// this guest is about to keep running, so they have to come back too.
+		// Reported, not merely logged: a guest still holding placeholders over
+		// its volumes is the tenant's problem, not just the journal's.
+		juicefsRollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "shared-volume pause quiesce failed")
+		if juicefsRollbackErr != nil {
+			log.Printf("[juicefs] pause rollback after a shared-volume quiesce failure for %s: %v", sandboxID, juicefsRollbackErr)
+		}
 		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
 			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, rollbackErr)
+		}
+		if juicefsRollbackErr != nil {
+			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, juicefsRollbackErr)
 		}
 		return err
 	}
@@ -776,6 +1059,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			sharedVolumeSnapshotMu.Unlock()
 		}
 		if restoreQuiescedVolumes {
+			if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "pause/snapshot did not complete"); rollbackErr != nil {
+				if retErr == nil {
+					retErr = rollbackErr
+				} else {
+					retErr = fmt.Errorf("%v; %w", retErr, rollbackErr)
+				}
+			}
 			if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "pause/snapshot did not complete"); rollbackErr != nil {
 				if retErr == nil {
 					retErr = fmt.Errorf("shared-volume pause rollback left attachment degraded: %w", rollbackErr)
@@ -974,8 +1264,34 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 			defer cleanup()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 			defer cancel()
+			// Registered for the life of the push, removed before the lock is
+			// released (defers run last-registered first; mu.Unlock above runs
+			// last of all). A later stop finds it here and cancels us.
+			snapUploadCancels.Store(sandboxID, cancel)
+			defer snapUploadCancels.Delete(sandboxID)
+			release, serr := acquireSnapPushSlot(ctx, sandboxID)
+			if serr != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					log.Printf("[host-agent] sandbox %s: snap→S3 abandoned while queued — superseded by a newer stop", sandboxID)
+					clearStaleSnapRefs(sandboxID, "a newer stop superseded the queued upload", token)
+					return
+				}
+				log.Printf("[host-agent] sandbox %s snap→S3 failed before it started (queued past its deadline; no cross-host "+
+					"migration for this sandbox until its next stop uploads): %v", sandboxID, serr)
+				clearStaleSnapRefs(sandboxID, "the upload never left the push queue", token)
+				return
+			}
+			defer release()
 			refs, err := uploadVMDirToS3(ctx, sandboxID, uploadDir)
 			if err != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					// Not a failure: a newer stop owns this sandbox now and our
+					// image is already out of date. Publish nothing, point at
+					// nothing, get out of its way.
+					log.Printf("[host-agent] sandbox %s: snap→S3 abandoned — superseded by a newer stop", sandboxID)
+					clearStaleSnapRefs(sandboxID, "a newer stop superseded the upload", token)
+					return
+				}
 				log.Printf("[host-agent] sandbox %s snap→S3 failed (no cross-host migration for this "+
 					"sandbox until its next stop uploads; evacuation degrades to archive): %v", sandboxID, err)
 				clearStaleSnapRefs(sandboxID, "the upload failed", token)
@@ -1281,6 +1597,11 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
 func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+	leaveAdmission, err := juicefsClosureAdmissionBegin()
+	if err != nil {
+		return "", err
+	}
+	defer leaveAdmission()
 	resumeStartedAt := time.Now()
 	// FENCE FIRST, before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live

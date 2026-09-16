@@ -31,13 +31,23 @@ import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
-import { rateAllow } from '../rateLimit';
+import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
+import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from '../bodyBudget';
+
+/** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
+function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
+  c.header('retry-after', String(e.retryAfterS));
+  return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: e.code, retry_after_s: e.retryAfterS }, 503);
+}
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
-  hostCpuRefusePct, hostRamRefusePct,
+  hostCpuRefusePct, hostRamRefusePct, placementExclusions,
+  reconcileHostCapacity, newCapacityReconcileDeferral,
 } from '../scheduler';
+import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
+import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
@@ -1206,7 +1216,9 @@ function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifest
  * Volumes attached by pre-0052 writers.  Shared rows are authoritative; the
  * legacy projection is only added when no active attachment row represents it.
  */
-async function currentVolumeAttachmentManifest(sandboxId: string): Promise<VolumeAttachmentManifestEntry[]> {
+type LiveVolumeAttachment = VolumeAttachmentManifestEntry & { state: string; error: string | null };
+
+async function currentVolumeAttachmentManifest(sandboxId: string): Promise<LiveVolumeAttachment[]> {
   const rows = await db.select({
     volumeId: volumes.id,
     type: volumes.type,
@@ -1214,6 +1226,8 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     mountPath: volumeAttachments.mountPath,
     subpath: volumeAttachments.subpath,
     mode: volumeAttachments.mode,
+    state: volumeAttachments.state,
+    error: volumeAttachments.error,
   }).from(volumeAttachments)
     .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
     .where(and(
@@ -1229,6 +1243,12 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     subpath: r.subpath,
     mode: r.mode,
   }));
+  // Attachment health, keyed the same way the manifest is. The manifest itself
+  // is a placement contract and is deliberately narrow (and validated), so the
+  // live state rides alongside it rather than inside it.
+  const health = new Map<string, { state: string; error: string | null }>(
+    rows.map((r) => [`${r.volumeId}\u0000${r.mountPath}`, { state: r.state, error: r.error ?? null }]),
+  );
   const seen = new Set(raw.map((a) => `${a.volumeId}\u0000${a.mountPath}`));
   const legacy = await db.select({
     volumeId: volumes.id,
@@ -1245,7 +1265,10 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     } as const;
     if (!seen.has(`${entry.volumeId}\u0000${entry.mountPath}`)) raw.push(entry);
   }
-  return parseVolumeAttachmentManifest(raw);
+  return parseVolumeAttachmentManifest(raw).map((entry) => ({
+    ...entry,
+    ...(health.get(`${entry.volumeId}\u0000${entry.mountPath}`) ?? { state: 'attached', error: null }),
+  }));
 }
 
 /**
@@ -1264,6 +1287,11 @@ async function lockedVolumeAttachmentManifest(tx: any, sandboxId: string): Promi
        AND v.deleted_at IS NULL
      FOR UPDATE OF a
   `) as Array<{ volume_id: string; type: 'local' | 'shared'; driver: 'local' | 'object_fuse' | 'juicefs' | null; mount_path: string; subpath: string; mode: 'rw' | 'ro'; state: string }>;
+  // A `failed` row here is failed IN PLACE and will not become attached on its
+  // own, so "retry after it becomes attached" would be a dead end. Name the
+  // recovery instead.
+  const dead = rows.find((row) => row.state === 'failed');
+  if (dead) throw new VolumePolicyError('attachment_failed', `volume attachment at ${dead.mount_path} has failed and its transport is not usable; detach the volume before capturing this sandbox`);
   const busy = rows.find((row) => row.state !== 'attached');
   if (busy) throw new VolumePolicyError('attachment_busy', `volume attachment at ${busy.mount_path} is ${busy.state}; retry after it becomes attached or detached`);
 
@@ -1874,7 +1902,14 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   const { sbx, auth, id } = await loadSbxCached(c);
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-  if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+  // Braked: an in-memory per-sandbox bucket, so the refusal is a Map lookup and
+  // would otherwise set its own arrival rate (sheddingBrake.ts). The guest RPC
+  // this protects has not been issued at this point.
+  if (execFlood(id, auth)) {
+    await brakeShed('ratelimit');
+    c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+    return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+  }
   bumpActivity(id);
   return { sbx, auth, id };
 }
@@ -2022,14 +2057,29 @@ async function shareDispatch(
 
 // Per-IP spawn rate-limit knobs — the typical attack is one abusive script
 // burning a stolen token. Defaults are operator-loose: 5 spawns/s sustained,
-// 20-burst. Read at module load, so they need a restart to change.
+// 20-burst.
 // PT_SPAWN_RATE_PER_S=0 disables ONLY this per-IP bucket; the per-org bucket
 // (limits.spawn_org_rate_per_s, live config) keeps working, and vice versa.
 // That is on purpose: behind a NAT where every client shares one source IP an
 // operator zeroes the IP bucket and the org bucket is the only one still doing
 // useful work.
-const SPAWN_RATE_PER_S = parseFloat(process.env.PT_SPAWN_RATE_PER_S ?? '5');
-const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
+//
+// READ PER CALL, and through rateLimit.ts's own helpers rather than a local
+// parseFloat, because that module states the rule these two knobs were the sole
+// exception to: "Env knobs are read PER CALL, never cached at module load. Every
+// number here is an incident dial: an operator who has to restart the CP to
+// loosen a limiter that is mis-tuned during a flood has no escape hatch at all."
+// These were `const … = parseFloat(process.env… )` at module load, so the one
+// limiter most likely to be mis-tuned during a spawn flood was the one that
+// needed a restart — and restarting a control plane mid-flood is the thing an
+// operator is least able to afford. The org axis beside them was already live
+// config, which made the asymmetry invisible.
+//
+// The helpers also fix a second, quieter thing: a garbage value used to become
+// NaN, and `rateAllow(key, NaN, NaN)` refuses or admits according to arithmetic
+// nobody intended. envFloat/envInt fall back to the default instead.
+const spawnRatePerS = () => envFloat('PT_SPAWN_RATE_PER_S', 5);
+const spawnBurst    = () => envInt('PT_SPAWN_BURST', 20);
 
 // Per-sandbox flood guard on the guest-RPC endpoints (/exec, /run-code): each
 // is a vsock RPC through the host-agent shared with co-tenants. 50/s sustained,
@@ -2056,7 +2106,7 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   const r = spawnAdmit(
     auth.orgId, ip,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
-    SPAWN_RATE_PER_S, SPAWN_BURST,
+    spawnRatePerS(), spawnBurst(),
   );
   if (r.ok) return null;
   const auditKey = r.bucket === 'org' ? `spawn-org:${auth.orgId}` : `spawn:${ip}`;
@@ -2069,6 +2119,18 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
       metadata: { bucket: r.bucket, limit_per_s: r.limitPerS, burst: r.burst },
     }));
   }
+  // Braked, like every other refusal decided from memory. Both buckets are
+  // in-process token buckets, so without this the answer costs a Map lookup and
+  // the refusal rate is set by how fast this process can refuse. Nothing is
+  // held: the decision happens before the spawn transaction, before the spawn
+  // admission slot and before any pooled connection is taken.
+  //
+  // The header is SPREAD UPWARD from the bucket's own answer, never replaced by
+  // it: spreadRetryAfterSeconds(r.retryAfterS) returns at least what the bucket
+  // computed, so a caller that honours it is genuinely admitted when it returns.
+  // `retry_after_seconds` in the body keeps the bucket's exact figure, because
+  // that is the limiter's statement about itself and SDKs read it as one.
+  await brakeShed('ratelimit');
   return c.json(
     {
       error: `${r.bucket === 'org' ? 'org' : 'per-IP'} spawn rate limit exceeded`,
@@ -2079,7 +2141,7 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
       retry_after_seconds: r.retryAfterS,
     },
     429,
-    { 'retry-after': String(r.retryAfterS) },
+    { 'retry-after': String(spreadRetryAfterSeconds(r.retryAfterS)) },
   );
 }
 
@@ -2728,8 +2790,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     let outcome!: SpawnOutcome;
 
+    // Slot for the inline capacity recompute the scheduler wanted but must not
+    // run from inside this transaction. schedule()/scheduleOnHost() hold the
+    // request-pool connection this transaction reserved AND the per-org spawn
+    // advisory lock; asking the same pool for the recompute's connection there
+    // consumed the entire pool (1 holder + N-1 waiters on the same lock, zero
+    // completions). The recompute runs below instead, after the transaction has
+    // ended, and the whole admission is retried ONCE — same zero-recovery-window
+    // behaviour for a leaked allocation, without the nested checkout.
+    let deferral = newCapacityReconcileDeferral();
+    // Exactly one extra attempt. A second leaked-allocation recompute cannot
+    // find anything the first did not, and an unbounded loop under a spawn flood
+    // is its own outage.
+    let reconcileRetriesLeft = 1;
+
     try {
-    await withRetry(() => db.transaction(async (tx) => {
+    while (true) {
+    // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
+    // Wraps the ENTIRE transaction, not a part of it: what has to be bounded is
+    // how many requests hold a pooled connection at once, and that begins at
+    // BEGIN. Deliberately inside the retry loop so a deferred-recompute retry
+    // re-admits rather than holding its slot across the recompute.
+    await withSpawnSlot(() => withRetry(() => db.transaction(async (tx) => {
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -2988,6 +3070,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
+            deferCapacityReconcile: deferral,
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
@@ -2997,6 +3080,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredSharedVolumeFingerprint: sharedVolumeFingerprint,
             requireSharedVolumeWriteGateway,
             requiredJuicefsVolumeFingerprint: juicefsVolumeFingerprint,
+            deferCapacityReconcile: deferral,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
@@ -3348,8 +3432,32 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, tx);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
-    }), { alsoRetry: isVsockCidCollision });
+    }), { alsoRetry: isVsockCidCollision }));
+    // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
+    // so the advisory lock is released and this request holds no pooled
+    // connection. Retry the whole admission once — a leaked allocation dropped
+    // by the recompute is exactly the case the inline retry existed to serve.
+    if (outcome?.kind === 'no_capacity' && deferral.wanted && reconcileRetriesLeft > 0) {
+      reconcileRetriesLeft--;
+      await reconcileHostCapacity(null).catch(() => {});
+      deferral = newCapacityReconcileDeferral();
+      continue;
+    }
+    break;
+    }
     } catch (e: any) {
+      // Spawn admission shed. This control plane is already running as many
+      // spawn transactions as it can without starving the rest of its database
+      // pool. 503 (not 429): nothing about the CALLER is wrong and nothing was
+      // created — it is this process that is out of room, and the next attempt
+      // may well land on another instance. Braked and given a spread
+      // Retry-After so the refusal cannot become its own load. See
+      // spawnAdmission.ts and sheddingBrake.ts.
+      if (e instanceof SpawnBusyError) {
+        await brakeShed();
+        c.header('Retry-After', String(shedRetryAfterSeconds()));
+        return c.json({ error: e.message, code: 'spawn_busy', cap: e.cap }, 503);
+      }
       // The in-transaction secrets re-check refusing (see the binding INSERTs).
       // Answered with the SAME status and code the unlocked pre-check produces,
       // because to the caller they are the same refusal — the only difference is
@@ -3508,7 +3616,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (outcome.kind === 'no_capacity') {
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
-      return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
+      // Say which ready hosts were skipped and why. "no capacity" is the same
+      // answer whether the fleet is full or a healthy host is cordoned, and the
+      // second case sends an operator looking for a resource problem that does
+      // not exist. Best-effort and bounded; never blocks the refusal.
+      const excluded = await placementExclusions(effectiveRegion).catch(() => []);
+      return c.json({
+        error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId,
+        ...(excluded.length ? { excluded_hosts: excluded } : {}),
+      }, 503);
     }
 
     // cold-boot post-tx side effects
@@ -3754,12 +3870,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const volumeAttachments = await currentVolumeAttachmentManifest(sbx.id);
     return c.json({
       ...withPublicRegion(fresh),
+      // `state` and `error` are here because without them a hung mount was
+      // indistinguishable from a working one: the host can now fail an
+      // attachment in place (state `failed`, detached_at still NULL, so the row
+      // stays in this list), and this is where the tenant reads that.
       volume_attachments: volumeAttachments.map((attachment) => ({
         volume_id: attachment.volumeId,
         type: attachment.type,
         mount_path: attachment.mountPath,
         subpath: attachment.subpath,
         mode: attachment.mode,
+        state: attachment.state,
+        error: attachment.error,
       })),
     });
   })
@@ -3826,7 +3948,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
@@ -3933,7 +4055,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') {
       return err(c, 409, 'sandbox_not_running', 'sandbox not running — start it to read its guest logs', { state: sbx.state });
     }
-    if (execFlood(id, auth)) return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox');
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox'); }
 
     let r: Awaited<ReturnType<typeof execInvm>>;
     try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail), 15000); }
@@ -4457,7 +4579,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!Number.isInteger(limit) || limit <= 0) return err(c, 400, 'bad_request', 'limit must be a positive integer');
       if (limit > MAX_RANGE_READ_BYTES) return err(c, 400, 'bad_request', `limit exceeds ${MAX_RANGE_READ_BYTES} byte cap`, { max_bytes: MAX_RANGE_READ_BYTES });
       try {
-        const { data, totalBytes, eof, mode } = await readFileRange(sbx.id, path, { offset, length: limit });
+        const { data, totalBytes, eof, mode, release } = await readFileRange(sbx.id, path, { offset, length: limit }, 120000, acquireBodyBudget);
+        release?.();
         return new Response(data, {
           status: 206,
           headers: {
@@ -4475,8 +4598,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    let releaseBudget: (() => void) | undefined;
     try {
-      const { size, mode, data } = await readFile(sbx.id, path);
+      const { size, mode, data, release } = await readFile(sbx.id, path, 120000, acquireBodyBudget);
+      releaseBudget = release;
       return new Response(data, {
         status: 200,
         headers: {
@@ -4486,6 +4611,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         },
       });
     } catch (e: any) {
+      if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
       // able to tell them apart. loadRunning tags a gone box `sandbox_not_found`;
       // here we tag a genuine guest ENOENT `path_not_found`. Only the ENOENT case
@@ -4495,6 +4621,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
       return c.json({ error: msg }, 404);
     }
+    finally { releaseBudget?.(); }
   })
   .put('/:id/files', async (c) => {
     const sbx = await loadRunning(c);
@@ -4514,6 +4641,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
     }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+    // The bytes this upload will hold in process memory come out of one budget
+    // shared with GET /files and the sandbox proxy (bodyBudget.ts). Declared
+    // length when the client sent one, the cap otherwise.
+    let releaseBudget: () => void;
+    try { releaseBudget = await acquireBodyBudget(budgetBytesFor(declaredLen)); }
+    catch (e: any) { if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e); throw e; }
     try {
       // Buffer the full body — simplest correct path for files up to a few hundred MB.
       // For multi-GB transfers the right path is chunked + shared host-disk staging,
@@ -4522,6 +4655,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await writeFile(sbx.id, path, buf, mode);
       return c.json({ ok: true, size: buf.length, mode: mode.toString(8) });
     } catch (e: any) { return c.json({ error: e.message }, 500); }
+    finally { releaseBudget(); }
   })
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
@@ -6636,7 +6770,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
-    if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+    if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429); }
 
     const lang = body.lang ?? body.language ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we

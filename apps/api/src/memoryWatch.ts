@@ -237,8 +237,161 @@ export function readHeap(): { heapUsed: number; heapTotal: number; external: num
 
 const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 
+// ── FORCED COLLECTION: make the reset happen instead of waiting for it ────────
+//
+// The shape of every climb in this file's history is the same: heapTotal sits
+// at 0.05-0.15 GB, `external` carries the gigabytes, and rss follows external.
+// admin.ts (2026-08-14) already named the mechanism — JSC schedules its full
+// collection off the size of the JS OBJECT heap, which stays tiny, while the
+// request and response bodies that actually fill the cgroup are native buffers
+// it only frees as a by-product of that collection. So the CP sawtooths: ~30
+// minutes of growth, then a collapse to ~0.3 GB when a full GC finally runs.
+// "The pathology is not a high number; it is the RESET FAILING TO HAPPEN."
+//
+// Under enough load the reset comes too late. Prod 2026-09-15 17:54-18:17 UTC:
+// one tenant at ~12 req/s (exec, file reads, file writes — 6405 + 5060 + 1405
+// in 17 min) took a freshly-booted instance from external 0.2 GB to 4.25 GB
+// (heapTotal 0.15 GB) in 23 minutes at 150-500 MB/min; rss crossed the 3.0 GB
+// handover line at 18:17:29 and the CP replaced itself. The handover worked,
+// but it is the wrong tool: a 10 s blue-green swap and a page, to do what one
+// full collection does in milliseconds on a 100 MB object heap.
+//
+// So the sample loop now asks for that collection itself, once `external` has
+// reached FORCE_GC_EXTERNAL_BYTES, at most once a minute, and never while a
+// CAS sweep holds its 1.6 GiB live set (a full mark over that every minute is
+// a real pause for nothing — the sweep's memory is live). Bun.gc(true) is
+// synchronous; the line it logs carries external and rss before and after and
+// the pause in ms, so whether this works is on the [mem] lines within an hour
+// of deploying it and not a matter of opinion. If external does NOT fall, the
+// buffers are genuinely referenced and the hunt moves to who holds them; the
+// handover stays underneath either way.
+export const FORCE_GC_EXTERNAL_BYTES = 1 * 1024 ** 3;
+export const FORCE_GC_MIN_INTERVAL_MS = 60_000;
+export function shouldForceCollection(a: {
+  externalBytes: number; now: number; lastAt: number; sweepRunning: boolean;
+}): { force: boolean; reason: string } {
+  if (a.externalBytes < FORCE_GC_EXTERNAL_BYTES) {
+    return { force: false, reason: `external ${gb(a.externalBytes)} is under the ${gb(FORCE_GC_EXTERNAL_BYTES)} line` };
+  }
+  if (a.sweepRunning) {
+    return { force: false, reason: 'a CAS sweep is running — its live set is real memory, not garbage' };
+  }
+  if (a.now - a.lastAt < FORCE_GC_MIN_INTERVAL_MS) {
+    return { force: false, reason: `last forced collection was ${Math.round((a.now - a.lastAt) / 1000)}s ago` };
+  }
+  return { force: true, reason: `external ${gb(a.externalBytes)} at or above the ${gb(FORCE_GC_EXTERNAL_BYTES)} line` };
+}
+
+/** casGC's lease flag, imported lazily so memoryWatch boots on a CP with the GC off. */
+async function sweepInProgressSafe(): Promise<boolean> {
+  try { return (await import('./casGC')).sweepInProgress(); } catch { return false; }
+}
+
+/**
+ * Run the collection and say what it did. Returns what the next sample should
+ * see; the caller logs it on the [mem] stream.
+ */
+export async function forceCollection(reason: string, before: { external: number; rss: number }): Promise<void> {
+  const t0 = performance.now();
+  try { Bun.gc(true); } catch { /* not running under Bun — nothing to force */ }
+  const pauseMs = Math.round(performance.now() - t0);
+  const after = readHeap();
+  const m = await readOwnMemory();
+  console.log(`[mem] forced full collection (${reason}): external ${gb(before.external)} -> ${gb(after.external)}, ` +
+    `rss ${gb(before.rss)} -> ${gb(m?.usedBytes ?? before.rss)}, pause ${pauseMs} ms`);
+  // A COLLECTION THAT FREES LITTLE MEANS THE BYTES ARE HELD. Say by whom, on
+  // the same line stream, so the next climb explains itself instead of
+  // costing a night of guessing. Prod 2026-09-15 21:58 UTC: external 2.17 ->
+  // 1.63 GB with the body budget never full - the holder was the via-proxy
+  // GET /files path the budget had not covered. bun:jsc's heap statistics are
+  // an object-type histogram (cheap; no snapshot), joined with what this
+  // process already knows: the body budget and the in-flight probe.
+  if (before.external >= 1 * 1024 ** 3 && after.external > before.external * 0.8) {
+    let types = 'n/a';
+    try {
+      const { heapStats } = await import('bun:jsc');
+      const h = heapStats();
+      types = Object.entries(h.objectTypeCounts as Record<string, number>)
+        .sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}=${v}`).join(' ') +
+        ` extraMemory=${gb(h.extraMemorySize ?? 0)}`;
+    } catch { /* not under Bun */ }
+    let budget = 'n/a';
+    try {
+      const { bodyBudgetStats } = await import('./bodyBudget');
+      const b = bodyBudgetStats();
+      budget = `inUse=${gb(b.inUseBytes)} waiters=${b.waiters} admitted=${b.admitted} refused=${b.refused} peakInUse=${gb(b.peakInUse)}`;
+    } catch { /* absent */ }
+    const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
+    console.warn(`[mem] collection freed <20% of ${gb(before.external)} external — the bytes are HELD. ` +
+      `inFlight=${q.now} peak=${q.peak}; body budget ${budget}; heap types: ${types}`);
+  }
+}
+
 /** Samples used for the growth rate. 10 x 30 s = a 5-minute window. */
 export const SAMPLES_FOR_RATE = 10;
+
+// ── SAMPLING CADENCE vs REPORTING CADENCE ───────────────────────────────────
+//
+// These used to be the same thing and that is what made the fastest excursion
+// ever recorded invisible. Measured cgroup trace, one control plane:
+//
+//     0.23 -> 0.98 -> 2.43 -> 3.96 -> 5.45 GB in four seconds  (~1.3 GB/s)
+//
+// then OOM-killed against MemoryMax=6G. The self-watch sampled every 30 s and
+// arms its handover at 3.00 GB, so it crossed the arm line somewhere between
+// second 2 and second 3 of a five-second event. No threshold tuning reaches
+// that: the loop was ASLEEP for the whole excursion. Two operator-facing
+// numbers then lied about it — this process logged
+// `rss=0.17 GB ... level=ok growth=-7MB/min` sixteen seconds before it died, and
+// systemd reported `245.3M memory peak` on a unit the kernel killed at anon-rss
+// 6,276,844 kB.
+//
+// So the two cadences are now separate.
+//
+//   SAMPLE_INTERVAL_MS is what the loop does: two small reads out of
+//   /sys/fs/cgroup. At one second it sees a four-second event four times over,
+//   and it costs nothing measurable.
+//
+//   REPORT_INTERVAL_MS is what the journal sees, unchanged at 30 s, so log
+//   volume and the ten-sample growth window are exactly what they were.
+//
+// AND THE ARMING TIMELINE IS UNCHANGED. SUSTAIN_SAMPLES is stated in selfHeal.ts
+// as a count of 30-second samples because that is how often this loop used to
+// run. Sampling 30x more often must not arm a handover 30x sooner, so sustained
+// pressure is measured as a DURATION here and converted back into the same
+// sample count: first observation over the line counts as 1, and one further
+// REPORT_INTERVAL_MS of continuous pressure counts as 2 — the same instants the
+// old loop would have reached.
+//
+// WHAT FAST SAMPLING DOES NOT FIX, stated so nobody expects it to. A handover
+// takes roughly two minutes: start the peer, health-gate it, drain this one. It
+// cannot outrun 1.3 GB/s and no sampling rate makes it able to. What one-second
+// sampling buys is that the excursion is SEEN, recorded, and alerted on instead
+// of being absent from every number an operator can read afterwards — and the
+// thing that actually bounds the growth is the shed brake (sheddingBrake.ts),
+// not this file.
+export const SAMPLE_INTERVAL_MS = (): number => {
+  const raw = process.env.PT_MEM_SAMPLE_MS;
+  const n = raw === undefined || raw === '' ? NaN : parseInt(raw, 10);
+  // Floor at 100 ms. Below that the read cost stops being negligible and the
+  // loop starts competing with the thing it is watching.
+  return Number.isFinite(n) && n >= 100 ? n : 1_000;
+};
+
+/** How often a sample reaches the journal and the growth window. */
+export const REPORT_INTERVAL_MS = 30_000;
+
+/**
+ * A one-sample climb this large is an EXCURSION, reported whatever the absolute
+ * level is.
+ *
+ * The level thresholds answer "how close is this process to its cap"; they
+ * cannot answer "is it moving faster than anything can respond to", and that is
+ * the question the 1.3 GB/s event posed. 256 MiB in one second is ~5x the
+ * fastest sustained climb ever recorded outside an excursion (266 MB/min) and
+ * far above the sawtooth, so it does not fire on healthy operation.
+ */
+export const EXCURSION_BYTES_PER_S = 256 * 1024 ** 2;
 
 /** How often cp.memory.selfheal_exhausted may re-raise while the condition holds. */
 export const BUDGET_ALERT_INTERVAL_MS = 60 * 60_000;
@@ -280,21 +433,248 @@ export function etaText(
 
 let started = false;
 let prevLevel: MemoryLevel = 'ok';
-/** Consecutive samples at or above the handover line — see SUSTAIN_SAMPLES. */
-let consecutiveOver = 0;
+/** First instant of the current unbroken run above the handover line, or null. */
+let overSinceMs: number | null = null;
 /** Latched for the lifetime of a launched handover, so we never launch twice. */
 let handoverInProgress = false;
+
+// ── THE HIGH-WATER MARK ─────────────────────────────────────────────────────
+//
+// A gauge that reads healthy on a dying process is worse than no gauge. The
+// instantaneous value is a fair answer to "what is it now" and a completely
+// false answer to "what has this process done", and the second question is the
+// one an operator is asking after an OOM kill. So the peak is kept, with the
+// instant it happened and the fastest rate ever observed, and it is reported on
+// every line and offered to /metrics — an instantaneous number is never the
+// whole story again.
+//
+// PEAK IS NEVER RESET at runtime. It is a property of this process's life; the
+// successor gets a fresh one because it is a fresh process, which is the correct
+// boundary.
+let peakBytes = 0;
+let peakAtMs = 0;
+let fastestBytesPerS = 0;
+let fastestAtMs = 0;
+let lastSampleAtMs = 0;
+let lastSampleBytes = 0;
+let excursions = 0;
+
+// ── THE HIGH-WATER MARK THAT SURVIVES THE KILL ──────────────────────────────
+//
+// Everything above is in-process, so an OOM kill erases all of it: the alert
+// fires, the process dies, and the successor starts with peakBytes = 0. That is
+// correct for "what has THIS process done" and useless for "what happened".
+//
+// The two places an operator looks after the fact are both wrong:
+//
+//   - `systemctl show -p MemoryPeak` reads the cgroup of the unit's CURRENT
+//     invocation. After a restart that is the SUCCESSOR's cgroup, which has
+//     been up for seconds. This is not a subtlety — it is how the original
+//     triage of this failure got `MemoryPeak=245.3M` for a process the kernel
+//     had killed at 2 GB, and concluded memory was fine.
+//   - `[mem] rss=… rssPeak=…` in the journal stops at the last report BEFORE
+//     the kill, and the reports are 30 s apart while an excursion is 3 s long.
+//
+// So the peak is written to the state directory, which systemd creates before
+// ExecStart and which OUTLIVES the process — the same directory and the same
+// reasoning as selfHeal.ts's handover budget. The successor reads it at boot
+// and reports what its predecessor reached. Detection is still not mitigation:
+// the excursion alert fires in the same second as the kill, and nothing here
+// changes that. What it changes is that the evidence is still there afterwards.
+//
+// Written from the fast loop, so it captures the samples DURING an excursion
+// (0.13 -> 0.97 -> 1.46 -> 1.98 GB at one second apart, in the measured case),
+// not just the 30 s report cadence. Throttled so an ordinary hour of serving
+// does not write: only a NEW peak at least PEAK_WRITE_DELTA above the one on
+// disk, and at most one write per PEAK_WRITE_MIN_MS.
+const PEAK_WRITE_DELTA = 16 * 1024 ** 2;
+const PEAK_WRITE_MIN_MS = 2_000;
+
+/** systemd's StateDirectory=, when it set one; the shared path otherwise. */
+function stateDir(): string {
+  const d = (process.env.STATE_DIRECTORY ?? '').split(':')[0].trim();
+  return d || '/var/lib/platinum';
+}
+const peakStatePath = (): string => `${stateDir()}/cp-memory-peak.json`;
+
+export interface MemoryPeakRecord {
+  peakBytes: number;
+  peakAt: string;
+  limitBytes: number;
+  fastestBytesPerS: number;
+  excursions: number;
+  pid: number;
+  /** Identifies the WRITING life, so a record cannot be read back as its own predecessor. */
+  instance: string;
+  startedAt: string;
+  sourceVersion: string | null;
+}
+
+let priorPeak: MemoryPeakRecord | null = null;
+let lastPeakWriteAt = 0;
+let lastPeakWriteBytes = 0;
+let peakWriteFailed = false;
+let processStartedAt = new Date().toISOString();
+// Not the pid: a pid is stable across a test's simulated restart and would make
+// the own-record guard untestable, and a recycled pid would make it wrong.
+let instanceId = crypto.randomUUID();
+
+/**
+ * The predecessor's high-water mark, or null when there is no usable record.
+ *
+ * Null is the honest answer for a first boot, a unit with no StateDirectory, a
+ * read-only or missing state directory, and a corrupt file — every one of which
+ * must read as "not known", never as zero.
+ */
+export function previousPeak(): MemoryPeakRecord | null {
+  return priorPeak;
+}
+
+/** True when the peak could not be persisted, so /metrics can say the record is stale. */
+export function peakPersistenceFailed(): boolean {
+  return peakWriteFailed;
+}
+
+async function loadPriorPeak(): Promise<void> {
+  try {
+    const f = Bun.file(peakStatePath());
+    if (!(await f.exists())) return;
+    const r = JSON.parse(await f.text());
+    if (typeof r?.peakBytes !== 'number' || !Number.isFinite(r.peakBytes) || r.peakBytes <= 0) return;
+    // A record this process itself wrote is not a PREDECESSOR's record. Only
+    // possible if the file survived without a restart (a crash-free reload), but
+    // reporting our own peak as the last life's would be a lie of exactly the
+    // kind this exists to stop.
+    if (r.instance === instanceId) return;
+    priorPeak = r as MemoryPeakRecord;
+  } catch {
+    // A corrupt or unreadable record is "not known". It must never be fatal:
+    // this is diagnostics, and a control plane that refuses to boot because it
+    // could not read its own postmortem file is strictly worse than the failure.
+  }
+}
+
+async function persistPeak(usedBytes: number, limitBytes: number, atMs: number): Promise<void> {
+  if (usedBytes < lastPeakWriteBytes + PEAK_WRITE_DELTA) return;
+  if (atMs - lastPeakWriteAt < PEAK_WRITE_MIN_MS) return;
+  lastPeakWriteAt = atMs;
+  lastPeakWriteBytes = usedBytes;
+  const rec: MemoryPeakRecord = {
+    peakBytes: usedBytes,
+    peakAt: new Date(atMs).toISOString(),
+    limitBytes,
+    fastestBytesPerS: Math.round(fastestBytesPerS),
+    excursions,
+    pid: process.pid,
+    instance: instanceId,
+    startedAt: processStartedAt,
+    sourceVersion: process.env.PT_SOURCE_VERSION ?? null,
+  };
+  try {
+    // Whole-file write of a ~200-byte JSON object. Deliberately NOT
+    // write-temp-then-rename: a torn read is already handled (loadPriorPeak
+    // treats unparseable content as "not known"), and a rename per excursion
+    // sample is more filesystem work in the exact seconds this process can least
+    // afford it.
+    await Bun.write(peakStatePath(), JSON.stringify(rec));
+    peakWriteFailed = false;
+  } catch (e: any) {
+    // Once, then silent. A state directory that cannot be written is a
+    // deployment fact, not a per-second event.
+    if (!peakWriteFailed) {
+      peakWriteFailed = true;
+      console.warn(`[mem] could not persist the memory high-water mark to ${peakStatePath()} ` +
+        `(${e?.message ?? e}) — after a restart this unit's peak will be unrecoverable, and ` +
+        `systemctl's MemoryPeak reports the SUCCESSOR's cgroup, not the killed process's`);
+    }
+  }
+}
+
+/**
+ * What this process has actually done to memory, for /metrics and /health/deep.
+ *
+ * `ageMs` is part of the answer, not decoration: a gauge read from a sampler
+ * that has not run for 16 seconds must say so, because that is exactly the state
+ * in which the old one reported `level=ok` on a process that was already dying.
+ */
+export function memorySnapshot(): {
+  usedBytes: number; peakBytes: number; peakAgeMs: number; ageMs: number;
+  fastestBytesPerS: number; excursions: number; sampleIntervalMs: number;
+} {
+  const now = Date.now();
+  return {
+    usedBytes: lastSampleBytes,
+    peakBytes,
+    peakAgeMs: peakAtMs ? now - peakAtMs : -1,
+    ageMs: lastSampleAtMs ? now - lastSampleAtMs : -1,
+    fastestBytesPerS: Math.round(fastestBytesPerS),
+    excursions,
+    sampleIntervalMs: SAMPLE_INTERVAL_MS(),
+  };
+}
+
 /** Test-only: reset the announce latch. */
 export function __resetMemoryWatch(): void {
   prevLevel = 'ok';
-  consecutiveOver = 0;
+  overSinceMs = null;
   handoverInProgress = false;
+  peakBytes = 0; peakAtMs = 0; fastestBytesPerS = 0; fastestAtMs = 0;
+  lastSampleAtMs = 0; lastSampleBytes = 0; excursions = 0;
+  priorPeak = null; lastPeakWriteAt = 0; lastPeakWriteBytes = 0; peakWriteFailed = false;
+  // A reset stands in for a restart, so it must look like a different life.
+  instanceId = crypto.randomUUID();
+  processStartedAt = new Date().toISOString();
+}
+
+/** Test-only: exercise the two halves of the persisted peak without a loop. */
+export const __peakStateForTest = {
+  path: peakStatePath,
+  load: loadPriorPeak,
+  persist: persistPeak,
+};
+
+/**
+ * Fold one sample into the high-water state.
+ *
+ * Pure apart from the module counters, and exported so the excursion arithmetic
+ * is testable without a cgroup: this is the calculation that decides whether an
+ * event like the measured 0.23 -> 5.45 GB in four seconds is seen at all.
+ */
+export function observeSample(usedBytes: number, atMs: number): {
+  bytesPerS: number | null; excursion: boolean;
+} {
+  let bytesPerS: number | null = null;
+  let excursion = false;
+  if (lastSampleAtMs) {
+    const dt = (atMs - lastSampleAtMs) / 1000;
+    if (dt > 0) {
+      bytesPerS = (usedBytes - lastSampleBytes) / dt;
+      if (bytesPerS > fastestBytesPerS) { fastestBytesPerS = bytesPerS; fastestAtMs = atMs; }
+      if (bytesPerS >= EXCURSION_BYTES_PER_S) { excursion = true; excursions++; }
+    }
+  }
+  if (usedBytes > peakBytes) { peakBytes = usedBytes; peakAtMs = atMs; }
+  lastSampleAtMs = atMs;
+  lastSampleBytes = usedBytes;
+  return { bytesPerS, excursion };
 }
 
 export function startMemoryWatch(): void {
   if (started) return;
   started = true;
   (async () => {
+    // Read the predecessor's record BEFORE anything else can overwrite it, and
+    // say what it found. This is the line that would have prevented the original
+    // misdiagnosis: it names the peak the LAST life reached, in the journal, at
+    // the top of this life.
+    await loadPriorPeak();
+    if (priorPeak) {
+      console.warn(`[mem] previous instance of this unit peaked at ${gb(priorPeak.peakBytes)} ` +
+        `of a ${gb(priorPeak.limitBytes)} limit at ${priorPeak.peakAt} ` +
+        `(pid ${priorPeak.pid}, up since ${priorPeak.startedAt}, ${priorPeak.excursions} excursions, ` +
+        `fastest ${(priorPeak.fastestBytesPerS / 1024 ** 2).toFixed(0)} MB/s). ` +
+        `systemctl's MemoryPeak for this unit now reports THIS process's cgroup, not that one's.`);
+    }
     const first = await readOwnMemory();
     if (!first) {
       // Not fatal — a dev box or a container without cgroup v2. Say so once
@@ -344,15 +724,75 @@ export function startMemoryWatch(): void {
     // becoming the storm this change is undoing; the first one is immediate
     // because lastBudgetAlertAt starts at 0.
     let lastBudgetAlertAt = 0;
+    let lastForcedGcAt = 0;
     const recent: { t: number; used: number }[] = [];
+    let lastReportAt = 0;
+    let lastExcursionAlertAt = 0;
     while (true) {
-      await Bun.sleep(30_000);
+      await Bun.sleep(SAMPLE_INTERVAL_MS());
       const m = await readOwnMemory();
       if (!m) continue;
+      const now = Date.now();
+      const { bytesPerS, excursion } = observeSample(m.usedBytes, now);
+      // On the FAST loop, so an excursion's own samples reach disk. Awaited
+      // rather than fired and forgotten: an unawaited write per sample is
+      // another unbounded set of live objects, which is the failure mode this
+      // whole file is about.
+      await persistPeak(peakBytes, m.limitBytes, now);
+
+      // THE EXCURSION ALERT, raised on the fast loop and independent of level.
+      // The level thresholds answer "how close to the cap"; nothing answered
+      // "moving faster than anything can respond to", which is what the
+      // four-second 0.23 -> 5.45 GB climb was. Rate-limited to one per minute so
+      // a sustained excursion pages once rather than sixty times.
+      if (excursion && now - lastExcursionAlertAt >= 60_000) {
+        lastExcursionAlertAt = now;
+        const q0 = inFlightProbe?.() ?? { now: -1, peak: -1 };
+        console.warn(`[mem] EXCURSION ${(bytesPerS! / 1024 ** 2).toFixed(0)} MB/s ` +
+          `rss=${gb(m.usedBytes)} peak=${gb(peakBytes)} inFlight=${q0.now}`);
+        capabilityLost(
+          'cp.memory.excursion',
+          `control plane memory is climbing at ${(bytesPerS! / 1024 ** 2).toFixed(0)} MB/s — ` +
+            `${gb(m.usedBytes)} of a ${gb(m.limitBytes)} cgroup limit, peak so far ${gb(peakBytes)}. ` +
+            `MEASURED over a ${SAMPLE_INTERVAL_MS()} ms sample, not extrapolated. ` +
+            `AT THIS RATE THE SELF-HEAL CANNOT HELP: a handover takes about two minutes (start the ` +
+            `peer, health-gate it, drain this one) and a climb like this reaches the cap in seconds — ` +
+            `the recorded worst case went 0.23 -> 5.45 GB in four seconds and was OOM-killed. Expect ` +
+            `the cgroup kill and a ~2 s restart, with in-flight requests dropped. ` +
+            `WHAT TO LOOK AT: request churn, not object lifetime. A saturated shed answering 503s as ` +
+            `fast as it can accept them is the shape that produced this (see sheddingBrake.ts and the ` +
+            `platinum_shed_* counters); a wedge with no throughput is not. ` +
+            `WHAT NOT TO BELIEVE: any instantaneous rss from before this event, and systemd's ` +
+            `"memory peak" for this unit. \`systemctl show -p MemoryPeak\` reads the CURRENT ` +
+            `invocation's cgroup, so after a restart it describes the SUCCESSOR — that is how a ` +
+            `process the kernel killed at 2 GB was triaged from a reported MemoryPeak of 245.3M. ` +
+            `The peak reported here is this process's own high-water mark and is the number to use; ` +
+            `it is also written to ${peakStatePath()} on every new high, so it survives the kill and ` +
+            `the successor logs it at boot. ` +
+            `AND DETECTION IS NOT MITIGATION: at this rate this alert and the OOM kill land in the ` +
+            `same second. Nothing downstream of here can act in time.`,
+          { usedBytes: m.usedBytes, limitBytes: m.limitBytes, peakBytes,
+            bytesPerSecond: Math.round(bytesPerS!), sampleIntervalMs: SAMPLE_INTERVAL_MS(),
+            excursions, inFlight: q0.now, inFlightPeak: q0.peak },
+        );
+      }
+
       const { level, announce } = decideMemoryLevel({ ...m, prevLevel });
       const heap = readHeap();
-      recent.push({ t: Date.now(), used: m.usedBytes });
-      if (recent.length > SAMPLES_FOR_RATE) recent.shift();
+      const sweepRunning = await sweepInProgressSafe();
+      const fc = shouldForceCollection({ externalBytes: heap.external, now, lastAt: lastForcedGcAt, sweepRunning });
+      if (fc.force) {
+        lastForcedGcAt = now;
+        await forceCollection(fc.reason, { external: heap.external, rss: m.usedBytes });
+      }
+      // The growth window stays on the REPORT cadence: SAMPLES_FOR_RATE is
+      // documented as "10 x 30 s = a 5-minute window", and feeding it one-second
+      // samples would quietly turn it into a ten-second one.
+      const dueForReport = now - lastReportAt >= REPORT_INTERVAL_MS;
+      if (dueForReport) {
+        recent.push({ t: now, used: m.usedBytes });
+        if (recent.length > SAMPLES_FOR_RATE) recent.shift();
+      }
       const growthMbMin = growthRateMbPerMin(recent);
       // Sampled on every tick, not just on alert: the SHAPE of the divergence
       // over time is the evidence, and it is worthless if only captured once
@@ -361,10 +801,25 @@ export function startMemoryWatch(): void {
       // for it are the same event, and correlating them after the fact across
       // two log streams is how the cause stayed unidentified for eight OOMs.
       const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
-      console.log(`[mem] rss=${gb(m.usedBytes)} heapUsed=${gb(heap.heapUsed)} ` +
-        `heapTotal=${gb(heap.heapTotal)} external=${gb(heap.external)} ` +
-        `inFlight=${q.now} peak=${q.peak} level=${level} ` +
-        `growth=${growthMbMin === null ? '?' : growthMbMin.toFixed(0)}MB/min`);
+      // THE PEAK IS ON THE LINE, next to the instantaneous value.
+      //
+      // `rss=0.17 GB ... level=ok growth=-7MB/min` was logged sixteen seconds
+      // before this process was OOM-killed at 6.3 GB. Every word of it was true
+      // and the line as a whole was a lie, because an instantaneous sample
+      // cannot describe a process that spends most of its time somewhere else.
+      // rssPeak is this process's own high-water mark and never falls; maxRate
+      // is the fastest climb ever observed on the fast loop. Between them, a
+      // healthy-looking line can no longer hide an excursion that has already
+      // happened.
+      if (dueForReport) {
+        lastReportAt = now;
+        console.log(`[mem] rss=${gb(m.usedBytes)} rssPeak=${gb(peakBytes)} ` +
+          `maxRate=${(fastestBytesPerS / 1024 ** 2).toFixed(0)}MB/s excursions=${excursions} ` +
+          `heapUsed=${gb(heap.heapUsed)} ` +
+          `heapTotal=${gb(heap.heapTotal)} external=${gb(heap.external)} ` +
+          `inFlight=${q.now} peak=${q.peak} level=${level} ` +
+          `growth=${growthMbMin === null ? '?' : growthMbMin.toFixed(0)}MB/min`);
+      }
       if (announce) {
         capabilityLost(
           'cp.memory.pressure',
@@ -416,7 +871,25 @@ export function startMemoryWatch(): void {
       // leave the successor with a fresh budget, which is precisely the loop the
       // per-day cap exists to prevent.
       const t = handoverTrigger(m.limitBytes);
-      consecutiveOver = t.armed && m.usedBytes >= t.triggerBytes ? consecutiveOver + 1 : 0;
+      // SUSTAINED PRESSURE AS A DURATION, converted back to the sample count
+      // decideHandover expects.
+      //
+      // SUSTAIN_SAMPLES is stated in selfHeal.ts in units of the 30-second
+      // sample this loop used to take, so counting one-second samples would arm
+      // a handover thirty times sooner than the number was chosen for — a
+      // single-second spike would satisfy "two consecutive samples", which is
+      // exactly what SUSTAIN_SAMPLES exists to refuse. Measuring how LONG the
+      // pressure has held and dividing by the report interval reproduces the old
+      // instants exactly: the first observation over the line is 1, and one
+      // further 30 s of unbroken pressure is 2.
+      const over = t.armed && m.usedBytes >= t.triggerBytes;
+      if (!over) overSinceMs = null;
+      else if (overSinceMs === null) overSinceMs = now;
+      const consecutiveOver = overSinceMs === null
+        ? 0
+        : Math.floor((now - overSinceMs) / REPORT_INTERVAL_MS) + 1;
+      // Ask casGC, not the database. Imported here rather than at module scope
+      // so memoryWatch keeps booting on a control plane where the GC is off.
       const d = decideHandover({
         usedBytes: m.usedBytes,
         limitBytes: m.limitBytes,
@@ -425,6 +898,7 @@ export function startMemoryWatch(): void {
         consecutiveOver,
         state,
         inProgress: handoverInProgress,
+        sweepRunning,
       });
       if (d.handover) {
         handoverInProgress = true;
@@ -475,7 +949,10 @@ export function startMemoryWatch(): void {
         // Over the line but refused. Always say WHY: a self-heal that silently
         // declines is indistinguishable from one that is not wired up, and that
         // is the exact failure this whole change exists to correct.
-        console.log(`[selfheal] over the line but not handing over: ${d.reason}`);
+        // On the REPORT cadence, not the sample cadence: this branch is reached
+        // on every sample while the condition holds, and at one second that is
+        // thirty identical lines a minute drowning the thing they describe.
+        if (dueForReport) console.log(`[selfheal] over the line but not handing over: ${d.reason}`);
         // ...and the journal is not enough when the reason is EXHAUSTION.
         //
         // The other refusals here are transient and self-correcting — a handover

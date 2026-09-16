@@ -794,3 +794,17 @@ func postPrefaultRAMDiscarded(sandboxID string, ramMb int, budgetS, waitedS int,
 		"ramMb": ramMb, "budgetS": budgetS, "waitedS": waitedS, "cause": cause,
 	}, nil)
 }
+
+// postJuiceFSTransportEvent rides the same endpoint deliberately.
+//
+// It is already in hostConfinement.ts ALLOWED, and a new host->CP route that is
+// not in that list 403s silently -- which is how a previous fix shipped dead.
+// The endpoint's contract is "this stop/start did something to the guest's
+// memory or transport that the tenant will notice and nothing else records", and
+// these causes are exactly that. The CP maps `cause` to the event kind, so the
+// two JuiceFS causes below land as juicefs_memory_image_discarded (warn) and
+// juicefs_transport_poisoned (error) rather than as prefault_ram_discarded.
+func postJuiceFSTransportEvent(sandboxID, cause, detail string) error {
+	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/prefault-ram-discarded", hostID, sandboxID)
+	return postJSON(path, map[string]any{"cause": cause, "detail": detail}, nil)
+}

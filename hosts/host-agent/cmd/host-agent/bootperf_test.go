@@ -83,11 +83,47 @@ func TestDiskSpecIsMultiQueue(t *testing.T) {
 }
 
 // ── cross-host transfer capability ─────────────────────────────────────────
-// The rsync fallback connects as root@<target> (host-agent runs as root) and
-// prod hosts disallow root login, so it could never succeed there. Unprobed, it
-// turned the 2026-07-21 S3 incident into 684 identical "Permission denied
-// (publickey)" failures that hid the real cause. These pin the probe's caching
-// and the "say nothing rather than guess" reporting rule.
+// The rsync fallback connects as root@<target> (host-agent runs as root) with
+// the fleet migration key. Unprobed, a fleet without that key turned the
+// 2026-07-21 S3 incident into 684 identical "Permission denied (publickey)"
+// failures that hid the real cause. These pin the probe's caching, the "say
+// nothing rather than guess" reporting rule, and the shape of the probe itself.
+
+// The peer's authorized_keys entry for the migration key carries a forced
+// command that execs the client's command only when its first word is `rsync`
+// (host-install.sh step 5b) and refuses everything else with "pt-host-migrate:
+// rsync only". The probe ran `true` from 2026-07-25 to 2026-09-15: refused on
+// every prod host, so every cross-host transfer was reported as "rsync
+// unavailable on this fleet" while `rsync --dry-run` between the same hosts
+// worked. Pin the remote command so the probe can never drift off `rsync`.
+func TestHostSSHProbeCommandPassesRsyncOnlyForcedCommand(t *testing.T) {
+	const target = "10.0.0.1"
+	args := sshProbeArgs(target)
+	at := -1
+	for i, a := range args {
+		if a == target {
+			at = i
+		}
+	}
+	if at < 0 || at+2 >= len(args) {
+		t.Fatalf("probe has no remote command after the target: %v", args)
+	}
+	if args[at+1] != "rsync" {
+		t.Fatalf("remote command starts with %q — the peer's rsync-only forced command refuses it; want rsync", args[at+1])
+	}
+	if args[at+2] != "--version" || len(args) != at+3 {
+		t.Fatalf("probe must stay a read-only `rsync --version`, got %v", args[at+1:])
+	}
+	batch := false
+	for _, a := range args {
+		if a == "BatchMode=yes" {
+			batch = true
+		}
+	}
+	if !batch {
+		t.Fatal("probe must run with BatchMode=yes so it can never hang on a prompt")
+	}
+}
 
 func TestHostSSHProbeCachesPerTarget(t *testing.T) {
 	sshProbeMu.Lock()

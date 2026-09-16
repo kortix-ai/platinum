@@ -3,6 +3,7 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import { db } from '../db/client';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, juicefsVolumeOperations, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
@@ -23,6 +24,7 @@ import { recordHostEvent } from '../hostEvents';
 import { rateAllow } from '../rateLimit';
 import { peerGroupsForHost } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
+import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import {
   advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
@@ -38,12 +40,46 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
+import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { collectJuicefsRecoveryAbsenceCompletion } from '../juicefsRecoveryAbsenceCollector';
+import { JUICEFS_RECOVERY_ABSENCE_COMMAND_OP } from '../juicefsRecoveryAbsenceEvidence';
 import {
   dispatchPendingSharedVolumeAttachments,
   rearmAttachedSharedVolumeAttachments,
   SHARED_ATTACHMENT_REPLAY_ERROR,
 } from '../sharedVolumeAttachmentDispatch';
-import { recordJuicefsFilesystemRecoveryIncident, recordJuicefsGitQuotaRecoverySignals, recordJuicefsQuotaRecoverySignals, recordJuicefsRootRecoverySignals, type JuicefsFilesystemRecoveryIncident, type JuicefsGitQuotaRecoverySignal, type JuicefsQuotaRecoverySignal, type JuicefsRootRecoverySignal } from '../juicefsQuotaRecovery';
+const JuicefsTransportClosureHeartbeat = z.object({
+  bootId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+  agentId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+  currentRootHostId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
+  sourcePreviousRootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  sourceRootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  sourceAgentGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  // Backward-compatible aliases are historical source fields only; the live
+  // executing witness remains boot/agent/currentRoot/mount/filesystem below.
+  previousRootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  rootGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  // Optional for rollout compatibility; omission is stored as NULL and makes
+  // the closure ineligible, rather than rejecting the host's ordinary beat.
+  localMountGeneration: z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/).optional(),
+  filesystemUuid: z.string().uuid().optional(),
+  activeFence: z.boolean().optional(),
+  closureId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/).optional(),
+  fleetDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  state: z.enum(['active', 'proved', 'released']).optional(),
+}).strict().superRefine((value, ctx) => {
+  // Never silently pick one spelling of incident authority.  During rollout we
+  // accept the old names only when they say exactly the same historical tuple.
+  if (value.sourcePreviousRootGeneration !== undefined && value.previousRootGeneration !== undefined
+    && value.sourcePreviousRootGeneration !== value.previousRootGeneration) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'conflicting source previous root generation' });
+  }
+  if (value.sourceRootGeneration !== undefined && value.rootGeneration !== undefined
+    && value.sourceRootGeneration !== value.rootGeneration) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'conflicting source root generation' });
+  }
+});
+import { certifyJuicefsFilesystemRecoveryHeartbeatIntake, juicefsFilesystemRecoveryHeartbeatIntakeToken, recordJuicefsFilesystemRecoveryIncident, recordJuicefsGitQuotaRecoverySignals, recordJuicefsQuotaRecoverySignals, recordJuicefsRootRecoverySignals, sealJuicefsFilesystemRecoveryRound, type JuicefsFilesystemRecoveryHeartbeatIntake, type JuicefsFilesystemRecoveryIncident, type JuicefsGitQuotaRecoverySignal, type JuicefsQuotaRecoverySignal, type JuicefsRootRecoverySignal } from '../juicefsQuotaRecovery';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
@@ -110,6 +146,9 @@ const RegisterBody = z.object({
   juicefsConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   juicefsGitV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
+  juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
+  juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   // A validated root-only Development carrier can be reported before JuiceFS
   // is formatted/mounted. It is a formatter-selection signal only, never a
   // scheduler/mount capability.
@@ -297,6 +336,20 @@ const JuicefsHeartbeatMetricsV1 = z.object({
   cacheFreeBytes: HeartbeatCounter,
   cachePressure: z.boolean(),
   mountHealthy: z.boolean(),
+  // Tenant-side totals the host reads off the JuiceFS client's own metrics
+  // page. `metadataOps` above counts only the agent's control calls, so a
+  // filesystem under heavy guest load and one doing nothing reported the same
+  // number and tenant load was invisible from here.
+  //
+  // Optional WITHOUT a default, unlike HeartbeatCounterOrZero: the host omits
+  // these when its scrape of the local listener failed, and that is not zero
+  // ops, it is no reading. Defaulting them to 0 would publish a counter reset
+  // on exactly the beats the measurement was missing. Absent stays absent and
+  // projects as -1, the same unavailable sentinel every neighbouring series
+  // already uses.
+  clientFuseOps: HeartbeatCounter.optional(),
+  clientMetaOps: HeartbeatCounter.optional(),
+  clientObjectRequests: HeartbeatCounter.optional(),
 }).strict();
 
 // v2 adds only bounded host-global counters/gauges and explicit dependency
@@ -324,7 +377,43 @@ const JuicefsHeartbeatMetricsV2 = JuicefsHeartbeatMetricsV1.extend({
   gitFailures: HeartbeatCounterOrZero,
 }).strict();
 
-export const JuicefsHeartbeatMetrics = z.discriminatedUnion('version', [JuicefsHeartbeatMetricsV1, JuicefsHeartbeatMetricsV2]);
+// v3 adds the JuiceFS Trash reservoir. These bytes are the ones a tenant `rm`
+// inside a sandbox moved OUT of its volume's directory quota and into the
+// single filesystem-wide `.trash` tree — retained, still paid for in object
+// storage, and until now counted by nothing. The figure is deliberately
+// host-global and unattributed: JuiceFS records only
+// `<parentInode>-<inode>-<name>` per trashed entry, `rm -rf` trashes the parent
+// directories too, and any per-volume walk costs whatever a tenant chooses to
+// make it. See hosts/host-agent/cmd/host-agent/juicefs_trash.go.
+//
+// trashMeasured is the honesty bit. When it is false every number below it is
+// meaningless and MUST be projected as unavailable, never as zero — a silent
+// zero is exactly what the old behaviour looked like, and looking like health
+// is how this went unnoticed. trashPresent false with trashMeasured true is the
+// real, correct zero of a filesystem running TrashDays=0.
+//
+// Every field stays optional-with-default for the reason documented on
+// HeartbeatCounterOrZero: the host marshals with `omitempty`, and a required
+// field that is legitimately zero would reject the WHOLE heartbeat, not just
+// this block.
+const JuicefsHeartbeatMetricsV3 = JuicefsHeartbeatMetricsV2.extend({
+  version: z.literal(3),
+  trashMeasured: z.boolean().optional().default(false),
+  trashPresent: z.boolean().optional().default(false),
+  trashRetentionDaysDeclared: z.number().int().nonnegative().max(3650).optional().default(0),
+  // Absent means the host could not read the filesystem's format record. That
+  // is distinct from a declared value and must stay distinguishable: a
+  // declared retention that was never applied is the whole point of reporting
+  // both numbers.
+  trashRetentionDaysObserved: z.number().int().nonnegative().max(3650).optional(),
+  trashBytes: HeartbeatCounterOrZero,
+  trashInodes: HeartbeatCounterOrZero,
+  trashBuckets: z.number().int().nonnegative().max(1_000_000).optional().default(0),
+  trashOldestBucketAgeHours: z.number().int().nonnegative().max(1_000_000).optional(),
+  trashObservationAgeMillis: HeartbeatCounterOrZero,
+}).strict();
+
+export const JuicefsHeartbeatMetrics = z.discriminatedUnion('version', [JuicefsHeartbeatMetricsV1, JuicefsHeartbeatMetricsV2, JuicefsHeartbeatMetricsV3]);
 export type JuicefsHeartbeatMetric = z.infer<typeof JuicefsHeartbeatMetrics>;
 
 // Root-client recovery is a bounded, typed lifecycle signal—not metrics or a
@@ -675,6 +764,9 @@ const HeartbeatBody = z.object({
   juicefsConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   juicefsGitV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
+  juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
+  juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsBootstrapV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsBootstrapConfigFingerprint: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   juicefsStorageIdentityHash: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
@@ -707,6 +799,79 @@ const HeartbeatBody = z.object({
   runnerKinds: z.array(z.enum(RUNNER_KINDS)).min(1).max(8).optional(),
 });
 
+// The one block whose absence already means "unavailable".
+//
+// DELIBERATELY NOT sharedVolumeGatewayMetrics. That block's absence is the
+// ROLLBACK signal — the handler clears the stored sample and its timestamp so a
+// downgraded agent cannot leave stale gateway activity looking current — so
+// dropping a malformed one would erase the last good sample and report a
+// rollback that did not happen. hostSharedVolumeGatewayMetric.int.test.ts pins
+// the opposite behaviour there on purpose: reject the beat, keep the sample.
+// juicefsMetrics is the other way round; its own comment above says absent is
+// handled "as unavailable, never a stale last-known-good metric", so dropping
+// it loses nothing that was not already lost.
+const HEARTBEAT_TELEMETRY_KEYS = ['juicefsMetrics'] as const;
+
+/** One warning per key per host per interval — a 5s beat would otherwise log
+ * 720 identical lines an hour, and the point is to be noticed, not buried. */
+const telemetryDropLogged = new Map<string, number>();
+const TELEMETRY_DROP_LOG_INTERVAL_MS = 5 * 60_000;
+
+// The route and the executable Go-to-TS wire contract intentionally share the
+// exact same strict parser. Unknown carrier keys must reject the entire beat.
+//
+// EXCEPT the telemetry blocks above. Requiring them outright is what took a
+// whole host offline: every JuiceFS counter is absent at zero, the strict
+// schema rejected the WHOLE beat with a 400, the host aged out to `lost`, and
+// it lost every unrelated capability and all scheduling with it — for a
+// gauge. The counters themselves now default to zero, but the blast radius
+// was never the counters: ANY future shape disagreement in a block nobody
+// schedules on would do the same thing again.
+//
+// So a telemetry block that does not parse is DROPPED, not repaired and not
+// tolerated. The rest of the beat is accepted, and the handler already treats
+// an absent block as "unavailable" rather than as a stale last-known-good
+// reading — so the operator sees telemetry go dark on that host, which is the
+// honest report, instead of the host itself going dark. The block is never
+// stored unvalidated, so the allowlist still holds: this cannot become a
+// raw-metadata side channel.
+export function parseHostHeartbeatBody(value: unknown, hostId?: string) {
+  const first = HeartbeatBody.safeParse(value);
+  if (first.success) return first.data;
+
+  // Only salvage when EVERY complaint is about a telemetry block. One issue
+  // anywhere else and the original error is thrown untouched.
+  const dropped = new Set<string>();
+  for (const issue of first.error.issues) {
+    const key = issue.path[0];
+    if (typeof key !== 'string' || !(HEARTBEAT_TELEMETRY_KEYS as readonly string[]).includes(key)) {
+      throw first.error;
+    }
+    dropped.add(key);
+  }
+
+  const salvaged = { ...(value as Record<string, unknown>) };
+  for (const key of dropped) delete salvaged[key];
+  const second = HeartbeatBody.safeParse(salvaged);
+  // Dropping a key cannot introduce a new failure, but if it somehow did, the
+  // original error is the truthful one to report.
+  if (!second.success) throw first.error;
+
+  for (const key of dropped) {
+    const mapKey = `${hostId ?? 'unknown'}:${key}`;
+    const now = Date.now();
+    const last = telemetryDropLogged.get(mapKey) ?? 0;
+    if (now - last < TELEMETRY_DROP_LOG_INTERVAL_MS) continue;
+    telemetryDropLogged.set(mapKey, now);
+    console.warn(
+      `[hosts] heartbeat from ${hostId ?? 'unknown'}: ${key} did not match the accepted shape and was dropped. ` +
+        'The beat was accepted and the host stays scheduled; this telemetry reads as unavailable until the ' +
+        `agent sends a shape the control plane knows. ${first.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+    );
+  }
+  return second.data;
+}
+
 /** A carrier capability is deliberately a two-field tuple.  Accepting a
  * version without its exact non-secret identity (or a fingerprint without the
  * version) would let a partial rollout win the one formatter lease.  Absent
@@ -735,8 +900,132 @@ const CompleteBody = z.object({
     internalIp: z.string().optional(),
     errorMessage: z.string().optional(),
     snapCaptureToken: z.string().min(1).max(80).optional(),
+    // Per-attachment truth for drivers the control plane does not re-drive on a
+    // plain start. JuiceFS replays entirely host-side, so without this the row
+    // read `attached` whatever happened to the transport and a tenant whose
+    // mount was dead had no way to learn it. Only these two states are
+    // accepted: `pending` and `detaching` belong to the dispatcher and the
+    // reconciler under their own epoch fence and are never written from here.
+    volumeAttachments: z.array(z.object({
+      attachmentId: z.string().min(1).max(80),
+      attachEpoch: z.number().int().positive(),
+      state: z.enum(['attached', 'failed']),
+      error: z.string().max(1000).optional(),
+    })).max(32).optional(),
   }).optional(),
 });
+
+// The absence protocol has a stricter envelope ceiling than generic host
+// completions.  An over-limit envelope still has a trustworthy command binding
+// (the global reader parsed it), so the collector records a bounded hash-only
+// rejected disposition rather than handing the oversized result to its parser.
+const JUICEFS_RECOVERY_ABSENCE_MAX_ENVELOPE_BYTES = 2 * 1024 * 1024;
+
+type BoundedJsonBody =
+  | { ok: true; value: unknown; rawBodyHash: string; byteLength: number }
+  | { ok: false; tooLarge: boolean; reason?: string };
+
+/**
+ * Read a completion request as exact bytes before parsing it.
+ *
+ * Bun's server-level limit is intentionally much larger than the absence
+ * receipt limit, because this endpoint also carries generic host results and
+ * logs.  In-process Hono tests bypass Bun, however, so this route must enforce
+ * the same global stream ceiling itself.  Content-Length is only an early
+ * refusal; every streamed body is counted and cancelled at the cap.
+ */
+export async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
+  const declared = c.req.header('content-length');
+  if (declared !== undefined) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > MAX_REQUEST_BODY_BYTES) {
+      return { ok: false, tooLarge: true };
+    }
+  }
+
+  const stream = c.req.raw.body as ReadableStream<Uint8Array> | null;
+  const hash = createHash('sha256');
+  const chunks: Uint8Array[] = [];
+  const CHUNK_BYTES = 64 * 1024;
+  let pending = new Uint8Array(CHUNK_BYTES);
+  let pendingLength = 0;
+  let total = 0;
+
+  const append = (value: Uint8Array): void => {
+    let offset = 0;
+    while (offset < value.byteLength) {
+      const copied = Math.min(value.byteLength - offset, CHUNK_BYTES - pendingLength);
+      pending.set(value.subarray(offset, offset + copied), pendingLength);
+      pendingLength += copied;
+      offset += copied;
+      if (pendingLength === CHUNK_BYTES) {
+        chunks.push(pending);
+        pending = new Uint8Array(CHUNK_BYTES);
+        pendingLength = 0;
+      }
+    }
+  };
+
+  if (stream) {
+    const reader = stream.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_REQUEST_BODY_BYTES) {
+          // A hostile/custom stream is allowed to never settle cancel(). Do
+          // not await it while holding the request open; the transport is
+          // already rejected and the lock is released by the finally below.
+          void reader.cancel().catch(() => {});
+          return { ok: false, tooLarge: true };
+        }
+        hash.update(value);
+        append(value);
+      }
+    } catch (error: any) {
+      return { ok: false, tooLarge: false };
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    // Some test/runtime adapters expose an already-buffered request instead of
+    // a stream.  The post-read check still prevents an oversized payload from
+    // reaching JSON.parse in that case.
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await c.req.raw.arrayBuffer();
+    } catch (error: any) {
+      return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
+    }
+    if (bytes.byteLength > MAX_REQUEST_BODY_BYTES) return { ok: false, tooLarge: true };
+    const value = new Uint8Array(bytes);
+    hash.update(value);
+    append(value);
+    total = value.byteLength;
+  }
+
+  if (pendingLength > 0) chunks.push(pending.subarray(0, pendingLength));
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (error: any) {
+    return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
+  }
+  try {
+    return { ok: true, value: JSON.parse(text), rawBodyHash: hash.digest('hex'), byteLength: total };
+  } catch (error: any) {
+    return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
+  }
+}
 
 // These host-self routes carry only durable authorization/accounting facts.
 // S3 bytes, credentials and signed headers stay inside the loopback gateway.
@@ -1137,6 +1426,13 @@ async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<vo
   }
 }
 
+// The directory a template's rootfs lives in, as the host names it in
+// templatePresence: the path component right after `/templates/` in
+// rootfs_path (`/var/platinum/data/templates/<dir>/rootfs.ext4` → `<dir>`).
+// Empty when rootfs_path has no `/templates/` segment (legacy `/x/rootfs.ext4`
+// fixtures), so callers can filter it out.
+const templateDirFromRootfsPath = sql`split_part(split_part(rootfs_path, '/templates/', 2), '/', 1)`;
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -1148,6 +1444,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
     const registrationMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
+    registrationMetadata.juicefsQuotaHandoffV = body.juicefsQuotaHandoffV ?? 0;
     delete registrationMetadata.agentInstanceId;
     delete registrationMetadata.agentInstanceRegisteredAt;
     if (body.agentInstanceId) {
@@ -1226,7 +1523,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           internalIp:      body.internalIp,
           cpuTotal:        body.cpuTotal,
           ramTotalMb:      body.ramTotalMb,
-          diskTotalGb:     body.diskTotalGb,
+          // NEVER BELOW THE MEASURED DISK. Until 2026-09-15 the agent registered
+          // its free space as its total, so every restart on a fuller disk
+          // lowered this ceiling (node-1: 1,165 GB registered on a 6,940 GB
+          // disk, every 20 GB create refused). The agent now sends the size;
+          // this keeps an older agent, or any future regression, from
+          // shrinking the ceiling below what the heartbeat has measured.
+          diskTotalGb:     sql`GREATEST(EXCLUDED.disk_total_gb, COALESCE(${hosts.dataDiskTotalGb}, 0))`,
           lastHeartbeat:   new Date(),
           metadata:        md as any,
         },
@@ -1261,6 +1564,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       juicefsConfigFingerprint: body.juicefsConfigFingerprint ?? null,
       juicefsGitV: body.juicefsGitV ?? 0,
       juicefsSnapshotV: body.juicefsSnapshotV ?? 0,
+      juicefsTransportClosureV: body.juicefsTransportClosureV ?? 0,
+      juicefsTransportClosureBootId: body.juicefsTransportClosure?.bootId ?? null,
+      juicefsTransportClosureAgentId: body.juicefsTransportClosure?.agentId ?? null,
+      juicefsTransportClosureRootHostId: body.juicefsTransportClosure?.currentRootHostId ?? null,
+      juicefsTransportClosurePreviousRootGeneration: body.juicefsTransportClosure?.sourcePreviousRootGeneration ?? body.juicefsTransportClosure?.previousRootGeneration ?? null,
+      juicefsTransportClosureRootGeneration: body.juicefsTransportClosure?.sourceRootGeneration ?? body.juicefsTransportClosure?.rootGeneration ?? null,
+      juicefsTransportClosureId: body.juicefsTransportClosure?.closureId ?? null,
+      juicefsTransportClosureFleetDigest: body.juicefsTransportClosure?.fleetDigest ?? null,
+      juicefsTransportClosureState: body.juicefsTransportClosure?.state ?? null,
+      juicefsTransportClosureLocalMountGeneration: body.juicefsTransportClosure?.localMountGeneration ?? null,
+      juicefsTransportClosureFilesystemUuid: body.juicefsTransportClosure?.filesystemUuid ?? null,
+      juicefsTransportClosureActiveFence: body.juicefsTransportClosure?.activeFence ?? null,
       juicefsBootstrapV: body.juicefsBootstrapV ?? 0,
       juicefsBootstrapConfigFingerprint: body.juicefsBootstrapConfigFingerprint ?? null,
       juicefsStorageIdentityHash: body.juicefsStorageIdentityHash ?? null,
@@ -1280,7 +1595,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // for the host. Measured on the dev fleet 2026-09-05 12:30Z.
         publicIp: sql`CASE WHEN ${body.publicIp ?? ''}::text = '' THEN ${hosts.publicIp} ELSE ${body.publicIp ?? ''}::text END`,
         internalIp: sql`CASE WHEN ${body.internalIp ?? ''}::text = '' THEN ${hosts.internalIp} ELSE ${body.internalIp ?? ''}::text END`,
-        cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
+        cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: sql`GREATEST(EXCLUDED.disk_total_gb, COALESCE(${hosts.dataDiskTotalGb}, 0))`,
         gpuTotal: body.gpuTotal,
         // Transition installing → verifying when host-agent finally
         // registers post-reboot. Other states (ready/draining/quarantined)
@@ -1324,6 +1639,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         juicefsConfigFingerprint: body.juicefsConfigFingerprint ?? null,
         juicefsGitV: body.juicefsGitV ?? 0,
         juicefsSnapshotV: body.juicefsSnapshotV ?? 0,
+        juicefsTransportClosureV: body.juicefsTransportClosureV ?? 0,
+        juicefsTransportClosureBootId: body.juicefsTransportClosure?.bootId ?? null,
+        juicefsTransportClosureAgentId: body.juicefsTransportClosure?.agentId ?? null,
+        juicefsTransportClosureRootHostId: body.juicefsTransportClosure?.currentRootHostId ?? null,
+        juicefsTransportClosurePreviousRootGeneration: body.juicefsTransportClosure?.sourcePreviousRootGeneration ?? body.juicefsTransportClosure?.previousRootGeneration ?? null,
+        juicefsTransportClosureRootGeneration: body.juicefsTransportClosure?.sourceRootGeneration ?? body.juicefsTransportClosure?.rootGeneration ?? null,
+        juicefsTransportClosureId: body.juicefsTransportClosure?.closureId ?? null,
+        juicefsTransportClosureFleetDigest: body.juicefsTransportClosure?.fleetDigest ?? null,
+        juicefsTransportClosureState: body.juicefsTransportClosure?.state ?? null,
+        juicefsTransportClosureLocalMountGeneration: body.juicefsTransportClosure?.localMountGeneration ?? null,
+        juicefsTransportClosureFilesystemUuid: body.juicefsTransportClosure?.filesystemUuid ?? null,
+        juicefsTransportClosureActiveFence: body.juicefsTransportClosure?.activeFence ?? null,
         juicefsBootstrapV: body.juicefsBootstrapV ?? 0,
         juicefsBootstrapConfigFingerprint: body.juicefsBootstrapConfigFingerprint ?? null,
         juicefsStorageIdentityHash: body.juicefsStorageIdentityHash ?? null,
@@ -1562,7 +1889,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const body = HeartbeatBody.parse(await c.req.json());
+    const body = parseHostHeartbeatBody(await c.req.json(), id);
     if (!validJuicefsBootstrapCapability(body.juicefsBootstrapV, body.juicefsBootstrapConfigFingerprint)) {
       return c.json({ error: 'invalid JuiceFS bootstrap carrier capability' }, 400);
     }
@@ -1650,6 +1977,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     upd.juicefsConfigFingerprint = body.juicefsConfigFingerprint ?? null;
     upd.juicefsGitV = body.juicefsGitV ?? 0;
     upd.juicefsSnapshotV = body.juicefsSnapshotV ?? 0;
+    upd.juicefsTransportClosureV = body.juicefsTransportClosureV ?? 0;
+    upd.juicefsTransportClosureBootId = body.juicefsTransportClosure?.bootId ?? null;
+    upd.juicefsTransportClosureAgentId = body.juicefsTransportClosure?.agentId ?? null;
+    upd.juicefsTransportClosureRootHostId = body.juicefsTransportClosure?.currentRootHostId ?? null;
+    upd.juicefsTransportClosurePreviousRootGeneration = body.juicefsTransportClosure?.sourcePreviousRootGeneration ?? body.juicefsTransportClosure?.previousRootGeneration ?? null;
+    upd.juicefsTransportClosureRootGeneration = body.juicefsTransportClosure?.sourceRootGeneration ?? body.juicefsTransportClosure?.rootGeneration ?? null;
+    upd.juicefsTransportClosureId = body.juicefsTransportClosure?.closureId ?? null;
+    upd.juicefsTransportClosureFleetDigest = body.juicefsTransportClosure?.fleetDigest ?? null;
+    upd.juicefsTransportClosureState = body.juicefsTransportClosure?.state ?? null;
+    upd.juicefsTransportClosureLocalMountGeneration = body.juicefsTransportClosure?.localMountGeneration ?? null;
+    upd.juicefsTransportClosureFilesystemUuid = body.juicefsTransportClosure?.filesystemUuid ?? null;
+    upd.juicefsTransportClosureActiveFence = body.juicefsTransportClosure?.activeFence ?? null;
     upd.juicefsBootstrapV = body.juicefsBootstrapV ?? 0;
     upd.juicefsBootstrapConfigFingerprint = body.juicefsBootstrapConfigFingerprint ?? null;
     upd.juicefsStorageIdentityHash = body.juicefsStorageIdentityHash ?? null;
@@ -1831,28 +2170,51 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         upd.metadata = expr;
       }
     }
+    // Recovery admission needs a fresh authenticated observation, including an
+    // explicit no-incident report. Omission is unknown, not healthy. Commit it
+    // with this heartbeat's capability before intake takes the epoch lock.
+    const recoveryIntake: JuicefsFilesystemRecoveryHeartbeatIntake = {
+      rootIncidentReported: body.juicefsRootRecoveryIncident !== undefined,
+      incident: body.juicefsRootRecoveryIncident ?? null,
+      quotaSignals: (body.juicefsQuotaRecovery ?? []) as JuicefsQuotaRecoverySignal[],
+      rootSignals: (body.juicefsRootRecovery ?? []) as JuicefsRootRecoverySignal[],
+      gitSignals: (body.juicefsGitQuotaRecovery ?? []) as JuicefsGitQuotaRecoverySignal[],
+      gitManifestComplete: body.juicefsGitRecoveryManifestComplete === true,
+    };
+    const rootObservation = {
+      observedAt: new Date().toISOString(),
+      reported: body.juicefsRootRecoveryIncident !== undefined,
+      incident: body.juicefsRootRecoveryIncident ?? null,
+    };
+    upd.metadata = sql`${upd.metadata ?? sql`COALESCE(${hosts.metadata}, '{}'::jsonb)`}
+      || ${JSON.stringify({ juicefsRootRecoveryObservation: rootObservation, juicefsQuotaHandoffV: body.juicefsQuotaHandoffV ?? 0,
+        juicefsRecoveryIntake: { token: juicefsFilesystemRecoveryHeartbeatIntakeToken(recoveryIntake), completedToken: null } })}::jsonb`;
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
     // Persist only the strict per-volume incident tuple. This runs after the
     // heartbeat itself commits its v0 capability, so the CP can never schedule
     // a newly-fenced host between signal receipt and writer admission lock.
-    if (body.juicefsRootRecoveryIncident) {
-      await recordJuicefsFilesystemRecoveryIncident(id, body.juicefsRootRecoveryIncident as JuicefsFilesystemRecoveryIncident)
-        .catch((error: unknown) => console.warn(`[juicefs] root recovery incident rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
+    let recoveryIntakePersisted = true;
+    try {
+      if (body.juicefsRootRecoveryIncident) await recordJuicefsFilesystemRecoveryIncident(id, recoveryIntake.incident as JuicefsFilesystemRecoveryIncident);
+      if (recoveryIntake.quotaSignals.length) await recordJuicefsQuotaRecoverySignals(id, recoveryIntake.quotaSignals);
+      if (recoveryIntake.rootSignals.length) await recordJuicefsRootRecoverySignals(id, recoveryIntake.rootSignals);
+      if (recoveryIntake.gitSignals.length) await recordJuicefsGitQuotaRecoverySignals(id, recoveryIntake.gitSignals, recoveryIntake.gitManifestComplete);
+    } catch (error) {
+      recoveryIntakePersisted = false;
+      console.warn(`[juicefs] recovery heartbeat intake rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
-    if (body.juicefsQuotaRecovery?.length) {
-      await recordJuicefsQuotaRecoverySignals(id, body.juicefsQuotaRecovery as JuicefsQuotaRecoverySignal[])
-        .catch((error: unknown) => console.warn(`[juicefs] recovery signal rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
-    }
-    if (body.juicefsRootRecovery?.length) {
-      await recordJuicefsRootRecoverySignals(id, body.juicefsRootRecovery as JuicefsRootRecoverySignal[])
-        .catch((error: unknown) => console.warn(`[juicefs] root transport recovery signal rejected for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
-    }
-    if (body.juicefsGitQuotaRecovery?.length) {
-      try {
-        await recordJuicefsGitQuotaRecoverySignals(id, body.juicefsGitQuotaRecovery as JuicefsGitQuotaRecoverySignal[], body.juicefsGitRecoveryManifestComplete === true);
-      } catch {
-        console.error('[hosts] JuiceFS Git recovery signal persistence failed');
-      }
+    // A successful helper call is not enough: an unaccepted child is a silent
+    // no-op by design. Read back every declared identity and CAS only this
+    // heartbeat's token complete before a round can use it.
+    const recoveryIntakeCertified = recoveryIntakePersisted
+      && await certifyJuicefsFilesystemRecoveryHeartbeatIntake(id, recoveryIntake)
+        .catch((error: unknown) => { console.error(`[hosts] JuiceFS recovery intake certification failed: ${error instanceof Error ? error.message : 'unknown error'}`); return false; });
+    // Root envelope and all bounded child inventories from this heartbeat are
+    // now certified. Seal only this complete intake view; a root-only seal
+    // could otherwise race its own quota/RO/Git declarations.
+    if (recoveryIntakeCertified && (body.juicefsRootRecoveryIncident || body.juicefsQuotaRecovery?.length || body.juicefsRootRecovery?.length || body.juicefsGitQuotaRecovery?.length)) {
+      await sealJuicefsFilesystemRecoveryRound()
+        .catch(() => console.error('[hosts] JuiceFS recovery round seal failed'));
     }
     // Unlike ordinary diagnostic metadata, gateway telemetry must be able to
     // go DOWN on rollback. An older/rolled-back agent omits the optional
@@ -2411,6 +2773,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // materializes it), so "present on host but absent from DB" is a safe
     // orphan signal. Fail-closed: only reap when the keep-set is non-empty, so
     // a failed/empty query can never instruct a host to wipe live templates.
+    //
+    // The keep-set is keyed TWO ways, and both are load-bearing. `org__name` is
+    // how a fresh build names its directory — but a template's on-disk dir is
+    // whatever `rootfs_path` says, and the two drift the moment a template is
+    // renamed (Kortix CI: 25 ready `kortix-ci-v14-*` rows whose rootfs_path
+    // still points at `…__kortix-ci-v12-*-base/`). Keyed on name alone, this
+    // told every host to delete those live dirs on every heartbeat: the next
+    // spawn re-fetched 7 GB from S3 (~75 s, the tenant's "slow boots"), and on
+    // a freshly added host the reap landed mid-materialize and the create died
+    // `cas.materialize rename: … no such file or directory` (prod node-5/6,
+    // 2026-09-15 23:20Z, four creates). A dir named by ANY live row's
+    // rootfs_path is not an orphan.
     let reapTemplates: string[] = [];
     try {
       const present = (body.templatePresence?.templates ?? [])
@@ -2420,7 +2794,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const known = await db.execute(sql`
           SELECT DISTINCT CASE WHEN org_id IS NULL THEN name
                                ELSE lower(org_id) || '__' || name END AS dir
-            FROM templates`);
+            FROM templates
+          UNION
+          SELECT DISTINCT ${templateDirFromRootfsPath} AS dir
+            FROM templates
+           WHERE ${templateDirFromRootfsPath} <> ''`);
         const keep = new Set((known as any[]).map((r: any) => r.dir));
         if (keep.size > 0) reapTemplates = present.filter(n => !keep.has(n));
       }
@@ -2452,14 +2830,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .map(t => t.name)
         .filter(n => n && n !== '_kernel' && /^[a-zA-Z0-9._-]+$/.test(n));
       if (present.length) {
+        // Same two keys as the reap keep-set above: the dir a host actually
+        // holds is the rootfs_path one, so a renamed template's manifest must be
+        // reachable under that name too or its rootfs can never be evicted.
         const rows = await db.execute(sql`
           SELECT manifest_s3_key AS key,
                  CASE WHEN org_id IS NULL THEN name
-                      ELSE lower(org_id) || '__' || name END AS dir
+                      ELSE lower(org_id) || '__' || name END AS dir,
+                 ${templateDirFromRootfsPath} AS path_dir
             FROM templates
            WHERE state = 'ready' AND manifest_s3_key IS NOT NULL`);
         const byDir = new Map<string, string>();
-        for (const r of rows as any[]) if (r.dir && r.key) byDir.set(r.dir, r.key);
+        for (const r of rows as any[]) {
+          if (!r.key) continue;
+          if (r.dir) byDir.set(r.dir, r.key);
+          if (r.path_dir) byDir.set(r.path_dir, r.key);
+        }
         for (const n of present) {
           const k = byDir.get(n);
           if (k) templateManifests.push({ name: n, manifestS3Key: k });
@@ -2716,10 +3102,55 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // POST /internal/hosts/:id/evictable-stop-snaps {olderThanMin, limit}
+  //
+  // Which of this host's stopped sandboxes may drop their LOCAL memory image.
+  // The host cannot know that on its own: only this side knows whether the
+  // push for the CURRENT stop landed (snap_refs_uploaded_at >= stopped_at -
+  // the same freshness guard migration.ts applies before trusting refs) and
+  // whether the refs are complete. Prod 2026-09-15: ~9 TB of memory images of
+  // stopped sandboxes, every one already in S3, sat on three 6.8 TB disks and
+  // held them at the 85 % reclaim line; see stopsnap_evict.go on the host.
+  //
+  // Oldest stop first, so a resume soon after a stop stays local as long as
+  // possible. Completeness is the rebalancer's necessary-conditions set; the
+  // resume path fetches by these same keys.
+  .post('/:id/evictable-stop-snaps', async (c) => {
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = z.object({
+      olderThanMin: z.number().int().min(5).max(60 * 24 * 30).default(180),
+      limit: z.number().int().min(1).max(5000).default(500),
+    }).parse(await c.req.json().catch(() => ({})));
+    const rows = await db.execute(sql`
+      SELECT id FROM ${sandboxes}
+       WHERE host_id = ${hostId} AND deleted_at IS NULL AND state = 'stopped'
+         AND stopped_at IS NOT NULL
+         AND stopped_at < now() - make_interval(mins => ${body.olderThanMin})
+         AND snap_refs_uploaded_at IS NOT NULL AND snap_refs_uploaded_at >= stopped_at
+         AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+         AND snap_refs_sidecar_key IS NOT NULL AND snap_refs_descriptor_key IS NOT NULL
+         AND snap_refs_descriptor_etag IS NOT NULL AND snap_refs_bucket IS NOT NULL
+         AND COALESCE(snap_refs_generation, '') <> ''
+         AND COALESCE(snap_refs_mem_size, 0) > 0
+       ORDER BY stopped_at ASC
+       LIMIT ${body.limit}`) as any[];
+    return c.json({ ids: rows.map((r) => r.id as string), olderThanMin: body.olderThanMin });
+  })
+
   .post('/:id/commands/complete', async (c) => {
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
-    const body = CompleteBody.parse(await c.req.json());
+    const read = await readBoundedJsonBody(c);
+    if (!read.ok) {
+      if (read.tooLarge) {
+        return c.json({ error: 'completion request body too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+      }
+      return c.json({ error: 'invalid completion request body' }, 400);
+    }
+    const parsedBody = CompleteBody.safeParse(read.value);
+    if (!parsedBody.success) return c.json({ error: 'invalid completion request body' }, 400);
+    const body = parsedBody.data;
     // Capture the original command so the audit row knows what op finished
     // and which sandbox it was for. Without this we'd lose the lineage once
     // the row is mutated below.
@@ -2734,12 +3165,57 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [origCmd] = await db.select().from(hostCommands)
       .where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId))).limit(1);
 
+    // JuiceFS absence completions have their own atomic evidence transaction.
+    // Keep this before the generic finished-at idempotency shortcut: the
+    // collector must return the immutable first disposition for replays and
+    // must never let a private host result enter host_commands.result.
+    if (origCmd?.op === JUICEFS_RECOVERY_ABSENCE_COMMAND_OP) {
+      const completion = await collectJuicefsRecoveryAbsenceCompletion({
+        authenticatedHostId: hostId,
+        commandId: body.commandId,
+        status: body.status,
+        result: read.byteLength > JUICEFS_RECOVERY_ABSENCE_MAX_ENVELOPE_BYTES ? undefined : body.result,
+        rawResponseHash: read.rawBodyHash,
+      });
+      return c.json(completion);
+    }
+
     // Idempotency: the host-agent retries lost completion posts, so a
     // duplicate can arrive after the command was already finalized. Applying
     // it twice would double-release capacity (releaseCapacity below) and
     // re-fire webhooks. First write wins; duplicates are acknowledged as-is.
-    if (origCmd?.finishedAt) {
+    // A LATE STOP IS NOT A DUPLICATE. The host is telling us the VM it owns is
+    // paused with a snapshot on disk. The command's own deadline is evidence
+    // about the QUEUE, not about the VM.
+    //
+    // Prod 2026-09-15 18:20-18:50 UTC, node-4: a second stop sat on the host
+    // behind the first stop's S3 push (see host-agent pause.go, snapUploadCancels).
+    // The reconciler timed the command out ("in_progress past visibility_timeout,
+    // host-agent crash?"), marked it failed, and re-enqueued a stop every five
+    // minutes - each of which queued on the host behind the same push. When the
+    // push finally failed at 18:43:25 the FIRST queued goroutine paused the VM
+    // (18:43:28) and posted state=stopped under its command id, cmd_01M2K4S7...,
+    // which this handler had marked failed at 18:25. `duplicate: true`, HTTP 200,
+    // nothing applied. The row stayed 'stopping' with the VM paused and the
+    // user's /start answering 409 until an operator UPDATEd it by hand.
+    //
+    // So a finalized sandbox.stop whose completion carries state=stopped is let
+    // through to the transaction below. The finalize UPDATE there matches no
+    // row (finished_at is set), which is fine - lateStop keeps that from being
+    // read as a duplicate race - and the state update then runs through the
+    // SAME ownership gate every completion uses: placement-owned by this host,
+    // and causally owned only while the row is still 'stopping'/'migrating'. A
+    // row the user already started again is 'running' and is left alone.
+    const lateStop = !!origCmd?.finishedAt
+      && origCmd.op === 'sandbox.stop'
+      && body.sandboxStateUpdate?.state === 'stopped'
+      && body.sandboxStateUpdate.sandboxId === origCmd.sandboxId;
+    if (origCmd?.finishedAt && !lateStop) {
       return c.json({ ok: true, duplicate: true });
+    }
+    if (lateStop) {
+      console.warn(`[commands] late completion for finalized ${origCmd!.op} ${origCmd!.id} (${origCmd!.status} at ` +
+        `${origCmd!.finishedAt?.toISOString()}) carries state=stopped for ${origCmd!.sandboxId} - applying if the row is still stopping`);
     }
 
     if (body.status === 'retryable') {
@@ -2964,7 +3440,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(hostCommands.hostId, hostId),
         sql`${hostCommands.finishedAt} IS NULL`,
       )).returning({ id: hostCommands.id });
-      if (!finalized.length) { duplicateRace = true; return; }
+      if (!finalized.length && !lateStop) { duplicateRace = true; return; }
 
       // Local Volume capacity is released HERE, not when the delete was
       // requested. Until the host confirms the sparse file is gone, the disk
@@ -3485,6 +3961,35 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // not double-release capacity merely because its guarded UPDATE matched
         // zero rows.
         if (!appliedState.length) return;
+        // PER-ATTACHMENT TRUTH FOR A DRIVER THE CONTROL PLANE DOES NOT RE-DRIVE.
+        //
+        // `failed` here is written with detached_at LEFT NULL, which is a new
+        // meaning for that state: failed in place, still holding its mount
+        // path. Every previous writer of `failed` also stamped detached_at,
+        // which drops the row out of the sandbox manifest — so an attachment
+        // could only ever be `failed` and invisible, and the tenant met a dead
+        // mount with the API still reporting `attached`.
+        //
+        // Fenced three ways: to this host's own sandbox (the enclosing causal
+        // guard), to the exact attach epoch the host published, and to rows
+        // that are currently attached-or-failed. A `pending` or `detaching` row
+        // belongs to the dispatcher and the reconciler and is never touched
+        // from here, so a late start completion cannot resurrect or stomp a
+        // newer attach session.
+        for (const report of body.sandboxStateUpdate?.volumeAttachments ?? []) {
+          await tx.update(volumeAttachments).set({
+            state: report.state,
+            error: report.state === 'failed' ? (report.error ?? 'the volume transport could not be republished into this guest') : null,
+            updatedAt: new Date(),
+          }).where(and(
+            eq(volumeAttachments.id, report.attachmentId),
+            eq(volumeAttachments.sandboxId, u.sandboxId),
+            eq(volumeAttachments.hostId, hostId),
+            eq(volumeAttachments.attachEpoch, report.attachEpoch),
+            isNull(volumeAttachments.detachedAt),
+            inArray(volumeAttachments.state, ['attached', 'failed']),
+          ));
+        }
         const rearmSharedGraph = sandboxStateUpdatePlacementOwned
           && !!origCmd
           && rebuildVolumeGraphOps.has(origCmd.op)
@@ -4138,9 +4643,31 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
     const body = (await c.req.json().catch(() => null)) as null | {
-      ramMb?: number; budgetS?: number; waitedS?: number; cause?: string;
+      ramMb?: number; budgetS?: number; waitedS?: number; cause?: string; detail?: string;
     };
-    const cause = body?.cause === 'unpatched-ch' ? 'unpatched-ch' : 'prefault-timeout';
+    // JuiceFS rides this endpoint rather than a new one. A host→CP route that
+    // is not in hostConfinement.ts ALLOWED 403s silently, and this route is
+    // already there; its contract — "this stop/start did something to the
+    // guest's memory or transport that the tenant will notice and nothing else
+    // records" — is exactly what the two new causes are. The cause picks the
+    // event kind, so they never land as prefault_ram_discarded.
+    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned'; severity: 'warn' | 'error'; message: string }> = {
+      'juicefs-device-unplug-unproven': {
+        kind: 'juicefs_memory_image_discarded', severity: 'warn',
+        message: 'guest RAM discarded on stop — the sandbox\'s JuiceFS virtio-fs device could not be proven removed from the guest before the snapshot, and a memory image that still carries one restores a mount that never answers. The disk is intact and the next start cold-boots; process state is lost',
+      },
+      'juicefs-guest-no-verdict': {
+        kind: 'juicefs_memory_image_discarded', severity: 'warn',
+        message: 'guest RAM discarded on stop — the guest gave no verdict on its JuiceFS mount, so its virtio-fs transport is already wedged and the memory image would restore the same dead mount. The disk is intact and the next start cold-boots; process state is lost',
+      },
+      'juicefs-transport-poisoned': {
+        kind: 'juicefs_transport_poisoned', severity: 'error',
+        message: 'the restored guest held a dead virtio-fs binding for its JuiceFS volume and could not be made to re-probe it. The memory image has been DISCARDED so the next start cold-boots with the disk intact; the attachment is failed in place until then',
+      },
+    };
+    const juicefs = body?.cause ? JUICEFS_CAUSES[body.cause] : undefined;
+    const cause = juicefs ? body!.cause! : (body?.cause === 'unpatched-ch' ? 'unpatched-ch' : 'prefault-timeout');
+    const detail = typeof body?.detail === 'string' ? body.detail.slice(0, 500) : '';
     const ramMb   = Number.isFinite(Number(body?.ramMb))   ? Number(body?.ramMb)   : 0;
     const budgetS = Number.isFinite(Number(body?.budgetS)) ? Number(body?.budgetS) : 0;
     const waitedS = Number.isFinite(Number(body?.waitedS)) ? Number(body?.waitedS) : 0;
@@ -4154,6 +4681,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     if (!(rows as any[]).length) return c.json({ ok: true, recorded: false });
     const { recordHostEvent } = await import('../hostEvents');
+    if (juicefs) {
+      recordHostEvent({
+        hostId, sandboxId: sbxId, kind: juicefs.kind, severity: juicefs.severity,
+        message: detail ? `${juicefs.message} (${detail})` : juicefs.message,
+        context: { cause, detail },
+      });
+      return c.json({ ok: true, recorded: true });
+    }
     recordHostEvent({
       hostId, sandboxId: sbxId, kind: 'prefault_ram_discarded', severity: 'warn',
       message: cause === 'unpatched-ch'
@@ -4473,6 +5008,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Signature verification is CPU work an authenticated-but-compromised host
     // could spin. Bounded before we parse anything.
     if (!rateAllow(`sealing-advert:${hostId}`, envFloat('PT_SEALING_ADVERT_RATE_PER_S', 0.2), envInt('PT_SEALING_ADVERT_BURST', 5))) {
+      // Braked. An in-memory bucket refusal answered in a Map lookup lets a
+      // runaway agent set its own retry rate against the control plane, which is
+      // the amplifier sheddingBrake.ts exists to remove. A delay on a refusal a
+      // host agent is ALREADY going to retry costs the fleet nothing: the work
+      // this guards has not started.
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
 
@@ -4655,6 +5197,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reordered by this: everything below still runs before a single byte is
     // sealed.
     if (!rateAllow(`secrets-lease:${hostId}`, envFloat('PT_SECRET_LEASE_RATE_PER_S', 2), envInt('PT_SECRET_LEASE_BURST', 10))) {
+      // Braked. An in-memory bucket refusal answered in a Map lookup lets a
+      // runaway agent set its own retry rate against the control plane, which is
+      // the amplifier sheddingBrake.ts exists to remove. A delay on a refusal a
+      // host agent is ALREADY going to retry costs the fleet nothing: the work
+      // this guards has not started.
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
 
@@ -5049,6 +5598,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // through here in one burst at boot, and a 429 here delays hydration, which
     // is the state where sandboxes fail closed.
     if (!rateAllow(`egress-policies:${hostId}`, envFloat('PT_EGRESS_POLICY_RATE_PER_S', 4), envInt('PT_EGRESS_POLICY_BURST', 32))) {
+      // Braked. An in-memory bucket refusal answered in a Map lookup lets a
+      // runaway agent set its own retry rate against the control plane, which is
+      // the amplifier sheddingBrake.ts exists to remove. A delay on a refusal a
+      // host agent is ALREADY going to retry costs the fleet nothing: the work
+      // this guards has not started.
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
       return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
     }
 

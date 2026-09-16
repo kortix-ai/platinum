@@ -173,7 +173,15 @@ test('preAuthGate: enforce mode allows the burst then 429s with Retry-After and 
   }
   expect(allowed).toBe(5);
   expect(denied?.status).toBe(429);
-  expect(denied?.headers.get('retry-after')).toBe('1');
+  // Spread over [1, 3], not a constant 1: a constant is the value every
+  // well-behaved client honours in the same millisecond, which turns a
+  // co-operative population into one wavefront a second later. The DELAY on this
+  // response is applied by the caller in server.ts, which is the only path a
+  // denied request leaves by — see sheddingBrake.ts.
+  const ra = Number(denied?.headers.get('retry-after'));
+  expect(Number.isInteger(ra)).toBe(true);
+  expect(ra).toBeGreaterThanOrEqual(1);
+  expect(ra).toBeLessThanOrEqual(3);
   expect(await denied!.json()).toEqual({ error: 'rate limited', code: 'rate_limited' });
 });
 

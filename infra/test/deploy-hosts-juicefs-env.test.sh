@@ -51,14 +51,25 @@ last_install_line=$(grep -n 'install-juicefs.sh' "$DEPLOY" | tail -1 | cut -d: -
 if grep -Fq 'install -m 0755 /opt/platinum/infra/scripts/juicefs' "$DEPLOY"; then
   echo 'a synced JuiceFS helper is being installed onto itself' >&2; exit 1
 fi
-grep -Fq 'chmod 0755 /opt/platinum/infra/scripts/juicefs-bootstrap.sh' "$DEPLOY"
+# ...by the one helper that owns the list, shared with the fresh-host installer
+# so the two provisioning paths cannot drift. It chmods AND chowns: the closure
+# inventory refuses a root-executed helper it does not own, and rsync leaves
+# every synced file owned by the deploy user. juicefs-root-owned-scripts.test.sh
+# holds the helper's own contract.
+grep -Fq 'own-root-juicefs-scripts.sh' "$DEPLOY"
+grep -Fq 'chmod 0755' "$ROOT/infra/scripts/own-root-juicefs-scripts.sh"
+grep -Fq 'juicefs-bootstrap.sh' "$ROOT/infra/scripts/own-root-juicefs-scripts.sh"
 if grep -Fq 'systemctl disable --now platinum-juicefs' "$DEPLOY" || grep -Fq 'systemctl disable --now platinum-juicefs' "$INSTALL"; then
   echo 'non-Development host path must not mutate JuiceFS units' >&2
   exit 1
 fi
 grep -Fq 'if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then' "$INSTALL"
 grep -Fq 'juicefs-safe-log.sh' "$INSTALL"
-grep -Fq 'juicefs-safe-log.sh' "$DEPLOY"
+# The rolling deploy reaches the safe-log helper through the ownership list
+# rather than naming it inline, so assert it is IN that list. This is the one
+# the transport-closure inventory refuses when it is not root-owned, which is
+# how a Development host ended up unable to prove a closure.
+grep -Fq 'juicefs-safe-log.sh' "$ROOT/infra/scripts/own-root-juicefs-scripts.sh"
 grep -Fq 'configure-fusermount-apparmor.sh' "$INSTALL"
 grep -Fq 'configure-fusermount-apparmor.sh' "$DEPLOY"
 grep -Fq 'PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=development' "$DEPLOY"
@@ -102,9 +113,11 @@ mkdir -p "$fixture/repo/infra/scripts" "$fixture/repo/dist" "$fixture/bin"
 cp "$DEPLOY" "$fixture/repo/infra/deploy-hosts.sh"
 cp "$ROOT/infra/scripts/apply-host-juicefs-env.sh" "$fixture/repo/infra/scripts/apply-host-juicefs-env.sh"
 cp "$ROOT/infra/scripts/apply-host-volume-env.sh" "$fixture/repo/infra/scripts/apply-host-volume-env.sh"
-touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
+touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent" "$fixture/repo/dist/juicefs"
 chmod +x "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent" \
+  "$fixture/repo/dist/juicefs" \
   "$fixture/repo/infra/scripts/apply-host-juicefs-env.sh" "$fixture/repo/infra/scripts/apply-host-volume-env.sh"
+sha256sum "$fixture/repo/dist/juicefs" >"$fixture/repo/dist/juicefs.sha256"
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "ELF 64-bit LSB executable, x86-64"' >"$fixture/bin/file"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 0' >"$fixture/bin/rsync"
 cat >"$fixture/bin/ssh" <<'EOF'

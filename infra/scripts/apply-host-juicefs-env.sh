@@ -12,7 +12,13 @@ dest="${2:-/etc/platinum/juicefs.env}"
 [ -f "$input" ] && [ ! -L "$input" ] || { echo 'JuiceFS carrier must be a regular file' >&2; exit 2; }
 
 required=(PT_JUICEFS_VOLUMES_ENABLED PT_JUICEFS_ENVIRONMENT PT_JUICEFS_BOOTSTRAP_OWNER PT_JUICEFS_META_URL PT_JUICEFS_META_PASSWORD PT_JUICEFS_META_TLS_CA_BASE64 PT_JUICEFS_META_TLS_CA_SHA256 PT_JUICEFS_S3_ENDPOINT PT_JUICEFS_S3_REGION PT_JUICEFS_S3_BUCKET PT_JUICEFS_S3_PREFIX PT_JUICEFS_S3_PROJECT_ID PT_JUICEFS_S3_ACCESS_KEY PT_JUICEFS_S3_SECRET_KEY PT_JUICEFS_MOUNT_ROOT PT_JUICEFS_CACHE_DIR PT_JUICEFS_CACHE_SIZE_MIB PT_JUICEFS_FREE_SPACE_RATIO PT_JUICEFS_LOG_DIR PT_JUICEFS_FILESYSTEM_NAME)
-allowed=("${required[@]}" PT_JUICEFS_FILESYSTEM_UUID PT_JUICEFS_GIT_WORKSPACES_ENABLED)
+# PT_JUICEFS_TRASH_DAYS and its apply gate are OPTIONAL, not required: a
+# carrier that omits them gets the declared default (1 day) from
+# juicefs-bootstrap.sh and the host agent, which agree on it. They are allowed
+# here so that choosing a different retention, or asking for one to be applied
+# to an already-formatted filesystem, is a configuration change rather than a
+# code change. See hosts/host-agent/cmd/host-agent/juicefs_trash.go.
+allowed=("${required[@]}" PT_JUICEFS_FILESYSTEM_UUID PT_JUICEFS_GIT_WORKSPACES_ENABLED PT_JUICEFS_TRASH_DAYS PT_JUICEFS_TRASH_DAYS_APPLY)
 
 # `/etc/platinum/juicefs.env` is parsed by systemd EnvironmentFile, not a
 # shell. Keep every value written there in an unquoted provider-safe grammar so
@@ -48,6 +54,11 @@ validate_systemd_value() {
     PT_JUICEFS_CACHE_SIZE_MIB) [[ "$val" =~ ^(1024|[1-3][0-9]{3}|4096)$ ]] ;;
     PT_JUICEFS_FREE_SPACE_RATIO) [[ "$val" =~ ^0\.(0[5-9]|[1-4][0-9]?|5|50)$ ]] ;;
     PT_JUICEFS_FILESYSTEM_UUID) [[ "$val" =~ ^[0-9A-Fa-f-]{36}$ ]] ;;
+    # 0-30. The ceiling is not cosmetic: retained bytes are outside every
+    # volume quota and a tenant controls the fill rate, so the reservoir is
+    # (write bandwidth x retention) and nothing else bounds it.
+    PT_JUICEFS_TRASH_DAYS) [[ "$val" =~ ^(0|[1-9]|[12][0-9]|30)$ ]] ;;
+    PT_JUICEFS_TRASH_DAYS_APPLY) [[ "$val" =~ ^[01]$ ]] ;;
     *) return 1 ;;
   esac
 }
