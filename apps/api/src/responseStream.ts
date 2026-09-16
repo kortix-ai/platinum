@@ -151,12 +151,13 @@ export function releaseOnSettle(source: ReadableStream<Uint8Array>, release: () 
 // downloads ended at 100-170 s. Bun 1.4.2 repro: idleTimeout 10 s and
 // `curl --limit-rate 8k`: 13 pulls (0.85 MiB) in 2 s, none after, closed at 17 s.
 //
-// A streamed download is therefore taken out of that timer while its body is
-// open. The body's own consumer-idle limit (STREAM_CONSUMER_IDLE_MS in
-// invmAgent.ts, 300 s between pulls) still ends a client that stops reading;
-// a slow one pulls every ~100 s at 8 KiB/s. Once the body settles, what is
-// still buffered must drain within DRAIN_IDLE_TIMEOUT_S, so a client that
-// stops reading cannot hold the socket forever.
+// A streamed download therefore runs under a longer per-request timeout,
+// DRAIN_IDLE_TIMEOUT_S, while its body is open, never under none: a slow reader
+// still forces a write every ~100 s at 8 KiB/s, so 255 s serves readers down to
+// ~4 KiB/s. A client that stops reading stops Bun pulling, so nothing on the
+// body side (the consumer-idle limit in invmAgent.ts included) is ever
+// observed; the timer is what cuts it, which cancels the body and settles it.
+// Settling re-arms the same timeout, so what is still buffered drains under it.
 
 /** Bun caps a per-request timeout at 255 s. */
 export const DRAIN_IDLE_TIMEOUT_S = 255;
@@ -175,16 +176,17 @@ export function bindServerRequest(forwarded: Request, original: Request): void {
 }
 
 /**
- * Exempt `request`'s response from the server idle timeout until the returned
- * function runs; it then re-arms `restoreSeconds`. Idempotent. A no-op when
- * `server` is not a Bun server (tests, other runtimes).
+ * Put `request`'s response under an idle timeout of `restoreSeconds` instead of
+ * the server's; the returned function re-arms it once the body settles.
+ * Idempotent. Never 0: a client that stops reading must still be cut. A no-op
+ * when `server` is not a Bun server (tests, other runtimes).
  */
 export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = DRAIN_IDLE_TIMEOUT_S): () => void {
   const timeout = (server as Partial<TimeoutServer> | null | undefined)?.timeout;
   if (typeof timeout !== 'function') return () => {};
   const target = originals.get(request) ?? request;
   const set = (seconds: number) => { try { timeout.call(server, target, seconds); } catch {} };
-  set(0);
+  set(restoreSeconds);
   let restored = false;
   return () => {
     if (restored) return;
