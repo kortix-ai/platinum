@@ -1,0 +1,58 @@
+import { afterAll, afterEach, expect, test } from 'bun:test';
+import { createServer, type Server, type Socket } from 'node:net';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+const root = await mkdtemp(join(tmpdir(), 'pt-vsock-session-'));
+process.env.PT_VM_DATA_ROOT = root;
+const { _openSessionForTests } = await import('./invmAgent');
+const servers: Server[] = [];
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+});
+afterAll(async () => { await rm(root, { recursive: true, force: true }); });
+
+async function listen(sandboxId: string, handler: (socket: Socket) => void) {
+  const dir = join(root, sandboxId);
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, 'vsock.sock');
+  const server = createServer({}, handler);
+  servers.push(server);
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(path, resolve); });
+  return server;
+}
+
+test('a stalled CONNECT handshake times out and destroys the Unix socket', async () => {
+  let closed = false;
+  await listen('sbx_stalled_connect', (socket) => { socket.on('close', () => { closed = true; }); });
+  await expect(_openSessionForTests('sbx_stalled_connect', 30)).rejects.toThrow('vsock CONNECT timeout');
+  await Bun.sleep(10);
+  expect(closed).toBe(true);
+});
+
+test('an oversized CONNECT line is rejected without retaining unbounded bytes', async () => {
+  let closed = false;
+  await listen('sbx_long_connect', (socket) => {
+    socket.write(Buffer.alloc(4_097, 0x61));
+    socket.on('close', () => { closed = true; });
+  });
+  await expect(_openSessionForTests('sbx_long_connect', 100)).rejects.toThrow('CONNECT reply exceeds');
+  await Bun.sleep(10);
+  expect(closed).toBe(true);
+});
+
+test('a stalled guest acknowledgement and a post-connect abort both close the session', async () => {
+  let closed = false;
+  await listen('sbx_stalled_ack', (socket) => {
+    socket.once('data', () => socket.write('OK 18047\n'));
+    socket.on('close', () => { closed = true; });
+  });
+  const abort = new AbortController();
+  const session = await _openSessionForTests('sbx_stalled_ack', 1_000, abort.signal);
+  const read = session.readJSON();
+  abort.abort();
+  await expect(read).rejects.toMatchObject({ name: 'AbortError' });
+  await Bun.sleep(10);
+  expect(closed).toBe(true);
+});

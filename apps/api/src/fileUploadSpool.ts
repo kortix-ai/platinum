@@ -1,4 +1,4 @@
-import { mkdir, open, rm, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, readdir, rm, stat, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
@@ -38,7 +38,37 @@ export class FileUploadLengthMismatch extends Error {
 type Waiter = { bytes: number; resolve: (release: () => void) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; signal?: AbortSignal; onAbort?: () => void };
 let usedBytes = 0;
 let active = 0;
+let accountedDir: string | undefined;
+let accounting: Promise<void> | undefined;
 const waiters: Waiter[] = [];
+
+/**
+ * A process crash can leave a completed or partial upload behind. We never
+ * unlink another process's spool (blue/green overlap makes ownership unknown);
+ * instead the first admission for a directory accounts existing .upload files
+ * against this process's quota. This is deliberately fail-closed: an orphan
+ * may consume capacity until an operator removes it, but restarts cannot turn
+ * disk usage back into an unbounded unaccounted resource.
+ */
+async function accountExistingSpoolFiles(): Promise<void> {
+  if (accountedDir === fileUploadSpoolDir) return;
+  if (accounting) return accounting;
+  const dir = fileUploadSpoolDir;
+  accounting = (async () => {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    let retained = 0;
+    for (const name of await readdir(dir)) {
+      if (!name.endsWith('.upload')) continue;
+      try {
+        const info = await stat(join(dir, name));
+        if (info.isFile()) retained += info.size;
+      } catch { /* raced with a disposer; its in-memory reservation wins */ }
+    }
+    usedBytes += retained;
+    accountedDir = dir;
+  })();
+  try { await accounting; } finally { accounting = undefined; }
+}
 
 function canGrant(bytes: number) {
   return active < FILE_UPLOAD_SPOOL_MAX_ACTIVE && usedBytes + bytes <= FILE_UPLOAD_SPOOL_BYTES;
@@ -65,7 +95,8 @@ function drain() {
 }
 
 /** Reserve both a spool slot and its maximum on-disk footprint before reading. */
-export function acquireFileUploadSpool(bytes: number, waitMs = FILE_UPLOAD_SPOOL_WAIT_MS, signal?: AbortSignal): Promise<() => void> {
+export async function acquireFileUploadSpool(bytes: number, waitMs = FILE_UPLOAD_SPOOL_WAIT_MS, signal?: AbortSignal): Promise<() => void> {
+  await accountExistingSpoolFiles();
   if (signal?.aborted) return Promise.reject(abortError());
   const reserve = Number.isSafeInteger(bytes) && bytes >= 0 ? Math.min(bytes, MAX_REQUEST_BODY_BYTES) : MAX_REQUEST_BODY_BYTES;
   if (reserve > FILE_UPLOAD_SPOOL_BYTES) return Promise.reject(new FileUploadSpoolExhausted());
@@ -197,6 +228,6 @@ export async function spoolFileUpload(
 export function fileUploadSpoolStats() { return { usedBytes, active, waiters: waiters.length }; }
 export function _resetFileUploadSpoolForTests() {
   for (const waiter of waiters.splice(0)) { clearTimeout(waiter.timer); waiter.signal?.removeEventListener('abort', waiter.onAbort!); waiter.reject(new FileUploadSpoolExhausted()); }
-  usedBytes = 0; active = 0;
+  usedBytes = 0; active = 0; accountedDir = undefined; accounting = undefined;
 }
-export function _setFileUploadSpoolDirForTests(path: string) { fileUploadSpoolDir = path; }
+export function _setFileUploadSpoolDirForTests(path: string) { fileUploadSpoolDir = path; accountedDir = undefined; accounting = undefined; }

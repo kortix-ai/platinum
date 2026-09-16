@@ -6,7 +6,7 @@ beforeEach(() => _resetBodyBudgetForTests());
 test('bodies within the budget are admitted at once, and released bytes come back', async () => {
   const r1 = await acquireBodyBudget(100);
   const r2 = await acquireBodyBudget(BODY_BUDGET_BYTES - 100);
-  expect(bodyBudgetStats().inUseBytes).toBe(BODY_BUDGET_BYTES);
+  expect(bodyBudgetStats()).toMatchObject({ inUseBytes: BODY_BUDGET_BYTES, totalReservedBytes: BODY_BUDGET_BYTES, peakTotalReserved: BODY_BUDGET_BYTES });
   r1(); r1(); // idempotent
   expect(bodyBudgetStats().inUseBytes).toBe(BODY_BUDGET_BYTES - 100);
   r2();
@@ -36,10 +36,9 @@ test('past the wait it is refused with a Retry-After, not held forever — the 2
   hold();
 });
 
-test('a single body larger than the whole budget is clamped and runs alone rather than refused forever', async () => {
-  const r = await acquireBodyBudget(BODY_BUDGET_BYTES * 3);
-  expect(bodyBudgetStats().inUseBytes).toBe(BODY_BUDGET_BYTES);
-  r();
+test('an actual body larger than the shared ceiling is refused instead of silently clamped', async () => {
+  await expect(acquireBodyBudget(BODY_BUDGET_BYTES * 3)).rejects.toBeInstanceOf(BodyBudgetExhausted);
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
   expect(budgetBytesFor(Number.POSITIVE_INFINITY, 5)).toBe(5);
   expect(budgetBytesFor(undefined, 7)).toBe(7);
   expect(budgetBytesFor(42)).toBe(42);
@@ -140,7 +139,9 @@ test('zero-byte transfer slots are bounded and wake one waiter on completion', a
   const queued = acquireBodyTransfer(500);
   await Bun.sleep(20);
   expect(bodyBudgetStats()).toMatchObject({ activeTransfers: BODY_BUDGET_MAX_ACTIVE_TRANSFERS, transferWaiters: 1,
-    transferEnvelopeBytes: BODY_BUDGET_MAX_ACTIVE_TRANSFERS * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES });
+    transferEnvelopeBytes: BODY_BUDGET_MAX_ACTIVE_TRANSFERS * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES,
+    totalReservedBytes: BODY_BUDGET_MAX_ACTIVE_TRANSFERS * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES,
+    peakTotalReserved: BODY_BUDGET_MAX_ACTIVE_TRANSFERS * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES });
   held[0]();
   const next = await queued;
   next();

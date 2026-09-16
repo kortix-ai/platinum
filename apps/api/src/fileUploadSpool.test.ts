@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests,
@@ -64,4 +64,16 @@ test('a queued disconnected upload is removed immediately', async () => {
 test('a body larger than its declared reservation is rejected before it is written', async () => {
   await expect(spoolFileUpload(streamOf(new Uint8Array([1, 2])), 1)).rejects.toBeInstanceOf(FileUploadTooLarge);
   expect(readdirSync(root)).toEqual([]);
+});
+
+
+test('a restart accounts an existing spool file without deleting a possible live owner', async () => {
+  const orphan = join(root, 'other-process.upload');
+  writeFileSync(orphan, new Uint8Array(123));
+  const spool = await spoolFileUpload(streamOf(new Uint8Array([7])), 1);
+  try {
+    expect(fileUploadSpoolStats().usedBytes).toBe(124);
+    expect(readdirSync(root)).toContain('other-process.upload');
+  } finally { await spool.dispose(); }
+  expect(fileUploadSpoolStats().usedBytes).toBe(123);
 });

@@ -9,7 +9,6 @@ package main
 //
 //   POST /v1/vsock-rpc/<sbx>           single request, single framed reply
 //                                       (ping / exec / stat / list / mkdir / delete / write_file)
-//   POST /v1/vsock-rpc-upload/<sbx>    framed write_file request, raw bytes
 //                                       streamed to the guest without ReadAll
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
@@ -244,32 +243,6 @@ func startVsockRPCProxy(addr string) {
 		_, _ = w.Write(reply)
 	})
 
-	// Upload path — unlike /v1/vsock-rpc, never ReadAll the raw write_file
-	// payload. The CP has already completed its bounded disk spool before it
-	// calls this endpoint; this handler only relays the declared byte count in
-	// io.CopyN's fixed buffer. Existing hosts retain the small legacy endpoint.
-	mux.HandleFunc("/v1/vsock-rpc-upload/", func(w http.ResponseWriter, r *http.Request) {
-		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc-upload/")
-		if !ok {
-			return
-		}
-		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
-			return
-		}
-		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(120 * time.Second))
-		reply, err := relayWriteFileUpload(conn, r.Body)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("vsock write_file upload: %v", err), http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Pt-Sandbox", sandboxID)
-		_, _ = w.Write(reply)
-	})
-
 	// Stream path — for read_file. The agent's reply is one framed-JSON ack
 	// (ok/size/mode) followed by `size` raw bytes followed by socket close.
 	// We don't need to parse the frame here; we just pipe everything we read
@@ -475,23 +448,13 @@ func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) 
 	if request.Op != "write_file" {
 		return frame, nil, nil
 	}
-	if n > maxWriteFileHeaderBytes { return nil, nil, fmt.Errorf("write_file header too large") }
+	if n > maxWriteFileHeaderBytes {
+		return nil, nil, fmt.Errorf("write_file header too large")
+	}
 	if request.Path == "" || request.Size < 0 || request.Size > maxWriteFileBytes {
 		return nil, nil, fmt.Errorf("invalid write_file request")
 	}
 	return frame, &request, nil
-}
-
-// relayWriteFileUpload validates the tiny framed RPC header, then copies the
-// exact declared payload directly from HTTP to vsock. It deliberately has no
-// knowledge of the destination path beyond the guest protocol: the guest is
-// still the authority for path validation and the final write acknowledgement.
-func relayWriteFileUpload(conn net.Conn, body io.Reader) ([]byte, error) {
-	frame, request, err := readWriteFileFrame(body)
-	if err != nil || request == nil {
-		return nil, fmt.Errorf("invalid write_file header")
-	}
-	return relayWriteFileUploadFrame(conn, frame, *request, body)
 }
 
 func relayWriteFileUploadFrame(conn net.Conn, frame []byte, request writeFileUploadHeader, body io.Reader) ([]byte, error) {

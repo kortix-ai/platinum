@@ -323,7 +323,7 @@ export async function forceCollection(reason: string, before: { external: number
     try {
       const { bodyBudgetStats } = await import('./bodyBudget');
       const b = bodyBudgetStats();
-      budget = `inUse=${gb(b.inUseBytes)} waiters=${b.waiters} admitted=${b.admitted} refused=${b.refused} peakInUse=${gb(b.peakInUse)}`;
+      budget = `inUse=${gb(b.inUseBytes)} totalReserved=${gb(b.totalReservedBytes)} waiters=${b.waiters} transfers=${b.activeTransfers} admitted=${b.admitted} refused=${b.refused} peakInUse=${gb(b.peakInUse)} peakTotalReserved=${gb(b.peakTotalReserved)}`;
     } catch { /* absent */ }
     const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
     console.warn(`[mem] collection freed <20% of ${gb(before.external)} external — the bytes are HELD. ` +

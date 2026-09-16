@@ -1,27 +1,17 @@
-// ── A BUDGET FOR BYTES HELD IN MEMORY ON BEHALF OF A REQUEST ─────────────────
+// ── BOUNDED REQUEST AND RESPONSE RETENTION ──────────────────────────────────
 //
-// Three paths buffer a whole body in process memory: PUT /files (the upload,
-// up to MAX_REQUEST_BODY_BYTES), GET /files (the file, up to 256 MiB), and the
-// sandbox proxy (the request body before it dials the guest). Nothing bounded
-// how many of those were in flight at once, and the control plane's memory was
-// whatever the tenants' concurrency happened to be.
+// The control plane uses one admission budget for application buffers and
+// direct HTTP response transports. A body lease counts bytes retained by code;
+// each active file/proxy response also reserves a fixed transport envelope for
+// the direct bridge, parser, socket, and Bun native tail. Admission happens
+// before opening an upstream transfer. A reservation remains held until the
+// direct stream settles after native transmission or cancellation, never merely
+// because a handler returned or a chunk was queued.
 //
-// Prod 2026-09-15 20:00-20:20 UTC, one tenant: 10,763 GET /files, 1,390 PUT
-// /files and 3,659 exec in ten minutes, PUTs taking 1.5-4 s each. rss climbed
-// 0.4 -> 3.0 GB in 20 minutes with `external` at 1.5-2.7 GB, and the forced
-// collection freed almost nothing (2.72 -> 2.19 GB, 1.54 -> 1.53 GB): the
-// bytes were LIVE, bodies of requests still in flight. At 3.0 GB the control
-// plane replaced itself, cleanly, for the fourth time that day.
-//
-// So the buffering paths now take their bytes from one budget. A request whose
-// body does not fit waits, in arrival order, for up to BODY_BUDGET_WAIT_MS;
-// past that it is refused with a Retry-After, which is a bounded, reported
-// failure instead of an unbounded, silent climb. The budget sits well under
-// the 3.0 GB handover line so the line is reached only by something else.
-//
-// A body larger than the whole budget is admitted alone (clamped): the caller
-// has already bounded it by its own cap, and refusing it forever would turn a
-// configuration mismatch into an outage.
+// Unknown-length inputs use bounded stream/spool paths. Their leases may only
+// settle to bytes already retained; a settlement that would exceed the shared
+// ceiling fails instead of silently oversubscribing process memory. Both body
+// and transport queues are bounded, timed, and abortable.
 
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { createDirectResponseBridge, DIRECT_RESPONSE_HIGH_WATER_BYTES } from './directResponse';
@@ -44,22 +34,9 @@ export const BODY_BUDGET_MAX_ACTIVE_TRANSFERS = parseBytes(process.env.PT_BODY_B
 // the direct bridge, parser state, and one producer chunk.
 export const BODY_BUDGET_TRANSFER_ENVELOPE_BYTES = parseBytes(process.env.PT_BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, 8 * 1024 * 1024);
 
-// What a body with NO declared Content-Length reserves while it is being read.
-//
-// It used to reserve the transport cap (MAX_REQUEST_BODY_BYTES, 128 MiB),
-// because `Number(req.headers.get('content-length'))` is 0 when the header is
-// absent and 0 fails the `> 0` test in `budgetBytesFor`, so every undeclared
-// body fell through to the fallback. At a 1.25 GiB budget that is TEN
-// concurrent undeclared bodies for the whole fleet — and admission is strict
-// FIFO, so the eleventh did not merely wait for room, it parked every small
-// request behind it for the full BODY_BUDGET_WAIT_MS. Prod 2026-09-15/16:
-// every POST through the sandbox proxy failed for hours while GET and HEAD
-// (which never take the budget) served normally.
-//
-// So an undeclared body now PRE-charges this much and the caller `settle`s the
-// lease to the real length the moment the body is in memory. The transport cap
-// still bounds the worst case, and the accounting is exact from the instant
-// the bytes actually exist — which is what the handover line cares about.
+// Unknown-length bodies reserve this small precharge until their bounded
+// streaming/spooling path can account for retained bytes exactly.
+
 export const BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES = parseBytes(
   process.env.PT_BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES,
   1024 * 1024,
@@ -91,8 +68,17 @@ const waiters: Waiter[] = [];
 type TransferWaiter = { resolve: (release: () => void) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; since: number; signal?: AbortSignal; onAbort?: () => void };
 let activeTransfers = 0;
 const transferWaiters: TransferWaiter[] = [];
-const stats = { admitted: 0, waited: 0, refused: 0, settled: 0, peakInUse: 0, peakWaiters: 0 };
+const stats = {
+  admitted: 0, waited: 0, refused: 0, settled: 0,
+  peakInUse: 0, peakTotalReserved: 0, peakWaiters: 0,
+};
 const effectiveBudget = () => BODY_BUDGET_BYTES;
+const totalReserved = () => inUse + activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES;
+const recordPeaks = () => {
+  if (inUse > stats.peakInUse) stats.peakInUse = inUse;
+  const reserved = totalReserved();
+  if (reserved > stats.peakTotalReserved) stats.peakTotalReserved = reserved;
+};
 
 function finiteBytes(bytes: number): number {
   if (!Number.isFinite(bytes) || bytes < 0) throw new RangeError(`invalid body size ${bytes}`);
@@ -102,7 +88,7 @@ function finiteBytes(bytes: number): number {
 function grant(bytes: number): BodyBudgetLease {
   let held = bytes;
   inUse += held;
-  if (inUse > stats.peakInUse) stats.peakInUse = inUse;
+  recordPeaks();
   stats.admitted++;
   let released = false;
   const release = (() => {
@@ -132,7 +118,7 @@ function grant(bytes: number): BodyBudgetLease {
     const shrank = next < held;
     inUse += next - held;
     held = next;
-    if (inUse > stats.peakInUse) stats.peakInUse = inUse;
+    recordPeaks();
     stats.settled++;
     // Only a shrink frees capacity, and only then is there anything to wake.
     if (shrank) { drain(); drainTransfers(); }
@@ -192,7 +178,7 @@ export function directBudgetedResponseBody(source: Uint8Array | ReadableStream<U
   return bridge.stream;
 }
 
-/** The bytes a request wants to hold, clamped to what the budget could ever admit. */
+/** The reservation for a declared body; actual admission rejects values above the shared ceiling. */
 export function budgetBytesFor(declared: number | null | undefined, fallback = MAX_REQUEST_BODY_BYTES): number {
   const b = typeof declared === 'number' && Number.isFinite(declared) && declared > 0 ? declared : fallback;
   return Math.min(Math.floor(b), BODY_BUDGET_BYTES);
@@ -205,8 +191,12 @@ export function budgetBytesFor(declared: number | null | undefined, fallback = M
 export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS, signal?: AbortSignal): Promise<BodyBudgetLease> {
   if (signal?.aborted) return Promise.reject(Object.assign(new Error('body admission aborted'), { name: 'AbortError' }));
   let want: number;
-  try { want = Math.min(finiteBytes(bytes), BODY_BUDGET_BYTES); }
+  try { want = finiteBytes(bytes); }
   catch (error) { return Promise.reject(error); }
+  if (want > BODY_BUDGET_BYTES) {
+    stats.refused++;
+    return Promise.reject(new BodyBudgetExhausted(want, 0));
+  }
   if (!waiters.length && inUse + want + activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES <= effectiveBudget()) {
     return Promise.resolve(grant(want));
   }
@@ -240,18 +230,28 @@ export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS, s
     };
     signal?.addEventListener('abort', w.onAbort, { once: true });
     waiters.push(w);
+    if (signal?.aborted) w.onAbort();
     if (waiters.length > stats.peakWaiters) stats.peakWaiters = waiters.length;
   });
 }
 
 export function bodyBudgetStats() {
-  return { budgetBytes: BODY_BUDGET_BYTES, inUseBytes: inUse, waiters: waiters.length,
-    activeTransfers, transferWaiters: transferWaiters.length,
-    transferEnvelopeBytes: activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, ...stats };
+  const transferEnvelopeBytes = activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES;
+  return {
+    budgetBytes: BODY_BUDGET_BYTES,
+    inUseBytes: inUse,
+    transferEnvelopeBytes,
+    totalReservedBytes: inUse + transferEnvelopeBytes,
+    waiters: waiters.length,
+    activeTransfers,
+    transferWaiters: transferWaiters.length,
+    ...stats,
+  };
 }
 
 function grantTransfer(): () => void {
   activeTransfers++;
+  recordPeaks();
   let released = false;
   return () => {
     if (released) return;
@@ -291,15 +291,18 @@ export function acquireBodyTransfer(waitMs = BODY_BUDGET_WAIT_MS, signal?: Abort
       transferWaiters.splice(i, 1);
       w.signal?.removeEventListener('abort', w.onAbort!);
       reject(new BodyBudgetExhausted(0, Date.now() - w.since));
+      drainTransfers();
     }, waitMs);
     w.onAbort = () => {
       const i = transferWaiters.indexOf(w);
       if (i < 0) return;
       transferWaiters.splice(i, 1); clearTimeout(w.timer);
       reject(Object.assign(new Error('transport admission aborted'), { name: 'AbortError' }));
+      drainTransfers();
     };
     signal?.addEventListener('abort', w.onAbort, { once: true });
     transferWaiters.push(w);
+    if (signal?.aborted) w.onAbort();
   });
 }
 
@@ -309,5 +312,5 @@ export function _resetBodyBudgetForTests() {
   inUse = 0;
   for (const w of transferWaiters.splice(0)) { clearTimeout(w.timer); w.signal?.removeEventListener('abort', w.onAbort!); w.reject(new BodyBudgetExhausted(0, 0)); }
   activeTransfers = 0;
-  stats.admitted = 0; stats.waited = 0; stats.refused = 0; stats.settled = 0; stats.peakInUse = 0; stats.peakWaiters = 0;
+  stats.admitted = 0; stats.waited = 0; stats.refused = 0; stats.settled = 0; stats.peakInUse = 0; stats.peakTotalReserved = 0; stats.peakWaiters = 0;
 }

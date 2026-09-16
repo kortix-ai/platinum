@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -47,7 +48,12 @@ func TestRelayWriteFileUploadStreamsExactPayloadAndReply(t *testing.T) {
 		_, err := guest.Write(framedJSON(t, `{"ok":true}`))
 		done <- err
 	}()
-	reply, err := relayWriteFileUpload(relay, bytes.NewReader(body))
+	reader := bytes.NewReader(body)
+	frame, request, err := readWriteFileFrame(reader)
+	if err != nil || request == nil {
+		t.Fatalf("read upload header: %v", err)
+	}
+	reply, err := relayWriteFileUploadFrame(relay, frame, *request, reader)
 	if err != nil {
 		t.Fatalf("relay: %v", err)
 	}
@@ -66,9 +72,31 @@ func TestRelayWriteFileUploadRejectsTruncationBeforeAcknowledgement(t *testing.T
 	header := framedJSON(t, `{"op":"write_file","path":"/tmp/x","size":4}`)
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = io.ReadAll(guest) }()
-	if _, err := relayWriteFileUpload(relay, bytes.NewReader(append(header, 'x'))); err == nil {
+	reader := bytes.NewReader(append(header, 'x'))
+	frame, request, err := readWriteFileFrame(reader)
+	if err != nil || request == nil {
+		t.Fatalf("read upload header: %v", err)
+	}
+	if _, err := relayWriteFileUploadFrame(relay, frame, *request, reader); err == nil {
 		t.Fatal("accepted truncated upload")
 	}
 	_ = relay.Close()
 	<-done
+}
+
+func TestReadWriteFileFrameKeepsLegacyLargeNonWriteRPC(t *testing.T) {
+	// The existing endpoint historically accepted framed non-file RPCs up to
+	// 16 MiB. Only write_file has the compact header cap required for streaming.
+	raw := []byte(`{"op":"exec","command":"` + strings.Repeat("x", maxWriteFileHeaderBytes) + `"}`)
+	input := framedJSON(t, string(raw))
+	frame, request, err := readWriteFileFrame(bytes.NewReader(input))
+	if err != nil {
+		t.Fatalf("read legacy RPC frame: %v", err)
+	}
+	if request != nil {
+		t.Fatal("non-write RPC was treated as write_file")
+	}
+	if !bytes.Equal(frame, input) {
+		t.Fatal("legacy RPC frame changed")
+	}
 }
