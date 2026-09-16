@@ -4623,7 +4623,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       let releaseTransfer: (() => void) | undefined;
       try {
         releaseTransfer = await acquireBodyTransfer(undefined, c.req.raw.signal);
-        const { body, size: totalBytes, returned, eof, mode, release } = await readFileStream(sbx.id, path, 120000, undefined, { offset, length: limit });
+        const { body, size: totalBytes, returned, eof, mode, release } = await readFileStream(sbx.id, path, 120000, undefined, { offset, length: limit }, c.req.raw.signal);
         return new Response(directBudgetedResponseBody(body, () => { release?.(); releaseTransfer?.(); }), {
           status: 206,
           headers: {
@@ -4646,7 +4646,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let releaseTransfer: (() => void) | undefined;
     try {
       releaseTransfer = await acquireBodyTransfer(undefined, c.req.raw.signal);
-      const { size, mode, body, release } = await readFileStream(sbx.id, path);
+      const { size, mode, body, release } = await readFileStream(sbx.id, path, 120000, undefined, undefined, c.req.raw.signal);
       return new Response(directBudgetedResponseBody(body, () => { release?.(); releaseTransfer?.(); }), {
         status: 200,
         headers: {
@@ -4694,7 +4694,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // guest implementation truncates its destination before CopyN, so feeding
       // it an interrupted client body would corrupt an existing file.
       spool = await spoolFileUpload(c.req.raw.body, declaredLen, c.req.raw.signal);
-      await writeFileStream(sbx.id, path, await spool.openReadable(), spool.size, mode);
+      await writeFileStream(sbx.id, path, await spool.openReadable(), spool.size, mode, 120000, c.req.raw.signal);
       return c.json({ ok: true, size: spool.size, mode: mode.toString(8) });
     } catch (e: any) {
       if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);

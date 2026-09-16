@@ -89,7 +89,7 @@ type TransferWaiter = { resolve: (release: () => void) => void; reject: (e: Erro
 let activeTransfers = 0;
 const transferWaiters: TransferWaiter[] = [];
 const stats = { admitted: 0, waited: 0, refused: 0, settled: 0, peakInUse: 0, peakWaiters: 0 };
-const effectiveBudget = () => Math.max(BODY_BUDGET_BYTES, BODY_BUDGET_TRANSFER_ENVELOPE_BYTES);
+const effectiveBudget = () => BODY_BUDGET_BYTES;
 
 function finiteBytes(bytes: number): number {
   if (!Number.isFinite(bytes) || bytes < 0) throw new RangeError(`invalid body size ${bytes}`);
@@ -116,7 +116,8 @@ function grant(bytes: number): BodyBudgetLease {
   release.settle = (actualBytes: number) => {
     if (released) return;
     if (!Number.isFinite(actualBytes) || actualBytes < 0) throw new Error(`invalid settled body size ${actualBytes}`);
-    const next = Math.min(Math.floor(actualBytes), BODY_BUDGET_BYTES);
+    if (actualBytes > BODY_BUDGET_BYTES) throw new BodyBudgetExhausted(actualBytes, 0);
+    const next = Math.floor(actualBytes);
     if (next === held) return;
     // A pre-charge is not permission to allocate past the global ceiling.
     // Callers with an unknown-length source must either stream bounded chunks
@@ -251,7 +252,7 @@ function grantTransfer(): () => void {
     if (released) return;
     released = true;
     activeTransfers--;
-    drainTransfers();
+    drainTransfers(); drain();
   };
 }
 function canGrantTransfer() {

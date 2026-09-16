@@ -853,8 +853,9 @@ function sliceReadableStream(source: ReadableStream<Uint8Array>, skipBytes: numb
   });
 }
 
-export async function readFileStream(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes, range?: { offset: number; length: number }): Promise<{ size: number; mode: number; body: ReadableStream<Uint8Array>; returned: number; eof: boolean; release?: () => void }> {
-  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, path, timeoutMs, admit, range);
+export async function readFileStream(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes, range?: { offset: number; length: number }, signal?: AbortSignal): Promise<{ size: number; mode: number; body: ReadableStream<Uint8Array>; returned: number; eof: boolean; release?: () => void }> {
+  if (signal?.aborted) throw Object.assign(new Error('file read aborted'), { name: 'AbortError' });
+  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, path, timeoutMs, admit, range, signal);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) }));
@@ -871,9 +872,9 @@ export async function readFileStream(sandboxId: string, path: string, timeoutMs 
   } catch (e) { sess.close(); throw e; }
 }
 
-async function readFileStreamViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes, range?: { offset: number; length: number }): Promise<{ size: number; mode: number; body: ReadableStream<Uint8Array>; returned: number; eof: boolean; release?: () => void }> {
+async function readFileStreamViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes, range?: { offset: number; length: number }, signal?: AbortSignal): Promise<{ size: number; mode: number; body: ReadableStream<Uint8Array>; returned: number; eof: boolean; release?: () => void }> {
   const tlsOpts = await vsockProxyTLSOpts(); const proxyURL = await vsockProxyURLFor(sandboxId);
-  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const ctl = new AbortController(); const onAbort = () => ctl.abort(); signal?.addEventListener('abort', onAbort, { once: true }); const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, { method: 'POST', headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' }, body: jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) }), signal: ctl.signal, // @ts-ignore Bun pin
       tls: tlsOpts });
@@ -887,7 +888,7 @@ async function readFileStreamViaProxy(sandboxId: string, path: string, timeoutMs
     }
     return { size: ack.size, mode: ack.mode, body: legacy ? sliceReadableStream(source, range!.offset, returned!) : source,
       returned: returned!, eof: range ? (legacy ? range.offset + returned! >= ack.size : !!ack.eof) : true, release };
-  } catch (e) { clearTimeout(timer); throw e; }
+  } catch (e) { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); throw e; }
 }
 
 async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
@@ -1066,13 +1067,13 @@ async function sendWriteFileSession(sess: Session, path: string, body: ReadableS
  * the browser body first, so a client disconnect cannot make the guest's
  * O_TRUNC-before-CopyN implementation destroy an existing destination.
  */
-export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000): Promise<void> {
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal): Promise<void> {
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) throw new Error(`invalid write_file size ${size}`);
   if (viaProxy(sandboxId)) {
     const hdr = jsonHeader({ op: 'write_file', path, size, mode });
     const tlsOpts = await vsockProxyTLSOpts();
     const proxyURL = await vsockProxyURLFor(sandboxId);
-    const ctl = new AbortController();
+    const ctl = new AbortController(); const onAbort = () => ctl.abort(); signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
       const legacy = size <= LEGACY_PROXY_WRITE_MAX_BYTES;
@@ -1098,9 +1099,10 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
       if (!ack.ok) throw new Error(ack.error || 'write_file failed');
       return;
     } finally {
-      clearTimeout(timer);
+      clearTimeout(timer); signal?.removeEventListener('abort', onAbort);
     }
   }
+  if (signal?.aborted) throw Object.assign(new Error('file write aborted'), { name: 'AbortError' });
   const sess = await openSession(sandboxId, timeoutMs);
   try { await sendWriteFileSession(sess, path, body, size, mode); }
   finally { sess.close(); }
