@@ -69,3 +69,36 @@ test('front rejects malformed duplicate framing before forwarding bytes', async 
     await close(inner);
   }
 });
+
+test('a bounded shutdown reset releases an owned transfer tail even after its handler returned', async () => {
+  _resetBodyBudgetForTests();
+  let queued = 1;
+  const inner = net.createServer((socket) => {
+    let head = '';
+    socket.on('data', async (chunk) => {
+      head += chunk.toString('latin1');
+      if (!head.includes('\r\n\r\n')) return;
+      socket.removeAllListeners('data');
+      const id = /x-pt-transport-front-id: ([^\r\n]+)/i.exec(head)?.[1] ?? null;
+      const owner = transportFrontOwner(id);
+      const release = await runWithTransportFrontOwner(owner!, () => acquireBodyTransfer());
+      socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+      release();
+    });
+  });
+  const innerPort = await listen(inner);
+  const front = await startTransportFront({ port: 0, innerPort, kernelProbe: () => queued, drainPollMs: 5, transferDeadlineMs: 10_000 });
+  try {
+    expect(await (await fetch(`http://127.0.0.1:${front.port}/v1/sandboxes/x/files?path=/a`)).text()).toBe('ok');
+    await Bun.sleep(15);
+    expect(bodyBudgetStats().activeTransfers).toBe(1);
+    front.destroyAll();
+    queued = 0;
+    await Bun.sleep(25);
+    expect(bodyBudgetStats().activeTransfers).toBe(0);
+    expect(front.diagnostics().transfers).toBe(0);
+  } finally {
+    await front.close();
+    await close(inner);
+  }
+});
