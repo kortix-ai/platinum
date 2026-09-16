@@ -73,7 +73,7 @@ import postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeCreditAccount, cleanupOrg } from './test/factories';
 import { setConfig, loadConfig, cfgBool, K } from './config';
-import { hostsRoute } from './api/hosts';
+import { hostsRoute, phantomsAfterSustainedAbsence, _resetPhantomTrackingForTests } from './api/hosts';
 import { sandboxesRoute } from './api/sandboxes';
 import { reconcileStuckTransitions, reconcileLostHostSandboxes } from './reconciler';
 import { migrateSandbox } from './migration';
@@ -373,6 +373,15 @@ dbTest('1. the heartbeat phantom reaper settles the interval it ends', async () 
 
   // The host reports it owns NOTHING. That is the reaper's whole trigger: the
   // DB says 'running', the host says the CH is gone.
+  //
+  // Since 2026-09-16 absence must be SUSTAINED: one heartbeat without the id
+  // no longer reaps (four live VMs on prod node-5 were killed by exactly that).
+  // The reaper tracks when each id was last listed and when the host first
+  // reported to this process; a never-listed id is a phantom once the host has
+  // been reporting for PHANTOM_ABSENCE_MS. Prime that clock 61 s in the past so
+  // this test keeps exercising the reap itself, not the grace window.
+  _resetPhantomTrackingForTests();
+  phantomsAfterSustainedAbsence([], H, [], Date.now() - 61_000);
   const heartbeat = () => app.request(`/h/${H}/heartbeat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-test-host-id': H },
