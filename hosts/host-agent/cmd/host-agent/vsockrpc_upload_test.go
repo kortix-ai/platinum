@@ -356,3 +356,38 @@ func TestRelayWriteFileUploadRejectsOversizedAcknowledgement(t *testing.T) {
 	<-done
 }
 
+func TestReadWriteFileFrameRefusesOversizedWriteWithTooLarge(t *testing.T) {
+	cases := map[string]int64{
+		"payload over the write cap":             maxWriteFileBytes + 1,
+		"header plus payload over the proxy cap": int64(vsockRPCMaxRequestBytes),
+	}
+	for name, size := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"op":"write_file","path":"/tmp/big","size":` + strconv.FormatInt(size, 10) + `}`
+			_, request, err := readWriteFileFrame(bytes.NewReader(framedJSON(t, raw)))
+			if !errors.Is(err, errVsockRPCRequestTooLarge) {
+				t.Fatalf("err = %v, want errVsockRPCRequestTooLarge", err)
+			}
+			if request != nil {
+				t.Fatal("oversized write_file was accepted for relay")
+			}
+		})
+	}
+}
+
+func TestReadWriteFileFrameAcceptsWriteAtTheCap(t *testing.T) {
+	raw := `{"op":"write_file","path":"/tmp/big","size":` + strconv.FormatInt(maxWriteFileBytes, 10) + `}`
+	_, request, err := readWriteFileFrame(bytes.NewReader(framedJSON(t, raw)))
+	if err != nil || request == nil || request.Size != maxWriteFileBytes {
+		t.Fatalf("request = %+v, err = %v; want the 128 MiB write accepted", request, err)
+	}
+}
+
+func TestReadWriteFileFrameRefusesHeaderLengthOverCap(t *testing.T) {
+	var prefix [4]byte
+	binary.BigEndian.PutUint32(prefix[:], uint32(vsockRPCMaxRequestBytes))
+	_, _, err := readWriteFileFrame(bytes.NewReader(prefix[:]))
+	if !errors.Is(err, errVsockRPCRequestTooLarge) {
+		t.Fatalf("err = %v, want errVsockRPCRequestTooLarge", err)
+	}
+}
