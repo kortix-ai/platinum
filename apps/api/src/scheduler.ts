@@ -191,33 +191,49 @@ export const hostHealthGate = () => sql`
  * machine. Measured on the two-host rig, where one fully healthy host was
  * unschedulable for a whole campaign and the refusal never once said so.
  *
- * Classification order matches hostHealthGate's predicates so the answer is the
- * FIRST reason that gate would have refused on. Deliberately bounded and
- * best-effort: this runs only on the refusal path and must never turn a 503
- * into a 500.
+ * Report a current health exclusion first, then the request's allocation
+ * limits. This is a best-effort snapshot AFTER refusal, not the scheduler's
+ * transaction snapshot: capacity may already have recovered. Pinned placement
+ * uses scheduleOnHost's raw RAM ceiling and narrower health gates.
+ * This diagnostic must never turn a 503 into a 500.
  */
 export type PlacementExclusion = { host_id: string; reason: string };
+export type PlacementExclusionRequest = {
+  cpu: number; ramMb: number; diskGb: number; gpus?: number;
+  pinnedHostId?: string | null;
+};
 
 export async function placementExclusions(
   region?: string | null, dbOrTx: DBOrTx = db,
+  req?: PlacementExclusionRequest,
 ): Promise<PlacementExclusion[]> {
   const dcs = region ? resolveRegionToDatacenters(region) : null;
+  const pinned = Boolean(req?.pinnedHostId);
   const rows = await dbOrTx.execute(sql`
     SELECT id AS host_id,
            CASE
              WHEN COALESCE(metadata->>'cordoned', '') = 'true'
                THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
              WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
+             WHEN extract(epoch FROM now() - last_heartbeat) >= ${pinned ? 60 : 30} THEN 'heartbeat_stale'
              WHEN COALESCE((metadata->>'cpu_used_pct')::float, 100) >= ${hostCpuRefusePct()} THEN 'cpu_saturated'
-             WHEN COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
-             WHEN COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+             WHEN ${!pinned} AND COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
+             WHEN ${!pinned} AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 90
                THEN 'disk_saturated'
-             WHEN COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
+             WHEN ${!pinned} AND COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
+             ${req ? sql`
+             WHEN cpu_total * ${cpuAllocRatio()} - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
+             WHEN ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
+             WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
+             WHEN gpu_total - gpu_allocated < ${req.gpus ?? 0} THEN 'gpu_allocation_limit'
+             WHEN ${!pinned} AND NOT (${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}) THEN 'disk_commitment_limit'
+             ` : sql``}
              ELSE NULL
            END AS reason
       FROM ${hosts}
      WHERE state = 'ready'
+       AND ${req?.pinnedHostId ? sql`id = ${req.pinnedHostId}` : sql`TRUE`}
        -- Interpolating a JS array straight into ANY() does not bind: drizzle
        -- renders it as a row constructor and Postgres answers
        -- "malformed array literal". The throw
@@ -229,6 +245,7 @@ export async function placementExclusions(
        AND ${dcs && dcs.length
          ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])`
          : sql`TRUE`}
+     ORDER BY id
      LIMIT 64
   `).catch(() => []);
   return ((rows ?? []) as Array<{ host_id: string; reason: string | null }>)
