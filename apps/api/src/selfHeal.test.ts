@@ -32,8 +32,7 @@ import {
   SUSTAIN_SAMPLES,
   type HandoverState,
   classifyHandoverExit,
-  HANDOVER_CLIENT_TERMINATED_EXIT,
-} from './selfHeal';
+  HANDOVER_CLIENT_TERMINATED_EXIT, OOM_IMMINENT_FRACTION } from './selfHeal';
 
 const GB = 1024 ** 3;
 const LIMIT = 6 * GB;
@@ -207,6 +206,20 @@ test('BOUND 5 — a process that boots ALREADY over the line does not immediatel
   expect(ask({ uptimeMs: 60_000 }).handover).toBe(false);
   expect(ask({ uptimeMs: 60_000 }).reason).toContain('boot-loop floor');
   expect(ask({ uptimeMs: MIN_UPTIME_MS + 1 }).handover).toBe(true);
+});
+
+test('BOUND 5b — the boot-loop floor yields once the cgroup kill is imminent (prod 2026-09-16 05:49)', () => {
+  // The state prod was in between its two OOM kills: 182-302 s of uptime, rss
+  // racing from 3 GB to the 6 GB cap at 1.5 GB/min. The floor said no five
+  // times; the cgroup said yes. Below 80% of the limit the floor still holds.
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.79 * LIMIT }).handover).toBe(false);
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.79 * LIMIT }).reason).toContain('boot-loop floor');
+  expect(ask({ uptimeMs: 242_000, usedBytes: OOM_IMMINENT_FRACTION * LIMIT }).handover).toBe(true);
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT }).handover).toBe(true);
+  // The other bounds still apply to a young, near-cap process: a spent budget
+  // and a running handover both refuse regardless of how close the kill is.
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT, state: spentState(MAX_PER_DAY) }).handover).toBe(false);
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT, inProgress: true }).handover).toBe(false);
 });
 
 /**
