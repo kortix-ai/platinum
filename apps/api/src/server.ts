@@ -8,7 +8,8 @@ import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
-import { drainWaiters } from './commandWake';
+import { drainWaiters, wakeLocal } from './commandWake';
+import { installPeerWake } from './peerWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
@@ -3057,6 +3058,19 @@ app.post('/internal/gc/cas-sweep', async (c) => {
   const res = await runCasChunkGc({ dryRun });
   return c.json(res, res.ran ? 200 : 409);
 });
+// A peer control plane enqueued a command for a host that long-polls HERE and is
+// asking us to release that host's open poll (peerWake.ts). wakeLocal, never
+// wakeHost: this process owns the host, so there is nobody further to hand it to,
+// and going through the hook again would let two control planes nudge each other
+// forever. Idempotent and harmless when nobody is waiting — the row is already
+// durable and the host's next poll finds it — so a stale or duplicate nudge costs
+// nothing. Admin credential only: the host and cache confinement allow-lists do
+// not include this path.
+app.post('/internal/wake/:hostId', async (c) => {
+  const auth = c.get('auth') as AuthCtx;
+  if (auth?.role !== 'admin') return c.json({ error: 'admin credential required' }, 403);
+  return c.json({ woken: wakeLocal(c.req.param('hostId')) });
+});
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
 app.route('/internal/admin', adminRoute);
@@ -3323,6 +3337,10 @@ regionLeader.runAsLeader(() => {
 // its cause belong in one place (see MAX_INFLIGHT).
 registerInFlightProbe(() => ({ now: inFlight, peak: inFlightPeak }));
 startMemoryWatch();
+// NOT a leader singleton: every process that serves a create enqueues commands,
+// so every process must be able to nudge the region that owns the host. A no-op
+// when PT_REGION is unset.
+installPeerWake();
 // NOT a leader singleton, deliberately. The spend-limit gate is read from an
 // in-process cache, so every process that serves requests has to maintain its
 // own copy or it fails open on limits the leader is enforcing. This pass writes
