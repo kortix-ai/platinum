@@ -222,6 +222,17 @@ test('BOUND 5b — the boot-loop floor yields once the cgroup kill is imminent (
   expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT, inProgress: true }).handover).toBe(false);
 });
 
+test('BOUND 5c — the minimum interval yields once the cgroup kill is imminent (prod 2026-09-16 08:00)', () => {
+  // A swap 182 s ago, rss at 5.5 of 6 GB and climbing 1.7 GB/min. Below 80% the
+  // interval still paces; at or above it the swap goes ahead. A spent budget
+  // still refuses — the hard bound is the budget, not the interval.
+  const recent: HandoverState = { attempts: [T0 - 182_000] };
+  expect(ask({ state: recent, usedBytes: 0.79 * LIMIT }).handover).toBe(false);
+  expect(ask({ state: recent, usedBytes: 0.79 * LIMIT }).reason).toContain('minimum interval');
+  expect(ask({ state: recent, usedBytes: 0.92 * LIMIT }).handover).toBe(true);
+  expect(ask({ state: { attempts: [...spentState(MAX_PER_DAY - 1).attempts, T0 - 182_000] }, usedBytes: 0.92 * LIMIT }).handover).toBe(false);
+});
+
 /**
  * Drive the decision at the real 30 s sample cadence with memory pinned above
  * the line, and count how often it fires. This is the anti-flap property that
