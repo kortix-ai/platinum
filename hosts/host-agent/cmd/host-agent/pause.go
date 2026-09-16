@@ -1120,6 +1120,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 		// fence exists to prevent, just reached through a scheduling window instead
 		// of through the upload. Acquire on the caller; the worker owns the unlock
 		// (stageSnapUnderFence releases it the moment the clone is on disk).
+		snapPushRetrySupersede(sandboxID, token)
 		fence := getSnapStagingLock(sandboxID)
 		fence.Lock()
 		go func() {
@@ -1130,6 +1131,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 					"(this sandbox cannot be live-migrated off this host until its next stop uploads; "+
 					"evacuation degrades to archive): %v", sandboxID, cerr)
 				clearStaleSnapRefs(sandboxID, "the staging clone failed", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, cerr)
 				return
 			}
 			defer cleanup()
@@ -1150,6 +1152,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 				log.Printf("[host-agent] sandbox %s snap→S3 failed before it started (queued past its deadline; no cross-host "+
 					"migration for this sandbox until its next stop uploads): %v", sandboxID, serr)
 				clearStaleSnapRefs(sandboxID, "the upload never left the push queue", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, serr)
 				return
 			}
 			defer release()
@@ -1166,6 +1169,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 				log.Printf("[host-agent] sandbox %s snap→S3 failed (no cross-host migration for this "+
 					"sandbox until its next stop uploads; evacuation degrades to archive): %v", sandboxID, err)
 				clearStaleSnapRefs(sandboxID, "the upload failed", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, err)
 				return
 			}
 			// Only persist refs once BOTH the rootfs + memory manifests
@@ -1176,11 +1180,15 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 				log.Printf("[host-agent] sandbox %s snap→S3 partial (rootfs=%v mem=%v), not persisting refs",
 					sandboxID, refs.HasRootfs(), refs.HasMemory())
 				clearStaleSnapRefs(sandboxID, "the upload was partial", token)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, fmt.Errorf("partial upload rootfs=%v mem=%v", refs.HasRootfs(), refs.HasMemory()))
 				return
 			}
 			if perr := postSnapRefs(sandboxID, refs, token); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
+				scheduleSnapPushRetry(sandboxID, jailDirSnap, token, fmt.Errorf("snap-refs POST: %w", perr))
+				return
 			}
+			snapPushRetryForget(sandboxID)
 		}()
 		return true
 	}
