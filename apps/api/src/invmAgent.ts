@@ -856,7 +856,7 @@ function sliceReadableStream(source: ReadableStream<Uint8Array>, skipBytes: numb
 export async function readFileStream(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes, range?: { offset: number; length: number }, signal?: AbortSignal): Promise<{ size: number; mode: number; body: ReadableStream<Uint8Array>; returned: number; eof: boolean; release?: () => void }> {
   if (signal?.aborted) throw Object.assign(new Error('file read aborted'), { name: 'AbortError' });
   if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, path, timeoutMs, admit, range, signal);
-  const sess = await openSession(sandboxId, timeoutMs);
+  const sess = await openSession(sandboxId, timeoutMs, signal);
   try {
     await sess.send(jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) }));
     const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>();
@@ -1103,7 +1103,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     }
   }
   if (signal?.aborted) throw Object.assign(new Error('file write aborted'), { name: 'AbortError' });
-  const sess = await openSession(sandboxId, timeoutMs);
+  const sess = await openSession(sandboxId, timeoutMs, signal);
   try { await sendWriteFileSession(sess, path, body, size, mode); }
   finally { sess.close(); }
 }
@@ -1131,17 +1131,20 @@ function jsonHeader(obj: any): Uint8Array {
   return out;
 }
 
-async function openSession(sandboxId: string, timeoutMs: number): Promise<Session> {
+async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortSignal): Promise<Session> {
   const sockPath = join(VM_DATA_ROOT, sandboxId, "vsock.sock");
   // Connect phase + CONNECT handshake are bounded by timeoutMs together. A
   // dead unix socket fails fast (ENOENT/ECONNREFUSED), so this rarely sits
   // on the deadline; we still cap it to avoid hangs when CH is paused mid-RPC.
   const sock: Socket = await new Promise((resolve, reject) => {
     const s = connect(sockPath);
+    const onAbort = () => s.destroy(Object.assign(new Error('vsock session aborted'), { name: 'AbortError' }));
+    if (signal?.aborted) { onAbort(); reject(Object.assign(new Error('vsock session aborted'), { name: 'AbortError' })); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
     const cancel = setTimeout(() => { s.destroy(new Error(`connect timeout ${timeoutMs}ms to ${sockPath}`)); }, timeoutMs);
-    const onErr = (e: Error) => { clearTimeout(cancel); s.removeAllListeners(); reject(e); };
+    const onErr = (e: Error) => { clearTimeout(cancel); signal?.removeEventListener('abort', onAbort); s.removeAllListeners(); reject(e); };
     s.once("error", onErr);
-    s.once("connect", () => { clearTimeout(cancel); s.removeListener("error", onErr); resolve(s); });
+    s.once("connect", () => { clearTimeout(cancel); signal?.removeEventListener('abort', onAbort); s.removeListener("error", onErr); resolve(s); });
   });
 
   // CH vsock CONNECT handshake. We send `CONNECT <port>\n`; CH replies

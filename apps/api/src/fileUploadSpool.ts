@@ -35,7 +35,7 @@ export class FileUploadLengthMismatch extends Error {
   constructor() { super('upload body length does not match Content-Length'); }
 }
 
-type Waiter = { bytes: number; resolve: (release: () => void) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Waiter = { bytes: number; resolve: (release: () => void) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; signal?: AbortSignal; onAbort?: () => void };
 let usedBytes = 0;
 let active = 0;
 const waiters: Waiter[] = [];
@@ -59,6 +59,7 @@ function drain() {
   while (waiters.length && canGrant(waiters[0].bytes)) {
     const waiter = waiters.shift()!;
     clearTimeout(waiter.timer);
+    waiter.signal?.removeEventListener('abort', waiter.onAbort!);
     waiter.resolve(grant(waiter.bytes));
   }
 }
@@ -71,20 +72,22 @@ export function acquireFileUploadSpool(bytes: number, waitMs = FILE_UPLOAD_SPOOL
   if (!waiters.length && canGrant(reserve)) return Promise.resolve(grant(reserve));
   if (waiters.length >= FILE_UPLOAD_SPOOL_MAX_WAITERS) return Promise.reject(new FileUploadSpoolExhausted());
   return new Promise((resolve, reject) => {
-    const waiter: Waiter = { bytes: reserve, resolve, reject, timer: undefined as any };
+    const waiter: Waiter = { bytes: reserve, resolve, reject, timer: undefined as any, signal };
     waiter.timer = setTimeout(() => {
       const index = waiters.indexOf(waiter);
       if (index < 0) return;
       waiters.splice(index, 1);
+      waiter.signal?.removeEventListener('abort', waiter.onAbort!);
       reject(new FileUploadSpoolExhausted());
       drain();
     }, waitMs);
     const onAbort = () => {
       const index = waiters.indexOf(waiter);
       if (index < 0) return;
-      waiters.splice(index, 1); clearTimeout(waiter.timer); reject(abortError());
+      waiters.splice(index, 1); clearTimeout(waiter.timer); reject(abortError()); drain();
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    waiter.onAbort = onAbort;
+    signal?.addEventListener('abort', waiter.onAbort, { once: true });
     waiters.push(waiter);
   });
 }
@@ -193,7 +196,7 @@ export async function spoolFileUpload(
 
 export function fileUploadSpoolStats() { return { usedBytes, active, waiters: waiters.length }; }
 export function _resetFileUploadSpoolForTests() {
-  for (const waiter of waiters.splice(0)) { clearTimeout(waiter.timer); waiter.reject(new FileUploadSpoolExhausted()); }
+  for (const waiter of waiters.splice(0)) { clearTimeout(waiter.timer); waiter.signal?.removeEventListener('abort', waiter.onAbort!); waiter.reject(new FileUploadSpoolExhausted()); }
   usedBytes = 0; active = 0;
 }
 export function _setFileUploadSpoolDirForTests(path: string) { fileUploadSpoolDir = path; }

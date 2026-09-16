@@ -182,6 +182,8 @@ export function directBudgetedResponseBody(source: Uint8Array | ReadableStream<U
     } catch (e) {
       try { await reader.cancel(e); } catch {}
       bridge.error(e);
+    } finally {
+      try { reader.releaseLock(); } catch {}
     }
   })();
   return bridge.stream;
