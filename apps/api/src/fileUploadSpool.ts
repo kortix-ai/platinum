@@ -57,11 +57,13 @@ const ownerIsLive = (name: string) => {
   try { process.kill(Number(match[1]), 0); return true; }
   catch (error: any) { return error?.code !== 'ESRCH'; }
 };
+const isNotFound = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
 async function directoryUploadBytes(dir: string): Promise<number> {
   let bytes = 0;
   for (const name of await readdir(dir)) {
     if (!name.endsWith('.upload')) continue;
-    try { const info = await stat(join(dir, name)); if (info.isFile()) bytes += info.size; } catch {}
+    try { const info = await stat(join(dir, name)); if (info.isFile()) bytes += info.size; }
+    catch (error) { if (!isNotFound(error)) throw error; }
   }
   return bytes;
 }
@@ -78,7 +80,12 @@ async function accountExistingSpoolFiles(): Promise<void> {
         if (!info.isDirectory() || !name.startsWith(ownerPrefix) || name === `${ownerPrefix}${spoolOwner}`) continue;
         if (!ownerIsLive(name)) { await rm(path, { recursive: true, force: true }); continue; }
         retained += await directoryUploadBytes(path);
-      } catch { /* raced with a peer disposer; next admission refreshes */ }
+      } catch (error) {
+        // A peer may remove a file between readdir/stat. Permission and I/O
+        // errors are not races: failing open would hide disk usage after a
+        // crashed owner and let later admissions exceed the configured ceiling.
+        if (!isNotFound(error)) throw error;
+      }
     }
     externalBytes = retained;
   })();

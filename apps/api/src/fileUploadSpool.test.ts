@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests,
@@ -94,4 +94,14 @@ test('a dead owner directory is reclaimed but a live owner is preserved and refr
   const release = await acquireFileUploadSpool(1);
   expect(fileUploadSpoolStats().externalBytes).toBe(0);
   release();
+});
+
+
+test('spool admission fails closed when existing-owner accounting cannot be read', async () => {
+  const blocked = join(root, '.owner-99999998-unreadable');
+  mkdirSync(blocked); writeFileSync(join(blocked, 'stuck.upload'), new Uint8Array(4));
+  chmodSync(root, 0o000);
+  try {
+    await expect(acquireFileUploadSpool(1)).rejects.toThrow();
+  } finally { chmodSync(root, 0o700); }
 });
