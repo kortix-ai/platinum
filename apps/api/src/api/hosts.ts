@@ -1435,6 +1435,56 @@ async function flushReapedResidual(rows: ReapedRow[], label: string): Promise<vo
 // fixtures), so callers can filter it out.
 const templateDirFromRootfsPath = sql`split_part(split_part(rootfs_path, '/templates/', 2), '/', 1)`;
 
+// ── Phantom reaper: absence must be SUSTAINED, not observed once ──────────────
+//
+// The phantom pass below compares the DB's 'running' rows on a host with the
+// ownedSandboxes list of the heartbeat being handled. Until 2026-09-16 that was
+// the whole test: a row older than 60 s that ONE heartbeat did not list was
+// reaped — state flipped to failed-start, capacity released, and the host told
+// to kill the VM on its next heartbeat. The error message promised "not in host
+// ownedSandboxes for >60s"; nothing measured it.
+//
+// Prod 2026-09-16 16:46:49, node-5: four sandboxes created at 16:45:24-29,
+// booted and guest-ready by 16:45:33, listed by the agent (it registers a VM in
+// its map at start and heartbeats every 5 s). One heartbeat's list did not carry
+// them; all four live customer VMs were reaped, the host cordoned as a suspected
+// hardware reset ("4 lost in one minute"), and node-6 had lost six the same way
+// that day. The agent shows no failed heartbeat and no restart — whatever
+// produced that one list, one list must never be enough.
+//
+// So the CP remembers when each sandbox was last LISTED by its host, and when a
+// host first started sending ownedSandboxes to this process. A candidate is a
+// phantom only when it has been absent for PHANTOM_ABSENCE_MS of heartbeats, or
+// has never been listed at all while the host has been reporting for that long
+// (a VM whose process died before the CP ever saw it is still caught, one grace
+// window later than before). In-memory on purpose: a CP restart forgets, and the
+// first minute after boot reaps nothing — a fail-safe direction for a pass whose
+// false positives kill live VMs.
+export const PHANTOM_ABSENCE_MS = 60_000;
+const ownedLastListedAt = new Map<string, number>();
+const hostOwnedReportsSince = new Map<string, number>();
+export function phantomsAfterSustainedAbsence(
+  candidates: readonly string[], hostId: string, owned: readonly string[], now: number,
+): string[] {
+  for (const id of owned) ownedLastListedAt.set(id, now);
+  if (!hostOwnedReportsSince.has(hostId)) hostOwnedReportsSince.set(hostId, now);
+  const reportingSince = hostOwnedReportsSince.get(hostId)!;
+  const out: string[] = [];
+  for (const id of candidates) {
+    const last = ownedLastListedAt.get(id);
+    const absentFor = last === undefined ? now - reportingSince : now - last;
+    if (absentFor >= PHANTOM_ABSENCE_MS) out.push(id);
+  }
+  // Bound the map: a fleet of ~30k sandboxes churning all day would otherwise
+  // grow it without limit. Entries older than an hour are irrelevant to a 60 s
+  // window and safe to drop; a dropped id falls back to the per-host clock.
+  if (ownedLastListedAt.size > 100_000) {
+    for (const [id, t] of ownedLastListedAt) if (now - t > 3_600_000) ownedLastListedAt.delete(id);
+  }
+  return out;
+}
+export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(); hostOwnedReportsSince.clear(); }
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -2519,7 +2569,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND started_at < NOW() - INTERVAL '60 seconds'
            AND NOT (id = ANY(${ownedLit}::text[]))
       `);
-      phantoms = (rows as any[]).map(r => r.id);
+      phantoms = phantomsAfterSustainedAbsence((rows as any[]).map(r => r.id), id, owned, Date.now());
       if (phantoms.length) {
         const phLit = `{${phantoms.join(',')}}`;
         // Mark failed-start so capacity releases via the same path normal
