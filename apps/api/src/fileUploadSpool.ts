@@ -1,0 +1,184 @@
+import { mkdir, open, rm, type FileHandle } from 'node:fs/promises';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { MAX_REQUEST_BODY_BYTES } from './limits';
+
+const intEnv = (name: string, fallback: number) => {
+  const value = Number(process.env[name]);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+};
+
+/** Root-disk staging, never the process heap or a tmpfs default. */
+let fileUploadSpoolDir = process.env.PT_FILE_UPLOAD_SPOOL_DIR || '/var/lib/platinum/file-upload-spool';
+export const FILE_UPLOAD_SPOOL_DIR = fileUploadSpoolDir;
+export const FILE_UPLOAD_SPOOL_BYTES = intEnv('PT_FILE_UPLOAD_SPOOL_BYTES', MAX_REQUEST_BODY_BYTES * 2);
+export const FILE_UPLOAD_SPOOL_MAX_ACTIVE = intEnv('PT_FILE_UPLOAD_SPOOL_MAX_ACTIVE', 4);
+export const FILE_UPLOAD_SPOOL_MAX_WAITERS = intEnv('PT_FILE_UPLOAD_SPOOL_MAX_WAITERS', 64);
+export const FILE_UPLOAD_SPOOL_WAIT_MS = intEnv('PT_FILE_UPLOAD_SPOOL_WAIT_MS', 15_000);
+export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 64 * 1024;
+// A request parser handing us a giant allocation would defeat the disk spool.
+// Bun HTTP bodies normally arrive in much smaller pieces; fail closed if that
+// transport contract ever changes rather than retaining an arbitrary backing
+// store in the control-plane heap.
+export const FILE_UPLOAD_SPOOL_MAX_INPUT_CHUNK_BYTES = 1024 * 1024;
+
+export class FileUploadSpoolExhausted extends Error {
+  readonly code = 'overloaded';
+  readonly retryAfterS = 1;
+  constructor() { super('file upload spool is busy, retry shortly'); }
+}
+export class FileUploadTooLarge extends Error {
+  constructor() { super(`file too large: maximum is ${MAX_REQUEST_BODY_BYTES} bytes`); }
+}
+export class FileUploadLengthMismatch extends Error {
+  constructor() { super('upload body length does not match Content-Length'); }
+}
+
+type Waiter = { bytes: number; resolve: (release: () => void) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+let usedBytes = 0;
+let active = 0;
+const waiters: Waiter[] = [];
+
+function canGrant(bytes: number) {
+  return active < FILE_UPLOAD_SPOOL_MAX_ACTIVE && usedBytes + bytes <= FILE_UPLOAD_SPOOL_BYTES;
+}
+function grant(bytes: number) {
+  usedBytes += bytes;
+  active++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    usedBytes -= bytes;
+    active--;
+    drain();
+  };
+}
+function drain() {
+  while (waiters.length && canGrant(waiters[0].bytes)) {
+    const waiter = waiters.shift()!;
+    clearTimeout(waiter.timer);
+    waiter.resolve(grant(waiter.bytes));
+  }
+}
+
+/** Reserve both a spool slot and its maximum on-disk footprint before reading. */
+export function acquireFileUploadSpool(bytes: number, waitMs = FILE_UPLOAD_SPOOL_WAIT_MS): Promise<() => void> {
+  const reserve = Number.isSafeInteger(bytes) && bytes >= 0 ? Math.min(bytes, MAX_REQUEST_BODY_BYTES) : MAX_REQUEST_BODY_BYTES;
+  if (reserve > FILE_UPLOAD_SPOOL_BYTES) return Promise.reject(new FileUploadSpoolExhausted());
+  if (!waiters.length && canGrant(reserve)) return Promise.resolve(grant(reserve));
+  if (waiters.length >= FILE_UPLOAD_SPOOL_MAX_WAITERS) return Promise.reject(new FileUploadSpoolExhausted());
+  return new Promise((resolve, reject) => {
+    const waiter: Waiter = { bytes: reserve, resolve, reject, timer: undefined as any };
+    waiter.timer = setTimeout(() => {
+      const index = waiters.indexOf(waiter);
+      if (index < 0) return;
+      waiters.splice(index, 1);
+      reject(new FileUploadSpoolExhausted());
+      drain();
+    }, waitMs);
+    waiters.push(waiter);
+  });
+}
+
+export type FileUploadSpool = {
+  readonly path: string;
+  readonly size: number;
+  openReadable(): Promise<ReadableStream<Uint8Array>>;
+  dispose(): Promise<void>;
+};
+
+const abortError = () => Object.assign(new Error('upload aborted'), { name: 'AbortError' });
+
+/**
+ * Fully receive and validate a file upload before the guest sees write_file.
+ * A disconnect therefore leaves an existing guest destination untouched.
+ */
+export async function spoolFileUpload(
+  body: ReadableStream<Uint8Array> | null,
+  declaredLength: number | null,
+  signal?: AbortSignal,
+): Promise<FileUploadSpool> {
+  const declared = declaredLength !== null && Number.isSafeInteger(declaredLength) && declaredLength >= 0 ? declaredLength : null;
+  if (declared !== null && declared > MAX_REQUEST_BODY_BYTES) throw new FileUploadTooLarge();
+  const releaseReservation = await acquireFileUploadSpool(declared ?? MAX_REQUEST_BODY_BYTES);
+  let file: FileHandle | undefined;
+  let path = '';
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try { await file?.close(); } catch {}
+    file = undefined;
+    if (path) await rm(path, { force: true }).catch(() => {});
+    releaseReservation();
+  };
+  try {
+    if (signal?.aborted) throw abortError();
+    await mkdir(fileUploadSpoolDir, { recursive: true, mode: 0o700 });
+    path = join(fileUploadSpoolDir, `${randomUUID()}.upload`);
+    file = await open(path, 'wx', 0o600);
+    const reader = body?.getReader();
+    let size = 0;
+    try {
+      while (reader) {
+        if (signal?.aborted) throw abortError();
+        const next = await reader.read();
+        if (next.done) break;
+        const value = next.value;
+        if (!value?.byteLength) continue;
+        if (value.byteLength > FILE_UPLOAD_SPOOL_MAX_INPUT_CHUNK_BYTES) throw new Error('upload transport chunk exceeds bounded spool input');
+        if (size + value.byteLength > MAX_REQUEST_BODY_BYTES) throw new FileUploadTooLarge();
+        for (let offset = 0; offset < value.byteLength;) {
+          const end = Math.min(value.byteLength, offset + FILE_UPLOAD_SPOOL_CHUNK_BYTES);
+          const { bytesWritten } = await file.write(value.subarray(offset, end));
+          if (bytesWritten !== end - offset) throw new Error('short file upload spool write');
+          offset = end;
+        }
+        size += value.byteLength;
+      }
+    } catch (error) {
+      await reader?.cancel(error).catch(() => {});
+      throw error;
+    } finally {
+      reader?.releaseLock();
+    }
+    if (declared !== null && size !== declared) throw new FileUploadLengthMismatch();
+    await file.close();
+    file = undefined;
+    return {
+      path,
+      size,
+      async openReadable() {
+        const input = await open(path, 'r');
+        let position = 0;
+        let closed = false;
+        const close = async () => { if (!closed) { closed = true; await input.close().catch(() => {}); } };
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              if (position >= size) { await close(); controller.close(); return; }
+              const buffer = new Uint8Array(Math.min(FILE_UPLOAD_SPOOL_CHUNK_BYTES, size - position));
+              const { bytesRead } = await input.read(buffer, 0, buffer.byteLength, position);
+              if (!bytesRead) throw new Error('truncated file upload spool');
+              position += bytesRead;
+              controller.enqueue(buffer.subarray(0, bytesRead));
+            } catch (error) { await close(); controller.error(error); }
+          },
+          async cancel() { await close(); },
+        });
+      },
+      dispose,
+    };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+export function fileUploadSpoolStats() { return { usedBytes, active, waiters: waiters.length }; }
+export function _resetFileUploadSpoolForTests() {
+  for (const waiter of waiters.splice(0)) { clearTimeout(waiter.timer); waiter.reject(new FileUploadSpoolExhausted()); }
+  usedBytes = 0; active = 0;
+}
+export function _setFileUploadSpoolDirForTests(path: string) { fileUploadSpoolDir = path; }

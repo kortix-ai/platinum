@@ -24,6 +24,7 @@
 // configuration mismatch into an outage.
 
 import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { createDirectResponseBridge, DIRECT_RESPONSE_HIGH_WATER_BYTES } from './directResponse';
 
 function parseBytes(raw: string | undefined, dflt: number): number {
   const v = Number(raw);
@@ -34,6 +35,11 @@ export const BODY_BUDGET_BYTES = parseBytes(process.env.PT_BODY_BUDGET_BYTES, 12
 export const BODY_BUDGET_WAIT_MS = parseBytes(process.env.PT_BODY_BUDGET_WAIT_MS, 15_000);
 /** A queue is itself retained request state; never let an overload turn it unbounded. */
 export const BODY_BUDGET_MAX_WAITERS = parseBytes(process.env.PT_BODY_BUDGET_MAX_WAITERS, 512);
+export const BODY_BUDGET_STREAM_CHUNK_BYTES = parseBytes(process.env.PT_BODY_BUDGET_STREAM_CHUNK_BYTES, 64 * 1024);
+/** Even zero-byte responses consume an HTTP socket and native transport state. */
+export const BODY_BUDGET_MAX_ACTIVE_TRANSFERS = parseBytes(process.env.PT_BODY_BUDGET_MAX_ACTIVE_TRANSFERS, 32);
+/** Per direct response: native sink, bridge queue, and one producer chunk. */
+export const BODY_BUDGET_TRANSFER_ENVELOPE_BYTES = parseBytes(process.env.PT_BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, 2 * 1024 * 1024);
 
 // What a body with NO declared Content-Length reserves while it is being read.
 //
@@ -75,11 +81,18 @@ export interface BodyBudgetLease {
   readonly heldBytes: number;
 }
 
-type Waiter = { bytes: number; resolve: (lease: BodyBudgetLease) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; since: number };
+type Waiter = { bytes: number; resolve: (lease: BodyBudgetLease) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; since: number; signal?: AbortSignal; onAbort?: () => void };
 
 let inUse = 0;
 const waiters: Waiter[] = [];
+type TransferWaiter = { resolve: (release: () => void) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; since: number; signal?: AbortSignal; onAbort?: () => void };
+let activeTransfers = 0;
+const transferWaiters: TransferWaiter[] = [];
 const stats = { admitted: 0, waited: 0, refused: 0, settled: 0, peakInUse: 0, peakWaiters: 0 };
+
+function finiteBytes(bytes: number): number {
+  return Number.isFinite(bytes) && bytes >= 0 ? Math.floor(bytes) : 0;
+}
 
 function grant(bytes: number): BodyBudgetLease {
   let held = bytes;
@@ -94,14 +107,14 @@ function grant(bytes: number): BodyBudgetLease {
     held = 0;
     drain();
   }) as BodyBudgetLease;
-  // The reservation was a GUESS (a declared content-length, or the pre-charge
-  // below when nothing was declared). `settle` replaces it with what the body
-  // actually weighs once it is in memory. It never waits and never refuses:
-  // the bytes are already allocated, so the only useful thing left to do is
-  // account for them truthfully and hand back what was over-reserved.
+  // The reservation was a guess (a declared content-length, or the pre-charge
+  // below when nothing was declared). `settle` corrects it once bytes exist.
+  // It may refuse a growth that would exceed the global cap: callers must not
+  // allocate beyond their reservation and then call settle as an afterthought.
   release.settle = (actualBytes: number) => {
     if (released) return;
-    const next = Math.min(Math.max(0, Math.floor(actualBytes)), BODY_BUDGET_BYTES);
+    if (!Number.isFinite(actualBytes) || actualBytes < 0) throw new Error(`invalid settled body size ${actualBytes}`);
+    const next = Math.min(Math.floor(actualBytes), BODY_BUDGET_BYTES);
     if (next === held) return;
     // A pre-charge is not permission to allocate past the global ceiling.
     // Callers with an unknown-length source must either stream bounded chunks
@@ -126,8 +139,49 @@ function drain() {
   while (waiters.length && inUse + waiters[0].bytes <= BODY_BUDGET_BYTES) {
     const w = waiters.shift()!;
     clearTimeout(w.timer);
+    w.signal?.removeEventListener('abort', w.onAbort!);
     w.resolve(grant(w.bytes));
   }
+}
+
+/**
+ * Transfer an already-admitted body through the bounded direct HTTP bridge.
+ * The lease is deliberately released by `onSettled`, after Bun's native sink
+ * has finished or the client cancellation path has cleared it — handler return
+ * and producer enqueue are both too early. Each bridge queue item owns a fresh
+ * small allocation so it cannot retain a 256 MiB source backing store.
+ */
+export function directBudgetedResponseBody(source: Uint8Array | ReadableStream<Uint8Array>, release: (() => void) | undefined): ReadableStream<Uint8Array> {
+  const reader = source instanceof Uint8Array
+    ? new ReadableStream<Uint8Array>({ start(c) { c.enqueue(source); c.close(); } }).getReader()
+    : source.getReader();
+  const bridge = createDirectResponseBridge({
+    highWaterBytes: DIRECT_RESPONSE_HIGH_WATER_BYTES,
+    onCancel: (reason) => { reader.cancel(reason).catch(() => {}); },
+    onSettled: () => release?.(),
+  });
+  void (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value?.byteLength) continue;
+        for (let offset = 0; offset < value.byteLength;) {
+          const end = Math.min(value.byteLength, offset + BODY_BUDGET_STREAM_CHUNK_BYTES);
+          // slice, rather than subarray: a queued chunk must not retain a
+          // large producer allocation after the producer advances.
+          const accepted = bridge.write(value.slice(offset, end));
+          offset = end;
+          if (!accepted) await bridge.waitForDrain();
+        }
+      }
+      bridge.close();
+    } catch (e) {
+      try { await reader.cancel(e); } catch {}
+      bridge.error(e);
+    }
+  })();
+  return bridge.stream;
 }
 
 /** The bytes a request wants to hold, clamped to what the budget could ever admit. */
@@ -140,8 +194,9 @@ export function budgetBytesFor(declared: number | null | undefined, fallback = M
  * Admit `bytes` of in-memory body. Resolves to a lease (release is idempotent);
  * rejects with BodyBudgetExhausted after `waitMs` in the queue.
  */
-export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): Promise<BodyBudgetLease> {
-  const want = Math.min(Math.max(0, Math.floor(bytes)), BODY_BUDGET_BYTES);
+export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS, signal?: AbortSignal): Promise<BodyBudgetLease> {
+  if (signal?.aborted) return Promise.reject(Object.assign(new Error('body admission aborted'), { name: 'AbortError' }));
+  const want = Math.min(finiteBytes(bytes), BODY_BUDGET_BYTES);
   if (!waiters.length && inUse + want <= BODY_BUDGET_BYTES) {
     return Promise.resolve(grant(want));
   }
@@ -153,10 +208,12 @@ export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): 
   return new Promise<BodyBudgetLease>((resolve, reject) => {
     const w: Waiter = {
       bytes: want, resolve, reject, since: Date.now(),
+      signal,
       timer: setTimeout(() => {
         const i = waiters.indexOf(w);
         if (i < 0) return;
         waiters.splice(i, 1);
+        w.signal?.removeEventListener('abort', w.onAbort!);
         stats.refused++;
         reject(new BodyBudgetExhausted(want, Date.now() - w.since));
         // The expired head may have been blocking a smaller follower behind
@@ -164,18 +221,75 @@ export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): 
         drain();
       }, waitMs),
     };
+    w.onAbort = () => {
+      const i = waiters.indexOf(w);
+      if (i < 0) return;
+      waiters.splice(i, 1); clearTimeout(w.timer);
+      reject(Object.assign(new Error('body admission aborted'), { name: 'AbortError' }));
+      drain();
+    };
+    signal?.addEventListener('abort', w.onAbort, { once: true });
     waiters.push(w);
     if (waiters.length > stats.peakWaiters) stats.peakWaiters = waiters.length;
   });
 }
 
 export function bodyBudgetStats() {
-  return { budgetBytes: BODY_BUDGET_BYTES, inUseBytes: inUse, waiters: waiters.length, ...stats };
+  return { budgetBytes: BODY_BUDGET_BYTES, inUseBytes: inUse, waiters: waiters.length,
+    activeTransfers, transferWaiters: transferWaiters.length,
+    transferEnvelopeBytes: activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, ...stats };
+}
+
+function grantTransfer(): () => void {
+  activeTransfers++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeTransfers--;
+    const next = transferWaiters.shift();
+    if (!next) return;
+    clearTimeout(next.timer);
+    next.signal?.removeEventListener('abort', next.onAbort!);
+    next.resolve(grantTransfer());
+  };
+}
+
+/**
+ * Reserve one bounded response-transport envelope before opening a file stream.
+ * A slot represents BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, independently capped
+ * at 32, so streamed files account for the direct queue/native tail they retain
+ * without pretending the entire on-disk file lives in process memory.
+ */
+export function acquireBodyTransfer(waitMs = BODY_BUDGET_WAIT_MS, signal?: AbortSignal): Promise<() => void> {
+  if (signal?.aborted) return Promise.reject(Object.assign(new Error('transport admission aborted'), { name: 'AbortError' }));
+  if (!transferWaiters.length && activeTransfers < BODY_BUDGET_MAX_ACTIVE_TRANSFERS) return Promise.resolve(grantTransfer());
+  if (transferWaiters.length >= BODY_BUDGET_MAX_WAITERS) return Promise.reject(new BodyBudgetExhausted(0, 0));
+  return new Promise<() => void>((resolve, reject) => {
+    const w: TransferWaiter = { resolve, reject, since: Date.now(), timer: undefined as any, signal };
+    w.timer = setTimeout(() => {
+      const i = transferWaiters.indexOf(w);
+      if (i < 0) return;
+      transferWaiters.splice(i, 1);
+      w.signal?.removeEventListener('abort', w.onAbort!);
+      reject(new BodyBudgetExhausted(0, Date.now() - w.since));
+    }, waitMs);
+    w.onAbort = () => {
+      const i = transferWaiters.indexOf(w);
+      if (i < 0) return;
+      transferWaiters.splice(i, 1); clearTimeout(w.timer);
+      reject(Object.assign(new Error('transport admission aborted'), { name: 'AbortError' }));
+    };
+    signal?.addEventListener('abort', w.onAbort, { once: true });
+    transferWaiters.push(w);
+  });
 }
 
 /** Test hook: return to an empty budget. */
 export function _resetBodyBudgetForTests() {
-  for (const w of waiters.splice(0)) { clearTimeout(w.timer); w.reject(new BodyBudgetExhausted(w.bytes, 0)); }
+  for (const w of waiters.splice(0)) { clearTimeout(w.timer); w.signal?.removeEventListener('abort', w.onAbort!); w.reject(new BodyBudgetExhausted(w.bytes, 0)); }
   inUse = 0;
+  for (const w of transferWaiters.splice(0)) { clearTimeout(w.timer); w.signal?.removeEventListener('abort', w.onAbort!); w.reject(new BodyBudgetExhausted(0, 0)); }
+  activeTransfers = 0;
   stats.admitted = 0; stats.waited = 0; stats.refused = 0; stats.settled = 0; stats.peakInUse = 0; stats.peakWaiters = 0;
 }

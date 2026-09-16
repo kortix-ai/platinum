@@ -9,6 +9,8 @@ package main
 //
 //   POST /v1/vsock-rpc/<sbx>           single request, single framed reply
 //                                       (ping / exec / stat / list / mkdir / delete / write_file)
+//   POST /v1/vsock-rpc-upload/<sbx>    framed write_file request, raw bytes
+//                                       streamed to the guest without ReadAll
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
 //   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe
@@ -43,6 +45,8 @@ import (
 // schema and docs/exec.md advertise. If this drops below that, execs in the gap
 // are accepted by the API and then killed here mid-flight.
 const execVsockDeadline = 305 * time.Second
+const maxWriteFileBytes = 128 * 1024 * 1024
+const maxWriteFileHeaderBytes = 64 * 1024
 
 // startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
 // plane forward framed-JSON RPCs to a sandbox's vsock socket. It exists so
@@ -221,6 +225,32 @@ func startVsockRPCProxy(addr string) {
 		_, _ = w.Write(reply)
 	})
 
+	// Upload path — unlike /v1/vsock-rpc, never ReadAll the raw write_file
+	// payload. The CP has already completed its bounded disk spool before it
+	// calls this endpoint; this handler only relays the declared byte count in
+	// io.CopyN's fixed buffer. Existing hosts retain the small legacy endpoint.
+	mux.HandleFunc("/v1/vsock-rpc-upload/", func(w http.ResponseWriter, r *http.Request) {
+		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc-upload/")
+		if !ok {
+			return
+		}
+		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(120 * time.Second))
+		reply, err := relayWriteFileUpload(conn, r.Body)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("vsock write_file upload: %v", err), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Pt-Sandbox", sandboxID)
+		_, _ = w.Write(reply)
+	})
+
 	// Stream path — for read_file. The agent's reply is one framed-JSON ack
 	// (ok/size/mode) followed by `size` raw bytes followed by socket close.
 	// We don't need to parse the frame here; we just pipe everything we read
@@ -257,7 +287,10 @@ func startVsockRPCProxy(addr string) {
 		// Pipe vsock → HTTP body. io.CopyN with a LimitReader caps it at the
 		// max read size. The agent closes the socket after sending size bytes,
 		// which surfaces as io.EOF here — that's the normal happy-path end.
-		n, copyErr := io.Copy(w, io.LimitReader(conn, int64(maxReadFileBytes)+4))
+		// Include the 4-byte frame prefix and bounded acknowledgement in the
+		// transport cap. The previous +4 limit truncated a valid exact-256MiB
+		// file after its acknowledgement bytes had already consumed the budget.
+		n, copyErr := io.Copy(w, io.LimitReader(conn, int64(maxReadFileBytes)+4+maxWriteFileHeaderBytes))
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -391,6 +424,77 @@ func startVsockRPCProxy(addr string) {
 	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
 	}
+}
+
+type writeFileUploadHeader struct {
+	Op   string `json:"op"`
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
+// relayWriteFileUpload validates the tiny framed RPC header, then copies the
+// exact declared payload directly from HTTP to vsock. It deliberately has no
+// knowledge of the destination path beyond the guest protocol: the guest is
+// still the authority for path validation and the final write acknowledgement.
+func relayWriteFileUpload(conn net.Conn, body io.Reader) ([]byte, error) {
+	var prefix [4]byte
+	if _, err := io.ReadFull(body, prefix[:]); err != nil {
+		return nil, fmt.Errorf("read write_file header length: %w", err)
+	}
+	headerLen := binary.BigEndian.Uint32(prefix[:])
+	if headerLen == 0 || headerLen > maxWriteFileHeaderBytes {
+		return nil, fmt.Errorf("invalid write_file header length %d", headerLen)
+	}
+	headerBody := make([]byte, headerLen)
+	if _, err := io.ReadFull(body, headerBody); err != nil {
+		return nil, fmt.Errorf("read write_file header: %w", err)
+	}
+	var request writeFileUploadHeader
+	if err := json.Unmarshal(headerBody, &request); err != nil {
+		return nil, fmt.Errorf("parse write_file header: %w", err)
+	}
+	if request.Op != "write_file" || request.Path == "" || request.Size < 0 || request.Size > maxWriteFileBytes {
+		return nil, fmt.Errorf("invalid write_file request")
+	}
+	if err := writeAll(conn, prefix[:]); err != nil {
+		return nil, fmt.Errorf("write guest header length: %w", err)
+	}
+	if err := writeAll(conn, headerBody); err != nil {
+		return nil, fmt.Errorf("write guest header: %w", err)
+	}
+	if copied, err := io.CopyN(conn, body, request.Size); err != nil {
+		return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, err)
+	}
+	var replyPrefix [4]byte
+	if _, err := io.ReadFull(conn, replyPrefix[:]); err != nil {
+		return nil, fmt.Errorf("read guest acknowledgement length: %w", err)
+	}
+	replyLen := binary.BigEndian.Uint32(replyPrefix[:])
+	if replyLen > maxWriteFileHeaderBytes {
+		return nil, fmt.Errorf("oversized guest acknowledgement %d", replyLen)
+	}
+	reply := make([]byte, 4+int(replyLen))
+	copy(reply, replyPrefix[:])
+	if _, err := io.ReadFull(conn, reply[4:]); err != nil {
+		return nil, fmt.Errorf("read guest acknowledgement: %w", err)
+	}
+	return reply, nil
+}
+
+func writeAll(writer io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := writer.Write(data)
+		if n > 0 {
+			data = data[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 // shareHandler serves the per-sandbox virtio-fs share file ops

@@ -1,0 +1,52 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests,
+  fileUploadSpoolStats, FILE_UPLOAD_SPOOL_CHUNK_BYTES,
+  FileUploadLengthMismatch, spoolFileUpload,
+} from './fileUploadSpool';
+
+let root = '';
+beforeEach(() => {
+  root = mkdtempSync('/tmp/pt-file-upload-spool-');
+  _setFileUploadSpoolDirForTests(root);
+  _resetFileUploadSpoolForTests();
+});
+afterEach(() => { _resetFileUploadSpoolForTests(); rmSync(root, { recursive: true, force: true }); });
+
+const streamOf = (...chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({
+  start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close(); },
+});
+
+test('chunked file uploads spool to disk and replay in bounded chunks', async () => {
+  const source = new Uint8Array(FILE_UPLOAD_SPOOL_CHUNK_BYTES * 2 + 7).map((_, i) => i % 251);
+  const spool = await spoolFileUpload(streamOf(source.subarray(0, 11), source.subarray(11)), source.byteLength);
+  try {
+    expect(fileUploadSpoolStats()).toMatchObject({ active: 1, usedBytes: source.byteLength });
+    const reader = (await spool.openReadable()).getReader();
+    const received: Uint8Array[] = [];
+    for (;;) {
+      const item = await reader.read();
+      if (item.done) break;
+      expect(item.value.byteLength).toBeLessThanOrEqual(FILE_UPLOAD_SPOOL_CHUNK_BYTES);
+      received.push(item.value);
+    }
+    const merged = new Uint8Array(source.byteLength); let at = 0;
+    for (const chunk of received) { merged.set(chunk, at); at += chunk.byteLength; }
+    expect(merged).toEqual(source);
+  } finally { await spool.dispose(); }
+  expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
+  expect(readdirSync(root)).toEqual([]);
+});
+
+test('a truncated client body is removed before any guest write can begin', async () => {
+  await expect(spoolFileUpload(streamOf(new Uint8Array([1, 2])), 3)).rejects.toBeInstanceOf(FileUploadLengthMismatch);
+  expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
+  expect(readdirSync(root)).toEqual([]);
+});
+
+test('unknown-length chunked uploads are accepted and given their actual replay size', async () => {
+  const spool = await spoolFileUpload(streamOf(new Uint8Array([1]), new Uint8Array([2, 3])), null);
+  try { expect(spool.size).toBe(3); } finally { await spool.dispose(); }
+});

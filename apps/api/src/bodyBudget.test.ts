@@ -1,5 +1,5 @@
 import { test, expect, beforeEach } from 'bun:test';
-import { acquireBodyBudget, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, _resetBodyBudgetForTests } from './bodyBudget';
+import { acquireBodyBudget, acquireBodyTransfer, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, BODY_BUDGET_MAX_ACTIVE_TRANSFERS, BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, BODY_BUDGET_STREAM_CHUNK_BYTES, directBudgetedResponseBody, _resetBodyBudgetForTests } from './bodyBudget';
 
 beforeEach(() => _resetBodyBudgetForTests());
 
@@ -86,7 +86,7 @@ test('a settle that frees room admits the waiters it unblocks', async () => {
   expect(bodyBudgetStats().inUseBytes).toBe(0);
 });
 
-test('a settle that grows is accounted, never refused — the bytes already exist', async () => {
+test('a settle that fits the remaining budget is accounted', async () => {
   const lease = await acquireBodyBudget(100);
   lease.settle(5_000_000);
   expect(bodyBudgetStats().inUseBytes).toBe(5_000_000);
@@ -104,6 +104,14 @@ test('a late unknown-length settlement never lets aggregate held bytes exceed th
   first(); rest();
 });
 
+test('non-finite admission and settlement values cannot poison global accounting', async () => {
+  const lease = await acquireBodyBudget(Number.NaN);
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+  expect(() => lease.settle(Number.POSITIVE_INFINITY)).toThrow('invalid settled body size');
+  lease();
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+});
+
 test('a timed-out head waiter immediately lets a smaller follower use already-free capacity', async () => {
   const held = await acquireBodyBudget(BODY_BUDGET_BYTES - 100);
   const tooLarge = acquireBodyBudget(101, 20);
@@ -112,6 +120,43 @@ test('a timed-out head waiter immediately lets a smaller follower use already-fr
   const admitted = await follower;
   expect(bodyBudgetStats().waiters).toBe(0);
   admitted(); held();
+});
+
+test('a direct file response preserves bytes and returns its lease after the bridge settles', async () => {
+  const data = new Uint8Array(BODY_BUDGET_STREAM_CHUNK_BYTES * 2 + 1).fill(7);
+  const lease = await acquireBodyBudget(data.byteLength);
+  const server = Bun.serve({ port: 0, fetch: () => new Response(directBudgetedResponseBody(data, lease)) });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}`);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(data);
+    expect(bodyBudgetStats().inUseBytes).toBe(0);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test('zero-byte transfer slots are bounded and wake one waiter on completion', async () => {
+  const held = await Promise.all(Array.from({ length: BODY_BUDGET_MAX_ACTIVE_TRANSFERS }, () => acquireBodyTransfer()));
+  const queued = acquireBodyTransfer(500);
+  await Bun.sleep(20);
+  expect(bodyBudgetStats()).toMatchObject({ activeTransfers: BODY_BUDGET_MAX_ACTIVE_TRANSFERS, transferWaiters: 1,
+    transferEnvelopeBytes: BODY_BUDGET_MAX_ACTIVE_TRANSFERS * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES });
+  held[0]();
+  const next = await queued;
+  next();
+  for (const release of held.slice(1)) release();
+  expect(bodyBudgetStats().activeTransfers).toBe(0);
+});
+
+test('an aborted transfer waiter is removed immediately and does not consume a later slot', async () => {
+  const held = await Promise.all(Array.from({ length: BODY_BUDGET_MAX_ACTIVE_TRANSFERS }, () => acquireBodyTransfer()));
+  const abort = new AbortController();
+  const waiting = acquireBodyTransfer(500, abort.signal);
+  abort.abort();
+  await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+  expect(bodyBudgetStats().transferWaiters).toBe(0);
+  for (const release of held) release();
+  expect(bodyBudgetStats().activeTransfers).toBe(0);
 });
 
 test('the budget admits far more than ten concurrent undeclared proxy bodies', async () => {

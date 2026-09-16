@@ -30,6 +30,10 @@ const GUEST_PORT = 18047;
 // the most that can remain after it pauses again.
 const VSOCK_SESSION_BUFFER_BYTES = 256 * 1024;
 const MAX_STREAM_RPC_ACK_BYTES = 64 * 1024;
+// Older host agents only expose /v1/vsock-rpc, which reads its request into a
+// 16 MiB host allocation. Leave margin for the framed header and keep that
+// legacy path for small uploads while larger files require the streaming route.
+const LEGACY_PROXY_WRITE_MAX_BYTES = 15 * 1024 * 1024;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
 const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
@@ -701,7 +705,9 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
   }
   await fill(4 + n);
   if (buf.length < 4 + n) throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`);
-  const ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A;
+  let ack: A;
+  try { ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A; }
+  catch (e) { reader.cancel(e).catch(() => {}); throw e; }
   if (!ack.ok) { reader.cancel().catch(() => {}); throw new Error(ack.error || 'rpc failed'); }
   const rawSize = bodyBytesOf(ack);
   if (!Number.isSafeInteger(rawSize) || rawSize < 0) {
@@ -730,6 +736,158 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
     reader.cancel().catch(() => {});
     return { ack, data, release };
   } catch (e) { release?.(); throw e; }
+}
+
+/** Parse the framed acknowledgement, then expose its payload without buffering it. */
+export async function readProxyReplyStream<A extends { ok: boolean; error?: string }>(
+  r: Response,
+  bodyBytesOf: (ack: A) => number,
+  admit?: AdmitBytes,
+  maxBytes = MAX_BUFFERED_FILE_BYTES,
+  onDone?: () => void,
+): Promise<{ ack: A; body: ReadableStream<Uint8Array>; release?: () => void }> {
+  if (!r.body) throw new Error('vsock rpc proxy: no response body');
+  const reader = r.body.getReader();
+  let buf = new Uint8Array(0);
+  let done = false;
+  const cleanup = () => { try { onDone?.(); } catch {} };
+  const fill = async (need: number) => {
+    while (buf.length < need && !done) {
+      const { value, done: d } = await reader.read();
+      if (d) { done = true; break; }
+      if (value?.length) {
+        const next = new Uint8Array(buf.length + value.length);
+        next.set(buf); next.set(value, buf.length); buf = next;
+      }
+    }
+  };
+  await fill(4);
+  if (buf.length < 4) { cleanup(); throw new Error(`short rpc reply (${buf.length}B)`); }
+  const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+  if (n > MAX_STREAM_RPC_ACK_BYTES) { reader.cancel().catch(() => {}); cleanup(); throw new Error(`oversized streamed rpc ack ${n} > ${MAX_STREAM_RPC_ACK_BYTES}`); }
+  await fill(4 + n);
+  if (buf.length < 4 + n) { cleanup(); throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`); }
+  let ack: A;
+  try { ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A; }
+  catch (e) { reader.cancel(e).catch(() => {}); cleanup(); throw e; }
+  if (!ack.ok) { reader.cancel().catch(() => {}); cleanup(); throw new Error(ack.error || 'rpc failed'); }
+  const size = bodyBytesOf(ack);
+  if (!Number.isSafeInteger(size) || size < 0) { reader.cancel().catch(() => {}); cleanup(); throw new Error(`invalid rpc body size ${size}`); }
+  if (size > maxBytes) { reader.cancel().catch(() => {}); cleanup(); throw new Error(`file too large: ${size} > ${maxBytes}`); }
+  let release: (() => void) | undefined;
+  try { if (admit) release = await admit(size); }
+  catch (e) { reader.cancel().catch(() => {}); cleanup(); throw e; }
+  let pending = buf.subarray(4 + n);
+  let remaining = size;
+  const fail = (controller: ReadableStreamDefaultController<Uint8Array>, error: Error) => {
+    try { controller.error(error); } catch {}
+    reader.cancel(error).catch(() => {}); cleanup();
+  };
+  return { ack, release, body: new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (remaining === 0) { await reader.cancel(); cleanup(); controller.close(); return; }
+        while (!pending.length) {
+          const next = await reader.read();
+          if (next.done) { fail(controller, new Error(`truncated rpc body ${size - remaining} < ${size}`)); return; }
+          pending = next.value ?? new Uint8Array(0);
+        }
+        if (pending.length > remaining) { fail(controller, new Error(`extra rpc body bytes after ${size}`)); return; }
+        const take = Math.min(pending.length, remaining, BODY_STREAM_CHUNK_BYTES);
+        controller.enqueue(pending.slice(0, take));
+        pending = pending.slice(take);
+        remaining -= take;
+      } catch (e: any) { fail(controller, e instanceof Error ? e : new Error(String(e))); }
+    },
+    cancel(reason) { reader.cancel(reason).catch(() => {}); cleanup(); },
+  }) };
+}
+
+const BODY_STREAM_CHUNK_BYTES = 64 * 1024;
+
+function sessionFileStream(sess: Session, sourceBytes: number, skipBytes: number, outputBytes: number): ReadableStream<Uint8Array> {
+  let sourceRemaining = sourceBytes;
+  let skip = skipBytes;
+  let outputRemaining = outputBytes;
+  let closed = false;
+  const close = () => { if (!closed) { closed = true; sess.close(); } };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (outputRemaining === 0) { close(); controller.close(); return; }
+        while (skip > 0) {
+          const n = Math.min(skip, sourceRemaining, BODY_STREAM_CHUNK_BYTES);
+          if (!n) throw new Error('truncated rpc body while skipping range');
+          await sess.readBytes(n); sourceRemaining -= n; skip -= n;
+        }
+        const n = Math.min(outputRemaining, sourceRemaining, BODY_STREAM_CHUNK_BYTES);
+        if (!n) throw new Error('truncated rpc body');
+        const bytes = await sess.readBytes(n);
+        sourceRemaining -= n; outputRemaining -= n;
+        controller.enqueue(bytes);
+      } catch (e) { close(); controller.error(e); }
+    },
+    cancel() { close(); },
+  });
+}
+
+function sliceReadableStream(source: ReadableStream<Uint8Array>, skipBytes: number, outputBytes: number): ReadableStream<Uint8Array> {
+  const reader = source.getReader(); let skip = skipBytes; let remaining = outputBytes;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (remaining === 0) { await reader.cancel(); controller.close(); return; }
+        for (;;) {
+          const item = await reader.read();
+          if (item.done) { controller.error(new Error('truncated rpc body while reading range')); return; }
+          let chunk = item.value;
+          if (skip) { const n = Math.min(skip, chunk.length); skip -= n; chunk = chunk.subarray(n); if (!chunk.length) continue; }
+          const out = chunk.slice(0, Math.min(chunk.length, remaining));
+          remaining -= out.length;
+          controller.enqueue(out);
+          return;
+        }
+      } catch (e) { controller.error(e); }
+    },
+    cancel(reason) { reader.cancel(reason).catch(() => {}); },
+  });
+}
+
+export async function readFileStream(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes, range?: { offset: number; length: number }): Promise<{ size: number; mode: number; body: ReadableStream<Uint8Array>; returned: number; eof: boolean; release?: () => void }> {
+  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, path, timeoutMs, admit, range);
+  const sess = await openSession(sandboxId, timeoutMs);
+  try {
+    await sess.send(jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) }));
+    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>();
+    if (!ack.ok) throw new Error(ack.error || 'read_file failed');
+    if (!Number.isSafeInteger(ack.size) || ack.size < 0 || (!range && ack.size > MAX_BUFFERED_FILE_BYTES)) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    const legacy = range && ack.returned === undefined;
+    const returned = range ? (legacy ? Math.max(0, Math.min(range.length, ack.size - range.offset)) : ack.returned) : ack.size;
+    if (!Number.isSafeInteger(returned) || returned! < 0 || returned! > MAX_BUFFERED_FILE_BYTES || (legacy && ack.size > MAX_BUFFERED_FILE_BYTES)) throw new Error(`invalid ranged read size ${returned}`);
+    const release = admit ? await admit(legacy ? ack.size : returned!) : undefined;
+    const sourceBytes = legacy ? ack.size : returned!;
+    const body = sessionFileStream(sess, sourceBytes, legacy ? range!.offset : 0, returned!);
+    return { size: ack.size, mode: ack.mode, body, returned: returned!, eof: range ? (legacy ? range.offset + returned! >= ack.size : !!ack.eof) : true, release };
+  } catch (e) { sess.close(); throw e; }
+}
+
+async function readFileStreamViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes, range?: { offset: number; length: number }): Promise<{ size: number; mode: number; body: ReadableStream<Uint8Array>; returned: number; eof: boolean; release?: () => void }> {
+  const tlsOpts = await vsockProxyTLSOpts(); const proxyURL = await vsockProxyURLFor(sandboxId);
+  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, { method: 'POST', headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' }, body: jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) }), signal: ctl.signal, // @ts-ignore Bun pin
+      tls: tlsOpts });
+    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+    type Ack = { ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string };
+    const { ack, body: source, release } = await readProxyReplyStream<Ack>(r, (a) => a.returned === undefined ? a.size : a.returned, admit, MAX_BUFFERED_FILE_BYTES, () => clearTimeout(timer));
+    const legacy = range && ack.returned === undefined;
+    const returned = range ? (legacy ? Math.max(0, Math.min(range.length, ack.size - range.offset)) : ack.returned) : ack.size;
+    if (!Number.isSafeInteger(ack.size) || ack.size < 0 || (!range && ack.size > MAX_BUFFERED_FILE_BYTES) || !Number.isSafeInteger(returned) || returned! < 0 || returned! > MAX_BUFFERED_FILE_BYTES || (legacy && ack.size > MAX_BUFFERED_FILE_BYTES)) {
+      release?.(); await source.cancel('invalid ranged read size').catch(() => {}); throw new Error(`invalid ranged read size ${returned}`);
+    }
+    return { size: ack.size, mode: ack.mode, body: legacy ? sliceReadableStream(source, range!.offset, returned!) : source,
+      returned: returned!, eof: range ? (legacy ? range.offset + returned! >= ack.size : !!ack.eof) : true, release };
+  } catch (e) { clearTimeout(timer); throw e; }
 }
 
 async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
@@ -843,31 +1001,95 @@ async function readFileRangeViaProxy(sandboxId: string, path: string, offset: nu
   }
 }
 
-// writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
-// When VSOCK_PROXY_URL is set the whole `<json-hdr><data>` payload goes in one
-// HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
-// replies with a single framed-JSON ack which our proxy returns.
-export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
+function oneChunkStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({ start(controller) { if (bytes.byteLength) controller.enqueue(bytes); controller.close(); } });
+}
+
+function prefixedStream(prefix: Uint8Array, source: ReadableStream<Uint8Array>, expectedBytes: number): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let headerPending = true;
+  let remaining = expectedBytes;
+  let closed = false;
+  const cancel = async (reason?: unknown) => {
+    if (closed) return;
+    closed = true;
+    await reader.cancel(reason).catch(() => {});
+    reader.releaseLock();
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (headerPending) { headerPending = false; controller.enqueue(prefix); return; }
+        const next = await reader.read();
+        if (next.done) {
+          if (remaining !== 0) throw new Error(`write_file source truncated: ${expectedBytes - remaining} < ${expectedBytes}`);
+          await cancel(); controller.close(); return;
+        }
+        const bytes = next.value ?? new Uint8Array(0);
+        if (bytes.byteLength > remaining) throw new Error(`write_file source exceeds declared ${expectedBytes} bytes`);
+        remaining -= bytes.byteLength;
+        if (bytes.byteLength) controller.enqueue(bytes);
+      } catch (error) { await cancel(error); controller.error(error); }
+    },
+    async cancel(reason) { await cancel(reason); },
+  });
+}
+
+async function sendWriteFileSession(sess: Session, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number) {
+  const reader = body.getReader();
+  let remaining = size;
+  try {
+    await sess.send(jsonHeader({ op: 'write_file', path, size, mode }));
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      const value = next.value ?? new Uint8Array(0);
+      if (value.byteLength > remaining) throw new Error(`write_file source exceeds declared ${size} bytes`);
+      for (let offset = 0; offset < value.byteLength;) {
+        const end = Math.min(value.byteLength, offset + BODY_STREAM_CHUNK_BYTES);
+        await sess.send(value.subarray(offset, end));
+        offset = end;
+      }
+      remaining -= value.byteLength;
+    }
+    if (remaining !== 0) throw new Error(`write_file source truncated: ${size - remaining} < ${size}`);
+    const ack = await sess.readJSON<{ ok: boolean; error?: string }>();
+    if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Stream a fully validated source into write_file.  File-route callers spool
+ * the browser body first, so a client disconnect cannot make the guest's
+ * O_TRUNC-before-CopyN implementation destroy an existing destination.
+ */
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000): Promise<void> {
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) throw new Error(`invalid write_file size ${size}`);
   if (viaProxy(sandboxId)) {
-    const hdr = jsonHeader({ op: "write_file", path, size: body.length, mode });
-    const merged = new Uint8Array(hdr.length + body.length);
-    merged.set(hdr, 0); merged.set(body, hdr.length);
+    const hdr = jsonHeader({ op: 'write_file', path, size, mode });
     const tlsOpts = await vsockProxyTLSOpts();
     const proxyURL = await vsockProxyURLFor(sandboxId);
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
-      const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
+      const legacy = size <= LEGACY_PROXY_WRITE_MAX_BYTES;
+      const r = await fetch(`${proxyURL}/${legacy ? 'v1/vsock-rpc' : 'v1/vsock-rpc-upload'}/${encodeURIComponent(sandboxId)}`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
           'content-type': 'application/octet-stream',
         },
-        body: merged,
+        body: prefixedStream(hdr, body, size),
         signal: ctl.signal,
+        // @ts-ignore Bun fetch accepts stream request bodies.
+        duplex: 'half',
         // @ts-ignore Bun pin
         tls: tlsOpts,
       });
+      if (!legacy && r.status === 404) throw new Error('host vsock-rpc streaming upload endpoint is unavailable; update the host agent before uploading files');
       if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
       const raw = new Uint8Array(await r.arrayBuffer());
       if (raw.length < 4) throw new Error('write_file: short ack');
@@ -880,11 +1102,14 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
     }
   }
   const sess = await openSession(sandboxId, timeoutMs);
-  await sess.send(jsonHeader({ op: "write_file", path, size: body.length, mode }));
-  await sess.send(body);
-  const ack = await sess.readJSON<{ ok: boolean; error?: string }>();
-  sess.close();
-  if (!ack.ok) throw new Error(ack.error || "write_file failed");
+  try { await sendWriteFileSession(sess, path, body, size, mode); }
+  finally { sess.close(); }
+}
+
+// Compatibility wrapper for small internal callers.  The public files route
+// uses writeFileStream with a disk spool and never creates a merged payload.
+export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
+  await writeFileStream(sandboxId, path, oneChunkStream(body), body.byteLength, mode, timeoutMs);
 }
 
 // ───────────────────────── low-level session ─────────────────────────
