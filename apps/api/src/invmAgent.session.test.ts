@@ -75,3 +75,25 @@ test('a CONNECT reply may share a binary guest frame without applying the line c
   await expect(session.readJSON()).resolves.toEqual({ ok: true });
   session.close();
 });
+
+test('a file-protocol acknowledgement uses the compact cap and rejects truncation', async () => {
+  await listen('sbx_file_ack_cap', (socket) => {
+    socket.once('data', () => {
+      const oversized = Buffer.alloc(4); oversized.writeUInt32BE(64 * 1024 + 1, 0);
+      socket.write(Buffer.concat([Buffer.from('OK 18047\n'), oversized]));
+    });
+  });
+  const capped = await _openSessionForTests('sbx_file_ack_cap', 100);
+  await expect(capped.readJSON(64 * 1024)).rejects.toThrow('oversized JSON');
+  capped.close();
+
+  await listen('sbx_file_ack_short', (socket) => {
+    socket.once('data', () => {
+      const partial = Buffer.alloc(6); partial.writeUInt32BE(8, 0);
+      socket.end(Buffer.concat([Buffer.from('OK 18047\n'), partial]));
+    });
+  });
+  const truncated = await _openSessionForTests('sbx_file_ack_short', 100);
+  await expect(truncated.readJSON(64 * 1024)).rejects.toThrow('connection closed');
+  truncated.close();
+});

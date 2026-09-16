@@ -641,7 +641,7 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path }));
-    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; error?: string }>();
+    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || "read_file failed");
     if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
     const release = admit ? await admit(ack.size) : undefined;
@@ -875,7 +875,7 @@ export async function readFileStream(sandboxId: string, path: string, timeoutMs 
   const sess = await openSession(sandboxId, timeoutMs, signal);
   try {
     await sess.send(jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) }));
-    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>();
+    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || 'read_file failed');
     if (!Number.isSafeInteger(ack.size) || ack.size < 0 || (!range && ack.size > MAX_BUFFERED_FILE_BYTES)) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
     const legacy = range && ack.returned === undefined;
@@ -964,7 +964,7 @@ export async function readFileRange(
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path, offset, limit }));
-    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>();
+    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || "read_file failed");
     // Old-agent fallback: a guest agent without native ranged support ignores
     // offset/limit, streams the WHOLE file, and omits `returned` from the ack.
@@ -1120,7 +1120,7 @@ async function sendWriteFileSession(sess: Session, path: string, body: ReadableS
       remaining -= value.byteLength;
     }
     if (remaining !== 0) throw new Error(`write_file source truncated: ${size - remaining} < ${size}`);
-    const ack = await sess.readJSON<{ ok: boolean; error?: string }>();
+    const ack = await sess.readJSON<{ ok: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
   } finally {
     await reader.cancel().catch(() => {});
@@ -1180,7 +1180,7 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
 type Session = {
   send(buf: Uint8Array): Promise<void>;
   readBytes(n: number): Promise<Uint8Array>;
-  readJSON<T>(): Promise<T>;
+  readJSON<T>(maxBytes?: number): Promise<T>;
   close(): void;
 };
 
@@ -1379,11 +1379,12 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     tryFulfill();
   });
 
-  const readJSON = async <T>(): Promise<T> => {
+  const readJSON = async <T>(maxBytes = 16 * 1024 * 1024): Promise<T> => {
     const hdr = await readBytes(4);
     const dv = new DataView(hdr.buffer, hdr.byteOffset, 4);
     const n = dv.getUint32(0, false);
-    if (n > 16 * 1024 * 1024) throw new Error(`oversized JSON ${n}`);
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error(`invalid JSON cap ${maxBytes}`);
+    if (n > maxBytes) throw new Error(`oversized JSON ${n} > ${maxBytes}`);
     const body = await readBytes(n);
     return JSON.parse(new TextDecoder().decode(body)) as T;
   };
