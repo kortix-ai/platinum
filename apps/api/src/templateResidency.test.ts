@@ -131,7 +131,7 @@ describe('with buckets declared', () => {
     table.set('tpl_1:us-east', { bucket: 'platinum-prod-us', state: 'failed', error: 'chunk prod/chunks/abc is missing in the source bucket' });
     const d = await residencyFor(TPL, 'us-east') as any;
     expect(d.state).toBe('failed');
-    expect(d.error).toContain('NoSuchKey');
+    expect(d.error).toContain('prod/chunks/abc');
   });
 
   test('elsewhere with a ready copy: resident, payload bucket = the COPY\'s bucket', async () => {
