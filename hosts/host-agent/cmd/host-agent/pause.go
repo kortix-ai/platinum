@@ -498,7 +498,8 @@ func ramMbFromStopMeta(jailDir string) int {
 }
 
 // markStopSnapDiskOnly rewrites a sandbox's stop-meta so its NEXT start cold-
-// boots the kept rootfs instead of restoring the memory image.
+// boots the kept rootfs instead of restoring the memory image, AND tells the
+// control plane to forget its pointers to that image.
 //
 // It is called on exactly one path: a start that restored an image whose guest
 // turned out to hold a dead virtio-fs binding that could not be repaired. That
@@ -507,7 +508,29 @@ func ramMbFromStopMeta(jailDir string) int {
 // the tenant's retry fail identically, for ever. Discarding it makes the retry
 // work. The disk is untouched: the memory is what is thrown away, and the
 // caller says so in a host event and in the sandbox's error message.
+//
+// THE LOCAL FLAG ONLY BINDS THE NEXT START ON THIS HOST. stop-meta.json lives
+// in this host's jail directory, so a start scheduled onto a DIFFERENT host
+// never reads it: that host is handed the control plane's snap-refs and pulls
+// the image out of object storage with sandbox.fetch_snap. Condemning an image
+// locally while leaving those pointers live is how the poisoned image comes
+// back -- on a fresh host, where the same dead binding is restored again.
+//
+// The freshness guard does not cover this. It compares snap_refs_uploaded_at
+// against stopped_at, and a failed start keeps the existing stopped_at
+// (COALESCE, api/hosts.ts), so refs written by the last SUCCESSFUL stop still
+// read as fresh afterwards. Clearing the pointers is the only thing that ends
+// it. Nulling them is a DB-column clear only: no S3 object is deleted, because
+// CAS chunks are content-addressed and shared across sandboxes, templates and
+// orgs, so deleting one is never safe from a per-sandbox path.
 func markStopSnapDiskOnly(sandboxID string) error {
+	// Best-effort and FIRST: a failure here must not stop the local flag from
+	// being written, and the pointers are the half with the cross-host blast
+	// radius. The CP owns the fence -- only this sandbox's current host may
+	// clear them -- so an unauthorised or stale clear is refused there.
+	if err := postSnapRefsCleared(sandboxID); err != nil {
+		log.Printf("[host-agent] sandbox %s: could not clear the poisoned memory image's snap-refs; a cross-host start may still fetch it: %v", sandboxID, err)
+	}
 	path := filepath.Join(dataRoot, "vms", sandboxID, "stop-snap", "stop-meta.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
