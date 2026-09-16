@@ -4,7 +4,7 @@ import { capabilityLost } from './capabilityLoss';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
-import { bindServerRequest, responseStreamDiagnostics } from './responseStream';
+import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -3391,8 +3391,9 @@ const server = Bun.serve({
   // Second consumer, added later: this value is also the sandbox preview
   // proxy's effective upstream deadline. Bun aborts req.signal at
   // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort instead of running its own timer. Retuning this number for API
-  // reasons moves that bound too.
+  // that abort. Once a proxied body is open the timer is suspended and
+  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
+  // value for a silent upstream. Retuning this number moves that bound too.
   // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
@@ -3526,7 +3527,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal);
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 
@@ -3558,7 +3559,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal);
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 

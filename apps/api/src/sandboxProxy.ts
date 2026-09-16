@@ -2,6 +2,7 @@ import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 import { acquireProxyResponse, ProxyAdmissionRefused } from './proxyAdmission';
+import { SERVER_IDLE_TIMEOUT_S } from './limits';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
 // The point of running this on the CP is so that:
@@ -695,7 +696,7 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   }
 }
 
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal): Promise<Response> {
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => () => void): Promise<Response> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   const appHost = matchAppHost(incomingHost);
@@ -849,6 +850,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
       requestBodyLength,
       onTransferSettled: releaseTransfer,
       signal,
+      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: SERVER_IDLE_TIMEOUT_S * 1000 },
     });
   } catch (e) {
     releaseTransfer();
@@ -872,13 +874,39 @@ export const PROXY_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
 const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
 
 /**
+ * Bun.serve's idleTimeout counts only the server's own reads and writes, so a
+ * response write-blocked on a slow but progressing reader looks idle: with the
+ * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
+ * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
+ * closed the download silently (responseStream.ts has the /files account).
+ * A forward given `idle` therefore suspends the server timer while its body is
+ * open and bounds the body itself:
+ *  - paused (PROXY_RESPONSE_HIGH_WATER_BYTES queued, upstream paused): the
+ *    client must pull within `clientStallMs`. A live reader pulls each time it
+ *    has drained its buffers, so this is the slowest reader served
+ *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
+ *  - otherwise: upstream bytes or a pull within `upstreamIdleMs`, the bound
+ *    the server timer gave a silent upstream before.
+ * Once the body settles the server timer is re-armed (the suspend callback's
+ * restore) so what is still buffered must drain.
+ */
+export const PROXY_CLIENT_STALL_MS = 300_000;
+export type ProxyIdleControl = {
+  /** Suspend the server idle timeout; returns the restore, called once on settle. */
+  suspend: () => () => void;
+  upstreamIdleMs: number;
+  clientStallMs?: number;
+};
+
+/**
  * Forward one already-serialized HTTP/1.1 request over a raw TCP socket to the
  * host edge and stream the response back.
  *
- * What bounds the wait here (there are deliberately NO app-level timers):
+ * What bounds the wait here (no app-level dial or first-byte timer):
  *   1. the client AbortSignal, which fires on client disconnect AND at
  *      Bun.serve's idleTimeout + 1s (60s here, see server.ts) even for a
- *      patient client that never gives up. Measured on Bun 1.3.14.
+ *      patient client that never gives up. Measured on Bun 1.3.14. Once the
+ *      response body is open, `idle` replaces that timer (ProxyIdleControl).
  *   2. the response body's cancel() (below), which fires on a mid-stream
  *      client hangup.
  *   3. the kernel TCP retransmit budget (~75s) for a black-holed SYN.
@@ -904,6 +932,8 @@ export function forwardOverTcp(opts: {
   reqBodyStream?: ReadableStream<Uint8Array> | null;
   requestBodyLength?: number | null;
   signal?: AbortSignal;
+  /** Replace the server idle timeout with body-level limits while the body is open. */
+  idle?: ProxyIdleControl;
 }): Promise<Response> {
   const { hostname, port, reqBytes, reqBodyBytes, signal, onServed } = opts;
   let requestBytesReleased = false;
@@ -949,13 +979,19 @@ export function forwardOverTcp(opts: {
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let socketPaused = false;
     let forwardFinished = false;
+    // Body-level idle limits (ProxyIdleControl); armed only while the body is open.
+    let restoreIdle: (() => void) | undefined;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastProgressAt = 0;
+    let pausedAt = 0;
     activeTcpForwards++;
     const finishForward = () => {
       if (forwardFinished) return;
       forwardFinished = true;
       activeTcpForwards--;
       if (socketPaused) { socketPaused = false; pausedTcpForwards--; }
-      settleTransfer();
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+      try { settleTransfer(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(); } catch {} }
     };
     // Body framing — set after we parse the headers. Three paths:
     //   chunked:        Transfer-Encoding: chunked
@@ -1047,6 +1083,7 @@ export function forwardOverTcp(opts: {
     const pauseSocket = () => {
       if (socketPaused || dead) return;
       socketPaused = true;
+      pausedAt = Date.now();
       pausedTcpForwards++;
       try { sock?.pause?.(); } catch {}
     };
@@ -1204,10 +1241,28 @@ export function forwardOverTcp(opts: {
         return true;
       }
       body = 'open';
+      if (opts.idle) {
+        const { upstreamIdleMs, clientStallMs = PROXY_CLIENT_STALL_MS } = opts.idle;
+        // Checked on a coarse tick; a deadline is at most half the shorter limit late.
+        const tick = Math.max(50, Math.min(upstreamIdleMs, clientStallMs) / 2);
+        const check = () => {
+          idleTimer = undefined;
+          if (body !== 'open' || dead) return;
+          const now = Date.now();
+          const stalled = socketPaused;
+          const deadline = stalled ? pausedAt + clientStallMs : lastProgressAt + upstreamIdleMs;
+          if (now < deadline) { idleTimer = setTimeout(check, Math.min(tick, deadline - now)); return; }
+          console.warn(`[sbx-proxy] ${stalled ? `client read nothing for ${clientStallMs} ms` : `no progress for ${upstreamIdleMs} ms`}; closing ${hostname}:${port}`);
+          fail(stalled ? 'client-stalled' : 'response-idle', 504);
+        };
+        lastProgressAt = Date.now();
+        restoreIdle = opts.idle.suspend();
+        idleTimer = setTimeout(check, tick);
+      }
       const stream = new ReadableStream<Uint8Array>({
         start(c) { controller = c; },
         // The client drained below the high-water mark: read the upstream again.
-        pull() { resumeSocket(); },
+        pull() { lastProgressAt = Date.now(); resumeSocket(); },
         // Client disconnect (Bun >= 1.4.2 cancels the body) or a consumer that
         // gave up. Drop the upstream and release admission.
         cancel(reason) {
@@ -1266,6 +1321,7 @@ export function forwardOverTcp(opts: {
           if (dead) return;
           try {
             if (headersDone) {
+              lastProgressAt = Date.now();
               feedBody(new Uint8Array(chunk));
               return;
             }

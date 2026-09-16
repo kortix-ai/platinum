@@ -13,7 +13,7 @@ import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
-import { forwardViaRawSocket } from './rawHttpForward';
+import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -297,13 +297,16 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
   process.on(sig, async () => { await flushSentry(); process.exit(0); });
 }
 
+// Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
+// sandbox to come back. Default Bun idleTimeout is 10 s, which closes the
+// connection mid-resume. Lift it generously. An open guest response body
+// suspends it and uses it for a silent guest instead (rawHttpForward.ts).
+const EDGE_IDLE_TIMEOUT_S = Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5);
+
 const server = Bun.serve<WSData>({
   port: PORT,
   maxRequestBodySize: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
-  // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
-  // sandbox to come back. Default Bun idleTimeout is 10 s, which closes the
-  // connection mid-resume. Lift it generously.
-  idleTimeout: Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5),
+  idleTimeout: EDGE_IDLE_TIMEOUT_S,
   async fetch(req, srv) {
     const start = performance.now();
     // Bun normally gives fetch() an absolute request URL, but direct loopback
@@ -424,6 +427,7 @@ const server = Bun.serve<WSData>({
         body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
         signal:    req.signal,
         sandboxKey: parsed.shortId,
+        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_IDLE_TIMEOUT_S * 1000 },
       }), { justWoke, method: req.method, log: (l) => console.log(l) });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);

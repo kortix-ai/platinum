@@ -39,6 +39,50 @@ function indexOfCRLF(buf: Uint8Array): number {
   return -1;
 }
 
+/**
+ * Bun.serve's idleTimeout counts only the server's own reads and writes, so a
+ * response write-blocked on a slow but progressing reader looks idle: with the
+ * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
+ * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
+ * closed the download silently. A forward given `idle` suspends the server
+ * timer while its body is open and bounds the body itself:
+ *  - paused (EDGE_RESPONSE_HIGH_WATER_BYTES queued, guest paused): the client
+ *    must pull within `clientStallMs`. A live reader pulls each time it has
+ *    drained its buffers, so this is the slowest reader served
+ *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
+ *  - otherwise: guest bytes or a pull within `upstreamIdleMs`, the bound the
+ *    server timer gave a silent guest before.
+ * Once the body settles the server timer is re-armed (the suspend callback's
+ * restore) so what is still buffered must drain.
+ */
+export const EDGE_CLIENT_STALL_MS = 300_000;
+/** Bun caps a per-request timeout at 255 s. */
+export const EDGE_DRAIN_IDLE_TIMEOUT_S = 255;
+export type EdgeIdleControl = {
+  /** Suspend the server idle timeout; returns the restore, called once on settle. */
+  suspend: () => () => void;
+  upstreamIdleMs: number;
+  clientStallMs?: number;
+};
+
+/**
+ * Exempt `request` (the Request Bun.serve gave fetch()) from the server idle
+ * timeout until the returned function runs; it then re-arms `restoreSeconds`.
+ * Idempotent. A no-op when `server` has no timeout().
+ */
+export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = EDGE_DRAIN_IDLE_TIMEOUT_S): () => void {
+  const timeout = (server as { timeout?: (r: Request, s: number) => void } | null | undefined)?.timeout;
+  if (typeof timeout !== 'function') return () => {};
+  const set = (seconds: number) => { try { timeout.call(server, request, seconds); } catch {} };
+  set(0);
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    set(restoreSeconds);
+  };
+}
+
 let pausedForwards = 0;
 /** Guest forwards whose socket is paused because their client stopped reading. */
 export const rawHttpForwardDiagnostics = () => ({ pausedForwards });
@@ -72,6 +116,8 @@ export function forwardViaRawSocketInner(opts: {
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
   onSettled?: () => void;
+  /** Replace the server idle timeout with body-level limits while the body is open. */
+  idle?: EdgeIdleControl;
 }): Promise<Response> {
   let settled = false;
   const settle = () => {
@@ -139,10 +185,16 @@ export function forwardViaRawSocketInner(opts: {
     let chunkRemaining = 0;
     let chunkExpectSize = true;
     let readingTrailers = false;
+    // Body-level idle limits (EdgeIdleControl); armed only while the body is open.
+    let restoreIdle: (() => void) | undefined;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastProgressAt = 0;
+    let pausedAt = 0;
 
     const finish = () => {
       if (socketPaused) { socketPaused = false; pausedForwards--; }
-      settle();
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+      try { settle(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(); } catch {} }
     };
     const cleanup = () => { try { opts.signal?.removeEventListener('abort', onAbort); } catch {} };
     const closeSocket = (abrupt = false) => {
@@ -219,6 +271,7 @@ export function forwardViaRawSocketInner(opts: {
     const pauseSocket = () => {
       if (socketPaused || dead) return;
       socketPaused = true;
+      pausedAt = Date.now();
       pausedForwards++;
       try { sock?.pause?.(); } catch {}
     };
@@ -357,10 +410,28 @@ export function forwardViaRawSocketInner(opts: {
         return true;
       }
       body = 'open';
+      if (opts.idle) {
+        const { upstreamIdleMs, clientStallMs = EDGE_CLIENT_STALL_MS } = opts.idle;
+        // Checked on a coarse tick; a deadline is at most half the shorter limit late.
+        const tick = Math.max(50, Math.min(upstreamIdleMs, clientStallMs) / 2);
+        const check = () => {
+          idleTimer = undefined;
+          if (body !== 'open' || dead) return;
+          const now = Date.now();
+          const stalled = socketPaused;
+          const deadline = stalled ? pausedAt + clientStallMs : lastProgressAt + upstreamIdleMs;
+          if (now < deadline) { idleTimer = setTimeout(check, Math.min(tick, deadline - now)); return; }
+          console.warn(`[edge] ${stalled ? `client read nothing for ${clientStallMs} ms` : `no progress for ${upstreamIdleMs} ms`}; closing ${opts.hostname}:${opts.port}`);
+          fail(stalled ? 'client-stalled' : 'response-idle', 504);
+        };
+        lastProgressAt = Date.now();
+        restoreIdle = opts.idle.suspend();
+        idleTimer = setTimeout(check, tick);
+      }
       const stream = new ReadableStream<Uint8Array>({
         start(c) { controller = c; },
         // The client drained below the high-water mark: read the guest again.
-        pull() { resumeSocket(); },
+        pull() { lastProgressAt = Date.now(); resumeSocket(); },
         // Client disconnect (Bun >= 1.4.2 cancels the body) or a consumer that
         // gave up. Drop the guest socket and release admission.
         cancel(reason) {
@@ -400,7 +471,7 @@ export function forwardViaRawSocketInner(opts: {
           if (dead) return;
           try {
             const bytes = new Uint8Array(data);
-            if (headersDone) return feed(bytes);
+            if (headersDone) { lastProgressAt = Date.now(); return feed(bytes); }
             const joined = new Uint8Array(headerBuf.length + bytes.length);
             joined.set(headerBuf); joined.set(bytes, headerBuf.length);
             headerBuf = joined;
@@ -478,6 +549,7 @@ export async function forwardViaRawSocket(opts: {
   headers: Headers;
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
+  idle?: EdgeIdleControl;
   /** Admission key: the sandbox this request is for. */
   sandboxKey?: string;
   /** The process-wide admission unless a test supplies its own. */
