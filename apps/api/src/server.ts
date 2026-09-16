@@ -3410,7 +3410,14 @@ const server = Bun.serve({
     // The private listener exists only behind our raw owner-tracking front.
     // Accepting a direct loopback request would make a streamed transfer bypass
     // the kernel-tail lease and recreate the original accounting hole.
-    if (transportFrontEnabled && !frontOwner) return new Response('private transport ingress required', { status: 503 });
+    // Bun's Upgrade parser drops the front marker for an HTTP probe carrying
+    // Upgrade: websocket, even though the private listener is loopback-only.
+    // Terminal upgrades do not acquire a body-transfer lease; keep the strict
+    // owner requirement for every transfer-capable ingress.
+    const terminalUpgrade = req.headers.get('upgrade')?.toLowerCase() === 'websocket'
+      && new URL(req.url).pathname.startsWith('/v1/sandboxes/')
+      && new URL(req.url).pathname.endsWith('/terminal');
+    if (transportFrontEnabled && !frontOwner && !terminalUpgrade) return new Response('private transport ingress required', { status: 503 });
     const dispatch = async () => {
     let url: URL;
     try {
