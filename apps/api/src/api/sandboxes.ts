@@ -2888,19 +2888,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // MIN floor — an arbitrary count was redundant and could contradict the pool.
         // We still bound the CREATE burst rate (inflight) and the resource pool.
         const { inflight: inflightCap } = orgLimits(auth.orgId);
-        const [{ inflight }] = await tx.execute(sqlExpr`
-          SELECT count(*)::int AS inflight FROM sandboxes
-           WHERE org_id = ${auth.orgId}
-             AND deleted_at IS NULL
-             AND state IN ('provisioning', 'starting')
-        `) as any;
-        if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
-
+        // Both admission reads go out together on the transaction's connection
+        // (postgres-js pipelines them), and are then judged in the same order as
+        // before: inflight first, pool second. Same lock, same snapshot, one
+        // round-trip latency instead of two — this transaction is held for the
+        // whole org (the advisory lock above), so every round trip in it is
+        // time no other create for that org can start.
+        //
         // Per-org AGGREGATE resource pool (Daytona model): the TOTAL vCPU / RAM this org
         // may hold RUNNING at once. 0 = unlimited (enterprise/default → skipped, so Kortix
         // is never gated). Race-safe: inside the same per-org advisory lock as the count /
         // inflight gates, so SUM+INSERT is atomic.
-        const pv = await poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
+        const [inflightRows, pv] = await Promise.all([
+          tx.execute(sqlExpr`
+            SELECT count(*)::int AS inflight FROM sandboxes
+             WHERE org_id = ${auth.orgId}
+               AND deleted_at IS NULL
+               AND state IN ('provisioning', 'starting')
+          `) as any,
+          poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb),
+        ]);
+        const inflight = inflightRows[0].inflight as number;
+        if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
         if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
         // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
         // the transaction on transient query errors; see the gate's comment.)
@@ -3093,8 +3102,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
-      const [hostRow] = await tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV })
-        .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
+      // The placed host's row and the name-collision check are independent, so
+      // they go out together on the transaction's connection (pipelined): one
+      // round-trip latency instead of two, inside the per-org spawn lock.
+      const [[hostRow], [dupe]] = await Promise.all([
+        tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV })
+          .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1),
+        body.name
+          ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+              eq(sandboxes.orgId, auth.orgId),
+              eq(sandboxes.name, body.name),
+              sqlExpr`deleted_at IS NULL`,
+            )).limit(1)
+          : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
+      ]);
       const sbxRegion = hostRow?.region ?? null;
 
       // FAIL CLOSED on a host with no credential substitution layer.
@@ -3138,14 +3159,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // serializes same-org spawns, so this read-then-insert can't race within
       // an org. The partial unique index is the hard backstop (and covers the
       // admin path, which skips the lock) — a 23505 there is caught post-tx.
-      if (body.name) {
-        const [dupe] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
-          eq(sandboxes.orgId, auth.orgId),
-          eq(sandboxes.name, body.name),
-          sqlExpr`deleted_at IS NULL`,
-        )).limit(1);
-        if (dupe) { outcome = { kind: 'name_taken', name: body.name }; return; }
-      }
+      // (the collision read itself ran alongside the host row above)
+      if (body.name && dupe) { outcome = { kind: 'name_taken', name: body.name }; return; }
 
       await tx.insert(sandboxes).values({
         id: sbxId,
