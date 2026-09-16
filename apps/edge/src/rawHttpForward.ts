@@ -1,0 +1,499 @@
+import { createBackpressuredWriter } from './socketWrite';
+import { acquireEdgeTransport, EdgeTransportExhausted, EDGE_TRANSPORT_RETRY_AFTER_S, type EdgeTransportAdmission } from './transportAdmission';
+import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './verdict';
+
+// HTTP forward: max response-headers section size from the in-VM service.
+// Bun's `fetch()` rejects responses with too many/too-big headers
+// ("Malformed_HTTP_Response"); to avoid that the edge talks to the in-VM
+// service over raw TCP and parses HTTP/1.1 manually. 1 MiB matches Caddy's
+// default and accommodates any sane real-world app (1500+ Set-Cookie + CSP +
+// Link/preload + caching headers verified). Override via
+// PT_EDGE_MAX_HEADERS_BYTES if a future workload needs more.
+const EDGE_MAX_HEADER_BYTES = Number.parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
+const EDGE_MAX_REQUEST_BODY_BYTES = Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024));
+const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
+/**
+ * Guest responses are pull-coupled to the client: once this many bytes are
+ * queued for a client that is not reading, the guest socket is paused until
+ * the client pulls again. Bun >= 1.4.2 stops pulling at the client socket's
+ * writable edge (bunRuntime.ts), so a stalled reader holds this queue, one
+ * socket read beyond it and the kernel buffers; never the rest of the response.
+ */
+export const EDGE_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
+/** Each enqueued chunk is a fresh allocation of at most this size. */
+export const EDGE_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
+const HOP_BY_HOP = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade',
+]);
+
+function indexOfCRLFCRLF(buf: Uint8Array): number {
+  for (let i = 0; i + 3 < buf.length; i++) {
+    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+  }
+  return -1;
+}
+
+function indexOfCRLF(buf: Uint8Array): number {
+  for (let i = 0; i + 1 < buf.length; i++) if (buf[i] === 13 && buf[i + 1] === 10) return i;
+  return -1;
+}
+
+let pausedForwards = 0;
+/** Guest forwards whose socket is paused because their client stopped reading. */
+export const rawHttpForwardDiagnostics = () => ({ pausedForwards });
+
+/**
+ * Forward an HTTP/1.1 request to the guest over a raw TCP socket and stream
+ * the response back. Bypasses Bun's `fetch()` so responses with headers larger
+ * than Bun's internal cap pass unchanged.
+ *
+ * Both directions are bounded. Request bodies are streamed one chunk at a time
+ * with their declared length or HTTP/1.1 chunked framing. Response bodies are
+ * pull-coupled (EDGE_RESPONSE_HIGH_WATER_BYTES). Hop-by-hop headers are
+ * stripped both ways (RFC 7230 §6.1); `Connection: close` lets the guest mark
+ * a close-delimited body by closing.
+ *
+ * `onSettled` runs exactly once: at the headers for a refusal or a response
+ * without a body, otherwise when the response body closes, errors or is
+ * cancelled.
+ *
+ * No wall-clock dial or first-byte timeout: an app-level deadline only biases
+ * against slow-but-legit guests under host CPU pressure. The client's own
+ * AbortSignal, the kernel TCP retransmit budget (~75 s) and the guest closing
+ * are what bound the wait.
+ */
+export function forwardViaRawSocketInner(opts: {
+  method: string;
+  hostname: string;
+  port: number;
+  pathAndQs: string;
+  headers: Headers;
+  body: ReadableStream<Uint8Array> | null;
+  signal?: AbortSignal;
+  onSettled?: () => void;
+}): Promise<Response> {
+  let settled = false;
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    opts.onSettled?.();
+  };
+  const refuse = (message: string, status: number, reason: string) => {
+    void opts.body?.cancel(new Error(message)).catch(() => {});
+    settle();
+    return Promise.resolve(edgeVerdict(message, status, reason));
+  };
+  if (opts.signal?.aborted) return refuse('client aborted', 499, 'client-aborted');
+
+  let declaredLength: number | null = null;
+  const rawLength = opts.headers.get('content-length');
+  if (rawLength !== null) {
+    if (!/^\d+$/.test(rawLength) || !Number.isSafeInteger(Number(rawLength))) {
+      return refuse('invalid content-length', 400, 'invalid-content-length');
+    }
+    declaredLength = Number(rawLength);
+    if (declaredLength > EDGE_MAX_REQUEST_BODY_BYTES) {
+      return refuse('request body too large', 413, 'request-body-too-large');
+    }
+  }
+
+  let reqText = `${opts.method} ${opts.pathAndQs} HTTP/1.1\r\n`;
+  let sawHost = false;
+  for (const [key, value] of opts.headers) {
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP.has(lower) || lower === 'content-length') continue;
+    if (lower === 'host') sawHost = true;
+    reqText += `${key}: ${value}\r\n`;
+  }
+  if (!sawHost) reqText += `Host: ${opts.hostname}\r\n`;
+  if (opts.body) {
+    if (declaredLength !== null) reqText += `Content-Length: ${declaredLength}\r\n`;
+    else reqText += 'Transfer-Encoding: chunked\r\n';
+  } else if (declaredLength === 0) {
+    reqText += 'Content-Length: 0\r\n';
+  }
+  reqText += 'Connection: close\r\n\r\n';
+
+  const requestReader = opts.body?.getReader();
+  const requestChunked = !!requestReader && declaredLength === null;
+  let requestSeen = 0;
+  let requestEndRead = !requestReader;
+  let uploadFinished = false;
+  let uploadRunning = false;
+  let uploadWriter: ReturnType<typeof createBackpressuredWriter> | undefined =
+    createBackpressuredWriter([new TextEncoder().encode(reqText)]);
+
+  return new Promise<Response>((resolve) => {
+    let sock: any;
+    let resolved = false;
+    let dead = false;
+    let headersDone = false;
+    let body: 'none' | 'open' | 'settled' = 'none';
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let socketPaused = false;
+    let headerBuf: Uint8Array = new Uint8Array(0);
+    let chunked = false;
+    let identityRemaining = -1;
+    let chunkBuf: Uint8Array = new Uint8Array(0);
+    let chunkRemaining = 0;
+    let chunkExpectSize = true;
+    let readingTrailers = false;
+
+    const finish = () => {
+      if (socketPaused) { socketPaused = false; pausedForwards--; }
+      settle();
+    };
+    const cleanup = () => { try { opts.signal?.removeEventListener('abort', onAbort); } catch {} };
+    const closeSocket = (abrupt = false) => {
+      try { abrupt ? sock?.terminate?.() : sock?.end?.(); } catch {}
+    };
+    const cancelUpload = (reason: unknown) => {
+      if (uploadFinished) return;
+      uploadFinished = true;
+      uploadWriter = undefined;
+      void requestReader?.cancel(reason).catch(() => {});
+    };
+    const closeBody = () => {
+      if (body !== 'open') return;
+      body = 'settled';
+      try { controller!.close(); } catch {}
+      finish();
+    };
+    const errorBody = (reason: unknown) => {
+      if (body !== 'open') return;
+      body = 'settled';
+      try { controller!.error(reason); } catch {}
+      finish();
+    };
+    // Every terminal failure: settle whatever exists, then drop the socket.
+    // Resolve BEFORE ending the socket: Bun can deliver `close` synchronously.
+    const fail = (reason: string, status = 502, error: unknown = new Error(reason)) => {
+      dead = true;
+      cleanup();
+      cancelUpload(error);
+      errorBody(error);
+      if (!resolved) { resolved = true; resolve(edgeVerdict(reason, status, reason)); }
+      finish();
+      closeSocket(true);
+    };
+    const pumpUpload = async (socket: any) => {
+      if (uploadRunning || uploadFinished || dead) return;
+      uploadRunning = true;
+      try {
+        while (!dead && !uploadFinished) {
+          if (uploadWriter) {
+            if (!uploadWriter.pump((bytes) => socket.write(bytes))) return;
+            uploadWriter = undefined;
+          }
+          if (requestEndRead || !requestReader) {
+            uploadFinished = true;
+            return;
+          }
+          let read;
+          try { read = await requestReader.read(); }
+          catch { return fail('client-aborted-during-upload', 499); }
+          if (dead || uploadFinished) return;
+          if (read.done) {
+            if (declaredLength !== null && requestSeen !== declaredLength) return fail('request-content-length-mismatch', 400);
+            requestEndRead = true;
+            if (requestChunked) uploadWriter = createBackpressuredWriter([new TextEncoder().encode('0\r\n\r\n')]);
+            continue;
+          }
+          const bytes = read.value;
+          requestSeen += bytes.byteLength;
+          if (requestSeen > EDGE_MAX_REQUEST_BODY_BYTES) return fail('request-body-too-large', 413);
+          if (declaredLength !== null && requestSeen > declaredLength) return fail('request-content-length-mismatch', 400);
+          uploadWriter = requestChunked
+            ? createBackpressuredWriter([
+                new TextEncoder().encode(bytes.byteLength.toString(16) + '\r\n'),
+                bytes,
+                new TextEncoder().encode('\r\n'),
+              ])
+            : createBackpressuredWriter([bytes]);
+        }
+      } finally {
+        uploadRunning = false;
+      }
+    };
+    const pauseSocket = () => {
+      if (socketPaused || dead) return;
+      socketPaused = true;
+      pausedForwards++;
+      try { sock?.pause?.(); } catch {}
+    };
+    const resumeSocket = () => {
+      if (!socketPaused) return;
+      socketPaused = false;
+      pausedForwards--;
+      if (!dead) try { sock?.resume?.(); } catch {}
+    };
+    // Copy into owned chunks (a view would pin the socket read or the header
+    // accumulator) and pause the guest once the client queue is full. One
+    // socket read can overshoot the high-water mark; nothing more.
+    const emit = (data: Uint8Array) => {
+      if (body !== 'open' || data.length === 0) return;
+      for (let off = 0; off < data.length; off += EDGE_RESPONSE_MAX_CHUNK_BYTES) {
+        controller!.enqueue(data.slice(off, Math.min(data.length, off + EDGE_RESPONSE_MAX_CHUNK_BYTES)));
+      }
+      if ((controller!.desiredSize ?? 1) <= 0) pauseSocket();
+    };
+    const complete = () => {
+      closeBody();
+      closeSocket();
+    };
+    const feed = (data: Uint8Array) => {
+      if (dead || body !== 'open') return;
+      if (!chunked) {
+        if (identityRemaining === 0) return;
+        if (identityRemaining > 0) {
+          const take = Math.min(identityRemaining, data.length);
+          emit(data.subarray(0, take));
+          identityRemaining -= take;
+          if (identityRemaining === 0) complete();
+          return;
+        }
+        emit(data);
+        return;
+      }
+      if (chunkBuf.length) {
+        const joined = new Uint8Array(chunkBuf.length + data.length);
+        joined.set(chunkBuf); joined.set(data, chunkBuf.length);
+        chunkBuf = joined;
+      } else {
+        chunkBuf = data;
+      }
+      while (chunkBuf.length && body === 'open') {
+        if (readingTrailers) {
+          // Trailers are not forwarded; the body ends at the final CRLF.
+          if (chunkBuf.length >= 2 && chunkBuf[0] === 13 && chunkBuf[1] === 10) return complete();
+          if (indexOfCRLFCRLF(chunkBuf) >= 0) return complete();
+          if (chunkBuf.length > MAX_CHUNK_METADATA_BYTES) return fail('upstream-chunk-trailers-too-large');
+          return;
+        }
+        if (chunkExpectSize) {
+          const nl = indexOfCRLF(chunkBuf);
+          if (nl < 0) {
+            if (chunkBuf.length > MAX_CHUNK_METADATA_BYTES) fail('upstream-chunk-size-too-large');
+            return;
+          }
+          const sizeHex = new TextDecoder('windows-1252').decode(chunkBuf.subarray(0, nl)).split(';')[0].trim();
+          if (!/^[0-9a-f]+$/i.test(sizeHex)) return fail('upstream-invalid-chunk-size');
+          chunkRemaining = Number.parseInt(sizeHex, 16);
+          if (!Number.isSafeInteger(chunkRemaining)) return fail('upstream-invalid-chunk-size');
+          chunkBuf = chunkBuf.subarray(nl + 2);
+          if (chunkRemaining === 0) { readingTrailers = true; continue; }
+          chunkExpectSize = false;
+        } else {
+          if (chunkRemaining > 0) {
+            const take = Math.min(chunkRemaining, chunkBuf.length);
+            emit(chunkBuf.subarray(0, take));
+            chunkBuf = chunkBuf.subarray(take);
+            chunkRemaining -= take;
+            if (chunkRemaining > 0) return;
+          }
+          if (chunkBuf.length < 2) return;
+          if (chunkBuf[0] !== 13 || chunkBuf[1] !== 10) return fail('upstream-invalid-chunk-delimiter');
+          chunkBuf = chunkBuf.subarray(2);
+          chunkExpectSize = true;
+        }
+      }
+      // A leftover view would pin the whole socket read it came from.
+      if (chunkBuf.length && chunkBuf.byteLength !== chunkBuf.buffer.byteLength) chunkBuf = chunkBuf.slice();
+    };
+    const finishHeaders = (raw: Uint8Array): boolean => {
+      const end = indexOfCRLFCRLF(raw);
+      if (end < 0) return false;
+      const rest = raw.subarray(end + 4);
+      const lines = new TextDecoder('windows-1252').decode(raw.subarray(0, end)).split('\r\n');
+      const status = Number.parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
+      // A WebSocket upgrade never takes this path (server.ts upgrades with
+      // wsProxy.ts, and Upgrade is stripped above), so a 101 here is a guest
+      // switching protocols on a request that did not ask to.
+      if (status === 101) return fail('upstream-unexpected-upgrade'), true;
+      if (status >= 100 && status < 200) {
+        // Interim response (100 Continue, 103 Early Hints): not forwarded; the
+        // final response follows on the same socket.
+        headerBuf = new Uint8Array(rest);
+        return finishHeaders(headerBuf);
+      }
+      if (!Number.isSafeInteger(status) || status < 200 || status > 599) {
+        return fail('upstream-invalid-status'), true;
+      }
+      const headers = new Headers();
+      let upstreamLength = -1;
+      for (let i = 1; i < lines.length; i++) {
+        const colon = lines[i].indexOf(':');
+        if (colon < 0) continue;
+        const key = lines[i].slice(0, colon).trim().toLowerCase();
+        const value = lines[i].slice(colon + 1).trim();
+        if (key === 'transfer-encoding' && value.toLowerCase().includes('chunked')) { chunked = true; continue; }
+        if (key === 'content-length') {
+          if (!/^\d+$/.test(value)) return fail('upstream-invalid-content-length'), true;
+          const parsed = Number(value);
+          if (!Number.isSafeInteger(parsed) || (upstreamLength >= 0 && upstreamLength !== parsed)) {
+            return fail('upstream-invalid-content-length'), true;
+          }
+          upstreamLength = parsed;
+        }
+        if (HOP_BY_HOP.has(key)) continue;
+        appendGuestResponseHeader(headers, key, value); // guest cannot forge edge protocol facts
+      }
+      if (chunked) headers.delete('content-length');
+      else if (upstreamLength >= 0) identityRemaining = upstreamLength;
+      headersDone = true;
+      resolved = true;
+      headerBuf = new Uint8Array(0);
+      cancelUpload(new Error('guest responded before upload completed'));
+      // Only this proxy has established that the response came from the guest.
+      // Strip any guest forgery above, then stamp the reserved protocol marker.
+      stampGuestResponse(headers);
+      const noBody = opts.method.toUpperCase() === 'HEAD' || status === 204 || status === 304
+        || (!chunked && identityRemaining === 0);
+      if (noBody) {
+        resolve(new Response(null, { status, headers }));
+        finish();
+        closeSocket();
+        return true;
+      }
+      body = 'open';
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) { controller = c; },
+        // The client drained below the high-water mark: read the guest again.
+        pull() { resumeSocket(); },
+        // Client disconnect (Bun >= 1.4.2 cancels the body) or a consumer that
+        // gave up. Drop the guest socket and release admission.
+        cancel(reason) {
+          if (body !== 'open') return;
+          body = 'settled';
+          dead = true;
+          cleanup();
+          cancelUpload(reason);
+          finish();
+          closeSocket(true);
+        },
+      }, { highWaterMark: EDGE_RESPONSE_HIGH_WATER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
+      resolve(new Response(stream, { status, headers }));
+      // `rest` is a view into the header accumulator; emit() copies it.
+      if (rest.length) feed(rest);
+      return true;
+    };
+
+    // `Bun.connect` returns a Promise that REJECTS (ECONNREFUSED / EHOSTUNREACH /
+    // DNS) BEFORE any socket callback fires. Without a .catch that rejection is an
+    // unhandledRejection → Bun exits the edge process. On a single-host fleet that
+    // crash-loops the whole cluster's preview/proxy (observed ~194 restarts =
+    // cluster-wide "stuck" outage). Resolve a 502 instead of dying.
+    Promise.resolve(Bun.connect({
+      hostname: opts.hostname,
+      port: opts.port,
+      socket: {
+        open(socket) {
+          sock = socket;
+          if (dead) { try { socket.end(); } catch {} return; }
+          // Bun's socket.write() SHORT-WRITES once the kernel send buffer fills;
+          // the request is drained across `drain` events (socketWrite.ts).
+          void pumpUpload(socket);
+        },
+        drain(socket) { if (!dead) void pumpUpload(socket); },
+        data(_socket, data) {
+          if (dead) return;
+          try {
+            const bytes = new Uint8Array(data);
+            if (headersDone) return feed(bytes);
+            const joined = new Uint8Array(headerBuf.length + bytes.length);
+            joined.set(headerBuf); joined.set(bytes, headerBuf.length);
+            headerBuf = joined;
+            if (headerBuf.length > EDGE_MAX_HEADER_BYTES) return fail('upstream-headers-too-large');
+            finishHeaders(headerBuf);
+          } catch (error) {
+            // A response head Headers refuses, or a body the consumer already
+            // tore down: either way this forward is over and must settle.
+            fail(headersDone ? 'upstream-body-error' : 'upstream-invalid-response-head', 502, error);
+          }
+        },
+        close() {
+          cleanup();
+          cancelUpload(new Error('guest socket closed'));
+          if (body === 'open') {
+            // Every byte the socket delivered was parsed in data(), so a body
+            // still open here is either close-delimited (done) or truncated.
+            if (chunked) errorBody(new Error('upstream-truncated-chunked-body'));
+            else if (identityRemaining > 0) errorBody(new Error('upstream-truncated-content-length-body'));
+            else closeBody();
+          } else if (!resolved) {
+            resolved = true;
+            resolve(edgeVerdict('upstream closed before headers', 502, 'upstream-closed-before-headers'));
+          }
+          dead = true;
+          finish();
+        },
+        error(_socket, error) {
+          if (!resolved) {
+            dead = true;
+            cleanup();
+            cancelUpload(error);
+            resolved = true;
+            resolve(edgeVerdict(`upstream error: ${error?.message ?? error}`, 502, 'upstream-error'));
+            finish();
+            closeSocket(true);
+            return;
+          }
+          fail('upstream-error', 502, error);
+        },
+      },
+    })).then((socket) => {
+      sock = socket;
+      if (dead) { try { socket.end(); } catch {} }
+    }).catch((error) => {
+      if (!resolved) {
+        dead = true;
+        cleanup();
+        cancelUpload(error);
+        resolved = true;
+        resolve(edgeVerdict(`upstream unreachable: ${error?.message ?? error}`, 502, 'upstream-unreachable'));
+        finish();
+        return;
+      }
+      fail('upstream-unreachable', 502, error);
+    });
+
+    // The client went away (disconnect, or Bun.serve reaping an idle
+    // connection): drop the guest socket and settle.
+    const onAbort = () => fail('client-aborted', 499, new Error('client-aborted'));
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Admit a guest transport before connecting (transportAdmission.ts: count-only,
+ * per process and per sandbox, never waits). The slot is held until the
+ * response settles.
+ */
+export async function forwardViaRawSocket(opts: {
+  method: string;
+  hostname: string;
+  port: number;
+  pathAndQs: string;
+  headers: Headers;
+  body: ReadableStream<Uint8Array> | null;
+  signal?: AbortSignal;
+  /** Admission key: the sandbox this request is for. */
+  sandboxKey?: string;
+  /** The process-wide admission unless a test supplies its own. */
+  admission?: Pick<EdgeTransportAdmission, 'acquire'>;
+}): Promise<Response> {
+  const { admission, sandboxKey, ...forward } = opts;
+  let release: () => void;
+  try {
+    const key = sandboxKey ?? `${opts.hostname}:${opts.port}`;
+    release = admission ? admission.acquire(key) : acquireEdgeTransport(key);
+  } catch (error) {
+    void opts.body?.cancel(error).catch(() => {});
+    if (!(error instanceof EdgeTransportExhausted)) throw error;
+    return edgeVerdict('guest transport overloaded', 503, 'edge-transport-overloaded', {
+      'retry-after': String(EDGE_TRANSPORT_RETRY_AFTER_S),
+    });
+  }
+  return forwardViaRawSocketInner({ ...forward, onSettled: release });
+}
