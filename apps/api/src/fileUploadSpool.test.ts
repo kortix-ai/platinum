@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { _resetBodyBudgetForTests, bodyBudgetStats } from './bodyBudget';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests, _setFileUploadSpoolFsForTests,
@@ -80,7 +80,7 @@ function expectNothingHeld() {
 
 test('limits: 32 active / 4 GiB defaults, per-org share, and clamps', () => {
   expect(fileUploadSpoolLimitsFromEnv({})).toMatchObject({
-    capacityBytes: 4 * GiB, maxActive: 32, maxPerOrg: 24, idleReceiveMs: 120_000, absoluteReceiveMs: 900_000,
+    capacityBytes: 4 * GiB, maxActive: 32, maxPerOrg: 24, idleReceiveMs: 50_000, absoluteReceiveMs: 900_000,
     minFreeBytes: GiB, inputEnvelopeBytes: 2 * MiB, dir: '/var/lib/platinum/file-upload-spool',
   });
   const clamped = fileUploadSpoolLimitsFromEnv({
@@ -123,6 +123,25 @@ test('a body longer than Content-Length is rejected before the excess is written
   await expect(spoolFileUpload(streamOf(new Uint8Array([1]), new Uint8Array([2, 3])), 2)).rejects.toBeInstanceOf(FileUploadLengthMismatch);
   expectNothingHeld();
   expect(uploadFiles()).toEqual([]);
+});
+
+test('a body Bun cuts at maxRequestBodySize is FileUploadTooLarge (Bun already sent the client 413), not a generic failure', async () => {
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (sent++ < 2) c.enqueue(new Uint8Array(1024));
+      else c.error(new Error('Request body exceeded maxRequestBodySize'));
+    },
+  });
+  await expect(spoolFileUpload(body, null)).rejects.toBeInstanceOf(FileUploadTooLarge);
+  expectNothingHeld();
+  expect(uploadFiles()).toEqual([]);
+});
+
+test('the receive idle limit stays below Bun.serve idleTimeout so its 408 can be sent', () => {
+  expect(SERVER_IDLE_TIMEOUT_S).toBe(60);
+  expect(fileUploadSpoolLimitsFromEnv({ PT_FILE_UPLOAD_SPOOL_IDLE_MS: '120000' }).idleReceiveMs).toBe(50_000);
+  expect(fileUploadSpoolLimitsFromEnv({ PT_FILE_UPLOAD_SPOOL_RECEIVE_MS: '30000' }).idleReceiveMs).toBe(30_000);
 });
 
 test('a declared length above the transport cap is refused before any admission', async () => {

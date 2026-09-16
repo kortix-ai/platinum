@@ -4,7 +4,7 @@ import { capabilityLost } from './capabilityLoss';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
-import { responseStreamDiagnostics } from './responseStream';
+import { bindServerRequest, responseStreamDiagnostics } from './responseStream';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -76,7 +76,7 @@ import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
-import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
@@ -3393,7 +3393,10 @@ const server = Bun.serve({
   // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
   // that abort instead of running its own timer. Retuning this number for API
   // reasons moves that bound too.
-  idleTimeout: 60,
+  // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
+  // stalled upload gets its 408 before Bun closes the socket, and file
+  // downloads suspend it per request (responseStream.ts).
+  idleTimeout: SERVER_IDLE_TIMEOUT_S,
   // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
   // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
   // is the transport backstop — streamed routes reject oversize earlier on the
@@ -3419,6 +3422,8 @@ const server = Bun.serve({
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+    // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
+    bindServerRequest(reqWithPeer, req);
 
     // Admission control. This is the ONLY choke point that also covers the
     // pre-Hono short-circuits below (e2b hosts, sandbox preview, terminal

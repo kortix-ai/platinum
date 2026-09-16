@@ -138,6 +138,30 @@ test('GET streams the body and releases the transfer once, after the client has 
   expectIdle();
 });
 
+test('GET takes the download out of the server idle timeout until the body settles, then restores a drain timeout', async () => {
+  const calls: Array<[Request, number]> = [];
+  const server = { timeout: (req: Request, seconds: number) => { calls.push([req, seconds]); } };
+  const source = slowSource();
+  readImpl = fullRead(source);
+  const req = new Request('http://cp.test/sbx_s/files?path=/tmp/x');
+  const res = await app.request(req, undefined, server);
+  expect(res.status).toBe(200);
+  expect(calls.map(([, s]) => s)).toEqual([0]);
+  expect(calls[0][0]).toBe(req);
+  expect(await res.text()).toBe('abcdefghi');
+  await settleTurn();
+  expect(calls.map(([, s]) => s)).toEqual([0, 255]);
+  expect(transferReleases).toBe(1);
+
+  // A read that fails before a body exists never touches the timeout.
+  calls.length = 0;
+  readImpl = async () => { throw new Error('no such file or directory'); };
+  const missing = await app.request('/sbx_s/files?path=/tmp/missing', undefined, server);
+  expect(missing.status).toBe(404);
+  expect(calls).toEqual([]);
+  expectIdle();
+});
+
 test('GET releases the transfer once and cancels the guest stream when the client goes away', async () => {
   const source = slowSource();
   readImpl = fullRead(source);
@@ -271,6 +295,25 @@ test('PUT whose body overruns the cap mid-stream is 413 and never reaches the gu
   });
   const res = await app.request('/sbx_s/files?path=/tmp/up', { method: 'PUT', body: big, duplex: 'half' } as any);
   expect(res.status).toBe(413);
+  expect(writes).toBe(0);
+  expect(transferReleases).toBe(transferCalls.length);
+  expectIdle();
+  expectSpoolIdle();
+});
+
+test('PUT whose chunked body Bun cuts at maxRequestBodySize answers (and logs) 413, not 500', async () => {
+  let writes = 0;
+  writeImpl = async () => { writes++; };
+  let pulls = 0;
+  const cut = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (pulls++ < 1) c.enqueue(new Uint8Array(1024));
+      else c.error(new Error('Request body exceeded maxRequestBodySize'));
+    },
+  });
+  const res = await app.request('/sbx_s/files?path=/tmp/up', { method: 'PUT', body: cut, duplex: 'half' } as any);
+  expect(res.status).toBe(413);
+  expect(await res.json()).toMatchObject({ code: 'payload_too_large' });
   expect(writes).toBe(0);
   expect(transferReleases).toBe(transferCalls.length);
   expectIdle();

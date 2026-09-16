@@ -1222,9 +1222,13 @@ function oneChunkStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
  * `expectedBytes` from `source`. A source that ends early or runs long errors
  * the upload, so the host never sees a mis-sized payload end cleanly. `abort`
  * cancels the source even after fetch has locked the returned stream (a locked
- * stream's own cancel() rejects without reaching the source).
+ * stream's own cancel() rejects without reaching the source). `hooks` see each
+ * payload chunk as the consumer (fetch) takes it and the end of the payload.
  */
-function prefixedStream(prefix: Uint8Array, source: ReadableStream<Uint8Array>, expectedBytes: number): { stream: ReadableStream<Uint8Array>; abort: (reason?: unknown) => void } {
+function prefixedStream(
+  prefix: Uint8Array, source: ReadableStream<Uint8Array>, expectedBytes: number,
+  hooks: { onBytes?: (n: number) => void; onEnd?: () => void } = {},
+): { stream: ReadableStream<Uint8Array>; abort: (reason?: unknown) => void } {
   const reader = source.getReader();
   let headerPending = true;
   let remaining = expectedBytes;
@@ -1251,12 +1255,13 @@ function prefixedStream(prefix: Uint8Array, source: ReadableStream<Uint8Array>, 
           closed = true;
           try { reader.releaseLock(); } catch {}
           controller.close();
+          hooks.onEnd?.();
           return;
         }
         const bytes = next.value ?? new Uint8Array(0);
         if (bytes.byteLength > remaining) throw new Error(`write_file source exceeds declared ${expectedBytes} bytes`);
         remaining -= bytes.byteLength;
-        if (bytes.byteLength) controller.enqueue(bytes);
+        if (bytes.byteLength) { controller.enqueue(bytes); hooks.onBytes?.(bytes.byteLength); }
       } catch (error) {
         abort(error);
       }
@@ -1304,7 +1309,7 @@ export async function readWriteFileProxyAck(response: Response): Promise<{ ok: b
   } finally { finalize(); }
 }
 
-async function sendWriteFileSession(sess: Session, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number) {
+async function sendWriteFileSession(sess: Session, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
   const reader = body.getReader();
   let remaining = size;
   // A source that stops producing must not outlive the session: its deadline,
@@ -1321,14 +1326,18 @@ async function sendWriteFileSession(sess: Session, path: string, body: ReadableS
       for (let offset = 0; offset < value.byteLength;) {
         const end = Math.min(value.byteLength, offset + BODY_STREAM_CHUNK_BYTES);
         await sess.send(value.subarray(offset, end));
+        watch.progress(end - offset);
         offset = end;
       }
       remaining -= value.byteLength;
     }
     if (remaining !== 0) throw new Error(`write_file source truncated: ${size - remaining} < ${size}`);
+    watch.payloadSent();
     const ack = await sess.readJSON<{ ok: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
-  } catch (error) {
+  } catch (caught) {
+    // A fired deadline closed the session; report it rather than the close.
+    const error = watch.error() ?? caught;
     // Not awaited: a source whose cancel never settles must not pin the caller.
     reader.cancel(error).catch(() => {});
     throw error;
@@ -1365,19 +1374,103 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
   if (payloadBytes > max) throw new WriteTooLargeForTransport(payloadBytes, max);
 }
 
+// ── write_file deadlines ──
+//
+// A streamed upload used to carry one absolute deadline (the caller's 120 s)
+// over connect, the whole payload and the ack, so a 128 MiB PUT needed at least
+// 1.07 MiB/s from the CP to the host or it failed with "no ack", leaving the
+// guest file truncated (dev rig 2026-09-17). Who bounds what on PUT /files now:
+//
+//   client -> CP     fileUploadSpool.ts: receive idle + absolute limits (and
+//                    Bun.serve idleTimeout, which fires first; see there).
+//   CP -> host       here: no payload byte taken for WRITE_FILE_IDLE_MS fails
+//                    the write; once the last byte is handed off, the ack must
+//                    arrive within the caller's timeoutMs; WRITE_FILE_CEILING_MS
+//                    bounds the whole exchange.
+//   host -> guest    host-agent vsockrpc.go: execVsockDeadline (305 s) is both
+//                    the request read deadline and the guest connection
+//                    deadline, taken when the request arrives. That is the
+//                    real ceiling on a write; ours sits just below it so the CP
+//                    reports a clean error instead of reading a reset. Raising
+//                    one without the other buys nothing.
+//
+// Progress is a payload chunk taken by the transport (fetch pulling the upload
+// body, or a session write completing), so a slow link that keeps moving is
+// never cut before the ceiling. Buffered writes (writeFile) keep one absolute
+// deadline: they are small, and there is no progress to observe.
+export const WRITE_FILE_IDLE_MS = 120_000;
+export const WRITE_FILE_CEILING_MS = 300_000;
+export type WriteFileLimits = { idleMs?: number; ceilingMs?: number };
+
+type WriteDeadline = {
+  /** Arm the timers; `onFire` must tear the transfer down. */
+  start(onFire: () => void): void;
+  progress(bytes: number): void;
+  /** The whole payload is handed off: from here only the ack is awaited. */
+  payloadSent(): void;
+  /** The error that fired, if any. */
+  error(): Error | null;
+  stop(): void;
+};
+
+function streamedWriteDeadline(size: number, ackMs: number, limits: WriteFileLimits = {}): WriteDeadline {
+  const idleMs = limits.idleMs ?? WRITE_FILE_IDLE_MS;
+  const ceilingMs = limits.ceilingMs ?? WRITE_FILE_CEILING_MS;
+  let sent = 0;
+  let fired: Error | null = null;
+  let live = false;
+  let onFire: () => void = () => {};
+  let ceiling: ReturnType<typeof setTimeout> | undefined;
+  let phase: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => { live = false; clearTimeout(ceiling); clearTimeout(phase); };
+  const fire = (error: Error) => {
+    if (!live) return;
+    fired = error;
+    stop();
+    onFire();
+  };
+  const armPhase = (ms: number, error: () => Error) => {
+    clearTimeout(phase);
+    phase = setTimeout(() => fire(error()), ms);
+  };
+  const idle = () => armPhase(idleMs, () => new Error(`vsock write_file: no upload progress for ${idleMs} ms at ${sent}/${size} bytes`));
+  return {
+    start(fn) {
+      onFire = fn;
+      live = true;
+      ceiling = setTimeout(() => fire(new Error(`vsock write_file: not done within ${ceilingMs} ms (${sent}/${size} bytes sent)`)), ceilingMs);
+      idle();
+    },
+    progress(bytes) { if (!live) return; sent += bytes; idle(); },
+    payloadSent() { if (live) armPhase(ackMs, () => new Error(`vsock write_file: no ack within ${ackMs} ms`)); },
+    error: () => fired,
+    stop,
+  };
+}
+
+function absoluteWriteDeadline(timeoutMs: number): WriteDeadline {
+  let fired: Error | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    start(onFire) { timer = setTimeout(() => { fired = new Error(`vsock write_file: no ack within ${timeoutMs} ms`); onFire(); }, timeoutMs); },
+    progress() {},
+    payloadSent() {},
+    error: () => fired,
+    stop: () => clearTimeout(timer),
+  };
+}
+
 /**
  * POST a write_file request (header + payload) to the host's /v1/vsock-rpc
- * proxy and read the framed ack. `timeoutMs` bounds the whole exchange, as it
- * did when the payload was one buffer. Callers check the payload against
- * assertWriteFitsTransport first, so a host proxy with a smaller cap refuses
- * the write up front instead of receiving part of it.
+ * proxy and read the framed ack, bounded by `deadline` (see above). Callers
+ * check the payload against assertWriteFitsTransport first, so a host proxy
+ * with a smaller cap refuses the write up front instead of receiving part of it.
  */
-async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<void> {
   const ctl = new AbortController();
   const onAbort = () => ctl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+  deadline.start(() => ctl.abort());
   try {
     const tlsOpts = await vsockProxyTLSOpts();
     const proxyURL = await vsockProxyURLFor(sandboxId);
@@ -1397,10 +1490,9 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
   } catch (error) {
     ctl.abort();
     if (signal?.aborted) throw abortError('file write aborted');
-    if (timedOut) throw new Error(`vsock write_file: no ack within ${timeoutMs} ms`);
-    throw error;
+    throw deadline.error() ?? error;
   } finally {
-    clearTimeout(timer);
+    deadline.stop();
     signal?.removeEventListener('abort', onAbort);
   }
 }
@@ -1410,9 +1502,10 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
  * the client body first, so a client disconnect cannot make the guest's
  * O_TRUNC-before-CopyN implementation destroy an existing destination.
  * `body` must yield exactly `size` bytes; it is consumed or cancelled on every
- * path, and `signal` aborts the upload.
+ * path, and `signal` aborts the upload. `timeoutMs` bounds the connect and the
+ * ack wait; the payload is bounded by the idle and ceiling limits above.
  */
-export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal): Promise<void> {
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}): Promise<void> {
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) {
     body.cancel().catch(() => {});
     throw new Error(`invalid write_file size ${size}`);
@@ -1424,8 +1517,12 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
   if (viaProxy(sandboxId)) {
     try { assertWriteFitsTransport(size); }
     catch (error) { body.cancel(error).catch(() => {}); throw error; }
-    const upload = prefixedStream(jsonHeader({ op: 'write_file', path, size, mode }), body, size);
-    try { await postWriteFile(sandboxId, upload.stream, timeoutMs, signal); }
+    const deadline = streamedWriteDeadline(size, timeoutMs, limits);
+    const upload = prefixedStream(jsonHeader({ op: 'write_file', path, size, mode }), body, size, {
+      onBytes: (n) => deadline.progress(n),
+      onEnd: () => deadline.payloadSent(),
+    });
+    try { await postWriteFile(sandboxId, upload.stream, deadline, signal); }
     catch (error) { upload.abort(error); throw error; }
     finally { upload.abort(); }
     return;
@@ -1433,8 +1530,13 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
   let sess: Session;
   try { sess = await openSession(sandboxId, timeoutMs, signal); }
   catch (error) { body.cancel(error).catch(() => {}); throw error; }
-  try { await sendWriteFileSession(sess, path, body, size, mode); }
-  finally { sess.close(); }
+  // The session's own connect-time deadline would bound the whole payload; the
+  // streamed deadline replaces it.
+  sess.clearDeadline();
+  const deadline = streamedWriteDeadline(size, timeoutMs, limits);
+  deadline.start(() => sess.close());
+  try { await sendWriteFileSession(sess, path, body, size, mode, deadline); }
+  finally { deadline.stop(); sess.close(); }
 }
 
 // Small internal writes (authorized_keys, env files, compat file API). Over the
@@ -1446,10 +1548,11 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
     const hdr = jsonHeader({ op: 'write_file', path, size: body.byteLength, mode });
     const merged = new Uint8Array(hdr.length + body.length);
     merged.set(hdr, 0); merged.set(body, hdr.length);
-    await postWriteFile(sandboxId, merged, timeoutMs);
+    await postWriteFile(sandboxId, merged, absoluteWriteDeadline(timeoutMs));
     return;
   }
-  await writeFileStream(sandboxId, path, oneChunkStream(body), body.byteLength, mode, timeoutMs);
+  // One absolute deadline, as over the proxy: a buffered write is small.
+  await writeFileStream(sandboxId, path, oneChunkStream(body), body.byteLength, mode, timeoutMs, undefined, { ceilingMs: timeoutMs });
 }
 
 // ───────────────────────── low-level session ─────────────────────────

@@ -33,7 +33,7 @@ import { lstat, mkdir, open, readdir, rm, stat, statfs, utimes, type FileHandle 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import {
   BODY_BUDGET_BYTES, BODY_BUDGET_WAIT_MS, BodyBudgetExhausted, acquireBodyBudget, acquireBodyTransfer, parsePositiveInt,
   type BodyBudgetLease,
@@ -73,7 +73,10 @@ export function fileUploadSpoolLimitsFromEnv(env: Record<string, string | undefi
   // parallel uploads still runs at once, while a quarter always stays free for
   // every other org. A capped org waits in the queue rather than failing.
   const maxPerOrg = Math.min(maxActive, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_MAX_PER_ORG, Math.max(4, Math.floor(maxActive * 3 / 4))));
-  const idleReceiveMs = parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_IDLE_MS ?? env.PT_FILE_UPLOAD_SPOOL_RECEIVE_MS, 120_000);
+  // Below Bun.serve's idleTimeout, which closes a silent request body first:
+  // at 120 s the 408 below could never be sent (the client saw a reset at 60 s).
+  const idleCeilingMs = (SERVER_IDLE_TIMEOUT_S - 10) * 1000;
+  const idleReceiveMs = Math.min(idleCeilingMs, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_IDLE_MS ?? env.PT_FILE_UPLOAD_SPOOL_RECEIVE_MS, idleCeilingMs));
   const absoluteReceiveMs = Math.max(idleReceiveMs, parsePositiveInt(env.PT_FILE_UPLOAD_SPOOL_ABSOLUTE_MS, 900_000));
   // Envelope never above the whole memory budget (it would never be admitted).
   const inputEnvelopeBytes = Math.min(BODY_BUDGET_BYTES, parsePositiveInt(env.PT_FILE_UPLOAD_INPUT_ENVELOPE_BYTES, 2 * MiB));
@@ -134,6 +137,11 @@ export class FileUploadTooLarge extends Error {
 export class FileUploadLengthMismatch extends Error {
   constructor() { super('upload body length does not match Content-Length'); }
 }
+/** Bun.serve's maxRequestBodySize tripped on a body with no (or a false) Content-Length. */
+export function isBodyOverTransportCap(error: unknown): boolean {
+  return /maxRequestBodySize/.test((error as Error | undefined)?.message ?? '');
+}
+
 export class FileUploadReceiveTimeout extends Error {
   override readonly name = 'FileUploadReceiveTimeout';
   constructor(readonly kind: 'idle' | 'absolute') { super(`file upload receive timed out (${kind})`); }
@@ -628,6 +636,9 @@ export async function spoolFileUpload(
         const next = await reader.read().catch((error: unknown) => {
           if (receiveFailure) throw receiveFailure;
           if (signal?.aborted) throw abortError();
+          // Bun has already answered 413 and ends the body with this error; say
+          // so, rather than let the route log a 500 the client never saw.
+          if (isBodyOverTransportCap(error)) throw new FileUploadTooLarge();
           throw error;
         });
         if (receiveFailure) throw receiveFailure;
