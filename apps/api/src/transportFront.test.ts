@@ -13,6 +13,7 @@ const close = (server: net.Server) => new Promise<void>((resolve) => server.clos
 test('front retains a transfer lease through a measured kernel tail', async () => {
   _resetBodyBudgetForTests();
   let queued = 1;
+  let capturedOwner: ReturnType<typeof transportFrontOwner>;
   const inner = net.createServer(async (socket) => {
     let head = '';
     socket.on('data', async (chunk) => {
@@ -22,6 +23,7 @@ test('front retains a transfer lease through a measured kernel tail', async () =
       const id = /x-pt-transport-front-id: ([^\r\n]+)/i.exec(head)?.[1] ?? null;
       const owner = transportFrontOwner(id);
       expect(owner).toBeDefined();
+      capturedOwner = owner;
       const release = await runWithTransportFrontOwner(owner!, () => acquireBodyTransfer());
       socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
       release();
@@ -39,6 +41,9 @@ test('front retains a transfer lease through a measured kernel tail', async () =
     await Bun.sleep(25);
     expect(bodyBudgetStats().activeTransfers).toBe(0);
     expect(front.diagnostics().transfers).toBe(0);
+    let lateReleased = false;
+    capturedOwner?.settleBodyTransfer(() => { lateReleased = true; });
+    expect(lateReleased).toBe(true);
   } finally {
     await front.close();
     await close(inner);
