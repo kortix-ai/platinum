@@ -74,10 +74,11 @@ describe('hostsHoldingGuestIp', () => {
   });
 
   test('the claiming states cover everything the host tracks live plus the stop-snap hold', () => {
+    const claiming: readonly string[] = GUEST_IP_CLAIMING_STATES;
     for (const s of ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating', 'stopped', 'failed-start']) {
-      expect(GUEST_IP_CLAIMING_STATES).toContain(s);
+      expect(claiming).toContain(s);
     }
-    expect(GUEST_IP_CLAIMING_STATES).not.toContain('archived');
+    expect(claiming).not.toContain('archived');
   });
 });
 
