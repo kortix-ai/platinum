@@ -1,7 +1,8 @@
 import { reserveRequest } from './requestMeter';
-import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, type BodyBudgetLease } from './bodyBudget';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
+import { acquireProxyResponse, ProxyAdmissionRefused } from './proxyAdmission';
+import { SERVER_IDLE_TIMEOUT_S } from './limits';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
 // The point of running this on the CP is so that:
@@ -71,7 +72,16 @@ export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
 /** Positive edge protocol proof required before HTTP request metering. */
 export const EDGE_SERVED_HEADER = 'x-pt-edge-served';
 let ambiguousLegacyEdgeResponses = 0;
-export const sandboxProxyMeteringDiagnostics = () => ({ ambiguousLegacyEdgeResponses });
+let activeTcpForwards = 0;
+// Forwards whose upstream socket is paused because their client stopped reading.
+let pausedTcpForwards = 0;
+export const sandboxProxyMeteringDiagnostics = () => ({
+  ambiguousLegacyEdgeResponses,
+  activeTcpForwards,
+  pausedTcpForwards,
+  routeCacheEntries: routeCache.size,
+  activityEntries: lastActivityWrite.size,
+});
 
 export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
@@ -186,7 +196,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   // just an outage.
   if (rows.length > 1 && (rows[0] as any).app_org_id !== (rows[1] as any).app_org_id) {
     console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by multiple orgs; routing nowhere until it is resolved`);
-    routeCache.set(key, { row: null, until: now + ROUTE_CACHE_TTL_MS });
+    cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS });
     return null;
   }
   const r = rows[0] as any;
@@ -201,7 +211,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
     exposures: { [String(r.app_port)]: { public: true, has_token: false } },
     deleted: !!r.deleted_at,
   } : null;
-  routeCache.set(key, { row, until: now + ROUTE_CACHE_TTL_MS });
+  cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS });
   return row;
 }
 
@@ -225,6 +235,16 @@ type RouteRow = {
 };
 const routeCache = new Map<string, { row: RouteRow | null; until: number }>();
 export const ROUTE_CACHE_TTL_MS = 1000;
+export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
+function cacheRoute(key: string, value: { row: RouteRow | null; until: number }): void {
+  routeCache.delete(key);
+  routeCache.set(key, value);
+  while (routeCache.size > ROUTE_CACHE_MAX_ENTRIES) {
+    const oldest = routeCache.keys().next();
+    if (oldest.done) break;
+    routeCache.delete(oldest.value);
+  }
+}
 
 /**
  * How long a route stays usable AFTER its TTL when the database cannot answer.
@@ -332,7 +352,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
   } : null;
-  routeCache.set(shortId, { row, until: now + ROUTE_CACHE_TTL_MS });
+  cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS });
   return row;
 }
 
@@ -344,9 +364,20 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
 // sandbox per 30 s; the lag is negligible vs the 15-min auto-stop window. The
 // map is bounded by recently-active sandboxes and clears on CP restart.
 const lastActivityWrite = new Map<string, number>();
+export const ACTIVITY_CACHE_MAX_ENTRIES = 50_000;
 export function touchActivity(sbxId: string): void {
   const now = Date.now();
   if (now - (lastActivityWrite.get(sbxId) ?? 0) < 30_000) return;
+  if (!lastActivityWrite.has(sbxId) && lastActivityWrite.size >= ACTIVITY_CACHE_MAX_ENTRIES) {
+    const cutoff = now - 30_000;
+    for (const [key, at] of lastActivityWrite) if (at < cutoff) lastActivityWrite.delete(key);
+    while (lastActivityWrite.size >= ACTIVITY_CACHE_MAX_ENTRIES) {
+      const oldest = lastActivityWrite.keys().next();
+      if (oldest.done) break;
+      lastActivityWrite.delete(oldest.value);
+    }
+  }
+  lastActivityWrite.delete(sbxId);
   lastActivityWrite.set(sbxId, now);
   db.execute(sqlExpr`UPDATE ${sandboxesT} SET last_activity_at = NOW() WHERE id = ${sbxId}`).catch(() => {});
 }
@@ -390,12 +421,6 @@ function notFound(reason: string, status = 404): Response {
     status,
     headers: { 'content-type': 'text/html; charset=utf-8' },
   });
-}
-
-function bodyBudgetRefused(e: BodyBudgetExhausted): Response {
-  const r = notFound('body-budget-exhausted', 503);
-  r.headers.set('retry-after', String(e.retryAfterS));
-  return r;
 }
 
 // Headers we strip before forwarding to the sandbox host's edge-proxy.
@@ -607,11 +632,15 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   };
   upstream.onclose = (e: CloseEvent) => {
     finish(false);
+    data.pendingFromClient = [];
+    data.pendingBytes = 0;
     const c = relayedClose(e.code, e.reason);
     try { ws.close(c.code, c.reason); } catch {}
   };
   upstream.onerror = () => {
     finish(false);
+    data.pendingFromClient = [];
+    data.pendingBytes = 0;
     try { ws.close(1011, 'upstream error'); } catch {}
   };
 }
@@ -658,6 +687,8 @@ export function forwardSandboxProxyMessage(
 }
 
 export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
+  ws.data.pendingFromClient = [];
+  ws.data.pendingBytes = 0;
   const upstream = ws.data.upstream;
   if (!upstream) return;
   if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
@@ -665,7 +696,7 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   }
 }
 
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal): Promise<Response> {
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => () => void): Promise<Response> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   const appHost = matchAppHost(incomingHost);
@@ -685,7 +716,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // up during that window has an ALREADY-aborted signal, and addEventListener
   // never fires for one of those, so bail here rather than opening a fresh
   // upstream socket for a caller that is gone.
-  if (signal?.aborted)    return notFound('client-aborted', 499);
+  if (signal?.aborted) {
+    void req.body?.cancel(new Error('client aborted before proxy admission')).catch(() => {});
+    return notFound('client-aborted', 499);
+  }
   // NOT counted here. The meter moves once the edge has answered and only when
   // the edge did not turn the request away itself — see EDGE_VERDICT_HEADER
   // below. Counting before the dial billed customers for traffic that never
@@ -744,52 +778,30 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // way we don't need a content-length/chunked decoder, we just stream until
   // close.
   fwdHeaders.set('connection', 'close');
-  // This path FULLY BUFFERS the request body before dialling (capped by
-  // MAX_REQUEST_BODY_BYTES, limits.ts). Uploads are not streamed, so there is
-  // no upstream socket in existence during the upload window and nothing to
-  // leak there. A client that disconnects mid-upload rejects arrayBuffer();
-  // catching it keeps that out of the handler's promise (Bun.serve is started
-  // without an `error:` handler, so an escaping rejection is a bare 500 plus
-  // log noise).
-  let reqBodyBytes: Uint8Array | null = null;
-  // The buffered body comes out of the control plane's in-memory body budget
-  // (bodyBudget.ts), shared with PUT/GET /files. The declared length when the
-  // client sent one, a small pre-charge otherwise, settled to the real length
-  // once the body is read; released when the forward completes.
-  let releaseBodyBudget: BodyBudgetLease | undefined;
-  if (!['GET', 'HEAD'].includes(req.method) && req.body) {
-    // An ABSENT content-length must not reserve the transport cap. It did, and
-    // ten undeclared bodies then held the entire fleet's budget while FIFO
-    // admission parked every small request behind them — see
-    // BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES. Pre-charge, then settle to the
-    // real length as soon as the body is in memory.
-    const declared = Number(req.headers.get('content-length'));
-    try {
-      releaseBodyBudget = await acquireBodyBudget(
-        budgetBytesFor(declared, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES),
-      );
+  // Stream uploads one request-body chunk at a time into the raw socket. The old
+  // `await req.arrayBuffer()` made every concurrent upload a full-size live
+  // native allocation before the upstream had accepted one byte. Bun already
+  // enforces MAX_REQUEST_BODY_BYTES at ingress; this layer preserves a declared
+  // Content-Length or emits proper HTTP/1.1 chunked framing when it is absent.
+  const reqBodyStream = !['GET', 'HEAD'].includes(req.method) ? req.body : null;
+  let requestBodyLength: number | null = null;
+  if (reqBodyStream) {
+    const rawLength = req.headers.get('content-length');
+    if (rawLength !== null) {
+      if (!/^\d+$/.test(rawLength) || !Number.isSafeInteger(Number(rawLength))) {
+        void reqBodyStream.cancel(new Error('invalid content-length')).catch(() => {});
+        return notFound('invalid-content-length', 400);
+      }
+      requestBodyLength = Number(rawLength);
+      fwdHeaders.set('content-length', rawLength);
+      fwdHeaders.delete('transfer-encoding');
+    } else {
+      fwdHeaders.delete('content-length');
+      fwdHeaders.set('transfer-encoding', 'chunked');
     }
-    catch (e) {
-      if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(e);
-      throw e;
-    }
-    try { reqBodyBytes = new Uint8Array(await req.arrayBuffer()); }
-    catch { releaseBodyBudget(); return notFound('client-aborted-during-upload', 499); }
-    // The guess is now a fact. Anything over-reserved goes back to the budget
-    // immediately rather than at the end of the upstream round trip — which for
-    // /session/:id/message is a whole agent turn, i.e. minutes.
-    // A body that turned out bigger than its pre-charge can overflow the shared
-    // ceiling here. settle() has already ended the lease when it throws; it must
-    // still come back as the same 503 an admission refusal gets, not escape as
-    // a bare 500 (Bun.serve runs without an `error:` handler).
-    try { releaseBodyBudget.settle(reqBodyBytes.length); }
-    catch (e) {
-      releaseBodyBudget();
-      if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(e);
-      throw e;
-    }
+  } else {
+    fwdHeaders.delete('transfer-encoding');
   }
-  if (reqBodyBytes) fwdHeaders.set('content-length', String(reqBodyBytes.length));
 
   let reqText = `${req.method} ${url.pathname}${url.search} HTTP/1.1\r\n`;
   for (const [k, v] of fwdHeaders) reqText += `${k}: ${v}\r\n`;
@@ -801,10 +813,27 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // is released for edge verdicts, refused dials, client aborts, and every
   // other non-guest outcome; `served` wins exactly once when guest headers
   // arrive below.
+  //
+  // Admission is count-only and never waits (proxyAdmission.ts): per process
+  // and per sandbox, released when the response body settles. Proxied traffic
+  // never takes a /files transfer slot.
+  let releaseTransfer: () => void;
+  try {
+    releaseTransfer = acquireProxyResponse(route.sbxId);
+  } catch (e) {
+    if (!(e instanceof ProxyAdmissionRefused)) throw e;
+    void reqBodyStream?.cancel(e).catch(() => {});
+    const r = notFound('proxy-overloaded', 503);
+    r.headers.set('retry-after', String(e.retryAfterS));
+    return r;
+  }
+
   let reservation: RequestReservation;
   try {
     reservation = reserveRequest(route.sbxId, route.orgId, route.userId, route.internalOrg);
   } catch (e: any) {
+    releaseTransfer();
+    void req.body?.cancel(e).catch(() => {});
     return new Response('Sandbox request meter is temporarily overloaded.', {
       status: 503, headers: { 'retry-after': '1', 'content-type': 'text/plain; charset=utf-8' },
     });
@@ -814,24 +843,70 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
       hostname: route.publicIp!,
       port: EDGE_PORT,
       onServed: () => reservation.served(),
+      requestMethod: req.method,
       reqBytes,
-      reqBodyBytes,
+      reqBodyBytes: null,
+      reqBodyStream,
+      requestBodyLength,
+      onTransferSettled: releaseTransfer,
       signal,
+      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: SERVER_IDLE_TIMEOUT_S * 1000 },
     });
+  } catch (e) {
+    releaseTransfer();
+    throw e;
   } finally {
     reservation.release();
-    releaseBodyBudget?.();
   }
 }
+
+/**
+ * Response bodies are pull-coupled to the client. Once this many bytes are
+ * queued for a client that is not reading, the upstream socket is paused, and
+ * it resumes only when the client pulls again. Bun >= 1.4.2 stops pulling at
+ * the client socket's writable edge (bunRuntime.ts), so a stalled reader holds
+ * this queue, one socket read beyond it, and the kernel buffers; never the
+ * rest of the upstream response.
+ */
+export const PROXY_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
+/** Each enqueued chunk is a fresh allocation of at most this size. */
+export const PROXY_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
+const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
+
+/**
+ * Bun.serve's idleTimeout counts only the server's own reads and writes, so a
+ * response write-blocked on a slow but progressing reader looks idle: with the
+ * kernel and client buffers full (~1 MiB on loopback), Bun neither writes nor
+ * pulls until the reader drains most of them, ~100 s at 8 KiB/s, and the timer
+ * closed the download silently (responseStream.ts has the /files account).
+ * A forward given `idle` therefore holds the server timer at the 255 s drain
+ * timeout (never off) while its body is open and bounds the body itself:
+ *  - paused (PROXY_RESPONSE_HIGH_WATER_BYTES queued, upstream paused): the
+ *    client must pull within `clientStallMs`. A live reader pulls each time it
+ *    has drained its buffers, so this is the slowest reader served
+ *    (~1 MiB / 300 s, ~3.5 KiB/s, on loopback-sized buffers);
+ *  - otherwise: upstream bytes or a pull within `upstreamIdleMs`, the bound
+ *    the server timer gave a silent upstream before.
+ * Once the body settles the server timer is re-armed (the suspend callback's
+ * restore) so what is still buffered must drain.
+ */
+export const PROXY_CLIENT_STALL_MS = 300_000;
+export type ProxyIdleControl = {
+  /** Suspend the server idle timeout; returns the restore, called once on settle. */
+  suspend: () => () => void;
+  upstreamIdleMs: number;
+  clientStallMs?: number;
+};
 
 /**
  * Forward one already-serialized HTTP/1.1 request over a raw TCP socket to the
  * host edge and stream the response back.
  *
- * What bounds the wait here (there are deliberately NO app-level timers):
+ * What bounds the wait here (no app-level dial or first-byte timer):
  *   1. the client AbortSignal, which fires on client disconnect AND at
  *      Bun.serve's idleTimeout + 1s (60s here, see server.ts) even for a
- *      patient client that never gives up. Measured on Bun 1.3.14.
+ *      patient client that never gives up. Measured on Bun 1.3.14. Once the
+ *      response body is open, `idle` replaces that timer (ProxyIdleControl).
  *   2. the response body's cancel() (below), which fires on a mid-stream
  *      client hangup.
  *   3. the kernel TCP retransmit budget (~75s) for a black-holed SYN.
@@ -841,99 +916,269 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
 export function forwardOverTcp(opts: {
   /** Called once guest response headers arrive. Edge verdicts are never served. */
   onServed?: () => void;
+  /** Called once when the request bytes are fully sent or abandoned. */
+  onRequestBytesReleased?: () => void;
+  /**
+   * Called exactly once when the forward is over: at the headers for a refusal
+   * or a response without a body, otherwise when the response body closes,
+   * errors or is cancelled.
+   */
+  onTransferSettled?: () => void;
+  requestMethod?: string;
   hostname: string;
   port: number;
   reqBytes: Uint8Array;
   reqBodyBytes: Uint8Array | null;
+  reqBodyStream?: ReadableStream<Uint8Array> | null;
+  requestBodyLength?: number | null;
   signal?: AbortSignal;
+  /** Replace the server idle timeout with body-level limits while the body is open. */
+  idle?: ProxyIdleControl;
 }): Promise<Response> {
-  const { hostname, port, reqBytes, reqBodyBytes, signal } = opts;
+  const { hostname, port, reqBytes, reqBodyBytes, signal, onServed } = opts;
+  let requestBytesReleased = false;
+  const releaseRequestBytes = () => {
+    if (requestBytesReleased) return;
+    requestBytesReleased = true;
+    opts.onRequestBytesReleased?.();
+  };
+  let transferSettled = false;
+  const settleTransfer = () => {
+    if (transferSettled) return;
+    transferSettled = true;
+    opts.onTransferSettled?.();
+  };
   // Already-aborted signals never fire an `abort` event, so check before we
   // dial rather than opening a socket nobody will ever close.
-  if (signal?.aborted) return Promise.resolve(notFound('client-aborted', 499));
-  // Preamble + body, drained across `drain` events so a body larger than the
-  // socket send buffer is not silently truncated (see socketWrite.ts).
-  const writer = createBackpressuredWriter([reqBytes, reqBodyBytes]);
+  if (signal?.aborted) {
+    void opts.reqBodyStream?.cancel(new Error('client aborted before upstream dial')).catch(() => {});
+    releaseRequestBytes();
+    settleTransfer();
+    return Promise.resolve(notFound('client-aborted', 499));
+  }
+  // At most one request chunk is live beyond the request stream's own queue.
+  // Declared bodies pass through unchanged; undeclared bodies are framed as
+  // HTTP/1.1 chunked (the caller's forwarded headers say so).
+  const requestReader = opts.reqBodyStream?.getReader();
+  const requestIsChunked = !!requestReader && opts.requestBodyLength == null;
+  let requestBodySeen = 0;
+  let uploadWriter: ReturnType<typeof createBackpressuredWriter> | undefined =
+    createBackpressuredWriter([reqBytes, reqBodyBytes]);
+  let uploadPumpRunning = false;
+  let requestEndRead = !requestReader;
+  let uploadFinished = false;
   return new Promise<Response>((resolve) => {
-    let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let headerBuf = new Uint8Array(0);
     let headersDone = false;
     let resolved = false;
-    // Torn down: the client aborted, or the socket closed/errored. Once set we
-    // never touch the body controller again and any socket that still shows up
-    // gets ended.
+    // Set on every teardown. After this nothing is enqueued and any socket
+    // that still shows up gets ended.
     let dead = false;
+    // The response body: not created yet, streaming, or settled.
+    let body: 'none' | 'open' | 'settled' = 'none';
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let socketPaused = false;
+    let forwardFinished = false;
+    // Body-level idle limits (ProxyIdleControl); armed only while the body is open.
+    let restoreIdle: (() => void) | undefined;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastProgressAt = 0;
+    let pausedAt = 0;
+    activeTcpForwards++;
+    const finishForward = () => {
+      if (forwardFinished) return;
+      forwardFinished = true;
+      activeTcpForwards--;
+      if (socketPaused) { socketPaused = false; pausedTcpForwards--; }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+      try { settleTransfer(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(); } catch {} }
+    };
     // Body framing — set after we parse the headers. Three paths:
     //   chunked:        Transfer-Encoding: chunked
     //   content-length: identity body of known length (close after N bytes)
-    //   close-delimited: identity body, end-of-body = socket close
-    // We set `Connection: close` on the upstream request but Bun.serve doesn't
-    // always honor that on the response side, so we MUST handle content-length
-    // explicitly — otherwise the response stream stays open forever and Caddy
-    // never sends the trailing chunked-0 to the client (verified bug: HMAC 404s
-    // hung curl for 10s before close-of-write).
+    //   close-delimited: neither header — body ends when upstream closes
     let chunked = false;
-    let identityRemaining = -1;      // -1 = unknown / close-delimited
-    // For chunked: accumulating buffer + state-machine state.
-    let chunkBuf = new Uint8Array(0);
+    let identityRemaining = -1;      // -1 = close-delimited
+    let chunkBuf: Uint8Array = new Uint8Array(0);
     let chunkRemaining = 0;          // bytes left in current chunk
     let chunkExpectSize = true;      // next thing to parse is a chunk-size line
+    let readingTrailers = false;
+
+    let sock: any;
+    const cleanup = () => { try { signal?.removeEventListener('abort', onAbort); } catch {} };
+    const closeSocket = (abrupt = false) => {
+      try { abrupt ? sock?.terminate?.() : sock?.end?.(); } catch {}
+    };
+    const cancelRequestUpload = (reason: unknown) => {
+      uploadFinished = true;
+      uploadWriter = undefined;
+      void requestReader?.cancel(reason).catch(() => {});
+      releaseRequestBytes();
+    };
+    const closeBody = () => {
+      if (body !== 'open') return;
+      body = 'settled';
+      try { controller!.close(); } catch {}
+      finishForward();
+    };
+    const errorBody = (reason: unknown) => {
+      if (body !== 'open') return;
+      body = 'settled';
+      try { controller!.error(reason); } catch {}
+      finishForward();
+    };
+    // Every terminal failure: settle whatever exists, then drop the socket.
+    const fail = (reason: string, status: number, error: unknown = new Error(reason)) => {
+      dead = true;
+      cleanup();
+      cancelRequestUpload(error);
+      errorBody(error);
+      if (!resolved) { resolved = true; resolve(notFound(reason, status)); }
+      finishForward();
+      closeSocket(true);
+    };
+    const pumpUpload = async (s: any) => {
+      if (uploadPumpRunning || uploadFinished || dead) return;
+      uploadPumpRunning = true;
+      try {
+        while (!dead && !uploadFinished) {
+          if (uploadWriter) {
+            if (!uploadWriter.pump((b) => s.write(b))) return;
+            uploadWriter = undefined;
+          }
+          if (requestEndRead || !requestReader) {
+            uploadFinished = true;
+            releaseRequestBytes();
+            return;
+          }
+          let read;
+          try { read = await requestReader.read(); }
+          catch { return fail('client-aborted-during-upload', 499); }
+          if (dead || uploadFinished) return;
+          if (read.done) {
+            if (opts.requestBodyLength != null && requestBodySeen !== opts.requestBodyLength) {
+              return fail('request-content-length-mismatch', 400);
+            }
+            requestEndRead = true;
+            if (requestIsChunked) uploadWriter = createBackpressuredWriter([new TextEncoder().encode('0\r\n\r\n')]);
+            continue;
+          }
+          const chunk = read.value;
+          requestBodySeen += chunk.byteLength;
+          if (opts.requestBodyLength != null && requestBodySeen > opts.requestBodyLength) {
+            return fail('request-content-length-mismatch', 400);
+          }
+          uploadWriter = requestIsChunked
+            ? createBackpressuredWriter([
+                new TextEncoder().encode(chunk.byteLength.toString(16) + '\r\n'),
+                chunk,
+                new TextEncoder().encode('\r\n'),
+              ])
+            : createBackpressuredWriter([chunk]);
+        }
+      } finally {
+        uploadPumpRunning = false;
+      }
+    };
+    const pauseSocket = () => {
+      if (socketPaused || dead) return;
+      socketPaused = true;
+      pausedAt = Date.now();
+      pausedTcpForwards++;
+      try { sock?.pause?.(); } catch {}
+    };
+    const resumeSocket = () => {
+      if (!socketPaused) return;
+      socketPaused = false;
+      pausedTcpForwards--;
+      if (!dead) try { sock?.resume?.(); } catch {}
+    };
+    // Copy into owned chunks (a view would pin the socket read or the header
+    // accumulator) and pause the upstream once the client queue is full. One
+    // socket read can overshoot the high-water mark; nothing more.
+    const emit = (data: Uint8Array) => {
+      if (body !== 'open' || data.length === 0) return;
+      for (let off = 0; off < data.length; off += PROXY_RESPONSE_MAX_CHUNK_BYTES) {
+        controller!.enqueue(data.slice(off, Math.min(data.length, off + PROXY_RESPONSE_MAX_CHUNK_BYTES)));
+      }
+      if ((controller!.desiredSize ?? 1) <= 0) pauseSocket();
+    };
+    const completeBody = () => {
+      closeBody();
+      closeSocket();
+    };
 
     const feedBody = (data: Uint8Array) => {
+      if (dead || body !== 'open') return;
       if (!chunked) {
         if (identityRemaining === 0) return;  // already done
         if (identityRemaining > 0) {
           const take = Math.min(identityRemaining, data.length);
-          bodyController?.enqueue(take === data.length ? data : data.subarray(0, take));
+          emit(data.subarray(0, take));
           identityRemaining -= take;
-          if (identityRemaining === 0) {
-            try { bodyController?.close(); } catch {}
-            try { sock?.end?.(); } catch {}
-          }
+          if (identityRemaining === 0) completeBody();
           return;
         }
-        bodyController?.enqueue(data);
+        emit(data);
         return;
       }
       // Append + drain the chunk parser.
-      const merged = new Uint8Array(chunkBuf.length + data.length);
-      merged.set(chunkBuf, 0); merged.set(data, chunkBuf.length);
-      chunkBuf = merged;
-      while (chunkBuf.length > 0) {
+      if (chunkBuf.length) {
+        const merged = new Uint8Array(chunkBuf.length + data.length);
+        merged.set(chunkBuf, 0); merged.set(data, chunkBuf.length);
+        chunkBuf = merged;
+      } else {
+        chunkBuf = data;
+      }
+      while (chunkBuf.length > 0 && body === 'open') {
+        if (readingTrailers) {
+          // Trailers are not forwarded; the body ends at the final CRLF.
+          if (chunkBuf.length >= 2 && chunkBuf[0] === 0x0d && chunkBuf[1] === 0x0a) return completeBody();
+          if (indexOfCRLFCRLF(chunkBuf) >= 0) return completeBody();
+          if (chunkBuf.length > MAX_CHUNK_METADATA_BYTES) return fail('upstream-chunk-trailers-too-large', 502);
+          return;
+        }
         if (chunkExpectSize) {
           const nl = indexOfCRLF(chunkBuf);
-          if (nl < 0) return;          // need more bytes
+          if (nl < 0) {
+            if (chunkBuf.length > MAX_CHUNK_METADATA_BYTES) fail('upstream-chunk-size-too-large', 502);
+            return;
+          }
           const line = Buffer.from(chunkBuf.subarray(0, nl)).toString('latin1');
           // Drop chunk-extensions after `;`.
           const sizeHex = line.split(';')[0].trim();
-          chunkRemaining = parseInt(sizeHex, 16);
+          if (!/^[0-9a-f]+$/i.test(sizeHex)) return fail('upstream-invalid-chunk-size', 502);
+          chunkRemaining = Number.parseInt(sizeHex, 16);
+          if (!Number.isSafeInteger(chunkRemaining)) return fail('upstream-invalid-chunk-size', 502);
           chunkBuf = chunkBuf.subarray(nl + 2);
           chunkExpectSize = false;
           if (chunkRemaining === 0) {
-            // Last chunk — followed by trailers + CRLF CRLF. We don't forward
-            // trailers; just close the body once we see the final CRLF.
-            try { bodyController?.close(); } catch {}
-            try { sock?.end?.(); } catch {}
-            return;
+            readingTrailers = true;
+            chunkExpectSize = true;
+            if (chunkBuf.length === 0) return;
+            continue;
           }
         } else {
           // Reading chunkRemaining bytes of payload, then the trailing CRLF.
           if (chunkRemaining > 0) {
             const take = Math.min(chunkRemaining, chunkBuf.length);
-            bodyController?.enqueue(chunkBuf.subarray(0, take));
+            emit(chunkBuf.subarray(0, take));
             chunkBuf = chunkBuf.subarray(take);
             chunkRemaining -= take;
             if (chunkRemaining > 0) return;  // need more bytes
           }
           // Consume the CRLF after the chunk data.
           if (chunkBuf.length < 2) return;   // need more bytes
+          if (chunkBuf[0] !== 0x0d || chunkBuf[1] !== 0x0a) return fail('upstream-invalid-chunk-delimiter', 502);
           chunkBuf = chunkBuf.subarray(2);
           chunkExpectSize = true;
         }
       }
+      // A leftover view would pin the whole socket read it came from.
+      if (chunkBuf.length && chunkBuf.byteLength !== chunkBuf.buffer.byteLength) chunkBuf = chunkBuf.slice();
     };
 
-    const finishHeaders = (raw: Uint8Array) => {
+    const finishHeaders = (raw: Uint8Array): boolean => {
       // Parse status line + headers from `raw` (everything before the CRLF CRLF
       // delimiter). Anything after goes into the body machine.
       const headerEnd = indexOfCRLFCRLF(raw);
@@ -944,6 +1189,14 @@ export function forwardOverTcp(opts: {
       const headText = Buffer.from(headBytes).toString('latin1');
       const lines = headText.split('\r\n');
       const status = parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
+      if (status === 101) { fail('upstream-unexpected-upgrade', 502); return true; }
+      if (status >= 100 && status < 200) {
+        // Interim response (100 Continue, 103 Early Hints): not forwarded; the
+        // final response follows on the same socket.
+        headerBuf = new Uint8Array(rest);
+        return finishHeaders(headerBuf);
+      }
+      if (status < 200 || status > 599) { fail('upstream-invalid-status', 502); return true; }
       const respHeaders = new Headers();
       let upstreamChunked = false;
       let upstreamContentLength = -1;
@@ -957,34 +1210,74 @@ export function forwardOverTcp(opts: {
           continue;                    // strip — we decode and re-frame
         }
         if (k === 'content-length') {
-          const n = parseInt(v);
-          if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
+          const n = /^\d+$/.test(v) ? Number(v) : NaN;
+          if (!Number.isSafeInteger(n) || (upstreamContentLength >= 0 && upstreamContentLength !== n)) {
+            fail('upstream-invalid-content-length', 502);
+            return true;
+          }
+          upstreamContentLength = n;
         }
         if (HOP_BY_HOP.has(k)) continue;
         respHeaders.append(k, v);
       }
       chunked = upstreamChunked;
+      if (chunked) respHeaders.delete('content-length');
       if (!chunked && upstreamContentLength >= 0) identityRemaining = upstreamContentLength;
-
-      const body = new ReadableStream<Uint8Array>({
-        start(c) { bodyController = c; },
-        cancel() { try { sock?.end?.(); } catch {} },
-      });
       headersDone = true;
       resolved = true;
+      headerBuf = new Uint8Array(0);
       // Only a current edge can prove a guest answered. Old edges have no marker:
       // preserve their response but never bill an ambiguous reply (including a
       // genuine guest 502). The edge strips guest-forged markers before stamping.
-      if (respHeaders.get(EDGE_SERVED_HEADER) === '1') opts.onServed?.();
+      if (respHeaders.get(EDGE_SERVED_HEADER) === '1') onServed?.();
       else if (!respHeaders.has(EDGE_VERDICT_HEADER)) ambiguousLegacyEdgeResponses++;
-      resolve(new Response(body, { status, headers: respHeaders }));
-      // CL=0 → close immediately; nothing in `rest` for the body.
-      if (!chunked && identityRemaining === 0) {
-        try { bodyController?.close(); } catch {}
-        try { sock?.end?.(); } catch {}
-      } else if (rest.length) {
-        feedBody(rest);
+      if (!uploadFinished) cancelRequestUpload(new Error('upstream responded before request upload completed'));
+      const noBody = opts.requestMethod?.toUpperCase() === 'HEAD' || status === 204 || status === 304
+        || (!chunked && identityRemaining === 0);
+      if (noBody) {
+        resolve(new Response(null, { status, headers: respHeaders }));
+        finishForward();
+        closeSocket();
+        return true;
       }
+      body = 'open';
+      if (opts.idle) {
+        const { upstreamIdleMs, clientStallMs = PROXY_CLIENT_STALL_MS } = opts.idle;
+        // Checked on a coarse tick; a deadline is at most half the shorter limit late.
+        const tick = Math.max(50, Math.min(upstreamIdleMs, clientStallMs) / 2);
+        const check = () => {
+          idleTimer = undefined;
+          if (body !== 'open' || dead) return;
+          const now = Date.now();
+          const stalled = socketPaused;
+          const deadline = stalled ? pausedAt + clientStallMs : lastProgressAt + upstreamIdleMs;
+          if (now < deadline) { idleTimer = setTimeout(check, Math.min(tick, deadline - now)); return; }
+          console.warn(`[sbx-proxy] ${stalled ? `client read nothing for ${clientStallMs} ms` : `no progress for ${upstreamIdleMs} ms`}; closing ${hostname}:${port}`);
+          fail(stalled ? 'client-stalled' : 'response-idle', 504);
+        };
+        lastProgressAt = Date.now();
+        restoreIdle = opts.idle.suspend();
+        idleTimer = setTimeout(check, tick);
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) { controller = c; },
+        // The client drained below the high-water mark: read the upstream again.
+        pull() { lastProgressAt = Date.now(); resumeSocket(); },
+        // Client disconnect (Bun >= 1.4.2 cancels the body) or a consumer that
+        // gave up. Drop the upstream and release admission.
+        cancel(reason) {
+          if (body !== 'open') return;
+          body = 'settled';
+          dead = true;
+          cleanup();
+          cancelRequestUpload(reason);
+          finishForward();
+          closeSocket(true);
+        },
+      }, { highWaterMark: PROXY_RESPONSE_HIGH_WATER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
+      resolve(new Response(stream, { status, headers: respHeaders }));
+      // `rest` is a view into the header accumulator; emit() copies it.
+      if (rest.length) feedBody(rest);
       return true;
     };
 
@@ -1002,7 +1295,6 @@ export function forwardOverTcp(opts: {
     // Socket, at runtime it's a Promise. Catching synchronous-reject
     // failures here protects us regardless of whether Bun.connect returns
     // a sync Socket or an async Promise in any given build.
-    let sock: any;
     const connectPromise = Promise.resolve(bunConnect({
       hostname,
       port,
@@ -1018,56 +1310,59 @@ export function forwardOverTcp(opts: {
           // upstream hung on the missing Content-Length bytes and the request
           // 502'd at the proxy budget — every file upload above that size. Drain
           // the request across `drain` events instead. See socketWrite.ts.
-          writer.pump((b) => s.write(b));
+          void pumpUpload(s);
         },
         drain(s) {
           if (dead) return;
-          writer.pump((b) => s.write(b));
+          void pumpUpload(s);
         },
         data(_s, chunk) {
-          // Post-teardown packet. Enqueuing into a dead controller would throw
-          // and surface at error() as the "Controller is already closed" noise
-          // suppressed below.
+          // Post-teardown packet: nothing may be enqueued any more.
           if (dead) return;
-          if (headersDone) {
-            feedBody(new Uint8Array(chunk));
-            return;
-          }
-          const merged = new Uint8Array(headerBuf.length + chunk.length);
-          merged.set(headerBuf, 0); merged.set(chunk, headerBuf.length);
-          headerBuf = merged;
-          if (headerBuf.length > SANDBOX_PROXY_MAX_HEADER_BYTES) {
-            if (!resolved) {
-              resolved = true;
-              resolve(notFound('upstream-headers-too-large', 502));
+          try {
+            if (headersDone) {
+              lastProgressAt = Date.now();
+              feedBody(new Uint8Array(chunk));
+              return;
             }
-            try { sock?.end?.(); } catch {}
-            return;
+            const merged = new Uint8Array(headerBuf.length + chunk.length);
+            merged.set(headerBuf, 0); merged.set(chunk, headerBuf.length);
+            headerBuf = merged;
+            if (headerBuf.length > SANDBOX_PROXY_MAX_HEADER_BYTES) return fail('upstream-headers-too-large', 502);
+            finishHeaders(headerBuf);
+          } catch (e) {
+            // A response head Headers refuses, or a body the consumer already
+            // tore down: either way this forward is over and must settle.
+            fail(headersDone ? 'upstream-body-error' : 'upstream-invalid-response-head', 502, e);
           }
-          finishHeaders(headerBuf);
         },
         close() {
           cleanup();
+          cancelRequestUpload(new Error('upstream socket closed'));
+          if (body === 'open') {
+            // Every byte the socket delivered was parsed in data(), so a body
+            // still open here is either close-delimited (done) or truncated.
+            if (chunked) errorBody(new Error('upstream-truncated-chunked-body'));
+            else if (identityRemaining > 0) errorBody(new Error('upstream-truncated-content-length-body'));
+            else closeBody();
+          } else if (!resolved) {
+            resolved = true;
+            resolve(notFound('upstream-closed-before-headers', 502));
+          }
           dead = true;
-          if (bodyController) try { bodyController.close(); } catch {}
-          else if (!resolved) { resolved = true; resolve(notFound('upstream-closed-before-headers', 502)); }
+          finishForward();
         },
         error(_s, e) {
-          cleanup();
-          dead = true;
           // Suppress the "Controller is already closed" race-log: it fires
           // when the response consumer (Caddy/client) hung up before the
-          // upstream's last packet — bodyController.enqueue in feedBody then
-          // throws, which surfaces here as a socket error. It's the expected
-          // teardown signal, not actionable for operators. During a CP
-          // SIGTERM-drain we saw 30+ of these per second; the genuinely
-          // useful upstream-failure cases (refused, reset, DNS) keep logging.
+          // upstream's last packet. It's the expected teardown signal, not
+          // actionable for operators. The genuinely useful upstream-failure
+          // cases (refused, reset, DNS) keep logging.
           const msg = e?.message ?? String(e);
           if (!/Controller is already closed|Invalid state/.test(msg)) {
             console.error(`[sbx-proxy] upstream error ${hostname}:${port} ${msg}`);
           }
-          if (bodyController) try { bodyController.error(e); } catch {}
-          else if (!resolved) { resolved = true; resolve(notFound('upstream-error', 502)); }
+          fail('upstream-error', 502, e);
         },
       },
     }));
@@ -1078,30 +1373,22 @@ export function forwardOverTcp(opts: {
       const msg = e?.message ?? String(e);
       const code = e?.code ? ` (${e.code})` : '';
       console.error(`[sbx-proxy] connect failed ${hostname}:${port} ${msg}${code}`);
-      cleanup();
-      if (!resolved) { resolved = true; resolve(notFound('upstream-connect-failed', 502)); }
+      fail('upstream-connect-failed', 502, e);
     });
 
     // The client went away (disconnect, or Bun.serve reaping an idle
     // connection). End the upstream socket so it isn't left in ESTABLISHED
     // against a wedged host, and settle so the promise isn't pinned forever.
     // The 499 body is cosmetic (the client is already gone and Bun discards
-    // it) but it keeps the settle path honest.
-    const onAbort = () => {
-      dead = true;
-      // Settle BEFORE ending the socket: Bun delivers the resulting `close`
-      // synchronously from end(), and close() would otherwise win the race and
-      // report 'upstream-closed-before-headers' (502) for our own teardown.
-      if (bodyController) { try { bodyController.error(new Error('client aborted')); } catch {} }
-      else if (!resolved) { resolved = true; resolve(notFound('client-aborted', 499)); }
-      try { sock?.end?.(); } catch {}
-    };
+    // it) but it keeps the settle path honest. fail() resolves BEFORE ending
+    // the socket: Bun delivers the resulting `close` synchronously from
+    // terminate(), and close() would otherwise report our own teardown as
+    // 'upstream-closed-before-headers'.
+    const onAbort = () => fail('client-aborted', 499, new Error('client aborted'));
     signal?.addEventListener('abort', onAbort, { once: true });
-    // Every teardown path here goes through sock.end(), and end() always
-    // produces a `close` event, so removing the listener from close()/error()
-    // covers all exits. Deliberately NOT called from finishHeaders: a
-    // post-header abort must still be able to end the socket.
-    const cleanup = () => { try { signal?.removeEventListener('abort', onAbort); } catch {} };
+    // Every teardown path goes through fail(), closeBody() or cancel(), each of
+    // which removes this listener or runs after the body settled, where a late
+    // abort only re-closes an already ended socket.
   });
 }
 
