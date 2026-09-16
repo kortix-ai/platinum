@@ -356,10 +356,16 @@ func TestDownloadMaterializeFailurePreservesLiveGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	previousS3, previousMaterializer := s3Client, casMat
-	t.Cleanup(func() { s3Client, casMat = previousS3, previousMaterializer })
+	previousS3, previousMaterializer, previousChunkDir := s3Client, casMat, cas.LocalChunkDir
+	t.Cleanup(func() { s3Client, casMat, cas.LocalChunkDir = previousS3, previousMaterializer, previousChunkDir })
 	s3Client = client
 	casMat = cas.NewMaterializer(client.Mc(), refs.S3Bucket, "")
+	// Hermetic: unlike the sidecar-validation tests around this one, this
+	// test's rootfs materialize actually reaches the chunk cache, which
+	// otherwise defaults to /var/platinum/data/cas-chunks — not writable (or
+	// present) on a CI runner or non-root dev box. Mirrors the override a few
+	// tests down in TestDownloadReleasesTransferGateBeforeLifecyclePublication.
+	cas.LocalChunkDir = t.TempDir()
 
 	jail := t.TempDir()
 	writeRestoreTestGeneration(t, jail, "old")
