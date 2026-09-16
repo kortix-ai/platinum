@@ -1579,7 +1579,7 @@ func TestRegisterAndHeartbeatAdvertiseTheCapability(t *testing.T) {
 		t.Fatal("register() does not advertise secretsV — a freshly registered host would look un-upgraded until its first heartbeat")
 	}
 
-	hb := funcBody(t, src, "func heartbeatLoop(ctx context.Context) {")
+	hb := funcBody(t, src, "func heartbeatOnce(tick int) {")
 	i := strings.Index(hb, `advertisedSecretsV := secretsCapability()`)
 	if i < 0 {
 		t.Fatal("the heartbeat does not advertise secretsV — the capability could never fall, so a rolled-back host would keep attracting credentials")
