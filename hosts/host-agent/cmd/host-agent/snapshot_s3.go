@@ -894,7 +894,14 @@ func postPrefaultRAMDiscarded(sandboxID string, ramMb int, budgetS, waitedS int,
 // these causes are exactly that. The CP maps `cause` to the event kind, so the
 // two JuiceFS causes below land as juicefs_memory_image_discarded (warn) and
 // juicefs_transport_poisoned (error) rather than as prefault_ram_discarded.
+//
+// It is the generic "guest state changed underneath the tenant" poster, not a
+// JuiceFS-only one: snapshot-state-quarantined (stop_snapshot_sweep.go) uses the
+// same endpoint through transportEventPath.
 func postJuiceFSTransportEvent(sandboxID, cause, detail string) error {
-	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/prefault-ram-discarded", hostID, sandboxID)
-	return postJSON(path, map[string]any{"cause": cause, "detail": detail}, nil)
+	return postJSON(transportEventPath(sandboxID), map[string]any{"cause": cause, "detail": detail}, nil)
+}
+
+func transportEventPath(sandboxID string) string {
+	return fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/prefault-ram-discarded", hostID, sandboxID)
 }

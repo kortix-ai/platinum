@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -82,8 +85,47 @@ func quarantineSnapshotState(jailDir, reason string) error {
 	if err := syncDirectory(jailDir); err != nil {
 		return fmt.Errorf("quarantine stop snapshot state (%s): %w", reason, err)
 	}
-	log.Printf("[host-agent] ERROR sandbox %s: stop snapshot state QUARANTINED in %s (%d bytes, reason: %s); kept until the sandbox is deleted, the next start fetches the authoritative generation", filepath.Base(jailDir), broken, snapshotStateBytes(broken), reason)
+	size := snapshotStateBytes(broken)
+	log.Printf("[host-agent] ERROR sandbox %s: stop snapshot state QUARANTINED in %s (%d bytes, reason: %s); kept until the sandbox is deleted, the next start fetches the authoritative generation", filepath.Base(jailDir), broken, size, reason)
+	reportSnapshotStateQuarantined(jailDir, broken, reason, size)
 	return nil
+}
+
+// snapshotStateQuarantinedCause is the host event cause the control plane maps
+// to snapshot_state_quarantined.
+const snapshotStateQuarantinedCause = "snapshot-state-quarantined"
+
+// reportSnapshotStateQuarantined tells the control plane that a jail's snapshot
+// state now sits in a quarantine directory, which nothing else there accounts
+// for or evicts. It rides the transport event endpoint (see
+// postJuiceFSTransportEvent). The request is built here, reading cpURL, hostID
+// and the key on the caller's goroutine, and only sent on its own: every caller
+// holds the snapshot lifecycle lock or runs the boot sweep before polling, and
+// neither may wait on the control plane. Best-effort; a failure is logged.
+func reportSnapshotStateQuarantined(jailDir, broken, reason string, size int64) {
+	sandboxID := filepath.Base(jailDir)
+	body, _ := json.Marshal(map[string]any{
+		"cause":  snapshotStateQuarantinedCause,
+		"detail": fmt.Sprintf("%d bytes in %s: %s", size, filepath.Base(broken), reason),
+	})
+	req, err := http.NewRequest("POST", cpURL+transportEventPath(sandboxID), bytes.NewReader(body))
+	if err != nil {
+		log.Printf("[host-agent] sandbox %s: could not report quarantined snapshot state: %v", sandboxID, err)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
+	req.Header.Set("Content-Type", "application/json")
+	go func() {
+		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+		if err != nil {
+			log.Printf("[host-agent] sandbox %s: could not report quarantined snapshot state: %v", sandboxID, err)
+			return
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			log.Printf("[host-agent] sandbox %s: could not report quarantined snapshot state: HTTP %d", sandboxID, resp.StatusCode)
+		}
+	}()
 }
 
 func newBrokenSnapshotStateDir(jailDir string) (string, error) {
@@ -135,8 +177,13 @@ func removeOrphanRestoreCandidate(jailDir, candidate string) error {
 		if err := os.Rename(candidate, filepath.Join(broken, filepath.Base(candidate))); err != nil {
 			return err
 		}
-		log.Printf("[host-agent] ERROR sandbox %s: stop snapshot state QUARANTINED in %s (%d bytes, reason: orphan restore candidate %s holds an old generation backup); kept until the sandbox is deleted", filepath.Base(jailDir), broken, snapshotStateBytes(broken), filepath.Base(candidate))
-		return syncDirectory(jailDir)
+		size := snapshotStateBytes(broken)
+		log.Printf("[host-agent] ERROR sandbox %s: stop snapshot state QUARANTINED in %s (%d bytes, reason: orphan restore candidate %s holds an old generation backup); kept until the sandbox is deleted", filepath.Base(jailDir), broken, size, filepath.Base(candidate))
+		if err := syncDirectory(jailDir); err != nil {
+			return err
+		}
+		reportSnapshotStateQuarantined(jailDir, broken, fmt.Sprintf("orphan restore candidate %s holds an old generation backup", filepath.Base(candidate)), size)
+		return nil
 	}
 	return os.RemoveAll(candidate)
 }

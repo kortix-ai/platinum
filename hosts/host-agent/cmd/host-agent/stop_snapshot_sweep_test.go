@@ -1,9 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -252,5 +257,104 @@ func TestNewestQuarantineDirIsNeverRemovedOnATimer(t *testing.T) {
 	assertSweepTestExists(t, newest, true)
 	if removed := sweepStaleSnapshotRestoreCandidates(); removed != 0 {
 		t.Fatalf("repeat sweep removed=%d want 0", removed)
+	}
+}
+
+type quarantineEventRequest struct {
+	path string
+	body map[string]any
+}
+
+// quarantineEventCP points the agent at a recording control plane. The
+// report is sent on its own goroutine, so requests are collected under a lock.
+func quarantineEventCP(t *testing.T) func(time.Duration) []quarantineEventRequest {
+	t.Helper()
+	var mu sync.Mutex
+	var got []quarantineEventRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		got = append(got, quarantineEventRequest{path: r.URL.Path, body: body})
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	oldURL, oldHost := cpURL, hostID
+	cpURL, hostID = server.URL, "host_quarantine_event"
+	t.Cleanup(func() {
+		cpURL, hostID = oldURL, oldHost
+		server.Close()
+	})
+	return func(wait time.Duration) []quarantineEventRequest {
+		deadline := time.Now().Add(wait)
+		for {
+			mu.Lock()
+			n := len(got)
+			out := append([]quarantineEventRequest(nil), got...)
+			mu.Unlock()
+			if n > 0 || time.Now().After(deadline) {
+				return out
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func assertOneQuarantineEvent(t *testing.T, requests []quarantineEventRequest, id, detailPart string) {
+	t.Helper()
+	if len(requests) != 1 {
+		t.Fatalf("want one quarantine event, got %d: %#v", len(requests), requests)
+	}
+	wantPath := "/internal/hosts/host_quarantine_event/sandboxes/" + id + "/prefault-ram-discarded"
+	if requests[0].path != wantPath {
+		t.Fatalf("event path = %q, want %q", requests[0].path, wantPath)
+	}
+	if requests[0].body["cause"] != snapshotStateQuarantinedCause {
+		t.Fatalf("event cause = %#v", requests[0].body["cause"])
+	}
+	detail, _ := requests[0].body["detail"].(string)
+	if !strings.Contains(detail, snapshotBrokenStatePrefix) || !strings.Contains(detail, detailPart) || !strings.Contains(detail, " bytes in ") {
+		t.Fatalf("event detail = %q", detail)
+	}
+}
+
+func TestQuarantineReportsSnapshotStateToControlPlane(t *testing.T) {
+	withSweepTestDataRoot(t)
+	events := quarantineEventCP(t)
+	const id = "sbx_quarantine_event"
+	jail := sweepTestJail(t, id)
+	writeRestoreTestGeneration(t, jail, "old")
+	writeRestoreTestFile(t, snapshotRestoreJournalPath(jail), "not-json")
+
+	if err := recoverSnapshotRestoreTransaction(id, jail); err != nil {
+		t.Fatalf("recovery of a poisoned journal: %v", err)
+	}
+	onlyBrokenDir(t, jail)
+	assertOneQuarantineEvent(t, events(time.Second), id, "unreadable or invalid restore journal")
+}
+
+func TestOrphanCandidateQuarantineReportsToControlPlane(t *testing.T) {
+	withSweepTestDataRoot(t)
+	events := quarantineEventCP(t)
+	const id = "sbx_orphan_quarantine_event"
+	jail := sweepTestJail(t, id)
+	candidate := filepath.Join(jail, snapshotRestoreCandidatePrefix+"orphan")
+	writeRestoreTestFile(t, filepath.Join(candidate, "old-rootfs.ext4"), "sole-old-root")
+
+	if err := removeOrphanRestoreCandidate(jail, candidate); err != nil {
+		t.Fatalf("remove orphan candidate: %v", err)
+	}
+	onlyBrokenDir(t, jail)
+	assertOneQuarantineEvent(t, events(time.Second), id, "orphan restore candidate")
+
+	// A candidate with no backup is removed outright and reports nothing.
+	plain := filepath.Join(jail, snapshotRestoreCandidatePrefix+"plain")
+	writeRestoreTestFile(t, filepath.Join(plain, "rootfs.ext4"), "partial")
+	if err := removeOrphanRestoreCandidate(jail, plain); err != nil {
+		t.Fatalf("remove plain candidate: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(events(0)); n != 1 {
+		t.Fatalf("a removed candidate reported a quarantine: %d events", n)
 	}
 }
