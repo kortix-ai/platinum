@@ -478,6 +478,7 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
               let responseHead = Buffer.alloc(0);
               let remaining: number | null = null;
               let chunked = false;
+              let closeDelimited = false;
               let chunkBuffer = Buffer.alloc(0);
               let chunkRemaining: number | null = null;
               let chunkNeedsCrlf = false;
@@ -536,6 +537,7 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
                   return;
                 }
                 if (chunked) { scanChunked(chunk); return; }
+                if (closeDelimited) return;
                 if (responseHead.byteLength > maxHeaderBytes) return finishRejectedUpgrade();
                 responseHead = Buffer.concat([responseHead, chunk]);
                 const end = responseHead.indexOf('\r\n\r\n');
@@ -557,6 +559,11 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
                 chunked = /\r\ntransfer-encoding:\s*chunked\s*(?:\r\n|$)/i.test(`\r\n${responseHeaders}`);
                 if (chunked) scanChunked(body);
                 else if (/^HTTP\/1\.[01] (?:1\d\d|204|304)\b/.test(responseHeaders)) finishRejectedUpgrade();
+                else {
+                  closeDelimited = true;
+                  inner!.off('data', closeRejectedUpgrade);
+                  inner!.once('end', () => { try { outer.end(() => outer.destroy()); } catch {} });
+                }
               };
               inner!.on('data', closeRejectedUpgrade);
             }

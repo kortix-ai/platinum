@@ -2,7 +2,8 @@ import { mkdir, open, readdir, rm, stat, type FileHandle } from 'node:fs/promise
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
-import { acquireBodyTransfer } from './bodyBudget';
+import { acquireBodyBudget, acquireBodyTransfer, type BodyBudgetLease } from './bodyBudget';
+import { currentTransportFrontOwner } from './transportFrontContext';
 
 const intEnv = (name: string, fallback: number) => {
   const value = Number(process.env[name]);
@@ -18,11 +19,6 @@ export const FILE_UPLOAD_SPOOL_MAX_WAITERS = intEnv('PT_FILE_UPLOAD_SPOOL_MAX_WA
 export const FILE_UPLOAD_SPOOL_WAIT_MS = intEnv('PT_FILE_UPLOAD_SPOOL_WAIT_MS', 15_000);
 export const FILE_UPLOAD_SPOOL_RECEIVE_MS = intEnv('PT_FILE_UPLOAD_SPOOL_RECEIVE_MS', 120_000);
 export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 64 * 1024;
-// A request parser handing us a giant allocation would defeat the disk spool.
-// Bun HTTP bodies normally arrive in much smaller pieces; fail closed if that
-// transport contract ever changes rather than retaining an arbitrary backing
-// store in the control-plane heap.
-export const FILE_UPLOAD_SPOOL_MAX_INPUT_CHUNK_BYTES = 1024 * 1024;
 // Before Bun hands a request body to this spool it can retain bytes in its
 // HTTP/socket queues. The transfer lease below covers that native retention
 // from admission through cleanup, including while the disk-slot queue waits.
@@ -181,10 +177,30 @@ export async function spoolFileUpload(
     if (error?.name === 'AbortError') throw error;
     throw new FileUploadSpoolExhausted();
   }
+  let releaseInputMemory: BodyBudgetLease | undefined;
+  const frontOwner = currentTransportFrontOwner();
+  const releaseInputEnvelope = () => {
+    if (!releaseInputMemory) return;
+    const release = releaseInputMemory;
+    releaseInputMemory = undefined;
+    if (frontOwner) frontOwner.settleBodyTransfer(release);
+    else release();
+  };
+  try {
+    // Bun may deliver a valid network upload as one large Request.body chunk.
+    // Reserve its declared (or worst-case) size before reading, in addition to
+    // the fixed native transport envelope, then still write only 64 KiB slices.
+    releaseInputMemory = await acquireBodyBudget(declared ?? MAX_REQUEST_BODY_BYTES, 0, signal);
+  } catch (error: any) {
+    releaseNativeEnvelope();
+    if (error?.name === 'AbortError') throw error;
+    throw new FileUploadSpoolExhausted();
+  }
   let releaseReservation: (() => void) | undefined;
   try {
     releaseReservation = await acquireFileUploadSpool(declared ?? MAX_REQUEST_BODY_BYTES, FILE_UPLOAD_SPOOL_WAIT_MS, signal);
   } catch (error) {
+    releaseInputEnvelope();
     releaseNativeEnvelope();
     throw error;
   }
@@ -201,6 +217,7 @@ export async function spoolFileUpload(
     }
     disposed = true;
     releaseReservation?.();
+    releaseInputEnvelope();
     releaseNativeEnvelope();
   };
   try {
@@ -230,7 +247,6 @@ export async function spoolFileUpload(
         if (next.done) break;
         const value = next.value;
         if (!value?.byteLength) continue;
-        if (value.byteLength > FILE_UPLOAD_SPOOL_MAX_INPUT_CHUNK_BYTES) throw new Error('upload transport chunk exceeds bounded spool input');
         if (size + value.byteLength > MAX_REQUEST_BODY_BYTES || (declared !== null && size + value.byteLength > declared)) throw new FileUploadTooLarge();
         for (let offset = 0; offset < value.byteLength;) {
           const end = Math.min(value.byteLength, offset + FILE_UPLOAD_SPOOL_CHUNK_BYTES);
@@ -278,7 +294,6 @@ export async function spoolFileUpload(
       dispose,
     };
   } catch (error) {
-    releaseNativeEnvelope();
     await dispose();
     throw error;
   }

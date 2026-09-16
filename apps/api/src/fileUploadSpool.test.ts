@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runWithTransportFrontOwner, transportFrontOwner } from './transportFrontContext';
+import { startTransportFront } from './transportFront';
+import { MAX_REQUEST_BODY_BYTES } from './limits';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests,
   _setFileUploadSpoolReceiveTimeoutForTests,
@@ -72,6 +75,20 @@ test('an unknown-length receive timeout rejects rather than treating cancellatio
   expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
 });
 
+test('declared-at-limit and unknown uploads reserve their possible input chunk until abort cleanup', async () => {
+  const { bodyBudgetStats } = await import('./bodyBudget');
+  for (const declared of [MAX_REQUEST_BODY_BYTES, null]) {
+    const abort = new AbortController();
+    const upload = spoolFileUpload(stalledStream(), declared, abort.signal);
+    for (let i = 0; i < 50 && fileUploadSpoolStats().active !== 1; i++) await Bun.sleep(1);
+    expect(bodyBudgetStats().inUseBytes).toBe(MAX_REQUEST_BODY_BYTES);
+    expect(bodyBudgetStats().activeTransfers).toBe(1);
+    abort.abort();
+    await expect(upload).rejects.toMatchObject({ name: 'AbortError' });
+    expect(bodyBudgetStats()).toMatchObject({ inUseBytes: 0, activeTransfers: 0 });
+  }
+});
+
 test('a queued disconnected upload is removed immediately', async () => {
   const held = await Promise.all([acquireFileUploadSpool(FILE_UPLOAD_SPOOL_BYTES / 2), acquireFileUploadSpool(FILE_UPLOAD_SPOOL_BYTES / 2)]);
   const abort = new AbortController();
@@ -133,4 +150,34 @@ test('spooling retains the native input envelope through owned cleanup', async (
   expect(bodyBudgetStats().activeTransfers).toBe(1);
   await spool.dispose();
   expect(bodyBudgetStats()).toMatchObject({ inUseBytes: 0, activeTransfers: 0 });
+});
+
+test('a real fronted Bun upload accepts a body delivered as one large transport chunk', async () => {
+  const inner = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const owner = transportFrontOwner(req.headers.get('x-pt-transport-front-id'));
+      return runWithTransportFrontOwner(owner!, async () => {
+        let spool;
+        try {
+          spool = await spoolFileUpload(req.body, Number(req.headers.get('content-length')), req.signal);
+          return new Response(String(spool.size), { headers: { connection: 'close' } });
+        } finally { await spool?.dispose(); }
+      });
+    },
+  });
+  const front = await startTransportFront({ port: 0, innerPort: inner.port! });
+  try {
+    const size = 5_841_058;
+    const response = await fetch(`http://127.0.0.1:${front.port}/upload`, {
+      method: 'PUT', body: new Uint8Array(size), headers: { 'content-type': 'application/octet-stream' },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(String(size));
+    expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
+  } finally {
+    front.destroyAll();
+    await front.close();
+    inner.stop(true);
+  }
 });

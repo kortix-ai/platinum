@@ -177,6 +177,31 @@ test('a rejected upgrade preserves its multi-chunk body and closes after one req
   }
 });
 
+test('a close-delimited rejected upgrade streams until backend EOF', async () => {
+  const inner = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nfirst-');
+      setTimeout(() => socket.end('second'), 15);
+    });
+  });
+  const innerPort = await listen(inner);
+  const front = await startTransportFront({ port: 0, innerPort });
+  try {
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect({ host: '127.0.0.1', port: front.port });
+      let received = '';
+      socket.on('data', (chunk) => received += chunk.toString('latin1'));
+      socket.once('error', reject);
+      socket.once('close', () => resolve(received));
+      socket.write('GET /terminal HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+    });
+    expect(raw).toContain('\r\n\r\nfirst-second');
+  } finally {
+    await front.close();
+    await close(inner);
+  }
+});
+
 test('a 101 upgrade remains a bidirectional tunnel', async () => {
   const inner = net.createServer((socket) => {
     socket.once('data', () => {

@@ -295,7 +295,13 @@ process.on('uncaughtException', (err) => {
 // Drain buffered error events on shutdown, then exit (edge has no other
 // graceful-shutdown path; default signal handling would exit immediately).
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, async () => { await flushSentry(); process.exit(0); });
+  process.on(sig, async () => {
+    try { transportFront?.stopAccepting(); } catch {}
+    try { (server as any).stop?.(); } catch {}
+    try { transportFront?.destroyAll(); } catch {}
+    await flushSentry();
+    process.exit(0);
+  });
 }
 
 const server = Bun.serve<WSData>({
