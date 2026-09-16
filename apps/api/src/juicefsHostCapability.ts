@@ -17,6 +17,11 @@ export const JUICEFS_GIT_WIRE_VERSION = 1;
 // A v1 fsfreeze/syncfs advertisement is not a live-writer checkpoint proof.
 export const JUICEFS_SNAPSHOT_WIRE_VERSION = 2;
 export const JUICEFS_BOOTSTRAP_WIRE_VERSION = 1;
+// v1 accepts `volume.juicefs_usage_batch`: one command carrying many volumes.
+// Deliberately its own version rather than a bump of the volume wire, because
+// `hostSupportsJuicefs` requires EQUALITY on that one -- bumping it would make
+// every not-yet-rolled host ineligible for all JuiceFS work mid-rollout.
+export const JUICEFS_USAGE_BATCH_WIRE_VERSION = 1;
 
 const Hash = /^[0-9a-f]{64}$/;
 const Development = 'development';
@@ -67,6 +72,7 @@ export type JuicefsHostCapability = {
   juicefsSnapshotV?: number | null;
   juicefsBootstrapV?: number | null;
   juicefsBootstrapConfigFingerprint?: string | null;
+  juicefsUsageBatchV?: number | null;
 };
 
 /** A pre-mount carrier is sufficient only for the one formatter selection.
@@ -100,12 +106,25 @@ export function hostSupportsJuicefsGit(host: JuicefsHostCapability | null | unde
   return hostSupportsJuicefs(host, fingerprint) && host?.juicefsGitV === JUICEFS_GIT_WIRE_VERSION;
 }
 
+/** Batched usage sampling. Strictly additive: a host that does not advertise it
+ * keeps receiving one `volume.juicefs_usage` command per volume, unchanged. */
+export function hostSupportsJuicefsUsageBatch(host: JuicefsHostCapability | null | undefined, fingerprint: string | null): boolean {
+  return hostSupportsJuicefs(host, fingerprint) && host?.juicefsUsageBatchV === JUICEFS_USAGE_BATCH_WIRE_VERSION;
+}
+
 /** Scheduler-ready SQL gate. Every caller must additionally require the usual
  * fresh heartbeat; this helper is intentionally only the compatibility tuple. */
 export function juicefsHostSqlGate(fingerprint: string | null) {
   if (!fingerprint || !Hash.test(fingerprint)) return sql`false`;
   return sql`${hosts.juicefsVolumeV} = ${JUICEFS_VOLUME_WIRE_VERSION}
     AND ${hosts.juicefsConfigFingerprint} = ${fingerprint}`;
+}
+
+/** SQL twin of hostSupportsJuicefsUsageBatch, for host selection. */
+export function juicefsUsageBatchHostSqlGate(fingerprint: string | null) {
+  if (!fingerprint || !Hash.test(fingerprint)) return sql`false`;
+  return sql`${juicefsHostSqlGate(fingerprint)}
+    AND ${hosts.juicefsUsageBatchV} = ${JUICEFS_USAGE_BATCH_WIRE_VERSION}`;
 }
 
 /** Receipt verification and exact lease unwind must still reach an enrolled

@@ -24,6 +24,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { hostsRoute } from './hosts';
+import { flushAudit } from '../audit';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '', FIRST = '';
@@ -61,6 +62,7 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   if (!pg) return;
+  await flushAudit();
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`.catch(() => {});
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
@@ -77,7 +79,39 @@ dbTest('the first create takes the host\'s only slot; the second is refused for 
   expect(await allocated()).toEqual({ cpu: 1, ram: 512, disk: 2 });
   const second = await create();
   expect(second.status, await second.clone().text()).toBe(503);
-  expect(((await second.json()) as any).error).toBe('no capacity');
+  const refusal = await second.json() as any;
+  expect(refusal.error).toBe('no capacity');
+  expect(refusal.excluded_hosts).toEqual([{ host_id: HOST, reason: 'ram_allocation_limit' }]);
+  await flushAudit();
+  const [event] = await pg!`SELECT metadata FROM audit_events
+    WHERE org_id = ${ORG} AND action = 'sandbox.create.no_capacity'
+    ORDER BY created_at DESC LIMIT 1`;
+  expect(event.metadata.requested).toEqual({ cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 0 });
+  expect(event.metadata.excluded_hosts).toEqual(refusal.excluded_hosts);
+});
+
+dbTest('a concurrent burst refuses safely without leaking capacity or losing the diagnosis', async () => {
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: org.fetch });
+  let responses: Response[];
+  try {
+    responses = await Promise.all(Array.from({ length: 12 }, () => fetch(`${server.url}v1/sandboxes`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }),
+    })));
+  } finally {
+    await server.stop(true);
+  }
+  for (const response of responses) {
+    expect(response.status).toBe(503);
+    expect((await response.json() as any).excluded_hosts)
+      .toEqual([{ host_id: HOST, reason: 'ram_allocation_limit' }]);
+  }
+  expect(await allocated()).toEqual({ cpu: 1, ram: 512, disk: 2 });
+  await flushAudit();
+  const [events] = await pg!`SELECT count(*)::int AS n FROM audit_events
+    WHERE org_id = ${ORG} AND action = 'sandbox.create.no_capacity'
+      AND metadata->'excluded_hosts'->0->>'reason' = 'ram_allocation_limit'`;
+  expect(events.n).toBe(13);
 });
 
 dbTest('DELETE alone does not return the room — the host still holds the box', async () => {
