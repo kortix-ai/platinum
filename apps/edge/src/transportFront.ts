@@ -325,6 +325,10 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
         return true;
       },
       settleBodyTransfer: (release: () => void) => {
+        // A producer's cancellation cleanup can run after another response
+        // branch already released this owner. Do not strand that later budget
+        // callback merely because the kernel-drain boundary has passed.
+        if (released) { release(); return; }
         appReleases.push(release);
         maybeRelease();
       },
