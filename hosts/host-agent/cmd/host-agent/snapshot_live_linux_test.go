@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -112,7 +113,7 @@ func TestSnapshotLiveRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("production snapshot start lifecycle: %v", err)
 	}
-	defer result.release()
+	defer result.releaseLifecycle()
 	if result.AlreadyRunning {
 		t.Fatal("snapshot start unexpectedly found a running VM")
 	}
@@ -127,6 +128,121 @@ func TestSnapshotLiveRoundTrip(t *testing.T) {
 		t.Fatalf("restored persistent process counter=%q want greater than %d: %v", resumedFields[1], markerCounter, err)
 	}
 	t.Logf("restored VM ready at %s", time.Now().UTC().Format(time.RFC3339Nano))
+	result.releaseLifecycle()
+
+	t.Run("StaleRefsPreferLocal", func(t *testing.T) {
+		snapshotLiveStaleRefsPreferLocal(t, sandboxID, jail, refs, markerPID)
+	})
+}
+
+// snapshotLiveStaleRefsPreferLocal drives the capture identity rules against a
+// real guest, continuing from the round trip (guest running, generation G1 in
+// S3, published without a capture token). Every resume must keep the guest's
+// long-running process; the staged_sync phase of each fetch appears in the
+// resume timing log line.
+func snapshotLiveStaleRefsPreferLocal(t *testing.T, sandboxID, jail string, refsG1 SnapRefs, markerPID string) {
+	ctx := context.Background()
+	snapDir := filepath.Join(jail, "stop-snap")
+	failFetch := func() error {
+		t.Error("the authoritative generation was fetched over a newer local capture")
+		return errors.New("unexpected authoritative fetch")
+	}
+	var fetches int
+	countedFetch := func(refs SnapRefs) func() error {
+		return func() error {
+			fetches++
+			// Exactly what sandbox.start's fetchAuthoritative does.
+			return downloadVMDirFromS3WithLifecycle(ctx, sandboxID, jail, refs, true, true, false)
+		}
+	}
+	stop := func(token string) {
+		t.Helper()
+		if err := pauseAndSave(sandboxID, token); err != nil {
+			t.Fatalf("production pauseAndSave(%s): %v", token, err)
+		}
+	}
+	start := func(label string, refs SnapRefs, fetch func() error) snapshotStartLifecycleResult {
+		t.Helper()
+		result, err := runSnapshotStartLifecycle(sandboxID, jail, &refs, fetch, func() (string, error) {
+			return loadAndResumeLocked(sandboxID, nil)
+		})
+		if err != nil {
+			t.Fatalf("%s: snapshot start lifecycle: %v", label, err)
+		}
+		result.releaseLifecycle()
+		if result.AlreadyRunning {
+			t.Fatalf("%s: start unexpectedly found a running VM", label)
+		}
+		t.Logf("%s: resumedFrom=%s token=%s generation=%s", label, result.ResumedFrom, result.ResumedCaptureToken, result.ResumedGeneration)
+		time.Sleep(2 * time.Second)
+		snapshotLiveGuestExec(t, sandboxID, fmt.Sprintf(`test "$(cat /root/.snapshot-live-pid)" = %q; test -r "/proc/%s/cmdline"; test "$(cat /root/.second)" = second`, markerPID, markerPID))
+		return result
+	}
+	t1, t2, t3, t4, t5 := restoreTestToken(1), restoreTestToken(2), restoreTestToken(3), restoreTestToken(4), restoreTestToken(5)
+
+	// 1. A newer local capture whose upload has not landed. The control plane's
+	// refs still name G1, under the current stop's token: resume local.
+	snapshotLiveGuestExec(t, sandboxID, `echo second > /root/.second; sync`)
+	stop(t2)
+	refsG1T2 := refsG1
+	refsG1T2.CaptureToken = t2
+	if got := start("same capture, unpublished", refsG1T2, failFetch); got.ResumedFrom != resumedFromLocal || got.ResumedCaptureToken != t2 || got.ResumedGeneration != "" {
+		t.Fatalf("same capture, unpublished: %#v", got)
+	}
+
+	// 2. Stop again and publish G2 the way the background uploader does, then
+	// start with refs from an OLDER stop epoch: the newer local capture wins.
+	stop(t3)
+	refsG2, err := uploadVMDirToS3(ctx, sandboxID, jail)
+	if err != nil {
+		t.Fatalf("production uploadVMDirToS3: %v", err)
+	}
+	refsG2.CaptureToken = t3
+	if err := writeStopSnapIncarnation(snapDir, refsG2); err != nil {
+		t.Fatalf("stamp uploaded generation: %v", err)
+	}
+	refsG1T1 := refsG1
+	refsG1T1.CaptureToken = t1
+	if got := start("older refs epoch", refsG1T1, failFetch); got.ResumedFrom != resumedFromLocal || got.ResumedCaptureToken != t3 || got.ResumedGeneration != refsG2.Generation {
+		t.Fatalf("older refs epoch: %#v", got)
+	}
+
+	// 3. The local pair is lost: the authoritative G2 is fetched exactly once.
+	stop(t4)
+	for _, name := range []string{"rootfs.ext4", "stop-snap"} {
+		if err := os.Rename(filepath.Join(jail, name), filepath.Join(jail, "lost-"+t4+"-"+name)); err != nil {
+			t.Fatalf("lose local %s: %v", name, err)
+		}
+	}
+	fetches = 0
+	if got := start("local lost", refsG2, countedFetch(refsG2)); fetches != 1 || got.ResumedFrom != resumedFromFetched || got.ResumedGeneration != refsG2.Generation {
+		t.Fatalf("local lost: fetches=%d result=%#v", fetches, got)
+	}
+
+	// 4. A poisoned journal and a planted candidate: recovery quarantines the
+	// local state (never deletes it) and the start fetches G2.
+	stop(t5)
+	if err := os.WriteFile(snapshotRestoreJournalPath(jail), []byte("not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planted, err := newSnapshotRestoreCandidate(jail, refsG2.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetches = 0
+	if got := start("poisoned journal", refsG2, countedFetch(refsG2)); fetches != 1 || got.ResumedFrom != resumedFromFetched {
+		t.Fatalf("poisoned journal: fetches=%d result=%#v", fetches, got)
+	}
+	broken, _ := filepath.Glob(filepath.Join(jail, snapshotBrokenStatePrefix+"*"))
+	if len(broken) != 1 {
+		t.Fatalf("want one quarantine dir, got %v", broken)
+	}
+	if info, err := os.Stat(filepath.Join(broken[0], "rootfs.ext4")); err != nil || info.Size() == 0 {
+		t.Fatalf("the quarantined capture lost its rootfs: %v", err)
+	}
+	if _, err := os.Lstat(planted); !os.IsNotExist(err) {
+		t.Fatalf("the planted candidate is still at the jail root: %v", err)
+	}
 }
 
 func snapshotLiveGuestExec(t *testing.T, sandboxID, command string) string {
