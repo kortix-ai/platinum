@@ -40,8 +40,12 @@ const (
 	juicefsVolumeWireVersion    = 3
 	juicefsGitWireVersion       = 1
 	juicefsSnapshotWireVersion  = 2
-	juicefsBootstrapWireVersion = 1
-	juicefsBinaryVersion        = "1.4.1"
+	// One command carrying many volumes to sample. Its own version, not a bump
+	// of the volume wire: CP compares that one for EQUALITY, so bumping it would
+	// make every not-yet-rolled host ineligible for all JuiceFS work mid-roll.
+	juicefsUsageBatchWireVersion = 1
+	juicefsBootstrapWireVersion  = 1
+	juicefsBinaryVersion         = "1.4.1"
 	// A status poll may race the original bounded handler after its command
 	// response was lost.  Leave the immutable intent in started during this
 	// short grace window so an exact later completion can still publish its
@@ -3040,6 +3044,9 @@ func addJuiceFSVolumeCapability(body map[string]any) {
 		body["juicefsTransportClosure"] = closure
 	}
 	body["juicefsGitQuotaRecovery"], body["juicefsGitRecoveryManifestComplete"] = juicefsGitQuotaRecoveryForBeat()
+	// Zeroed here and set only on the healthy path below, so every early return
+	// withdraws it exactly like the other volume-scoped capabilities.
+	body["juicefsUsageBatchV"] = 0
 	if bootstrapV == juicefsBootstrapWireVersion {
 		body["juicefsBootstrapConfigFingerprint"] = bootstrapFP
 	}
@@ -3057,6 +3064,13 @@ func addJuiceFSVolumeCapability(body map[string]any) {
 		return
 	}
 	body["juicefsConfigFingerprint"], body["juicefsStorageIdentityHash"], body["juicefsGitV"], body["juicefsSnapshotV"] = fp, storageHash, gitV, snapshotV
+	// Only on a host whose volume capability is fully proven, and with an escape
+	// hatch: an operator can withdraw batching fleet-wide without redeploying a
+	// control plane, and the CP falls back to per-volume sampling on the next
+	// beat. THE CONTROL PLANE SHIPS FIRST -- an old CP simply strips this field.
+	if os.Getenv("PT_JUICEFS_USAGE_BATCH_DISABLED") != "1" {
+		body["juicefsUsageBatchV"] = juicefsUsageBatchWireVersion
+	}
 }
 
 type juicefsVolumeMeta struct {
@@ -8960,6 +8974,181 @@ func recoverJuiceFSVolumes() {
 			log.Printf("[host-agent] JuiceFS attachment replay held for sandbox %s: %v", state.Meta.SandboxID, err)
 		}
 	}
+}
+
+// The tenant-op sampler's wire shape.
+//
+// Entries carry ONLY what juicefsUsage already needs per volume. No mount path,
+// no metadata coordinate, no object-store detail: the CP already knows every
+// field here, so nothing new crosses the boundary in either direction.
+type juicefsUsageBatchEntry struct {
+	OperationID      string `json:"operationId"`
+	VolumeID         string `json:"volumeId"`
+	QuotaBytes       int64  `json:"quotaBytes"`
+	InodeQuota       int64  `json:"inodeQuota"`
+	VolumeGeneration string `json:"volumeGeneration"`
+}
+
+// THE GENERATION ARRIVES AS A JSON NUMBER, and this type carries it as a
+// string, so it needs the same canonical decode every other JuiceFS request
+// has had. `volumes.generation` is an integer column, so the control plane
+// serialises `1`, not `"1"` -- and a plain struct rejects the WHOLE batch on
+// it, before a single volume is measured.
+//
+// juicefsVolumeRequest has taken both spellings through juicefsCanonicalDecimal
+// since it was written; this type simply did not, and the gap was invisible to
+// tests that simulate the host's RESPONSE rather than its decode of the
+// request. See TestTheBatchDecodesTheGenerationTheControlPlaneActuallySends.
+func (e *juicefsUsageBatchEntry) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		OperationID      string          `json:"operationId"`
+		VolumeID         string          `json:"volumeId"`
+		QuotaBytes       int64           `json:"quotaBytes"`
+		InodeQuota       int64           `json:"inodeQuota"`
+		VolumeGeneration json.RawMessage `json:"volumeGeneration"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	generation, err := juicefsCanonicalDecimal(raw.VolumeGeneration)
+	if err != nil {
+		return err
+	}
+	*e = juicefsUsageBatchEntry{
+		OperationID: raw.OperationID, VolumeID: raw.VolumeID,
+		QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota, VolumeGeneration: generation,
+	}
+	return nil
+}
+
+type juicefsUsageBatchRequest struct {
+	BatchID              string                   `json:"batchId"`
+	Version              int                      `json:"version"`
+	OrganizationID       string                   `json:"organizationId"`
+	NamespaceFingerprint string                   `json:"namespaceFingerprint"`
+	Entries              []juicefsUsageBatchEntry `json:"entries"`
+}
+
+// juicefsUsageBatchMaxEntries bounds one command.
+//
+// Each sample runs three `juicefs` processes (quota check, quota get, summary),
+// so 32 entries is ~96 s at a typical 3 s each. The deadline below covers a 6x
+// slowdown on that, and the whole command still returns inside the 900 s
+// visibility timeout its policy gives it, with room for the last entry.
+const juicefsUsageBatchMaxEntries = 32
+
+// The host stops STARTING entries at this point and reports the rest as
+// skipped. A partial result is a complete, honest completion; running past the
+// visibility timeout would let the CP reap a command that is still working.
+const juicefsUsageBatchDeadline = 600 * time.Second
+
+// Reserve enough for the slowest single sample (quota check + quota get +
+// summary at their 45/45/60 s timeouts) so the deadline is never crossed
+// mid-entry.
+const juicefsUsageBatchEntryReserve = 150 * time.Second
+
+// Verdicts are a fixed vocabulary, never prose: the control plane branches on
+// them, and an error string from this side is exactly how a path or a coordinate
+// would leak into CP storage.
+const (
+	juicefsUsageBatchSampled          = "sampled"
+	juicefsUsageBatchFailed           = "failed"
+	juicefsUsageBatchSkipped          = "skipped"
+	juicefsUsageBatchReasonUnhealthy  = "mount_unhealthy"
+	juicefsUsageBatchReasonDeadline   = "deadline"
+	juicefsUsageBatchReasonSampleFail = "sample_failed"
+)
+
+// juicefsUsageBatch samples many volumes under one command.
+//
+// Sampling was one command per volume, and the command queue is PER HOST, so a
+// single tenant holding a few hundred volumes crowded deletes and attaches off
+// its own host's queue -- measured at 141 usage commands in 3.3 minutes against
+// 29 deletes, with public-API deletes crawling at 6/min. Bounding the rate
+// fixed the crowding by making the sampling interval grow instead, which trades
+// it for staleness: past about a thousand volumes a sample is hours old and is
+// not evidence anyone should price from. One command covering many volumes is
+// what breaks that trade.
+//
+// Entries run SERIALLY on purpose. The queue was never the real ceiling: each
+// sample walks the volume's subtree in the metadata engine, so the cost is
+// O(files) and parallelism here would simply move the crowding from the command
+// queue into the metadata engine that every other JuiceFS operation shares.
+//
+// A per-entry failure is never the command's failure. The command fails only on
+// something that makes the WHOLE batch meaningless -- an unparseable envelope,
+// or a root mount that was already unhealthy before the first entry.
+func juicefsUsageBatch(p juicefsUsageBatchRequest) (map[string]any, error) {
+	if p.Version != juicefsUsageBatchWireVersion || len(p.Entries) == 0 || len(p.Entries) > juicefsUsageBatchMaxEntries {
+		return nil, errors.New("invalid JuiceFS usage batch envelope")
+	}
+	ids := map[string]string{"organizationId": p.OrganizationID}
+	seenVolume, seenOperation := map[string]bool{}, map[string]bool{}
+	for i, entry := range p.Entries {
+		if entry.OperationID == "" || entry.VolumeID == "" || seenVolume[entry.VolumeID] || seenOperation[entry.OperationID] {
+			return nil, errors.New("invalid JuiceFS usage batch envelope")
+		}
+		seenVolume[entry.VolumeID], seenOperation[entry.OperationID] = true, true
+		ids[fmt.Sprintf("volumeId%d", i)] = entry.VolumeID
+	}
+	if err := validateJuiceFSIDs(ids); err != nil {
+		return nil, err
+	}
+	c, err := juicefsConfigFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	// Before the first entry only. After that an unhealthy root is a per-entry
+	// verdict, because the entries already sampled are real readings and
+	// throwing them away would waste the walk that produced them.
+	if err := juicefsReady(c, p.NamespaceFingerprint); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(juicefsUsageBatchDeadline)
+	results := make([]map[string]any, 0, len(p.Entries))
+	stop := ""
+	for _, entry := range p.Entries {
+		verdict := map[string]any{"operationId": entry.OperationID, "volumeId": entry.VolumeID}
+		switch {
+		case stop != "":
+			verdict["status"], verdict["reason"] = juicefsUsageBatchSkipped, stop
+		case time.Now().Add(juicefsUsageBatchEntryReserve).After(deadline):
+			stop = juicefsUsageBatchReasonDeadline
+			verdict["status"], verdict["reason"] = juicefsUsageBatchSkipped, stop
+		case !juicefsRuntimeHealthy(c):
+			// Everything after this one is skipped for the same reason: the
+			// root went away mid-batch and asking again per entry would just
+			// spend the deadline discovering that N more times.
+			stop = juicefsUsageBatchReasonUnhealthy
+			verdict["status"], verdict["reason"] = juicefsUsageBatchSkipped, stop
+		default:
+			sample, sampleErr := juicefsUsage(juicefsVolumeRequest{
+				VolumeID: entry.VolumeID, OrganizationID: p.OrganizationID,
+				NamespaceFingerprint: p.NamespaceFingerprint, OperationID: entry.OperationID,
+				QuotaBytes: entry.QuotaBytes, InodeQuota: entry.InodeQuota,
+				VolumeGeneration: entry.VolumeGeneration,
+			})
+			if sampleErr != nil {
+				// The cause goes to the root journal, never to the CP.
+				log.Printf("[juicefs] usage batch %s: volume sample failed on this host: %v", p.BatchID, sampleErr)
+				verdict["status"], verdict["reason"] = juicefsUsageBatchFailed, juicefsUsageBatchReasonSampleFail
+				break
+			}
+			verdict["status"] = juicefsUsageBatchSampled
+			verdict["volumeGeneration"] = entry.VolumeGeneration
+			for _, field := range []string{"logicalBytes", "inodes", "quotaBytes", "inodeQuota"} {
+				verdict[field] = sample[field]
+			}
+			// The CP validates this against the command's own window, so a
+			// stale or invented reading cannot be passed off as fresh.
+			verdict["sampledAtUnixMs"] = time.Now().UnixMilli()
+		}
+		results = append(results, verdict)
+	}
+	return map[string]any{
+		"batchId": p.BatchID, "version": juicefsUsageBatchWireVersion,
+		"organizationId": p.OrganizationID, "entries": results,
+	}, nil
 }
 
 func juicefsUsage(p juicefsVolumeRequest) (map[string]any, error) {

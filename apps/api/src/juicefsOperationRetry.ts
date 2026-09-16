@@ -299,6 +299,18 @@ export function juicefsFailureRetryDecision(input: {
   attempt: number;
   hostId: string | null | undefined;
 }): JuicefsRetryDecision {
+  // A BATCH IS NEVER RE-DRIVEN, whatever it failed with.
+  //
+  // Its command carries N operation rows, and the re-drive path redelivers the
+  // command's whole payload once per row -- so admitting a batch here would
+  // mint N duplicate batch commands and orphan N-1 of them. The completion
+  // path terminalises every batch row instead, and the cost of that is one
+  // sampling interval on an observe-only reading that is retaken on a schedule.
+  // Unreachable in practice because that branch runs first; stated here because
+  // this function is the documented contract for what may be replayed.
+  if (input.commandOp === 'volume.juicefs_usage_batch') {
+    return { retry: false, reason: 'kind_not_retryable' };
+  }
   // A precondition refusal is admitted for every kind, not just the two above.
   // The kind allowlist exists because a clean failure leaves a side effect that
   // may or may not have landed, and only delete/snapshot_delete have a fence
