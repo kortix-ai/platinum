@@ -131,8 +131,21 @@ export function budgetBytesFor(declared: number | null | undefined, fallback = M
  * Admit `bytes` of in-memory body. Resolves to a lease (release is idempotent);
  * rejects with BodyBudgetExhausted after `waitMs` in the queue.
  */
+// THE STALL (prod 2026-09-16 08:10-09:20Z, 170 file writes 503'd per hour, one
+// tenant). Admission is FIFO: a new arrival is granted at once only when the
+// queue is EMPTY, and the queue is drained only on release/settle. Combine
+// that with a timeout path that spliced the waiter out WITHOUT draining, and a
+// queue can form that nothing ever empties: one waiter too large to fit beside
+// a small live lease times out, the waiters behind it (which would fit) stay
+// queued, no lease is ever granted so no release ever calls drain(), and every
+// new arrival joins the tail because the queue is non-empty. Steady state:
+// inUse=0.01 GB, waiters=49, admitted frozen at 652, refused climbing by ~70 a
+// minute — each PUT /files waited the full 15 s and got 503 with the budget
+// sitting idle. Two things break the loop: the timeout path drains, and every
+// arrival re-runs admission before deciding whether it must queue.
 export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): Promise<BodyBudgetLease> {
   const want = Math.min(Math.max(0, Math.floor(bytes)), BODY_BUDGET_BYTES);
+  drain();
   if (!waiters.length && inUse + want <= BODY_BUDGET_BYTES) {
     return Promise.resolve(grant(want));
   }
@@ -145,6 +158,10 @@ export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): 
         if (i >= 0) waiters.splice(i, 1);
         stats.refused++;
         reject(new BodyBudgetExhausted(want, Date.now() - w.since));
+        // The waiter that just left may have been the head of the line — the one
+        // whose size kept everyone behind it queued. Re-run admission so the
+        // rest are served now, not at the next release (which may never come).
+        drain();
       }, waitMs),
     };
     waiters.push(w);

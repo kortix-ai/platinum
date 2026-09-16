@@ -105,3 +105,26 @@ test('the budget admits far more than ten concurrent undeclared proxy bodies', a
   expect(bodyBudgetStats().inUseBytes).toBe(64 * 512);
   for (const l of leases) l();
 });
+
+test('a timed-out head of the line does not strand the waiters behind it — the 2026-09-16 /files 503 stall', async () => {
+  // A small long-lived lease keeps inUse > 0. A cap-sized request cannot fit
+  // beside it and queues; a small request queues BEHIND it (FIFO) although it
+  // would fit. When the big one times out, the small one must be admitted at
+  // once — and a fresh small arrival must not join a queue the budget can serve.
+  const small = await acquireBodyBudget(10);
+  const big = acquireBodyBudget(BODY_BUDGET_BYTES, 100);
+  const behind = acquireBodyBudget(10, 5000);
+  await Bun.sleep(20);
+  expect(bodyBudgetStats().waiters).toBe(2);
+  await expect(big).rejects.toBeInstanceOf(BodyBudgetExhausted);
+  const t0 = Date.now();
+  const rBehind = await behind;
+  expect(Date.now() - t0).toBeLessThan(500);
+  expect(bodyBudgetStats().waiters).toBe(0);
+  const t1 = Date.now();
+  const fresh = await acquireBodyBudget(10, 5000);
+  expect(Date.now() - t1).toBeLessThan(50);
+  expect(bodyBudgetStats().admitted).toBe(3);
+  rBehind(); fresh(); small();
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+});
