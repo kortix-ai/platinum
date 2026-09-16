@@ -179,20 +179,24 @@ Hypervisor fork, guest kernel, the `:18048` vsock proxy with CP auto-trust,
 reboots into the hardened kernel cmdline. After the reboot the agent registers,
 self-tests and promotes the host to `ready` on its own.
 
-To take a host in **without traffic** (verify first, enable later): once the
-row exists (`installing`), set it `draining` — register keeps an operator-set
-state and the self-test's `ready` promotion is declined while it holds:
+A host **cannot be held out of traffic during install**: a bootstrap-token
+register is refused (409) against any row state other than `installing` /
+`verifying`, so setting the row `draining` before the reboot makes the
+post-reboot register fail and the host never adopts its key. If that happens,
+`DELETE /v1/admin/hosts/<host_id>` and let the installer's announce re-create
+the row. A new host takes traffic the moment its self-test passes; the
+installer's `:80` gate and the CP's proxy/edge probes stand between a broken
+host and `ready`. To check a host after the fact, migrate a stopped sandbox
+onto it and resume it (the target only needs a fresh heartbeat):
 
 ```sh
-curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/<host_id>/state \
-  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"state":"draining"}'
-# verify: migrate a stopped test sandbox onto it, resume, exec, hit its preview URL
 curl -fsS -X POST https://api.platinum.dev/v1/sandboxes/<sbx>/migrate \
   -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"target_host_id":"<host_id>"}'
-# enable for traffic
-curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/<host_id>/state \
-  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"state":"ready"}'
 ```
+
+Expect the first spawn of each template on a fresh host to take 60-120 s
+(cold CAS: a 7 GB rootfs comes from S3); the slow-boot cordon that fires on
+it lifts by itself once boots complete.
 
 Then add the public IP to the GitHub `Production` environment's `HOSTS`
 variable so `Deploy Hosts` rolls it with the fleet.
