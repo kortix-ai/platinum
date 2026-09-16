@@ -228,9 +228,11 @@ export const MIN_UPTIME_MS = 10 * 60_000;
  * graceful blue-green swap available and refused.
  *
  * At 80% of the limit the trade is no longer in doubt: a handover drains and
- * hands off; a kill drops every in-flight request. The interval and the 24h
- * budget below still bound how often this can fire, so this is not a new
- * storm vector — it only reorders which of two restarts we get.
+ * hands off; a kill drops every in-flight request. The same fraction lets the
+ * 15-minute interval yield (08:00 the same morning: a swap at 07:55, the burst
+ * back at 1.7 GB/min, four samples refused on the interval at 5.5 GB, killed at
+ * 08:00:01). The 24h budget still bounds how often this can fire, so this is
+ * not a new storm vector — it only reorders which of two restarts we get.
  */
 export const OOM_IMMINENT_FRACTION = 0.8;
 
@@ -411,7 +413,14 @@ export function decideHandover(args: {
     };
   }
   const last = recent.length ? Math.max(...recent) : null;
-  if (last !== null && now - last < MIN_INTERVAL_MS) {
+  // The interval yields near the cap for the same reason the boot-loop floor
+  // does (OOM_IMMINENT_FRACTION). Prod 2026-09-16 08:00: a swap at 07:55, then
+  // the burst returned at 1.7 GB/min; rss sat at 5.45-5.50 GB of 6.00 from
+  // 07:58:07 to 07:59:37 while four samples said "last handover was 182-272s
+  // ago, under the 900s minimum interval", and the cgroup killed the process at
+  // 08:00:01. The budget (MAX_PER_DAY) stays the hard bound above; the interval
+  // only paces swaps that are not racing a kill.
+  if (last !== null && now - last < MIN_INTERVAL_MS && usedBytes < OOM_IMMINENT_FRACTION * limitBytes) {
     const waited = Math.round((now - last) / 1000);
     return {
       handover: false,
