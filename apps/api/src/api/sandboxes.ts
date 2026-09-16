@@ -2,6 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { Hono } from 'hono';
+import { waitForSandboxEvent, SANDBOX_STATE_BACKSTOP_MS } from '../sandboxEvents';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
@@ -1080,7 +1081,10 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
     if (!s) return state;
     state = s.state;
     if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
-    await Bun.sleep(50);
+    // Sleep until the host's completion handler says this row changed, or the
+    // backstop passes — then re-read. One create used to spend 18 of its ~35
+    // database round trips in this loop (sandboxEvents.ts).
+    await waitForSandboxEvent(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
   }
   return state;
 }
