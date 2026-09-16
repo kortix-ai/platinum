@@ -63,6 +63,7 @@
 // a leak from freed-but-unreturned pages — see readHeap().
 
 import { capabilityLost } from './capabilityLoss';
+import { directResponseDiagnostics } from './directResponse';
 import {
   announceHandover,
   announceBudgetExhausted,
@@ -217,20 +218,24 @@ export async function readOwnMemory(): Promise<{ usedBytes: number; limitBytes: 
  * The cgroup counts RESIDENT PAGES, which includes heap the collector has freed
  * but the allocator has not returned to the kernel. So:
  *
- *   heapUsed ≈ rss   → live objects are genuinely retained: a real leak, hunt it
- *   heapUsed << rss  → freed-but-unreturned pages: the ceiling contains it and
- *                      the fix is allocation rate, not object lifetime
+ * `heapUsed` covers JavaScript objects; `external` covers native allocations
+ * attributed to those objects; process RSS covers resident pages for the Bun
+ * process; cgroup memory.current additionally includes other charged pages in
+ * the unit. A large RSS/cgroup gap above heapUsed can therefore mean live native
+ * socket buffers (the Bun 1.3.14 stalled-response reproduction), external
+ * buffers, allocator-retained pages, or some combination. These readings locate
+ * the ownership domain; none alone proves that the pages are garbage.
  *
  * One cheap call, reported on every sample. Without it, any conclusion about
  * "the CP leaks" is a guess — and the last guess (a 283 MB working set, taken
  * from a freshly-booted process) is what miscalibrated this file's thresholds.
  */
-export function readHeap(): { heapUsed: number; heapTotal: number; external: number } {
+export function readHeap(): { rss: number; heapUsed: number; heapTotal: number; external: number } {
   try {
     const m = process.memoryUsage();
-    return { heapUsed: m.heapUsed ?? 0, heapTotal: m.heapTotal ?? 0, external: (m as any).external ?? 0 };
+    return { rss: m.rss ?? 0, heapUsed: m.heapUsed ?? 0, heapTotal: m.heapTotal ?? 0, external: (m as any).external ?? 0 };
   } catch {
-    return { heapUsed: 0, heapTotal: 0, external: 0 };
+    return { rss: 0, heapUsed: 0, heapTotal: 0, external: 0 };
   }
 }
 
@@ -800,6 +805,7 @@ export function startMemoryWatch(): void {
       // for it are the same event, and correlating them after the fact across
       // two log streams is how the cause stayed unidentified for eight OOMs.
       const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
+      const transport = directResponseDiagnostics();
       // THE PEAK IS ON THE LINE, next to the instantaneous value.
       //
       // `rss=0.17 GB ... level=ok growth=-7MB/min` was logged sixteen seconds
@@ -812,11 +818,12 @@ export function startMemoryWatch(): void {
       // happened.
       if (dueForReport) {
         lastReportAt = now;
-        console.log(`[mem] rss=${gb(m.usedBytes)} rssPeak=${gb(peakBytes)} ` +
+        console.log(`[mem] cgroup=${gb(m.usedBytes)} cgroupPeak=${gb(peakBytes)} processRss=${gb(heap.rss)} ` +
           `maxRate=${(fastestBytesPerS / 1024 ** 2).toFixed(0)}MB/s excursions=${excursions} ` +
           `heapUsed=${gb(heap.heapUsed)} ` +
           `heapTotal=${gb(heap.heapTotal)} external=${gb(heap.external)} ` +
-          `inFlight=${q.now} peak=${q.peak} level=${level} ` +
+          `inFlight=${q.now} peak=${q.peak} transports=${transport.active} ` +
+          `backpressured=${transport.backpressured} transportBytes=${transport.queuedBytes + transport.writingBytes} level=${level} ` +
           `growth=${growthMbMin === null ? '?' : growthMbMin.toFixed(0)}MB/min`);
       }
       if (announce) {

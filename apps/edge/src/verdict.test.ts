@@ -30,9 +30,9 @@ test('reserved edge headers are stripped from guest responses before the edge st
   expect(headers.get('content-type')).toBe('text/plain');
   expect(headers.get(EDGE_VERDICT_HEADER)).toBeNull();
   expect(headers.get(EDGE_SERVED_HEADER)).toBe('1');
-  const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./rawHttpForward.ts', import.meta.url), 'utf8');
   // Guest copying must precede the edge-owned proof stamp in the HTTP path.
-  const i = src.indexOf('appendGuestResponseHeader(respHeaders, k, v)'); const j = src.indexOf('stampGuestResponse(respHeaders)');
+  const i = src.indexOf('appendGuestResponseHeader(headers, key, value)'); const j = src.indexOf('stampGuestResponse(headers)');
   expect(i).toBeGreaterThan(0);
   expect(i).toBeLessThan(j);
 });

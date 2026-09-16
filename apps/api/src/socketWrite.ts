@@ -11,8 +11,9 @@
 // every file upload past ~64 KiB–1 MiB (the exact cliff is `net.ipv4.tcp_wmem`,
 // so it varies per host); Kortix `POST /file/upload` was the visible victim.
 //
-// `createBackpressuredWriter` concatenates the preamble + body once and drains
-// it across as many `drain` events as backpressure demands. It is socket-
+// `createBackpressuredWriter` drains the preamble + body across as many `drain`
+// events as backpressure demands. Consumed parts are cleared immediately: a
+// long-lived response socket must not pin an already-sent upload body. It is socket-
 // agnostic and pure: `pump` takes the raw `write` function so it is testable
 // without a real socket, and returns whether the whole buffer is flushed.
 //
@@ -36,26 +37,32 @@ export interface BackpressuredWriter {
 export function createBackpressuredWriter(
   chunks: Array<Uint8Array | null | undefined>,
 ): BackpressuredWriter {
-  const parts = chunks.filter((c): c is Uint8Array => !!c && c.length > 0);
-  const total = parts.reduce((n, c) => n + c.length, 0);
-  const buf = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    buf.set(part, offset);
-    offset += part.length;
-  }
-  let cursor = 0;
+  const parts: Array<Uint8Array | undefined> = chunks.filter(
+    (c): c is Uint8Array => !!c && c.length > 0,
+  );
+  let partIndex = 0;
+  let partOffset = 0;
+  let left = parts.reduce((n, c) => n + (c?.length ?? 0), 0);
   return {
     pump(write) {
-      while (cursor < buf.length) {
-        const n = write(buf.subarray(cursor));
+      while (partIndex < parts.length) {
+        const part = parts[partIndex]!;
+        const offered = part.length - partOffset;
+        const n = write(part.subarray(partOffset));
         if (!Number.isFinite(n) || n <= 0) return false;
-        cursor += n;
+        const accepted = Math.min(offered, Math.floor(n));
+        partOffset += accepted;
+        left -= accepted;
+        if (partOffset === part.length) {
+          parts[partIndex] = undefined;
+          partIndex++;
+          partOffset = 0;
+        }
       }
       return true;
     },
     remaining() {
-      return buf.length - cursor;
+      return left;
     },
   };
 }

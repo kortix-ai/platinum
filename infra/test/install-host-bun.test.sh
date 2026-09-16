@@ -32,7 +32,7 @@ done
 mkdir -p "$destination/bun-linux-x64-baseline"
 cat > "$destination/bun-linux-x64-baseline/bun" <<'BUN'
 #!/usr/bin/env bash
-printf '1.3.14\n'
+printf '1.4.2\n'
 BUN
 chmod +x "$destination/bun-linux-x64-baseline/bun"
 EOF
@@ -46,7 +46,7 @@ export PT_HOST_BUN_MARKER="$test_root/install/bun-baseline"
 export PT_HOST_ARCH=x86_64
 
 bash "$repo_root/infra/scripts/install-host-bun.sh" >/dev/null
-test "$($PT_HOST_BUN_BIN --version)" = '1.3.14'
+test "$($PT_HOST_BUN_BIN --version)" = '1.4.2'
 test "$(cat "$PT_TEST_CURL_COUNT")" = '1'
 
 bash "$repo_root/infra/scripts/install-host-bun.sh" >/dev/null

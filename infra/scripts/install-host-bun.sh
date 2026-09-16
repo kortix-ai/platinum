@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-BUN_VERSION="${PT_HOST_BUN_VERSION:-1.3.14}"
+BUN_VERSION="${PT_HOST_BUN_VERSION:-1.4.2}"
 BUN_BIN="${PT_HOST_BUN_BIN:-/usr/local/bin/bun}"
 BUN_MARKER="${PT_HOST_BUN_MARKER:-/usr/local/share/platinum/bun-${BUN_VERSION}-baseline}"
 HOST_ARCH="${PT_HOST_ARCH:-$(uname -m)}"

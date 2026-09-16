@@ -230,6 +230,12 @@ if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SB
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
 fi
+echo "▶ installing control-plane Bun 1.4.2 runtime"
+PT_HOST_BUN_VERSION=1.4.2 \
+PT_HOST_BUN_BIN=/root/.bun/bin/bun \
+PT_HOST_BUN_MARKER=/root/.bun/.platinum-bun-1.4.2-baseline \
+  bash /opt/platinum/infra/scripts/install-host-bun.sh >/dev/null
+test "\$(/root/.bun/bin/bun --version)" = "1.4.2"
 echo "▶ installing control-plane dependencies from frozen lockfile"
 (
   cd /opt/platinum/apps/api
