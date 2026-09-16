@@ -7117,6 +7117,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
   const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
   const { archiveSlots, openArchiveCommands, DRAIN_ARCHIVE_INFLIGHT_MAX } = await import('./drainArchiveBackpressure');
+  const { rankDrainTargets } = await import('./drainTargets');
   const { recordHostEvent } = await import('./hostEvents');
   const allHosts = await db.select().from(hosts);
   const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
@@ -7137,7 +7138,10 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // given no work, so it drains to the LOWEST cpu_used_pct in the fleet and
     // sorts FIRST — the drain would have preferred it over every healthy host.
     .filter((h) => String((h.metadata as any)?.cordoned ?? '') !== 'true')
-    .sort((a, b) => cpu(a) - cpu(b));
+    ;
+  // Disk before CPU: a disk-pressure drain moves stopped sandboxes, and the
+  // least-busy host was the one filling fastest (drainTargets.ts).
+  const readyRanked = rankDrainTargets(ready);
   const nowSec = Math.floor(Date.now() / 1000);
   for (const dh of (draining as any[])) {
     const src = allHosts.find((h) => h.id === dh.id);
@@ -7145,7 +7149,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Gate the WHOLE host on having a compatible target FIRST (FMEA G7b): with
     // no place to evacuate to, we must NOT force-stop anything — that would
     // disrupt without evacuating. A drain with no target just waits.
-    const targets = ready.filter((h) => migrationCompatReason(src, h) === null);
+    const targets = readyRanked.filter((h) => migrationCompatReason(src, h) === null);
     if (!targets.length) continue;
 
     // Deadline enforcement: a scheduled (postpone-with-notice) drain stamped
