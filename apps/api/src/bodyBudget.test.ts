@@ -160,6 +160,13 @@ test('an aborted transfer waiter is removed immediately and does not consume a l
   expect(bodyBudgetStats().activeTransfers).toBe(0);
 });
 
+test('a zero-wait transfer refusal never parks a native request behind the admission queue', async () => {
+  const held = await Promise.all(Array.from({ length: BODY_BUDGET_MAX_ACTIVE_TRANSFERS }, () => acquireBodyTransfer()));
+  await expect(acquireBodyTransfer(0)).rejects.toBeInstanceOf(BodyBudgetExhausted);
+  expect(bodyBudgetStats().transferWaiters).toBe(0);
+  for (const release of held) release();
+});
+
 test('the budget admits far more than ten concurrent undeclared proxy bodies', async () => {
   const leases = [];
   for (let i = 0; i < 64; i++) {

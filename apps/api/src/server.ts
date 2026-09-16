@@ -2987,7 +2987,7 @@ app.get('/metrics', async (c) => {
     `platinum_cp_front_transport_connections{state="active"} ${frontTransport?.connections ?? 0}`,
     `platinum_cp_front_transport_connections{state="pending"} ${frontTransport?.pending ?? 0}`,
     `platinum_cp_front_transport_connections{state="transfer"} ${frontTransport?.transfers ?? 0}`,
-    `# HELP platinum_cp_front_transport_kernel_queued_bytes Linux public and loopback send queues retained under transfer leases.`,
+    `# HELP platinum_cp_front_transport_kernel_queued_bytes Linux bytes observed after app settlement and both leg closes while final drain ownership is pending; it is not a live socket-queue gauge.`,
     `# TYPE platinum_cp_front_transport_kernel_queued_bytes gauge`,
     `platinum_cp_front_transport_kernel_queued_bytes ${frontTransport?.kernelQueuedBytes ?? 0}`,
     `platinum_cp_front_transport_kernel_probe_failures_total ${frontTransport?.kernelProbeFailures ?? 0}`,
