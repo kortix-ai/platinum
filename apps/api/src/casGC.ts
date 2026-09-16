@@ -625,6 +625,17 @@ export function localGcHostId(auth: {
   return hostId || null;
 }
 
+/**
+ * On a host cordoned for disk_pressure, a stopped sandbox that has been idle
+ * this long and whose CURRENT stop is fully in S3 no longer pins its snapshot
+ * chunks locally. The chunk store is a cache (every local chunk is written
+ * after its S3 PUT) and it is the disk: node-6 carried 4.5 TB of chunks for
+ * 1,500 stopped sandboxes on 2026-09-16 and crossed the 90 % floor while the
+ * evictor, the re-push and the rebalancer could only shuffle bytes. A resume
+ * of an unpinned box re-fetches through the regional cache — slower, correct.
+ */
+export const DISK_PRESSURE_UNPIN_IDLE_HOURS = 2;
+
 export async function liveManifestKeys(requestingHostId?: string | null): Promise<LiveManifest[]> {
   // Region-scoped. A template built in another region has its manifest in THAT
   // region's bucket, so this CP can neither read it nor is it responsible for
@@ -664,6 +675,15 @@ export async function liveManifestKeys(requestingHostId?: string | null): Promis
            CASE
              WHEN s.state = 'archived' THEN false
              WHEN ${hostId === null} THEN true
+             WHEN s.host_id = ${hostId} AND s.state = 'stopped'
+                  AND s.stopped_at IS NOT NULL AND s.snap_refs_uploaded_at >= s.stopped_at
+                  AND COALESCE(s.last_activity_at, s.stopped_at) < now() - make_interval(hours => ${DISK_PRESSURE_UNPIN_IDLE_HOURS})
+                  AND EXISTS (
+                    SELECT 1 FROM hosts h
+                     WHERE h.id = s.host_id
+                       AND (h.metadata->>'cordoned') = 'true'
+                       AND (h.metadata->>'cordonReason') = 'disk_pressure'
+                  ) THEN false
              WHEN s.host_id = ${hostId} THEN true
              WHEN EXISTS (
                SELECT 1 FROM sandbox_replicas r
