@@ -1000,12 +1000,41 @@ async function readFileRangeViaProxy(sandboxId: string, path: string, offset: nu
   }
 }
 
+// The host proxy's single-reply request cap. Until host-agent commit
+// "vsock-rpc: request body exceeds …" is rolled, the fleet's proxy silently
+// TRUNCATES a body over 16 MiB (prod 2026-09-16: a 24 MiB PUT hung 97 s, 500,
+// and left 16,777,141 bytes on the guest). Refuse here, whole and at once,
+// with a 413 the client can act on. Raise via PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES
+// once every host runs the higher limit (128 MiB + header room).
+function parseBytesEnv(raw: string | undefined, dflt: number): number {
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
+}
+export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 * 1024 * 1024);
+/** Header room reserved inside VSOCK_RPC_PROXY_MAX_REQUEST_BYTES for the JSON write_file frame. */
+export const WRITE_FILE_HEADER_ROOM_BYTES = 4096;
+export class WriteTooLargeForTransport extends Error {
+  readonly code = 'payload_too_large';
+  constructor(public readonly bytes: number, public readonly maxBytes: number) {
+    super(`file of ${bytes} bytes cannot be written through the host proxy (limit ${maxBytes} bytes per write) — split it or use a smaller file`);
+  }
+}
+/** Largest file payload a single write_file can carry through the proxy. */
+export function maxWriteFilePayloadBytes(): number {
+  return Math.max(0, VSOCK_RPC_PROXY_MAX_REQUEST_BYTES - WRITE_FILE_HEADER_ROOM_BYTES);
+}
+export function assertWriteFitsTransport(payloadBytes: number): void {
+  const max = maxWriteFilePayloadBytes();
+  if (payloadBytes > max) throw new WriteTooLargeForTransport(payloadBytes, max);
+}
+
 // writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
 // When VSOCK_PROXY_URL is set the whole `<json-hdr><data>` payload goes in one
 // HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
 // replies with a single framed-JSON ack which our proxy returns.
 export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
   if (viaProxy(sandboxId)) {
+    assertWriteFitsTransport(body.length);
     const hdr = jsonHeader({ op: "write_file", path, size: body.length, mode });
     const merged = new Uint8Array(hdr.length + body.length);
     merged.set(hdr, 0); merged.set(body, hdr.length);
