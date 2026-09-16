@@ -3238,7 +3238,7 @@ const port = parseInt(process.env.PORT ?? '3000');
 const transportFrontEnabled = process.env.PT_TRANSPORT_FRONT !== '0';
 const configuredInnerPort = process.env.PT_TRANSPORT_INNER_PORT === undefined
   ? 0 : Number.parseInt(process.env.PT_TRANSPORT_INNER_PORT, 10);
-if (transportFrontEnabled && (!Number.isSafeInteger(configuredInnerPort) || configuredInnerPort < 0 || configuredInnerPort > 65_535 || configuredInnerPort === port)) {
+if (transportFrontEnabled && (!Number.isSafeInteger(configuredInnerPort) || configuredInnerPort < 0 || configuredInnerPort > 65_535 || (configuredInnerPort !== 0 && configuredInnerPort === port))) {
   throw new Error(`invalid PT_TRANSPORT_INNER_PORT=${configuredInnerPort}`);
 }
 let transportFront: TransportFront | undefined;
@@ -3852,6 +3852,17 @@ if (transportFrontEnabled) {
   console.log(`[control-plane] raw transport front ${port} -> 127.0.0.1:${innerPort}`);
 }
 
+// Tests and embedded callers import the listener and must address the public
+// side. Keep Bun private whenever the raw front is enabled.
+const publicServer = transportFront ? {
+  get port() { return transportFront!.port; },
+  stop(force?: boolean) {
+    try { transportFront?.stopAccepting(); } catch {}
+    if (force) { try { transportFront?.destroyAll(); } catch {} }
+    return (server as any).stop?.(force);
+  },
+} : server;
+
 // Generate + write the OpenAPI spec once at boot (i.e. on every deploy), so
 // GET /openapi.json serves a static, always-fresh file instead of computing it
 // per request. All routes are registered by this point.
@@ -4023,11 +4034,12 @@ async function gracefulShutdown(signal: string) {
   for (const ws of liveWS) { try { ws.close(1012, 'server restarting'); } catch {} }
   // (the listener was already closed at the top of this function — ordering note there)
   const deadline = drainDeadline;
-  while (Date.now() < deadline && inFlight > 0) {
+  while (Date.now() < deadline && (inFlight > 0 || (transportFront?.diagnostics().transfers ?? 0) > 0)) {
     await Bun.sleep(100);
   }
-  if (inFlight > 0) {
-    console.warn(`[control-plane] drain timed out with inFlight=${inFlight} — forcing exit`);
+  const frontTransfers = transportFront?.diagnostics().transfers ?? 0;
+  if (inFlight > 0 || frontTransfers > 0) {
+    console.warn(`[control-plane] drain timed out with inFlight=${inFlight}, frontTransfers=${frontTransfers} — forcing exit`);
     // A deadline must reclaim the front's kernel-owned tails before process
     // exit; ordinary long-lived connections get the same bounded restart cut.
     try { transportFront?.destroyAll(); } catch {}
@@ -4091,4 +4103,4 @@ process.on('uncaughtException', (err) => {
   try { captureException(err, { source: 'uncaughtException' }); } catch {}
 });
 
-export default server;
+export default publicServer;
