@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly task=/var/tmp/platinum-snapshot-restore-92354
+readonly task="${PT_SNAPSHOT_TASK_DIR:-/var/tmp/platinum-snapshot-restore-92354}"
 readonly cid=92354
 if pgrep -f "cid=${cid}" >/dev/null; then
   echo "refusing existing host cloud-hypervisor CID ${cid}" >&2

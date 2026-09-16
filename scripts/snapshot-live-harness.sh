@@ -39,8 +39,12 @@ export PT_S3_ACCESS_KEY="$MINIO_ROOT_USER"
 export PT_S3_SECRET_KEY="$MINIO_ROOT_PASSWORD"
 export GOMAXPROCS=2
 export TMPDIR="${PT_SNAPSHOT_DATA_ROOT}/tmp"
-export GOPATH=/home/ubuntu/go
-export GOMODCACHE=/home/ubuntu/go/pkg/mod
+# The namespace has no network, so the module cache must already be populated.
+# Under sudo, pass GOPATH/GOMODCACHE explicitly if root's HOME is not the
+# caller's.
+GOPATH="${GOPATH:-$(go env GOPATH)}"
+GOMODCACHE="${GOMODCACHE:-$(go env GOMODCACHE)}"
+export GOPATH GOMODCACHE
 export GOCACHE="${PT_SNAPSHOT_DATA_ROOT}/gocache"
 mkdir -p "$DATA_ROOT" "$TMPDIR" "$PT_SNAPSHOT_MINIO_DATA"
 
@@ -71,4 +75,4 @@ for _ in $(seq 1 60); do
 done
 curl -fsS "http://${endpoint}/minio/health/live" >/dev/null
 cd "$PT_SNAPSHOT_SOURCE/hosts/host-agent"
-go test ./cmd/host-agent -run '^TestSnapshotLiveRoundTrip$' -count=1 -v
+go test ./cmd/host-agent -run '^TestSnapshotLive' -count=1 -v
