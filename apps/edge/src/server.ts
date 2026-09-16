@@ -22,7 +22,11 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 // (init swallows its own errors), and the .catch is a belt-and-braces backstop.
 initObservability().catch((e) => console.error('[observability] init failed (non-fatal):', e));
 // Guest response streaming is only bounded on Bun >= 1.4.2 (bunRuntime.ts).
-assertSupportedBunRuntime();
+// Warn, never refuse: this is the host's only :80 listener, and a refusal would
+// crash-loop it into systemd's start limit, taking every preview on the host
+// down, where an older Bun only costs memory under stalled readers. Host rolls
+// and restart-edge-proxy.sh install the required Bun before restarting.
+assertSupportedBunRuntime(undefined, process.env, console.error, { onUnsupported: 'warn' });
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
