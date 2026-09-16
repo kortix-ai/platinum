@@ -59,6 +59,12 @@ describe('the OAuth scope surface is a deliberate subset of the API-key one', ()
     expect(([...OAUTH_RESOURCE_SCOPES] as string[]).sort()).toEqual(expected.sort());
   });
 
+  test('retained backup scopes are excluded from partial OAuth grants', () => {
+    expect(OAUTH_EXCLUDED_SCOPE_RESOURCES).toContain('retained-backups');
+    expect(platinumScopesFromOAuth('openid retained-backups:read retained-backups:write')).toEqual([]);
+    expect(platinumScopesFromOAuth('sandboxes:read retained-backups:write')).toEqual(['sandboxes:read']);
+  });
+
   test('no secrets scope is grantable over OAuth', () => {
     expect(OAUTH_EXCLUDED_SCOPE_RESOURCES).toContain('secrets');
     for (const s of OAUTH_SUPPORTED_SCOPES) expect(s.startsWith('secrets')).toBe(false);

@@ -171,8 +171,9 @@ describe('billing.enforce_org_allowlist', () => {
   });
 });
 
-describe('pricing.*_micros must be whole µ$', () => {
-  const PRICE_KEYS = [K.CPU_PRICE, K.RAM_PRICE, K.STORAGE_PRICE];
+describe('resource prices must be whole µ$', () => {
+  const PRICE_KEYS = [K.CPU_PRICE, K.RAM_PRICE, K.STORAGE_PRICE,
+    K.LOCAL_VOLUME_PRICE, K.SHARED_VOLUME_PRICE, K.SNAPSHOT_RETENTION_PRICE];
 
   test('accepts the shipped defaults, 0 (free), and large integers', () => {
     for (const k of PRICE_KEYS) {
@@ -277,6 +278,7 @@ describe('the validation hook itself', () => {
       'billing.credit_packs',
       'billing.custom_amount',
       'billing.enforce_org_allowlist',
+      'billing.local_volume_gib_hour_micros',
       // Which SYSTEM is authoritative for metering and billing. A closed enum
       // whose acceptable values depend on what the running build can support,
       // so it is refused at write time with the reason rather than accepted and
@@ -286,6 +288,9 @@ describe('the validation hook itself', () => {
       // The internal resume epoch is a timestamp and must remain parseable for
       // every writer that floors a post-resume interval at it.
       'billing.resume_at',
+      'billing.shared_volume_basis',
+      'billing.shared_volume_gib_hour_micros',
+      'billing.snapshot_retention_gib_hour_micros',
       // Closed enum, and a money decision: it says what the spend-limit gate
       // answers once a cached verdict has expired. A typo coerced at read time
       // would silently pick a posture nobody chose, for every org with a hard

@@ -192,9 +192,11 @@ test('the aggregate SQL handles ram_gib and scales legacy ram_mb', () => {
   expect(q).toContain("size_class = 'ram_mb'  THEN quantity * 10");
 });
 
-test('the aggregate SQL divides the storage class by 3600', () => {
+test('the aggregate SQL consumes the shared source storage cost', () => {
   const q = ADMIN_TS.slice(ADMIN_TS.indexOf(".get('/billing.json'"), ADMIN_TS.indexOf("// ── Billing rescue levers"));
-  expect(/size_class = 'storage' THEN quantity \* unit_price_micros \/ 3600\.0/.test(q)).toBe(true);
+  // The behavioral test above still verifies the exact root-disk conversion.
+  // Cost now comes from usageSource, which also preserves retained charges.
+  expect(q).toContain('SUM(cost_micros)');
   // And no un-divided total survives anywhere in the file's CODE (the fix's own
   // comment quotes the old expression, so strip line comments before checking).
   const code = ADMIN_TS.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');

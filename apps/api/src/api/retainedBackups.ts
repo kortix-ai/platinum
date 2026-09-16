@@ -140,6 +140,7 @@ export function buildRetainedBackupsRoute(openStorage: () => RetainedBackupStora
         if (!(lock as any)[0]?.acquired) throw new HTTPException(409, { message: 'Retained backup operation in progress; retry' });
         await storage.delete(row.bucket, row.objectKey);
         if (await storage.stat(row.bucket, row.objectKey)) throw new Error('Backup deletion not yet visible');
+        // DESTROY(retained-backup-user-delete): this explicit retained copy is confirmed absent.
         return (await tx.update(retainedSandboxBackups).set({ state: 'deleted', deletedAt: new Date() }).where(eq(retainedSandboxBackups.id, id)).returning())[0];
       });
       return c.json(publicBackup(deleted));

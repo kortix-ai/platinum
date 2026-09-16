@@ -32,7 +32,8 @@ if (DB_READY) {
       ts timestamptz NOT NULL, unit_price_micros bigint NOT NULL, rows_enabled boolean NOT NULL,
       quantity bigint NOT NULL
     );
-    CREATE INDEX billing_request_watermarks_org_ts ON billing_request_watermarks (org_id, ts)`);
+    CREATE INDEX billing_request_watermarks_org_ts ON billing_request_watermarks (org_id, ts);
+    CREATE TABLE persistent_storage_usage (LIKE public.persistent_storage_usage INCLUDING ALL)`);
 }
 
 function queryFor(source: ReturnType<typeof usageWindow>) {
@@ -100,17 +101,16 @@ dbTest('native request receipts use the hand-built time index without changing u
     ? JSON.parse(unboundedExplain['QUERY PLAN'])[0] : unboundedExplain['QUERY PLAN'][0];
   expect(hasIndex(unboundedPlan.Plan)).toBe(true);
 
-  // Force PostgreSQL to assess the production parameter shape as a generic
-  // prepared plan. The generated usageWindow SQL repeats its two bounds for
-  // the raw and request arms, so coalesce those equivalent placeholders first.
+  // Assess the complete production parameter shape as a generic prepared plan,
+  // including the retained-storage arm. Let PostgreSQL infer each parameter's
+  // type; timestamp bounds and storage day bounds are different SQL types.
   const q = queryFor(usageWindow(from, to));
-  expect(q.params).toHaveLength(4);
-  const prepared = q.sql.replaceAll('$3', '$1').replaceAll('$4', '$2');
   await pg.unsafe('SET plan_cache_mode = force_generic_plan');
-  await pg.unsafe(`PREPARE request_watermark_usage(timestamptz, timestamptz) AS ${prepared}`);
+  await pg.unsafe(`PREPARE request_watermark_usage AS ${q.sql}`);
   try {
+    const args = q.params.map(value => dialect.escapeString(String(value))).join(', ');
     const [explain] = await pg.unsafe(
-      "EXPLAIN (FORMAT JSON) EXECUTE request_watermark_usage('2026-09-15T00:00:00Z', '2026-09-16T00:00:00Z')") as any[];
+      `EXPLAIN (FORMAT JSON) EXECUTE request_watermark_usage(${args})`) as any[];
     const plan = typeof explain['QUERY PLAN'] === 'string'
       ? JSON.parse(explain['QUERY PLAN'])[0] : explain['QUERY PLAN'][0];
     expect(hasIndex(plan.Plan)).toBe(true);

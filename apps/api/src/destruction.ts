@@ -98,6 +98,14 @@ type Site = { readonly file: string; readonly sites: number; readonly safety: Sa
  * DestroyReason below), so an enqueue site cannot exist without an entry here.
  */
 export const DESTROY_SITES = {
+  'retained-backup-user-delete': {
+    file: 'api/retainedBackups.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'User-requested deletion tombstones only an org-scoped retained backup copy after object deletion and absence verification; the sandbox and its recovery backup remain untouched.',
+  },
+  'retained-backup-delete-reconcile': {
+    file: 'retainedBackupReconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'Completes an already-requested retained-copy deletion after object absence verification under its operation lock. It does not delete a sandbox or its automatic recovery backup.',
+  },
   'juicefs-unmaterialized-create-cancel': {
     file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'Retires only the original failed JuiceFS volume generation after exact host cancellation '

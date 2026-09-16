@@ -27,7 +27,9 @@ export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_acc
 // silent-registration bug in the opposite direction. oauth.test.ts asserts the
 // two stay in sync modulo this list, so adding a resource fails the test until
 // someone decides which side it belongs on.
-export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets'] as const;
+// Retained backups remain available through session auth and deliberately
+// scoped API keys. Adding this resource must not silently expand OAuth grants.
+export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'retained-backups'] as const;
 
 export const OAUTH_RESOURCE_SCOPES = [
   '*',

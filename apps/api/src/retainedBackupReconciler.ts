@@ -32,6 +32,7 @@ export function makeRetainedBackupDeletionReconciler(openStorage: () => Retained
               if (await storage.stat(row.bucket, row.objectKey)) throw new Error('Retained backup deletion not visible');
               result.deleted++;
             }
+            // DESTROY(retained-backup-delete-reconcile): only completes a requested copy deletion.
             if (row.state === 'deleting') await tx.update(retainedSandboxBackups).set({ state: 'deleted', deletedAt: new Date() }).where(and(eq(retainedSandboxBackups.id, row.id), eq(retainedSandboxBackups.state, 'deleting')));
           });
         } catch { result.failed++; }
