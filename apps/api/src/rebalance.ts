@@ -97,6 +97,12 @@ export type RebalanceHost = {
   region?: string | null;
   /** 0–100, filesystem used percent, from hosts.metadata.diskUsage. */
   diskPct: number;
+  /**
+   * False for a host that may only GIVE: one cordoned for disk pressure. It is
+   * still a source (that is how it gets back under the uncordon line) but never
+   * a target. Omitted means true.
+   */
+  canReceive?: boolean;
 };
 
 export type RebalancePlan =
@@ -106,10 +112,12 @@ export type RebalancePlan =
 /**
  * Decide whether to move sandboxes, and between which two hosts.
  *
- * `hosts` must already be filtered to viable participants — ready, uncordoned,
- * heartbeating, in region. A cordoned host is excluded at BOTH ends by the
- * caller: it must not receive load (that is what cordon means), and pulling from
- * it is the drain pass's job, not this one's.
+ * `hosts` must already be filtered to viable participants — ready,
+ * heartbeating, in region, and either uncordoned or cordoned for disk pressure
+ * (`canReceive: false`). A disk-pressure cordon is a source only: it must not
+ * receive load, but this pass is the only thing that moves bytes OFF it, and
+ * the uncordon line (82%) sits below the cordon (90%). Excluding it at both
+ * ends stopped levelling the one host that needed it the moment it crossed 90%.
  *
  * `force` bypasses the trigger threshold and the min-source floor for an
  * operator who just added a host and does not want to wait for the gradient. It
@@ -132,7 +140,11 @@ export function planRebalance(
   // whole decision and must not depend on how the query happened to come back.
   const ranked = [...hosts].sort((a, b) => b.diskPct - a.diskPct);
   const source = ranked[0];
-  const target = ranked[ranked.length - 1];
+  const receivers = ranked.filter((h) => h !== source && h.canReceive !== false);
+  if (!receivers.length) {
+    return { move: false, reason: 'no uncordoned host to receive', spreadPct: null };
+  }
+  const target = receivers[receivers.length - 1];
   const spreadPct = source.diskPct - target.diskPct;
   const pct = (h: RebalanceHost) => `${h.publicIp ?? h.id} ${h.diskPct.toFixed(0)}%`;
   const describe = `${pct(source)} → ${pct(target)}`;

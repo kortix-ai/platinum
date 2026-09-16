@@ -6395,23 +6395,29 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     inEpisode = ageSec !== null;
   }
 
-  // Viable participants: healthy, heartbeating, uncordoned, in our region, and
-  // actually reporting disk. A cordoned host is excluded from BOTH ends — it must
-  // not receive load (that is what cordon means), and pulling from it is the
-  // drain's job, not this one's.
+  // Viable participants: healthy, heartbeating, in our region, and actually
+  // reporting disk. A cordoned host never RECEIVES (that is what cordon means).
+  // One cordoned for disk pressure still GIVES: this pass is the only thing that
+  // moves bytes off it, and it cannot uncordon until it is under 82%. Excluding
+  // it outright is what left prod .122 stuck at 90% on 2026-09-16 — mid-episode,
+  // two moves from the line, the pass went quiet the cycle it was cordoned.
+  // Every other cordon reason stays out entirely: a slow-boot, reset or probation
+  // host is the drain's business, not a gradient's.
   const rows = await db.execute(sql`
     SELECT h.id, h.public_ip, h.family, h.region,
+           (h.metadata->>'cordoned') IS DISTINCT FROM 'true' AS can_receive,
            COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
                         / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
       FROM hosts h
      WHERE h.state = 'ready'
-       AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+       AND ((h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+            OR h.metadata->>'cordonReason' = 'disk_pressure')
        AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
        AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
        AND ${regionScope(sql`h.region`)}`) as any[];
 
   const plan = planRebalance(
-    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct) })),
+    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct), canReceive: h.can_receive === true })),
     { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
@@ -7113,7 +7119,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // slow-boot, boot-health, probation and cgroup-isolation steps all raise, and
     // what an operator raises by hand before touching a box — so a cordoned host
     // is precisely the one this pass must not push a sandbox onto. rebalanceFleet
-    // and the /cluster fleet view already exclude it at both ends; the drain path
+    // never targets it and the /cluster fleet view excludes it; the drain path
     // did not, and the ORDER below made that maximally wrong: a cordoned host is
     // given no work, so it drains to the LOWEST cpu_used_pct in the fleet and
     // sorts FIRST — the drain would have preferred it over every healthy host.

@@ -62,6 +62,22 @@ describe('when it declines', () => {
     expect(p.move === false && p.reason).toContain('incompatible');
   });
 
+  test('a disk-pressure cordon still gives but never receives', () => {
+    // Cordoned at >90%, uncordoned only under 82%: the rebalancer is what gets
+    // it there, so it must stay a source. It must never be a target.
+    const give = planRebalance([h('full', 91, { canReceive: false }), h('b', 60)]);
+    expect(give.move && give.source.id).toBe('full');
+    expect(give.move && give.target.id).toBe('b');
+    const take = planRebalance([h('a', 80), h('cordoned', 20, { canReceive: false }), h('c', 60)]);
+    expect(take.move && take.target.id).toBe('c');
+  });
+
+  test('nothing moves when every other host is cordoned', () => {
+    const p = planRebalance([h('a', 91, { canReceive: false }), h('b', 20, { canReceive: false })]);
+    expect(p.move).toBe(false);
+    expect(p.move === false && p.reason).toContain('no uncordoned host');
+  });
+
   test('incompatible families are refused even under force', () => {
     // force is an operator skipping the optimisation's PATIENCE, never its SAFETY.
     const p = planRebalance([h('a', 85), h('b', 40, { family: 'intel-icelake-eu-west' })], { force: true });
