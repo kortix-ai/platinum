@@ -196,3 +196,14 @@ test('the host bundle carries the edge proxy sources', () => {
   const tar = src.slice(src.indexOf("'tar', '-czf', bundlePath"), src.indexOf("if (proc.exitCode !== 0) throw new Error(`tar exited"));
   expect(tar).toContain("'./apps/edge/package.json', './apps/edge/bun.lock', './apps/edge/tsconfig.json', './apps/edge/src'");
 });
+
+// A one-command host must enforce anti-spoof from its first boot: without the
+// line, l2Mode() reads 'audit', secretsCapability() is false and every
+// /secrets/lease on the host answers 503 (prod node-5/6, 2026-09-16).
+test('/install.sh writes PT_L2_ISOLATION=enforce into host.env', () => {
+  const body = handlerBody('/install.sh');
+  const envAt = body.indexOf('cat > /etc/platinum/host.env <<EOF');
+  const envEnd = body.indexOf('EOF', envAt + 40);
+  expect(envAt).toBeGreaterThan(-1);
+  expect(body.slice(envAt, envEnd)).toContain('PT_L2_ISOLATION=enforce');
+});

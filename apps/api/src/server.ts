@@ -1026,6 +1026,14 @@ HOST_ID_FILE=/etc/platinum/host-id
 # host is invisible to the operator because the failure happens post-reboot.
 REGION=$PT_REGION
 ZONE=$PT_ZONE
+# Anti-spoof ENFORCE from the first boot. secretsCapability() is an AND of the
+# credential path and antispoofEnforcing(); l2Mode() parses an UNSET value as
+# 'audit', so a host installed without this line advertised no org-secret
+# datapath and every /secrets/lease on it answered 503 — prod node-5/6,
+# 2026-09-16, promoted by hand with promote-host-secret-carrier.sh. A fresh host
+# has no guests to grandfather, which is exactly why host-install.sh writes it
+# and why the audit default is wrong here (see OPS.md 6b).
+PT_L2_ISOLATION=enforce
 ${[
   // S3 credentials propagated FROM THE CP at install-time. Without these
   // the host-agent's cas materializer is off and the host can't fetch
