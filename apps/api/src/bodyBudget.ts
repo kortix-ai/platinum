@@ -33,6 +33,27 @@ function parseBytes(raw: string | undefined, dflt: number): number {
 export const BODY_BUDGET_BYTES = parseBytes(process.env.PT_BODY_BUDGET_BYTES, 1280 * 1024 * 1024);
 export const BODY_BUDGET_WAIT_MS = parseBytes(process.env.PT_BODY_BUDGET_WAIT_MS, 15_000);
 
+// What a body with NO declared Content-Length reserves while it is being read.
+//
+// It used to reserve the transport cap (MAX_REQUEST_BODY_BYTES, 128 MiB),
+// because `Number(req.headers.get('content-length'))` is 0 when the header is
+// absent and 0 fails the `> 0` test in `budgetBytesFor`, so every undeclared
+// body fell through to the fallback. At a 1.25 GiB budget that is TEN
+// concurrent undeclared bodies for the whole fleet — and admission is strict
+// FIFO, so the eleventh did not merely wait for room, it parked every small
+// request behind it for the full BODY_BUDGET_WAIT_MS. Prod 2026-09-15/16:
+// every POST through the sandbox proxy failed for hours while GET and HEAD
+// (which never take the budget) served normally.
+//
+// So an undeclared body now PRE-charges this much and the caller `settle`s the
+// lease to the real length the moment the body is in memory. The transport cap
+// still bounds the worst case, and the accounting is exact from the instant
+// the bytes actually exist — which is what the handover line cares about.
+export const BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES = parseBytes(
+  process.env.PT_BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES,
+  1024 * 1024,
+);
+
 export class BodyBudgetExhausted extends Error {
   readonly code = 'overloaded';
   readonly retryAfterS = 1;
@@ -41,23 +62,55 @@ export class BodyBudgetExhausted extends Error {
   }
 }
 
-type Waiter = { bytes: number; resolve: (release: () => void) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; since: number };
+/**
+ * A held slice of the budget. Calling it releases the whole slice (idempotent)
+ * — it IS the release function every caller already had. `settle` corrects the
+ * reservation to what the body actually weighs once it is in memory.
+ */
+export interface BodyBudgetLease {
+  (): void;
+  settle: (actualBytes: number) => void;
+  readonly heldBytes: number;
+}
+
+type Waiter = { bytes: number; resolve: (lease: BodyBudgetLease) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; since: number };
 
 let inUse = 0;
 const waiters: Waiter[] = [];
-const stats = { admitted: 0, waited: 0, refused: 0, peakInUse: 0, peakWaiters: 0 };
+const stats = { admitted: 0, waited: 0, refused: 0, settled: 0, peakInUse: 0, peakWaiters: 0 };
 
-function grant(bytes: number): () => void {
-  inUse += bytes;
+function grant(bytes: number): BodyBudgetLease {
+  let held = bytes;
+  inUse += held;
   if (inUse > stats.peakInUse) stats.peakInUse = inUse;
   stats.admitted++;
   let released = false;
-  return () => {
+  const release = (() => {
     if (released) return;
     released = true;
-    inUse -= bytes;
+    inUse -= held;
+    held = 0;
     drain();
+  }) as BodyBudgetLease;
+  // The reservation was a GUESS (a declared content-length, or the pre-charge
+  // below when nothing was declared). `settle` replaces it with what the body
+  // actually weighs once it is in memory. It never waits and never refuses:
+  // the bytes are already allocated, so the only useful thing left to do is
+  // account for them truthfully and hand back what was over-reserved.
+  release.settle = (actualBytes: number) => {
+    if (released) return;
+    const next = Math.min(Math.max(0, Math.floor(actualBytes)), BODY_BUDGET_BYTES);
+    if (next === held) return;
+    const shrank = next < held;
+    inUse += next - held;
+    held = next;
+    if (inUse > stats.peakInUse) stats.peakInUse = inUse;
+    stats.settled++;
+    // Only a shrink frees capacity, and only then is there anything to wake.
+    if (shrank) drain();
   };
+  Object.defineProperty(release, 'heldBytes', { get: () => held });
+  return release;
 }
 
 function drain() {
@@ -75,16 +128,16 @@ export function budgetBytesFor(declared: number | null | undefined, fallback = M
 }
 
 /**
- * Admit `bytes` of in-memory body. Resolves to a release function (idempotent);
+ * Admit `bytes` of in-memory body. Resolves to a lease (release is idempotent);
  * rejects with BodyBudgetExhausted after `waitMs` in the queue.
  */
-export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): Promise<() => void> {
+export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): Promise<BodyBudgetLease> {
   const want = Math.min(Math.max(0, Math.floor(bytes)), BODY_BUDGET_BYTES);
   if (!waiters.length && inUse + want <= BODY_BUDGET_BYTES) {
     return Promise.resolve(grant(want));
   }
   stats.waited++;
-  return new Promise<() => void>((resolve, reject) => {
+  return new Promise<BodyBudgetLease>((resolve, reject) => {
     const w: Waiter = {
       bytes: want, resolve, reject, since: Date.now(),
       timer: setTimeout(() => {
@@ -107,5 +160,5 @@ export function bodyBudgetStats() {
 export function _resetBodyBudgetForTests() {
   for (const w of waiters.splice(0)) { clearTimeout(w.timer); w.reject(new BodyBudgetExhausted(w.bytes, 0)); }
   inUse = 0;
-  stats.admitted = 0; stats.waited = 0; stats.refused = 0; stats.peakInUse = 0; stats.peakWaiters = 0;
+  stats.admitted = 0; stats.waited = 0; stats.refused = 0; stats.settled = 0; stats.peakInUse = 0; stats.peakWaiters = 0;
 }
