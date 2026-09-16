@@ -214,6 +214,26 @@ export const BUDGET_WINDOW_MS = 24 * 3_600_000;
  */
 export const MIN_UPTIME_MS = 10 * 60_000;
 
+/**
+ * The boot-loop floor yields above this fraction of the cgroup limit.
+ *
+ * The floor exists so a process that boots already over the 3.0 GB line does
+ * not recycle every ten minutes. But a floor that holds all the way to the
+ * cgroup kill turns a leak that recurs quickly after a restart into an OOM
+ * instead of a swap. Prod 2026-09-16: the CP was OOM-killed at 05:44:22,
+ * restarted, and a tenant burst drove rss from 0.3 to 5.8 GB at 1.2-1.5 GB/min;
+ * every sample from 05:47 to 05:49 said "over the line but not handing over:
+ * uptime 182-302s is below the 600s boot-loop floor", and the cgroup killed it
+ * again at 05:49:36 — the second abrupt kill in five minutes, both with the
+ * graceful blue-green swap available and refused.
+ *
+ * At 80% of the limit the trade is no longer in doubt: a handover drains and
+ * hands off; a kill drops every in-flight request. The interval and the 24h
+ * budget below still bound how often this can fire, so this is not a new
+ * storm vector — it only reorders which of two restarts we get.
+ */
+export const OOM_IMMINENT_FRACTION = 0.8;
+
 export interface HandoverState {
   /**
    * Epoch ms of each handover ATTEMPT (successful or not) inside the budget
@@ -351,13 +371,16 @@ export function decideHandover(args: {
       triggerBytes: t.triggerBytes,
     };
   }
-  if (uptimeMs < MIN_UPTIME_MS) {
+  if (uptimeMs < MIN_UPTIME_MS && usedBytes < OOM_IMMINENT_FRACTION * limitBytes) {
     return {
       handover: false,
       reason: `uptime ${Math.round(uptimeMs / 1000)}s is below the ${Math.round(MIN_UPTIME_MS / 1000)}s boot-loop floor`,
       triggerBytes: t.triggerBytes,
     };
   }
+  // A young process at or above OOM_IMMINENT_FRACTION of the limit falls through:
+  // the floor's job is to prevent a recycle loop, not to hold the door for the
+  // cgroup kill (see the constant).
   const recent = attemptsInWindow(state, now);
   // BUDGET BEFORE INTERVAL, and the order is the whole point of this pair.
   //
