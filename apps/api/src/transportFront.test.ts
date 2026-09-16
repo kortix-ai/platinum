@@ -61,7 +61,7 @@ test('front rejects malformed duplicate framing before forwarding bytes', async 
       socket.on('data', (b) => body += b.toString('latin1'));
       socket.once('error', reject);
       socket.once('close', () => resolve(body));
-      socket.end('POST /x HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n');
+      socket.write('POST /x HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n');
     });
     expect(raw.startsWith('HTTP/1.1 400')).toBe(true);
   } finally {
@@ -70,9 +70,52 @@ test('front rejects malformed duplicate framing before forwarding bytes', async 
   }
 });
 
-test('a bounded shutdown reset releases an owned transfer tail even after its handler returned', async () => {
+test('a healthy real Bun stream can outlive the transfer idle window', async () => {
   _resetBodyBudgetForTests();
-  let queued = 1;
+  const inner = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const owner = transportFrontOwner(req.headers.get('x-pt-transport-front-id'));
+      const release = await runWithTransportFrontOwner(owner!, () => acquireBodyTransfer());
+      let timer: ReturnType<typeof setInterval> | undefined;
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          timer = setInterval(() => {
+            controller.enqueue(new TextEncoder().encode(`part-${sent}\n`));
+            sent++;
+            if (sent === 8) {
+              clearInterval(timer);
+              controller.close();
+              release();
+            }
+          }, 15);
+        },
+        cancel() { if (timer) clearInterval(timer); release(); },
+      });
+      return new Response(body, { headers: { connection: 'close' } });
+    },
+  });
+  const front = await startTransportFront({
+    port: 0, innerPort: inner.port!, kernelProbe: () => 0,
+    drainPollMs: 5, transferDeadlineMs: 40,
+  });
+  try {
+    const response = await fetch(`http://127.0.0.1:${front.port}/stream`);
+    const text = await response.text();
+    expect(text).toContain('part-0');
+    expect(text).toContain('part-7');
+    expect(front.diagnostics().refused).toBe(0);
+    for (let i = 0; i < 40 && bodyBudgetStats().activeTransfers !== 0; i++) await Bun.sleep(2);
+    expect(bodyBudgetStats().activeTransfers).toBe(0);
+  } finally {
+    await front.close();
+    inner.stop(true);
+  }
+});
+
+test('an idle transfer deadline resets stalled sockets and releases the lease', async () => {
+  _resetBodyBudgetForTests();
   const inner = net.createServer((socket) => {
     let head = '';
     socket.on('data', async (chunk) => {
@@ -82,21 +125,81 @@ test('a bounded shutdown reset releases an owned transfer tail even after its ha
       const id = /x-pt-transport-front-id: ([^\r\n]+)/i.exec(head)?.[1] ?? null;
       const owner = transportFrontOwner(id);
       const release = await runWithTransportFrontOwner(owner!, () => acquireBodyTransfer());
-      socket.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n');
+      socket.write(Buffer.alloc(1024 * 1024));
       release();
     });
   });
   const innerPort = await listen(inner);
-  const front = await startTransportFront({ port: 0, innerPort, kernelProbe: () => queued, drainPollMs: 5, transferDeadlineMs: 10_000 });
+  const front = await startTransportFront({
+    port: 0, innerPort,
+    kernelProbe: (socket) => socket.destroyed ? 0 : 1024,
+    drainPollMs: 5, transferDeadlineMs: 40,
+  });
   try {
-    expect(await (await fetch(`http://127.0.0.1:${front.port}/v1/sandboxes/x/files?path=/a`)).text()).toBe('ok');
-    await Bun.sleep(15);
+    const client = net.connect({ host: '127.0.0.1', port: front.port });
+    client.pause();
+    client.write('GET /v1/sandboxes/x/files?path=/a HTTP/1.1\r\nHost: test\r\n\r\n');
+    for (let i = 0; i < 40 && bodyBudgetStats().activeTransfers !== 1; i++) await Bun.sleep(2);
     expect(bodyBudgetStats().activeTransfers).toBe(1);
-    front.destroyAll();
-    queued = 0;
-    await Bun.sleep(25);
+    await Bun.sleep(80);
+    expect(client.destroyed).toBe(true);
     expect(bodyBudgetStats().activeTransfers).toBe(0);
     expect(front.diagnostics().transfers).toBe(0);
+  } finally {
+    await front.close();
+    await close(inner);
+  }
+});
+
+test('a rejected upgrade preserves its multi-chunk body and closes after one request', async () => {
+  const inner = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\n\r\nfirst-');
+      setTimeout(() => socket.write('second'), 15);
+    });
+  });
+  const innerPort = await listen(inner);
+  const front = await startTransportFront({ port: 0, innerPort });
+  try {
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect({ host: '127.0.0.1', port: front.port });
+      let received = '';
+      socket.on('data', (chunk) => received += chunk.toString('latin1'));
+      socket.once('error', reject);
+      socket.once('close', () => resolve(received));
+      socket.write('GET /terminal HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+    });
+    expect(raw).toContain('\r\n\r\nfirst-second');
+  } finally {
+    await front.close();
+    await close(inner);
+  }
+});
+
+test('a 101 upgrade remains a bidirectional tunnel', async () => {
+  const inner = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+      socket.on('data', (chunk) => socket.write(chunk));
+    });
+  });
+  const innerPort = await listen(inner);
+  const front = await startTransportFront({ port: 0, innerPort });
+  try {
+    const echoed = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect({ host: '127.0.0.1', port: front.port });
+      let received = '';
+      socket.on('data', (chunk) => {
+        received += chunk.toString('latin1');
+        if (received.includes('\r\n\r\n') && !received.endsWith('ping')) socket.write('ping');
+        if (received.endsWith('ping')) { socket.destroy(); resolve(received); }
+      });
+      socket.once('error', reject);
+      socket.write('GET /terminal HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+    });
+    expect(echoed).toContain('101 Switching Protocols');
+    expect(echoed.endsWith('ping')).toBe(true);
   } finally {
     await front.close();
     await close(inner);

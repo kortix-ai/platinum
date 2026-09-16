@@ -194,14 +194,16 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
   let kernelProbeFailures = 0;
   let refused = 0;
   const kernelWaiters = new Map<symbol, { tuples: KernelTuple[]; release: () => void; setQueued: (bytes: number) => void }>();
+  const progressWatchers = new Map<symbol, { tuples: () => KernelTuple[]; observe: (bytes: number | null) => void }>();
   let monitorTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleKernelMonitor = () => {
-    if (monitorTimer || !kernelWaiters.size) return;
+    if (monitorTimer || (!kernelWaiters.size && !progressWatchers.size)) return;
     monitorTimer = setTimeout(() => {
       monitorTimer = undefined;
       const queues = linuxSocketQueues();
       if (!queues) {
         kernelProbeFailures++;
+        for (const watcher of progressWatchers.values()) watcher.observe(null);
       } else {
         for (const [key, waiter] of [...kernelWaiters]) {
           const values = waiter.tuples.flatMap((tuple) => tuple.keys.map((tupleKey) => queues.get(tupleKey)).filter((value): value is number => value !== undefined));
@@ -209,6 +211,10 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
             kernelWaiters.delete(key);
             waiter.release();
           } else waiter.setQueued(values.reduce((total, value) => total + value, 0));
+        }
+        for (const watcher of progressWatchers.values()) {
+          const values = watcher.tuples().flatMap((tuple) => tuple.keys.map((tupleKey) => queues.get(tupleKey)).filter((value): value is number => value !== undefined));
+          watcher.observe(values.reduce((total, value) => total + value, 0));
         }
       }
       scheduleKernelMonitor();
@@ -238,7 +244,10 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
     let queuedBytes = 0;
     let waiterKey: symbol | null = null;
     let headerTimer: ReturnType<typeof setTimeout> | undefined;
-    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let progressTimer: ReturnType<typeof setTimeout> | undefined;
+    let progressKey: symbol | null = null;
+    let lastProgressAt = Date.now();
+    let lastQueuedBytes: number | null = null;
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
     const releaseTransfer = () => {
@@ -249,7 +258,8 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
         if (kernelQueued) { kernelQueuedTransfers--; kernelQueuedBytes -= queuedBytes; }
       }
       if (waiterKey) kernelWaiters.delete(waiterKey);
-      if (deadline) clearTimeout(deadline);
+      if (progressTimer) clearTimeout(progressTimer);
+      if (progressKey) progressWatchers.delete(progressKey);
       if (drainTimer) clearTimeout(drainTimer);
       unregisterTransportFrontOwner(ownerId);
       for (const release of appReleases.splice(0)) release();
@@ -283,6 +293,50 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
       });
       scheduleKernelMonitor();
     };
+    const expireStalledTransfer = () => {
+      // resetAndDestroy is the Linux-proven ownership cut: FIN/close can leave
+      // a kernel send tail after Node marks the wrapper destroyed.
+      try { if (!outer.destroyed) outer.resetAndDestroy(); } catch {}
+      try { if (inner && !inner.destroyed) inner.resetAndDestroy(); } catch {}
+      // Close handlers establish both application legs before ownership
+      // polling can release; a reset call itself is not that boundary.
+      maybeRelease();
+    };
+    const observeTransferProgress = (queued: number | null) => {
+      if (released) return;
+      const now = Date.now();
+      // Only bytes proven to have left an owned kernel send queue renew the
+      // idle window. Enqueueing more bytes can only hold or grow this value.
+      if (queued !== null) {
+        if (queued === 0 || (lastQueuedBytes !== null && queued < lastQueuedBytes)) lastProgressAt = now;
+        lastQueuedBytes = queued;
+      }
+      if (now - lastProgressAt >= transferDeadlineMs) expireStalledTransfer();
+    };
+    const watchTransferProgress = () => {
+      lastProgressAt = Date.now();
+      if (options.kernelProbe) {
+        const poll = () => {
+          if (released || (outerClosed && innerClosed)) return;
+          const queued = options.kernelProbe!(outer);
+          if (queued === null) kernelProbeFailures++;
+          observeTransferProgress(queued);
+          if (!released && !(outerClosed && innerClosed)) {
+            progressTimer = setTimeout(poll, drainPollMs);
+            progressTimer.unref();
+          }
+        };
+        progressTimer = setTimeout(poll, drainPollMs);
+        progressTimer.unref();
+        return;
+      }
+      progressKey = Symbol('kernel-progress');
+      progressWatchers.set(progressKey, {
+        tuples: () => [outerTuple, ...(innerTuple ? [innerTuple] : []), ...(innerResponseTuple ? [innerResponseTuple] : [])],
+        observe: observeTransferProgress,
+      });
+      scheduleKernelMonitor();
+    };
     const maybeRelease = () => {
       // The direct bridge calls settle only after application/native source
       // completion. Linux then owns any remaining tail, tracked for both the
@@ -295,6 +349,8 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
       // later bytes. Only begin final kernel ownership polling after the direct
       // stream settled and both socket wrappers closed their application legs.
       if (!appReleases.length || !outerClosed || !innerClosed) return;
+      if (progressTimer) { clearTimeout(progressTimer); progressTimer = undefined; }
+      if (progressKey) { progressWatchers.delete(progressKey); progressKey = null; }
       waitForKernelDrain();
     };
     const close = () => {
@@ -312,16 +368,7 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
         if (transfers >= maxTransfers) { refused++; return false; }
         leaseGranted = true;
         transfers++;
-        deadline = setTimeout(() => {
-          // resetAndDestroy is the Linux-proven ownership cut: FIN/close can
-          // leave a kernel send tail after Node marks the wrapper destroyed.
-          try { if (!outer.destroyed) outer.resetAndDestroy(); } catch {}
-          try { if (inner && !inner.destroyed) inner.resetAndDestroy(); } catch {}
-          // close handlers establish both application legs before ownership
-          // polling can release; a reset call itself is not that boundary.
-          maybeRelease();
-        }, transferDeadlineMs);
-        deadline.unref();
+        watchTransferProgress();
         return true;
       },
       settleBodyTransfer: (release: () => void) => {
@@ -423,6 +470,96 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
               }
             }
             initialHead = undefined; initialRest = undefined;
+            if (head.upgrade) {
+              // A rejected WebSocket upgrade is an ordinary HTTP response. The
+              // client may otherwise reuse this raw-tunnel socket and send a
+              // second request without a newly injected owner id. Preserve a
+              // real 101 tunnel, but close after the first non-101 response.
+              let responseHead = Buffer.alloc(0);
+              let remaining: number | null = null;
+              let chunked = false;
+              let chunkBuffer = Buffer.alloc(0);
+              let chunkRemaining: number | null = null;
+              let chunkNeedsCrlf = false;
+              let readingTrailers = false;
+              let closing = false;
+              const finishRejectedUpgrade = () => {
+                if (closing) return;
+                closing = true;
+                inner!.off('data', closeRejectedUpgrade);
+                // This listener runs before pipe()'s listener. Defer the close
+                // so the final body bytes from this same data event are first
+                // forwarded to the client.
+                setImmediate(() => {
+                  try { outer.end(() => outer.destroy()); } catch {}
+                  try { inner?.destroy(); } catch {}
+                });
+              };
+              const scanChunked = (bytes: Buffer) => {
+                chunkBuffer = chunkBuffer.byteLength ? Buffer.concat([chunkBuffer, bytes]) : Buffer.from(bytes);
+                while (chunkBuffer.byteLength) {
+                  if (readingTrailers) {
+                    if (chunkBuffer.subarray(0, 2).equals(Buffer.from('\r\n'))) return finishRejectedUpgrade();
+                    const trailerEnd = chunkBuffer.indexOf('\r\n\r\n');
+                    if (trailerEnd >= 0) return finishRejectedUpgrade();
+                    if (chunkBuffer.byteLength > maxHeaderBytes) return finishRejectedUpgrade();
+                    return;
+                  }
+                  if (chunkNeedsCrlf) {
+                    if (chunkBuffer.byteLength < 2) return;
+                    if (!chunkBuffer.subarray(0, 2).equals(Buffer.from('\r\n'))) return finishRejectedUpgrade();
+                    chunkBuffer = chunkBuffer.subarray(2);
+                    chunkNeedsCrlf = false;
+                    chunkRemaining = null;
+                    continue;
+                  }
+                  if (chunkRemaining === null) {
+                    const lineEnd = chunkBuffer.indexOf('\r\n');
+                    if (lineEnd < 0) { if (chunkBuffer.byteLength > 128) finishRejectedUpgrade(); return; }
+                    const size = Number.parseInt(chunkBuffer.subarray(0, lineEnd).toString('latin1').split(';', 1)[0]!, 16);
+                    if (!Number.isFinite(size) || size < 0) return finishRejectedUpgrade();
+                    chunkBuffer = chunkBuffer.subarray(lineEnd + 2);
+                    if (size === 0) { readingTrailers = true; continue; }
+                    chunkRemaining = size;
+                  }
+                  const consumed = Math.min(chunkRemaining, chunkBuffer.byteLength);
+                  chunkBuffer = chunkBuffer.subarray(consumed);
+                  chunkRemaining -= consumed;
+                  if (chunkRemaining > 0) return;
+                  chunkNeedsCrlf = true;
+                }
+              };
+              const closeRejectedUpgrade = (chunk: Buffer) => {
+                if (remaining !== null) {
+                  remaining -= chunk.byteLength;
+                  if (remaining <= 0) finishRejectedUpgrade();
+                  return;
+                }
+                if (chunked) { scanChunked(chunk); return; }
+                if (responseHead.byteLength > maxHeaderBytes) return finishRejectedUpgrade();
+                responseHead = Buffer.concat([responseHead, chunk]);
+                const end = responseHead.indexOf('\r\n\r\n');
+                if (end < 0) return;
+                const responseHeaders = responseHead.subarray(0, end).toString('latin1');
+                if (/^HTTP\/1\.[01] 101\b/.test(responseHeaders)) { inner!.off('data', closeRejectedUpgrade); return; }
+                // Stop accepting a second request immediately. The response
+                // leg remains open until its complete framed body arrives.
+                outer.unpipe(inner!);
+                outer.pause();
+                const body = responseHead.subarray(end + 4);
+                responseHead = Buffer.alloc(0);
+                const length = /\r\ncontent-length:\s*(\d+)\s*(?:\r\n|$)/i.exec(`\r\n${responseHeaders}`)?.[1];
+                if (length !== undefined) {
+                  remaining = Number.parseInt(length, 10) - body.byteLength;
+                  if (remaining <= 0) finishRejectedUpgrade();
+                  return;
+                }
+                chunked = /\r\ntransfer-encoding:\s*chunked\s*(?:\r\n|$)/i.test(`\r\n${responseHeaders}`);
+                if (chunked) scanChunked(body);
+                else if (/^HTTP\/1\.[01] (?:1\d\d|204|304)\b/.test(responseHeaders)) finishRejectedUpgrade();
+              };
+              inner!.on('data', closeRejectedUpgrade);
+            }
             outer.pipe(inner!);
             inner!.pipe(outer);
             outer.resume();
