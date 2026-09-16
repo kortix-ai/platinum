@@ -1,6 +1,7 @@
 // Internal host-agent endpoints.
 // The host agent uses these to register, heartbeat, and poll/complete commands.
 
+import { vsockCaPath } from '../vsockCa';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
@@ -1801,7 +1802,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: denied.error }, denied.status);
       }
     }
-    const caPath = process.env.PT_VSOCK_PROXY_CA;
+    const caPath = vsockCaPath();
     if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
     const pem = (await c.req.text()).trim();
     // Exactly one cert per request — a multi-cert payload would smuggle extra
@@ -5066,7 +5067,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
     }
 
-    const caPath = process.env.PT_VSOCK_PROXY_CA;
+    const caPath = vsockCaPath();
     if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
     const fsp = await import('node:fs/promises');
     const bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');

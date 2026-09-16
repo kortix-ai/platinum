@@ -1,6 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { capabilityLost } from './capabilityLoss';
+import { ensureVsockCaFile } from './vsockCa';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -748,6 +749,13 @@ PT_VSOCK_RPC_TOKEN=${vsockToken}
   // transaction pooler while the CP keeps its own connection; it falls back to
   // DATABASE_URL. Both secrets are read AFTER the bootstrap gate above.
   const edgeHmac = process.env.EDGE_HMAC_SECRET ?? '';
+  // The hint secret lets the host edge trust the CP gateway's signed route
+  // hint and skip its own database lookup. It was not written to
+  // edge-proxy.env by this installer (host-install.sh writes it), so a host
+  // whose edge could not reach the database answered every preview with
+  // 404 no-such-sandbox — the first US node, where the CP's DATABASE_URL was
+  // a loopback address the host could not follow.
+  const edgeHint = process.env.EDGE_HINT_SECRET ?? '';
   const edgeDbUrl = process.env.PT_EDGE_DATABASE_URL ?? process.env.DATABASE_URL ?? '';
   const edgeEnabled = !!edgeHmac && !!edgeDbUrl;
   if (!edgeEnabled) {
@@ -779,7 +787,7 @@ umask 077
 cat > /etc/platinum/edge-proxy.env <<EOF
 DATABASE_URL=${heredocLiteral(edgeDbUrl)}
 EDGE_HMAC_SECRET=${heredocLiteral(edgeHmac)}
-EDGE_PORT=80
+${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}EDGE_PORT=80
 ${onFailureUrl ? `PT_ONFAILURE_URL=${heredocLiteral(onFailureUrl)}\n` : ''}EOF
 chmod 0600 /etc/platinum/edge-proxy.env
 umask 022
@@ -1098,7 +1106,11 @@ ${[
   // placed warm-pool sandboxes on the new host, every one failed-start
   // with "template kernel missing on this host" because there was no
   // way to pull the rootfs across regions.
-  ['PT_S3_ENDPOINT',   process.env.PT_S3_ENDPOINT],
+  // Host side is minio-go, which wants host[:port] with NO scheme ("Endpoint
+  // url cannot have fully qualified paths" and the host runs with S3 off,
+  // archive local-only). The CP's own client normalises either form, so an
+  // operator who wrote https:// here never saw a problem on the CP.
+  ['PT_S3_ENDPOINT',   process.env.PT_S3_ENDPOINT?.replace(/^https?:\/\//, '').replace(/\/+$/, '')],
   ['PT_S3_REGION',     process.env.PT_S3_REGION],
   ['PT_S3_BUCKET',     process.env.PT_S3_BUCKET],
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
@@ -3323,6 +3335,9 @@ regionLeader.runAsLeader(() => {
 // its cause belong in one place (see MAX_INFLIGHT).
 registerInFlightProbe(() => ({ now: inFlight, peak: inFlightPeak }));
 startMemoryWatch();
+// The vsock trust bundle must exist before the first host publishes its cert
+// (vsockCa.ts) — a fresh control plane without it left every host unschedulable.
+ensureVsockCaFile();
 // NOT a leader singleton, deliberately. The spend-limit gate is read from an
 // in-process cache, so every process that serves requests has to maintain its
 // own copy or it fails open on limits the leader is enforcing. This pass writes
