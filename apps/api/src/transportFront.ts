@@ -1,0 +1,421 @@
+import net, { type Socket, type Server } from 'node:net';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { registerTransportFrontOwner, unregisterTransportFrontOwner } from './transportFrontContext';
+
+const DEFAULT_HEADER_BYTES = 64 * 1024;
+const DEFAULT_PENDING = 64;
+const DEFAULT_CONNECTIONS = 256;
+const DEFAULT_TRANSFERS = 32;
+const DEFAULT_TRANSFER_DEADLINE_MS = 120_000;
+const DEFAULT_DRAIN_POLL_MS = 50;
+const MAX_INITIAL_BODY_BYTES = 8 * 1024 * 1024;
+
+type KernelProbe = (socket: Socket) => number | null;
+
+export type TransportFrontOptions = {
+  port: number;
+  innerPort: number;
+  host?: string;
+  maxHeaderBytes?: number;
+  maxPending?: number;
+  maxConnections?: number;
+  maxTransfers?: number;
+  transferDeadlineMs?: number;
+  drainPollMs?: number;
+  kernelProbe?: KernelProbe;
+};
+
+export type TransportFrontDiagnostics = {
+  connections: number;
+  pending: number;
+  transfers: number;
+  kernelQueuedTransfers: number;
+  kernelQueuedBytes: number;
+  kernelProbeFailures: number;
+  refused: number;
+};
+
+export type TransportFront = {
+  server: Server;
+  port: number;
+  stopAccepting(): void;
+  destroyAll(): void;
+  close(): Promise<void>;
+  diagnostics(): TransportFrontDiagnostics;
+};
+
+type RequestHead = { method: string; target: string; host: string; upgrade: boolean; noBody: boolean; rebuilt: Buffer };
+
+const portHex = (port: number) => port.toString(16).padStart(4, '0').toUpperCase();
+
+type KernelTuple = { keys: string[] };
+
+const procIPv4 = (ip: string) => ip.split('.').map(Number).reverse().map((part) => part.toString(16).padStart(2, '0')).join('').toUpperCase();
+function procIPv6(ip: string): string | null {
+  const source = ip.replace(/^\[|\]$/g, '').toLowerCase();
+  const v4At = source.lastIndexOf(':');
+  const hasV4 = source.includes('.') && v4At >= 0;
+  const tail = hasV4 ? source.slice(v4At + 1) : '';
+  const v4 = hasV4 && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail) ? tail.split('.').map(Number) : null;
+  if (hasV4 && (!v4 || v4.some((part) => part < 0 || part > 255))) return null;
+  const prefix = hasV4 ? source.slice(0, v4At) : source;
+  const [left, right] = prefix.split('::');
+  if (prefix.split('::').length > 2) return null;
+  const leftGroups = left ? left.split(':') : [];
+  const rightGroups = right ? right.split(':') : [];
+  const targetGroups = hasV4 ? 6 : 8;
+  if (leftGroups.length + rightGroups.length > targetGroups) return null;
+  const groups = [...leftGroups, ...Array(Math.max(0, targetGroups - leftGroups.length - rightGroups.length)).fill('0'), ...rightGroups];
+  if (groups.length !== targetGroups || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null;
+  const bytes = Buffer.alloc(16);
+  groups.forEach((group, index) => bytes.writeUInt16BE(Number.parseInt(group, 16), index * 2));
+  if (v4) Buffer.from(v4).copy(bytes, 12);
+  const proc = Buffer.alloc(16);
+  for (let offset = 0; offset < 16; offset += 4) bytes.subarray(offset, offset + 4).reverse().copy(proc, offset);
+  return proc.toString('hex').toUpperCase();
+}
+function endpointKeys(ip: string | undefined, port: number | undefined): string[] {
+  if (!ip || !port) return [];
+  const plain = ip.replace(/^::ffff:/i, '');
+  const address = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(plain) ? procIPv4(plain) : procIPv6(ip);
+  return address ? [`${address}:${portHex(port)}`] : [];
+}
+function kernelTuple(socket: Socket): KernelTuple {
+  const local = endpointKeys(socket.localAddress, socket.localPort);
+  const remote = endpointKeys(socket.remoteAddress, socket.remotePort);
+  return { keys: local.flatMap((l) => remote.map((r) => `${l}>${r}`)) };
+}
+function linuxSocketQueues(): Map<string, number> | null {
+  if (process.platform !== 'linux') return null;
+  const queues = new Map<string, number>();
+  try {
+    for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+      const lines = readFileSync(file, 'utf8').trim().split('\n');
+      if (!lines.length) return null;
+      for (const line of lines.slice(1)) {
+        const fields = line.trim().split(/\s+/);
+        if (fields.length < 5 || !fields[1] || !fields[2]) return null;
+        const tx = Number.parseInt(fields[4].split(':')[0] ?? '', 16);
+        if (!Number.isFinite(tx)) return null;
+        queues.set(`${fields[1]}>${fields[2]}`, tx);
+      }
+    }
+    return queues;
+  } catch {
+    return null;
+  }
+}
+
+/** A one-off diagnostic helper; production ownership polling is batched below. */
+export function linuxSocketSendQueue(socket: Socket): number | null {
+  const queues = linuxSocketQueues();
+  const tuple = kernelTuple(socket);
+  if (!queues || !tuple.keys.length) return null;
+  for (const key of tuple.keys) if (queues.has(key)) return queues.get(key)!;
+  return 0;
+}
+
+function response(socket: Socket, status: number, text: string): void {
+  if (socket.destroyed) return;
+  socket.end(`HTTP/1.1 ${status} ${status === 503 ? 'Service Unavailable' : 'Bad Request'}\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(text)}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text}`);
+}
+
+function parseHead(header: Buffer, peerIP: string, ownerId: string): RequestHead | null {
+  const text = header.toString('latin1');
+  const lines = text.slice(0, -4).split('\r\n');
+  const first = /^([A-Z]+) ([^\s]+) HTTP\/1\.[01]$/.exec(lines.shift() ?? '');
+  if (!first) return null;
+  let host = '';
+  let upgrade = false;
+  let contentLength: string | null = null;
+  let transferEncoding = false;
+  const forwarded: string[] = [];
+  for (const line of lines) {
+    const separator = line.indexOf(':');
+    if (separator <= 0) return null;
+    const key = line.slice(0, separator);
+    const value = line.slice(separator + 1).trim();
+    const lower = key.toLowerCase();
+    if (lower === 'host') host = value;
+    if (lower === 'upgrade' && value.toLowerCase() === 'websocket') upgrade = true;
+    if (lower === 'content-length') {
+      if (!/^\d+$/.test(value) || (contentLength !== null && contentLength !== value)) return null;
+      contentLength = value;
+    }
+    if (lower === 'transfer-encoding') {
+      if (value.toLowerCase() !== 'chunked') return null;
+      transferEncoding = true;
+    }
+    if (lower === 'x-pt-peer-ip' || lower === 'x-pt-transport-front' || lower === 'x-pt-transport-front-id' || lower === 'connection') continue;
+    forwarded.push(`${key}: ${value}`);
+  }
+  if (!host || (contentLength !== null && transferEncoding)) return null;
+  const noBody = !upgrade && (first[1] === 'GET' || first[1] === 'HEAD');
+  // GET/HEAD bodies have no supported API contract. Rejecting them makes an
+  // immediately pipelined second request unambiguous before any bytes reach
+  // the backend; all upload routes retain their raw streaming body path.
+  if (noBody && (transferEncoding || (contentLength !== null && contentLength !== '0'))) return null;
+  // One parsed request per non-WebSocket socket. This prevents a later
+  // unclassified request from bypassing transfer admission.
+  forwarded.push(`x-pt-peer-ip: ${peerIP}`);
+  forwarded.push('x-pt-transport-front: 1');
+  forwarded.push(`x-pt-transport-front-id: ${ownerId}`);
+  forwarded.push(upgrade ? 'Connection: Upgrade' : 'Connection: close');
+  return { method: first[1]!, target: first[2]!, host, upgrade, noBody, rebuilt: Buffer.from(`${first[0]}\r\n${forwarded.join('\r\n')}\r\n\r\n`, 'latin1') };
+}
+
+export async function startTransportFront(options: TransportFrontOptions): Promise<TransportFront> {
+  const maxHeaderBytes = options.maxHeaderBytes ?? DEFAULT_HEADER_BYTES;
+  const maxPending = options.maxPending ?? DEFAULT_PENDING;
+  const maxConnections = options.maxConnections ?? DEFAULT_CONNECTIONS;
+  const maxTransfers = options.maxTransfers ?? DEFAULT_TRANSFERS;
+  const transferDeadlineMs = options.transferDeadlineMs ?? DEFAULT_TRANSFER_DEADLINE_MS;
+  const drainPollMs = options.drainPollMs ?? DEFAULT_DRAIN_POLL_MS;
+  let connections = 0;
+  let pending = 0;
+  let transfers = 0;
+  let kernelQueuedTransfers = 0;
+  let kernelQueuedBytes = 0;
+  let kernelProbeFailures = 0;
+  let refused = 0;
+  const kernelWaiters = new Map<symbol, { tuples: KernelTuple[]; release: () => void; setQueued: (bytes: number) => void }>();
+  let monitorTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleKernelMonitor = () => {
+    if (monitorTimer || !kernelWaiters.size) return;
+    monitorTimer = setTimeout(() => {
+      monitorTimer = undefined;
+      const queues = linuxSocketQueues();
+      if (!queues) {
+        kernelProbeFailures++;
+      } else {
+        for (const [key, waiter] of [...kernelWaiters]) {
+          const values = waiter.tuples.flatMap((tuple) => tuple.keys.map((tupleKey) => queues.get(tupleKey)).filter((value): value is number => value !== undefined));
+          if (!values.length || values.every((value) => value === 0)) {
+            kernelWaiters.delete(key);
+            waiter.release();
+          } else waiter.setQueued(values.reduce((total, value) => total + value, 0));
+        }
+      }
+      scheduleKernelMonitor();
+    }, drainPollMs);
+    monitorTimer.unref();
+  };
+  const sockets = new Set<Socket>();
+  const server = net.createServer({ pauseOnConnect: true }, (outer) => {
+    sockets.add(outer);
+    connections++;
+    const ownerId = randomBytes(24).toString('base64url');
+    let inner: Socket | null = null;
+    let header = Buffer.alloc(0);
+    let parsed = false;
+    let leaseGranted = false;
+    let appRelease: (() => void) | undefined;
+    let outerClosed = false;
+    let innerClosed = false;
+    let released = false;
+    let pendingCounted = false;
+    let kernelQueued = false;
+    let queuedBytes = 0;
+    let waiterKey: symbol | null = null;
+    let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const releaseTransfer = () => {
+      if (released) return;
+      released = true;
+      if (leaseGranted) {
+        transfers--;
+        if (kernelQueued) { kernelQueuedTransfers--; kernelQueuedBytes -= queuedBytes; }
+      }
+      if (waiterKey) kernelWaiters.delete(waiterKey);
+      if (deadline) clearTimeout(deadline);
+      if (drainTimer) clearTimeout(drainTimer);
+      unregisterTransportFrontOwner(ownerId);
+      appRelease?.();
+      appRelease = undefined;
+    };
+    const waitForKernelDrain = () => {
+      if (!leaseGranted || released || !appRelease) return;
+      if (options.kernelProbe) {
+        const queued = options.kernelProbe(outer);
+        if (queued === null) { kernelProbeFailures++; return; }
+        if (queued <= 0) { releaseTransfer(); return; }
+        if (!kernelQueued) { kernelQueued = true; kernelQueuedTransfers++; }
+        kernelQueuedBytes += queued - queuedBytes;
+        queuedBytes = queued;
+        drainTimer = setTimeout(waitForKernelDrain, drainPollMs);
+        drainTimer.unref();
+        return;
+      }
+      if (process.platform !== 'linux') { releaseTransfer(); return; }
+      const tuples = [kernelTuple(outer), ...(inner ? [kernelTuple(inner)] : [])];
+      if (tuples.some((tuple) => !tuple.keys.length)) { kernelProbeFailures++; return; }
+      if (waiterKey) return;
+      waiterKey = Symbol('kernel-transfer');
+      kernelWaiters.set(waiterKey, {
+        tuples,
+        release: releaseTransfer,
+        setQueued: (bytes) => {
+          if (!kernelQueued) { kernelQueued = true; kernelQueuedTransfers++; }
+          kernelQueuedBytes += bytes - queuedBytes;
+          queuedBytes = bytes;
+        },
+      });
+      scheduleKernelMonitor();
+    };
+    const maybeRelease = () => {
+      // The direct bridge calls settle only after application/native source
+      // completion. Linux then owns any remaining tail, tracked for both the
+      // public socket and the loopback Bun socket before the shared lease drops.
+      if (!leaseGranted) {
+        if (outerClosed && (innerClosed || !inner)) { unregisterTransportFrontOwner(ownerId); }
+        return;
+      }
+      waitForKernelDrain();
+    };
+    const close = () => {
+      if (headerTimer) clearTimeout(headerTimer);
+      if (pendingCounted) { pending--; pendingCounted = false; }
+      sockets.delete(outer);
+      connections--;
+      outerClosed = true;
+      inner?.destroy();
+      maybeRelease();
+    };
+    const owner = {
+      markBodyTransfer: () => {
+        if (leaseGranted) return true;
+        if (transfers >= maxTransfers) { refused++; return false; }
+        leaseGranted = true;
+        transfers++;
+        deadline = setTimeout(() => {
+          // resetAndDestroy is the Linux-proven ownership cut: FIN/close can
+          // leave a kernel send tail after Node marks the wrapper destroyed.
+          try { if (!outer.destroyed) outer.resetAndDestroy(); } catch {}
+          try { if (inner && !inner.destroyed) inner.resetAndDestroy(); } catch {}
+          waitForKernelDrain();
+        }, transferDeadlineMs);
+        deadline.unref();
+        return true;
+      },
+      settleBodyTransfer: (release: () => void) => {
+        if (appRelease) return;
+        appRelease = release;
+        maybeRelease();
+      },
+    };
+    registerTransportFrontOwner(ownerId, owner);
+    outer.once('close', close);
+    outer.on('error', () => undefined);
+
+    if (connections > maxConnections || pending >= maxPending) {
+      refused++;
+      response(outer, 503, 'transport overloaded');
+      outer.resume();
+      return;
+    }
+    pending++;
+    pendingCounted = true;
+    headerTimer = setTimeout(() => {
+      parsed = true;
+      if (pendingCounted) { pending--; pendingCounted = false; }
+      refused++;
+      response(outer, 400, 'request headers timed out');
+    }, 10_000);
+    headerTimer.unref();
+
+    outer.on('data', (chunk: Buffer) => {
+      if (parsed) return;
+      const candidate = header.byteLength + chunk.byteLength;
+      const delimiterAt = chunk.indexOf('\r\n\r\n');
+      if (candidate > maxHeaderBytes && delimiterAt < 0) {
+        parsed = true;
+        if (pendingCounted) { pending--; pendingCounted = false; }
+        refused++;
+        response(outer, 400, 'request headers too large');
+        return;
+      }
+      const combined = header.byteLength ? Buffer.concat([header, chunk]) : chunk;
+      const end = combined.indexOf('\r\n\r\n');
+      if (end < 0) {
+        if (combined.byteLength > maxHeaderBytes) {
+          parsed = true;
+          if (pendingCounted) { pending--; pendingCounted = false; }
+          refused++;
+          response(outer, 400, 'request headers too large');
+          return;
+        }
+        header = Buffer.from(combined);
+        return;
+      }
+      if (end + 4 > maxHeaderBytes) {
+        parsed = true;
+        if (pendingCounted) { pending--; pendingCounted = false; }
+        refused++;
+        response(outer, 400, 'request headers too large');
+        return;
+      }
+      const head = parseHead(combined.subarray(0, end + 4), outer.remoteAddress ?? '', ownerId);
+      const rest = combined.subarray(end + 4);
+      if (!head || rest.byteLength > MAX_INITIAL_BODY_BYTES || (head.noBody && rest.byteLength)) {
+        parsed = true;
+        if (pendingCounted) { pending--; pendingCounted = false; }
+        refused++;
+        response(outer, 400, 'malformed request headers');
+        return;
+      }
+      parsed = true;
+      outer.pause();
+      if (pendingCounted) { pending--; pendingCounted = false; }
+      if (headerTimer) clearTimeout(headerTimer);
+      inner = net.connect({ host: '127.0.0.1', port: options.innerPort });
+      inner.once('close', () => { innerClosed = true; maybeRelease(); });
+      inner.on('error', () => {
+        if (!outer.destroyed) response(outer, 502, 'control plane backend unavailable');
+      });
+      inner.once('connect', () => {
+        void (async () => {
+          try {
+            // The parser may have coalesced the first body bytes with headers.
+            // Do not synchronously copy that tail into a second unbounded Node
+            // write queue before resuming the client socket.
+            for (const bytes of [head.rebuilt, rest]) {
+              for (let offset = 0; offset < bytes.byteLength;) {
+                const endAt = Math.min(bytes.byteLength, offset + 64 * 1024);
+                if (!inner!.write(bytes.subarray(offset, endAt))) await once(inner!, 'drain');
+                offset = endAt;
+              }
+            }
+            outer.pipe(inner!);
+            inner!.pipe(outer);
+            outer.resume();
+          } catch {
+            try { inner?.destroy(); } catch {}
+            try { outer.resetAndDestroy(); } catch {}
+          }
+        })();
+      });
+    });
+    outer.resume();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen({ port: options.port, host: options.host ?? '0.0.0.0', reusePort: true }, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('transport front did not bind a TCP port');
+  return {
+    server,
+    port: address.port,
+    stopAccepting: () => { server.close(); },
+    destroyAll: () => { for (const socket of sockets) { try { socket.resetAndDestroy(); } catch { try { socket.destroy(); } catch {} } } },
+    close: () => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
+    diagnostics: () => ({ connections, pending, transfers, kernelQueuedTransfers, kernelQueuedBytes, kernelProbeFailures, refused }),
+  };
+}

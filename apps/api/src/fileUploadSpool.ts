@@ -2,6 +2,7 @@ import { mkdir, open, readdir, rm, stat, type FileHandle } from 'node:fs/promise
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { acquireBodyBudget } from './bodyBudget';
 
 const intEnv = (name: string, fallback: number) => {
   const value = Number(process.env[name]);
@@ -22,6 +23,10 @@ export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 64 * 1024;
 // transport contract ever changes rather than retaining an arbitrary backing
 // store in the control-plane heap.
 export const FILE_UPLOAD_SPOOL_MAX_INPUT_CHUNK_BYTES = 1024 * 1024;
+// Before Bun hands a request body to this spool it can retain bytes in its
+// HTTP/socket queues. Hold this conservative shared-budget envelope from
+// admission through EOF/cancel, including while the disk-slot queue waits.
+export const FILE_UPLOAD_SPOOL_NATIVE_ENVELOPE_BYTES = intEnv('PT_FILE_UPLOAD_SPOOL_NATIVE_ENVELOPE_BYTES', 8 * 1024 * 1024);
 
 export class FileUploadSpoolExhausted extends Error {
   readonly code = 'overloaded';
@@ -165,7 +170,23 @@ export async function spoolFileUpload(
 ): Promise<FileUploadSpool> {
   const declared = declaredLength !== null && Number.isSafeInteger(declaredLength) && declaredLength >= 0 ? declaredLength : null;
   if (declared !== null && declared > MAX_REQUEST_BODY_BYTES) throw new FileUploadTooLarge();
-  const releaseReservation = await acquireFileUploadSpool(declared ?? MAX_REQUEST_BODY_BYTES, FILE_UPLOAD_SPOOL_WAIT_MS, signal);
+  let releaseNativeEnvelope: () => void;
+  try {
+    // Do not park a live HTTP body behind a memory waiter: Bun can prebuffer it
+    // before this route reads. The front may therefore return a best-effort 503
+    // immediately, but every accepted sender has an explicit 8 MiB envelope.
+    releaseNativeEnvelope = await acquireBodyBudget(FILE_UPLOAD_SPOOL_NATIVE_ENVELOPE_BYTES, 0, signal);
+  } catch (error: any) {
+    if (error?.name === 'AbortError') throw error;
+    throw new FileUploadSpoolExhausted();
+  }
+  let releaseReservation: (() => void) | undefined;
+  try {
+    releaseReservation = await acquireFileUploadSpool(declared ?? MAX_REQUEST_BODY_BYTES, FILE_UPLOAD_SPOOL_WAIT_MS, signal);
+  } catch (error) {
+    releaseNativeEnvelope();
+    throw error;
+  }
   let file: FileHandle | undefined;
   let path = '';
   let disposed = false;
@@ -178,7 +199,8 @@ export async function spoolFileUpload(
       catch { return; } // retain quota for an orphan rather than over-admit disk.
     }
     disposed = true;
-    releaseReservation();
+    releaseReservation?.();
+    releaseNativeEnvelope();
   };
   try {
     if (signal?.aborted) throw abortError();
@@ -217,6 +239,9 @@ export async function spoolFileUpload(
     if (declared !== null && size !== declared) throw new FileUploadLengthMismatch();
     await file.close();
     file = undefined;
+    // Keep the native-input envelope through guest replay and route cleanup.
+    // A source EOF only proves Bun handed us bytes, not that the front's two
+    // socket legs have relinquished their receive queues.
     return {
       path,
       size,
@@ -242,6 +267,7 @@ export async function spoolFileUpload(
       dispose,
     };
   } catch (error) {
+    releaseNativeEnvelope();
     await dispose();
     throw error;
   }

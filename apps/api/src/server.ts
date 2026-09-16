@@ -2,6 +2,8 @@
 
 import { capabilityLost } from './capabilityLoss';
 import { assertDirectResponseRuntime, directResponseDiagnostics } from './directResponse';
+import { currentTransportFrontOwner, runWithTransportFrontOwner, transportFrontOwner } from './transportFrontContext';
+import { startTransportFront, type TransportFront } from './transportFront';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -2255,6 +2257,7 @@ app.get('/metrics', async (c) => {
   const proxyMeter = sandboxProxyMeteringDiagnostics();
   const runtimeMemory = readHeap();
   const responseTransport = directResponseDiagnostics();
+  const frontTransport = transportFront?.diagnostics();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2979,6 +2982,15 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_cp_response_transport_buffered_bytes gauge`,
     `platinum_cp_response_transport_buffered_bytes{state="queued"} ${responseTransport.queuedBytes}`,
     `platinum_cp_response_transport_buffered_bytes{state="writing"} ${responseTransport.writingBytes}`,
+    `# HELP platinum_cp_front_transport_connections Raw public-front sockets currently owned by this process.`,
+    `# TYPE platinum_cp_front_transport_connections gauge`,
+    `platinum_cp_front_transport_connections{state="active"} ${frontTransport?.connections ?? 0}`,
+    `platinum_cp_front_transport_connections{state="pending"} ${frontTransport?.pending ?? 0}`,
+    `platinum_cp_front_transport_connections{state="transfer"} ${frontTransport?.transfers ?? 0}`,
+    `# HELP platinum_cp_front_transport_kernel_queued_bytes Linux public and loopback send queues retained under transfer leases.`,
+    `# TYPE platinum_cp_front_transport_kernel_queued_bytes gauge`,
+    `platinum_cp_front_transport_kernel_queued_bytes ${frontTransport?.kernelQueuedBytes ?? 0}`,
+    `platinum_cp_front_transport_kernel_probe_failures_total ${frontTransport?.kernelProbeFailures ?? 0}`,
     `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
     `# TYPE platinum_cp_memory_peak_bytes gauge`,
     `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
@@ -3220,6 +3232,16 @@ app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
 // WebSocket bridge for /v1/sandboxes/:id/terminal — connects to in-VM agent on :18047,
 // sends {"op":"pty"} handshake then pipes raw bytes both ways.
 const port = parseInt(process.env.PORT ?? '3000');
+// Bun's Web Streams sink can finish while its kernel socket still owns a large
+// tail. The raw front retains the same transfer lease through that tail; Bun is
+// deliberately private when enabled so no public request can bypass it.
+const transportFrontEnabled = process.env.PT_TRANSPORT_FRONT !== '0';
+const configuredInnerPort = process.env.PT_TRANSPORT_INNER_PORT === undefined
+  ? 0 : Number.parseInt(process.env.PT_TRANSPORT_INNER_PORT, 10);
+if (transportFrontEnabled && (!Number.isSafeInteger(configuredInnerPort) || configuredInnerPort < 0 || configuredInnerPort > 65_535 || configuredInnerPort === port)) {
+  throw new Error(`invalid PT_TRANSPORT_INNER_PORT=${configuredInnerPort}`);
+}
+let transportFront: TransportFront | undefined;
 
 // FAA boot gate: prove Postgres is reachable BEFORE binding the port. A DB that's
 // unreachable or misconfigured (e.g. the pooler rejecting a startup parameter)
@@ -3357,7 +3379,8 @@ startCacheNodeStaleWatch(() => globalLeader.isLeader());
 startCellPairingWatch(() => globalLeader.isLeader());
 
 const server = Bun.serve({
-  port,
+  port: transportFrontEnabled ? configuredInnerPort : port,
+  hostname: transportFrontEnabled ? '127.0.0.1' : undefined,
   // SO_REUSEPORT: lets a new CP instance bind this same port alongside the old
   // one during a blue-green deploy, so the port is never left unserved (proven:
   // zero refused requests across the handoff). Harmless with a single instance.
@@ -3377,6 +3400,18 @@ const server = Bun.serve({
   // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
   maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   async fetch(req, srv) {
+    // The public raw front assigns an unguessable owner id only after accepting
+    // its socket. Never trust a client-supplied marker: it is valid solely from
+    // our loopback listener and is removed before application routing.
+    const observedPeer = srv.requestIP(req)?.address ?? '';
+    const frontId = req.headers.get('x-pt-transport-front-id');
+    const frontOwner = (/^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(observedPeer))
+      ? transportFrontOwner(frontId) : undefined;
+    // The private listener exists only behind our raw owner-tracking front.
+    // Accepting a direct loopback request would make a streamed transfer bypass
+    // the kernel-tail lease and recreate the original accounting hole.
+    if (transportFrontEnabled && !frontOwner) return new Response('private transport ingress required', { status: 503 });
+    const dispatch = async () => {
     let url: URL;
     try {
       url = new URL(req.url);
@@ -3391,9 +3426,10 @@ const server = Bun.serve({
     }
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
-    const peerIP = srv.requestIP(req)?.address ?? '';
+    const peerIP = frontOwner ? (req.headers.get('x-pt-peer-ip') ?? '') : observedPeer;
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
+    headers.delete('x-pt-transport-front-id');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
 
@@ -3594,6 +3630,10 @@ const server = Bun.serve({
       return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
     }
     return app.fetch(reqWithPeer, srv);
+    };
+    return frontOwner && currentTransportFrontOwner() !== frontOwner
+      ? runWithTransportFrontOwner(frontOwner, dispatch)
+      : dispatch();
   },
   websocket: {
     async open(ws) {
@@ -3803,6 +3843,13 @@ const server = Bun.serve({
   },
 });
 
+if (transportFrontEnabled) {
+  const innerPort = (server as any).port as number;
+  if (!Number.isSafeInteger(innerPort) || innerPort < 1) throw new Error('private Bun listener did not bind a port');
+  transportFront = await startTransportFront({ port, innerPort });
+  console.log(`[control-plane] raw transport front ${port} -> 127.0.0.1:${innerPort}`);
+}
+
 // Generate + write the OpenAPI spec once at boot (i.e. on every deploy), so
 // GET /openapi.json serves a static, always-fresh file instead of computing it
 // per request. All routes are registered by this point.
@@ -3958,6 +4005,7 @@ async function gracefulShutdown(signal: string) {
   // the only acceptor, so the only traffic left here is what is already on an
   // established keep-alive socket — which the gate above now serves rather
   // than rejecting.
+  try { transportFront?.stopAccepting(); } catch {}
   try { (server as any).stop?.(); } catch {}
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
@@ -3978,6 +4026,9 @@ async function gracefulShutdown(signal: string) {
   }
   if (inFlight > 0) {
     console.warn(`[control-plane] drain timed out with inFlight=${inFlight} — forcing exit`);
+    // A deadline must reclaim the front's kernel-owned tails before process
+    // exit; ordinary long-lived connections get the same bounded restart cut.
+    try { transportFront?.destroyAll(); } catch {}
   } else {
     console.log(`[control-plane] drain complete`);
   }

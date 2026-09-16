@@ -105,3 +105,11 @@ test('spool admission fails closed when existing-owner accounting cannot be read
     await expect(acquireFileUploadSpool(1)).rejects.toThrow();
   } finally { chmodSync(root, 0o700); }
 });
+
+test('spooling retains the native input envelope through owned cleanup', async () => {
+  const { bodyBudgetStats } = await import('./bodyBudget');
+  const spool = await spoolFileUpload(streamOf(new Uint8Array([1, 2, 3])), 3);
+  expect(bodyBudgetStats().inUseBytes).toBeGreaterThan(0);
+  await spool.dispose();
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+});

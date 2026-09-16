@@ -15,6 +15,7 @@
 
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { createDirectResponseBridge, DIRECT_RESPONSE_HIGH_WATER_BYTES } from './directResponse';
+import { currentTransportFrontOwner } from './transportFrontContext';
 
 function parseBytes(raw: string | undefined, dflt: number): number {
   const v = Number(raw);
@@ -29,10 +30,10 @@ export const BODY_BUDGET_STREAM_CHUNK_BYTES = parseBytes(process.env.PT_BODY_BUD
 /** Even zero-byte responses consume an HTTP socket and native transport state. */
 export const BODY_BUDGET_MAX_ACTIVE_TRANSFERS = parseBytes(process.env.PT_BODY_BUDGET_MAX_ACTIVE_TRANSFERS, 32);
 /** Per direct response: native sink, bridge queue, and one producer chunk. */
-// Linux stalled-reader probe on Bun 1.4.2 observed up to roughly 6MiB before
-// native/socket flow control stopped the producer; reserve 8MiB for that tail,
-// the direct bridge, parser state, and one producer chunk.
-export const BODY_BUDGET_TRANSFER_ENVELOPE_BYTES = parseBytes(process.env.PT_BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, 8 * 1024 * 1024);
+// The raw-front Linux 256 MiB stalled-reader probe produced 11.6 MiB before
+// backpressure; the public and loopback socket queues add another retention
+// boundary. Reserve 32 MiB until the integrated fault matrix can justify less.
+export const BODY_BUDGET_TRANSFER_ENVELOPE_BYTES = parseBytes(process.env.PT_BODY_BUDGET_TRANSFER_ENVELOPE_BYTES, 32 * 1024 * 1024);
 
 // Unknown-length bodies reserve this small precharge until their bounded
 // streaming/spooling path can account for retained bytes exactly.
@@ -200,6 +201,13 @@ export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS, s
   if (!waiters.length && inUse + want + activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES <= effectiveBudget()) {
     return Promise.resolve(grant(want));
   }
+  // Native HTTP may already retain incoming bytes while a route awaits this
+  // admission. Callers that cannot safely park a body use waitMs=0 and get a
+  // prompt refusal instead of an invisible second queue.
+  if (waitMs <= 0) {
+    stats.refused++;
+    return Promise.reject(new BodyBudgetExhausted(want, 0));
+  }
   if (waiters.length >= BODY_BUDGET_MAX_WAITERS) {
     stats.refused++;
     return Promise.reject(new BodyBudgetExhausted(want, 0));
@@ -280,10 +288,23 @@ function drainTransfers() {
  * without pretending the entire on-disk file lives in process memory.
  */
 export function acquireBodyTransfer(waitMs = BODY_BUDGET_WAIT_MS, signal?: AbortSignal): Promise<() => void> {
+  // Capture the owner at admission. A direct stream settles in a later task,
+  // after the request's AsyncLocalStorage callback has returned.
+  const owner = currentTransportFrontOwner();
+  const markGrant = (promise: Promise<() => void>) => promise.then((rawRelease) => {
+    if (owner?.markBodyTransfer() === false) {
+      rawRelease();
+      throw new BodyBudgetExhausted(0, 0);
+    }
+    // Every terminal route uses the returned callback, including failures before
+    // a Response exists. Under the raw front it defers the actual byte-budget
+    // release until its owned kernel queues have drained or been reset.
+    return () => owner ? owner.settleBodyTransfer(rawRelease) : rawRelease();
+  });
   if (signal?.aborted) return Promise.reject(Object.assign(new Error('transport admission aborted'), { name: 'AbortError' }));
-  if (!transferWaiters.length && canGrantTransfer()) return Promise.resolve(grantTransfer());
+  if (!transferWaiters.length && canGrantTransfer()) return markGrant(Promise.resolve(grantTransfer()));
   if (transferWaiters.length >= BODY_BUDGET_MAX_WAITERS) return Promise.reject(new BodyBudgetExhausted(0, 0));
-  return new Promise<() => void>((resolve, reject) => {
+  return markGrant(new Promise<() => void>((resolve, reject) => {
     const w: TransferWaiter = { resolve, reject, since: Date.now(), timer: undefined as any, signal };
     w.timer = setTimeout(() => {
       const i = transferWaiters.indexOf(w);
@@ -303,7 +324,7 @@ export function acquireBodyTransfer(waitMs = BODY_BUDGET_WAIT_MS, signal?: Abort
     signal?.addEventListener('abort', w.onAbort, { once: true });
     transferWaiters.push(w);
     if (signal?.aborted) w.onAbort();
-  });
+  }));
 }
 
 /** Test hook: return to an empty budget. */
