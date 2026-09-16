@@ -1,5 +1,5 @@
 import { reserveRequest } from './requestMeter';
-import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from './bodyBudget';
+import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, type BodyBudgetLease } from './bodyBudget';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
@@ -747,11 +747,22 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   // log noise).
   let reqBodyBytes: Uint8Array | null = null;
   // The buffered body comes out of the control plane's in-memory body budget
-  // (bodyBudget.ts), shared with PUT/GET /files. Declared length when the
-  // client sent one, the cap otherwise; released once the forward completes.
-  let releaseBodyBudget: (() => void) | undefined;
+  // (bodyBudget.ts), shared with PUT/GET /files. The declared length when the
+  // client sent one, a small pre-charge otherwise, settled to the real length
+  // once the body is read; released when the forward completes.
+  let releaseBodyBudget: BodyBudgetLease | undefined;
   if (!['GET', 'HEAD'].includes(req.method) && req.body) {
-    try { releaseBodyBudget = await acquireBodyBudget(budgetBytesFor(Number(req.headers.get('content-length')))); }
+    // An ABSENT content-length must not reserve the transport cap. It did, and
+    // ten undeclared bodies then held the entire fleet's budget while FIFO
+    // admission parked every small request behind them — see
+    // BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES. Pre-charge, then settle to the
+    // real length as soon as the body is in memory.
+    const declared = Number(req.headers.get('content-length'));
+    try {
+      releaseBodyBudget = await acquireBodyBudget(
+        budgetBytesFor(declared, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES),
+      );
+    }
     catch (e) {
       if (e instanceof BodyBudgetExhausted) {
         const r = notFound('body-budget-exhausted', 503);
@@ -762,6 +773,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
     }
     try { reqBodyBytes = new Uint8Array(await req.arrayBuffer()); }
     catch { releaseBodyBudget(); return notFound('client-aborted-during-upload', 499); }
+    // The guess is now a fact. Anything over-reserved goes back to the budget
+    // immediately rather than at the end of the upstream round trip — which for
+    // /session/:id/message is a whole agent turn, i.e. minutes.
+    releaseBodyBudget.settle(reqBodyBytes.length);
   }
   if (reqBodyBytes) fwdHeaders.set('content-length', String(reqBodyBytes.length));
 
