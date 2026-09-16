@@ -78,7 +78,7 @@ import { dispatchPendingJuicefsAttachments, reconcileJuicefsEmergencyWriteLock, 
 import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
 import { validJuicefsCheckpointDrain } from './juicefsCheckpointProtocol';
 import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
-import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefsBootstrap, hostSupportsJuicefsSnapshots, juicefsBootstrapHostSqlGate, juicefsHostSqlGate, juicefsSnapshotHostSqlGate } from './juicefsHostCapability';
+import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefsBootstrap, hostSupportsJuicefsSnapshots, hostSupportsJuicefsUsageBatch, juicefsBootstrapHostSqlGate, juicefsHostSqlGate, juicefsSnapshotHostSqlGate, juicefsUsageBatchHostSqlGate, JUICEFS_USAGE_BATCH_WIRE_VERSION } from './juicefsHostCapability';
 import { getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, juicefsHostStageOperationId } from './juicefsVolumeOperations';
 import {
   JUICEFS_OPERATION_MAX_ATTEMPTS, JUICEFS_RETRY_BASE_SECONDS, JUICEFS_RETRY_MAX_SECONDS,
@@ -1357,6 +1357,119 @@ const juicefsReceiptCommandOps = new Set([
 /** A status command is a read-only receipt lookup, never a second destructive
  * lifecycle attempt. Its outer envelope is fenced to the operation id/kind;
  * only its small nested per-kind result reaches the existing validator. */
+/** Apply ONE usage reading to its volume, under the fence that admitted it.
+ *
+ * Extracted so the per-volume path and the batched path cannot drift: the
+ * fence, the drift arithmetic, the public `usage_reconciled_at` stamp and the
+ * billing-evidence record are all one implementation. Returns false when the
+ * fenced update matched nothing, meaning the volume moved on under the sample;
+ * the caller decides what to report. The operation's own claim is released
+ * either way, and never a newer operation's.
+ */
+async function applyJuicefsUsageSample(
+  tx: any,
+  row: { id: string; org_id: string; volume_id: string | null; expected: Record<string, unknown> | null; command_finished_at: string | number | Date | null },
+  sample: { logicalBytes: number; inodes: number; quotaBytes: number; inodeQuota: number },
+  finish: (state: 'succeeded' | 'failed', error: string | null, result: Record<string, unknown> | null) => Promise<void>,
+): Promise<boolean> {
+  const { logicalBytes, inodes, quotaBytes, inodeQuota } = sample;
+  if (!row.volume_id) return false;
+      const [prior] = await tx.select({
+        orgId: volumes.orgId, generation: volumes.generation, usageBytes: volumes.usageBytes,
+        usageInodes: volumes.usageInodes, sizeGb: volumes.sizeGb, inodeQuota: volumes.inodeQuota,
+        juicefsUsageOperationId: volumes.juicefsUsageOperationId,
+      }).from(volumes).where(eq(volumes.id, row.volume_id)).limit(1).for('update');
+      const declaredQuotaBytes = Number(prior?.sizeGb ?? 0) * 1024 ** 3;
+      const declaredQuotaInodes = Number(prior?.inodeQuota ?? 0);
+      const usageDriftBytes = logicalBytes - Number(prior?.usageBytes ?? 0);
+      const usageDriftInodes = inodes - Number(prior?.usageInodes ?? 0);
+      const quotaDriftBytes = quotaBytes - declaredQuotaBytes;
+      const quotaDriftInodes = inodeQuota - declaredQuotaInodes;
+      // Do not overwrite the declared inode policy from a host sample.
+      // Usage-sample delta and hard-quota drift are intentionally separate:
+      // a full cache/object store says nothing about either dimension.
+      const expectedGeneration = Number(row.expected?.volumeGeneration);
+      const applied = await tx.update(volumes).set({
+        usageBytes: logicalBytes, usageInodes: inodes,
+        usageDriftBytes,
+        usageDriftInodes,
+        quotaDriftBytes,
+        quotaDriftInodes,
+        usageReconciledAt: new Date(), usageUpdatedAt: new Date(), juicefsUsageOperationId: null,
+      })
+        .where(and(
+          eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+          eq(volumes.juicefsUsageOperationId, row.id),
+          eq(volumes.generation, expectedGeneration),
+          eq(volumes.sizeGb, declaredQuotaBytes / (1024 ** 3)),
+          eq(volumes.inodeQuota, declaredQuotaInodes),
+        )).returning({ id: volumes.id });
+      if (!applied.length) {
+        // This may be an out-of-order status/resize completion. Clear only
+        // this exact fence so the next bounded reconcile can measure the
+        // current live generation; never clear a newer operation's claim.
+        await tx.update(volumes).set({ juicefsUsageOperationId: null })
+          .where(and(
+            eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
+            eq(volumes.juicefsUsageOperationId, row.id),
+          ));
+        return false;
+      }
+      // This is strictly observe-only and has its own default-off gate.
+      // A sample can only use the already-validated quota/status result,
+      // current declared limits, and ready metadata-clone evidence.
+      await recordVerifiedJuicefsUsageEvidence(tx, {
+        orgId: prior?.orgId ?? row.org_id,
+        volumeId: row.volume_id,
+        sourceOperationId: row.id,
+        volumeGeneration: Number(prior?.generation ?? 0),
+        observedAt: row.command_finished_at ? new Date(row.command_finished_at) : new Date(),
+        liveLogicalBytes: logicalBytes,
+        liveLogicalInodes: inodes,
+        declaredQuotaBytes,
+        declaredQuotaInodes,
+        usageDriftBytes,
+        usageDriftInodes,
+        quotaDriftBytes,
+        quotaDriftInodes,
+      });
+      await finish('succeeded', null, { logicalBytes, inodes, quotaBytes, inodeQuota });
+      return true;
+}
+
+/** One entry of a batch result, validated for THIS operation row.
+ *
+ * The entry is located by operation id AND volume id together: a result that
+ * paired one row's operation with another's volume would otherwise write a
+ * sibling's reading onto this volume. Returns null for anything that is not a
+ * usable reading -- a failed or skipped verdict, a missing entry, a generation
+ * that moved, or a number that is not a safe non-negative integer. */
+export function safeJuicefsUsageBatchEntry(
+  result: Record<string, unknown> | null,
+  row: { id: string; volume_id: string | null; expected: Record<string, unknown> | null },
+): { logicalBytes: number; inodes: number; quotaBytes: number; inodeQuota: number } | null {
+  const entries = Array.isArray(result?.entries) ? result.entries : null;
+  if (!entries || !row.volume_id) return null;
+  const match = entries.find((candidate): candidate is Record<string, unknown> =>
+    !!candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+    && (candidate as Record<string, unknown>).operationId === row.id
+    && (candidate as Record<string, unknown>).volumeId === row.volume_id);
+  if (!match || match.status !== 'sampled') return null;
+  // The generation the batch was built against must still be the one this row
+  // was admitted for, or the reading describes a volume that has since moved.
+  const expectedGeneration = String((row.expected as Record<string, unknown> | null)?.volumeGeneration ?? '');
+  if (expectedGeneration && String(match.volumeGeneration ?? '') !== expectedGeneration) return null;
+  // `typeof` first, deliberately: Number(null) and Number('') are both 0, and a
+  // host that simply omitted a field would otherwise be recorded as a volume
+  // that had emptied itself -- a reading, and a wrong one, rather than a gap.
+  const fields = ['logicalBytes', 'inodes', 'quotaBytes', 'inodeQuota'];
+  if (!fields.every((field) => typeof match[field] === 'number')) return null;
+  const numbers = fields.map((field) => match[field] as number);
+  if (!numbers.every((value) => Number.isSafeInteger(value) && value >= 0)) return null;
+  const [logicalBytes, inodes, quotaBytes, inodeQuota] = numbers;
+  return { logicalBytes, inodes, quotaBytes, inodeQuota };
+}
+
 export function juicefsCompletionEvidence(row: {
   id: string; kind: string; org_id: string; volume_id: string | null;
   target_volume_id: string | null; attachment_id: string | null; snapshot_id: string | null;
@@ -1616,6 +1729,40 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           state, error, result, completedAt: new Date(), updatedAt: new Date(),
         }).where(and(eq(juicefsVolumeOperations.id, row.id), eq(juicefsVolumeOperations.commandId, row.command_id), eq(juicefsVolumeOperations.state, 'dispatched')));
       };
+      // BATCHED USAGE IS ITS OWN TERMINAL PATH, AND IT RUNS BEFORE EVERY BRANCH
+      // BELOW.
+      //
+      // One command carries N operation rows, so `command_id` is 1:N for this
+      // op alone. Every fence that matters is still on the (operation, command)
+      // PAIR, which stays 1:1 per row -- but the re-drive machinery is not:
+      // `replayUncertainJuicefsOperations` redelivers `row.payload`, which for a
+      // batch is the WHOLE batch, once per row. N rows would mint N duplicate
+      // batch commands and leave N-1 orphaned.
+      //
+      // So a batch operation must never reach `uncertain`. Every outcome here
+      // is terminal for the row: a per-entry verdict decides it, and anything
+      // the host did not answer for releases that volume's claim and defers it.
+      // Losing a sample costs one interval and nothing else -- usage is
+      // observe-only, self-healing, and re-sampled on a schedule. That is what
+      // makes this narrowing safe for this kind and no other.
+      if (row.kind === 'usage' && row.volume_id && row.command_op === 'volume.juicefs_usage_batch') {
+        const entry = safeJuicefsUsageBatchEntry(evidence.result, row);
+        if (entry) {
+          const applied = await applyJuicefsUsageSample(tx, row, entry, finish);
+          if (applied) return;
+          // The fence moved under this sample. Its claim is already released by
+          // the helper; do not defer, because nothing about the volume is wrong.
+          await finish('failed', 'usage completion no longer matches its admitted reconciliation fence', null);
+          return;
+        }
+        await tx.update(volumes).set({ juicefsUsageOperationId: null })
+          .where(and(eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'), eq(volumes.juicefsUsageOperationId, row.id)));
+        // Never stamp usage_reconciled_at on a non-reading: it is public and
+        // means "last COMPLETED reconciliation".
+        deferJuicefsUsageSample(row.volume_id);
+        await finish('failed', 'juicefs_usage_batch_entry_unusable', null);
+        return;
+      }
       // A host may have made an irreversible namespace mutation while a
       // concurrent lifecycle transition changed the CP row. Do not report
       // success (or a harmless terminal failure) when the exact resource fence
@@ -2781,67 +2928,13 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         const quotaBytes = Number(safeResult?.quotaBytes);
         const inodeQuota = Number(safeResult?.inodeQuota);
         if (done && [logicalBytes, inodes, quotaBytes, inodeQuota].every((v) => Number.isSafeInteger(v) && v >= 0)) {
-          const [prior] = await tx.select({
-            orgId: volumes.orgId, generation: volumes.generation, usageBytes: volumes.usageBytes,
-            usageInodes: volumes.usageInodes, sizeGb: volumes.sizeGb, inodeQuota: volumes.inodeQuota,
-            juicefsUsageOperationId: volumes.juicefsUsageOperationId,
-          }).from(volumes).where(eq(volumes.id, row.volume_id)).limit(1).for('update');
-          const declaredQuotaBytes = Number(prior?.sizeGb ?? 0) * 1024 ** 3;
-          const declaredQuotaInodes = Number(prior?.inodeQuota ?? 0);
-          const usageDriftBytes = logicalBytes - Number(prior?.usageBytes ?? 0);
-          const usageDriftInodes = inodes - Number(prior?.usageInodes ?? 0);
-          const quotaDriftBytes = quotaBytes - declaredQuotaBytes;
-          const quotaDriftInodes = inodeQuota - declaredQuotaInodes;
-          // Do not overwrite the declared inode policy from a host sample.
-          // Usage-sample delta and hard-quota drift are intentionally separate:
-          // a full cache/object store says nothing about either dimension.
-          const expectedGeneration = Number(row.expected?.volumeGeneration);
-          const applied = await tx.update(volumes).set({
-            usageBytes: logicalBytes, usageInodes: inodes,
-            usageDriftBytes,
-            usageDriftInodes,
-            quotaDriftBytes,
-            quotaDriftInodes,
-            usageReconciledAt: new Date(), usageUpdatedAt: new Date(), juicefsUsageOperationId: null,
-          })
-            .where(and(
-              eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
-              eq(volumes.juicefsUsageOperationId, row.id),
-              eq(volumes.generation, expectedGeneration),
-              eq(volumes.sizeGb, declaredQuotaBytes / (1024 ** 3)),
-              eq(volumes.inodeQuota, declaredQuotaInodes),
-            )).returning({ id: volumes.id });
-          if (!applied.length) {
-            // This may be an out-of-order status/resize completion. Clear only
-            // this exact fence so the next bounded reconcile can measure the
-            // current live generation; never clear a newer operation's claim.
-            await tx.update(volumes).set({ juicefsUsageOperationId: null })
-              .where(and(
-                eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'),
-                eq(volumes.juicefsUsageOperationId, row.id),
-              ));
+          // Same fence, same drift arithmetic, same evidence record as the
+          // batched path: one implementation so the two cannot drift apart.
+          const applied = await applyJuicefsUsageSample(tx, row, { logicalBytes, inodes, quotaBytes, inodeQuota }, finish);
+          if (!applied) {
             await finish('failed', 'usage completion no longer matches its admitted reconciliation fence', null);
             return;
           }
-          // This is strictly observe-only and has its own default-off gate.
-          // A sample can only use the already-validated quota/status result,
-          // current declared limits, and ready metadata-clone evidence.
-          await recordVerifiedJuicefsUsageEvidence(tx, {
-            orgId: prior?.orgId ?? row.org_id,
-            volumeId: row.volume_id,
-            sourceOperationId: row.id,
-            volumeGeneration: Number(prior?.generation ?? 0),
-            observedAt: row.command_finished_at ? new Date(row.command_finished_at) : new Date(),
-            liveLogicalBytes: logicalBytes,
-            liveLogicalInodes: inodes,
-            declaredQuotaBytes,
-            declaredQuotaInodes,
-            usageDriftBytes,
-            usageDriftInodes,
-            quotaDriftBytes,
-            quotaDriftInodes,
-          });
-          await finish('succeeded', null, { logicalBytes, inodes, quotaBytes, inodeQuota });
         } else {
           await tx.update(volumes).set({ juicefsUsageOperationId: null })
             .where(and(eq(volumes.id, row.volume_id), eq(volumes.driver, 'juicefs'), eq(volumes.juicefsUsageOperationId, row.id)));
@@ -3388,6 +3481,57 @@ export const JUICEFS_USAGE_MIN_INTERVAL_MINUTES = 15;
 /** Reconciler cycles per minute (cycle=10s), i.e. how the budget is spread. */
 const JUICEFS_USAGE_CYCLES_PER_MINUTE = 6;
 
+// The batched plan, for a fleet whose hosts accept `volume.juicefs_usage_batch`.
+//
+// The per-volume plan above holds the COMMAND rate at 6/min and lets the
+// interval grow, which fixes the queue crowding by paying for it in staleness:
+// 1,000 volumes reach a 2h47m interval and 10,000 reach 27h47m, and a sample
+// that old is not evidence anyone should price from. Batching breaks that
+// trade -- one command carries up to 32 volumes, so the same command budget
+// moves 32x the samples:
+//
+//   volumes | batched interval | commands/min
+//       100 | 15 min (floor)   | 0.2
+//     1,000 | 16 min           | ~2.0
+//    10,000 | 2 h 37 min       | ~2.0
+//
+// Say the remaining cost plainly rather than implying this scales for ever: at
+// 10,000 volumes the binding constraint is no longer the queue but the metadata
+// engine, since every sample walks its volume's subtree and the entries run
+// serially. The one-in-flight fence below is what keeps that honest -- the
+// planned interval is a budget, and a host slower than the budget simply
+// stretches it instead of queueing batches behind itself.
+export const JUICEFS_USAGE_BATCH_MAX_ENTRIES = 32;
+/** How far down the global queue to look for an org that may be sampled. Bounded
+ * so an ineligible tenant cannot cost an unbounded scan, and larger than one
+ * batch so a single such tenant cannot hide every eligible volume behind it. */
+export const JUICEFS_USAGE_BATCH_HEAD_SCAN = 200;
+export const JUICEFS_USAGE_BATCH_DISPATCHES_PER_MINUTE = 2;
+
+export function juicefsUsageBatchSamplingPlan(volumeCount: number): { intervalMinutes: number; maxEntries: number } {
+  const volumes = Number.isFinite(volumeCount) && volumeCount > 0 ? Math.floor(volumeCount) : 0;
+  const perMinute = JUICEFS_USAGE_BATCH_MAX_ENTRIES * JUICEFS_USAGE_BATCH_DISPATCHES_PER_MINUTE;
+  return {
+    intervalMinutes: Math.max(JUICEFS_USAGE_MIN_INTERVAL_MINUTES, Math.ceil(volumes / perMinute)),
+    maxEntries: JUICEFS_USAGE_BATCH_MAX_ENTRIES,
+  };
+}
+
+/** Per-host spacing for batch dispatch. In-process like the failure backoff
+ * above: this is rate control, and correctness never depends on it. */
+const juicefsUsageBatchLastDispatch = new Map<string, number>();
+
+export function juicefsUsageBatchDispatchDue(hostId: string, nowMs = Date.now()): boolean {
+  const last = juicefsUsageBatchLastDispatch.get(hostId);
+  const spacingMs = 60_000 / JUICEFS_USAGE_BATCH_DISPATCHES_PER_MINUTE;
+  if (last !== undefined && last > nowMs - spacingMs) return false;
+  juicefsUsageBatchLastDispatch.set(hostId, nowMs);
+  return true;
+}
+
+/** Test-only: clear the in-process batch dispatch spacing. */
+export function __resetJuicefsUsageBatchSpacing(): void { juicefsUsageBatchLastDispatch.clear(); }
+
 export function juicefsUsageSamplingPlan(volumeCount: number): { intervalMinutes: number; perCycleLimit: number } {
   const volumes = Number.isFinite(volumeCount) && volumeCount > 0 ? Math.floor(volumeCount) : 0;
   return {
@@ -3425,13 +3569,11 @@ export function juicefsUsageSampleDeferred(volumeId: string, nowMs = Date.now())
 /** Test-only: clear the in-process usage backoff. */
 export function __resetJuicefsUsageBackoff(): void { juicefsUsageDeferredUntil.clear(); }
 
-export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number> {
-  const fingerprint = await readyJuicefsConfigFingerprint();
-  if (!fingerprint) return 0;
-  const [selectedHost] = await db.select().from(hosts).where(and(
-    eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(fingerprint),
-  )).orderBy(sql`${hosts.lastHeartbeat} DESC`).limit(1);
-  if (!selectedHost || !hostSupportsJuicefs(selectedHost, fingerprint)) return 0;
+/** The per-volume path, unchanged, for a host that does not accept a batch.
+ * A mixed fleet runs both: this is what a v0 host keeps receiving. */
+async function dispatchJuicefsUsagePerVolume(
+  selectedHost: typeof hosts.$inferSelect, fingerprint: string, limit: number,
+): Promise<number> {
   const [sampled] = await db.execute(sql`
     SELECT count(*)::int AS count FROM ${volumes}
      WHERE driver = 'juicefs' AND state = 'available' AND deleted_at IS NULL
@@ -3459,11 +3601,18 @@ export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number
     // never-sampled volume sorts first. It is the one candidate whose usage is
     // completely unknown, so it is the one that must not wait.
   )).orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`)
-    .limit(Math.min(Math.max(limit, 0), plan.perCycleLimit));
+    // Read past the per-cycle limit, then take eligible volumes up to it. With
+    // perCycleLimit of 1, a single volume whose org cannot be sampled sat at the
+    // head of the queue and the cycle dispatched nothing -- every cycle, for as
+    // long as that volume stayed there, starving every eligible tenant behind it.
+    .limit(Math.max(Math.min(Math.max(limit, 0), plan.perCycleLimit), JUICEFS_USAGE_BATCH_HEAD_SCAN));
+  const eligible = candidates
+    .filter((candidate) => juicefsBillingEvidenceEnabled(candidate.orgId)
+      && candidate.storageConfigFingerprint === fingerprint && candidate.inodeQuota)
+    .slice(0, Math.min(Math.max(limit, 0), plan.perCycleLimit));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
   let scheduled = 0;
-  for (const candidate of candidates) {
-    if (!juicefsBillingEvidenceEnabled(candidate.orgId) || candidate.storageConfigFingerprint !== fingerprint || !candidate.inodeQuota) continue;
+  for (const candidate of eligible) {
     if (juicefsUsageSampleDeferred(candidate.id)) continue;
     const hostId = await db.transaction(async (tx) => {
       await lockJuicefsVolumeOrgInTransaction(tx, candidate.orgId);
@@ -3504,6 +3653,137 @@ export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number
     if (hostId) { scheduled++; wakeHost(hostId); }
   }
   return scheduled;
+}
+
+/** The batched path. One command, one org, up to 32 volumes, N operation rows.
+ *
+ * Batching is PER ORG so the whole claim runs under one org advisory lock, in
+ * the same order admission and completion take it (org -> volume -> operation).
+ * The measured problem was one large tenant crowding its own host's queue, and
+ * an org-sized batch covers it without introducing a multi-org lock shape on a
+ * path that has only ever held one.
+ *
+ * Every volume keeps its own operation row, its own idempotency key and its own
+ * `juicefsUsageOperationId` claim. Only the COMMAND is shared, so the fence, the
+ * evidence record and the completion logic are all untouched by batching. */
+async function dispatchJuicefsUsageBatch(
+  selectedHost: typeof hosts.$inferSelect, fingerprint: string,
+): Promise<number> {
+  if (!juicefsUsageBatchDispatchDue(selectedHost.id)) return 0;
+  const [sampled] = await db.execute(sql`
+    SELECT count(*)::int AS count FROM ${volumes}
+     WHERE driver = 'juicefs' AND state = 'available' AND deleted_at IS NULL
+  `) as unknown as Array<{ count: number }>;
+  const plan = juicefsUsageBatchSamplingPlan(Number(sampled?.count ?? 0));
+  const staleBefore = new Date(Date.now() - plan.intervalMinutes * 60_000);
+  const stale = () => and(
+    eq(volumes.driver, 'juicefs'), eq(volumes.state, 'available'), isNull(volumes.deletedAt),
+    isNull(volumes.juicefsUsageOperationId),
+    or(isNull(volumes.usageReconciledAt), lt(volumes.usageReconciledAt, staleBefore)),
+  );
+  // The head candidate picks the ORG, by the same ordering the per-volume path
+  // uses -- NULLS FIRST, so a never-sampled volume is still the first thing
+  // sampled anywhere in the fleet rather than queued behind every volume that
+  // already has a reading.
+  //
+  // Read SEVERAL heads, not one, and take the first whose org may actually be
+  // sampled. A single head belonging to an org without the evidence grant made
+  // the whole cycle dispatch nothing and then do it again next cycle: one
+  // ineligible tenant at the head of the queue starved every eligible tenant
+  // behind it, indefinitely.
+  const heads = await db.select().from(volumes).where(stale())
+    .orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`).limit(JUICEFS_USAGE_BATCH_HEAD_SCAN);
+  const head = heads.find((candidate) => juicefsBillingEvidenceEnabled(candidate.orgId));
+  if (!head) return 0;
+  const bucket = Math.floor(Date.now() / (15 * 60_000));
+
+  const dispatched = await db.transaction(async (tx) => {
+    await lockJuicefsVolumeOrgInTransaction(tx, head.orgId);
+    // ONE batch in flight per host. Checked inside the transaction and after
+    // the host row lock below, or two reconciler cycles can both pass it.
+    const candidates = await tx.select().from(volumes)
+      .where(and(stale(), eq(volumes.orgId, head.orgId)))
+      .orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`).limit(plan.maxEntries);
+    if (!candidates.length) return 0;
+    const [host] = await tx.select().from(hosts).where(and(
+      eq(hosts.id, selectedHost.id), eq(hosts.state, 'ready'),
+      sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsUsageBatchHostSqlGate(fingerprint),
+    )).limit(1).for('update');
+    if (!host || !hostSupportsJuicefsUsageBatch(host, fingerprint)) return 0;
+    const [inFlight] = await tx.execute(sql`
+      SELECT 1 AS present FROM ${hostCommands}
+       WHERE host_id = ${host.id} AND op = 'volume.juicefs_usage_batch' AND finished_at IS NULL
+       LIMIT 1
+    `) as unknown as Array<{ present: number }>;
+    if (inFlight) return 0;
+
+    const entries: Array<Record<string, unknown>> = [];
+    const operationIds: string[] = [];
+    for (const candidate of candidates) {
+      if (!juicefsBillingEvidenceEnabled(candidate.orgId) || candidate.storageConfigFingerprint !== fingerprint || !candidate.inodeQuota) continue;
+      if (juicefsUsageSampleDeferred(candidate.id)) continue;
+      // Re-read under the row lock. A volume that moved on is SKIPPED, never a
+      // reason to abandon the batch: the others are still worth sampling.
+      const [volume] = await tx.select().from(volumes)
+        .where(and(eq(volumes.id, candidate.id), eq(volumes.orgId, candidate.orgId))).limit(1).for('update');
+      if (!volume || volume.driver !== 'juicefs' || volume.state !== 'available' || volume.deletedAt || volume.deletionStartedAt
+        || volume.snapshottingAt || volume.writeLocked || volume.juicefsResizeOperationId
+        || volume.storageConfigFingerprint !== fingerprint || volume.juicefsUsageOperationId || !volume.inodeQuota
+        || (volume.usageReconciledAt && volume.usageReconciledAt > staleBefore)) continue;
+      const activeIncoming = await tx.select({ id: juicefsVolumeOperations.id }).from(juicefsVolumeOperations).where(and(
+        or(eq(juicefsVolumeOperations.volumeId, volume.id), eq(juicefsVolumeOperations.targetVolumeId, volume.id)),
+        inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete']),
+        inArray(juicefsVolumeOperations.state, ['pending', 'dispatched', 'uncertain']),
+      )).limit(1).for('update');
+      if (activeIncoming.length) continue;
+      const clientRequest = { volumeId: volume.id, background: true };
+      // Identical key, request and expected to the per-volume path: batching
+      // must not change what an operation IS, only how it is carried.
+      const created = await getOrCreateJuicefsOperation(tx, {
+        orgId: volume.orgId, kind: 'usage', idempotencyKey: `system-usage:${volume.id}:${volume.generation}:${bucket}`,
+        request: clientRequest,
+        expected: { clientRequest, volumeId: volume.id, quotaBytes: volume.sizeGb * 1024 ** 3, inodeQuota: volume.inodeQuota, volumeGeneration: volume.generation },
+        volumeId: volume.id, hostId: host.id,
+      });
+      if (!created.created) continue;
+      const claimed = await tx.update(volumes).set({ juicefsUsageOperationId: created.row.id })
+        .where(and(eq(volumes.id, volume.id), isNull(volumes.juicefsUsageOperationId))).returning({ id: volumes.id });
+      if (!claimed.length) continue;
+      operationIds.push(created.row.id);
+      entries.push({
+        operationId: created.row.id, volumeId: volume.id,
+        quotaBytes: volume.sizeGb * 1024 ** 3, inodeQuota: volume.inodeQuota,
+        volumeGeneration: volume.generation,
+      });
+    }
+    if (!entries.length) return 0;
+    const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_usage_batch', payload: {
+      batchId: `jfub_${ulid()}`, version: JUICEFS_USAGE_BATCH_WIRE_VERSION,
+      organizationId: head.orgId, namespaceFingerprint: fingerprint, entries,
+    } }, tx);
+    await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() })
+      .where(and(inArray(juicefsVolumeOperations.id, operationIds), eq(juicefsVolumeOperations.state, 'pending')));
+    return entries.length;
+  });
+  if (dispatched) wakeHost(selectedHost.id);
+  return dispatched;
+}
+
+export async function reconcileScheduledJuicefsUsage(limit = 20): Promise<number> {
+  const fingerprint = await readyJuicefsConfigFingerprint();
+  if (!fingerprint) return 0;
+  // Prefer a batch-capable host, so a mixed fleet converges on batching rather
+  // than alternating with whichever host beat most recently.
+  const [selectedHost] = await db.select().from(hosts).where(and(
+    eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsHostSqlGate(fingerprint),
+  )).orderBy(sql`${hosts.juicefsUsageBatchV} DESC`, sql`${hosts.lastHeartbeat} DESC`).limit(1);
+  if (!selectedHost || !hostSupportsJuicefs(selectedHost, fingerprint)) return 0;
+  // One switch withdraws batching fleet-wide without redeploying a host.
+  if (process.env.PT_JUICEFS_USAGE_BATCH_DISABLED !== '1'
+    && hostSupportsJuicefsUsageBatch(selectedHost, fingerprint)) {
+    return dispatchJuicefsUsageBatch(selectedHost, fingerprint);
+  }
+  return dispatchJuicefsUsagePerVolume(selectedHost, fingerprint, limit);
 }
 
 type JuicefsJoinResult = {

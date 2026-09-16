@@ -3615,12 +3615,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     if (outcome.kind === 'no_capacity') {
-      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
       // Say which ready hosts were skipped and why. "no capacity" is the same
       // answer whether the fleet is full or a healthy host is cordoned, and the
       // second case sends an operator looking for a resource problem that does
-      // not exist. Best-effort and bounded; never blocks the refusal.
-      const excluded = await placementExclusions(effectiveRegion).catch(() => []);
+      // not exist. Best-effort; a diagnostic failure preserves the 503.
+      const excluded = await placementExclusions(effectiveRegion, db, {
+        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+        pinnedHostId: outcome.pinnedHostId,
+      }).catch(() => []);
+      // Capture the best-effort post-refusal diagnosis before returning it.
+      // Host counters can recover before an operator reads the alert; the
+      // request shape alone cannot distinguish an allocation limit from a
+      // health gate. Keep the existing action/resource ID for alert consumers.
+      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c, {
+        requested: { cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, gpus: body.gpus ?? 0 },
+        region: effectiveRegion, pinned_host: outcome.pinnedHostId, excluded_hosts: excluded,
+      }));
       return c.json({
         error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId,
         ...(excluded.length ? { excluded_hosts: excluded } : {}),
@@ -7779,11 +7789,12 @@ const BUFFERED_ACTIONS = new Set([
   // an operator asks "who started this / who killed it" about.
   'sandbox.proc_stdin', 'sandbox.proc_resize',
 ]);
-async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
+async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any, metadata?: Record<string, unknown>) {
   const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');
   await writeAudit(c, action, {
     resourceType: 'sandbox', resourceId,
     status: failed ? 'error' : 'ok',
+    metadata,
     sync: !BUFFERED_ACTIONS.has(action),
   });
 }

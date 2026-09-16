@@ -264,7 +264,11 @@ test('online quota lowering keeps live mounts valid while blocking only new expo
   expect(usage).toContain("locked.state !== 'available' || locked.deletionStartedAt || locked.snapshottingAt || locked.writeLocked || locked.juicefsResizeOperationId");
   expect(usage).toContain("inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete'])");
   expect(reconciler).toContain('usage completion no longer matches its admitted reconciliation fence');
-  expect(reconciler).toContain('Clear only\n            // this exact fence');
+  // Match the SENTENCE, not its indentation. The rule is that a completion
+  // clears only its own fence and never a newer operation's claim; where that
+  // code physically sits -- inline, or in the helper the batched path shares --
+  // is not what this test is protecting.
+  expect(reconciler.replace(/\s+/g, ' ')).toContain('Clear only // this exact fence');
 });
 
 test('failed checkpoint reservations and failed-volume delete cleanup remain accounted/fenced until positive absence proof', () => {

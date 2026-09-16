@@ -1,5 +1,5 @@
 import { test, expect, beforeEach } from 'bun:test';
-import { acquireBodyBudget, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, _resetBodyBudgetForTests } from './bodyBudget';
+import { acquireBodyBudget, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, _resetBodyBudgetForTests } from './bodyBudget';
 
 beforeEach(() => _resetBodyBudgetForTests());
 
@@ -47,4 +47,61 @@ test('a single body larger than the whole budget is clamped and runs alone rathe
 
 test('the budget sits under the handover line', () => {
   expect(BODY_BUDGET_BYTES).toBeLessThan(3.0e9);
+});
+
+// ── The 2026-09-15/16 prod outage: every POST through the sandbox proxy failed
+// for hours while GET/HEAD served normally. An absent Content-Length reserved
+// the 128 MiB transport cap, so ten undeclared bodies held the whole 1.25 GiB
+// budget, and FIFO admission parked every small request behind them.
+
+test('an undeclared body pre-charges a slice, not the transport cap', () => {
+  // The outage in one line: Number(null) is 0, 0 is not > 0, so the old call
+  // site fell through to MAX_REQUEST_BODY_BYTES.
+  expect(budgetBytesFor(Number(null), BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES))
+    .toBe(BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES);
+  expect(BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES * 64).toBeLessThanOrEqual(BODY_BUDGET_BYTES);
+});
+
+test('settle returns what was over-reserved, so small bodies stop holding a cap-sized slice', async () => {
+  const lease = await acquireBodyBudget(BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES);
+  expect(bodyBudgetStats().inUseBytes).toBe(BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES);
+  lease.settle(200);                       // what a /file/mkdir body really weighs
+  expect(bodyBudgetStats().inUseBytes).toBe(200);
+  expect(lease.heldBytes).toBe(200);
+  lease();
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+  lease.settle(999);                       // settling after release is a no-op
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+});
+
+test('a settle that frees room admits the waiters it unblocks', async () => {
+  const big = await acquireBodyBudget(BODY_BUDGET_BYTES);
+  const queued = acquireBodyBudget(1000, 5000);
+  await Bun.sleep(20);
+  expect(bodyBudgetStats().waiters).toBe(1);
+  big.settle(1000);                        // the body was small after all
+  const lease = await queued;              // ...so the waiter goes through now
+  expect(bodyBudgetStats().waiters).toBe(0);
+  big(); lease();
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+});
+
+test('a settle that grows is accounted, never refused — the bytes already exist', async () => {
+  const lease = await acquireBodyBudget(100);
+  lease.settle(5_000_000);
+  expect(bodyBudgetStats().inUseBytes).toBe(5_000_000);
+  lease();
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+});
+
+test('the budget admits far more than ten concurrent undeclared proxy bodies', async () => {
+  const leases = [];
+  for (let i = 0; i < 64; i++) {
+    const l = await acquireBodyBudget(BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, 50);
+    l.settle(512);                         // a real daemon call body
+    leases.push(l);
+  }
+  expect(bodyBudgetStats().refused).toBe(0);
+  expect(bodyBudgetStats().inUseBytes).toBe(64 * 512);
+  for (const l of leases) l();
 });

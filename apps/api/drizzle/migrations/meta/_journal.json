@@ -638,6 +638,13 @@
       "when": 1789224051632,
       "tag": "0099_schema_snapshot_resync",
       "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1789467736487,
+      "tag": "0100_juicefs_usage_batch_capability",
+      "breakpoints": true
     }
   ]
 }
