@@ -5098,23 +5098,28 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     inEpisode = ageSec !== null;
   }
 
-  // Viable participants: healthy, heartbeating, uncordoned, in our region, and
-  // actually reporting disk. A cordoned host is excluded from BOTH ends — it must
-  // not receive load (that is what cordon means), and pulling from it is the
-  // drain's job, not this one's.
+  // Viable participants: healthy, heartbeating, in our region, and actually
+  // reporting disk. A cordoned host is excluded from BOTH ends — it must not
+  // receive load (that is what cordon means), and pulling from it is the
+  // drain's job — with ONE exception: a host cordoned for disk_pressure is
+  // exactly the host that needs relieving, and the disk cordon self-heals at
+  // 82%, so it joins as a SOURCE ONLY (never a receiver). Without this the
+  // fullest host fell out of the plan the moment it crossed 90% and only an
+  // operator drain could move its stopped sandboxes (prod node-5, 2026-09-16).
   const rows = await db.execute(sql`
     SELECT h.id, h.public_ip, h.family, h.region,
            COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
-                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
+                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
+           ((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure') AS disk_cordoned
       FROM hosts h
      WHERE h.state = 'ready'
-       AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+       AND ((h.metadata->>'cordoned') IS DISTINCT FROM 'true' OR (h.metadata->>'cordonReason') = 'disk_pressure')
        AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
        AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
        AND ${regionScope(sql`h.region`)}`) as any[];
 
   const plan = planRebalance(
-    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct) })),
+    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct), sourceOnly: !!h.disk_cordoned })),
     { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
