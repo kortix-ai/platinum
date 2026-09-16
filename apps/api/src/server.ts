@@ -3846,7 +3846,9 @@ const server = Bun.serve({
 if (transportFrontEnabled) {
   const innerPort = (server as any).port as number;
   if (!Number.isSafeInteger(innerPort) || innerPort < 1) throw new Error('private Bun listener did not bind a port');
-  transportFront = await startTransportFront({ port, innerPort });
+  const transferDeadlineMs = Number.parseInt(process.env.PT_TRANSPORT_TRANSFER_DEADLINE_MS ?? '120000', 10);
+  if (!Number.isSafeInteger(transferDeadlineMs) || transferDeadlineMs < 1_000) throw new Error('invalid PT_TRANSPORT_TRANSFER_DEADLINE_MS');
+  transportFront = await startTransportFront({ port, innerPort, transferDeadlineMs });
   console.log(`[control-plane] raw transport front ${port} -> 127.0.0.1:${innerPort}`);
 }
 
