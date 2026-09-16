@@ -514,6 +514,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
           descriptorKey:     cur.snapRefsDescriptorKey ?? '',
           descriptorETag:    cur.snapRefsDescriptorEtag ?? '',
           generation:        cur.snapRefsGeneration ?? '',
+          captureToken:      cur.snapCaptureToken ?? '',
         },
       },
     });
@@ -620,7 +621,15 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       // holding the SOURCE host's credential and the target's gateway answers
       // 403 to every storage request. This is the cross-host path those fields
       // exist for.
-      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
+      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+        ...(fastPathOk ? { snapRefs: {
+          rootfsManifestKey: cur.snapRefsRootfsKey, rootfsSizeBytes: cur.snapRefsRootfsSize ?? 0,
+          memManifestKey: cur.snapRefsMemKey, memSizeBytes: cur.snapRefsMemSize ?? 0,
+          sidecarS3Key: cur.snapRefsSidecarKey ?? '', sidecarSizeBytes: cur.snapRefsSidecarSize ?? 0,
+          s3Bucket: cur.snapRefsBucket ?? '', descriptorKey: cur.snapRefsDescriptorKey ?? '',
+          descriptorETag: cur.snapRefsDescriptorEtag ?? '', generation: cur.snapRefsGeneration ?? '',
+          captureToken: cur.snapCaptureToken ?? '',
+        } } : {}) },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {

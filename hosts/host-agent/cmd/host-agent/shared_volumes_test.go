@@ -258,7 +258,7 @@ func TestSharedVolumeRecoveryDrainsLegacyReadWriteAndOnlyReplaysV1GatewayState(t
 	if !strings.Contains(periodic, `meta.Mode != "rw"`) || !strings.Contains(periodic, "drainLegacyReadWriteSharedVolumeLockedForRecovery") {
 		t.Fatal("a deferred legacy RW drain has no periodic retry path")
 	}
-	resume := funcBody(t, srcOf(t, "pause.go"), "func loadAndResume(")
+	resume := funcBody(t, srcOf(t, "pause.go"), "func loadAndResumeLocked(")
 	if !strings.Contains(resume, "lockGuestVolumeMountNamespace(sandboxID)") {
 		t.Fatal("sandbox resume can race a positive CH-absence proof and host-only shared-volume drain")
 	}

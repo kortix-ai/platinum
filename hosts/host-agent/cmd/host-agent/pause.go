@@ -679,7 +679,11 @@ func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte,
 // prefault completion can't be confirmed). Caller must hold the sandbox's
 // snapUploadLock; we return before any S3 upload so the caller's deferred
 // unlock applies.
-func stopDiskOnly(sandboxID string, v *vmEntry, reason string, _ ...string) error {
+func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...string) error {
+	token := ""
+	if len(captureToken) > 0 {
+		token = captureToken[0]
+	}
 	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	// Defensive spec fallback: a vmEntry rebuilt by recovery can carry
@@ -709,6 +713,12 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, _ ...string) erro
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		return err
+	}
+	if err := writeLocalStopCapture(snapDir, token); err != nil {
+		// Disk-only has no remote RAM generation to confuse this with, and the CP
+		// clears any prior refs below. Keep completing the coherent cold-stop
+		// instead of returning with a still-running guest and a replaced snap dir.
+		log.Printf("[host-agent] sandbox %s: disk-only stop capture marker unavailable (continuing safe local stop): %v", sandboxID, err)
 	}
 	stopVMKeepDisk(sandboxID)
 	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
@@ -880,6 +890,14 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	defer func() {
 		if holdsMu {
 			mu.Unlock()
+		}
+	}()
+	lifecycleFence := getSnapStagingLock(sandboxID)
+	lifecycleFence.Lock()
+	holdsLifecycleFence := true
+	defer func() {
+		if holdsLifecycleFence {
+			lifecycleFence.Unlock()
 		}
 	}()
 
@@ -1188,6 +1206,15 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		}
 		return err
 	}
+	if err := persistFullStopCapture(snapDir, token, func() error {
+		// Same rollback as a stop-meta write failure: CH is paused but still owns
+		// the live disk. Resume it before returning so a marker fsync failure can
+		// never strand a paused guest or report a half-completed stop.
+		_, err := chRemote(30*time.Second, "resume")
+		return err
+	}); err != nil {
+		return err
+	}
 
 	// Capture jailDir before stopVMKeepDisk clears the vmEntry — we need it
 	// for the async S3 upload below.
@@ -1242,8 +1269,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	//
 	// Feature-gated. Set PT_STOP_SNAP_S3=0 (or unset and ship no S3 env
 	// at all) to opt out per-host while the feature rolls out.
-	if startSnapUploadInBackground(sandboxID, jailDirSnap, mu, token) {
+	if startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap, mu, lifecycleFence, token) {
 		holdsMu = false // ownership of mu is the upload goroutine's now
+		holdsLifecycleFence = false
 	}
 	return nil
 }
@@ -1258,6 +1286,19 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 // acquired on the caller, released by the worker, refs cleared on every path that
 // publishes nothing.
 func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, captureToken ...string) bool {
+	fence := getSnapStagingLock(sandboxID)
+	fence.Lock()
+	if startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap, mu, fence, captureToken...) {
+		return true
+	}
+	fence.Unlock()
+	return false
+}
+
+// startSnapUploadWithLifecycleFence transfers an already-held lifecycle fence
+// to the staging goroutine. pauseAndSave acquires it after snapUploadLock and
+// before mutating the live snapshot, preserving the upload -> lifecycle order.
+func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence *sync.Mutex, captureToken ...string) bool {
 	token := ""
 	if len(captureToken) > 0 {
 		token = captureToken[0]
@@ -1272,8 +1313,6 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 		// fence exists to prevent, just reached through a scheduling window instead
 		// of through the upload. Acquire on the caller; the worker owns the unlock
 		// (stageSnapUnderFence releases it the moment the clone is on disk).
-		fence := getSnapStagingLock(sandboxID)
-		fence.Lock()
 		go func() {
 			defer mu.Unlock()
 			uploadDir, cleanup, cerr := stageSnapUnderFence(sandboxID, jailDirSnap, fence)
@@ -1330,6 +1369,15 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, 
 				clearStaleSnapRefs(sandboxID, "the upload was partial", token)
 				return
 			}
+			refs.CaptureToken = token
+			lifecycleUnlock := lockSnapLifecycle(sandboxID)
+			incarnation, incarnationErr := readStopSnapMarker(filepath.Join(jailDirSnap, "stop-snap"))
+			if incarnationErr == nil && incarnation.CaptureToken == token {
+				if markerErr := writeStopSnapIncarnation(filepath.Join(jailDirSnap, "stop-snap"), refs); markerErr != nil {
+					log.Printf("[host-agent] sandbox %s: could not persist local snapshot generation marker: %v", sandboxID, markerErr)
+				}
+			}
+			lifecycleUnlock()
 			if perr := postSnapRefs(sandboxID, refs, token); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
 			}
@@ -1620,13 +1668,27 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
 func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+	unlock := lockSnapLifecycle(sandboxID)
+	defer unlock()
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+		return "", fmt.Errorf("recover interrupted stop snapshot restore: %w", err)
+	}
+	return loadAndResumeLocked(sandboxID, egress)
+}
+
+// loadAndResumeLocked requires the sandbox's snapshot lifecycle lock. The
+// sandbox.start handler uses it after checking/fetching the exact immutable
+// generation under the same lock, so cleanup cannot enter between publication
+// and CH readiness.
+func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
 	leaveAdmission, err := juicefsClosureAdmissionBegin()
 	if err != nil {
 		return "", err
 	}
 	defer leaveAdmission()
 	resumeStartedAt := time.Now()
-	// FENCE FIRST, before this function reads or moves anything. A stop that is
+	// The caller owns the fence before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live
 	// stop-snap dir; everything below either rewrites those (config.json), moves
 	// them (the disk-only rename) or hands them to a guest that will. Waiting here
@@ -1635,7 +1697,6 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string
 	// The barrier is the FIRST statement deliberately: a fence with statements
 	// above it is one edit away from being useless, and the next thing added to a
 	// resume is as likely to go at the top as anywhere else.
-	awaitSnapStaging(sandboxID)
 	// Serialize the stopped -> live transition with attachment recovery's guest
 	// namespace fence. A host-only legacy Shared Volume drain may proceed only
 	// after proving this sandbox has no CH; without this lock, a resume could

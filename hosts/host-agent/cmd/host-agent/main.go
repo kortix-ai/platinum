@@ -1070,6 +1070,9 @@ func main() {
 	// agent. Must run BEFORE pollLoop (1.9) — that is what makes a blanket
 	// RemoveAll provably safe, since no upload of ours can be in flight yet.
 	sweepSnapUploadStaging()
+	// A host roll can interrupt the two-path rootfs + stop-snap publication.
+	// Recover or roll it back before command polling can expose a mixed generation.
+	sweepInterruptedSnapshotRestores()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
@@ -2872,6 +2875,8 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "sandbox.delete invalid target identity"
 			break
 		}
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
@@ -3005,7 +3010,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// carries 900s and restore_from_backup falls through to the 1800s default,
 		// both far above the 104s worst measured clone. Adding them would SHORTEN
 		// their deadlines — the trap this file's resize_boot note already describes.
-		awaitSnapStaging(p.SandboxID)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
+		if rerr := recoverSnapshotRestoreTransaction(p.SandboxID, filepath.Join(dataRoot, "vms", p.SandboxID)); rerr != nil {
+			errMsg = fmt.Sprintf("restore: recover interrupted stop snapshot publication: %v", rerr)
+			break
+		}
 		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress, p.SupersededAttachmentIDs)
 		if err != nil {
 			errMsg = err.Error()
@@ -3058,6 +3068,8 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string `json:"sandboxId"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
@@ -3208,6 +3220,8 @@ func handle(ctx context.Context, c hostCommand) {
 			S3Key     string `json:"s3Key,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		// Gate the S3 download + tar extract — the failover unarchive storm vector.
 		acquireHeavyOp()
 		defer releaseHeavyOp()
@@ -3670,7 +3684,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// staging clone is still reading it. Not added to STAGE_FENCED_OPS — this op
 		// falls through to the 1800s default, far above the 104s worst measured
 		// clone, and adding it would SHORTEN that.
-		awaitSnapStaging(p.SandboxID)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
+		if rerr := recoverSnapshotRestoreTransaction(p.SandboxID, filepath.Join(dataRoot, "vms", p.SandboxID)); rerr != nil {
+			errMsg = fmt.Sprintf("restore_from_backup: recover interrupted stop snapshot publication: %v", rerr)
+			break
+		}
 		if s3Client == nil || p.S3Key == "" {
 			errMsg = "restore_from_backup needs PT_S3_* configured AND a backup s3Key on the sandbox"
 			break
@@ -3850,6 +3869,8 @@ func handle(ctx context.Context, c hostCommand) {
 			TargetHost string `json:"targetHost"` // optional: ssh+rsync if non-empty
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
 		var out []byte
 		var err error
@@ -3898,6 +3919,8 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		dir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		// FMEA G3/C4: host_commands are at-least-once. A redelivered delete_dir
 		// must NOT wipe a dir the sandbox round-tripped back to (A→B→A) and
 		// re-materialized. If the rootfs was (re)written AFTER the migration
@@ -3940,7 +3963,7 @@ func handle(ctx context.Context, c hostCommand) {
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		t0 := time.Now()
 		fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		ferr := heavyOp(func() error { return downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs) })
+		ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs)
 		fcancel()
 		if ferr != nil {
 			errMsg = fmt.Sprintf("fetch_snap: %v", ferr)
@@ -4103,22 +4126,24 @@ func handle(ctx context.Context, c hostCommand) {
 		// triggered from /resume instead of /migrate. No-op when the
 		// local files are already present.
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
-		if _, statErr := os.Stat(filepath.Join(jailDir, "stop-snap", "stop-meta.json")); os.IsNotExist(statErr) && p.SnapRefs != nil && (p.SnapRefs.HasMemory() || p.SnapRefs.HasRootfs()) {
-			log.Printf("[host-agent] sandbox %s: local stop-snap missing; fetching from S3 via snap_refs", p.SandboxID)
+		fetchAuthoritative := func() error {
+			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
 			fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
-			ferr := heavyOp(func() error { return downloadVMDirFromS3(fctx, p.SandboxID, jailDir, *p.SnapRefs) })
-			fcancel()
-			if ferr != nil {
-				errMsg = fmt.Sprintf("snap fetch before start: %v", ferr)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-				break
-			}
+			defer fcancel()
+			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
 		}
-		ip, err := loadAndResume(p.SandboxID, p.Egress)
+		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
+			return loadAndResumeLocked(p.SandboxID, p.Egress)
+		})
+		defer startLifecycle.releaseLifecycle()
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if startLifecycle.AlreadyRunning {
+			result = map[string]any{"ok": true, "ip": startLifecycle.IP, "alreadyRunning": true}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": startLifecycle.IP}
 		} else {
+			ip := startLifecycle.IP
 			// A restored guest carries the trust store from the snapshot it was
 			// taken with; re-import so a rotated authority still verifies.
 			syncGuestCA(p.SandboxID)
@@ -4242,8 +4267,13 @@ func handle(ctx context.Context, c hostCommand) {
 		//
 		// Same barrier as loadAndResume: wait for the clone (seconds), never for
 		// the upload (up to 30 minutes).
-		awaitSnapStaging(p.SandboxID)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		if rerr := recoverSnapshotRestoreTransaction(p.SandboxID, jailDir); rerr != nil {
+			errMsg = fmt.Sprintf("resize_boot: recover interrupted stop snapshot publication: %v", rerr)
+			break
+		}
 		overlay := filepath.Join(jailDir, "rootfs.ext4")
 		if _, statErr := os.Stat(overlay); statErr != nil {
 			errMsg = fmt.Sprintf("resize_boot: per-sandbox rootfs %s missing on this host", overlay)
@@ -4350,7 +4380,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (1800 s default for background ops), so cap our context just
 		// under that.
 		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
-		ferr := heavyOpBackground(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
+		ferr := downloadVMDirFromS3Background(wctx, p.SandboxID, jailDir, refs)
 		wcancel()
 		if ferr != nil {
 			errMsg = ferr.Error()

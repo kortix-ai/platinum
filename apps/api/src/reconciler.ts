@@ -9318,7 +9318,7 @@ export async function restoreLostStopSnap(): Promise<void> {
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
            s.region, s.backup_s3_key, s.backup_volume_attachment_manifest,
-           s.last_backup_at, s.backup_interval_min
+           s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -9434,9 +9434,13 @@ export async function restoreLostStopSnap(): Promise<void> {
     recordHostEvent({
       hostId: sched.hostId, sandboxId: sbxId, kind: 'restore_retry', severity: 'warn',
       message: `stop snapshot was lost; restored from a ${Math.floor(ageMs / 60_000)}-min-old backup`,
-      context: { previousHost: row.host_id, backupAgeMin: Math.floor(ageMs / 60_000) },
+      context: {
+        previousHost: row.host_id,
+        backupAgeMin: Math.floor(ageMs / 60_000),
+        failedSnapshotGeneration: row.snap_refs_generation ?? null,
+      },
     });
-    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old)`);
+    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old, failed snapshot generation=${row.snap_refs_generation ?? 'unknown'})`);
   }
 }
 

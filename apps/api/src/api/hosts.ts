@@ -917,6 +917,72 @@ const CompleteBody = z.object({
   }).optional(),
 });
 
+type SnapshotStartRetryRefs = {
+  rootfsManifestKey: string;
+  rootfsSizeBytes: number;
+  memManifestKey: string;
+  memSizeBytes: number;
+  sidecarS3Key: string;
+  sidecarSizeBytes: number;
+  s3Bucket: string;
+  descriptorKey: string;
+  descriptorETag: string;
+  generation: string;
+  captureToken: string;
+};
+
+// Only failures before CH launch are safe to replay automatically. The replay
+// keeps the original command payload, and its transaction below proves that
+// the sandbox row still names this exact immutable stop generation before the
+// command id is rotated. A generic sandbox.start failure remains one-shot.
+function snapshotStartRefs(op: string | undefined, payload: unknown): SnapshotStartRetryRefs | null {
+  if (op !== 'sandbox.start') return null;
+  const refs = (payload as any)?.snapRefs as Partial<SnapshotStartRetryRefs> | undefined;
+  const sandboxID = (payload as any)?.sandboxId;
+  if (!refs || typeof sandboxID !== 'string' || !sandboxID ||
+      typeof refs.generation !== 'string' || !/^\d{10,16}-[0-9a-f]{32}$/.test(refs.generation) ||
+      typeof refs.captureToken !== 'string' || !refs.captureToken || refs.captureToken.length > 80) return null;
+  const prefix = `/vms/${sandboxID}/generations/${refs.generation}/`;
+  for (const key of [refs.rootfsManifestKey, refs.memManifestKey, refs.sidecarS3Key, refs.descriptorKey]) {
+    if (typeof key !== 'string' || !key.includes(prefix)) return null;
+  }
+  if (!refs.descriptorKey!.endsWith('/resume-v2.json') ||
+      typeof refs.s3Bucket !== 'string' || !refs.s3Bucket ||
+      typeof refs.descriptorETag !== 'string' || !refs.descriptorETag) return null;
+  const bounded = (value: unknown, max: number) =>
+    Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= max;
+  if (!bounded(refs.rootfsSizeBytes, 256 * 1024 ** 3) ||
+      !bounded(refs.memSizeBytes, 64 * 1024 ** 3) ||
+      !bounded(refs.sidecarSizeBytes, 16 * 1024 ** 2)) return null;
+  return refs as SnapshotStartRetryRefs;
+}
+
+export function retryableSnapshotStartRefs(
+  op: string | undefined,
+  errorMessage: string | undefined,
+  payload: unknown,
+): SnapshotStartRetryRefs | null {
+  if (!(errorMessage?.startsWith('snap fetch before start:') ||
+        errorMessage?.startsWith('recover interrupted stop snapshot restore:'))) return null;
+  return snapshotStartRefs(op, payload);
+}
+
+function snapshotStartRefsStillCurrent(refs: SnapshotStartRetryRefs, row: any): boolean {
+  return row?.snapCaptureToken === refs.captureToken &&
+    row.snapRefsGeneration === refs.generation &&
+    row.snapRefsRootfsKey === refs.rootfsManifestKey &&
+    row.snapRefsRootfsSize === refs.rootfsSizeBytes &&
+    row.snapRefsMemKey === refs.memManifestKey &&
+    row.snapRefsMemSize === refs.memSizeBytes &&
+    row.snapRefsSidecarKey === refs.sidecarS3Key &&
+    row.snapRefsSidecarSize === refs.sidecarSizeBytes &&
+    row.snapRefsBucket === refs.s3Bucket &&
+    row.snapRefsDescriptorKey === refs.descriptorKey &&
+    row.snapRefsDescriptorEtag === refs.descriptorETag &&
+    row.snapRefsUploadedAt instanceof Date &&
+    (!(row.stoppedAt instanceof Date) || row.snapRefsUploadedAt.getTime() >= row.stoppedAt.getTime());
+}
+
 // The absence protocol has a stricter envelope ceiling than generic host
 // completions.  An over-limit envelope still has a trustworthy command binding
 // (the global reader parsed it), so the collector records a bounded hash-only
@@ -3321,7 +3387,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const isBuild = isBuildOp(origCmd?.op);
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
-    const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS : (origCmd?.maxAttempts ?? 1);
+    const snapshotStartRetryRefs = body.status === 'failed'
+      ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload)
+      : null;
+    const snapshotStartCompletionRefs = snapshotStartRefs(origCmd?.op, origCmd?.payload);
+    const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
+      : snapshotStartRetryRefs ? 2
+      : (origCmd?.maxAttempts ?? 1);
     const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
     // A benign failure means the command's subject is already gone (box
     // stopped/deleted between enqueue and execution) — there is nothing a
@@ -3333,6 +3405,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && isBenignCommandFailure(origCmd?.op, body.errorMessage);
     const willRetry = body.status === 'failed' && !!origCmd
       && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure;
+    let staleSnapshotStartCompletion = false;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and
@@ -3345,6 +3418,50 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // complete for the old id then matches nothing, which is the safe no-op.
       const retryId = `cmd_${ulid()}`;
       const rotated = await db.transaction(async (tx) => {
+        // Match terminal completion's command -> sandbox lock order. Two
+        // contradictory completion posts can race, but neither can deadlock
+        // while each holds one of these rows and waits for the other.
+        const [liveCommand] = await tx.select({ id: hostCommands.id }).from(hostCommands)
+          .where(and(
+            eq(hostCommands.id, body.commandId),
+            eq(hostCommands.hostId, hostId),
+            sql`${hostCommands.finishedAt} IS NULL`,
+          )).limit(1).for('update');
+        if (!liveCommand) return false;
+        if (snapshotStartRetryRefs && origCmd?.sandboxId) {
+          // The command row stays locked through this lifecycle-owner check and
+          // id rotation. restoreLostStopSnap requires failed-start, so it cannot
+          // observe a backup-eligible state between the retry decision and the
+          // exact command rotation. A delete, newer stop/start, placement
+          // change or refs update makes this completion stale.
+          const [owner] = await tx.select({
+            id: sandboxes.id, hostId: sandboxes.hostId, state: sandboxes.state,
+            deletedAt: sandboxes.deletedAt, stoppedAt: sandboxes.stoppedAt,
+            snapCaptureToken: sandboxes.snapCaptureToken,
+            snapRefsGeneration: sandboxes.snapRefsGeneration,
+            snapRefsRootfsKey: sandboxes.snapRefsRootfsKey,
+            snapRefsRootfsSize: sandboxes.snapRefsRootfsSize,
+            snapRefsMemKey: sandboxes.snapRefsMemKey,
+            snapRefsMemSize: sandboxes.snapRefsMemSize,
+            snapRefsSidecarKey: sandboxes.snapRefsSidecarKey,
+            snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
+            snapRefsBucket: sandboxes.snapRefsBucket,
+            snapRefsDescriptorKey: sandboxes.snapRefsDescriptorKey,
+            snapRefsDescriptorEtag: sandboxes.snapRefsDescriptorEtag,
+            snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
+          }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1).for('update');
+          const [latestStart] = await tx.select({ id: hostCommands.id }).from(hostCommands)
+            .where(and(
+              eq(hostCommands.sandboxId, origCmd.sandboxId),
+              eq(hostCommands.op, 'sandbox.start'),
+            )).orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
+          if (!owner || owner.deletedAt || owner.hostId !== hostId || owner.state !== 'starting' ||
+              latestStart?.id !== body.commandId ||
+              !snapshotStartRefsStillCurrent(snapshotStartRetryRefs, owner)) {
+            staleSnapshotStartCompletion = true;
+            return false;
+          }
+        }
         const command = await tx.update(hostCommands).set({
           id: retryId,
           status: 'pending',
@@ -3376,9 +3493,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A concurrent completion may have finalized or already rotated the old
       // id after our initial read. Acknowledge that stale report without waking
       // the host or moving an owner fence a second time.
-      if (!rotated) return c.json({ ok: true, duplicate: true });
-      wakeHost(hostId);
-      console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+      if (!rotated && !staleSnapshotStartCompletion) return c.json({ ok: true, duplicate: true });
+      if (!rotated) {
+        console.warn(`[hosts] declined stale snapshot-start retry ${body.commandId}: sandbox lifecycle or immutable refs changed`);
+      } else {
+        wakeHost(hostId);
+        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
       // EVERY retried op leaves a row, not just builds.
       //
       // A retry that later succeeds used to be invisible to anything but the
@@ -3404,18 +3524,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Builds keep kind 'build_retry' — saved queries, alert history and the
       // buildRetry runbook are all keyed on it, and quietly renaming it would
       // break them for a cosmetic gain.
-      {
-        const { recordHostEvent } = await import('../hostEvents');
-        recordHostEvent({
-          hostId, sandboxId: origCmd!.sandboxId,
-          kind: isBuild ? 'build_retry' : 'cmd_retry', severity: 'warn',
-          message: isBuild
-            ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`
-            : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
-          context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300) },
-        });
+        {
+          const { recordHostEvent } = await import('../hostEvents');
+          recordHostEvent({
+            hostId, sandboxId: origCmd!.sandboxId,
+            kind: isBuild ? 'build_retry' : 'cmd_retry', severity: 'warn',
+            message: isBuild
+              ? `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`
+              : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
+            context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300) },
+          });
+        }
+        return c.json({ ok: true, retry: true, attempts: attemptsAfter });
       }
-      return c.json({ ok: true, retry: true, attempts: attemptsAfter });
     }
 
     // Single tx: cmd finalize + sandbox state update. Without this, the
@@ -3540,7 +3661,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // create-time Local attachments first and then the sandbox, which could
       // deadlock against restore/clone admission (sandbox -> attachments).
       if (body.sandboxStateUpdate?.sandboxId) {
-        const [lockedSandbox] = await tx.select({ hostId: sandboxes.hostId, state: sandboxes.state })
+        const [lockedSandbox] = await tx.select({
+          hostId: sandboxes.hostId, state: sandboxes.state,
+          deletedAt: sandboxes.deletedAt, stoppedAt: sandboxes.stoppedAt,
+          snapCaptureToken: sandboxes.snapCaptureToken,
+          snapRefsGeneration: sandboxes.snapRefsGeneration,
+          snapRefsRootfsKey: sandboxes.snapRefsRootfsKey,
+          snapRefsRootfsSize: sandboxes.snapRefsRootfsSize,
+          snapRefsMemKey: sandboxes.snapRefsMemKey,
+          snapRefsMemSize: sandboxes.snapRefsMemSize,
+          snapRefsSidecarKey: sandboxes.snapRefsSidecarKey,
+          snapRefsSidecarSize: sandboxes.snapRefsSidecarSize,
+          snapRefsBucket: sandboxes.snapRefsBucket,
+          snapRefsDescriptorKey: sandboxes.snapRefsDescriptorKey,
+          snapRefsDescriptorEtag: sandboxes.snapRefsDescriptorEtag,
+          snapRefsUploadedAt: sandboxes.snapRefsUploadedAt,
+        })
           .from(sandboxes)
           .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
           .limit(1)
@@ -3548,8 +3684,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Finalize the old command, but never let its state payload cross a
         // placement generation. A late completion from source host A must not
         // mutate a sandbox now on B, release B's capacity, or alter B's mounts.
+        if (snapshotStartCompletionRefs && origCmd?.sandboxId) {
+          const [latestStart] = await tx.select({ id: hostCommands.id }).from(hostCommands)
+            .where(and(
+              eq(hostCommands.sandboxId, origCmd.sandboxId),
+              eq(hostCommands.op, 'sandbox.start'),
+            )).orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
+          staleSnapshotStartCompletion = !lockedSandbox || !!lockedSandbox.deletedAt || lockedSandbox.state !== 'starting' ||
+            latestStart?.id !== body.commandId ||
+            !snapshotStartRefsStillCurrent(snapshotStartCompletionRefs, lockedSandbox);
+        }
         sandboxStateUpdatePlacementOwned = lockedSandbox?.hostId === hostId;
         sandboxStateUpdateCausallyOwned = sandboxStateUpdatePlacementOwned
+          && !staleSnapshotStartCompletion
           && (origCmd?.op !== 'sandbox.stop'
             || lockedSandbox?.state === 'stopping'
             || lockedSandbox?.state === 'migrating');

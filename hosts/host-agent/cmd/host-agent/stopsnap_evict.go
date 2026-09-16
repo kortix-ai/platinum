@@ -126,6 +126,18 @@ func evictPushedStopSnaps(olderThan time.Duration, reason string) (int, int64) {
 		}
 		func() {
 			defer mu.Unlock()
+			lifecycle := getSnapStagingLock(id)
+			if !lifecycle.TryLock() {
+				skipped++ // a restore/start/publication owns the snapshot right now
+				return
+			}
+			defer lifecycle.Unlock()
+			jailDir := filepath.Join(dataRoot, "vms", id)
+			if err := recoverSnapshotRestoreTransaction(id, jailDir); err != nil {
+				log.Printf("[stopsnap-evict] %s: restore transaction recovery failed; evicting nothing: %v", id, err)
+				skipped++
+				return
+			}
 			snapDir, size, ok := stopSnapEvictable(id)
 			if !ok {
 				skipped++

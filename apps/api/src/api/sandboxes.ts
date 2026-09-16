@@ -5729,6 +5729,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 descriptorKey:     sbx.snapRefsDescriptorKey ?? '',
                 descriptorETag:    sbx.snapRefsDescriptorEtag ?? '',
                 generation:        sbx.snapRefsGeneration ?? '',
+                captureToken:      sbx.snapCaptureToken ?? '',
               },
             },
           });
@@ -5891,6 +5892,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
       descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
       generation:        fresh!.snapRefsGeneration ?? '',
+      captureToken:      fresh!.snapCaptureToken ?? '',
     } : null;
     // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
@@ -7204,7 +7206,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // Same fields as the in-place start above — this is the
               // CROSS-HOST arm, which is precisely where they matter.
               await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
-                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
+                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                  snapRefs: {
+                    rootfsManifestKey: sbx.snapRefsRootfsKey, rootfsSizeBytes: sbx.snapRefsRootfsSize ?? 0,
+                    memManifestKey: sbx.snapRefsMemKey, memSizeBytes: sbx.snapRefsMemSize ?? 0,
+                    sidecarS3Key: sbx.snapRefsSidecarKey ?? '', sidecarSizeBytes: sbx.snapRefsSidecarSize ?? 0,
+                    s3Bucket: sbx.snapRefsBucket ?? '', descriptorKey: sbx.snapRefsDescriptorKey ?? '',
+                    descriptorETag: sbx.snapRefsDescriptorEtag ?? '', generation: sbx.snapRefsGeneration ?? '',
+                    captureToken: sbx.snapCaptureToken ?? '',
+                  } } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
@@ -7306,6 +7316,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
       descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
       generation:        fresh!.snapRefsGeneration ?? '',
+      captureToken:      fresh!.snapCaptureToken ?? '',
     } : null;
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
