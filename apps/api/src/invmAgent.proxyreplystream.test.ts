@@ -1,9 +1,10 @@
 // The streamed proxy reply: ack first, then the payload piped on demand. The
-// budget admits a WINDOW, not the file, and is released when the stream ends,
+// budget admits the FULL size (Bun's fetch buffers the response natively, so
+// the bytes are in memory either way) and is released when the stream ends,
 // errors or is cancelled — the property the buffered path lacked (prod
 // 2026-09-16: released on Response construction, held until the client finished).
 import { test, expect } from 'bun:test';
-import { openProxyReplyStream, STREAM_WINDOW_BYTES } from './invmAgent';
+import { openProxyReplyStream } from './invmAgent';
 
 function reply(ack: object, body: Uint8Array, chunk: number, opts: { truncateAt?: number } = {}): Response {
   const a = new TextEncoder().encode(JSON.stringify(ack));
@@ -40,7 +41,7 @@ test('the payload streams byte-exact across odd chunk boundaries; the budget hol
       reply({ ok: true, size: body.length, mode: 420 }, body, chunk), (a) => a.size, admit);
     expect(ack.mode).toBe(420);
     expect(size).toBe(body.length);
-    expect(admitted).toEqual([Math.min(body.length, STREAM_WINDOW_BYTES)]);
+    expect(admitted).toEqual([body.length]);
     // Held while the payload is still on the wire. When the whole body arrived
     // inside the ack's chunk the runtime's eager first pull may already have
     // enqueued and closed it — nothing left to hold — so only assert for bodies
@@ -54,13 +55,13 @@ test('the payload streams byte-exact across odd chunk boundaries; the budget hol
   }
 });
 
-test('a file larger than the window admits only the window', async () => {
-  const body = new Uint8Array(STREAM_WINDOW_BYTES + 5);
+test('a large file admits its whole size — the budget, not a window, bounds in-flight bytes', async () => {
+  const body = new Uint8Array(20 * 1024 * 1024);
   const admitted: number[] = [];
   const { stream } = await openProxyReplyStream<Ack>(
     reply({ ok: true, size: body.length, mode: 420 }, body, 65_536), (a) => a.size,
     async (n) => { admitted.push(n); return () => {}; });
-  expect(admitted).toEqual([STREAM_WINDOW_BYTES]);
+  expect(admitted).toEqual([body.length]);
   expect((await drain(stream)).length).toBe(body.length);
 });
 

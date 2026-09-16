@@ -729,14 +729,20 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
 // three OOM kills before the self-heal swaps caught up, and a budget that
 // reported 0.2 GB in use while holding none of it.
 //
-// A streamed read holds at most a few network chunks per request. The ack is
-// parsed exactly as before (size, mode); the payload is then pulled from the
-// proxy response on demand as the client consumes it. The budget admits a fixed
-// window (not the file size) and is released when the stream closes, errors or
-// is cancelled — so it now bounds what is actually in memory. An idle timer
-// replaces the whole-operation deadline: a slow client is fine, a stalled one
-// is aborted.
-export const STREAM_WINDOW_BYTES = 8 * 1024 * 1024;
+// A streamed read parses the ack exactly as before (size, mode) and then pulls
+// the payload from the proxy response on demand as the client consumes it, so
+// no JS copy of the file exists. The budget admits the FULL size and holds it
+// until the stream closes, errors or is cancelled. Not a window: Bun's fetch
+// (1.3.9, measured 2026-09-16) buffers a response body natively without
+// backpressure — a client that read one 1 MiB chunk of a 300 MB response and
+// stalled cost the process 305 MB of rss — so the bytes of every in-flight read
+// are in memory whether or not JS has pulled them. An 8 MiB window let 8-11
+// in-flight reads carry the CP from 1.9 to 3.75 GB in 90 s at 17:34Z with the
+// budget reporting 0.07 GB; admitting the size makes the budget the bound
+// again (BODY_BUDGET_BYTES of file bytes in flight, 15 s wait, then 503) and,
+// unlike the buffered path, the lease is now released when the client is
+// DONE, not when the Response was constructed. An idle timer replaces the
+// whole-operation deadline: a slow client is fine, a stalled one is aborted.
 export const STREAM_IDLE_MS = 60_000;
 
 export type ProxyReplyStream<A> = { ack: A; size: number; stream: ReadableStream<Uint8Array>; release?: () => void };
@@ -751,10 +757,9 @@ export async function openProxyReplyStream<A extends { ok: boolean; error?: stri
   r: Response,
   bodyBytesOf: (ack: A) => number,
   admit?: AdmitBytes,
-  opts: { maxBytes?: number; windowBytes?: number; idleMs?: number; onAbort?: () => void } = {},
+  opts: { maxBytes?: number; idleMs?: number; onAbort?: () => void } = {},
 ): Promise<ProxyReplyStream<A>> {
   const maxBytes = opts.maxBytes ?? MAX_BUFFERED_FILE_BYTES;
-  const windowBytes = opts.windowBytes ?? STREAM_WINDOW_BYTES;
   const idleMs = opts.idleMs ?? STREAM_IDLE_MS;
   if (!r.body) throw new Error('vsock rpc proxy: no response body');
   const reader = r.body.getReader();
@@ -785,7 +790,7 @@ export async function openProxyReplyStream<A extends { ok: boolean; error?: stri
   if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
   let release: (() => void) | undefined;
   if (admit) {
-    try { release = await admit(Math.min(size, windowBytes)); } catch (e) { reader.cancel().catch(() => {}); throw e; }
+    try { release = await admit(size); } catch (e) { reader.cancel().catch(() => {}); throw e; }
   }
   let leftover: Uint8Array | null = buf.subarray(4 + n, 4 + n + Math.min(size, buf.length - 4 - n));
   buf = new Uint8Array(0);
