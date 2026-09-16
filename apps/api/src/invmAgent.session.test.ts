@@ -31,7 +31,12 @@ async function listen(sandboxId: string, handler: (socket: Socket) => void) {
 test('a stalled CONNECT handshake times out and destroys the Unix socket', async () => {
   let markClosed!: () => void;
   const closed = new Promise<void>((resolve) => { markClosed = resolve; });
-  await listen('sbx_stalled_connect', (socket) => { socket.once('close', markClosed); });
+  await listen('sbx_stalled_connect', (socket) => {
+    socket.once('close', markClosed);
+    // Bun on Linux does not dispatch a paused Unix socket's peer FIN until its
+    // readable side is consumed. The real bridge always reads CONNECT bytes.
+    socket.resume();
+  });
   await expect(_openSessionForTests('sbx_stalled_connect', 30)).rejects.toThrow('vsock CONNECT timeout');
   await Promise.race([closed, Bun.sleep(1_000).then(() => { throw new Error('timed-out CONNECT socket remained open'); })]);
 });
@@ -42,6 +47,7 @@ test('an oversized CONNECT line is rejected without retaining unbounded bytes', 
   await listen('sbx_long_connect', (socket) => {
     socket.write(Buffer.alloc(4_097, 0x61));
     socket.once('close', markClosed);
+    socket.resume();
   });
   await expect(_openSessionForTests('sbx_long_connect', 100)).rejects.toThrow('CONNECT reply exceeds');
   await Promise.race([closed, Bun.sleep(1_000).then(() => { throw new Error('rejected CONNECT socket remained open'); })]);
