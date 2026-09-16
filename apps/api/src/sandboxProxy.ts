@@ -392,6 +392,12 @@ function notFound(reason: string, status = 404): Response {
   });
 }
 
+function bodyBudgetRefused(e: BodyBudgetExhausted): Response {
+  const r = notFound('body-budget-exhausted', 503);
+  r.headers.set('retry-after', String(e.retryAfterS));
+  return r;
+}
+
 // Headers we strip before forwarding to the sandbox host's edge-proxy.
 // `host` we set explicitly (preserving the original so the edge-proxy can
 // parse `<port>-<shortid>.*`); `content-length` is recomputed by Bun's
@@ -764,11 +770,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
       );
     }
     catch (e) {
-      if (e instanceof BodyBudgetExhausted) {
-        const r = notFound('body-budget-exhausted', 503);
-        r.headers.set('retry-after', String(e.retryAfterS));
-        return r;
-      }
+      if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(e);
       throw e;
     }
     try { reqBodyBytes = new Uint8Array(await req.arrayBuffer()); }
@@ -776,7 +778,16 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
     // The guess is now a fact. Anything over-reserved goes back to the budget
     // immediately rather than at the end of the upstream round trip — which for
     // /session/:id/message is a whole agent turn, i.e. minutes.
-    releaseBodyBudget.settle(reqBodyBytes.length);
+    // A body that turned out bigger than its pre-charge can overflow the shared
+    // ceiling here. settle() has already ended the lease when it throws; it must
+    // still come back as the same 503 an admission refusal gets, not escape as
+    // a bare 500 (Bun.serve runs without an `error:` handler).
+    try { releaseBodyBudget.settle(reqBodyBytes.length); }
+    catch (e) {
+      releaseBodyBudget();
+      if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(e);
+      throw e;
+    }
   }
   if (reqBodyBytes) fwdHeaders.set('content-length', String(reqBodyBytes.length));
 

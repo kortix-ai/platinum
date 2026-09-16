@@ -1,6 +1,9 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { capabilityLost } from './capabilityLoss';
+import { assertSupportedBunRuntime } from './bunRuntime';
+import { bodyBudgetStats } from './bodyBudget';
+import { bindServerRequest, responseStreamDiagnostics } from './responseStream';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -68,7 +71,7 @@ import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
-import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
@@ -77,7 +80,7 @@ import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 // startCellPairingWatch is not imported: it watches for cells with no peer,
 // and this release ships no cell runtime to be unpaired.
@@ -101,6 +104,9 @@ import { tlsAsk } from './tlsAsk';
 
 type Variables = { auth: AuthCtx };
 
+// Streamed file responses are only bounded on Bun >= 1.4.2 (bunRuntime.ts).
+// Refuse to serve below the floor rather than stream unbounded.
+assertSupportedBunRuntime();
 const app = new Hono<{ Variables: Variables }>();
 // Request log — one structured line per NON-CHATTY request.
 //
@@ -2166,6 +2172,9 @@ app.get('/metrics', async (c) => {
   // rate; see that module for what it no longer computes and why.
   const meter = requestMeterDiagnostics();
   const proxyMeter = sandboxProxyMeteringDiagnostics();
+  const runtimeMemory = readHeap();
+  const responseStreams = responseStreamDiagnostics();
+  const bodyTransfers = bodyBudgetStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2637,6 +2646,26 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_ratelimit_denied_total counter`,
     ...Object.entries(rateLimitCounters()).map(([reason, n]) => `platinum_ratelimit_denied_total{reason="${reason}"} ${n}`),
     ...Object.entries(authSemaphoreCounters()).map(([lane, n]) => `platinum_ratelimit_denied_total{reason="authsem_${lane}"} ${n}`),
+    `# HELP platinum_cp_process_rss_bytes Resident set reported by process.memoryUsage, distinct from cgroup memory.current.`,
+    `# TYPE platinum_cp_process_rss_bytes gauge`,
+    `platinum_cp_process_rss_bytes ${runtimeMemory.rss}`,
+    `# HELP platinum_cp_process_external_bytes Native memory attached to JavaScript objects.`,
+    `# TYPE platinum_cp_process_external_bytes gauge`,
+    `platinum_cp_process_external_bytes ${runtimeMemory.external}`,
+    `# HELP platinum_cp_response_transports Streamed response bodies that have not yet closed, errored or been cancelled.`,
+    `# TYPE platinum_cp_response_transports gauge`,
+    `platinum_cp_response_transports{state="active"} ${responseStreams.active}`,
+    `# HELP platinum_cp_body_transfers Streamed file transfer slots: active and waiting now, refused since boot.`,
+    `# TYPE platinum_cp_body_transfers gauge`,
+    `platinum_cp_body_transfers{state="active"} ${bodyTransfers.activeTransfers}`,
+    `platinum_cp_body_transfers{state="waiting"} ${bodyTransfers.transferWaiters}`,
+    `platinum_cp_body_transfers{state="refused"} ${bodyTransfers.transfersRefused}`,
+    `# HELP platinum_cp_body_transfers_refused_org_cap_total Transfers refused because their organization was at its per-org cap.`,
+    `# TYPE platinum_cp_body_transfers_refused_org_cap_total counter`,
+    `platinum_cp_body_transfers_refused_org_cap_total ${bodyTransfers.transfersRefusedOrgCap}`,
+    `# HELP platinum_cp_body_transfers_busiest_org Active plus waiting transfers of the busiest organization (no org label, by design).`,
+    `# TYPE platinum_cp_body_transfers_busiest_org gauge`,
+    `platinum_cp_body_transfers_busiest_org ${bodyTransfers.perOrg[0] ? bodyTransfers.perOrg[0].active + bodyTransfers.perOrg[0].waiting : 0}`,
     ...hostLines,
     ...memLines,
     ...allocLines,
@@ -2985,7 +3014,10 @@ const server = Bun.serve({
   // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
   // that abort instead of running its own timer. Retuning this number for API
   // reasons moves that bound too.
-  idleTimeout: 60,
+  // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
+  // stalled upload gets its 408 before Bun closes the socket, and file
+  // downloads suspend it per request (responseStream.ts).
+  idleTimeout: SERVER_IDLE_TIMEOUT_S,
   // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
   // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
   // is the transport backstop — streamed routes reject oversize earlier on the
@@ -3011,6 +3043,8 @@ const server = Bun.serve({
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+    // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
+    bindServerRequest(reqWithPeer, req);
 
     // Admission control. This is the ONLY choke point that also covers the
     // pre-Hono short-circuits below (e2b hosts, sandbox preview, terminal
