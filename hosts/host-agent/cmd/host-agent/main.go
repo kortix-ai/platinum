@@ -2070,6 +2070,12 @@ func heartbeatOnce(tick int) {
 		}
 	}
 	buildMs := time.Since(buildStart).Milliseconds()
+	// A beat that took this long to build is the shape that used to report
+	// VMs launched mid-build as phantoms. Say so, so a stalled probe is
+	// visible in the journal rather than only as reaped sandboxes.
+	if buildMs > 10_000 {
+		log.Printf("[host-agent] heartbeat: slow beat build=%dms (owned re-snapshotted at send)", buildMs)
+	}
 	// How old the owned list is when it leaves, and how long the whole beat
 	// took to build, so the control plane can judge the list against when it
 	// was captured instead of when it arrived.
