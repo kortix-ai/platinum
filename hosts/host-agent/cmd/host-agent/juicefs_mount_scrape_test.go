@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -155,5 +156,50 @@ func TestTheScrapeCountsTenantOpsAcrossEveryLabelSet(t *testing.T) {
 	}
 	if objectRequests != 7 {
 		t.Fatalf("object requests wrong: got %d want 7", objectRequests)
+	}
+}
+
+// THE BOUNDARY THE OTHER BATCH TESTS CANNOT SEE.
+//
+// Every other test of this feature simulates the host's RESPONSE. None of them
+// decode the host's REQUEST, so a payload the control plane really sends but
+// the host cannot parse looked green from both sides: the control plane
+// dispatched happily and the tests asserted on results the host would never
+// have produced, because the batch failed before a single volume was measured.
+//
+// `volumes.generation` is an integer column, so the control plane serialises
+// `1`, not `"1"`. juicefsVolumeRequest has accepted both spellings through
+// juicefsCanonicalDecimal since it was written; the batch entry had to as well.
+func TestTheBatchDecodesTheGenerationTheControlPlaneActuallySends(t *testing.T) {
+	const asNumber = `{"batchId":"jfub_1","version":1,"organizationId":"org_1","namespaceFingerprint":"f",
+		"entries":[{"operationId":"jfop_1","volumeId":"vol_1","quotaBytes":1073741824,"inodeQuota":10000,"volumeGeneration":1}]}`
+	var batch juicefsUsageBatchRequest
+	if err := json.Unmarshal([]byte(asNumber), &batch); err != nil {
+		t.Fatalf("the payload the control plane sends does not decode: %v", err)
+	}
+	if got := batch.Entries[0].VolumeGeneration; got != "1" {
+		t.Fatalf("generation decoded as %q, want \"1\"", got)
+	}
+
+	// And the string spelling stays accepted, so a mixed fleet cannot be broken
+	// by whichever shape a given control plane happens to emit.
+	const asString = `{"batchId":"jfub_1","version":1,"organizationId":"org_1","namespaceFingerprint":"f",
+		"entries":[{"operationId":"jfop_1","volumeId":"vol_1","quotaBytes":1,"inodeQuota":1,"volumeGeneration":"7"}]}`
+	var stringly juicefsUsageBatchRequest
+	if err := json.Unmarshal([]byte(asString), &stringly); err != nil {
+		t.Fatalf("the string spelling stopped decoding: %v", err)
+	}
+	if got := stringly.Entries[0].VolumeGeneration; got != "7" {
+		t.Fatalf("generation decoded as %q, want \"7\"", got)
+	}
+
+	// Garbage is still refused rather than silently becoming a generation.
+	for _, bad := range []string{`"1.5"`, `"abc"`, `{"a":1}`, `[1]`} {
+		payload := `{"batchId":"b","version":1,"organizationId":"o","namespaceFingerprint":"f",
+			"entries":[{"operationId":"op","volumeId":"v","quotaBytes":1,"inodeQuota":1,"volumeGeneration":` + bad + `}]}`
+		var refused juicefsUsageBatchRequest
+		if err := json.Unmarshal([]byte(payload), &refused); err == nil {
+			t.Fatalf("generation %s was accepted", bad)
+		}
 	}
 }

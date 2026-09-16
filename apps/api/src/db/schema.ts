@@ -360,6 +360,10 @@ export const hosts = pgTable('hosts', {
   juicefsSnapshotV: integer('juicefs_snapshot_v').notNull().default(0),
   // Replaced on every heartbeat: an old agent must not retain closure eligibility.
   juicefsTransportClosureV: integer('juicefs_transport_closure_v').notNull().default(0),
+  // Can this agent sample many volumes in ONE command? Replaced on every beat,
+  // like the capabilities above, so a rollback back to an older agent stops the
+  // control plane batching to it on the next heartbeat rather than on a deploy.
+  juicefsUsageBatchV: integer('juicefs_usage_batch_v').notNull().default(0),
   // Fresh host-owned identity for supplementary closure receipts. These are
   // opaque IDs only and are replaced on every beat so boot/agent/root drift
   // cannot be accepted from an old command result.
