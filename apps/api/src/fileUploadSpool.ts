@@ -2,7 +2,7 @@ import { mkdir, open, readdir, rm, stat, type FileHandle } from 'node:fs/promise
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
-import { acquireBodyBudget } from './bodyBudget';
+import { acquireBodyTransfer } from './bodyBudget';
 
 const intEnv = (name: string, fallback: number) => {
   const value = Number(process.env[name]);
@@ -24,9 +24,8 @@ export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 64 * 1024;
 // store in the control-plane heap.
 export const FILE_UPLOAD_SPOOL_MAX_INPUT_CHUNK_BYTES = 1024 * 1024;
 // Before Bun hands a request body to this spool it can retain bytes in its
-// HTTP/socket queues. Hold this conservative shared-budget envelope from
-// admission through EOF/cancel, including while the disk-slot queue waits.
-export const FILE_UPLOAD_SPOOL_NATIVE_ENVELOPE_BYTES = intEnv('PT_FILE_UPLOAD_SPOOL_NATIVE_ENVELOPE_BYTES', 8 * 1024 * 1024);
+// HTTP/socket queues. The transfer lease below covers that native retention
+// from admission through cleanup, including while the disk-slot queue waits.
 
 export class FileUploadSpoolExhausted extends Error {
   readonly code = 'overloaded';
@@ -45,6 +44,7 @@ let usedBytes = 0;
 let externalBytes = 0;
 let active = 0;
 let accounting: Promise<void> | undefined;
+let receiveTimeoutMs = FILE_UPLOAD_SPOOL_RECEIVE_MS;
 const spoolOwner = `${process.pid}-${randomUUID()}`;
 const ownerPrefix = '.owner-';
 const waiters: Waiter[] = [];
@@ -172,10 +172,11 @@ export async function spoolFileUpload(
   if (declared !== null && declared > MAX_REQUEST_BODY_BYTES) throw new FileUploadTooLarge();
   let releaseNativeEnvelope: () => void;
   try {
-    // Do not park a live HTTP body behind a memory waiter: Bun can prebuffer it
-    // before this route reads. The front may therefore return a best-effort 503
-    // immediately, but every accepted sender has an explicit 8 MiB envelope.
-    releaseNativeEnvelope = await acquireBodyBudget(FILE_UPLOAD_SPOOL_NATIVE_ENVELOPE_BYTES, 0, signal);
+    // Do not park a live HTTP body behind an application-memory waiter: Bun can
+    // prebuffer it before this route reads. A transfer lease is admitted without
+    // waiting and, under the raw front, remains owned through both socket legs
+    // until their kernel queues have drained or the front resets them.
+    releaseNativeEnvelope = await acquireBodyTransfer(0, signal);
   } catch (error: any) {
     if (error?.name === 'AbortError') throw error;
     throw new FileUploadSpoolExhausted();
@@ -209,13 +210,23 @@ export async function spoolFileUpload(
     file = await open(path, 'wx', 0o600);
     const reader = body?.getReader();
     let size = 0;
-    const onAbort = () => { reader?.cancel(abortError()).catch(() => {}); };
+    // `reader.cancel()` commonly resolves a pending read as `{ done: true }`.
+    // Keep the cancellation cause separately so that a truncated unknown-length
+    // request can never be mistaken for a successfully completed upload.
+    let receiveFailure: Error | undefined;
+    const cancelReader = (error: Error) => {
+      receiveFailure ??= error;
+      reader?.cancel(receiveFailure).catch(() => {});
+    };
+    const onAbort = () => cancelReader(abortError());
+    const onTimeout = () => cancelReader(new Error('file upload receive timed out'));
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timeout = setTimeout(onAbort, FILE_UPLOAD_SPOOL_RECEIVE_MS);
+    const timeout = setTimeout(onTimeout, receiveTimeoutMs);
     try {
       while (reader) {
         if (signal?.aborted) throw abortError();
         const next = await reader.read();
+        if (receiveFailure) throw receiveFailure;
         if (next.done) break;
         const value = next.value;
         if (!value?.byteLength) continue;
@@ -279,3 +290,4 @@ export function _resetFileUploadSpoolForTests() {
   usedBytes = 0; externalBytes = 0; active = 0; accounting = undefined;
 }
 export function _setFileUploadSpoolDirForTests(path: string) { fileUploadSpoolDir = path; externalBytes = 0; accounting = undefined; }
+export function _setFileUploadSpoolReceiveTimeoutForTests(ms: number) { receiveTimeoutMs = ms; }

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, wri
 import { join } from 'node:path';
 import {
   _resetFileUploadSpoolForTests, _setFileUploadSpoolDirForTests,
+  _setFileUploadSpoolReceiveTimeoutForTests,
   acquireFileUploadSpool, fileUploadSpoolStats, FILE_UPLOAD_SPOOL_BYTES, FILE_UPLOAD_SPOOL_CHUNK_BYTES,
   FileUploadLengthMismatch, FileUploadTooLarge, spoolFileUpload,
 } from './fileUploadSpool';
@@ -11,6 +12,7 @@ let root = '';
 beforeEach(() => {
   root = mkdtempSync('/tmp/pt-file-upload-spool-');
   _setFileUploadSpoolDirForTests(root);
+  _setFileUploadSpoolReceiveTimeoutForTests(120_000);
   _resetFileUploadSpoolForTests();
 });
 afterEach(() => { _resetFileUploadSpoolForTests(); rmSync(root, { recursive: true, force: true }); });
@@ -49,6 +51,25 @@ test('a truncated client body is removed before any guest write can begin', asyn
 test('unknown-length chunked uploads are accepted and given their actual replay size', async () => {
   const spool = await spoolFileUpload(streamOf(new Uint8Array([1]), new Uint8Array([2, 3])), null);
   try { expect(spool.size).toBe(3); } finally { await spool.dispose(); }
+});
+
+const stalledStream = () => new ReadableStream<Uint8Array>({
+  pull() { return new Promise<void>(() => {}); },
+});
+
+test('an abort while an unknown-length body read is pending cannot become a successful partial spool', async () => {
+  const abort = new AbortController();
+  const upload = spoolFileUpload(stalledStream(), null, abort.signal);
+  await Bun.sleep(5);
+  abort.abort();
+  await expect(upload).rejects.toMatchObject({ name: 'AbortError' });
+  expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
+});
+
+test('an unknown-length receive timeout rejects rather than treating cancellation as EOF', async () => {
+  _setFileUploadSpoolReceiveTimeoutForTests(5);
+  await expect(spoolFileUpload(stalledStream(), null)).rejects.toThrow('file upload receive timed out');
+  expect(fileUploadSpoolStats()).toMatchObject({ active: 0, usedBytes: 0 });
 });
 
 test('a queued disconnected upload is removed immediately', async () => {
@@ -109,7 +130,7 @@ test('spool admission fails closed when existing-owner accounting cannot be read
 test('spooling retains the native input envelope through owned cleanup', async () => {
   const { bodyBudgetStats } = await import('./bodyBudget');
   const spool = await spoolFileUpload(streamOf(new Uint8Array([1, 2, 3])), 3);
-  expect(bodyBudgetStats().inUseBytes).toBeGreaterThan(0);
+  expect(bodyBudgetStats().activeTransfers).toBe(1);
   await spool.dispose();
-  expect(bodyBudgetStats().inUseBytes).toBe(0);
+  expect(bodyBudgetStats()).toMatchObject({ inUseBytes: 0, activeTransfers: 0 });
 });

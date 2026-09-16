@@ -303,6 +303,9 @@ export function acquireBodyTransfer(waitMs = BODY_BUDGET_WAIT_MS, signal?: Abort
   });
   if (signal?.aborted) return Promise.reject(Object.assign(new Error('transport admission aborted'), { name: 'AbortError' }));
   if (!transferWaiters.length && canGrantTransfer()) return markGrant(Promise.resolve(grantTransfer()));
+  // Request bodies may already be accumulating in Bun's native socket queues
+  // while a route waits. Callers that pass zero require immediate refusal.
+  if (waitMs <= 0) return Promise.reject(new BodyBudgetExhausted(0, 0));
   if (transferWaiters.length >= BODY_BUDGET_MAX_WAITERS) return Promise.reject(new BodyBudgetExhausted(0, 0));
   return markGrant(new Promise<() => void>((resolve, reject) => {
     const w: TransferWaiter = { resolve, reject, since: Date.now(), timer: undefined as any, signal };
