@@ -728,9 +728,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// Attribution accumulator for this one call. outcome starts pessimistic —
 	// every return path up to the final one is a failure — and the snapshot
 	// only runs if a caller asked for it (stats != nil is the whole cost).
+	// The process-wide tier totals are folded in unconditionally, failures
+	// included, so every caller shows up on the heartbeat.
 	c := &materializeCounters{}
 	outcome := materializeOutcomeFailed
 	defer func() {
+		c.addToTotals()
 		if stats != nil {
 			*stats = c.snapshot(outcome, time.Since(tStart))
 		}

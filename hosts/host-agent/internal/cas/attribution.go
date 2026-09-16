@@ -511,3 +511,91 @@ func (c *materializeCounters) snapshot(outcome string, wall time.Duration) Mater
 		FetchOccupiedMS: c.fetchOcc.totalMS(),
 	}
 }
+
+// TierTotals is the process-lifetime sum of every doMaterialize's counters:
+// where this host's chunks have come from since the agent started. It rides
+// the heartbeat as cumulative values rather than deltas, so a dropped beat
+// loses nothing; the CP diffs consecutive beats and pairs them with
+// agentInstanceId to recognise a restart (every field returns to zero).
+//
+// The chunk-source fields (L1, L2, S3, Trash, Zeroed) count chunk SLOTS, so a
+// coalesced follower counts toward the tier its leader fetched from. The
+// L2*/S3* request fields count real requests only — derive L2 hits as
+// L2Attempts - L2Misses - L2Timeouts - L2Errors, never from L2 (see the
+// L2Hit note on MaterializeStats).
+//
+// Failed materializes are included: the L2 timeouts that push a chunk to S3
+// are most visible exactly there. The chunk warmer calls fetchChunk directly
+// and never goes through a materialize, so its reads are not in here.
+type TierTotals struct {
+	Materializes int64 `json:"materializes"`
+
+	L1     int64 `json:"l1"`
+	L2     int64 `json:"l2"`
+	S3     int64 `json:"s3"`
+	Trash  int64 `json:"trash"`
+	Zeroed int64 `json:"zeroed"`
+
+	L2Attempts int64 `json:"l2Attempts"`
+	L2Misses   int64 `json:"l2Misses"`
+	L2Timeouts int64 `json:"l2Timeouts"`
+	L2Errors   int64 `json:"l2Errors"`
+	S3Attempts int64 `json:"s3Attempts"`
+	S3Errors   int64 `json:"s3Errors"`
+
+	BytesL2    int64 `json:"bytesL2"`
+	BytesS3    int64 `json:"bytesS3"`
+	BytesTrash int64 `json:"bytesTrash"`
+}
+
+var tierTotals struct {
+	materializes                                                     atomic.Int64
+	l1, l2, s3, trash, zeroed                                        atomic.Int64
+	l2Attempts, l2Misses, l2Timeouts, l2Errors, s3Attempts, s3Errors atomic.Int64
+	bytesL2, bytesS3, bytesTrash                                     atomic.Int64
+}
+
+// addToTotals folds one finished materialize into the process totals. Called
+// once per doMaterialize, from its defer, after wg.Wait() — a handful of
+// atomic adds per materialize, never per chunk.
+func (c *materializeCounters) addToTotals() {
+	tierTotals.materializes.Add(1)
+	tierTotals.l1.Add(c.localHits())
+	tierTotals.l2.Add(c.l2Hit.Load())
+	tierTotals.s3.Add(c.s3Hit.Load())
+	tierTotals.trash.Add(c.trashHit.Load())
+	tierTotals.zeroed.Add(c.zeroed.Load())
+	tierTotals.l2Attempts.Add(c.l2Attempts.Load())
+	tierTotals.l2Misses.Add(c.l2Misses.Load())
+	tierTotals.l2Timeouts.Add(c.l2Timeouts.Load())
+	tierTotals.l2Errors.Add(c.l2Errors.Load())
+	tierTotals.s3Attempts.Add(c.s3Attempts.Load())
+	tierTotals.s3Errors.Add(c.s3Errors.Load())
+	tierTotals.bytesL2.Add(c.bytesL2.Load())
+	tierTotals.bytesS3.Add(c.bytesS3.Load())
+	tierTotals.bytesTrash.Add(c.bytesTrash.Load())
+}
+
+// TierTotalsSnapshot reads the process totals. Fields are loaded one at a
+// time, so a snapshot taken while a materialize is folding in can be split
+// across it; the next snapshot includes the rest, and cumulative consumers
+// never see a value go backwards.
+func TierTotalsSnapshot() TierTotals {
+	return TierTotals{
+		Materializes: tierTotals.materializes.Load(),
+		L1:           tierTotals.l1.Load(),
+		L2:           tierTotals.l2.Load(),
+		S3:           tierTotals.s3.Load(),
+		Trash:        tierTotals.trash.Load(),
+		Zeroed:       tierTotals.zeroed.Load(),
+		L2Attempts:   tierTotals.l2Attempts.Load(),
+		L2Misses:     tierTotals.l2Misses.Load(),
+		L2Timeouts:   tierTotals.l2Timeouts.Load(),
+		L2Errors:     tierTotals.l2Errors.Load(),
+		S3Attempts:   tierTotals.s3Attempts.Load(),
+		S3Errors:     tierTotals.s3Errors.Load(),
+		BytesL2:      tierTotals.bytesL2.Load(),
+		BytesS3:      tierTotals.bytesS3.Load(),
+		BytesTrash:   tierTotals.bytesTrash.Load(),
+	}
+}
