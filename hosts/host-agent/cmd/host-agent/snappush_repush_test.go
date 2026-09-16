@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The control plane's re-push request (snappush_repush.go) must answer
@@ -68,7 +69,7 @@ func TestRepushReachesThePushPathWhenThereIsAnImage(t *testing.T) {
 	t.Cleanup(func() { s3Client = prev })
 	_, _, err := repushStopSnap(id, stopCmd)
 	if !errors.Is(err, errSnapPushDisabled) {
-		t.Fatalf("with an image on disk the request must reach startSnapUploadInBackground; got %v", err)
+		t.Fatalf("with an image on disk the request must reach the fenced push path; got %v", err)
 	}
 	// The lock must not be left held when the push path declines.
 	mu := getSnapUploadLock(id)
@@ -76,6 +77,11 @@ func TestRepushReachesThePushPathWhenThereIsAnImage(t *testing.T) {
 		t.Fatal("snapUploadLock leaked after the push path declined")
 	}
 	mu.Unlock()
+	fence := getSnapStagingLock(id)
+	if !fence.TryLock() {
+		t.Fatal("the lifecycle lock leaked after the push path declined")
+	}
+	fence.Unlock()
 }
 
 func TestRepushIsWiredAndAdvertised(t *testing.T) {
@@ -89,5 +95,91 @@ func TestRepushIsWiredAndAdvertised(t *testing.T) {
 	}
 	if !strings.Contains(s, `body["snapRepushV"] = snapRepushWireVersion`) {
 		t.Fatal("the HEARTBEAT body no longer advertises snapRepushV (the register body is not what the control plane reads) — it would never send a re-push")
+	}
+}
+
+// A re-push that queued behind a start must re-check under the lifecycle lock:
+// the start consumed the memory image (disk_only) while the push waited, so
+// the pair on disk is no longer a memory capture and must not be published.
+func TestRepushQueuedBehindAResumeDoesNotPushTheConsumedImage(t *testing.T) {
+	withRetryDataRoot(t)
+	const id = "sbx_repush_consumed"
+	repushJail(t, id, true)
+	prev := s3Client
+	s3Client = nil // were the push path reached, the result would be errSnapPushDisabled
+	t.Cleanup(func() { s3Client = prev })
+
+	unlock := lockSnapLifecycle(id) // a start holds the lifecycle lock
+	type res struct {
+		pushed bool
+		reason string
+		err    error
+	}
+	done := make(chan res, 1)
+	go func() {
+		p, r, e := repushStopSnap(id, stopCmd)
+		done <- res{p, r, e}
+	}()
+	// Wait until the re-push holds the upload lock and is parked on the fence.
+	mu := getSnapUploadLock(id)
+	for i := 0; ; i++ {
+		if !mu.TryLock() {
+			break
+		}
+		mu.Unlock()
+		if i > 5000 {
+			t.Fatal("re-push never took the upload lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := consumeStopSnapMemoryImage(filepath.Join(dataRoot, "vms", id, "stop-snap")); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	r := <-done
+	if r.err != nil || r.pushed || !strings.Contains(r.reason, "disk-only") {
+		t.Fatalf("consumed image: want (false, disk-only, nil) got (%v,%q,%v)", r.pushed, r.reason, r.err)
+	}
+	if !mu.TryLock() {
+		t.Fatal("snapUploadLock leaked")
+	}
+	mu.Unlock()
+	fence := getSnapStagingLock(id)
+	if !fence.TryLock() {
+		t.Fatal("lifecycle lock leaked")
+	}
+	fence.Unlock()
+}
+
+func TestLocalCapturePushabilityFollowsIdentity(t *testing.T) {
+	withRetryDataRoot(t)
+	const id = "sbx_repush_ident"
+	repushJail(t, id, true)
+	jail := filepath.Join(dataRoot, "vms", id)
+	snapDir := filepath.Join(jail, "stop-snap")
+	if ok, why := localCaptureStillPushable(jail, stopCmd); !ok {
+		t.Fatalf("a memory capture without a marker is pushable, got %q", why)
+	}
+	if err := writeLocalStopCapture(snapDir, stopCmd); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := localCaptureStillPushable(jail, stopCmd); !ok {
+		t.Fatalf("the marked capture is pushable under its own token, got %q", why)
+	}
+	if ok, _ := localCaptureStillPushable(jail, "cmd_01M2NVK4SPPWQZ21JY76Z57HN5"); ok {
+		t.Fatal("a token naming a different capture must not publish this pair")
+	}
+	if err := os.WriteFile(snapshotRestoreJournalPath(jail), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := localCaptureStillPushable(jail, stopCmd); ok {
+		t.Fatal("a pair owned by an in-flight restore must not be pushed")
+	}
+	_ = os.Remove(snapshotRestoreJournalPath(jail))
+	if _, err := consumeStopSnapMemoryImage(snapDir); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := localCaptureStillPushable(jail, stopCmd); ok || !strings.Contains(why, "disk-only") {
+		t.Fatalf("a consumed image must not be pushed, got (%v,%q)", ok, why)
 	}
 }
