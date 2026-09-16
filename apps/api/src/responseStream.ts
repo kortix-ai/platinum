@@ -137,3 +137,58 @@ export function releaseOnSettle(source: ReadableStream<Uint8Array>, release: () 
   registry.register(stream, state, state.token);
   return stream;
 }
+
+// ── BUN.SERVE idleTimeout AND SLOW DOWNLOADS ────────────────────────────────
+//
+// Bun.serve's idleTimeout (60 s in server.ts) counts only what the server does
+// on the socket: reading the request, writing a chunk the body produced. A
+// response draining to a slow reader looks idle. A pull-based body fills the
+// kernel and client buffers (~0.85-1.5 MiB on loopback), and Bun then neither
+// writes nor pulls until the reader has drained most of that; at 8 KiB/s that
+// takes ~100 s, so the timer closes a download that is still moving. Nothing
+// is logged (the body sees a cancel), and the client only notices once it has
+// read what was already buffered: the dev rig's `curl --limit-rate 8k`
+// downloads ended at 100-170 s. Bun 1.4.2 repro: idleTimeout 10 s and
+// `curl --limit-rate 8k`: 13 pulls (0.85 MiB) in 2 s, none after, closed at 17 s.
+//
+// A streamed download is therefore taken out of that timer while its body is
+// open. The body's own consumer-idle limit (STREAM_CONSUMER_IDLE_MS in
+// invmAgent.ts, 300 s between pulls) still ends a client that stops reading;
+// a slow one pulls every ~100 s at 8 KiB/s. Once the body settles, what is
+// still buffered must drain within DRAIN_IDLE_TIMEOUT_S, so a client that
+// stops reading cannot hold the socket forever.
+
+/** Bun caps a per-request timeout at 255 s. */
+export const DRAIN_IDLE_TIMEOUT_S = 255;
+
+type TimeoutServer = { timeout(request: Request, seconds: number): void };
+
+// server.timeout() acts on the Request Bun handed to fetch(). server.ts hands
+// the app a reconstructed one (new Request(req, { headers })), on which the call
+// is silently unreliable (Bun 1.4.2: honoured on some connections, ignored on
+// others), so the ingress records which original each reconstruction stands for.
+const originals = new WeakMap<Request, Request>();
+
+/** Record that `forwarded` stands for `original`, the Request Bun.serve gave fetch(). */
+export function bindServerRequest(forwarded: Request, original: Request): void {
+  if (forwarded !== original) originals.set(forwarded, original);
+}
+
+/**
+ * Exempt `request`'s response from the server idle timeout until the returned
+ * function runs; it then re-arms `restoreSeconds`. Idempotent. A no-op when
+ * `server` is not a Bun server (tests, other runtimes).
+ */
+export function suspendServerIdleTimeout(server: unknown, request: Request, restoreSeconds = DRAIN_IDLE_TIMEOUT_S): () => void {
+  const timeout = (server as Partial<TimeoutServer> | null | undefined)?.timeout;
+  if (typeof timeout !== 'function') return () => {};
+  const target = originals.get(request) ?? request;
+  const set = (seconds: number) => { try { timeout.call(server, target, seconds); } catch {} };
+  set(0);
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    set(restoreSeconds);
+  };
+}

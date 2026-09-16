@@ -34,7 +34,7 @@ import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
-import { releaseOnSettle } from '../responseStream';
+import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
@@ -4644,7 +4644,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       releaseTransfer = await acquireBodyTransfer(c.get('auth')?.orgId, BODY_BUDGET_WAIT_MS, signal);
       const file = await readFileStream(sbx.id, path, 120000, undefined, range, signal);
       releaseRead = file.release;
-      const body = releaseOnSettle(file.body, releaseAll);
+      // A slow reader leaves the socket write-blocked for longer than Bun's
+      // idleTimeout while still making progress; see responseStream.ts.
+      const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+      const body = releaseOnSettle(file.body, () => { try { releaseAll(); } finally { restoreIdle(); } });
       const mode = (file.mode ?? 0o644).toString(8);
       if (range) {
         return new Response(body, { status: 206, headers: {
