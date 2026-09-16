@@ -62,3 +62,16 @@ test('an over-cap body is refused before the budget is touched', async () => {
     .rejects.toThrow('file too large');
   expect(admits).toBe(0);
 });
+
+test('an oversized ack frame is refused before its declared body is buffered', async () => {
+  const oversized = { ok: true, size: 1, padding: 'x'.repeat(70_000) };
+  await expect(readProxyReply(reply(oversized, new Uint8Array(1), 100_000), (a: any) => a.size))
+    .rejects.toThrow('oversized streamed rpc ack');
+});
+
+test('a malformed payload size is refused before admission', async () => {
+  let admits = 0;
+  await expect(readProxyReply(reply({ ok: true, size: -1 }, new Uint8Array(0), 8), (a: any) => a.size,
+    async () => { admits++; return () => {}; })).rejects.toThrow('invalid rpc body size');
+  expect(admits).toBe(0);
+});

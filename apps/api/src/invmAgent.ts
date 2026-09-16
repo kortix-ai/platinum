@@ -29,6 +29,7 @@ const GUEST_PORT = 18047;
 // resume only while a caller has asked for bytes; one Node high-water chunk is
 // the most that can remain after it pauses again.
 const VSOCK_SESSION_BUFFER_BYTES = 256 * 1024;
+const MAX_STREAM_RPC_ACK_BYTES = 64 * 1024;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
 const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
@@ -694,11 +695,20 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
   await fill(4);
   if (buf.length < 4) throw new Error(`short rpc reply (${buf.length}B)`);
   const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+  if (n > MAX_STREAM_RPC_ACK_BYTES) {
+    reader.cancel().catch(() => {});
+    throw new Error(`oversized streamed rpc ack ${n} > ${MAX_STREAM_RPC_ACK_BYTES}`);
+  }
   await fill(4 + n);
   if (buf.length < 4 + n) throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`);
   const ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A;
   if (!ack.ok) { reader.cancel().catch(() => {}); throw new Error(ack.error || 'rpc failed'); }
-  const size = Math.max(0, bodyBytesOf(ack));
+  const rawSize = bodyBytesOf(ack);
+  if (!Number.isSafeInteger(rawSize) || rawSize < 0) {
+    reader.cancel().catch(() => {});
+    throw new Error(`invalid rpc body size ${rawSize}`);
+  }
+  const size = rawSize;
   if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
   let release: (() => void) | undefined;
   if (admit) {

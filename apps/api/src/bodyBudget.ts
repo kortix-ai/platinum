@@ -34,7 +34,6 @@ export const BODY_BUDGET_BYTES = parseBytes(process.env.PT_BODY_BUDGET_BYTES, 12
 export const BODY_BUDGET_WAIT_MS = parseBytes(process.env.PT_BODY_BUDGET_WAIT_MS, 15_000);
 /** A queue is itself retained request state; never let an overload turn it unbounded. */
 export const BODY_BUDGET_MAX_WAITERS = parseBytes(process.env.PT_BODY_BUDGET_MAX_WAITERS, 512);
-/** Small application chunks make downstream pull/backpressure visible before Bun owns a large body. */
 
 // What a body with NO declared Content-Length reserves while it is being read.
 //
