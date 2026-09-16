@@ -125,7 +125,10 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	if s3Client == nil {
 		return casGCStats{}, fmt.Errorf("S3 not configured (PT_S3_* unset) — chunk GC needs S3 to enumerate manifests")
 	}
-	const safetyWindow = 24 * time.Hour
+	safetyWindow := casGCSafetyWindowFor(dataDiskUsedPct())
+	if safetyWindow != casGCSafetyWindow {
+		log.Printf("[cas-gc] data disk at/above %d%% — sweeping orphans older than %s instead of %s", diskPressureHighWaterPct, safetyWindow, casGCSafetyWindow)
+	}
 	started := time.Now()
 
 	// 1) Live manifest keys from the CP (global set across all templates+snaps).
@@ -445,4 +448,26 @@ func getManifestChunksOnce(ctx context.Context, bucket, key string) ([]string, e
 		return nil, fmt.Errorf("decode: %w", derr)
 	}
 	return man.Chunks, nil
+}
+
+// casGCSafetyWindow: a local chunk younger than this is never swept, so a
+// chunk written for a push whose manifest is not yet in the live set (the
+// "pre-manifest write") survives until the manifest lands.
+const casGCSafetyWindow = 24 * time.Hour
+
+// casGCSafetyWindowUnderPressure: the window once the data disk is at or
+// above diskPressureHighWaterPct. The race the window guards against is
+// bounded by a push's own 30-minute deadline (pause.go) and a transfer's
+// fetch_snap; two hours is four times the longest of them. 24 hours was
+// chosen for a host that is not in trouble. node-6, 2026-09-16 23:55Z: at
+// 96 % disk, 4.2 M of its 4.6 M local chunks were orphans the sweep skipped
+// as "fresh" — every chunk on a host one day old is younger than a day — so
+// unpinning could free nothing and the host climbed toward ENOSPC.
+const casGCSafetyWindowUnderPressure = 2 * time.Hour
+
+func casGCSafetyWindowFor(usedPct int, ok bool) time.Duration {
+	if ok && usedPct >= diskPressureHighWaterPct {
+		return casGCSafetyWindowUnderPressure
+	}
+	return casGCSafetyWindow
 }
