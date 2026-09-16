@@ -51,7 +51,7 @@ jobs:
       # level up. Pinned to the same version as the suites: 'latest' would let a
       # bun point-release turn a BLOCKING job red with no repo change.
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.4.2 }
+        with: { bun-version: 1.3.14 }
       - name: no committed focused tests (.only)
         # grep exits 1 on no match (= clean for us), 0 on match, >=2 on error.
         run: |
@@ -282,7 +282,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.4.2 }
+        with: { bun-version: 1.3.14 }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - name: sdk-ts unit tests
@@ -311,7 +311,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.4.2 }
+        with: { bun-version: 1.3.14 }
       # The mcp package wraps @platinum-dev/sdk (file:../sdk-ts, resolved to its
       # dist) — build it first, then run the tools + anti-drift fragment suite.
       - name: build sdk-ts
@@ -337,7 +337,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.4.2 }
+        with: { bun-version: 1.3.14 }
       # Topological order, the same one the release build uses: the cli
       # statically imports its `mcp` command, whose module graph resolves
       # against packages/mcp/node_modules, and mcp wraps @platinum-dev/sdk

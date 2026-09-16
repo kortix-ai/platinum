@@ -316,7 +316,7 @@ const server = Bun.serve<WSData>({
     const observedPeer = srv.requestIP(req)?.address ?? '';
     const frontOwner = (/^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(observedPeer))
       ? transportFrontOwner(req.headers.get('x-pt-transport-front-id')) : undefined;
-    if (transportFrontEnabled && !frontOwner) return new Response('private transport ingress required', { status: 503 });
+    if (transportFrontEnabled && !frontOwner) return edgeVerdict('private transport ingress required', 503, 'private-transport-ingress-required');
     const dispatch = async () => {
     const start = performance.now();
     // Bun normally gives fetch() an absolute request URL, but direct loopback
