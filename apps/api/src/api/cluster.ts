@@ -179,6 +179,51 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(rows as any[]);
   })
 
+  // Operator uncordon. The host_reset cordon is derived every cycle from the
+  // phantom_reaped bursts of the last 30 days, so clearing metadata.cordoned by
+  // hand lasts one reconciler cycle — prod 2026-09-16 16:5x: cleared twice,
+  // re-derived twice, node-5 out of placement for an hour on a false positive.
+  // This is the one sanctioned way out: it stamps the host's reset events
+  // acknowledged (the reconciler skips those), clears every cordon key, and
+  // records who did it and why. It does NOT touch state: a draining or
+  // quarantined host stays so. Auto-cordons for other reasons (slow_boot,
+  // disk_pressure, edge_down) lift by themselves and need no operator.
+  .post('/hosts/:id/uncordon', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const id = c.req.param('id');
+    const body = z.object({ reason: z.string().min(1).max(280) })
+      .parse(await c.req.json().catch(() => ({})));
+    const auth = c.get('auth');
+    const [host] = await db.select({ id: hosts.id, metadata: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!host) return c.json({ error: 'host not found' }, 404);
+    const previousReason = ((host.metadata as any)?.cordonReason as string | undefined) ?? null;
+    const acknowledged = await db.execute(sql`
+      UPDATE host_events
+         SET context = COALESCE(context, '{}'::jsonb) || jsonb_build_object(
+               'acknowledged', true,
+               'acknowledgedAt', now()::text,
+               'acknowledgedBy', ${auth.userId ?? 'admin-token'}::text,
+               'reason', ${body.reason}::text)
+       WHERE host_id = ${id}
+         AND kind = 'phantom_reaped'
+         AND ts > NOW() - INTERVAL '30 days'
+         AND COALESCE((context->>'acknowledged')::boolean, false) = false
+       RETURNING id`) as any[];
+    await db.execute(sql`
+      UPDATE ${hosts}
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt' - 'autoDrainedAt')
+       WHERE id = ${id}`);
+    const { recordHostEvent } = await import('../hostEvents');
+    recordHostEvent({
+      hostId: id, kind: 'host_uncordoned', severity: 'info',
+      message: `operator uncordon: ${body.reason} (was ${previousReason ?? 'not cordoned'}; ${acknowledged.length} reset event(s) acknowledged)`,
+      context: { previousReason, acknowledgedResetEvents: acknowledged.length, by: auth.userId ?? 'admin-token' },
+    });
+    await audit(c, 'host.uncordoned', { resourceType: 'host', resourceId: id,
+      metadata: { reason: body.reason, previous_reason: previousReason, acknowledged_reset_events: acknowledged.length } });
+    return c.json({ id, previous_reason: previousReason, acknowledged_reset_events: acknowledged.length });
+  })
+
   .post('/hosts/:id/state', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const body = z.object({ state: z.enum(['ready', 'draining', 'quarantined']) }).parse(await c.req.json());

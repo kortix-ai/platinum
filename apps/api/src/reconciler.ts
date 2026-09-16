@@ -4817,6 +4817,12 @@ async function cycle(): Promise<void> {
           FROM host_events e
          WHERE e.kind = 'phantom_reaped'
            AND e.ts > NOW() - INTERVAL '30 days'
+           -- An operator who has examined the host clears the cordon through
+           -- POST /v1/admin/hosts/:id/uncordon, which stamps the burst's events
+           -- acknowledged. Without this filter the metadata clear was undone by
+           -- the very next cycle (prod 2026-09-16 16:5x: cleared twice, re-derived
+           -- twice), and there was no other way out but editing rows by hand.
+           AND COALESCE((e.context->>'acknowledged')::boolean, false) = false
          GROUP BY 1, 2
         HAVING count(*) >= ${RESET_BURST_MIN_VMS}
       ), agg AS (
