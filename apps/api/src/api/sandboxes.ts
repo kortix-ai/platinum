@@ -3732,7 +3732,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.expose && body.expose.length && finalState === 'running') {
       exposed = await exposePorts(sbxId, body.expose);
     }
-    const created = { id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' };
+    // The create response carries the sandbox's region and the API origin that
+    // owns it, like every other sandbox object (withPublicRegion). SDK handles
+    // pin themselves on create from exactly this field; without it a us-east
+    // sandbox's handle silently talked to the apex. `effectiveRegion` is the
+    // public region when the caller or template named one; otherwise the placed
+    // host says where it landed.
+    const placedRegion = effectiveRegion ?? await (async () => {
+      const rows = await db.execute(sqlExpr`SELECT region FROM hosts WHERE id = ${placement.hostId} LIMIT 1`) as Array<{ region: string | null }>;
+      return publicRegionForDatacenter(rows[0]?.region ?? null);
+    })();
+    const created = {
+      id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot',
+      region: placedRegion, api_url: apiOriginForRegion(placedRegion),
+    };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns
     // URLs (re-call POST /:id/expose, which is idempotent). Fire-and-forget —
