@@ -504,7 +504,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		return fmt.Errorf("%s materialize: %w", firstErr.name, firstErr.err)
 	}
 	timing.activePhase = ""
-	if err := validateStagedSnapshot(candidateDir, refs, rootfsManifestSHA, memoryManifestSHA); err != nil {
+	if err := validateStagedSnapshot(candidateDir, refs, rootfsManifestSHA, memoryManifestSHA, timing); err != nil {
 		timing.markFailurePhase("staged_validation")
 		return fmt.Errorf("staged snapshot validation: %w", err)
 	}

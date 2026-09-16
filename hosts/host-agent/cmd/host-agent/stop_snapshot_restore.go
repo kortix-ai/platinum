@@ -10,8 +10,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
-	"time"
 )
 
 const (
@@ -43,10 +44,22 @@ type localStopSnapshotObservation struct {
 	Identity string
 }
 
+// ResumedFrom values reported on a start completion.
+const (
+	resumedFromLocal   = "local"   // the local pair, identified by its marker
+	resumedFromFetched = "fetched" // the authoritative generation, published before resume
+	resumedFromLegacy  = "legacy"  // a local pair with no identity marker
+)
+
 type snapshotStartLifecycleResult struct {
 	IP             string
 	AlreadyRunning bool
-	release        func()
+	// Identity of the bytes the guest was resumed from. Empty when
+	// AlreadyRunning, or when the local snapshot carries no marker.
+	ResumedCaptureToken string
+	ResumedGeneration   string
+	ResumedFrom         string
+	release             func()
 }
 
 func (result *snapshotStartLifecycleResult) releaseLifecycle() {
@@ -203,6 +216,12 @@ func writeStopSnapIncarnation(snapDir string, refs SnapRefs) error {
 	})
 }
 
+// stopSnapshotMatchesRefs reports whether the local pair is byte-for-byte the
+// generation refs name ("already have it"). Generation is globally unique and
+// immutable, so it is the identity. The capture token is an epoch, not an
+// identity: it is compared only when both sides carry one, so a marker written
+// without a token (warm replica, older control plane) still matches refs that
+// carry one and vice versa.
 func stopSnapshotMatchesRefs(jailDir string, refs SnapRefs) bool {
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	incarnation, err := readStopSnapIncarnation(snapDir)
@@ -210,7 +229,7 @@ func stopSnapshotMatchesRefs(jailDir string, refs SnapRefs) bool {
 		return false
 	}
 	if incarnation.Generation != refs.Generation ||
-		(refs.CaptureToken != "" && incarnation.CaptureToken != refs.CaptureToken) {
+		(refs.CaptureToken != "" && incarnation.CaptureToken != "" && incarnation.CaptureToken != refs.CaptureToken) {
 		return false
 	}
 	rootfs, err := os.Lstat(filepath.Join(jailDir, "rootfs.ext4"))
@@ -224,39 +243,138 @@ func stopSnapshotMatchesRefs(jailDir string, refs SnapRefs) bool {
 	return validateResumeSidecarDir(snapDir) == nil
 }
 
-func localStopSnapshotUsableForRefs(jailDir string, refs SnapRefs) (bool, error) {
+// localStopSnapshotValid reports whether the jail holds a complete resumable
+// local pair, and whether that pair is a disk-only stop (including a memory
+// snapshot deliberately downgraded by markStopSnapDiskOnly).
+func localStopSnapshotValid(jailDir string) (valid, diskOnly bool) {
 	snapDir := filepath.Join(jailDir, "stop-snap")
-	marker, markerErr := readStopSnapMarker(snapDir)
-	if markerErr == nil {
-		if marker.CaptureToken == "" && marker.Generation == "" {
-			return false, errors.New("stop snapshot identity has no capture token or generation")
-		}
-		if marker.CaptureToken != "" && marker.CaptureToken != refs.CaptureToken {
-			return false, errors.New("local stop snapshot capture does not match authoritative refs")
-		}
-		if marker.Generation != "" {
-			if marker.Generation != refs.Generation {
-				return false, errors.New("local stop snapshot generation does not match authoritative refs")
-			}
-			return stopSnapshotMatchesRefs(jailDir, refs), nil
-		}
-	} else if !os.IsNotExist(markerErr) {
-		return false, fmt.Errorf("read local stop snapshot identity: %w", markerErr)
-	}
 	rootfs, err := os.Lstat(filepath.Join(jailDir, "rootfs.ext4"))
 	if err != nil || !rootfs.Mode().IsRegular() || rootfs.Size() == 0 {
-		return false, nil
+		return false, false
 	}
 	var localMeta stopSnapMeta
 	if b, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json")); err == nil && json.Unmarshal(b, &localMeta) == nil && localMeta.DiskOnly {
-		return validateDiskOnlyStopSnapshot(snapDir) == nil, nil
+		return validateDiskOnlyStopSnapshot(snapDir) == nil, true
 	}
 	meta, err := validateStopSnapshotSidecar(snapDir)
 	if err != nil {
-		return false, nil
+		return false, false
 	}
 	memory, err := os.Lstat(filepath.Join(snapDir, "memory-ranges"))
-	return !meta.DiskOnly && err == nil && memory.Mode().IsRegular() && memory.Size() > 0, nil
+	return !meta.DiskOnly && err == nil && memory.Mode().IsRegular() && memory.Size() > 0, false
+}
+
+// captureTokenPattern is the shape of a sandbox.stop command id: cmd_ plus a
+// Crockford ULID. ULIDs sort lexicographically by their creation time, so two
+// parseable tokens of one sandbox order its stop epochs.
+var captureTokenPattern = regexp.MustCompile(`^cmd_[0-9A-HJKMNP-TV-Z]{26}$`)
+
+func generationUnixMs(generation string) (int64, bool) {
+	if !resumeGenerationPattern.MatchString(generation) {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(generation[:strings.IndexByte(generation, '-')], 10, 64)
+	return ms, err == nil
+}
+
+// Reasons returned by chooseSnapshotSource. Stable strings: they are logged and
+// asserted by tests.
+const (
+	snapshotSourceLocalInvalid           = "local-missing-or-invalid"
+	snapshotSourceLegacyLocal            = "legacy-local"
+	snapshotSourceSameCapture            = "same-capture"
+	snapshotSourceSameGenerationMismatch = "same-generation-size-mismatch"
+	snapshotSourceUnparseableToken       = "unparseable-token"
+	snapshotSourceLocalNewerCapture      = "local-newer-capture"
+	snapshotSourceAuthoritativeNewer     = "authoritative-newer-capture"
+	snapshotSourceUnpublishedLocal       = "unpublished-or-untagged-local"
+	snapshotSourceUnparseableGeneration  = "unparseable-generation"
+	snapshotSourceLocalNewerGeneration   = "local-newer-generation"
+	snapshotSourceAuthoritativeNewerGen  = "authoritative-newer-generation"
+)
+
+// chooseSnapshotSource decides whether sandbox.start resumes the local stop
+// snapshot or replaces it with the generation refs name. The caller holds the
+// snapshot lifecycle lock.
+//
+// The marker names the capture (token) and, once published, the generation
+// of the local bytes. The rules, in order:
+//
+//   - A marker that exists but cannot be read is fail-closed while a valid local
+//     pair would be at stake (operator fix: remove the marker; the snapshot is
+//     then legacy-local). With no valid local pair there is nothing to protect
+//     and the authoritative generation is fetched.
+//   - No valid local pair: fetch.
+//   - No marker: resume local. This is the behaviour before capture identity
+//     existed and keeps rolling upgrades of stopped sandboxes resumable.
+//   - Both tokens known and equal: local is the same capture. A different or
+//     missing generation only means the control plane's refs for this capture
+//     have not landed. A same-generation memory snapshot must still match the
+//     refs' sizes; a disk-only local (including a memory image deliberately
+//     downgraded after a poisoned restore) always wins.
+//   - Both tokens known and different: the newer ULID wins. Unparseable tokens
+//     cannot be ordered, so the authoritative refs win.
+//   - A token missing on either side (older control plane, or a marker written
+//     by a warm replica): an unpublished local capture resumes locally (equals
+//     the pre-identity behaviour); equal generations are the same bytes; two
+//     different generations are ordered by their leading unix-ms. That compares
+//     two hosts' clocks, which NTP bounds far below the resume+stop interval
+//     separating two captures of one sandbox; a tie keeps local.
+func chooseSnapshotSource(jailDir string, refs SnapRefs) (useLocal bool, reason string, err error) {
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	marker, markerErr := readStopSnapMarker(snapDir)
+	hasMarker := markerErr == nil
+	valid, diskOnly := localStopSnapshotValid(jailDir)
+	if markerErr != nil && !os.IsNotExist(markerErr) {
+		if !valid {
+			return false, snapshotSourceLocalInvalid, nil
+		}
+		return false, "", fmt.Errorf("read local stop snapshot identity: %w", markerErr)
+	}
+	if !valid {
+		return false, snapshotSourceLocalInvalid, nil
+	}
+	if !hasMarker {
+		return true, snapshotSourceLegacyLocal, nil
+	}
+	sameGeneration := func() (bool, string) {
+		if !diskOnly && !stopSnapshotMatchesRefs(jailDir, refs) {
+			return false, snapshotSourceSameGenerationMismatch
+		}
+		return true, snapshotSourceSameCapture
+	}
+	if refs.CaptureToken != "" && marker.CaptureToken != "" {
+		if marker.CaptureToken == refs.CaptureToken {
+			if marker.Generation != "" && marker.Generation == refs.Generation {
+				use, why := sameGeneration()
+				return use, why, nil
+			}
+			return true, snapshotSourceSameCapture, nil
+		}
+		if !captureTokenPattern.MatchString(marker.CaptureToken) || !captureTokenPattern.MatchString(refs.CaptureToken) {
+			return false, snapshotSourceUnparseableToken, nil
+		}
+		if marker.CaptureToken > refs.CaptureToken {
+			return true, snapshotSourceLocalNewerCapture, nil
+		}
+		return false, snapshotSourceAuthoritativeNewer, nil
+	}
+	if refs.Generation == "" || marker.Generation == "" {
+		return true, snapshotSourceUnpublishedLocal, nil
+	}
+	if marker.Generation == refs.Generation {
+		use, why := sameGeneration()
+		return use, why, nil
+	}
+	localMs, localOK := generationUnixMs(marker.Generation)
+	refsMs, refsOK := generationUnixMs(refs.Generation)
+	if !localOK || !refsOK {
+		return false, snapshotSourceUnparseableGeneration, nil
+	}
+	if refsMs > localMs {
+		return false, snapshotSourceAuthoritativeNewerGen, nil
+	}
+	return true, snapshotSourceLocalNewerGeneration, nil
 }
 
 func observeLocalStopSnapshot(jailDir string) localStopSnapshotObservation {
@@ -300,25 +418,28 @@ func observeLocalStopSnapshot(jailDir string) localStopSnapshotObservation {
 
 func sameLocalStopSnapshot(a, b localStopSnapshotObservation) bool { return a == b }
 
+// migratedSandboxDirCleanupAllowed decides whether a delayed sandbox.delete_dir
+// may remove a jail the sandbox migrated away from. The capture token is the
+// strong fence when both the control plane and the marker carry one; without
+// either (older control plane, or a sandbox stopped before capture markers
+// existed) the rootfs mtime round-trip guard decides, exactly as before.
 func migratedSandboxDirCleanupAllowed(sandboxID, jailDir string, notAfterMs int64, expectedCaptureToken string) (bool, string) {
 	if notAfterMs <= 0 {
 		return false, "missing-cutoff"
 	}
-	if expectedCaptureToken == "" {
-		return false, "missing-capture-fence"
-	}
 	if snapshotSandboxRunning(sandboxID, jailDir) {
 		return false, "sandbox-running"
 	}
-	marker, err := readStopSnapMarker(filepath.Join(jailDir, "stop-snap"))
-	if err != nil || marker.CaptureToken != expectedCaptureToken {
-		return false, "capture-changed"
+	if expectedCaptureToken != "" {
+		marker, err := readStopSnapMarker(filepath.Join(jailDir, "stop-snap"))
+		if err != nil && !os.IsNotExist(err) {
+			return false, "capture-ambiguous"
+		}
+		if err == nil && marker.CaptureToken != "" && marker.CaptureToken != expectedCaptureToken {
+			return false, "capture-changed"
+		}
 	}
-	rootfs, err := os.Lstat(filepath.Join(jailDir, "rootfs.ext4"))
-	if err != nil || !rootfs.Mode().IsRegular() {
-		return false, "rootfs-ambiguous"
-	}
-	if rootfs.ModTime().UnixMilli() > notAfterMs {
+	if rootfs, err := os.Stat(filepath.Join(jailDir, "rootfs.ext4")); err == nil && rootfs.ModTime().UnixMilli() > notAfterMs {
 		return false, "round-trip-guard"
 	}
 	return true, ""
@@ -329,6 +450,11 @@ func migratedSandboxDirCleanupAllowed(sandboxID, jailDir string, notAfterMs int6
 // local-generation selection through CH readiness. Different command IDs can
 // arrive concurrently; the second observes the VM installed by the first and
 // returns idempotently instead of launching another CH.
+//
+// On a resume it reports the identity of the bytes handed to CH
+// (ResumedCaptureToken, ResumedGeneration, read from the marker after the
+// source decision) and where they came from (ResumedFrom). An AlreadyRunning
+// result makes no identity claim and leaves them empty.
 func runSnapshotStartLifecycle(
 	sandboxID, jailDir string,
 	refs *SnapRefs,
@@ -350,13 +476,15 @@ func runSnapshotStartLifecycle(
 		unlock()
 		return snapshotStartLifecycleResult{}, errors.New("cloud-hypervisor already exists without a recovered VM entry")
 	}
+	resumedFrom := resumedFromLocal
 	if refs != nil && (refs.HasMemory() || refs.HasRootfs()) {
-		usable, err := localStopSnapshotUsableForRefs(jailDir, *refs)
+		useLocal, reason, err := chooseSnapshotSource(jailDir, *refs)
 		if err != nil {
 			unlock()
 			return snapshotStartLifecycleResult{}, fmt.Errorf("inspect local stop snapshot identity: %w", err)
 		}
-		if !usable {
+		logSnapshotSourceDecision(sandboxID, jailDir, *refs, useLocal, reason)
+		if !useLocal {
 			if fetchAuthoritative == nil {
 				unlock()
 				return snapshotStartLifecycleResult{}, errors.New("authoritative snapshot fetch is unavailable")
@@ -365,14 +493,36 @@ func runSnapshotStartLifecycle(
 				unlock()
 				return snapshotStartLifecycleResult{}, fmt.Errorf("snap fetch before start: %w", err)
 			}
+			resumedFrom = resumedFromFetched
 		}
+	}
+	result := snapshotStartLifecycleResult{release: unlock, ResumedFrom: resumedFrom}
+	if marker, err := readStopSnapMarker(filepath.Join(jailDir, "stop-snap")); err == nil {
+		result.ResumedCaptureToken = marker.CaptureToken
+		result.ResumedGeneration = marker.Generation
+	} else if resumedFrom == resumedFromLocal {
+		result.ResumedFrom = resumedFromLegacy
 	}
 	ip, err := resume()
 	if err != nil {
 		unlock()
 		return snapshotStartLifecycleResult{}, err
 	}
-	return snapshotStartLifecycleResult{IP: ip, release: unlock}, nil
+	result.IP = ip
+	return result, nil
+}
+
+func logSnapshotSourceDecision(sandboxID, jailDir string, refs SnapRefs, useLocal bool, reason string) {
+	marker, _ := readStopSnapMarker(filepath.Join(jailDir, "stop-snap"))
+	source := "fetch"
+	if useLocal {
+		source = "local"
+	}
+	format := "[host-agent] sandbox %s: stop snapshot source=%s reason=%s local(token=%q generation=%q) refs(token=%q generation=%q)"
+	if reason == snapshotSourceLocalNewerCapture || reason == snapshotSourceLocalNewerGeneration {
+		format = "[host-agent] WARN sandbox %s: stop snapshot source=%s reason=%s local(token=%q generation=%q) refs(token=%q generation=%q): control plane refs are older than the local capture"
+	}
+	log.Printf(format, sandboxID, source, reason, marker.CaptureToken, marker.Generation, refs.CaptureToken, refs.Generation)
 }
 
 func validateStopSnapshotSidecar(snapDir string) (stopSnapMeta, error) {
@@ -461,7 +611,11 @@ func validateResumeSidecarDir(snapDir string) error {
 	return nil
 }
 
-func validateStagedSnapshot(candidateDir string, refs SnapRefs, rootfsManifestSHA, memoryManifestSHA string) error {
+// validateStagedSnapshot checks a materialized candidate against refs, stamps
+// its identity marker and makes it durable. The fsync is what lets a later
+// start trust a committed journal on size alone; timing (optional) records it as
+// the staged_sync phase.
+func validateStagedSnapshot(candidateDir string, refs SnapRefs, rootfsManifestSHA, memoryManifestSHA string, timing *resumePhaseRecorder) error {
 	rootfs := filepath.Join(candidateDir, "rootfs.ext4")
 	snapDir := filepath.Join(candidateDir, "stop-snap")
 	for path, expected := range map[string]int64{
@@ -490,6 +644,10 @@ func validateStagedSnapshot(candidateDir string, refs SnapRefs, rootfsManifestSH
 	}
 	if err := writeStopSnapIncarnation(snapDir, refs); err != nil {
 		return fmt.Errorf("write staged incarnation: %w", err)
+	}
+	if timing != nil {
+		timing.begin("staged_sync")
+		defer timing.begin("")
 	}
 	if err := syncRestoreCandidate(candidateDir); err != nil {
 		return fmt.Errorf("sync staged snapshot: %w", err)
@@ -646,16 +804,34 @@ func restoreOldComponent(live, backup string, oldPresent bool) error {
 	return nil
 }
 
+// recoverSnapshotRestoreTransaction converges an interrupted publication to
+// either the old local generation or no live generation at all. It never
+// leaves an error behind that would fence every later start: a journal that
+// cannot be read or trusted, or a rollback that cannot complete, quarantines
+// the jail's snapshot state (moved aside, never deleted) and returns nil. A
+// journal only exists while publishing refs the control plane holds, so after a
+// quarantine the next start fetches that generation again, and a start without
+// refs fails on the missing stop-meta exactly like a lost local snapshot.
+//
+// The only error left for a caller is the transient "sandbox is running", plus
+// filesystem failures while removing a finished transaction's leftovers.
+// The caller holds the snapshot lifecycle lock.
 func recoverSnapshotRestoreTransaction(sandboxID, jailDir string) error {
+	journalPath := snapshotRestoreJournalPath(jailDir)
+	if _, err := os.Lstat(journalPath); os.IsNotExist(err) {
+		return nil
+	}
+	// Checked before any quarantine: moving a live rootfs out from under a
+	// running guest is never a recovery.
+	if snapshotSandboxRunning(sandboxID, jailDir) {
+		return errors.New("refusing stop snapshot transaction recovery while sandbox is running")
+	}
 	journal, candidate, err := loadRestoreJournal(jailDir)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
-		return err
-	}
-	if snapshotSandboxRunning(sandboxID, jailDir) {
-		return errors.New("refusing stop snapshot transaction recovery while sandbox is running")
+		return quarantineSnapshotState(jailDir, fmt.Sprintf("unreadable or invalid restore journal: %v", err))
 	}
 	if journal.Phase != "committed" {
 		components := []struct {
@@ -684,19 +860,27 @@ func recoverSnapshotRestoreTransaction(sandboxID, jailDir string) error {
 			if !intentAlreadyDurable {
 				// Before recording rollback intent, preserve the old fail-closed
 				// check: a forward journal that says an old component moved must
-				// still have either its backup or an un-moved live original.
+				// still have either its backup or an un-moved live original. When
+				// it does not, the old generation cannot be rebuilt; quarantine
+				// rather than guess.
 				if err := validateOldComponentForRollback(component.live, component.backup, component.old, restorePhaseReached(forwardPhase, component.movedPhase)); err != nil {
-					return fmt.Errorf("rollback preflight %s: %w", filepath.Base(component.live), err)
+					return quarantineSnapshotState(jailDir, fmt.Sprintf("rollback preflight %s: %v", filepath.Base(component.live), err))
 				}
 				if journal.RollbackFromPhase == "" {
 					journal.RollbackFromPhase = forwardPhase
 				}
-				if err := updateRestoreJournal(jailDir, &journal, component.rollbackPhase); err != nil {
-					return fmt.Errorf("record rollback intent for %s: %w", filepath.Base(component.live), err)
+				journal.Phase = component.rollbackPhase
+				if err := writeJSONDurable(journalPath, &journal); err != nil {
+					return quarantineSnapshotState(jailDir, fmt.Sprintf("record rollback intent for %s: %v", filepath.Base(component.live), err))
+				}
+				// The hook models process death at a durable point; it is not
+				// a recovery failure and must not quarantine.
+				if err := snapshotRestorePublishHook(component.rollbackPhase); err != nil {
+					return err
 				}
 			}
 			if err := restoreOldComponent(component.live, component.backup, component.old); err != nil {
-				return fmt.Errorf("rollback %s: %w", filepath.Base(component.live), err)
+				return quarantineSnapshotState(jailDir, fmt.Sprintf("rollback %s: %v", filepath.Base(component.live), err))
 			}
 			if err := snapshotRestorePublishHook("after_" + component.rollbackPhase); err != nil {
 				return err
@@ -706,7 +890,7 @@ func recoverSnapshotRestoreTransaction(sandboxID, jailDir string) error {
 	if err := os.RemoveAll(candidate); err != nil {
 		return err
 	}
-	if err := os.Remove(snapshotRestoreJournalPath(jailDir)); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(journalPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return syncDirectory(jailDir)
@@ -790,33 +974,8 @@ func newSnapshotRestoreCandidate(jailDir, generation string) (string, error) {
 	return os.MkdirTemp(jailDir, ".stop-snap-restore-"+generation+"-")
 }
 
-func sweepInterruptedSnapshotRestores() {
-	vmsRoot := filepath.Join(dataRoot, "vms")
-	entries, err := os.ReadDir(vmsRoot)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		id := entry.Name()
-		jailDir := filepath.Join(vmsRoot, id)
-		if _, err := os.Stat(snapshotRestoreJournalPath(jailDir)); err != nil {
-			continue
-		}
-		unlock := lockSnapLifecycle(id)
-		err := recoverSnapshotRestoreTransaction(id, jailDir)
-		unlock()
-		if err != nil {
-			log.Printf("[host-agent] sandbox %s: interrupted snapshot restore remains fenced: %v", id, err)
-		}
-	}
-}
-
 func removeRestoreCandidateUnlessJournaled(jailDir, candidateDir string) {
-	journal, journalCandidate, err := loadRestoreJournal(jailDir)
-	_ = journal
+	_, journalCandidate, err := loadRestoreJournal(jailDir)
 	if err != nil && !os.IsNotExist(err) {
 		return
 	}
@@ -824,12 +983,4 @@ func removeRestoreCandidateUnlessJournaled(jailDir, candidateDir string) {
 		return
 	}
 	_ = os.RemoveAll(candidateDir)
-}
-
-func snapshotRestoreAge(path string) time.Duration {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	return time.Since(info.ModTime())
 }
