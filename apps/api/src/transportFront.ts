@@ -521,6 +521,7 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
               }
             }
             initialHead = undefined; initialRest = undefined;
+            let responseToOuter: Transform | null = null;
             if (head.upgrade) {
               // A rejected WebSocket upgrade is an ordinary HTTP response. The
               // client may otherwise reuse this raw-tunnel socket and send a
@@ -543,7 +544,10 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
                 // so the final body bytes from this same data event are first
                 // forwarded to the client.
                 setImmediate(() => {
-                  try { outer.end(() => outer.destroy()); } catch {}
+                  if (responseToOuter) {
+                    try { inner?.unpipe(responseToOuter); } catch {}
+                    try { responseToOuter.end(); } catch {}
+                  }
                   try { inner?.destroy(); } catch {}
                 });
               };
@@ -613,16 +617,16 @@ export async function startTransportFront(options: TransportFrontOptions): Promi
                 else {
                   closeDelimited = true;
                   inner!.off('data', closeRejectedUpgrade);
-                  inner!.once('end', () => { try { outer.end(() => outer.destroy()); } catch {} });
                 }
               };
               inner!.on('data', closeRejectedUpgrade);
             }
-            const responseToOuter = closeAfterFirstResponse(head.upgrade, maxHeaderBytes);
+            responseToOuter = closeAfterFirstResponse(head.upgrade, maxHeaderBytes);
             responseToOuter.on('error', () => {
               try { inner?.resetAndDestroy(); } catch {}
               try { outer.resetAndDestroy(); } catch {}
             });
+            outer.once('close', () => responseToOuter?.destroy());
             outer.pipe(inner!);
             inner!.pipe(responseToOuter).pipe(outer);
             outer.resume();

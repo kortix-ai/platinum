@@ -209,6 +209,37 @@ test('a rejected upgrade preserves its multi-chunk body and closes after one req
   }
 });
 
+test('a backpressured rejected upgrade drains its full body before closing', async () => {
+  const body = Buffer.alloc(4 * 1024 * 1024, 0x61);
+  const inner = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write(`HTTP/1.1 403 Forbidden\r\nContent-Length: ${body.byteLength}\r\n\r\n`);
+      socket.end(body);
+    });
+  });
+  const innerPort = await listen(inner);
+  const front = await startTransportFront({ port: 0, innerPort });
+  try {
+    const raw = await new Promise<Buffer>((resolve, reject) => {
+      const socket = net.connect({ host: '127.0.0.1', port: front.port });
+      const chunks: Buffer[] = [];
+      socket.pause();
+      socket.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      socket.once('error', reject);
+      socket.once('close', () => resolve(Buffer.concat(chunks)));
+      socket.write('GET /terminal HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+      setTimeout(() => socket.resume(), 75);
+    });
+    const end = raw.indexOf('\r\n\r\n');
+    expect(end).toBeGreaterThan(0);
+    expect(raw.subarray(0, end).toString('latin1')).toContain('Connection: close');
+    expect(raw.byteLength - end - 4).toBe(body.byteLength);
+  } finally {
+    await front.close();
+    await close(inner);
+  }
+});
+
 test('a close-delimited rejected upgrade streams until backend EOF', async () => {
   const inner = net.createServer((socket) => {
     socket.once('data', () => {

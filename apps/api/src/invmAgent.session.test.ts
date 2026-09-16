@@ -29,37 +29,37 @@ async function listen(sandboxId: string, handler: (socket: Socket) => void) {
 }
 
 test('a stalled CONNECT handshake times out and destroys the Unix socket', async () => {
-  let closed = false;
-  await listen('sbx_stalled_connect', (socket) => { socket.on('close', () => { closed = true; }); });
+  let markClosed!: () => void;
+  const closed = new Promise<void>((resolve) => { markClosed = resolve; });
+  await listen('sbx_stalled_connect', (socket) => { socket.once('close', markClosed); });
   await expect(_openSessionForTests('sbx_stalled_connect', 30)).rejects.toThrow('vsock CONNECT timeout');
-  await Bun.sleep(10);
-  expect(closed).toBe(true);
+  await Promise.race([closed, Bun.sleep(1_000).then(() => { throw new Error('timed-out CONNECT socket remained open'); })]);
 });
 
 test('an oversized CONNECT line is rejected without retaining unbounded bytes', async () => {
-  let closed = false;
+  let markClosed!: () => void;
+  const closed = new Promise<void>((resolve) => { markClosed = resolve; });
   await listen('sbx_long_connect', (socket) => {
     socket.write(Buffer.alloc(4_097, 0x61));
-    socket.on('close', () => { closed = true; });
+    socket.once('close', markClosed);
   });
   await expect(_openSessionForTests('sbx_long_connect', 100)).rejects.toThrow('CONNECT reply exceeds');
-  await Bun.sleep(10);
-  expect(closed).toBe(true);
+  await Promise.race([closed, Bun.sleep(1_000).then(() => { throw new Error('rejected CONNECT socket remained open'); })]);
 });
 
 test('a stalled guest acknowledgement and a post-connect abort both close the session', async () => {
-  let closed = false;
+  let markClosed!: () => void;
+  const closed = new Promise<void>((resolve) => { markClosed = resolve; });
   await listen('sbx_stalled_ack', (socket) => {
     socket.once('data', () => socket.write('OK 18047\n'));
-    socket.on('close', () => { closed = true; });
+    socket.once('close', markClosed);
   });
   const abort = new AbortController();
   const session = await _openSessionForTests('sbx_stalled_ack', 1_000, abort.signal);
   const read = session.readJSON();
   abort.abort();
   await expect(read).rejects.toMatchObject({ name: 'AbortError' });
-  await Bun.sleep(10);
-  expect(closed).toBe(true);
+  await Promise.race([closed, Bun.sleep(1_000).then(() => { throw new Error('aborted guest socket remained open'); })]);
 });
 
 test('a CONNECT reply may share a binary guest frame without applying the line cap to that tail', async () => {

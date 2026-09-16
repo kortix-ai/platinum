@@ -11,7 +11,7 @@ const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
 const fn = src.slice(src.indexOf('async function gracefulShutdown('), src.indexOf("process.on('SIGTERM'"));
 
 test('gracefulShutdown flushes the request meter after the drain and before the pools close', () => {
-  const drain = fn.indexOf('while (Date.now() < deadline && inFlight > 0)');
+  const drain = fn.indexOf('while (Date.now() < deadline && (inFlight > 0 || (transportFront?.diagnostics().transfers ?? 0) > 0))');
   const meter = fn.indexOf('await drainRequestUsage(5_000)');
   const pools = fn.indexOf('sql.end(');
   expect(drain).toBeGreaterThan(-1);
