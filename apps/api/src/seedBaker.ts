@@ -646,7 +646,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     captureAborts.set(cfg.snapshotName, aborts);
     if (aborts >= 3 && cfg.snapshotName.startsWith('stateful-')) {
       const tplId = cfg.snapshotName.slice('stateful-'.length);
-      await db.update(templates)
+      await dbGlobal.update(templates)
         .set({ capture: 'none', buildLogs: `stateful capture unmet ${aborts}x (${what}) — serving COLD (no warm snapshot, NOT failed)` })
         .where(eq(templates.id, tplId))
         .catch((e: any) => console.warn(`[seed-baker] failed to drop capture for ${tplId}: ${e?.message ?? e}`));

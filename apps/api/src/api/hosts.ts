@@ -4401,7 +4401,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // state<>'deprecated' rather than state='building': template.chunkify
       // completes against a 'ready' row and relies on this same write to
       // persist its manifest fields.
-      const ratified = await db.update(templates).set(updateSet)
+      // `templates` is global (db/ownership.ts) — a build's outcome is written
+      // once, in the home database, and reaches every region by replication.
+      const ratified = await dbGlobal.update(templates).set(updateSet)
         .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
         .returning({ id: templates.id });
       // A build that reaches 'failed' here has already exhausted its transient-retry
