@@ -53,8 +53,33 @@ function waitFor(key: string, timeoutMs: number): Promise<boolean> {
   });
 }
 
+// NOTIFY CLOCK. maybeWait's first act used to be a SELECT of the row's state
+// — in the request that had just WRITTEN that state a few milliseconds
+// earlier. The read existed for one race: a completion that landed between
+// the caller's commit and the wait. This map answers that race in process:
+// if this sandbox has been notified since the caller's write began, read now;
+// if not, nothing this CP knows of has changed the row, so sleep first and
+// read once on wake (or on the backstop, which still covers writers that do
+// not notify — the reconciler, another CP). Bounded, insertion-ordered; an
+// entry is re-inserted on update so eviction drops the least recently woken.
+const lastNotifyAt = new Map<string, number>();
+const NOTIFY_CLOCK_MAX = 50_000;
+function stamp(sandboxId: string): void {
+  if (lastNotifyAt.has(sandboxId)) lastNotifyAt.delete(sandboxId);
+  lastNotifyAt.set(sandboxId, Date.now());
+  if (lastNotifyAt.size > NOTIFY_CLOCK_MAX) {
+    const oldest = lastNotifyAt.keys().next().value;
+    if (oldest !== undefined) lastNotifyAt.delete(oldest);
+  }
+}
+/** True when notifySandbox(sandboxId) ran at or after `sinceMs` (Date.now() units). */
+export function sandboxNotifiedSince(sandboxId: string, sinceMs: number): boolean {
+  const t = lastNotifyAt.get(sandboxId);
+  return t !== undefined && t >= sinceMs;
+}
+
 /** A sandbox row changed (state, host, ip). Called after the write COMMITS. */
-export function notifySandbox(sandboxId: string): void { notify(`sbx:${sandboxId}`); }
+export function notifySandbox(sandboxId: string): void { stamp(sandboxId); notify(`sbx:${sandboxId}`); }
 /** A host command reached a terminal status. Called after the write COMMITS. */
 export function notifyCommand(commandId: string): void { notify(`cmd:${commandId}`); }
 
@@ -76,6 +101,7 @@ export function eventWaiterCount(): number {
 
 /** Test-only: release and forget every waiter. */
 export function resetSandboxEventsForTests(): void {
+  lastNotifyAt.clear();
   for (const set of waiters.values()) for (const fire of [...set]) { try { fire(); } catch {} }
   waiters.clear();
 }
