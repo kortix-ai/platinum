@@ -7,6 +7,7 @@ import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, juicefsVolumeOperations, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -4200,7 +4201,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const auditOrgId: string | null = !origCmd.sandboxId ? null
         : lockedSandboxRow?.id === origCmd.sandboxId ? lockedSandboxRow.orgId
         : (await db.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1))[0]?.orgId ?? null;
-      db.insert(auditEvents).values({
+      dbGlobal.insert(auditEvents).values({
         id: `aud_${ulid()}`,
         orgId: auditOrgId,
         apiKeyId: null,

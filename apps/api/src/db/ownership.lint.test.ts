@@ -23,12 +23,12 @@ for (const [ident, v] of Object.entries(schema)) if (is(v, PgTable) && GLOBAL_TA
 
 const ALLOWLIST = new Set<string>([
   // settlement + money paths: regional and global writes in one transaction today (split in the billing PR)
-  'api/hosts.ts:apiKeys', 'api/hosts.ts:auditEvents', 'api/hosts.ts:orgSecrets', 'api/hosts.ts:templates',
+  'api/hosts.ts:apiKeys', 'api/hosts.ts:orgSecrets', 'api/hosts.ts:templates',
   'api/auth.ts:apiKeys',
   'api/templates.ts:templates', 'seedBaker.ts:templates',
   'api/secrets.ts:orgSecrets', 'api/secrets.ts:orgSecretVersions', 'orgSecrets/rewrap.ts:orgSecretVersions',
   'api/apps.ts:apps', 'apps/rollout.ts:apps', 'api/providers.ts:cloudProviders',
-  'adminGate.ts:auditEvents', 'config.ts:appConfig',
+  'config.ts:appConfig',
 ]);
 
 function* files(dir: string): Generator<string> {
