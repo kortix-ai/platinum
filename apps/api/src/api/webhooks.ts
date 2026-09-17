@@ -16,7 +16,7 @@ import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { audit } from '../audit';
 import { orgScope } from './_helpers';
-import { assertDeliverableUrl, deliverToHook, WEBHOOK_EVENTS } from '../webhookEmitter';
+import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { encrypt } from '../secrets';
 import type { AuthCtx } from '../auth';
 
@@ -49,6 +49,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(webhooks).values({
       id, orgId: auth.orgId, url: body.url, secretEnc: encrypt(body.secret), events: body.events,
     });
+    invalidateWebhookSubs(auth.orgId);
     await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: id,
       metadata: { url: body.url, events: body.events } });
     return c.json({ id, url: body.url, events: body.events, secret_returned_once: body.secret }, 201);
@@ -79,8 +80,9 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const deleted = await db.delete(webhooks).where(and(
       eq(webhooks.id, id),
       orgScope(auth, webhooks),
-    )).returning({ id: webhooks.id });
+    )).returning({ id: webhooks.id, orgId: webhooks.orgId });
     if (!deleted.length) return c.json({ error: 'webhook not found' }, 404);
+    invalidateWebhookSubs(deleted[0].orgId);
     await audit(c, 'webhook.deleted', { resourceType: 'webhook', resourceId: c.req.param('id'),
       metadata: {} });
     return c.json({ ok: true });
@@ -109,8 +111,9 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [updated] = await db.update(webhooks).set(patch).where(and(
       eq(webhooks.id, id),
       orgScope(auth, webhooks),
-    )).returning({ id: webhooks.id, url: webhooks.url, events: webhooks.events, enabled: webhooks.enabled });
+    )).returning({ id: webhooks.id, url: webhooks.url, events: webhooks.events, enabled: webhooks.enabled, orgId: webhooks.orgId });
     if (!updated) return c.json({ error: 'webhook not found' }, 404);
+    invalidateWebhookSubs(updated.orgId);
     await audit(c, 'webhook.updated', { resourceType: 'webhook', resourceId: c.req.param('id'),
       metadata: { fields: Object.keys(patch) } });
     return c.json(updated);

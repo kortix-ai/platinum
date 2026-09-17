@@ -226,15 +226,37 @@ async function deliver(
 // Insert delivery rows for every matching subscription, then attempt each.
 // The row exists from t=0 so even a process crash before fetch() leaves a
 // trace the retry loop will pick up.
+// SUBSCRIPTION CACHE. fireWebhook runs on every sandbox state transition, and
+// the first thing it did was SELECT the org's subscriptions — one statement per
+// event whether or not the org has a single webhook, and almost no org does.
+// Traced on the us-east CP: four of these per create/stop/start/delete cycle,
+// each holding a pool connection for one round trip to the database. The row
+// set changes only through api/webhooks.ts, which evicts here on every write,
+// so the TTL is a backstop for a second CP process during a swap, not the
+// coherence mechanism. Empty results are cached too — that is the common case.
+const SUBS_TTL_MS = 10_000;
+const subsCache = new Map<string, { rows: any[]; expires: number }>();
+export function invalidateWebhookSubs(orgId: string): void { subsCache.delete(orgId); }
+export function __resetWebhookSubsCacheForTests(): void { subsCache.clear(); }
+export async function enabledSubscriptions(orgId: string): Promise<any[]> {
+  const now = Date.now();
+  const hit = subsCache.get(orgId);
+  if (hit && hit.expires > now) return hit.rows;
+  const rows = await db.execute(sql`
+    SELECT id, url, secret, secret_enc, events FROM ${webhooks}
+     WHERE org_id = ${orgId} AND enabled = true
+  `) as any;
+  subsCache.set(orgId, { rows, expires: now + SUBS_TTL_MS });
+  if (subsCache.size > 10_000) {
+    for (const [k, v] of subsCache) { if (v.expires < now) subsCache.delete(k); if (subsCache.size < 5_000) break; }
+  }
+  return rows;
+}
+
 export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<string, unknown>): void {
   (async () => {
     let subs: any[];
-    try {
-      subs = await db.execute(sql`
-        SELECT id, url, secret, secret_enc, events FROM ${webhooks}
-         WHERE org_id = ${orgId} AND enabled = true
-      `) as any;
-    } catch { return; }
+    try { subs = await enabledSubscriptions(orgId); } catch { return; }
     const matching = subs.filter(s => {
       const ev = s.events ?? [];
       return ev.length === 0 || ev.includes('*') || ev.includes(event);

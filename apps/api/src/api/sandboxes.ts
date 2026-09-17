@@ -15,6 +15,7 @@ import {
 } from './network';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
+import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
@@ -3937,7 +3938,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // route was six sequential database reads (150 ms on prod at 14 ms each;
     // ~550 ms from a US control plane on the Frankfurt database), and nothing
     // after the row load depends on anything else after it.
-    //   - the template's name (the list endpoint adds the same field)
+    //   - the template's name (the list endpoint adds the same field), through
+    //     the 5 s by-id cache in templateNames.ts
     //   - the guest readiness probe, only while readiness is pending and the
     //     sandbox is young — otherwise this answers from a cache the host only
     //     refreshes every 30 s, which is what made a 6 s-ready sandbox report
@@ -3945,13 +3947,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //     guest RPCs.
     //   - the volume attachment manifest
     const [tpl, fresh, volumeAttachments] = await Promise.all([
-      sbx.templateId
-        ? db.select({ name: templates.name }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1).then((r) => r[0] ?? null)
-        : Promise.resolve(null),
+      sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
       currentVolumeAttachmentManifest(sbx.id),
     ]);
-    if (tpl) (fresh as any).templateName = tpl.name;
+    if (tpl !== null) (fresh as any).templateName = tpl;
     return c.json({
       ...withPublicRegion(fresh),
       // `state` and `error` are here because without them a hung mount was
