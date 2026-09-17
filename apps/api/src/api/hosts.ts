@@ -3645,23 +3645,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // running. Publish their attachment row and the legacy single-attach
           // projection together with that causal completion, never at request
           // admission time.
-          await tx.execute(sql`
-            UPDATE ${volumeAttachments} a
-               SET state = 'attached',
-                   attached_at = COALESCE(a.attached_at, NOW()),
-                   updated_at = NOW(),
-                   error = NULL
-              FROM ${volumes} v
-             WHERE a.volume_id = v.id
-               AND a.sandbox_id = ${u.sandboxId}
-               AND a.state = 'pending'
-               AND a.detached_at IS NULL
-               AND v.type = 'local'
-          `);
-          await tx.update(volumes).set({ state: 'attached', attachedAt: new Date() }).where(and(
-            eq(volumes.attachedTo, u.sandboxId),
-            eq(volumes.type, 'local'),
-          ));
+          // Two independent writes, one round trip: pipelined on the
+          // transaction's connection (postgres.js), same commit either way.
+          await Promise.all([
+            tx.execute(sql`
+              UPDATE ${volumeAttachments} a
+                 SET state = 'attached',
+                     attached_at = COALESCE(a.attached_at, NOW()),
+                     updated_at = NOW(),
+                     error = NULL
+                FROM ${volumes} v
+               WHERE a.volume_id = v.id
+                 AND a.sandbox_id = ${u.sandboxId}
+                 AND a.state = 'pending'
+                 AND a.detached_at IS NULL
+                 AND v.type = 'local'
+            `),
+            tx.update(volumes).set({ state: 'attached', attachedAt: new Date() }).where(and(
+              eq(volumes.attachedTo, u.sandboxId),
+              eq(volumes.type, 'local'),
+            )),
+          ]);
         }
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && u.snapCaptureToken) {
           // The async S3 publisher presents this exact command id. It is the

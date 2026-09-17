@@ -3305,7 +3305,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // blip in that window minted a permanently free sandbox that the
       // reconciler could only adopt later at now(), forfeiting everything it had
       // already run. A sandbox row and its meter are now one write.
-      await ensureWatermark(sbxId, new Date(), tx);
+      // Issued now, awaited together with the command INSERT below: the two
+      // are independent writes on the transaction's one connection, so they
+      // travel as one round trip instead of two (postgres.js pipelines). The
+      // early catch only prevents an unhandled rejection if something between
+      // here and that await throws first; the await still surfaces the error.
+      const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
+      watermarkWrite.catch(() => {});
 
       // Idempotency record, in the SAME transaction as the sandbox row and in
       // the success arm ONLY. Every soft-failure outcome above returns before
@@ -3495,6 +3501,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               manifestS3Bucket: manifestBucketForPlacement ?? undefined,
               totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
+      await watermarkWrite;
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
     }), { alsoRetry: isVsockCidCollision }));

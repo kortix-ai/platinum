@@ -481,6 +481,22 @@ export function stopVisibilityTimeoutS(ramMb: number | null | undefined): number
   return hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S;
 }
 
+/**
+ * The SAME deadline as stopVisibilityTimeoutS, as a SQL expression over a
+ * ram_mb column — for the one-statement stop claim (sandboxStopAdmission.ts),
+ * where the row's RAM is only known inside the statement that claims it.
+ * Kept next to the TypeScript so the two cannot drift unnoticed;
+ * sandboxStopAdmission.visibility.int.test.ts evaluates both over a sweep of
+ * sizes and requires them equal.
+ */
+export function stopVisibilityTimeoutSql(ramMb: SQL): SQL {
+  const n = (v: number) => sql.raw(String(v));
+  return sql`(CASE
+    WHEN (${ramMb}) IS NULL OR (${ramMb}) <= 0 THEN ${n(PREFAULT_HOST_CEILING_S + STOP_WORK_SLACK_S)}
+    ELSE LEAST(CEIL(${n(PREFAULT_HOST_FLOOR_S)} + ((${ramMb})::numeric * ${n(PREFAULT_HOST_S_PER_GIB)}) / 1024), ${n(PREFAULT_HOST_CEILING_S)})::int + ${n(STOP_WORK_SLACK_S)}
+  END)`;
+}
+
 /** Visibility timeout for sandbox.start on a sandbox with a `diskGb` rootfs: the
  *  op table's value for the resume itself, plus the staging clone this start may
  *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop. */
@@ -824,7 +840,7 @@ export function isFreshTapOp(op: string): boolean {
 }
 
 import { ulid } from 'ulid';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
@@ -1008,7 +1024,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
   }
   if ((payload as Record<string, unknown>).egress != null) return payload; // caller was explicit
   const meta = target?.metadata;
-  const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx);
+  const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx, { noLiveBindings: !target?.hasLiveSecrets });
   return Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload;
 }
 
