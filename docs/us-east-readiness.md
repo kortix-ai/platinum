@@ -16,16 +16,18 @@ Status on 2026-09-17, measured on the real boxes (CP VPS + node at Hivelocity OG
 | **A Frankfurt outage does not slow this region** | with the global database firewalled off: create 920 ms, stop 496, start 508, delete 309, exec 63, GET 46 — against 50.1 s / 5.1 / 5.3 / 5.6 before the breaker and audit outbox |
 | **Health is observable** | replication lag, both outbox backlogs, circuit state and refusals on `/metrics`; the scrape answers during an outage (2 s cap on its one global read) |
 | **The rig database is closed** | local Postgres bound to localhost; nothing off-box used it |
+| **A customer can use an image the region has never seen** | `POST /v1/sandboxes` with an image spec: pull, build on a US host, chunks to the US bucket, boot — 6.3 s cold, 940 ms for the next one; the row lands `ready` with no host pin and its manifest in `platinum-prod-us` |
 
 ## Not ready
 
 1. **One host, one control plane.** `aec_hosts_total 1`. A node failure is a regional outage; a CP failure is a regional outage. Production needs at least two of each, and the placement/drain paths need to be exercised with more than one host in-region.
-2. **No warm pool.** Every US create is a cold boot, so US users pay ~550 ms of guest boot that EU users with a warm snapshot do not. The seed baker correctly refuses to bake templates that are not resident here; the pool follows from item 3.
-3. **One template is replicated.** The templates customers actually use must be replicated into `platinum-prod-us` (and their pools baked) before anyone is routed here.
+2. **Templates built in EU are not here.** A template is only usable in the region that holds its chunks. Building in-region works and is fast; *replicating* an existing EU template is a per-template admin call. Anyone routed here who expects their existing templates must have them replicated first.
+
+   Not a gap, despite what this document said earlier: **no warm pool is missing in us-east, because no region has one.** `SNAPSHOT_CONFIGS` names `kortix-computer`, which no longer exists in the catalogue, and the dynamic list is empty — there are zero `warm-*` templates and zero pool sandboxes fleet-wide. EU production cold-boots too. Warming is worth doing, but it is a fleet-wide improvement, not a US deficit.
 4. **The org-secret keyring is unset.** `PT_SECRETS_ACTIVE_KID` is absent, so `/v1/secrets/*` and sealed host leases answer 503 (the host retries ~155 times an hour, harmlessly). This is deliberate rather than half-configured: the ciphertext lives in the **global** `org_secret_versions`, so a regional control plane must carry the **same** keyring as the home region. A different key here would write secrets the home region cannot read.
 5. **No private network.** The Hivelocity VLAN still passes no frames between the CP VPS and the node, so CP↔node traffic uses public addresses. The cutover (node `PT_INTERNAL_IP`, vsock cert SAN, edge database route) is written and waiting on their side.
 6. **The multi-region code is not merged.** It lives on `us-east/integration` as a stack of pull requests. Production runs `main`.
-7. **Host-pinned templates cannot be registered from a regional control plane.** `templates.host_id` has a foreign key to the regional `hosts` table while the catalogue is global. Unpinned templates (CAS + `template_regions`) are unaffected; see `docs/multi-region-db.md`.
+7. **A build whose chunks never reach object storage now fails in a regional control plane** instead of falling back to a host pin, because the global catalogue cannot name a regional host. That is deliberate (`templateHostPin.ts`), but it means S3 credentials on a regional host are load-bearing: if they break, builds fail loudly rather than degrading.
 
 ## What a launch checklist looks like from here
 
