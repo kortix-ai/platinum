@@ -45,6 +45,27 @@ PlanetScale Postgres documents publications and replication slots (outbound). It
 - **Regional database unreachable:** that region is down, others are unaffected.
 - **A CP crashes:** nothing lives in process; the two databases hold every committed fact.
 
+## What is centralized, and what is asked for
+
+A customer and an operator both expect one place to look. Three different things sit behind that expectation, and they do not need the same answer.
+
+**Money is already one place.** `credit_accounts`, `billing_invoices`, `billing_orders`, `billing_payment_methods`, spend limits and the ledger are global tables. Regional metering never touches them directly: it writes `billing_settlement_outbox` in its own transaction and the shipper applies each row in the global database exactly once (`billing_settlement_claims`). An org's balance and its period usage are one number wherever the compute burned. Account work — top-ups, invoices, spend-limit sweeps, order expiry — runs under the home region's leader only.
+
+**Identity and configuration are already one place.** Organisations, users, API keys, the template catalogue, org secrets, webhooks and `app_config` are global; every region reads them from a local replica and writes them through `dbGlobal`.
+
+**The index is not, and that is deliberate.** `sandboxes`, `hosts`, `host_commands` and the metering rows are regional, because that is what keeps a create at 0.9 s instead of 4 s. So:
+
+| the question | how it is answered |
+|---|---|
+| "act on this sandbox" | one endpoint. `/v1/sandboxes/:id/*` is forwarded server-side to the owning region with the caller's own credential (`crossRegionProxy.ts`). WebSocket upgrades are not tunnelled and fail with a clear cross-region error. |
+| "list everything" | `?regions=all` fans out to the other regions in parallel and merges, newest first (`regionFanout.ts`). Opt-in, so the default shape stays the SDK contract. |
+| "which regions answered" | always reported. A region that times out or errors is named in `regions.unavailable`; a fleet view that silently drops a region looks exactly like a region with nothing in it. |
+| "how much capacity" | per region by nature — hosts are physical. `?regions=all` on the admin host list merges them. |
+
+Fan-out costs one extra round trip (~90 ms EU↔US), bounded by `PT_FANOUT_TIMEOUT_MS`. It needs each region's API origin to be resolvable: the regions map (`placement.regions`) either carries `api_origin` per region or the origin is derived as `<region>.<PT_API_HOST>`, which is why the home region — served from the apex — must name its origin explicitly.
+
+If regions ever outnumber what a fan-out should ask on a page render, the next step is a small global projection of the index (id, org, region, state, timestamps) fed by the same outbox pattern as audit and settlement — lists and counts from one table, detail and actions still from the owning region. It is not needed at two regions and it buys eventual consistency it would then have to reconcile.
+
 ## Watching it
 
 Two things can fall behind without any request failing: the subscription (stale keys, tiers, templates) and the settlement shipper (unbilled usage). Both are on the admin-only `/metrics` of every control plane (`regionHealth.ts`):
