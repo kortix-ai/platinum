@@ -9,3 +9,12 @@ export const PT_REGION =
   (process.env.PT_REGION
     ?? (process.env.PT_LEADER_SCOPE?.startsWith('region:') ? process.env.PT_LEADER_SCOPE.slice('region:'.length) : ''))
     .trim();
+
+// THE HOME REGION owns the global database: accounts, keys, organisations,
+// the template catalogue, configuration, webhooks, audit, money
+// (db/ownership.ts). Global-scope leadership — the workers that write those
+// tables — is only offered to control planes running there; a regional
+// control plane reads the replicated copies and writes through dbGlobal.
+// Unset PT_REGION (single-region deployments, dev, tests) is the home region.
+export const PT_HOME_REGION = (process.env.PT_HOME_REGION ?? 'eu-west').trim();
+export function isHomeRegion(): boolean { return PT_REGION === '' || PT_REGION === PT_HOME_REGION; }

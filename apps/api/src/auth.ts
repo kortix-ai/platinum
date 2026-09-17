@@ -16,6 +16,7 @@
 // else. Per-org role (owner/admin/member) lives in `orgRole`.
 
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
@@ -370,7 +371,7 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       orgRole = m.role as AuthCtx['orgRole'];
     }
     if (shouldTouch('key:' + key.id)) {
-      db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
+      dbGlobal.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
         .execute().catch(() => {});  // UX hint, not load-bearing
     }
     // Host-bound keys (minted by /register when authed by a bootstrap token,
@@ -483,7 +484,7 @@ function logAdminTokenUse(req: Request | undefined): void {
   }
   // Fire-and-forget; we can't (and shouldn't) block auth on an audit row.
   getAdminOrgId().then((orgId) =>
-    db.insert(auditEvents).values({
+    dbGlobal.insert(auditEvents).values({
       id: `aud_${ulid()}`,
       orgId,
       apiKeyId: null,
