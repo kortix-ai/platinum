@@ -22,6 +22,7 @@
 // buffer on every blue-green deploy.
 
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { auditEvents } from './db/schema';
 import { ulid } from 'ulid';
 import { clientIpFromHeaders } from './rateLimit';
@@ -95,7 +96,7 @@ export function flushAudit(): Promise<void> {
       while (buffer.length > 0) {
         const batch = buffer.splice(0, 500);
         try {
-          await db.insert(auditEvents).values(batch);
+          await dbGlobal.insert(auditEvents).values(batch);
         } catch {
           // The batch failed as a unit. Retry per-row so one poison/constraint
           // row can't take out its 499 neighbours; on a connection-level fault
@@ -103,7 +104,7 @@ export function flushAudit(): Promise<void> {
           // if the outage is long).
           let dropped = 0;
           for (let i = 0; i < batch.length; i++) {
-            try { await db.insert(auditEvents).values(batch[i]); }
+            try { await dbGlobal.insert(auditEvents).values(batch[i]); }
             catch (e2: any) {
               if (isTransient(e2)) { buffer.unshift(...batch.slice(i)); return; }
               dropped++;
@@ -161,7 +162,7 @@ function toInsert(r: AuditRow): PendingRow {
 export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promise<void> {
   const insert = toInsert(row);
   if (opts?.sync) {
-    try { await db.insert(auditEvents).values(insert); }
+    try { await dbGlobal.insert(auditEvents).values(insert); }
     catch (e: any) { console.warn('[audit] sync write failed:', e?.message); }
     return;
   }

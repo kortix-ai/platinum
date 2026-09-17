@@ -360,6 +360,22 @@ export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url,
 }), dbPrepare));
 export const dbControl = drizzle(sqlControl, { schema });
 
+/**
+ * A client to ANOTHER database with exactly this file's options (retry proxy,
+ * prepared statements, lifetimes). Used by db/global.ts for the home region's
+ * database when a regional control plane runs against its own. Not counted in
+ * the pool budget above — that budget is per SERVER, and this one is a
+ * different server.
+ */
+export function makeClient(dbUrl: string, max: number, applicationName: string): { sql: ReturnType<typeof postgres>; db: ReturnType<typeof drizzle<typeof schema>> } {
+  const s = withReadOnlyRetry(withPreparedStatements(postgres(dbUrl, {
+    ...baseOpts,
+    max,
+    connection: { application_name: applicationName } as any,
+  }), dbPrepareFor(dbUrl)));
+  return { sql: s, db: drizzle(s, { schema }) };
+}
+
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under
 // systemd Restart=always so it's visible in `systemctl status` / external /health —
 // never silently bind :3000 and run as a follower with dead singletons (no

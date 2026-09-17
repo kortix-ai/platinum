@@ -26,6 +26,7 @@
 // rewriting, and a chunk already present in the target (shared with another
 // template) is skipped, which is most of them once a few templates are over.
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { sql } from 'drizzle-orm';
 import { bucketForRegion } from './regions';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
@@ -152,7 +153,7 @@ export async function replicateTemplate(
   const manifestKey = tpl.manifestS3Key;
   const { source, target } = stores ?? pickStores(home, targetBucket);
 
-  await db.execute(sql`
+  await dbGlobal.execute(sql`
     INSERT INTO template_regions (template_id, region, bucket, manifest_key, state, chunks_total, chunks_copied, bytes_copied, error, started_at, updated_at)
     VALUES (${tpl.id}, ${region}, ${targetBucket}, ${manifestKey}, 'replicating', NULL, 0, 0, NULL, now(), now())
     ON CONFLICT (template_id, region) DO UPDATE
@@ -162,7 +163,7 @@ export async function replicateTemplate(
 
   let chunksCopied = 0, chunksSkipped = 0, objectsCopied = 0, bytesCopied = 0, chunksTotal = 0;
   const progress = async () => {
-    await db.execute(sql`
+    await dbGlobal.execute(sql`
       UPDATE template_regions SET chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, updated_at = now()
        WHERE template_id = ${tpl.id} AND region = ${region}
     `);
@@ -212,14 +213,14 @@ export async function replicateTemplate(
     await target.write(manifestKey, manifestText);
     objectsCopied++; bytesCopied += manifestText.length;
 
-    await db.execute(sql`
+    await dbGlobal.execute(sql`
       UPDATE template_regions SET state = 'ready', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = NULL, updated_at = now()
        WHERE template_id = ${tpl.id} AND region = ${region}
     `);
     return { templateId: tpl.id, region, bucket: targetBucket, manifestKey, chunksTotal, chunksCopied, chunksSkipped, objectsCopied, bytesCopied, ms: Date.now() - t0 };
   } catch (e: any) {
     const msg = String(e?.message ?? e).slice(0, 2000);
-    await db.execute(sql`
+    await dbGlobal.execute(sql`
       UPDATE template_regions SET state = 'failed', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = ${msg}, updated_at = now()
        WHERE template_id = ${tpl.id} AND region = ${region}
     `).catch(() => {});

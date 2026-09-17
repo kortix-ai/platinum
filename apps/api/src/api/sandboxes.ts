@@ -14,6 +14,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -2669,7 +2670,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // row write instead of N row-lock contentions — the baker only needs
     // minute-granularity recency, not per-spawn precision.
     fireForget('bump-last-used',
-      db.update(templates).set({ lastUsedAt: new Date() })
+      dbGlobal.update(templates).set({ lastUsedAt: new Date() })
         .where(sqlExpr`${templates.id} = ${tpl.id} AND (${templates.lastUsedAt} IS NULL OR ${templates.lastUsedAt} < now() - interval '2 minutes')`)
         .then(() => undefined)
         .catch((e: any) => console.warn(`[spawn] last_used bump ${tpl.id}: ${e?.message ?? e}`)));
@@ -7653,7 +7654,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (payload.s !== id) return c.json({ error: 'token does not belong to sandbox' }, 403);
     } catch { return c.json({ error: 'malformed token' }, 400); }
     const { tokenRevocations } = await import('../db/schema');
-    await db.insert(tokenRevocations)
+    await dbGlobal.insert(tokenRevocations)
       .values({ token: body.token, reason: body.reason ?? null })
       .onConflictDoNothing();
     // Push the revocation to every edge proxy via NOTIFY — no more
