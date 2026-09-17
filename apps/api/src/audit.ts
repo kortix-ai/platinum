@@ -22,8 +22,8 @@
 // buffer on every blue-green deploy.
 
 import { db } from './db/client';
-import { dbGlobal } from './db/global';
-import { auditEvents } from './db/schema';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
 import { clientIpFromHeaders } from './rateLimit';
 import type { AuthCtx } from './auth';
@@ -162,12 +162,38 @@ function toInsert(r: AuditRow): PendingRow {
 export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promise<void> {
   const insert = toInsert(row);
   if (opts?.sync) {
+    // The guarantee a sync audit buys is "durably recorded before the response".
+    // In the home region that is one local INSERT. In ANY OTHER region the same
+    // INSERT is a transatlantic round trip on the request path — ~90 ms per
+    // create/stop/start/delete when the link is healthy, and a 5 s stall per
+    // call when it is not (us-east, 2026-09-17, Frankfurt firewalled off:
+    // create 50 s, stop 5.1 s). So keep the guarantee and move where it is
+    // paid: commit the row HERE, durably, and let auditOutboxShip.ts carry it
+    // to the global audit_events. The id travels with it, so shipping is
+    // idempotent and the event can be neither lost nor duplicated.
+    if (GLOBAL_DB_IS_SEPARATE) {
+      try {
+        await db.insert(auditOutbox).values({ id: insert.id as string, payload: insert as unknown as Record<string, unknown> });
+        nudgeAuditShipper();
+        return;
+      } catch (e: any) {
+        // The REGIONAL database failing is this region's own outage; fall
+        // through to the global write rather than dropping a security event.
+        console.warn('[audit] regional outbox write failed, trying the global database:', e?.message);
+      }
+    }
     try { await dbGlobal.insert(auditEvents).values(insert); }
     catch (e: any) { console.warn('[audit] sync write failed:', e?.message); }
     return;
   }
   enqueue(insert);
 }
+
+// Set by auditOutboxShip.startAuditOutboxShipper() so a sync audit can wake the
+// shipper instead of waiting up to its poll interval. A no-op on a control
+// plane that is not the region leader, and before the shipper starts.
+let nudgeAuditShipper: () => void = () => {};
+export function setAuditShipperNudge(fn: () => void) { nudgeAuditShipper = fn; }
 
 export function actorTypeOf(auth: AuthCtx): ActorType {
   if (auth.sessionId) return 'user';
