@@ -5943,21 +5943,38 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			if out, err := exec.Command("truncate", "-s", target, overlayPath).CombinedOutput(); err != nil {
 				return "", fmt.Errorf("grow rootfs truncate %s: %w: %s", target, err, out)
 			}
-			// resize2fs refuses an unchecked fs; the cloned template is clean but
-			// e2fsck -fy is cheap insurance (non-zero exit just means it tidied).
-			// TIMED SEPARATELY: fsck cost scales with INODE count, not extents or
-			// bytes, so on an image with a large node_modules it can dominate a
-			// stage that reads as "clone". Measured 2026-08-09, this branch fires
-			// on only ~22% of clones and almost always grows to 4G — so it is
-			// probably NOT the 20-40 s, but "probably" is why it gets its own number.
-			tF := time.Now()
-			_ = exec.Command("e2fsck", "-fy", overlayPath).Run()
-			msFsck = time.Since(tF).Milliseconds()
+			// resize2fs is its OWN gate: it refuses a filesystem that needs
+			// checking ("Please run 'e2fsck -f' first") and changes nothing. So
+			// try the grow first and pay for a check only when it says to. The
+			// image being grown is a fresh reflink clone of a template that was
+			// never mounted read-write here, so the check virtually always found
+			// nothing — and it is not free: 26 ms on a 1 GiB template, 41 ms on
+			// the US stack's default, on EVERY create that grows (measured
+			// 2026-09-17, 3 rounds each: 45 ms with the check, 19 ms without).
+			//
+			// TIMED SEPARATELY, because fsck cost scales with INODE count, not
+			// bytes: on an image with a large node_modules a fallback check can
+			// dominate a stage that reads as "clone".
 			tR := time.Now()
-			if out, err := exec.Command("resize2fs", overlayPath).CombinedOutput(); err != nil {
-				return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err, out)
-			}
+			out, err := exec.Command("resize2fs", overlayPath).CombinedOutput()
 			msResize = time.Since(tR).Milliseconds()
+			if err != nil {
+				// Only now: check, then grow again. A second failure is real.
+				tF := time.Now()
+				fsckOut, fsckErr := exec.Command("e2fsck", "-fy", overlayPath).CombinedOutput()
+				msFsck = time.Since(tF).Milliseconds()
+				// e2fsck exits non-zero when it CORRECTED something (1) or wants a
+				// reboot (2) — on a fresh clone of a template that is a finding
+				// about the template, so say so with what it printed.
+				log.Printf("[host-agent] %s resize2fs asked for a check (%s) — e2fsck %dms corrected=%v: %s",
+					sandboxID, strings.TrimSpace(lastLine(string(out))), msFsck, fsckErr != nil,
+					strings.TrimSpace(lastLine(string(fsckOut))))
+				tR2 := time.Now()
+				if out2, err2 := exec.Command("resize2fs", overlayPath).CombinedOutput(); err2 != nil {
+					return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err2, out2)
+				}
+				msResize += time.Since(tR2).Milliseconds()
+			}
 			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
 		}
 	}
