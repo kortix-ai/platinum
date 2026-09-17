@@ -3582,3 +3582,45 @@ export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
   pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
   quantityCk:      check('billing_usage_export_rollup_quantity_ck', sql`${t.deliveredQuantity} > 0 and ${t.deliveredEvents} > 0`),
 }));
+
+// ── Settlement outbox: the regional half of a flush hands the global half over ──
+//
+// A flush (billingFinalize) advances the sandbox's watermark and writes its
+// usage rows in the REGION's database. What that interval is worth — the
+// period accrual and the credit debit — lives in the GLOBAL database
+// (db/ownership.ts) and cannot share the transaction. So the flush records
+// what it owes as one row here, keyed by the usage idempotency key (the same
+// key the ledger dedups on), and billingSettlementShip moves it: right after
+// the flush's own transaction commits when it owns one, otherwise the region's
+// shipper loop. Shipping is at-least-once; the claims table below makes the
+// global side apply exactly once.
+export const billingSettlementOutbox = pgTable('billing_settlement_outbox', {
+  key:         text('key').primaryKey(),
+  sandboxId:   text('sandbox_id').notNull(),
+  orgId:       text('org_id').notNull(),
+  userId:      text('user_id'),
+  periodStart: timestamp('period_start', { withTimezone: true }).notNull(),
+  micros:      bigint('micros', { mode: 'number' }).notNull(),
+  settles:     integer('settles').notNull().default(1),
+  /** Debit the org's credits (enforcement covers this org). */
+  enforced:    boolean('enforced').notNull(),
+  /** Add the delta to billing_usage_period_org/user (the accumulators sink is on). */
+  accrue:      boolean('accrue').notNull(),
+  metadata:    jsonb('metadata'),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  shippedAt:   timestamp('shipped_at', { withTimezone: true }),
+  attempts:    integer('attempts').notNull().default(0),
+  lastError:   text('last_error'),
+}, (t) => ({
+  pendingIdx: index('billing_settlement_outbox_pending_idx').on(t.createdAt).where(sql`${t.shippedAt} IS NULL`),
+}));
+
+// GLOBAL. One row per settlement key that has been applied to the period
+// tables and the ledger. The INSERT ... ON CONFLICT DO NOTHING RETURNING on
+// this table is the exactly-once gate for a shipment that is retried after a
+// lost acknowledgement.
+export const billingSettlementClaims = pgTable('billing_settlement_claims', {
+  key:       text('key').primaryKey(),
+  orgId:     text('org_id').notNull(),
+  appliedAt: timestamp('applied_at', { withTimezone: true }).defaultNow().notNull(),
+});
