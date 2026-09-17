@@ -897,6 +897,12 @@ export class ShaPrefixSet {
   /** Non-hex or wrong-length SHAs — expected empty; keeps exact Set parity. */
   private readonly odd = new Set<string>();
 
+  /** Bytes this structure holds for its entries — the number the sweep's memory
+   *  budget actually pays. Deterministic (the backing array's length), unlike an
+   *  RSS delta, which is whatever the allocator and the collector were doing at
+   *  the moment of measurement. */
+  get byteLength(): number { return this.buf.byteLength; }
+
   private static prefix(sha: string): bigint | null {
     if (sha.length !== 64) return null;
     let v = 0n;
