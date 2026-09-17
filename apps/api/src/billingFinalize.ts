@@ -456,6 +456,14 @@ export async function finalizeInterval(args: {
   prices?: SamplePrices;
   tx?: TxLike;
   flags?: GateFlags;
+  /**
+   * Leave the global half (period accrual, debit) to the region's shipper
+   * instead of shipping before returning. For callers whose response does
+   * not depend on the settled state — the delete route answers 'stopping'
+   * either way — this keeps a round trip to the home database off the
+   * request. The rows are committed with the claim regardless.
+   */
+  shipLater?: boolean;
 }): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const prices = args.prices ?? livePrices();
@@ -903,10 +911,11 @@ export async function finalizeInterval(args: {
   // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
   const result = await (args.tx ? args.tx.transaction(run) : db.transaction(run));
   if (!result.settlement) return result;
-  if (args.tx) {
-    // Inside a caller's transaction: the outbox row is not visible until that
-    // commits. The shipper picks it up on its next pass; nudge it so the pass
-    // is soon rather than at the next tick.
+  if (args.tx || args.shipLater) {
+    // Inside a caller's transaction the outbox row is not visible until that
+    // commits; a caller that asked to ship later does not wait either way.
+    // The shipper picks it up on its next pass; nudge it so the pass is soon
+    // rather than at the next tick.
     nudgeSettlementShipper();
     return result;
   }
