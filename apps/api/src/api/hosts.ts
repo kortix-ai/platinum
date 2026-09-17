@@ -3428,6 +3428,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
     let sandboxStateUpdateCausallyOwned = false;
+    // Set inside the transaction, read after it: the committed transition,
+    // handed to the waiters on the event.
+    let appliedStateRow: { state: string } | undefined;
     const rebuildVolumeGraphOps = new Set([
       'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
       'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
@@ -3962,7 +3965,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id });
+          .returning({ id: sandboxes.id, state: sandboxes.state });
+        appliedStateRow = appliedState[0];
         // The command row is still finalized above, but every effect below
         // (capacity release, billing flush, attachment replay, webhooks) belongs
         // to the state transition.  A stale stop that lost the causal guard must
@@ -4029,7 +4033,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
     notifyCommand(body.commandId);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
-    if (changedSandboxId) notifySandbox(changedSandboxId);
+    if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
 
     // Shared Volume handoff is intentionally after the completion transaction:
     // the host must observe a committed running row before it receives a
