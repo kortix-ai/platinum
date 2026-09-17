@@ -268,6 +268,12 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    host control-plane gate: \$actual_cp\"
     fi
+    # Install the Bun the synced apps require BEFORE the synced source lands in
+    # /opt/platinum. Every gate below can exit the roll; anything that restarts
+    # the edge afterwards (reboot, restart-edge-proxy.sh, a crash) must find a
+    # runtime that matches the source on disk. Run from staging so a failed
+    # install leaves /opt/platinum untouched. Idempotent.
+    sudo bash /tmp/pt-staging/infra/scripts/install-host-bun.sh
     sudo rsync -aq \
       --filter='protect node_modules' \
       --filter='protect dist' \
@@ -497,7 +503,7 @@ for H in "${HOSTS[@]}"; do
     # links (EACCES/EEXIST) and aborting before the agent restart. Normalize the
     # existing dependency tree before the lockfile-pinned install.
     sudo chown -R platinum:platinum /opt/platinum/apps/edge/node_modules
-    sudo /opt/platinum/infra/scripts/install-host-bun.sh
+    # Bun was installed before the source sync above.
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile
     sudo /opt/platinum/infra/scripts/render-edge-env.sh /etc/platinum/host.env /etc/platinum/edge-proxy.env

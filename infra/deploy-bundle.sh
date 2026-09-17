@@ -17,6 +17,12 @@
 
 set -euo pipefail
 
+# The control-plane Bun runtime floor (bunRuntime.ts: streamed HTTP responses
+# are unbounded when a client stalls below this). One variable, referenced
+# everywhere below, so a future bump never drifts between the install call,
+# the marker path and the post-install version check.
+PT_CP_BUN_VERSION="${PT_CP_BUN_VERSION:-1.4.2}"
+
 if [ "$#" -lt 1 ]; then echo "usage: $0 <cp-ssh-host> [<cp-ssh-host> ...]" >&2; exit 2; fi
 CP_HOSTS=("$@")
 case "${PT_ALLOW_SWEEP_INTERRUPT:-0}" in
@@ -230,6 +236,13 @@ if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SB
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
 fi
+echo "▶ installing control-plane Bun $PT_CP_BUN_VERSION runtime"
+PT_HOST_BUN_VERSION=$PT_CP_BUN_VERSION \
+PT_HOST_BUN_BUILD=auto \
+PT_HOST_BUN_BIN=/root/.bun/bin/bun \
+PT_HOST_BUN_MARKER=/root/.bun/.platinum-bun-$PT_CP_BUN_VERSION \
+  bash /opt/platinum/infra/scripts/install-host-bun.sh >/dev/null
+test "\$(/root/.bun/bin/bun --version)" = "$PT_CP_BUN_VERSION"
 echo "▶ installing control-plane dependencies from frozen lockfile"
 (
   cd /opt/platinum/apps/api

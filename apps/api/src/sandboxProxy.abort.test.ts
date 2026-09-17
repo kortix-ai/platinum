@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { forwardOverTcp } from './sandboxProxy';
+import { forwardOverTcp, sandboxProxyMeteringDiagnostics } from './sandboxProxy';
 
 // These tests drive the raw TCP forwarder against local Bun.listen fixtures on
 // 127.0.0.1:0. No Postgres, no host, no KVM. Two things are under test:
@@ -114,6 +114,50 @@ describe('forwardOverTcp framing', () => {
       expect(f.closed).toBe(1);
     } finally { f.stop(); }
   });
+
+  test('F5 a truncated upstream errors the consumer and settles transport ownership', async () => {
+    let settled = 0;
+    const activeBefore = sandboxProxyMeteringDiagnostics().activeTcpForwards;
+    const f = fixture(async (s) => {
+      s.write(enc('HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nshort'));
+      s.end();
+    });
+    try {
+      const res = await forwardOverTcp({
+        hostname: '127.0.0.1', port: f.port, reqBytes: REQ, reqBodyBytes: null,
+        onTransferSettled: () => settled++,
+      });
+      await expect(res.arrayBuffer()).rejects.toThrow('truncated-content-length');
+      expect(settled).toBe(1);
+      expect(sandboxProxyMeteringDiagnostics().activeTcpForwards).toBe(activeBefore);
+    } finally { f.stop(); }
+  });
+
+  test('F6 backpressure drains the final callback before classifying socket close', async () => {
+    const body = new Uint8Array(2 * 1024 * 1024 + 31);
+    for (let i = 0; i < body.length; i++) body[i] = (i * 19 + 3) % 251;
+    const wire = [enc(`HTTP/1.1 200 OK\r\ncontent-length: ${body.length}\r\n\r\n`), body];
+    const offsets = [0, 0];
+    const pump = (socket: any) => {
+      for (let part = 0; part < wire.length; part++) {
+        while (offsets[part] < wire[part].length) {
+          const n = socket.write(wire[part].subarray(offsets[part]));
+          if (!Number.isFinite(n) || n <= 0) return;
+          offsets[part] += n;
+        }
+      }
+      socket.end();
+    };
+    const upstream = Bun.listen({
+      hostname: '127.0.0.1', port: 0,
+      socket: { open() {}, data(socket) { pump(socket); }, drain(socket) { pump(socket); }, close() {}, error() {} },
+    });
+    try {
+      const res = await forwardOverTcp({ hostname: '127.0.0.1', port: upstream.port, reqBytes: REQ, reqBodyBytes: null });
+      await sleep(50); // let the response queue fill and pause the upstream first
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(body);
+    } finally { upstream.stop(true); }
+  }, 10_000);
 });
 
 // ------------------------------------------------------------------ abort
@@ -207,12 +251,19 @@ describe('forwardOverTcp client-abort propagation (CP-C1)', () => {
     try {
       const ac = new AbortController();
       ac.abort();
+      let transportSettled = 0;
+      let uploadCancelled = 0;
+      const requestBody = new ReadableStream<Uint8Array>({ cancel() { uploadCancelled++; } });
       const res = await forwardOverTcp({
-        hostname: '127.0.0.1', port: f.port, reqBytes: REQ, reqBodyBytes: null, signal: ac.signal,
+        hostname: '127.0.0.1', port: f.port, reqBytes: REQ, reqBodyBytes: null,
+        reqBodyStream: requestBody, signal: ac.signal,
+        onTransferSettled: () => transportSettled++,
       });
       expect(res.status).toBe(499);
       await sleep(100);
       expect(f.accepted).toBe(0);
+      expect(uploadCancelled).toBe(1);
+      expect(transportSettled).toBe(1);
     } finally { f.stop(); }
   });
 
@@ -253,4 +304,173 @@ describe('forwardOverTcp client-abort propagation (CP-C1)', () => {
       expect(f.closed).toBe(1);
     } finally { f.stop(); }
   }, 20000);
+});
+
+// ----------------------------------------------------------- settlement
+
+// onTransferSettled releases proxy admission. It must fire exactly once on
+// every path, and for bodyless responses at the headers, not later.
+describe('forwardOverTcp settles admission exactly once', () => {
+  const once = () => {
+    const s = { n: 0, fn: () => { s.n++; } };
+    return s;
+  };
+  const replyWith = (wire: string | Uint8Array, end = true) => fixture((s) => {
+    s.write(typeof wire === 'string' ? enc(wire) : wire);
+    if (end) s.end();
+  });
+  const forward = (port: number, settled: { fn: () => void }, extra: Record<string, unknown> = {}) =>
+    forwardOverTcp({ hostname: '127.0.0.1', port, reqBytes: REQ, reqBodyBytes: null, onTransferSettled: settled.fn, ...extra });
+  const settledAfter = async (s: { n: number }, ms = 50) => { await sleep(ms); return s.n; };
+
+  test('S1 content-length and chunked bodies settle when the body closes', async () => {
+    for (const wire of [
+      'HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello',
+      'HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n',
+    ]) {
+      const f = replyWith(wire, false);
+      const s = once();
+      try {
+        const res = await forward(f.port, s);
+        expect(await res.text()).toBe('hello');
+        expect(await settledAfter(s)).toBe(1);
+      } finally { f.stop(); }
+    }
+  });
+
+  test('S2 HEAD, 204, 304 and content-length 0 settle at the headers with no body', async () => {
+    const cases: Array<[string, string]> = [
+      ['HEAD', 'HTTP/1.1 200 OK\r\ncontent-length: 1048576\r\n\r\n'],
+      ['GET', 'HTTP/1.1 204 No Content\r\n\r\n'],
+      ['GET', 'HTTP/1.1 304 Not Modified\r\netag: "x"\r\n\r\n'],
+      ['GET', 'HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n'],
+    ];
+    for (const [method, wire] of cases) {
+      const f = replyWith(wire, false);   // upstream never closes: settlement must not wait for it
+      const s = once();
+      try {
+        const res = await forward(f.port, s, { requestMethod: method });
+        expect(s.n).toBe(1);
+        expect(res.body).toBeNull();
+        expect(await settledAfter(s)).toBe(1);
+      } finally { f.stop(); }
+    }
+  });
+
+  test('S3 connect refused, close before headers and a bad header each settle once with a 502', async () => {
+    const dead = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+    const deadPort = dead.port;
+    dead.stop(true);
+    const s1 = once();
+    expect((await forward(deadPort, s1)).status).toBe(502);
+    expect(await settledAfter(s1)).toBe(1);
+
+    const closer = fixture((s) => s.end());
+    const s2 = once();
+    try {
+      expect((await forward(closer.port, s2)).status).toBe(502);
+      expect(await settledAfter(s2)).toBe(1);
+    } finally { closer.stop(); }
+
+    const bad = replyWith('HTTP/1.1 200 OK\r\nbad header name: x\r\ncontent-length: 1\r\n\r\nx', false);
+    const s3 = once();
+    try {
+      const res = await forward(bad.port, s3);
+      expect(res.status).toBe(502);
+      expect(await res.text()).toContain('upstream-invalid-response-head');
+      expect(await settledAfter(s3)).toBe(1);
+      expect(bad.closed).toBe(1);
+    } finally { bad.stop(); }
+  });
+
+  test('S4 upstream closing mid-body errors the body and settles once', async () => {
+    for (const wire of [
+      'HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nshort',
+      'HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n64\r\nshort',
+    ]) {
+      const f = replyWith(wire);
+      const s = once();
+      try {
+        const res = await forward(f.port, s);
+        await expect(res.arrayBuffer()).rejects.toThrow('truncated');
+        expect(await settledAfter(s)).toBe(1);
+      } finally { f.stop(); }
+    }
+  });
+
+  test('S5 consumer cancel and client abort mid-body settle once and drop the upstream', async () => {
+    const wire = 'HTTP/1.1 200 OK\r\ncontent-length: 10485760\r\n\r\nfirst-bytes';
+    const f1 = replyWith(wire, false);
+    const s1 = once();
+    try {
+      const res = await forward(f1.port, s1);
+      const reader = res.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      expect(s1.n).toBe(0);
+      await reader.cancel(new Error('consumer gone'));
+      expect(await settledAfter(s1, 100)).toBe(1);
+      expect(f1.closed).toBe(1);
+    } finally { f1.stop(); }
+
+    const f2 = replyWith(wire, false);
+    const s2 = once();
+    const ac = new AbortController();
+    try {
+      const res = await forward(f2.port, s2, { signal: ac.signal });
+      expect(res.status).toBe(200);
+      expect(s2.n).toBe(0);
+      ac.abort();
+      await expect(res.arrayBuffer()).rejects.toThrow();
+      expect(await settledAfter(s2, 100)).toBe(1);
+      expect(f2.closed).toBe(1);
+    } finally { f2.stop(); }
+  });
+
+  test('S6 a 101 on the HTTP path is refused (upgrades never come through here); interim 1xx is skipped', async () => {
+    const up = replyWith('HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n', false);
+    const s1 = once();
+    try {
+      const res = await forward(up.port, s1);
+      expect(res.status).toBe(502);
+      expect(await res.text()).toContain('upstream-unexpected-upgrade');
+      expect(await settledAfter(s1)).toBe(1);
+    } finally { up.stop(); }
+
+    const cont = replyWith('HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok', false);
+    const s2 = once();
+    try {
+      const res = await forward(cont.port, s2);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('ok');
+      expect(await settledAfter(s2)).toBe(1);
+    } finally { cont.stop(); }
+  });
+
+  test('S7 through Bun.serve: a client that disconnects mid-stream settles once', async () => {
+    const f = fixture(async (s) => {
+      s.write(enc('HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n'));
+      for (let i = 0; i < 100 && f.closed === 0; i++) {
+        s.write(enc('4\r\ntick\r\n'));
+        await sleep(20);
+      }
+    });
+    const s = once();
+    const srv = Bun.serve({
+      port: 0, idleTimeout: 30,
+      fetch: (req) => forwardOverTcp({
+        hostname: '127.0.0.1', port: f.port, reqBytes: REQ, reqBodyBytes: null, signal: req.signal, onTransferSettled: s.fn,
+      }),
+    });
+    try {
+      const ac = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${srv.port}/`, { signal: ac.signal });
+      const reader = res.body!.getReader();
+      await reader.read();
+      expect(s.n).toBe(0);
+      ac.abort();
+      for (let i = 0; i < 50 && s.n === 0; i++) await sleep(20);
+      expect(await settledAfter(s, 100)).toBe(1);
+      expect(f.closed).toBe(1);
+    } finally { srv.stop(true); f.stop(); }
+  }, 10_000);
 });
