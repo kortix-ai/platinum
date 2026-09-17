@@ -21,6 +21,9 @@ for host in "$@"; do
     # deploy-hosts.sh syncs the edge source but historically did not refresh
     # its dependencies. Install the checked-in lockfile before restarting so a
     # newly-added import cannot turn a routine service restart into a crash loop.
+    # The synced edge source may need a newer Bun than the host has (a roll
+    # that stopped at a gate). Install it first; a no-op when already current.
+    sudo bash /opt/platinum/infra/scripts/install-host-bun.sh
     sudo install -d -o platinum -g platinum /opt/platinum/apps/edge/node_modules
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile

@@ -24,9 +24,15 @@ import {
 } from "./hostAgentRestartRetry";
 
 const GUEST_PORT = 18047;
+// A local vsock session must not let Node's flowing-mode `data` listener turn
+// an unread guest response into an unbounded array of Buffers.  Reads below
+// resume only while a caller has asked for bytes; one Node high-water chunk is
+// the most that can remain after it pauses again.
+export const VSOCK_SESSION_BUFFER_BYTES = 256 * 1024;
+const MAX_STREAM_RPC_ACK_BYTES = 64 * 1024;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
-const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
+const vmDataRoot = () => process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
 
 // ── per-host vsock-rpc routing ──
 // In multi-host deployments each host runs its own vsock-rpc proxy on :18048.
@@ -162,7 +168,7 @@ export const vsockProxyPort: () => number = () => PROXY_PORT;
 // reconciler's ping misread the same ENOENT as 'guest-dead'.
 function viaProxy(sandboxId: string): boolean {
   if (VSOCK_PROXY_URL) return true;
-  return !existsSync(join(VM_DATA_ROOT, sandboxId, "vsock.sock"));
+  return !existsSync(join(vmDataRoot(), sandboxId, "vsock.sock"));
 }
 
 type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
@@ -635,13 +641,14 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path }));
-    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; error?: string }>();
+    const ack = await sess.readJSON<{ ok: boolean; size?: number; mode: number; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || "read_file failed");
-    if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const release = admit ? await admit(ack.size) : undefined;
+    const size = checkedBodySize(ack.size, 'size');
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    const release = admit ? await admit(size) : undefined;
     try {
-      const data = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0);
-      return { size: ack.size, mode: ack.mode, data, release };
+      const data = size > 0 ? await sess.readBytes(size) : new Uint8Array(0);
+      return { size, mode: ack.mode, data, release };
     } catch (e) { release?.(); throw e; }
   } finally {
     sess.close();
@@ -689,11 +696,19 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
   await fill(4);
   if (buf.length < 4) throw new Error(`short rpc reply (${buf.length}B)`);
   const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+  if (n > MAX_STREAM_RPC_ACK_BYTES) {
+    reader.cancel().catch(() => {});
+    throw new Error(`oversized streamed rpc ack ${n} > ${MAX_STREAM_RPC_ACK_BYTES}`);
+  }
   await fill(4 + n);
   if (buf.length < 4 + n) throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`);
-  const ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A;
+  let ack: A;
+  try { ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A; }
+  catch (e) { reader.cancel(e).catch(() => {}); throw e; }
   if (!ack.ok) { reader.cancel().catch(() => {}); throw new Error(ack.error || 'rpc failed'); }
-  const size = Math.max(0, bodyBytesOf(ack));
+  let size: number;
+  try { size = checkedBodySize(bodyBytesOf(ack), 'ack'); }
+  catch (e) { reader.cancel(e).catch(() => {}); throw e; }
   if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
   let release: (() => void) | undefined;
   if (admit) {
@@ -729,169 +744,359 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
 // three OOM kills before the self-heal swaps caught up, and a budget that
 // reported 0.2 GB in use while holding none of it.
 //
-// A streamed read parses the ack exactly as before (size, mode) and then pulls
-// the payload from the proxy response on demand as the client consumes it, so
-// no JS copy of the file exists. The budget admits the FULL size and holds it
-// until the stream closes, errors or is cancelled. Not a window: Bun's fetch
-// (1.3.9, measured 2026-09-16) buffers a response body natively without
-// backpressure — a client that read one 1 MiB chunk of a 300 MB response and
-// stalled cost the process 305 MB of rss — so the bytes of every in-flight read
-// are in memory whether or not JS has pulled them. An 8 MiB window let 8-11
-// in-flight reads carry the CP from 1.9 to 3.75 GB in 90 s at 17:34Z with the
-// budget reporting 0.07 GB; admitting the size makes the budget the bound
-// again (BODY_BUDGET_BYTES of file bytes in flight, 15 s wait, then 503) and,
-// unlike the buffered path, the lease is now released when the client is
-// DONE, not when the Response was constructed. An idle timer replaces the
-// whole-operation deadline: a slow client is fine, a stalled one is aborted.
+// A streamed read holds at most a few network chunks per request. The ack is
+// parsed exactly as before (size, mode); the payload is then pulled from the
+// guest on demand as the client consumes it. The budget admits a fixed window
+// (not the file size) and is released when the stream closes, errors or is
+// cancelled — so it now bounds what is actually in memory. Two idle timers
+// replace the whole-operation deadline: the upstream must deliver bytes within
+// STREAM_IDLE_MS of a pull, and the consumer must pull again within
+// STREAM_CONSUMER_IDLE_MS. A slow client is fine; a stalled one is aborted.
+//
+// The window is a real bound only because this runtime applies backpressure to
+// a fetch response body. Bun 1.3.x does not: it drains the whole response into
+// native memory whether or not JS pulls it (1.3.9 in prod, 2026-09-16: one
+// 1 MiB chunk read from a 300 MB response, then a stall, cost 305 MB of rss;
+// 8-11 in-flight reads under this window carried the CP from 1.9 to 3.75 GB).
+// Measured 2026-09-17 with a Go server sending 256 MiB and a consumer that
+// reads ~1 MiB then pauses 8 s, rss growth / bytes the server got to write:
+//   Bun 1.3.14 Linux: http 546 MiB / 256, https 703 / 256, unix 656 / 256
+//   Bun 1.4.2  Linux: http 6.2 MiB / 7.1, https 9.1 / 6.9, unix 5.8 / 1.8
+//   (macOS alike: 1.3.14 574-730 MiB / 256; 1.4.2 5.8-11.4 MiB / 1.3-3.0)
+// bunRuntime.ts refuses to start below 1.4.2, so a stalled read holds a few
+// MiB of socket buffers, not the file, and charging the file size would only
+// refuse transfers the process can carry.
+export const STREAM_WINDOW_BYTES = 8 * 1024 * 1024;
 export const STREAM_IDLE_MS = 60_000;
+// The runtime drains a response into its own socket buffers, so a client on a
+// slow link can go minutes between pulls without being stalled. The host-agent's
+// read_file connection has a 300 s absolute deadline; match it.
+export const STREAM_CONSUMER_IDLE_MS = 300_000;
+const BODY_STREAM_CHUNK_BYTES = 64 * 1024;
 
 export type ProxyReplyStream<A> = { ack: A; size: number; stream: ReadableStream<Uint8Array>; release?: () => void };
+type PayloadStreamOpts = { idleMs?: number; consumerIdleMs?: number };
+
+const abortError = (message: string) => Object.assign(new Error(message), { name: 'AbortError' });
+const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
+
+/**
+ * The payload half of a read_file reply as a pull stream. `read(max)` returns
+ * the next upstream chunk (it may be larger than `max` over HTTP, never over a
+ * session) or null at EOF. The first `skipBytes` are discarded (old guests that
+ * ignore a range), then exactly `outputBytes` are yielded. `teardown` closes
+ * the upstream and `release` returns the budget; both run exactly once, on
+ * close, error, cancel or an idle timeout.
+ */
+function payloadStream(
+  read: (max: number) => Promise<Uint8Array | null>,
+  skipBytes: number,
+  outputBytes: number,
+  teardown: (aborted: boolean, reason?: unknown) => void,
+  release: (() => void) | undefined,
+  opts: PayloadStreamOpts = {},
+): { stream: ReadableStream<Uint8Array>; fail: (error: Error) => void } {
+  const idleMs = opts.idleMs ?? STREAM_IDLE_MS;
+  const consumerIdleMs = opts.consumerIdleMs ?? STREAM_CONSUMER_IDLE_MS;
+  let skip = skipBytes;
+  let remaining = outputBytes;
+  // An upstream chunk larger than one output chunk is handed out over several pulls.
+  let carry: Uint8Array | null = null;
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+  const finish = (aborted: boolean, reason?: unknown) => {
+    if (finished) return;
+    finished = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+    carry = null;
+    try { teardown(aborted, reason); } catch {}
+    try { release?.(); } catch {}
+  };
+  const fail = (error: Error) => {
+    if (finished) return;
+    try { ctrl.error(error); } catch {}
+    finish(true, error);
+  };
+  const arm = (ms: number, what: string) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => fail(new Error(`file stream stalled: ${what} idle for ${ms} ms at ${outputBytes - remaining}/${outputBytes}`)), ms);
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      ctrl = c;
+      if (outputBytes === 0) { c.close(); finish(false); return; }
+      arm(consumerIdleMs, 'client');
+    },
+    async pull(c) {
+      if (finished) return;
+      try {
+        for (;;) {
+          let bytes: Uint8Array;
+          if (carry) { bytes = carry; carry = null; }
+          else {
+            // Re-armed per read: skipping a long legacy range is many reads in one pull.
+            arm(idleMs, 'upstream');
+            const chunk = await read(Math.min(BODY_STREAM_CHUNK_BYTES, skip > 0 ? skip : remaining));
+            if (finished) return;
+            if (chunk === null) { fail(new Error(`truncated rpc body ${outputBytes - remaining} < ${outputBytes}`)); return; }
+            bytes = chunk;
+          }
+          if (skip > 0) {
+            const n = Math.min(skip, bytes.length);
+            skip -= n; bytes = bytes.subarray(n);
+          }
+          if (!bytes.length) continue;
+          const take = Math.min(bytes.length, remaining, BODY_STREAM_CHUNK_BYTES);
+          // Copy whenever this is a view, so an enqueued chunk never pins a larger upstream buffer.
+          const whole = take === bytes.length && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
+          c.enqueue(whole ? bytes : bytes.slice(0, take));
+          remaining -= take;
+          if (remaining > 0 && take < bytes.length) carry = bytes.subarray(take);
+          if (remaining === 0) { c.close(); finish(false); return; }
+          arm(consumerIdleMs, 'client');
+          return;
+        }
+      } catch (e) { fail(asError(e)); }
+    },
+    cancel(reason) { finish(true, reason); },
+  });
+  return { stream, fail };
+}
+
+type ChunkReader = Pick<ReadableStreamDefaultReader<Uint8Array>, 'read' | 'cancel'>;
+type FramedAck<A> = { ack: A; reader: ChunkReader; leftover: Uint8Array };
+
+/**
+ * Read the framed acknowledgement at the head of a /v1/vsock-rpc-stream reply
+ * (4-byte BE length, JSON) without touching the payload. The ack is capped; a
+ * failed ack, malformed JSON or a short reply cancels the body before throwing.
+ */
+async function readFramedAck<A extends { ok: boolean; error?: string }>(r: Response): Promise<FramedAck<A>> {
+  if (!r.body) throw new Error('vsock rpc proxy: no response body');
+  const reader = r.body.getReader();
+  let buf = new Uint8Array(0);
+  const fill = async (need: number) => {
+    while (buf.length < need) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      if (!value?.length) continue;
+      const next = new Uint8Array(buf.length + value.length);
+      next.set(buf, 0); next.set(value, buf.length);
+      buf = next;
+    }
+  };
+  try {
+    await fill(4);
+    if (buf.length < 4) throw new Error(`short rpc reply (${buf.length}B)`);
+    const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+    if (n > MAX_STREAM_RPC_ACK_BYTES) throw new Error(`oversized streamed rpc ack ${n} > ${MAX_STREAM_RPC_ACK_BYTES}`);
+    await fill(4 + n);
+    if (buf.length < 4 + n) throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`);
+    const ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A;
+    if (!ack || typeof ack !== 'object') throw new Error('malformed rpc ack');
+    if (!ack.ok) throw new Error(ack.error || 'rpc failed');
+    // Only the bytes that shared a read with the ack are kept; copy them so the
+    // ack buffer itself is not pinned for the life of the stream.
+    return { ack, reader, leftover: buf.slice(4 + n) };
+  } catch (e) {
+    reader.cancel(e).catch(() => {});
+    throw e;
+  }
+}
+
+function proxyChunkReader(reader: ChunkReader, leftover: Uint8Array) {
+  let first: Uint8Array | null = leftover.length ? leftover : null;
+  return async (): Promise<Uint8Array | null> => {
+    if (first) { const f = first; first = null; return f; }
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return null;
+      if (value?.length) return value;
+    }
+  };
+}
+
+function onceFn(fn: (() => void) | undefined): (() => void) | undefined {
+  if (!fn) return undefined;
+  let done = false;
+  return () => { if (!done) { done = true; fn(); } };
+}
+
+function checkedBodySize(raw: unknown, what: string): number {
+  // The guest omits zero-valued fields (`omitempty`): an empty file's ack has no `size`.
+  const n = raw === undefined ? 0 : raw;
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new Error(`invalid rpc body size ${String(raw)} (${what})`);
+  return n;
+}
 
 /**
  * Turn a proxy reply (4-byte BE ack length, JSON ack, raw payload of exactly
  * `bodyBytesOf(ack)` bytes) into an ack plus a payload stream. Pure over the
  * Response so it can be tested with a synthetic body. `onAbort` runs when the
  * consumer cancels or the payload stalls, so the caller can abort its fetch.
+ * The returned `release` is the same idempotent function the stream calls when
+ * it settles.
  */
 export async function openProxyReplyStream<A extends { ok: boolean; error?: string }>(
   r: Response,
   bodyBytesOf: (ack: A) => number,
   admit?: AdmitBytes,
-  opts: { maxBytes?: number; idleMs?: number; onAbort?: () => void } = {},
+  opts: { maxBytes?: number; windowBytes?: number; idleMs?: number; consumerIdleMs?: number; onAbort?: () => void } = {},
 ): Promise<ProxyReplyStream<A>> {
   const maxBytes = opts.maxBytes ?? MAX_BUFFERED_FILE_BYTES;
-  const idleMs = opts.idleMs ?? STREAM_IDLE_MS;
-  if (!r.body) throw new Error('vsock rpc proxy: no response body');
-  const reader = r.body.getReader();
-  // Header phase: only the ack is accumulated (a few hundred bytes), never the
-  // payload — whatever payload bytes arrive in the same chunk are kept as the
-  // stream's first enqueue.
-  let buf = new Uint8Array(0);
-  let done = false;
-  const fill = async (need: number) => {
-    while (buf.length < need && !done) {
-      const { value, done: d } = await reader.read();
-      if (d) { done = true; break; }
-      if (value && value.length) {
-        const next = new Uint8Array(buf.length + value.length);
-        next.set(buf, 0); next.set(value, buf.length);
-        buf = next;
-      }
-    }
-  };
-  await fill(4);
-  if (buf.length < 4) throw new Error(`short rpc reply (${buf.length}B)`);
-  const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
-  await fill(4 + n);
-  if (buf.length < 4 + n) throw new Error(`truncated rpc ack ${buf.length} < 4+${n}`);
-  const ack = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n))) as A;
-  if (!ack.ok) { reader.cancel().catch(() => {}); throw new Error(ack.error || 'rpc failed'); }
-  const size = Math.max(0, bodyBytesOf(ack));
-  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
+  const windowBytes = opts.windowBytes ?? STREAM_WINDOW_BYTES;
+  const { ack, reader, leftover } = await readFramedAck<A>(r);
   let release: (() => void) | undefined;
-  if (admit) {
-    try { release = await admit(size); } catch (e) { reader.cancel().catch(() => {}); throw e; }
+  let size: number;
+  try {
+    size = checkedBodySize(bodyBytesOf(ack), 'ack');
+    if (size > maxBytes) throw new Error(`file too large: ${size} > ${maxBytes}`);
+    if (admit) release = onceFn(await admit(Math.min(size, windowBytes)));
+  } catch (e) {
+    reader.cancel(e).catch(() => {});
+    throw e;
   }
-  let leftover: Uint8Array | null = buf.subarray(4 + n, 4 + n + Math.min(size, buf.length - 4 - n));
-  buf = new Uint8Array(0);
-  let have = 0;
-  let finished = false;
-  let idle: ReturnType<typeof setTimeout> | null = null;
-  const finish = () => {
-    if (finished) return;
-    finished = true;
-    if (idle) clearTimeout(idle);
-    release?.();
-  };
-  const armIdle = (controller: ReadableStreamDefaultController<Uint8Array>) => {
-    if (idle) clearTimeout(idle);
-    idle = setTimeout(() => {
-      opts.onAbort?.();
-      reader.cancel().catch(() => {});
-      controller.error(new Error(`file stream stalled: no bytes for ${idleMs} ms at ${have}/${size}`));
-      finish();
-    }, idleMs);
-  };
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (have >= size) {
-        reader.cancel().catch(() => {});
-        controller.close();
-        finish();
-        return;
-      }
-      armIdle(controller);
-      try {
-        if (leftover) {
-          const first = leftover; leftover = null;
-          if (first.length) { controller.enqueue(first); have += first.length; }
-          if (have >= size) { reader.cancel().catch(() => {}); controller.close(); finish(); }
-          return;
-        }
-        const { value, done: d } = await reader.read();
-        if (d) {
-          controller.error(new Error(`truncated rpc body ${have} < ${size}`));
-          finish();
-          return;
-        }
-        if (!value || !value.length) return;
-        const take = Math.min(value.length, size - have);
-        controller.enqueue(take === value.length ? value : value.subarray(0, take));
-        have += take;
-        if (have >= size) { reader.cancel().catch(() => {}); controller.close(); finish(); }
-      } catch (e) {
-        controller.error(e);
-        finish();
-      }
-    },
-    cancel() {
-      opts.onAbort?.();
-      reader.cancel().catch(() => {});
-      finish();
-    },
-  });
+  let aborted = false;
+  const { stream } = payloadStream(proxyChunkReader(reader, leftover), 0, size, (abort, reason) => {
+    reader.cancel(reason).catch(() => {});
+    // Only a cancel, error or stall aborts the caller's fetch.
+    if (abort && !aborted) { aborted = true; opts.onAbort?.(); }
+  }, release, opts);
   return { ack, size, stream, release };
 }
 
+export type ReadFileStreamResult = {
+  size: number;
+  mode: number;
+  /** The payload: the whole file, or the requested window when `range` is given. */
+  body: ReadableStream<Uint8Array>;
+  /** Same object as `body`. */
+  stream: ReadableStream<Uint8Array>;
+  /** Bytes `body` yields (=== size for a whole-file read). */
+  returned: number;
+  eof: boolean;
+  /** Present iff `admit` was given; idempotent and also called when `body` settles. */
+  release?: () => void;
+};
+type ReadFileAck = { ok: boolean; size?: number; mode?: number; returned?: number; eof?: boolean; error?: string };
+
 /**
- * Stream a guest file: {size, mode, stream}. Over the split-box proxy the payload
- * is piped from the host as the client consumes it; on a single-box host the
- * buffered readFile is wrapped in a one-chunk stream (memory profile unchanged
- * there, and the route stays one code path).
+ * Work out what follows a read_file ack. A guest without native range support
+ * ignores offset/limit, streams the WHOLE file and omits `returned` and `eof`;
+ * the window is then cut on this side. A current guest omits `returned` only
+ * when it is 0 (`omitempty`), in which case `eof` is true.
+ */
+function planRead(ack: ReadFileAck, range?: { offset: number; length: number }) {
+  const size = checkedBodySize(ack.size, 'size');
+  if (!range) {
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    return { size, sourceBytes: size, skip: 0, returned: size, eof: true };
+  }
+  const legacy = ack.returned === undefined && ack.eof !== true;
+  if (legacy) {
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    const start = Math.min(range.offset, size);
+    const returned = Math.max(0, Math.min(range.length, size - start));
+    return { size, sourceBytes: size, skip: start, returned, eof: start + returned >= size };
+  }
+  const returned = checkedBodySize(ack.returned, 'returned');
+  if (returned > MAX_BUFFERED_FILE_BYTES || returned > range.length) throw new Error(`invalid ranged read size ${returned}`);
+  return { size, sourceBytes: returned, skip: 0, returned, eof: !!ack.eof };
+}
+
+/**
+ * Stream a guest file (or a byte window of it). `timeoutMs` bounds the dial and
+ * the ack; the payload is governed by the idle timers above, so a large file on
+ * a slow link is not cut off. `signal` aborts the dial, the ack wait and the
+ * payload. On a rejection nothing is held.
  */
 export async function readFileStream(
   sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes,
-): Promise<{ size: number; mode: number; stream: ReadableStream<Uint8Array> }> {
-  if (!viaProxy(sandboxId)) {
-    const { size, mode, data, release } = await readFile(sandboxId, path, timeoutMs, admit);
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) { if (data.length) c.enqueue(data); c.close(); release?.(); },
-      cancel() { release?.(); },
-    });
-    return { size, mode, stream };
+  range?: { offset: number; length: number }, signal?: AbortSignal,
+): Promise<ReadFileStreamResult> {
+  if (signal?.aborted) throw abortError('file read aborted');
+  const req = jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) });
+  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, req, timeoutMs, admit, range, signal);
+
+  const sess = await openSession(sandboxId, timeoutMs, signal);
+  let release: (() => void) | undefined;
+  try {
+    await sess.send(req);
+    const ack = await sess.readJSON<ReadFileAck>(MAX_STREAM_RPC_ACK_BYTES);
+    if (!ack.ok) throw new Error(ack.error || 'read_file failed');
+    const plan = planRead(ack, range);
+    if (admit) release = onceFn(await admit(Math.min(plan.sourceBytes, STREAM_WINDOW_BYTES)));
+    // The payload is paced by the consumer from here on, not by the dial deadline.
+    sess.clearDeadline();
+    let left = plan.sourceBytes;
+    const { stream } = payloadStream(async (max) => {
+      const n = Math.min(max, left);
+      if (n === 0) return null;
+      const bytes = await sess.readBytes(n);
+      left -= n;
+      return bytes;
+    }, plan.skip, plan.returned, () => sess.close(), release);
+    return { size: plan.size, mode: ack.mode ?? 0o644, body: stream, stream, returned: plan.returned, eof: plan.eof, release };
+  } catch (e) {
+    sess.close();
+    release?.();
+    throw e;
   }
-  const reqBody = jsonHeader({ op: 'read_file', path });
-  const tlsOpts = await vsockProxyTLSOpts();
-  const proxyURL = await vsockProxyURLFor(sandboxId);
+}
+
+async function readFileStreamViaProxy(
+  sandboxId: string, req: Uint8Array, timeoutMs: number, admit: AdmitBytes | undefined,
+  range: { offset: number; length: number } | undefined, signal: AbortSignal | undefined,
+): Promise<ReadFileStreamResult> {
   const ctl = new AbortController();
-  // The whole-operation deadline covers the ack only; the payload is governed by
-  // the stream's idle timer (a slow client must not be cut off mid-download).
-  const ackTimer = setTimeout(() => ctl.abort(), timeoutMs);
-  const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
-      'content-type': 'application/octet-stream',
-    },
-    body: reqBody,
-    signal: ctl.signal,
-    // @ts-ignore Bun pin
-    tls: tlsOpts,
-  }).finally(() => clearTimeout(ackTimer));
-  if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-  const { ack, size, stream } = await openProxyReplyStream<{ ok: boolean; size: number; mode: number; error?: string }>(
-    r, (a) => a.size, admit, { onAbort: () => ctl.abort() });
-  return { size, mode: ack.mode, stream };
+  let fail: ((error: Error) => void) | null = null;
+  const onAbort = () => { ctl.abort(); fail?.(abortError('file read aborted')); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  // The dial deadline covers the response headers AND the ack; the payload is
+  // governed by the stream's idle timers.
+  let timedOut = false;
+  const ackTimer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+  const detach = () => { clearTimeout(ackTimer); signal?.removeEventListener('abort', onAbort); };
+  let release: (() => void) | undefined;
+  let reader: ChunkReader | undefined;
+  try {
+    const tlsOpts = await vsockProxyTLSOpts();
+    const proxyURL = await vsockProxyURLFor(sandboxId);
+    if (signal?.aborted) throw abortError('file read aborted');
+    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' },
+      body: req,
+      signal: ctl.signal,
+      // @ts-ignore Bun pin
+      tls: tlsOpts,
+    });
+    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+    const framed = await readFramedAck<ReadFileAck>(r);
+    reader = framed.reader;
+    const plan = planRead(framed.ack, range);
+    if (admit) release = onceFn(await admit(Math.min(plan.sourceBytes, STREAM_WINDOW_BYTES)));
+    if (signal?.aborted || timedOut) throw abortError('file read aborted');
+    clearTimeout(ackTimer);
+    const payload = payloadStream(proxyChunkReader(framed.reader, framed.leftover), plan.skip, plan.returned, (abort, reason) => {
+      detach();
+      framed.reader.cancel(reason).catch(() => {});
+      if (abort) ctl.abort();
+    }, release);
+    fail = payload.fail;
+    return { size: plan.size, mode: framed.ack.mode ?? 0o644, body: payload.stream, stream: payload.stream,
+      returned: plan.returned, eof: plan.eof, release };
+  } catch (e) {
+    detach();
+    reader?.cancel(e).catch(() => {});
+    ctl.abort();
+    release?.();
+    if (signal?.aborted) throw abortError('file read aborted');
+    // A deadline is not a client abort: callers map AbortError to "client went away".
+    if (timedOut) throw new Error(`vsock read_file: no ack within ${timeoutMs} ms`);
+    throw e;
+  }
 }
 
 async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
@@ -939,7 +1144,7 @@ export async function readFileRange(
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path, offset, limit }));
-    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>();
+    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || "read_file failed");
     // Old-agent fallback: a guest agent without native ranged support ignores
     // offset/limit, streams the WHOLE file, and omits `returned` from the ack.
@@ -947,6 +1152,8 @@ export async function readFileRange(
     // slice the window here so ranged reads stay correct (and stay in frame)
     // until the in-VM agent is redeployed. No transfer win in this mode — the
     // whole file is still buffered — but no desync and exact bytes.
+    // A current guest omits `returned` when it is 0 (`omitempty`) but then sends eof:true.
+    if (ack.returned === undefined && ack.eof === true) ack.returned = 0;
     if (ack.returned === undefined) {
       if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
       const release = admit ? await admit(ack.size) : undefined;
@@ -992,16 +1199,150 @@ async function readFileRangeViaProxy(sandboxId: string, path: string, offset: nu
     type Ack = { ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string };
     // An older guest streams the WHOLE file and omits `returned`; the body is
     // then `size` bytes and the window is cut here.
-    const { ack, data: body, release } = await readProxyReply<Ack>(r, (a) => a.returned === undefined ? a.size : a.returned, admit);
-    if (ack.returned === undefined) {
+    const legacy = (a: Ack) => a.returned === undefined && a.eof !== true;
+    const { ack, data: body, release } = await readProxyReply<Ack>(r, (a) => legacy(a) ? a.size : (a.returned ?? 0), admit);
+    if (legacy(ack)) {
       const s = Math.min(offset, body.length);
       const e = Math.min(s + limit, body.length);
       const data = body.subarray(s, e);
       return { totalBytes: body.length, returned: data.length, eof: e >= body.length, mode: ack.mode, data, release };
     }
-    return { totalBytes: ack.size, returned: ack.returned, eof: !!ack.eof, mode: ack.mode, data: body, release };
+    return { totalBytes: ack.size, returned: ack.returned ?? 0, eof: !!ack.eof, mode: ack.mode, data: body, release };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+function oneChunkStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({ start(controller) { if (bytes.byteLength) controller.enqueue(bytes); controller.close(); } });
+}
+
+/**
+ * The proxied write_file request body: the JSON header, then exactly
+ * `expectedBytes` from `source`. A source that ends early or runs long errors
+ * the upload, so the host never sees a mis-sized payload end cleanly. `abort`
+ * cancels the source even after fetch has locked the returned stream (a locked
+ * stream's own cancel() rejects without reaching the source). `hooks` see each
+ * payload chunk as the consumer (fetch) takes it and the end of the payload.
+ */
+function prefixedStream(
+  prefix: Uint8Array, source: ReadableStream<Uint8Array>, expectedBytes: number,
+  hooks: { onBytes?: (n: number) => void; onEnd?: () => void } = {},
+): { stream: ReadableStream<Uint8Array>; abort: (reason?: unknown) => void } {
+  const reader = source.getReader();
+  let headerPending = true;
+  let remaining = expectedBytes;
+  let closed = false;
+  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const abort = (reason?: unknown) => {
+    if (closed) return;
+    closed = true;
+    reader.cancel(reason).catch(() => {});
+    try { reader.releaseLock(); } catch {}
+    // Settle whoever is still reading the upload (no-op once it closed or was cancelled).
+    try { ctrl?.error(reason ?? new Error('write_file upload aborted')); } catch {}
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { ctrl = controller; },
+    async pull(controller) {
+      if (closed) return;
+      try {
+        if (headerPending) { headerPending = false; controller.enqueue(prefix); return; }
+        const next = await reader.read();
+        if (closed) return;
+        if (next.done) {
+          if (remaining !== 0) throw new Error(`write_file source truncated: ${expectedBytes - remaining} < ${expectedBytes}`);
+          closed = true;
+          try { reader.releaseLock(); } catch {}
+          controller.close();
+          hooks.onEnd?.();
+          return;
+        }
+        const bytes = next.value ?? new Uint8Array(0);
+        if (bytes.byteLength > remaining) throw new Error(`write_file source exceeds declared ${expectedBytes} bytes`);
+        remaining -= bytes.byteLength;
+        if (bytes.byteLength) { controller.enqueue(bytes); hooks.onBytes?.(bytes.byteLength); }
+      } catch (error) {
+        abort(error);
+      }
+    },
+    cancel(reason) { abort(reason); },
+  });
+  return { stream, abort };
+}
+
+const MAX_WRITE_FILE_ACK_BYTES = 64 * 1024;
+
+/** Read exactly one bounded framed acknowledgement without r.arrayBuffer(). */
+export async function readWriteFileProxyAck(response: Response): Promise<{ ok: boolean; error?: string }> {
+  if (!response.body) throw new Error('write_file: missing ack body');
+  const reader = response.body.getReader();
+  let buffered = new Uint8Array(0);
+  const finalize = (reason?: unknown) => {
+    buffered = new Uint8Array(0);
+    void reader.cancel(reason).catch(() => {}).finally(() => { try { reader.releaseLock(); } catch {} });
+  };
+  const fill = async (need: number) => {
+    while (buffered.length < need) {
+      const next = await reader.read();
+      if (next.done) break;
+      if (!next.value?.length) continue;
+      const joined = new Uint8Array(buffered.length + next.value.length);
+      joined.set(buffered); joined.set(next.value, buffered.length); buffered = joined;
+      if (buffered.length > 4 + MAX_WRITE_FILE_ACK_BYTES) throw new Error('write_file: oversized ack');
+    }
+  };
+  try {
+    await fill(4);
+    if (buffered.length < 4) throw new Error('write_file: short ack');
+    const size = new DataView(buffered.buffer, buffered.byteOffset, 4).getUint32(0, false);
+    if (size > MAX_WRITE_FILE_ACK_BYTES) throw new Error(`write_file: oversized ack ${size}`);
+    await fill(4 + size);
+    if (buffered.length < 4 + size) throw new Error(`write_file: truncated ack ${buffered.length} < ${4 + size}`);
+    if (buffered.length > 4 + size) throw new Error('write_file: extra ack bytes');
+    for (;;) {
+      const extra = await reader.read();
+      if (extra.done) break;
+      if (extra.value?.length) throw new Error('write_file: extra ack bytes');
+    }
+    return JSON.parse(new TextDecoder().decode(buffered.subarray(4))) as { ok: boolean; error?: string };
+  } finally { finalize(); }
+}
+
+async function sendWriteFileSession(sess: Session, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
+  const reader = body.getReader();
+  let remaining = size;
+  // A source that stops producing must not outlive the session: its deadline,
+  // an abort or a guest reset closes the socket, and that ends the wait.
+  const sessionEnded = sess.closed.then((e) => { throw e; });
+  sessionEnded.catch(() => {});
+  try {
+    await sess.send(jsonHeader({ op: 'write_file', path, size, mode }));
+    for (;;) {
+      const next = await Promise.race([reader.read(), sessionEnded]);
+      if (next.done) break;
+      const value = next.value ?? new Uint8Array(0);
+      if (value.byteLength > remaining) throw new Error(`write_file source exceeds declared ${size} bytes`);
+      for (let offset = 0; offset < value.byteLength;) {
+        const end = Math.min(value.byteLength, offset + BODY_STREAM_CHUNK_BYTES);
+        await sess.send(value.subarray(offset, end));
+        watch.progress(end - offset);
+        offset = end;
+      }
+      remaining -= value.byteLength;
+    }
+    if (remaining !== 0) throw new Error(`write_file source truncated: ${size - remaining} < ${size}`);
+    watch.payloadSent();
+    const ack = await sess.readJSON<{ ok: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
+    if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+  } catch (caught) {
+    // A fired deadline closed the session; report it rather than the close.
+    const error = watch.error() ?? caught;
+    // Not awaited: a source whose cancel never settles must not pin the caller.
+    reader.cancel(error).catch(() => {});
+    throw error;
+  } finally {
+    try { reader.releaseLock(); } catch {}
   }
 }
 
@@ -1033,49 +1374,185 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
   if (payloadBytes > max) throw new WriteTooLargeForTransport(payloadBytes, max);
 }
 
-// writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
-// When VSOCK_PROXY_URL is set the whole `<json-hdr><data>` payload goes in one
-// HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
-// replies with a single framed-JSON ack which our proxy returns.
-export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
-  if (viaProxy(sandboxId)) {
-    assertWriteFitsTransport(body.length);
-    const hdr = jsonHeader({ op: "write_file", path, size: body.length, mode });
-    const merged = new Uint8Array(hdr.length + body.length);
-    merged.set(hdr, 0); merged.set(body, hdr.length);
+// ── write_file deadlines ──
+//
+// A streamed upload used to carry one absolute deadline (the caller's 120 s)
+// over connect, the whole payload and the ack, so a 128 MiB PUT needed at least
+// 1.07 MiB/s from the CP to the host or it failed with "no ack", leaving the
+// guest file truncated (dev rig 2026-09-17). Who bounds what on PUT /files now:
+//
+//   client -> CP     fileUploadSpool.ts: receive idle + absolute limits (and
+//                    Bun.serve idleTimeout, which fires first; see there).
+//   CP -> host       here: no payload byte taken for WRITE_FILE_IDLE_MS fails
+//                    the write; once the last byte is handed off, the ack must
+//                    arrive within the caller's timeoutMs; WRITE_FILE_CEILING_MS
+//                    bounds the whole exchange.
+//   host -> guest    host-agent vsockrpc.go: execVsockDeadline (305 s) is both
+//                    the request read deadline and the guest connection
+//                    deadline, taken when the request arrives. That is the
+//                    real ceiling on a write; ours sits just below it so the CP
+//                    reports a clean error instead of reading a reset. Raising
+//                    one without the other buys nothing.
+//
+// Progress is a payload chunk taken by the transport (fetch pulling the upload
+// body, or a session write completing), so a slow link that keeps moving is
+// never cut before the ceiling. Buffered writes (writeFile) keep one absolute
+// deadline: they are small, and there is no progress to observe.
+export const WRITE_FILE_IDLE_MS = 120_000;
+export const WRITE_FILE_CEILING_MS = 300_000;
+export type WriteFileLimits = { idleMs?: number; ceilingMs?: number };
+
+type WriteDeadline = {
+  /** Arm the timers; `onFire` must tear the transfer down. */
+  start(onFire: () => void): void;
+  progress(bytes: number): void;
+  /** The whole payload is handed off: from here only the ack is awaited. */
+  payloadSent(): void;
+  /** The error that fired, if any. */
+  error(): Error | null;
+  stop(): void;
+};
+
+function streamedWriteDeadline(size: number, ackMs: number, limits: WriteFileLimits = {}): WriteDeadline {
+  const idleMs = limits.idleMs ?? WRITE_FILE_IDLE_MS;
+  const ceilingMs = limits.ceilingMs ?? WRITE_FILE_CEILING_MS;
+  let sent = 0;
+  let fired: Error | null = null;
+  let live = false;
+  let onFire: () => void = () => {};
+  let ceiling: ReturnType<typeof setTimeout> | undefined;
+  let phase: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => { live = false; clearTimeout(ceiling); clearTimeout(phase); };
+  const fire = (error: Error) => {
+    if (!live) return;
+    fired = error;
+    stop();
+    onFire();
+  };
+  const armPhase = (ms: number, error: () => Error) => {
+    clearTimeout(phase);
+    phase = setTimeout(() => fire(error()), ms);
+  };
+  const idle = () => armPhase(idleMs, () => new Error(`vsock write_file: no upload progress for ${idleMs} ms at ${sent}/${size} bytes`));
+  return {
+    start(fn) {
+      onFire = fn;
+      live = true;
+      ceiling = setTimeout(() => fire(new Error(`vsock write_file: not done within ${ceilingMs} ms (${sent}/${size} bytes sent)`)), ceilingMs);
+      idle();
+    },
+    progress(bytes) { if (!live) return; sent += bytes; idle(); },
+    payloadSent() { if (live) armPhase(ackMs, () => new Error(`vsock write_file: no ack within ${ackMs} ms`)); },
+    error: () => fired,
+    stop,
+  };
+}
+
+function absoluteWriteDeadline(timeoutMs: number): WriteDeadline {
+  let fired: Error | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    start(onFire) { timer = setTimeout(() => { fired = new Error(`vsock write_file: no ack within ${timeoutMs} ms`); onFire(); }, timeoutMs); },
+    progress() {},
+    payloadSent() {},
+    error: () => fired,
+    stop: () => clearTimeout(timer),
+  };
+}
+
+/**
+ * POST a write_file request (header + payload) to the host's /v1/vsock-rpc
+ * proxy and read the framed ack, bounded by `deadline` (see above). Callers
+ * check the payload against assertWriteFitsTransport first, so a host proxy
+ * with a smaller cap refuses the write up front instead of receiving part of it.
+ */
+async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<void> {
+  const ctl = new AbortController();
+  const onAbort = () => ctl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  deadline.start(() => ctl.abort());
+  try {
     const tlsOpts = await vsockProxyTLSOpts();
     const proxyURL = await vsockProxyURLFor(sandboxId);
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
-    try {
-      const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
-          'content-type': 'application/octet-stream',
-        },
-        body: merged,
-        signal: ctl.signal,
-        // @ts-ignore Bun pin
-        tls: tlsOpts,
-      });
-      if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-      const raw = new Uint8Array(await r.arrayBuffer());
-      if (raw.length < 4) throw new Error('write_file: short ack');
-      const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
-      const ack = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as { ok: boolean; error?: string };
-      if (!ack.ok) throw new Error(ack.error || 'write_file failed');
-      return;
-    } finally {
-      clearTimeout(timer);
-    }
+    if (signal?.aborted) throw abortError('file write aborted');
+    const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' },
+      body,
+      signal: ctl.signal,
+      ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
+      // @ts-ignore Bun pin
+      tls: tlsOpts,
+    });
+    if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+    const ack = await readWriteFileProxyAck(r);
+    if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+  } catch (error) {
+    ctl.abort();
+    if (signal?.aborted) throw abortError('file write aborted');
+    throw deadline.error() ?? error;
+  } finally {
+    deadline.stop();
+    signal?.removeEventListener('abort', onAbort);
   }
-  const sess = await openSession(sandboxId, timeoutMs);
-  await sess.send(jsonHeader({ op: "write_file", path, size: body.length, mode }));
-  await sess.send(body);
-  const ack = await sess.readJSON<{ ok: boolean; error?: string }>();
-  sess.close();
-  if (!ack.ok) throw new Error(ack.error || "write_file failed");
+}
+
+/**
+ * Stream a fully validated source into write_file. File-route callers spool
+ * the client body first, so a client disconnect cannot make the guest's
+ * O_TRUNC-before-CopyN implementation destroy an existing destination.
+ * `body` must yield exactly `size` bytes; it is consumed or cancelled on every
+ * path, and `signal` aborts the upload. `timeoutMs` bounds the connect and the
+ * ack wait; the payload is bounded by the idle and ceiling limits above.
+ */
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}): Promise<void> {
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) {
+    body.cancel().catch(() => {});
+    throw new Error(`invalid write_file size ${size}`);
+  }
+  if (signal?.aborted) {
+    body.cancel().catch(() => {});
+    throw abortError('file write aborted');
+  }
+  if (viaProxy(sandboxId)) {
+    try { assertWriteFitsTransport(size); }
+    catch (error) { body.cancel(error).catch(() => {}); throw error; }
+    const deadline = streamedWriteDeadline(size, timeoutMs, limits);
+    const upload = prefixedStream(jsonHeader({ op: 'write_file', path, size, mode }), body, size, {
+      onBytes: (n) => deadline.progress(n),
+      onEnd: () => deadline.payloadSent(),
+    });
+    try { await postWriteFile(sandboxId, upload.stream, deadline, signal); }
+    catch (error) { upload.abort(error); throw error; }
+    finally { upload.abort(); }
+    return;
+  }
+  let sess: Session;
+  try { sess = await openSession(sandboxId, timeoutMs, signal); }
+  catch (error) { body.cancel(error).catch(() => {}); throw error; }
+  // The session's own connect-time deadline would bound the whole payload; the
+  // streamed deadline replaces it.
+  sess.clearDeadline();
+  const deadline = streamedWriteDeadline(size, timeoutMs, limits);
+  deadline.start(() => sess.close());
+  try { await sendWriteFileSession(sess, path, body, size, mode, deadline); }
+  finally { deadline.stop(); sess.close(); }
+}
+
+// Small internal writes (authorized_keys, env files, compat file API). Over the
+// proxy the request stays one fixed-length buffer, byte-identical to before.
+export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
+  if (viaProxy(sandboxId)) {
+    if (body.byteLength > MAX_BUFFERED_FILE_BYTES) throw new Error(`invalid write_file size ${body.byteLength}`);
+    assertWriteFitsTransport(body.byteLength);
+    const hdr = jsonHeader({ op: 'write_file', path, size: body.byteLength, mode });
+    const merged = new Uint8Array(hdr.length + body.length);
+    merged.set(hdr, 0); merged.set(body, hdr.length);
+    await postWriteFile(sandboxId, merged, absoluteWriteDeadline(timeoutMs));
+    return;
+  }
+  // One absolute deadline, as over the proxy: a buffered write is small.
+  await writeFileStream(sandboxId, path, oneChunkStream(body), body.byteLength, mode, timeoutMs, undefined, { ceilingMs: timeoutMs });
 }
 
 // ───────────────────────── low-level session ─────────────────────────
@@ -1083,7 +1560,13 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
 type Session = {
   send(buf: Uint8Array): Promise<void>;
   readBytes(n: number): Promise<Uint8Array>;
-  readJSON<T>(): Promise<T>;
+  readJSON<T>(maxBytes?: number): Promise<T>;
+  /** Settles (never rejects) with the terminal error once the socket has closed. */
+  closed: Promise<Error>;
+  /** Drop the session deadline; a streamed payload is paced by its consumer instead. */
+  clearDeadline(): void;
+  /** Bytes received from the guest and not yet handed to a reader (diagnostics and tests). */
+  buffered(): { bytes: number; peak: number; largestChunk: number; socketQueued: number };
   close(): void;
 };
 
@@ -1095,49 +1578,121 @@ function jsonHeader(obj: any): Uint8Array {
   return out;
 }
 
-async function openSession(sandboxId: string, timeoutMs: number): Promise<Session> {
-  const sockPath = join(VM_DATA_ROOT, sandboxId, "vsock.sock");
-  // Connect phase + CONNECT handshake are bounded by timeoutMs together. A
-  // dead unix socket fails fast (ENOENT/ECONNREFUSED), so this rarely sits
-  // on the deadline; we still cap it to avoid hangs when CH is paused mid-RPC.
-  const sock: Socket = await new Promise((resolve, reject) => {
-    const s = connect(sockPath);
-    const cancel = setTimeout(() => { s.destroy(new Error(`connect timeout ${timeoutMs}ms to ${sockPath}`)); }, timeoutMs);
-    const onErr = (e: Error) => { clearTimeout(cancel); s.removeAllListeners(); reject(e); };
-    s.once("error", onErr);
-    s.once("connect", () => { clearTimeout(cancel); s.removeListener("error", onErr); resolve(s); });
-  });
+async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortSignal): Promise<Session> {
+  const sockPath = join(vmDataRoot(), sandboxId, "vsock.sock");
+  const abortError = () => Object.assign(new Error('vsock session aborted'), { name: 'AbortError' });
+  if (signal?.aborted) throw abortError();
+  let sock: Socket | undefined;
+  let handshakeTail: Buffer | undefined;
+  let onAbort = () => {};
+  try {
+    // Keep this listener for the CONNECT handshake and the whole session. A
+    // successful TCP connect is not a successful guest dial: the CH handshake,
+    // guest acknowledgement, and every body write still own a cancellable
+    // socket until Session.close().
+    sock = await new Promise<Socket>((resolve, reject) => {
+      const s = connect(sockPath);
+      let finished = false;
+      const finish = (error?: Error) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        s.removeListener('error', onError);
+        s.removeListener('connect', onConnect);
+        if (error) {
+          signal?.removeEventListener('abort', onAbort);
+          reject(error);
+        } else resolve(s);
+      };
+      onAbort = () => {
+        const error = abortError();
+        // finish removes the connect listener, but destroy(error) emits later.
+        s.once('error', () => {});
+        try { s.destroy(error); } catch {}
+        finish(error);
+      };
+      const timer = setTimeout(() => { const error = new Error(`connect timeout ${timeoutMs}ms to ${sockPath}`); try { s.destroy(error); } catch {} finish(error); }, timeoutMs);
+      const onError = (error: Error) => finish(error);
+      const onConnect = () => finish();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) { onAbort(); return; }
+      s.once('error', onError);
+      s.once('connect', onConnect);
+    });
 
-  // CH vsock CONNECT handshake. We send `CONNECT <port>\n`; CH replies
-  // `OK <peer_port>\n` on success, otherwise closes the socket. We have to
-  // consume the OK line before any framed-JSON traffic flows.
-  await new Promise<void>((resolve, reject) => {
-    const cancel = setTimeout(() => reject(new Error('vsock CONNECT timeout')), 2000);
-    let buf = '';
-    const onData = (d: Buffer) => {
-      buf += d.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl === -1) return;
-      sock.removeListener('data', onData);
-      clearTimeout(cancel);
-      const line = buf.slice(0, nl);
-      const rest = buf.slice(nl + 1);
-      if (!line.startsWith('OK ')) { reject(new Error(`vsock CONNECT failed: ${line}`)); return; }
-      // CH sometimes packs guest payload in the same TCP segment as the OK
-      // reply. Re-emit any post-newline bytes so the chunks listener picks
-      // them up.
-      if (rest.length > 0) sock.unshift(Buffer.from(rest, 'utf8'));
-      resolve();
-    };
-    sock.on('data', onData);
-    sock.write(`CONNECT ${GUEST_PORT}\n`);
-  });
+    // CH vsock CONNECT is line based. Bound it separately from framed RPCs:
+    // without a newline a malicious/broken bridge used to grow Buffer.concat
+    // indefinitely and the timer rejected without closing the socket.
+    await new Promise<void>((resolve, reject) => {
+      const maxConnectLineBytes = 4096;
+      let buf = Buffer.alloc(0);
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        sock!.removeListener('data', onData);
+        sock!.removeListener('error', onError);
+        sock!.removeListener('close', onClose);
+        // Stop reading before the handshake listener goes: a socket left flowing
+        // with no 'data' listener drops what arrives until the session attaches.
+        try { sock!.pause(); } catch {}
+        if (error) {
+          // destroy(error) emits after the handshake listener is removed; keep a
+          // one-shot sink so the intentional cancellation is not an unhandled
+          // EventEmitter error.
+          sock!.once('error', () => {});
+          try { sock!.destroy(error); } catch {}
+          reject(error);
+        } else resolve();
+      };
+      const onData = (data: Buffer) => {
+        const newlineInData = data.indexOf(0x0a);
+        if (newlineInData < 0) {
+          if (buf.length + data.length > maxConnectLineBytes) {
+            finish(new Error(`vsock CONNECT reply exceeds ${maxConnectLineBytes} bytes`)); return;
+          }
+          const next = Buffer.allocUnsafe(buf.length + data.length);
+          buf.copy(next); data.copy(next, buf.length); buf = next;
+          return;
+        }
+        // Only the text line is capped. A valid bridge can coalesce an OK
+        // line with an arbitrarily sized binary guest frame in one callback.
+        if (buf.length + newlineInData > maxConnectLineBytes) {
+          finish(new Error(`vsock CONNECT reply exceeds ${maxConnectLineBytes} bytes`)); return;
+        }
+        const lineBytes = Buffer.allocUnsafe(buf.length + newlineInData);
+        buf.copy(lineBytes); data.copy(lineBytes, buf.length, 0, newlineInData);
+        const line = lineBytes.toString('utf8');
+        const rest = data.subarray(newlineInData + 1);
+        if (!line.startsWith('OK ')) { finish(new Error(`vsock CONNECT failed: ${line}`)); return; }
+        // Keep bytes after the handshake binary-exact; they can already be a
+        // framed guest acknowledgement and must never pass through UTF-8.
+        if (rest.length) handshakeTail = Buffer.from(rest);
+        finish();
+      };
+      const onError = (error: Error) => finish(error);
+      const onClose = () => finish(new Error('vsock CONNECT closed'));
+      const timer = setTimeout(() => finish(new Error('vsock CONNECT timeout')), Math.min(timeoutMs, 2000));
+      sock!.on('data', onData);
+      sock!.once('error', onError);
+      sock!.once('close', onClose);
+      sock!.write(`CONNECT ${GUEST_PORT}\n`, (error) => { if (error) finish(error); });
+    });
 
+    const activeSock = sock as Socket;
+    // Every failure is also observed through 'close'; this only keeps an error
+    // emitted between two listener registrations from being unhandled.
+    activeSock.on('error', () => {});
   // Pull-style buffer: collect incoming data, hand out bytes on demand.
   const chunks: Buffer[] = [];
   let total = 0;
   let waiter: { n: number; resolve: (b: Uint8Array) => void; reject: (e: Error) => void } | null = null;
   let endErr: Error | null = null;
+
+  const pauseIfIdle = () => {
+    if (!waiter && !activeSock.destroyed) activeSock.pause();
+  };
 
   const tryFulfill = () => {
     if (!waiter) return;
@@ -1160,50 +1715,108 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
       total -= waiter.n;
       const w = waiter; waiter = null;
       w.resolve(new Uint8Array(out));
+      pauseIfIdle();
     } else if (endErr) {
       const w = waiter; waiter = null;
       w.reject(endErr);
     }
   };
 
-  sock.on("data", (data: Buffer) => { chunks.push(data); total += data.length; tryFulfill(); });
-  sock.on("error", (e) => { endErr = e; tryFulfill(); });
-  sock.on("end",   () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });
-  sock.on("close", () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });
+  let peak = 0;
+  let largestChunk = 0;
+  const onIncoming = (data: Buffer) => {
+    chunks.push(data); total += data.length;
+    if (total > peak) peak = total;
+    if (data.length > largestChunk) largestChunk = data.length;
+    // The peer can hand us one read larger than our desired slice.  Pause
+    // promptly; Node's own bounded socket high-water buffer applies after it.
+    if (total > VSOCK_SESSION_BUFFER_BYTES && !waiter) activeSock.pause();
+    tryFulfill();
+    pauseIfIdle();
+  };
+  activeSock.on("data", onIncoming);
+  if (handshakeTail?.length) {
+    const tail = handshakeTail; handshakeTail = undefined;
+    onIncoming(tail);
+  }
+  activeSock.on("error", (e) => { endErr = e; tryFulfill(); });
+  activeSock.on("end",   () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });
+  let markClosed!: (e: Error) => void;
+  const closed = new Promise<Error>((resolve) => { markClosed = resolve; });
+  activeSock.on("close", () => { signal?.removeEventListener('abort', onAbort); endErr = endErr || new Error("connection closed"); tryFulfill(); markClosed(endErr); });
 
   const send = (buf: Uint8Array) => new Promise<void>((resolve, reject) => {
-    // Node's socket.write returns false on backpressure; wait for 'drain' before resolving.
-    const ok = sock.write(buf, (err) => err ? reject(err) : undefined);
-    if (ok) resolve();
-    else sock.once("drain", () => resolve());
+    // Node's socket.write returns false on backpressure.  Every terminal path
+    // settles the waiter so a peer reset cannot leave an upload promise/live
+    // body lease hanging forever.
+    if (activeSock.destroyed) return reject(endErr ?? new Error('connection closed while writing'));
+    let settled = false;
+    const finish = (e?: Error) => {
+      if (settled) return;
+      settled = true;
+      activeSock.removeListener('drain', onDrain);
+      activeSock.removeListener('error', onError);
+      activeSock.removeListener('close', onClose);
+      e ? reject(e) : resolve();
+    };
+    const onDrain = () => finish();
+    const onError = (e: Error) => finish(e);
+    const onClose = () => finish(endErr ?? new Error('connection closed while writing'));
+    const ok = activeSock.write(buf, (err) => { if (err) finish(err); });
+    if (ok) finish();
+    else {
+      activeSock.once('drain', onDrain);
+      activeSock.once('error', onError);
+      activeSock.once('close', onClose);
+    }
   });
 
   const readBytes = (n: number): Promise<Uint8Array> => new Promise<Uint8Array>((resolve, reject) => {
     if (waiter) return reject(new Error("concurrent read"));
     waiter = { n, resolve, reject };
+    // Resume only for bytes not already buffered: the socket then reads at most
+    // one chunk past what this waiter needs before tryFulfill pauses it again.
+    if (total < n && !activeSock.destroyed) activeSock.resume();
     tryFulfill();
   });
 
-  const readJSON = async <T>(): Promise<T> => {
+  const readJSON = async <T>(maxBytes = 16 * 1024 * 1024): Promise<T> => {
     const hdr = await readBytes(4);
     const dv = new DataView(hdr.buffer, hdr.byteOffset, 4);
     const n = dv.getUint32(0, false);
-    if (n > 16 * 1024 * 1024) throw new Error(`oversized JSON ${n}`);
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error(`invalid JSON cap ${maxBytes}`);
+    if (n > maxBytes) throw new Error(`oversized JSON ${n} > ${maxBytes}`);
     const body = await readBytes(n);
     return JSON.parse(new TextDecoder().decode(body)) as T;
   };
 
-  // Idle-timeout protection.
-  const timer = setTimeout(() => { if (!sock.destroyed) sock.destroy(new Error("idle timeout")); }, timeoutMs);
-  sock.on("close", () => clearTimeout(timer));
+  // Session deadline (absolute, from connect). A streamed read clears it once
+  // the ack is in and relies on its own idle timers instead.
+  const timer = setTimeout(() => { if (!activeSock.destroyed) activeSock.destroy(new Error("idle timeout")); }, timeoutMs);
+  activeSock.on("close", () => clearTimeout(timer));
+  // Begin paused.  A guest is allowed to stream a file immediately after its
+  // ack, before the next `readBytes` call is registered.
+  activeSock.pause();
 
   return {
     send,
     readBytes,
     readJSON,
-    close: () => { try { sock.end(); } catch {} },
+    closed,
+    clearDeadline: () => clearTimeout(timer),
+    buffered: () => ({ bytes: total, peak, largestChunk, socketQueued: activeSock.readableLength ?? 0 }),
+    close: () => { signal?.removeEventListener('abort', onAbort); try { activeSock.destroy(); } catch {} },
   };
+  } catch (error) {
+    signal?.removeEventListener('abort', onAbort);
+    try { sock?.destroy(error as Error); } catch {}
+    throw error;
+  }
 }
+
+/** Test hooks for Unix-socket lifecycle and upload-framing regressions. */
+export const _openSessionForTests = openSession;
+export const _prefixedStreamForTests = prefixedStream;
 
 // Cross-box deployment toggle. Unset = dial the local vsock unix socket
 // (same-box layout, original behaviour). Set = POST the framed-JSON request
