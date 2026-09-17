@@ -11,7 +11,7 @@
 import { test, expect, describe, afterEach, mock } from 'bun:test';
 import {
   notifySandbox, notifyCommand, waitForSandboxEvent, waitForCommandEvent,
-  eventWaiterCount, resetSandboxEventsForTests, COMMAND_BACKSTOP_MS,
+  eventWaiterCount, resetSandboxEventsForTests, COMMAND_BACKSTOP_MS, sandboxNotifiedSince,
 } from './sandboxEvents';
 
 afterEach(() => resetSandboxEventsForTests());
@@ -93,5 +93,35 @@ describe('waitForCommand on the bus', () => {
     expect(await waitForCommand('cmd_x', 300, 25, handle)).toBeNull();
     expect(Date.now() - t0).toBeGreaterThanOrEqual(290);
     expect(selects()).toBeLessThanOrEqual(Math.ceil(300 / COMMAND_BACKSTOP_MS) + 1);
+  });
+});
+
+describe('notify clock: sandboxNotifiedSince', () => {
+  afterEach(() => resetSandboxEventsForTests());
+
+  test('a sandbox nobody notified has not been notified since any instant', () => {
+    expect(sandboxNotifiedSince('sbx_never', 0)).toBe(false);
+  });
+
+  test('a notify after `since` is visible; one before it is not', async () => {
+    const before = Date.now();
+    await Bun.sleep(2);
+    notifySandbox('sbx_a');
+    expect(sandboxNotifiedSince('sbx_a', before)).toBe(true);
+    await Bun.sleep(2);
+    const after = Date.now();
+    expect(sandboxNotifiedSince('sbx_a', after)).toBe(false);
+  });
+
+  test('command notifications do not move the sandbox clock', () => {
+    const t = Date.now();
+    notifyCommand('cmd_z');
+    expect(sandboxNotifiedSince('cmd_z', t)).toBe(false);
+  });
+
+  test('reset clears the clock', () => {
+    notifySandbox('sbx_r');
+    resetSandboxEventsForTests();
+    expect(sandboxNotifiedSince('sbx_r', 0)).toBe(false);
   });
 });

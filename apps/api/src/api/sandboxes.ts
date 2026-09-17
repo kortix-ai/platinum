@@ -2,7 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { Hono } from 'hono';
-import { waitForSandboxEvent, SANDBOX_STATE_BACKSTOP_MS } from '../sandboxEvents';
+import { waitForSandboxEvent, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
@@ -1072,13 +1072,23 @@ const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
 // a blocking create, but only `?wait_for_state=` was honored, so they silently
 // got `provisioning` back and had to poll anyway. Body wait == wait for running.
-async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean): Promise<string> {
+// `since`: when the caller's own write of `currentState` BEGAN (Date.now()).
+// With it, the first read is skipped unless the sandbox has been notified
+// since then — the caller just wrote that state, so nothing this process
+// knows of can have moved it. Without it the loop reads first, as before.
+async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: { since?: number } = {}): Promise<string> {
   const target = c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined);
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
   const deadline = Date.now() + timeoutMs;
   let state = currentState;
+  let skipRead = opts.since !== undefined && !sandboxNotifiedSince(sbxId, opts.since);
   while (Date.now() < deadline) {
+    if (skipRead) {
+      skipRead = false;
+      await waitForSandboxEvent(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
+      continue;
+    }
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
     if (!s) return state;
     state = s.state;
@@ -2232,6 +2242,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     // Operator kill-switch (admin config flags.sandbox_creation_enabled).
     // When off, refuse new customer creation fleet-wide — admins still pass,
     // so warm-pool refills / recovery / testing keep working. Lets an operator
@@ -3721,7 +3732,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
         via: useRestore ? 'restore' : 'cold-boot',
       })));
-    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait);
+    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince });
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init
@@ -5439,6 +5450,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── stop / start lifecycle (identity preserved) ──
   .post('/:id/stop', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -5460,11 +5472,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ?wait_for_state=stopped holds the response until the host confirms
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
-    const finalState = await maybeWait(c, id, 'stopping');
+    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
     return c.json({ id, state: finalState });
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -5993,7 +6006,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
     await audit(auth, 'sandbox.start', id, c);
-    const finalState = await maybeWait(c, id, 'starting');
+    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
     return c.json({ id, state: finalState, host_id: fresh!.hostId });
   })
 
@@ -6926,6 +6939,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST /:id/resume — alias for /start. E2B SDK calls this.
   .post('/:id/resume', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     // THE HOST EDGE MAY WAKE WHAT IT HOSTS. A host key is confined to
     // /internal/hosts/<itself>/… everywhere else (hostConfinement.ts); here it
@@ -7391,7 +7405,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
-    const finalState = await maybeWait(c, id, 'starting');
+    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
     return c.json({ id, state: finalState, host_id: fresh!.hostId });
   })
 
