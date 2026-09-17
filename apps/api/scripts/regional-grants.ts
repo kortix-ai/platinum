@@ -18,9 +18,14 @@ if ((mode !== 'revoke' && mode !== 'grant') || !role) {
   process.exit(2);
 }
 const q = (s: string) => `"${s.replace(/"/g, '""')}"`;
+const lit = (s: string) => `'${s.replace(/'/g, "''")}'`;
 console.log(`-- ${mode === 'revoke' ? 'REGIONAL database: global tables are read-only copies' : 'HOME database: global tables are writable'} — generated from src/db/ownership.ts`);
+// Guarded per table: a deployment may not have every table yet (a bauth lane
+// not applied, a table added later), and one missing relation must not abort
+// the whole file under ON_ERROR_STOP.
 for (const t of [...GLOBAL_TABLES].sort()) {
-  console.log(mode === 'revoke'
-    ? `REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE ${q(t)} FROM ${q(role)};`
-    : `GRANT INSERT, UPDATE, DELETE ON TABLE ${q(t)} TO ${q(role)};`);
+  const stmt = mode === 'revoke'
+    ? `REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE ${q(t)} FROM ${q(role)}`
+    : `GRANT INSERT, UPDATE, DELETE ON TABLE ${q(t)} TO ${q(role)}`;
+  console.log(`DO $$ BEGIN IF to_regclass(${lit('public.' + t)}) IS NOT NULL THEN EXECUTE ${lit(stmt)}; END IF; END $$;`);
 }
