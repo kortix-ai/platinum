@@ -29,6 +29,7 @@ import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } fro
 import { sql as sqlExpr } from 'drizzle-orm';
 import { db } from './db/client';
 import { finalizeInterval } from './billingFinalize';
+import { shipKeys } from './billingSettlementShip';
 import { applyCreditAdjustment } from './credits';
 import { sampleUptime } from './billing';
 import { K, loadConfig, setConfig } from './config';
@@ -292,25 +293,38 @@ dbTest('a debit that cannot be written rolls back the claim without wedging the 
     .toBe(new Date(beforeWm).getTime());
 });
 
-dbTest('a committed stop transaction settles the residual with it', async () => {
+dbTest('a committed stop transaction settles the residual through the outbox', async () => {
+  // CONTRACT CHANGE (settlement outbox): a flush that runs inside the CALLER'S
+  // transaction can no longer debit inside it — the ledger is a GLOBAL table and
+  // the metering is regional, so the two halves cannot share a transaction
+  // (db/ownership.ts). The flush records what it owes in
+  // billing_settlement_outbox with the state change, and the money moves when
+  // those rows ship. Production leans on the region-leader shipper for this
+  // path; the test ships explicitly so it can assert the result synchronously.
   const id = await seed(ORG, { watermarkSecsAgo: 70 });
   const before = await balance(ORG);
-  let charged = 0;
+  let res!: Awaited<ReturnType<typeof finalizeInterval>>;
 
   // Exactly the shape of the host-completion handler: state transition and
   // residual flush in ONE transaction.
   await db.transaction(async (tx) => {
-    const res = await finalizeInterval({
+    res = await finalizeInterval({
       spec: spec(id, ORG), endAt: new Date(), computeUntil: true, terminal: false,
       tx: tx as any, flags: ON(ORG),
     });
-    charged = res.debitedMicros;
     await tx.execute(sqlExpr`UPDATE sandboxes SET state = 'stopped', stopped_at = now() WHERE id = ${id}`);
   });
 
-  expect(charged).toBeGreaterThan(0);
-  expect(before - (await balance(ORG))).toBe(charged);
-  expect(await eventMicros({ sandbox: id })).toBe(charged);
+  // Owed, recorded, and not yet crossed.
+  expect(res.debitedMicros).toBe(0);
+  expect(res.settlement?.shipped).toBe(false);
+  expect((res.settlement?.keys ?? []).length).toBeGreaterThan(0);
+  expect(before - (await balance(ORG))).toBe(0);
+
+  const shipped = await shipKeys(res.settlement!.keys);
+  expect(shipped.debitedMicros).toBeGreaterThan(0);
+  expect(before - (await balance(ORG))).toBe(shipped.debitedMicros);
+  expect(await eventMicros({ sandbox: id })).toBe(shipped.debitedMicros);
 });
 
 // ── 3. delete ─────────────────────────────────────────────────────────────
