@@ -40,6 +40,7 @@ import {
   recentTemplateMaterialization,
 } from './scheduler';
 import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
+import { residencySql } from './templateResidency';
 
 // A template counts as HOT if something spawned from it recently. Long enough to
 // cover a working day's generations, short enough that we don't warm the fleet
@@ -176,6 +177,7 @@ export async function requestTemplateMaterialization(
     // directory-presence marker is insufficient because multiple generations
     // can share rootfs_path. Only the exact, recent completion marker proves
     // that this generation passed host-side manifest verification.
+    const residency = residencySql(sql`t`);
     const rows = await tx.execute(sql`
       WITH ready_hosts AS MATERIALIZED (
         SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata
@@ -194,7 +196,8 @@ export async function requestTemplateMaterialization(
              : sql`true`}
       ),
       target AS MATERIALIZED (
-        SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.manifest_s3_bucket,
+        SELECT t.id, t.rootfs_path, t.manifest_s3_key,
+               ${residency.bucket} AS manifest_s3_bucket,
                t.total_size_bytes,
                (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
           FROM ${templates} t
@@ -202,6 +205,9 @@ export async function requestTemplateMaterialization(
            AND t.state = 'ready'
            AND t.manifest_s3_key IS NOT NULL
            AND t.rootfs_path IS NOT NULL
+           -- Only what a host HERE can read (templateResidency.ts): the create
+           -- path refuses non-resident templates, so must the materializer.
+           AND ${residency.resident}
            -- Derived templates share their parent's rootfs path. Accept that
            -- path only while a ready canonical row still owns its keep-set dir.
            AND EXISTS (
@@ -362,6 +368,7 @@ export async function prewarmTemplates(): Promise<void> {
   // template dir on prod — 256 rows each, 0 in either EXCEPT direction — and the
   // full query returns the same rows. The dir/keep-set and unknown-op guards
   // below are unchanged in meaning; only the evaluation order moved.
+  const residency = residencySql(sql`t`);
   const missing = (await db.execute(sql`
     WITH ready_hosts AS MATERIALIZED (
       SELECT h.id, h.metadata
@@ -382,13 +389,18 @@ export async function prewarmTemplates(): Promise<void> {
        WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
     ),
     hot AS MATERIALIZED (
-      SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.manifest_s3_bucket,
+      SELECT t.id, t.rootfs_path, t.manifest_s3_key,
+             ${residency.bucket} AS manifest_s3_bucket,
              t.total_size_bytes,
              (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
         FROM ${templates} t
        WHERE t.state = 'ready'
          AND t.manifest_s3_key IS NOT NULL
          AND t.rootfs_path IS NOT NULL
+         -- Only templates a host in THIS region can read. The catalogue is
+         -- global; a regional control plane must not warm Frankfurt's images
+         -- from a bucket they were never copied to (templateResidency.ts).
+         AND ${residency.resident}
          -- and the dir we would CREATE is the same one the reaper agrees to KEEP.
          --
          -- PROD 2026-08-06: this pass fought the host's template reaper ~465 times

@@ -26,8 +26,9 @@
 // rewriting, and a chunk already present in the target (shared with another
 // template) is skipped, which is most of them once a few templates are over.
 import { db } from './db/client';
-import { sql } from 'drizzle-orm';
-import { bucketForRegion, publicRegionForDatacenter } from './regions';
+import { sql, type SQL } from 'drizzle-orm';
+import { bucketForRegion, publicRegionForDatacenter, datacenterBuckets } from './regions';
+import { PT_REGION } from './cpRegion';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
 
 export type TemplateLike = { id: string; manifestS3Key: string | null; manifestS3Bucket: string | null
@@ -66,6 +67,50 @@ export async function residencyFor(tpl: TemplateLike, region: string | null | un
     resident: false, region, bucket: regional,
     state: row?.state === 'replicating' ? 'replicating' : row?.state === 'failed' ? 'failed' : 'absent',
     error: row?.error ?? null,
+  };
+}
+
+/**
+ * residencyFor(), as a predicate a catalogue SCAN can carry.
+ *
+ * The template catalogue is global (db/ownership.ts): a regional control
+ * plane sees every template every region ever built. Any selector that walks
+ * it and hands hosts work — the prewarm pass, the on-demand materializer —
+ * must apply the same rule the create path applies, in SQL, or it orders
+ * materializations of manifests its hosts cannot read.
+ *
+ * US-EAST 2026-09-17: the prewarm pass did exactly that — one
+ * `template.materialize` every ~11 s, 54 failures per ten minutes, each
+ * "manifest read: key does not exist" against the US bucket, for templates
+ * that live in Frankfurt and were never copied.
+ *
+ * Same three answers as residencyFor(): inert while this region declares no
+ * bucket; resident at home (the template's home bucket IS this region's
+ * bucket); resident where a `ready` copy exists. `bucket` is what the
+ * materialize payload must name — the copy's bucket for a replica, the
+ * column otherwise — the same value the create path puts in the spawn payload.
+ *
+ * `t` is the templates alias in the caller's query.
+ */
+export function residencySql(t: SQL): { resident: SQL; bucket: SQL } {
+  const region = publicRegionForDatacenter(PT_REGION);
+  const regional = bucketForRegion(region);
+  const column = sql`${t}.manifest_s3_bucket`;
+  if (!region || !regional) return { resident: sql`true`, bucket: column };
+
+  // Rows that predate manifest_s3_bucket live in the bucket of the region that
+  // built them: resolve `templates.region` (a datacenter or a public region)
+  // through the same map residencyFor() uses, then this control plane's own
+  // bucket, so the two paths cannot disagree about where "home" is.
+  const arms = datacenterBuckets().map(({ dc, bucket }) => sql`WHEN ${dc} THEN ${bucket}`);
+  const own = s3Cfg()?.bucket ?? null;
+  const home = sql`COALESCE(${column}, ${arms.length ? sql`CASE ${t}.region ${sql.join(arms, sql` `)} END` : sql`NULL::text`}, ${own}::text)`;
+  const copy = sql`(SELECT tr.bucket FROM template_regions tr
+                     WHERE tr.template_id = ${t}.id AND tr.region = ${region} AND tr.state = 'ready'
+                     LIMIT 1)`;
+  return {
+    resident: sql`(${t}.manifest_s3_key IS NULL OR ${home} = ${regional} OR ${copy} IS NOT NULL)`,
+    bucket: sql`COALESCE(${copy}, ${column})`,
   };
 }
 

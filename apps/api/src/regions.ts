@@ -130,6 +130,20 @@ export function bucketForRegion(publicRegion: string | null | undefined): string
  * for a regional hostname actually exists. Turning it on before that would hand
  * clients an origin that does not resolve.
  */
+// Every region key and datacenter name whose bucket this control plane can
+// resolve, with that bucket. The SQL twin of bucketForRegion(publicRegionFor
+// Datacenter(dc)) for selectors that must resolve a template's home bucket in
+// the query (templateResidency.residencySql).
+export function datacenterBuckets(): Array<{ dc: string; bucket: string }> {
+  const out: Array<{ dc: string; bucket: string }> = [];
+  for (const [pub, def] of Object.entries(getRegions())) {
+    const bucket = bucketForRegion(pub);
+    if (!bucket) continue;
+    for (const dc of new Set([pub, ...def.datacenters])) out.push({ dc, bucket });
+  }
+  return out;
+}
+
 export function apiOriginForRegion(publicRegion: string | null | undefined): string {
   const apex = (process.env.PT_API_HOST ?? 'api.platinum.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const scheme = process.env.PT_API_SCHEME ?? 'https';
