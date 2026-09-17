@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { RequestBuffer, type RequestBatch, type RequestPolicy } from './requestBuffer';
 
 const policy = (overrides: Partial<RequestPolicy> = {}): RequestPolicy => ({
@@ -305,4 +305,24 @@ test('a fruitless reclaim scan is not repeated on every refused admission', asyn
   buffer.reserve(policy({ sandbox_id: 'sbx_busy' })).served();
   for (let i = 0; i < 5; i++) expect(() => buffer.reserve(policy({ sandbox_id: `sbx_${i}` }))).toThrow('backlog capacity');
   expect(buffer.diagnostics()).toMatchObject({ rejected: 5, reclaimed: 0, idle: 0 });
+});
+
+test('the backlog gauge prints at most once a minute, not once per flush that attempted something', async () => {
+  let now = 0;
+  const buffer = new RequestBuffer(async () => { throw new Error('settlement down'); }, () => now);
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const backlogLines = () => warn.mock.calls.filter(c => c[0] === '[request-meter] backlog').length;
+    served(buffer);
+    await buffer.flush().catch(() => {});            // first attempt: fails, batch stays pending
+    expect(backlogLines()).toBe(1);
+    now = 2_000;                                      // backoff (1 s) passed: retried, still pending
+    await buffer.flush().catch(() => {});
+    expect(buffer.diagnostics()).toMatchObject({ pending: 1, attempts: 2 });
+    expect(backlogLines()).toBe(1);
+    now = 60_000;
+    await buffer.flush().catch(() => {});
+    expect(buffer.diagnostics().attempts).toBe(3);
+    expect(backlogLines()).toBe(2);
+  } finally { warn.mockRestore(); }
 });
