@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
@@ -231,7 +232,13 @@ async function admitBaseTemplateBuild(
   if (auth.role !== 'admin' && values.orgId !== auth.orgId) {
     throw new Error('base-template admission org scope does not match the authenticated organization');
   }
-  return db.transaction(async (tx): Promise<BaseTemplateAdmission> => {
+  // The template CATALOGUE is global (db/ownership.ts): this whole admission —
+  // the per-org build lock, the name-collision check, the quota count and the
+  // insert — reads and writes `templates` and nothing else, so it belongs in
+  // the global database. On a regional control plane the local copy is a
+  // read-only replica; writing it fails with "permission denied for table
+  // templates" (observed registering a template on us-east, 2026-09-17).
+  return dbGlobal.transaction(async (tx): Promise<BaseTemplateAdmission> => {
     if (auth.role !== 'admin') {
       await tx.execute(sqlExpr`
         SELECT pg_advisory_xact_lock(hashtext(${`template-build:${auth.orgId}`}))
@@ -395,7 +402,7 @@ export async function resolveImageSpecToTemplate(
       // callers forever. Drop the failed row and fall through to rebuild — if
       // the spec is genuinely broken the rebuild will fail the same way and
       // the next call will see the new failed row.
-      await db.delete(templates).where(eq(templates.id, existing.id));
+      await dbGlobal.delete(templates).where(eq(templates.id, existing.id));
     }
   }
 
@@ -622,7 +629,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.contentHash && actualHash && body.contentHash !== actualHash) {
       return c.json({ error: 'contentHash mismatch', expected: body.contentHash, actual: actualHash }, 400);
     }
-    await db.insert(templates).values({
+    await dbGlobal.insert(templates).values({
       id, orgId: scope.orgId, name: body.name, version: body.version,
       kernelPath: body.kernelPath, rootfsPath: body.rootfsPath,
       defaultCpu: body.defaultCpu, defaultRamMb: body.defaultRamMb, defaultDiskGb: body.defaultDiskGb,
@@ -694,7 +701,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const scope = resolveTemplateScope(c, auth, body.global);
     if ('deny' in scope) return scope.deny;
     const id = `tpl_${ulid()}`;
-    await db.insert(templates).values({
+    await dbGlobal.insert(templates).values({
       id,
       orgId: scope.orgId,
       name: body.name,
@@ -1326,8 +1333,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.ready_cmd      !== undefined) set.readyCmd      = body.ready_cmd;
     if (body.entrypoint     !== undefined) set.entrypoint    = body.entrypoint;
     if (Object.keys(set).length === 0) return c.json({ error: 'nothing to update' }, 400);
-    await db.update(templates).set(set).where(eq(templates.id, id));
-    const [updated] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    await dbGlobal.update(templates).set(set).where(eq(templates.id, id));
+    // Read back from the same database we just wrote: the regional copy is a
+    // replica and can still be a moment behind.
+    const [updated] = await dbGlobal.select().from(templates).where(eq(templates.id, id)).limit(1);
     await audit(c, 'template.update', { resourceType: 'template', resourceId: id,
       metadata: { fields: Object.keys(set) } });
     return c.json(updated);
@@ -1402,7 +1411,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Flip the template to failed with a cancel note so it's now deletable. Guard
     // on state='building' so we never clobber a build that raced to ready/failed in
     // the meantime, and never resurrect a deprecated row.
-    const flipped = await db.update(templates).set({
+    const flipped = await dbGlobal.update(templates).set({
       state: 'failed',
       buildLogs: sqlExpr`COALESCE(NULLIF(build_logs, ''), '') || E'\n[cancel] build cancelled by user — process killed on the host; template is now deletable.'` as any,
       buildPhase: 'cancelled',
@@ -1470,7 +1479,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // deleted snapshot; so must we. Mangle the stored name to keep the row
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
-    await db.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
+    await dbGlobal.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
     // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
     // on every host — those dirs are NOT covered by the orphan-template disk
     // reaper (different directory tree), so drop them explicitly.
@@ -1498,7 +1507,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // on two hosts for hours). Children are re-derivable by construction, so
     // deprecate them with the parent regardless of their sandbox usage —
     // existing sandboxes keep running; only NEW bakes/boots stop.
-    const children = await db.execute(sqlExpr`
+    const children = await dbGlobal.execute(sqlExpr`
       UPDATE templates
          SET state = 'deprecated',
              name = name || '__parent_deleted_' || ${id.slice(4, 12)}
@@ -1567,7 +1576,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tplId = `tpl_${ulid()}`;
     const rootfsPath = (snap as any).manifestKey ?? `/var/platinum/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;
     const kernelPath = '/var/platinum/data/templates/_kernel/vmlinux';
-    await db.insert(templates).values({
+    await dbGlobal.insert(templates).values({
       id: tplId, orgId: scope.orgId, name: body.name, version: body.version ?? '1.0.0',
       kernelPath, rootfsPath,
       defaultCpu: 1, defaultRamMb: 512, defaultDiskGb: 2,
