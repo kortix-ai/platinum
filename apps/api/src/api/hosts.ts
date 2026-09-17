@@ -3654,17 +3654,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // concurrent duplicate completes could win past the early check above —
       // only the first finalizes; the loser sees 0 rows and skips all side
       // effects (capacity release, volume detach, webhooks).
-      const finalized = await tx.update(hostCommands).set({
-        status: body.status,
-        result: body.result,
-        errorMessage: body.errorMessage,
-        finishedAt: new Date(),
-        attempts: attemptsAfter,
-      }).where(and(
-        eq(hostCommands.id, body.commandId),
-        eq(hostCommands.hostId, hostId),
-        sql`${hostCommands.finishedAt} IS NULL`,
-      )).returning({ id: hostCommands.id });
+      // The command finalize and the sandbox row lock are independent and go
+      // out together — one round trip instead of two on every completion. The
+      // lock lands EARLIER in the transaction than before (ahead of the Local
+      // Volume capacity release below), which is the lifecycle order the
+      // comment at the lock's use site asks for: sandbox first, then
+      // attachment rows. A duplicate completion locks the row for a moment
+      // and returns; the transaction ends and releases it.
+      const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
+      const [finalized, lockedRows] = await Promise.all([
+        tx.update(hostCommands).set({
+          status: body.status,
+          result: body.result,
+          errorMessage: body.errorMessage,
+          finishedAt: new Date(),
+          attempts: attemptsAfter,
+        }).where(and(
+          eq(hostCommands.id, body.commandId),
+          eq(hostCommands.hostId, hostId),
+          sql`${hostCommands.finishedAt} IS NULL`,
+        )).returning({ id: hostCommands.id }),
+        lockSandboxId
+          ? tx.select().from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
+          : Promise.resolve([] as Array<typeof sandboxes.$inferSelect>),
+      ]);
       if (!finalized.length && !lateStop) { duplicateRace = true; return; }
 
       // Local Volume capacity is released HERE, not when the delete was
@@ -3765,11 +3778,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // data the lock already fetched. Nothing in this transaction writes
         // the sandboxes row between here and that use (the state UPDATE comes
         // after it), so the locked row is exactly what a re-read would return.
-        [lockedSandbox] = await tx.select()
-          .from(sandboxes)
-          .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
-          .limit(1)
-          .for('update');
+        [lockedSandbox] = lockedRows;   // taken alongside the finalize above
+        lockedSandboxRow = lockedSandbox;
         // Finalize the old command, but never let its state payload cross a
         // placement generation. A late completion from source host A must not
         // mutate a sandbox now on B, release B's capacity, or alter B's mounts.
@@ -4454,12 +4464,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Audit + webhook fire AFTER tx commits — they're best-effort side
     // effects that must not roll the state change back.
     if (origCmd && origCmd.op?.startsWith('sandbox.')) {
-      const [sbx] = origCmd.sandboxId
-        ? await db.select().from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
-        : [null as any];
+      // The org for the audit row: from the row this completion already
+      // locked when it is the same sandbox (the common case), else one read.
+      const auditOrgId: string | null = !origCmd.sandboxId ? null
+        : lockedSandboxRow?.id === origCmd.sandboxId ? lockedSandboxRow.orgId
+        : (await db.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1))[0]?.orgId ?? null;
       db.insert(auditEvents).values({
         id: `aud_${ulid()}`,
-        orgId: sbx?.orgId ?? null,
+        orgId: auditOrgId,
         apiKeyId: null,
         action: `host.${origCmd.op}.${body.status}`,
         resourceType: 'sandbox',
