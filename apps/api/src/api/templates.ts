@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
+import { pinnableHostId } from '../templateHostPin';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
@@ -450,8 +451,12 @@ export async function resolveImageSpecToTemplate(
     rootfsPath,
     // Pin to the build host — rootfs is host-local (v1, no shared storage).
     // Sandboxes from this template MUST schedule onto this host or the boot
-    // will fail-start trying to mount a rootfs that isn't there.
-    hostId: host.id,
+    // will fail-start trying to mount a rootfs that isn't there. Null on a
+    // regional control plane: the catalogue is global and this host is not in
+    // it, so the row would be rejected outright (templateHostPin.ts). The
+    // build is routed by its host command, and a chunked template clears the
+    // pin the moment its manifest lands.
+    hostId: pinnableHostId(host.id),
     defaultCpu: spec.default_cpu ?? 1,
     defaultRamMb: spec.default_ram_mb ?? 512,
     defaultDiskGb: spec.default_disk_gb ?? 2,
@@ -635,7 +640,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       defaultCpu: body.defaultCpu, defaultRamMb: body.defaultRamMb, defaultDiskGb: body.defaultDiskGb,
       state: 'ready',
       region: body.region ?? null,
-      hostId: body.hostId ?? null,
+      hostId: pinnableHostId(body.hostId),
       contentHash: body.contentHash ?? actualHash ?? null,
       capture: body.capture,
       captureCondition: body.captureCondition ?? null,
@@ -709,7 +714,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region: parent.region,
       kernelPath: parent.kernelPath,
       rootfsPath: parent.rootfsPath,
-      hostId: parent.hostId,
+      hostId: pinnableHostId(parent.hostId),
       defaultCpu: body.default_cpu ?? parent.defaultCpu,
       defaultRamMb: body.default_ram_mb ?? parent.defaultRamMb,
       defaultDiskGb: body.default_disk_gb ?? parent.defaultDiskGb,
