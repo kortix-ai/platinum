@@ -6,7 +6,7 @@ import { url } from './db/client';
 import { RequestSettlementDatabase } from './requestSettlementDb';
 import { billingEvents } from './db/schema';
 import { billingSinks, cfgNumber, cfgBool, cfgJson, configLoaded, K } from './config';
-import { useCredits } from './credits';
+import { recordSettlementRows, shipPendingWithPrefix, type SettlementRow } from './billingSettlementShip';
 import { probeLedgerGuards } from './billingLedgerGuards';
 import { captureMessage } from './observability';
 import { RequestBuffer, type RequestBatch, type RequestReservation } from './requestBuffer';
@@ -144,7 +144,8 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
   // disagree with the next. Shadow only: it can add one statement, never
   // change a price, a debit, or an outcome.
   const shadow = captureMode();
-  return requestSettlementDb.transaction(async tx => {
+  let settledKeys: string[] = [];
+  const settled = await requestSettlementDb.transaction(async tx => {
     await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
     await tx.execute(sql`SET LOCAL lock_timeout = '500ms'`);
     await tx.execute(sql`INSERT INTO billing_request_watermarks
@@ -173,67 +174,26 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
       eventType: 'sandbox.requests', sizeClass: 'requests', storageTier: null,
       quantity: delta, unitPriceMicros: b.unit, ts: new Date(b.ts),
     });
-    if (b.accumulators) {
-      await tx.execute(sql`INSERT INTO billing_usage_period_org
-        (org_id, period_start, accrued_micros, settle_count)
-        VALUES (${b.org_id}, ${period}::timestamptz, ${micros}, 1)
-        ON CONFLICT (org_id, period_start) DO UPDATE SET
-          accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
-          settle_count = billing_usage_period_org.settle_count + 1, updated_at = now()`);
-      if (b.user_id) await tx.execute(sql`INSERT INTO billing_usage_period_user
-        (org_id, user_id, period_start, accrued_micros, settle_count)
-        VALUES (${b.org_id}, ${b.user_id}, ${period}::timestamptz, ${micros}, 1)
-        ON CONFLICT (org_id, user_id, period_start) DO UPDATE SET
-          accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
-          settle_count = billing_usage_period_user.settle_count + 1, updated_at = now()`);
+    // Period accrual and the debit are GLOBAL writes (db/ownership.ts); they
+    // leave this regional transaction as settlement rows, committed with the
+    // receipt below and shipped right after (billingSettlementShip). The debit
+    // key is the one the pre-outbox code used, byte for byte.
+    if (b.enforced && micros > 0 && !(await ledgerGuardOk(tx))) {
+      console.error('[requests] refusing to settle: the credit_ledger dedup guard is NOT enforcing, '
+        + `so this debit could apply again on replay (stream=${b.id}); not claiming, will retry`);
+      throw new Error('requests: ledger dedup guard is not enforcing; refusing to debit');
+    }
+    const debitKey = `requests:${b.id}:${claim.quantity}:${b.quantity}`;
+    const owedRows: SettlementRow[] = [];
+    if (b.accumulators && micros > 0) {
+      owedRows.push({ key: `${debitKey}#org`, kind: 'requests', target: 'org', orgId: b.org_id, sandboxId: b.sandbox_id, periodStart: period, micros });
+      if (b.user_id) owedRows.push({ key: `${debitKey}#user`, kind: 'requests', target: 'user', orgId: b.org_id, userId: b.user_id, sandboxId: b.sandbox_id, periodStart: period, micros });
     }
     if (b.enforced && micros > 0) {
-      // The dedup guard, asked before money moves and only when money is owed.
-      // credit_ledger_idempotency_key_key is created ONLY by the hand-applied
-      // migration lane, so a database that ran db:migrate alone has the column
-      // and no unique index -- and then every redelivered settlement applies
-      // again. Refusing leaves the claim unwritten, so the same requests are
-      // settled next flush rather than charged twice now.
-      //
-      // Probed through THIS transaction, not through billingGuard's
-      // ledgerDedupReady(). That helper reads the main pool, and this settlement
-      // deliberately runs on a private one-connection client so it can still
-      // drain while the pool is closing -- reaching for the main pool here left
-      // a connection nothing closes, and a process that settles and exits hung
-      // until it was killed (observed as exit 143 in the two-process race test).
-      // Cached briefly because it is a catalogue read on a per-flush path.
-      if (!(await ledgerGuardOk(tx))) {
-        console.error('[requests] refusing to settle: the credit_ledger dedup guard is NOT enforcing, '
-          + `so this debit could apply again on replay (stream=${b.id}); not claiming, will retry`);
-        // Thrown, not returned: this is inside the settlement transaction, so
-        // throwing rolls back the claim with it and the buffer's per-stream
-        // retry keeps the pending batch. Returning would drop the requests.
-        throw new Error('requests: ledger dedup guard is not enforcing; refusing to debit');
-      }
-      // `period` on the debit, not just on the accrual. The ledger row's
-      // created_at is when the settlement RAN, which is not the period it pays
-      // for: a request captured at 23:00 on the last day of a month and settled
-      // after midnight accrues to the old period and lands in the ledger under
-      // the new one. Without this stamp the reconciler compares an August
-      // accrual against September ledger rows and calls correct billing
-      // `ledger_mismatch`.
-      // THE THIRD SETTLEMENT PATH, and it had both of the defects the other two
-      // were just fixed for. It is easy to miss precisely because it compiles
-      // either way: ignoring a return value is not a type error.
-      //
-      // A replayed idempotency key applies NOTHING -- useCredits claims its
-      // ledger row with a targetless ON CONFLICT DO NOTHING -- so incrementing
-      // debited_micros regardless inflates the column documented as the cash
-      // truth, and reconcileAccruals then reports ledger_mismatch on correct
-      // data or hides a real over-debit behind the noise.
-      const res = await useCredits({ orgId: b.org_id, amountMicros: micros, tx,
-        idempotencyKey: `requests:${b.id}:${claim.quantity}:${b.quantity}`,
-        description: 'sandbox requests',
-        metadata: { sandboxId: b.sandbox_id, quantity: delta, period } });
-      if (b.accumulators && res.applied) await tx.execute(sql`UPDATE billing_usage_period_org
-        SET debited_micros = debited_micros + ${micros}, updated_at = now()
-        WHERE org_id = ${b.org_id} AND period_start = ${period}::timestamptz`);
+      owedRows.push({ key: debitKey, kind: 'requests', target: 'debit', orgId: b.org_id, sandboxId: b.sandbox_id, periodStart: period, micros,
+        bumpDebited: b.accumulators, metadata: { sandboxId: b.sandbox_id, quantity: delta, period } });
     }
+    settledKeys = await recordSettlementRows(tx, owedRows);
     await tx.execute(sql`UPDATE billing_request_watermarks SET quantity = ${b.quantity}
       WHERE id = ${b.id}`);
     // Last, after the claim has advanced. Everything above is what makes an
@@ -244,4 +204,11 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
       settlementFrom: b.from, settlementTo: b.quantity });
     return delta;
   });
+  // Committed. Ship what this receipt owes — the rows just written AND any
+  // this receipt's earlier attempt committed but never shipped (a lost
+  // acknowledgement replays through here with delta 0). Anything that still
+  // does not ship stays in the outbox for the shipper loop.
+  await shipPendingWithPrefix(`requests:${b.id}:`);
+  void settledKeys;
+  return settled;
 }

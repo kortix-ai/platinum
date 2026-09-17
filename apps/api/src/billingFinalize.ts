@@ -41,7 +41,7 @@ import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
-import { shipSettlement, nudgeSettlementShipper } from './billingSettlementShip';
+import { shipKeys, recordSettlementRows, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
@@ -338,12 +338,12 @@ export type FinalizeResult = {
    */
   deferred: boolean;
   /**
-   * The settlement this flush owes to the global database (period accrual +
-   * debit), by outbox key. shipped=false means the row is committed in the
-   * regional outbox and the shipper will move it; debitedMicros is then 0
-   * until it does. null when nothing was owed.
+   * The settlement rows this flush owes to the global database (period
+   * accrual per org/user, the debit), by outbox key. shipped=false means the
+   * rows are committed in the regional outbox and the shipper will move them;
+   * debitedMicros is then 0 until it does. null when nothing was owed.
    */
-  settlement: { key: string; shipped: boolean } | null;
+  settlement: { keys: string[]; shipped: boolean } | null;
 };
 
 const NONE: FinalizeResult = {
@@ -879,26 +879,24 @@ export async function finalizeInterval(args: {
     // The single-period residual noted in the old accrual code stands: this
     // files everything under endAt's month.
     const key = usageIdempotencyKey(spec.sandboxId, String(wm.billed_txt), String(wm.storage_txt ?? wm.billed_txt));
-    const owed = Math.round(micros) > 0 && (accWrite || enforced);
-    if (owed) {
-      const { org } = periodDeltas(
-        [{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
-        new Map([[spec.sandboxId, new Map([[periodStartMs(endAt.getTime()), d]])]]));
-      const settles = org[0]?.settles ?? 1;
-      await tx.execute(sql`
-        INSERT INTO billing_settlement_outbox
-          (key, sandbox_id, org_id, user_id, period_start, micros, settles, enforced, accrue, metadata)
-        VALUES (${key}, ${spec.sandboxId}, ${spec.orgId}, ${spec.userId ?? null}, ${period}::timestamptz,
-                ${Math.round(micros)}, ${settles}, ${enforced}, ${accWrite},
-                ${JSON.stringify({ sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush', period })}::jsonb)
-        ON CONFLICT (key) DO NOTHING`);
-    }
+    const microsInt = Math.round(micros);
+    const settles = accWrite && microsInt > 0
+      ? (periodDeltas([{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
+          new Map([[spec.sandboxId, new Map([[periodStartMs(endAt.getTime()), d]])]])).org[0]?.settles ?? 1)
+      : 1;
+    const meta = { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush', period };
+    const owedRows = microsInt > 0 ? [
+      ...(accWrite ? [{ key: `${key}#org`, kind: 'flush' as const, target: 'org' as const, orgId: spec.orgId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, settles, metadata: meta }] : []),
+      ...(accWrite && spec.userId ? [{ key: `${key}#user`, kind: 'flush' as const, target: 'user' as const, orgId: spec.orgId, userId: spec.userId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, settles, metadata: meta }] : []),
+      ...(enforced ? [{ key, kind: 'flush' as const, target: 'debit' as const, orgId: spec.orgId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, bumpDebited: accWrite, metadata: meta }] : []),
+    ] : [];
+    const keys = await recordSettlementRows(tx, owedRows);
     return {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros: 0, debited: false,
       idempotencyKey: micros > 0 ? key : null,
       deferred: false,
-      settlement: owed ? { key, shipped: false } : null,
+      settlement: keys.length ? { keys, shipped: false } : null,
     };
   };
 
@@ -916,16 +914,11 @@ export async function finalizeInterval(args: {
   // test that reads the ledger right after a flush) sees the settled state.
   // A failure here is not a lost settlement — the row stays in the outbox and
   // the shipper retries it — it is reported as unshipped.
-  const shipped = await shipSettlement(result.settlement.key).catch((e: any) => {
-    console.error(`[billing] settlement ship failed for ${result.settlement!.key} (kept in the outbox): ${e?.message ?? e}`);
-    return null;
-  });
-  if (!shipped || shipped.status === 'failed') return result;
-  const debitedMicros = shipped.status === 'shipped' ? shipped.debitedMicros : 0;
+  const shipped = await shipKeys(result.settlement.keys);
   return {
     ...result,
-    debitedMicros,
-    debited: debitedMicros > 0,
-    settlement: { key: result.settlement.key, shipped: true },
+    debitedMicros: shipped.debitedMicros,
+    debited: shipped.debitedMicros > 0,
+    settlement: { keys: result.settlement.keys, shipped: shipped.allShipped },
   };
 }

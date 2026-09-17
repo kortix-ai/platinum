@@ -3595,17 +3595,20 @@ export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
 // shipper loop. Shipping is at-least-once; the claims table below makes the
 // global side apply exactly once.
 export const billingSettlementOutbox = pgTable('billing_settlement_outbox', {
+  /** Unique per row. A debit row's key IS the ledger idempotency key, unchanged from the pre-outbox code. */
   key:         text('key').primaryKey(),
-  sandboxId:   text('sandbox_id').notNull(),
+  /** Which writer produced it: 'flush' | 'sampler' | 'requests'. */
+  kind:        text('kind').notNull(),
+  /** What the global side applies: 'org' (period_org accrual) | 'user' (period_user accrual) | 'debit' (credit_ledger). */
+  target:      text('target').notNull(),
   orgId:       text('org_id').notNull(),
   userId:      text('user_id'),
+  sandboxId:   text('sandbox_id'),
   periodStart: timestamp('period_start', { withTimezone: true }).notNull(),
   micros:      bigint('micros', { mode: 'number' }).notNull(),
   settles:     integer('settles').notNull().default(1),
-  /** Debit the org's credits (enforcement covers this org). */
-  enforced:    boolean('enforced').notNull(),
-  /** Add the delta to billing_usage_period_org/user (the accumulators sink is on). */
-  accrue:      boolean('accrue').notNull(),
+  /** debit rows only: also advance billing_usage_period_org.debited_micros (the accumulators sink is on). */
+  bumpDebited: boolean('bump_debited').notNull().default(false),
   metadata:    jsonb('metadata'),
   createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   shippedAt:   timestamp('shipped_at', { withTimezone: true }),
@@ -3623,4 +3626,15 @@ export const billingSettlementClaims = pgTable('billing_settlement_claims', {
   key:       text('key').primaryKey(),
   orgId:     text('org_id').notNull(),
   appliedAt: timestamp('applied_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// REGIONAL scratch state: small named values a region's workers own (the
+// billing sampler's rotation cursor). app_config is a global table and a
+// read-only copy outside the home region, so per-region state cannot live
+// there.
+export const regionState = pgTable('region_state', {
+  key:       text('key').primaryKey(),
+  value:     jsonb('value').notNull(),
+  updatedBy: text('updated_by'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

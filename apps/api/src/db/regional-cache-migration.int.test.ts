@@ -510,12 +510,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // (template_regions, the per-region template residency table). The value is
   // what matters, not the number in it: it has to sit ABOVE the entries the
   // other branch numbered from the same base, or drizzle skips this whole chain
-  // on any database that took that branch first. 1789646214788 (0102, the settlement outbox) > 1789550827228 > 1789467736487,
+  // on any database that took that branch first. 1789647967003 (0104, the settlement outbox flags) > 1789646214788 > 1789550827228 > 1789467736487,
   // so that holds.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789646214788);
+  expect(finalMigration.folderMillis).toBe(1789647967003);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
