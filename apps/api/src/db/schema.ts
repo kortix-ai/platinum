@@ -3084,3 +3084,174 @@ export const orphanBackups = pgTable('orphan_backups', {
 }, (t) => ({
   sandboxIdx: index('orphan_backup_sandbox_idx').on(t.sandboxId),
 }));
+
+// ---------------------------------------------------------------------------
+// Shadow usage export (OpenMeter). Observe-only: this table carries physical
+// usage quantities to an external aggregator and never participates in
+// pricing, credit, wallet, or enforcement decisions.
+// ---------------------------------------------------------------------------
+
+/** Transactional outbox for shadow usage export.
+ *
+ * A row is written inside the SAME transaction as native settlement, after the
+ * cumulative claim advances, so an export record exists if and only if the
+ * usage it describes actually committed. A rolled-back settlement leaves no row.
+ *
+ * Everything is carried BY VALUE and there are deliberately no foreign keys.
+ * Native receipts (`billing_request_watermarks`) and raw rows (`billing_events`)
+ * are archived past a replay fence; an outbox row must stay meaningful, and
+ * stay deliverable, after its originating receipt is gone. It must also never
+ * hold a receipt alive or block that archival.
+ *
+ * `quantity` is a DELTA, never a cumulative watermark. `payload` is frozen at
+ * capture: a retry re-sends identical bytes and can never reprice, reattribute,
+ * or retimestamp usage that already happened. No price, micros, wallet, or
+ * ledger field belongs in this table. */
+export const billingUsageOutbox = pgTable('billing_usage_outbox', {
+  // The exported event identity, stable across every retry, and the dedup key
+  // the aggregator sees. Shape: `<meter>:<settlement_ref>:<from>:<to>`, mirroring
+  // the native credit idempotency key. The stream reference alone is NOT unique
+  // (one stream settles many times), so both bounds are part of the identity.
+  id:              text('id').primaryKey(),
+  // Payload contract version. Frozen per row so a later contract change cannot
+  // retroactively alter an event that is already pending delivery.
+  schemaVersion:   integer('schema_version').notNull(),
+  // Logical resource being metered ('requests'). Extensible to cpu/ram/storage
+  // once those producers have a stable native settlement boundary.
+  meter:           text('meter').notNull(),
+  orgId:           text('org_id').notNull(),
+  sandboxId:       text('sandbox_id').notNull(),
+  userId:          text('user_id'),
+  // Original usage time: the UTC hour the usage occurred in, not the time it
+  // settled and not the time it is delivered. Late settlement keeps this value.
+  usageTs:         timestamp('usage_ts', { withTimezone: true }).notNull(),
+  // The delta settled by this one transaction. Strictly positive: a zero-delta
+  // settlement short-circuits before the hook and writes nothing.
+  quantity:        bigint('quantity', { mode: 'number' }).notNull(),
+  unit:            text('unit').notNull(),
+  // Native settlement reference, by value: the stream id whose cumulative claim
+  // advanced from `settlementFrom` to `settlementTo` in this transaction.
+  settlementRef:   text('settlement_ref').notNull(),
+  settlementFrom:  bigint('settlement_from', { mode: 'number' }).notNull(),
+  settlementTo:    bigint('settlement_to', { mode: 'number' }).notNull(),
+  // The exact bytes to deliver, frozen at capture.
+  payload:         jsonb('payload').notNull(),
+  state:           text('state').notNull().default('pending'),
+  // Definitive per-row rejections. Only these may ever lead to quarantine: an
+  // aggregator outage is not any row's fault, however long it lasts.
+  attempt:         integer('attempt').notNull().default(0),
+  // Transport deferrals -- the counter the retry backoff actually escalates on.
+  // It has to be separate from `attempt` precisely because `attempt` must not
+  // advance on an outage; computing the backoff from `attempt` meant the curve
+  // was never entered and a dead aggregator was retried at a flat ~1s. Reset to
+  // zero on delivery.
+  deferCount:      integer('defer_count').notNull().default(0),
+  lastError:       text('last_error'),
+  availableAt:     timestamp('available_at', { withTimezone: true }).defaultNow().notNull(),
+  // Recoverable lease. A worker that dies mid-flight leaves an expired lease
+  // that another worker may take over; no claim is permanent.
+  leaseOwner:      text('lease_owner'),
+  leaseExpiresAt:  timestamp('lease_expires_at', { withTimezone: true }),
+  // When this row was FIRST handed to the network. The aggregator's
+  // deduplication window starts here, not at the last attempt, so this is what
+  // bounds safe replay: past the window a resend is a known double count rather
+  // than an idempotent retry. `attempt` cannot stand in for it, because attempt
+  // deliberately does not advance on transport failures.
+  firstSentAt:     timestamp('first_sent_at', { withTimezone: true }),
+  deliveredAt:     timestamp('delivered_at', { withTimezone: true }),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // Delivery scan: pending/failed work that is due, oldest first.
+  deliveryIdx:     index('billing_usage_outbox_delivery_idx').on(t.state, t.availableAt, t.createdAt),
+  // Fair round-robin across tenants so one failing org cannot starve others.
+  orgDeliveryIdx:  index('billing_usage_outbox_org_delivery_idx').on(t.state, t.orgId, t.availableAt),
+  // Lease reaping: find claims whose owner died.
+  leaseIdx:        index('billing_usage_outbox_lease_idx').on(t.state, t.leaseExpiresAt),
+  // Reconciliation: native-vs-exported comparison by org and UTC period.
+  reconcileIdx:    index('billing_usage_outbox_reconcile_idx').on(t.orgId, t.meter, t.usageTs),
+  // THE BACKLOG PROBE'S INDEX, and the reason the ceiling can be sampled at all.
+  //
+  // `state <> 'delivered'` is not a range on any of the indexes above, so the
+  // ceiling sample would have had to scan the whole table -- which, with
+  // delivered rows retained, grows without bound while the thing being measured
+  // does not. PARTIAL on exactly that predicate, so the sample reads only
+  // undelivered rows: in steady state that is a handful of index entries, and
+  // under a backlog it is bounded by the ceiling itself. Ordered by created_at
+  // so "how old is the oldest undelivered row" is one index seek rather than a
+  // scan.
+  undeliveredIdx:  index('billing_usage_outbox_undelivered_idx').on(t.createdAt).where(sql`state <> 'delivered'`),
+  // Retention's scan. Also partial, and on the complementary predicate: the
+  // pruner looks only at delivered rows, and must never pay for the undelivered
+  // ones it is forbidden to touch.
+  retentionIdx:    index('billing_usage_outbox_retention_idx').on(t.deliveredAt).where(sql`state = 'delivered'`),
+  stateCk:         check('billing_usage_outbox_state_ck', sql`${t.state} in ('pending', 'delivering', 'delivered', 'quarantined')`),
+  attemptCk:       check('billing_usage_outbox_attempt_ck', sql`${t.attempt} >= 0`),
+  deferCk:         check('billing_usage_outbox_defer_ck', sql`${t.deferCount} >= 0`),
+  // The frozen payload must describe this row. jsonb does not preserve key
+  // order, so "identical bytes" really means "identical event"; pin the two
+  // fields a divergence would corrupt.
+  payloadCk:       check('billing_usage_outbox_payload_ck', sql`${t.payload}->>'id' = ${t.id} and (${t.payload}->'data'->>'quantity')::bigint = ${t.quantity}`),
+  // A delta of zero carries no information and must never be exported.
+  quantityCk:      check('billing_usage_outbox_quantity_ck', sql`${t.quantity} > 0`),
+  // The delta must equal the advance of the native cumulative claim.
+  settlementCk:    check('billing_usage_outbox_settlement_ck', sql`${t.settlementFrom} >= 0 and ${t.settlementTo} > ${t.settlementFrom} and ${t.quantity} = ${t.settlementTo} - ${t.settlementFrom}`),
+}));
+
+
+/** Shadow capture that was deliberately skipped, and why.
+ *
+ * The outbox insert shares the native settlement transaction, so a full outbox
+ * would fail the billing write with it. At the backlog ceiling capture sheds
+ * instead, and this table is what keeps that honest: an interval with a row
+ * here was NOT fully observed and must never be reported as matching, however
+ * well the numbers happen to line up.
+ *
+ * One row per organization, meter and usage hour rather than one per skipped
+ * settlement -- a per-settlement row would grow exactly like the thing being
+ * shed. Because the shed quantity is summed rather than discarded, a row here
+ * is also a coarse replayable source for the backfill that enabling the
+ * integration otherwise has no way to produce. */
+export const billingUsageExportGaps = pgTable('billing_usage_export_gaps', {
+  orgId:           text('org_id').notNull(),
+  meter:           text('meter').notNull(),
+  usageTs:         timestamp('usage_ts', { withTimezone: true }).notNull(),
+  shedQuantity:    bigint('shed_quantity', { mode: 'number' }).notNull(),
+  shedSettlements: integer('shed_settlements').notNull(),
+  reason:          text('reason').notNull(),
+  firstShedAt:     timestamp('first_shed_at', { withTimezone: true }).defaultNow().notNull(),
+  lastShedAt:      timestamp('last_shed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
+  quantityCk:      check('billing_usage_export_gaps_quantity_ck', sql`${t.shedQuantity} > 0 and ${t.shedSettlements} > 0`),
+}));
+
+
+/** What retention folded away, so pruning a delivered row does not destroy the
+ *  evidence that it was delivered.
+ *
+ * Reconciliation compares three quantities for a period: what native committed,
+ * what capture recorded, and what the aggregator reports. The middle one is read
+ * from the outbox, so deleting delivered rows on age alone would make every old
+ * period reconcile as a mismatch against its own history -- retention would have
+ * manufactured the discrepancy it exists to keep cheap to detect.
+ *
+ * One row per organization, meter and usage hour, the same grain as the gap
+ * table, and written in the SAME statement that removes the rows it summarises.
+ * A row here means "these deliveries happened and their individual rows are
+ * gone"; the ids are not kept, because an id list at this grain is the table
+ * being pruned. Pending, delivering and quarantined rows are never summarised
+ * and never pruned. */
+export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
+  orgId:            text('org_id').notNull(),
+  meter:            text('meter').notNull(),
+  usageTs:          timestamp('usage_ts', { withTimezone: true }).notNull(),
+  deliveredQuantity: bigint('delivered_quantity', { mode: 'number' }).notNull(),
+  deliveredEvents:  bigint('delivered_events', { mode: 'number' }).notNull(),
+  firstDeliveredAt: timestamp('first_delivered_at', { withTimezone: true }).notNull(),
+  lastDeliveredAt:  timestamp('last_delivered_at', { withTimezone: true }).notNull(),
+  prunedAt:         timestamp('pruned_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
+  quantityCk:      check('billing_usage_export_rollup_quantity_ck', sql`${t.deliveredQuantity} > 0 and ${t.deliveredEvents} > 0`),
+}));
