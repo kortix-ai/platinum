@@ -2382,9 +2382,19 @@ export async function lockBillingConfig(
   } else await tx.execute(lockMode === 'shared'
     ? sql`SELECT pg_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK}))`
     : sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
-  const rows = await tx.execute(sql`
-    SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
-  `) as unknown as Array<{ txt: string | null; updated_at: unknown }>;
+  // Both reads happen AFTER the lock is held (the awaits above), and they do
+  // not depend on each other, so they are issued together: on postgres.js
+  // they share one round trip on the transaction's connection. Same rows,
+  // same lock, one fewer wait on the critical path of every stop and delete.
+  const [rows, mrows] = await Promise.all([
+    tx.execute(sql`
+      SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
+    `) as unknown as Promise<Array<{ txt: string | null; updated_at: unknown }>>,
+    tx.execute(sql`
+      SELECT key, value #>> '{}' AS txt FROM app_config
+       WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
+    `) as unknown as Promise<Array<{ key: string; txt: string | null }>>,
+  ]);
   const r = rows[0];
   // `value` is jsonb and the extraction is bare or quoted depending on which
   // driver wrote the row -- drizzle binds the parameter as text, postgres.js
@@ -2397,10 +2407,6 @@ export async function lockBillingConfig(
   // the lock is held: a caller that re-reads one and trusts its cache for the
   // other is protected against interleaving and not against ORDERING, which is
   // the case that actually happens.
-  const mrows = await tx.execute(sql`
-    SELECT key, value #>> '{}' AS txt FROM app_config
-     WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
-  `) as unknown as Array<{ txt: string | null }>;
   const valueFor = (key: string) => String((mrows as any[]).find((x) => x.key === key)?.txt ?? '').trim();
   const mraw = valueFor(K.BILLING_WRITE_MODE);
   const mode = (mraw.length >= 2 && mraw.startsWith('"') && mraw.endsWith('"')
