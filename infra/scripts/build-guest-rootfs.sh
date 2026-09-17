@@ -3,6 +3,8 @@
 # Uses Alpine for tininess (~10 MB base). Bakes in our in-VM agent.
 
 set -euo pipefail
+
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kernel-lib.sh"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 DEST_IMG="${1:-/var/platinum/data/templates/pt-base/rootfs.ext4}"
@@ -168,7 +170,7 @@ log "in-VM agent installed: $(stat -c%s $INVM_AGENT) bytes"
 # Mirrors template-from-docker.sh (the primary builder).
 log "Embedding kernel modules for vsock + virtio + ext4"
 GUEST_KERNEL_IMG=/var/platinum/data/templates/_kernel/vmlinux
-WANT_KVER=$(file -b "$GUEST_KERNEL_IMG" 2>/dev/null | grep -oE 'version [^ ]+' | awk '{print $2}' || true)
+WANT_KVER=$(pt_guest_kver "$GUEST_KERNEL_IMG" || true)
 HOST_KVER=$(uname -r)
 GUEST_KVER="$WANT_KVER"; MODROOT=""
 if [ -n "$WANT_KVER" ]; then
