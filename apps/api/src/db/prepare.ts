@@ -30,3 +30,40 @@ export function dbPrepareFor(dbUrl: string, override: string | undefined = proce
   if (override === '1') return true;
   try { return new URL(dbUrl).port !== '6432'; } catch { return true; }
 }
+
+/**
+ * Make the driver's `prepare` setting reach the statements drizzle issues.
+ *
+ * drizzle-orm's postgres-js driver runs every query through
+ * `client.unsafe(text, params)` with no options, and postgres.js's `unsafe()`
+ * defaults to `prepare: false` REGARDLESS of the client-level setting. So the
+ * client option alone changed nothing for the ORM: measured on the us-east CP,
+ * routes kept their 2-round-trips-per-statement slope with `prepare: true` on
+ * the client. This proxy forwards `unsafe()` with `{ prepare }` defaulted in
+ * (an explicit option from a caller still wins), and wraps the transaction
+ * clients handed out by `begin()` and `savepoint()` the same way, because
+ * drizzle calls `tx.unsafe()` on those directly.
+ */
+export function withPreparedStatements<T extends object>(client: T, prepare: boolean): T {
+  const handler: ProxyHandler<any> = {
+    apply(target, thisArg, args) { return Reflect.apply(target, thisArg, args); },
+    get(target, prop, recv) {
+      if (prop === 'unsafe') {
+        return (text: string, params?: unknown[], opts?: Record<string, unknown>) =>
+          target.unsafe(text, params, { prepare, ...(opts ?? {}) });
+      }
+      if (prop === 'begin' || prop === 'savepoint') {
+        return (...args: any[]) => {
+          const last = args.length - 1;
+          if (typeof args[last] === 'function') {
+            const fn = args[last];
+            args[last] = (tx: any) => fn(new Proxy(tx, handler));
+          }
+          return target[prop](...args);
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  };
+  return new Proxy(client, handler) as T;
+}

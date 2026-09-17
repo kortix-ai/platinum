@@ -1,4 +1,4 @@
-import { dbPrepareFor } from './prepare';
+import { dbPrepareFor, withPreparedStatements } from './prepare';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
@@ -296,13 +296,16 @@ if (poolMax < POOL_FLOOR) {
 // added here breaks them at load — see db/poolSize.ts.
 publishRequestPoolMax(poolMax);
 
-export const sql = withReadOnlyRetry(postgres(url, {
+// withPreparedStatements sits INSIDE the retry proxy: drizzle's postgres-js
+// driver calls client.unsafe() with no options, and postgres.js defaults that
+// to prepare:false whatever the client was built with (db/prepare.ts).
+export const sql = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-}));
+}), dbPrepare));
 export const db = drizzle(sql, { schema });
 
 // withWriteRetry() USED TO LIVE HERE. It did exactly what readOnlyRetry.ts now
@@ -330,13 +333,13 @@ const controlMax = controlMaxRequested;
 // misrouted write hurts most and shows least: on 2026-08-11 the status sampler
 // stopped writing for 186s and the only symptom anyone saw was the
 // cp_sampler_stale page, with no indication a write had been refused.
-export const sqlControl = withReadOnlyRetry(postgres(url, {
+export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
   } as any,
-}));
+}), dbPrepare));
 export const dbControl = drizzle(sqlControl, { schema });
 
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under
