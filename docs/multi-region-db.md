@@ -90,24 +90,25 @@ The catalogue is global, so anything that walks it and hands hosts work must app
 
 US = us-east (OGB1) on its own PlanetScale us-east-1 cluster with Frankfurt as the global database; EU = production, unchanged code. Milliseconds, medians.
 
-| route | US, 2026-09-17 | EU production | note |
+| route | US, p50 of 5 | EU production | note |
 |---|---|---|---|
-| create → running | **846** | 1586 | 250 ms control plane, ~600 ms host+guest |
-| start → running | **447** | 1586 | was 1003 before the resume fix |
-| stop → stopped | **428** | 1097 | |
-| fork → running | **447** | 870 | |
-| delete | **281** | 559 | |
-| GET /sandboxes/:id | **49** | 179 | |
+| create → running | **882** | 1586 | ~250 ms control plane, ~620 ms host + guest |
+| start → running | **463** | 1586 | was 1003 before the resume fix |
+| stop → stopped | **478** | 1097 | |
+| fork → running | **434** | 870 | |
+| delete | **309** | 559 | |
+| GET /sandboxes/:id | **54** | 179 | |
 | exec (warm) | **15** | 34 | |
-| expose | **159** | 178 | |
+| expose | **163** | 178 | |
 
-Where a create's time goes now (host agent, us-east): materialize 11 ms, clone rootfs 65 ms, TAP 21 ms, start VM 98 ms, guest ready **551 ms**, control plane ~250 ms.
+Where a create's time goes now (host agent, us-east): materialize 11 ms, clone rootfs 30-41 ms, TAP 21 ms, start VM 98 ms, guest ready **551 ms**, control plane ~250 ms.
 
 Three things bought this, and **all three apply to EU unchanged**:
 
 1. **Fewer database round trips** per route (#1110-#1113, #1120, #1040) — what makes a regional database worth having.
 2. **The guest kernel is staged decompressed** (#1138). Cloud Hypervisor was handed a bzImage, so every microVM decompressed 15 MB into 66 MB on its single vCPU at every boot: 720 ms to guest-ready, against 552 ms for the byte-identical kernel pre-decompressed. `infra/deploy-hosts.sh` converts a host's staged kernel on roll and keeps the bzImage for rollback.
 3. **A resume no longer waits for a best-effort keepalive** (#1139). The net-keepalive launcher ran `sleep 0.5` inside the guest so the host could see it had started; the host resume phase read 627 ms while the guest answered vsock in 40 ms.
+4. **A cloned rootfs is grown without a precautionary fsck** (#1141). `resize2fs` refuses a filesystem that needs checking, so the check runs only when it asks: 41 ms off every create that grows.
 
 Kernel choices measured on the US node (5 boots each, guest-ready p50), for the record:
 
