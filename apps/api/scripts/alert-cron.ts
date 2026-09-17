@@ -1036,14 +1036,36 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // They must never disagree: a body that names 3 boxes under a headline of 2
     // is worse than no body, and drift between a count and its explanation is
     // its own bug class. The suite pins them together.
+    //
+    // AND WHY. Prod 2026-09-17: a sandbox on node-6 paged at 6.0h and 7.0h with
+    // only id/host/hours, while every backup of it had been refused by the
+    // frozen-capture integrity gate (guest ext4 damaged when the host disk hit
+    // 100%) — a condition no retry heals. The lateral appends the count of
+    // exhausted backup chains since the clock started and the last one's error.
+    // An aggregate lateral always yields exactly one row, so it cannot change
+    // the row set the shared predicate selects.
     ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
             id || ' (' || COALESCE(host_id, 'host?') || ', '
               || round((EXTRACT(EPOCH FROM (now() - GREATEST(COALESCE(last_backup_at, created_at),
                                                              COALESCE(started_at, created_at)))) / 3600)::numeric, 1)
               || 'h running since ' || CASE WHEN last_backup_at IS NULL THEN 'CREATE, never backed up' ELSE 'last backup' END
+              || CASE WHEN f.n > 0
+                      THEN '; ' || f.n || ' failed chain(s) since, last: '
+                           || left(regexp_replace(COALESCE(f.last_err, '?'), '\\s+', ' ', 'g'), 220)
+                      ELSE '' END
               || ')', ', '
             ORDER BY GREATEST(COALESCE(last_backup_at, created_at), COALESCE(started_at, created_at))), '')::text AS n
         FROM sandboxes
+        LEFT JOIN LATERAL (
+              SELECT count(*)::int AS n,
+                     (array_agg(c.error_message ORDER BY c.finished_at DESC))[1] AS last_err
+                FROM host_commands c
+               WHERE c.sandbox_id = sandboxes.id
+                 AND c.op = 'sandbox.backup'
+                 AND c.status = 'failed'
+                 AND c.attempts >= c.max_attempts
+                 AND c.finished_at > GREATEST(COALESCE(sandboxes.last_backup_at, sandboxes.created_at),
+                                              COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true
        WHERE state = 'running' AND deleted_at IS NULL
          AND backup_interval_min > 0
          AND (metadata->>'pool') IS DISTINCT FROM 'true'
@@ -1520,7 +1542,8 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         // that SELECT filters state='running' AS IT IS NOW, so running it late
         // returns nothing and a TRUE page reads as a false one.
         + `Unprotected now: ${staleBackupDetail || 'detail unavailable'}.`
-        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.` });
+        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.`
+        + ` Where a reason is shown it is the host's last verdict on that sandbox: an integrity-gate refusal of a FROZEN capture is real guest filesystem damage no retry heals (stop and fsck, or delete, the sandbox); a headroom deferral means the host's data disk is at the floor.` });
   // ONE is the threshold, and it is not a judgement call: this counts sandboxes
   // whose data the platform destroyed while a restore would have worked. Six in
   // the twelve days the ledger has existed, none in the last 24 hours — this is

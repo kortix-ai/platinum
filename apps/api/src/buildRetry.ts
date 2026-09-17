@@ -188,6 +188,25 @@ export function isSelfHealingCaptureRefusal(op?: string | null, errorMessage?: s
     && (errorMessage ?? '').startsWith('backup rootfs integrity gate (unfrozen capture, retrying): ');
 }
 
+/**
+ * A backup the host deferred because staging it would take the data disk below
+ * its headroom floor (hosts/host-agent disk_reclaim.go, dataDiskHeadroomPct).
+ * Severity-only mirror of the host's isDataDiskHeadroomDeferral: the host is at
+ * the floor, which the cordon and disk alerts already report, and without this
+ * every due sandbox on that host would file an 'error' per attempt and trip
+ * host_error_spike within a minute.
+ *
+ * It KEEPS the retry budget on purpose. It must never join the willRetry
+ * benignFailure short-circuit in /commands/complete: the exhausted-chain
+ * backoff in claimDueBackups (attempts >= max_attempts) is what stops a host
+ * at the floor from getting a fresh chain every cycle — the 2026-08-29
+ * chain-per-minute storm.
+ */
+export function isDataDiskHeadroomDeferral(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.backup'
+    && (errorMessage ?? '').startsWith('backup deferred (data disk headroom below floor): ');
+}
+
 export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
 
 /**
