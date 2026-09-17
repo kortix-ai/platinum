@@ -25,6 +25,8 @@ package main
 // skip and log. No new env knobs — the one threshold is hardcoded inline.
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"os"
@@ -66,6 +68,96 @@ func dataDiskUsedPct() (int, bool) {
 		used = 0
 	}
 	return int(used * 100 / total), true
+}
+
+// dataDiskHeadroomPct is the share of the data disk kept free under running
+// guests. Hardcoded (project rule: no env knobs). It is the last line after 80%
+// CP archive, 85% host reclaim, 90% CP cordon and 92% page: the host itself
+// stops ADDING bytes (backup staging, cas-warmer prefetch) once taking them
+// would leave less than this free.
+//
+// Why a floor at all (prod node-6, 2026-09-16/17): the data disk reached 100%
+// while guests were writing. Cloud Hypervisor failed their writes with
+// StorageFull, one guest's ext4 lost metadata writes, and from then on every
+// backup of it was refused by the frozen-capture integrity gate, which e2fsck
+// cannot heal because it only repairs the throwaway clone. The disk-full state
+// turned into a sandbox that can never be backed up again. The 5% is the room
+// guest copy-on-write writes need; nothing the host can defer should take it.
+const dataDiskHeadroomPct = 5
+
+// dataDiskHeadroomDeferralPrefix starts every backup refused for headroom. The
+// control plane mirrors it (isDataDiskHeadroomDeferral in apps/api/src/
+// buildRetry.ts) to file the failure at warn; keep the two byte-identical.
+const dataDiskHeadroomDeferralPrefix = "backup deferred (data disk headroom below floor): "
+
+// isDataDiskHeadroomDeferral reports a backup deferred for data-disk headroom.
+// It is severity-only: the command still fails and is still logged, but it does
+// not page. A host parked at the floor would otherwise raise an Error per
+// attempt (3 per chain, one chain per reconciler cycle per due sandbox), while
+// the condition itself is already covered by the CP's 90% cordon, the 92% disk
+// page and, after 6h, backup_stale carrying this reason.
+func isDataDiskHeadroomDeferral(op, errMsg string) bool {
+	return op == "sandbox.backup" && strings.HasPrefix(errMsg, dataDiskHeadroomDeferralPrefix)
+}
+
+var errDataDiskHeadroom = errors.New("data disk headroom below floor")
+
+// dataDiskHeadroomShortfall returns how many bytes short of the floor the data
+// disk would be after writing needBytes (0 when the write fits).
+func dataDiskHeadroomShortfall(availBytes, totalBytes, needBytes int64) int64 {
+	floor := totalBytes * dataDiskHeadroomPct / 100
+	short := floor - (availBytes - needBytes)
+	if short < 0 {
+		return 0
+	}
+	return short
+}
+
+var dataDiskHeadroomStatfsLogOnce sync.Once
+
+// dataDiskHeadroomErr refuses a write of needBytes onto the data disk when it
+// would leave less than dataDiskHeadroomPct free. Measured exactly like
+// dataDiskUsedPct (Bavail: what actually ENOSPCs). An unreadable statfs allows
+// the write: an unknown disk is not evidence of pressure, and refusing every
+// backup on a statfs hiccup would be a worse outage than the one this prevents.
+func dataDiskHeadroomErr(needBytes int64, what string) error {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataRoot, &st); err != nil {
+		dataDiskHeadroomStatfsLogOnce.Do(func() {
+			log.Printf("[disk-headroom] statfs %s: %v — headroom floor not enforced while unreadable", dataRoot, err)
+		})
+		return nil
+	}
+	total := int64(st.Blocks) * int64(st.Bsize)
+	if total <= 0 {
+		return nil
+	}
+	avail := int64(st.Bavail) * int64(st.Bsize)
+	if dataDiskHeadroomShortfall(avail, total, needBytes) == 0 {
+		return nil
+	}
+	const gib = 1 << 30
+	return fmt.Errorf("%s%s: %d GiB free, %d MiB needed, floor %d%% = %d GiB of %d GiB — not adding bytes under running guests: %w",
+		dataDiskHeadroomDeferralPrefix, what, avail/gib, needBytes/(1<<20), dataDiskHeadroomPct,
+		total*dataDiskHeadroomPct/100/gib, total/gib, errDataDiskHeadroom)
+}
+
+// dataDiskBelowHeadroom reports whether the data disk already sits under the
+// floor. Cheap (one statfs), so callers may ask per chunk.
+func dataDiskBelowHeadroom() bool { return dataDiskHeadroomErr(0, "") != nil }
+
+// allocatedBytes is the space a file actually occupies (st_blocks, 512-byte
+// units), which for a sparse rootfs is far below its apparent size. Falls back
+// to the apparent size when st_blocks is unavailable, and 0 when unreadable.
+func allocatedBytes(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return st.Blocks * 512
+	}
+	return fi.Size()
 }
 
 // liveTemplateManifestSet returns a COPY of the CP-advertised live template
