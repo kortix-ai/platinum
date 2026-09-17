@@ -604,7 +604,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// Fix the frozen guest clock + start the net keepalive (the real fix for
 		// the missed-RX-interrupt stall) — see guestSyncClock / startGuestNetKeepalive.
 		guestSyncClock(sandboxID)
-		startGuestNetKeepalive(sandboxID)
+		go startGuestNetKeepalive(sandboxID)
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
@@ -1199,7 +1199,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// any launch that loses a race with the first user exec.
 	go func() {
 		guestSyncClock(sandboxID)
-		startGuestNetKeepalive(sandboxID)
+		go startGuestNetKeepalive(sandboxID)
 	}()
 
 	// clone= is broken out of ch= because the two cannot be told apart from the
@@ -1580,7 +1580,7 @@ func startGuestNetKeepalive(sandboxID string) {
 		// to run with NO keepalive. Same flock singleton + setsid escape as
 		// the python fallback below; ` + "`# pt-netkeepalive`" + ` marker kept for
 		// ps visibility.
-		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /tmp/pt-ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.5; echo started-ka; exit 0; fi; ` +
+		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /tmp/pt-ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.05; echo started-ka; exit 0; fi; ` +
 		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
 		`setsid flock -n /tmp/pt-ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
 def ck(d):
@@ -1604,7 +1604,7 @@ while 1:
 		// before setsid() lands, python dies with the group. Linger 0.5s so setsid
 		// always wins, THEN report. (This is why an un-slept launch vanished ~half
 		// the time, leaving spares uncovered.)
-		`sleep 0.5; echo started`
+		`sleep 0.05; echo started`
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
 		log.Printf("[host-agent] %s net-keepalive write: %v", sandboxID, err)
 		return
