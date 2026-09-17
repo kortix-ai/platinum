@@ -34,6 +34,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { useCredits } from './credits';
+import { cfgNumber, K } from './config';
 
 export type SettlementTarget = 'org' | 'user' | 'debit';
 export type SettlementKind = 'flush' | 'sampler' | 'requests';
@@ -95,6 +96,24 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
   const micros = Math.round(Number(row.micros));
   try {
     const out = await dbGlobal.transaction(async (g) => {
+      // A CONTENDED WALLET MUST NOT FREEZE THE QUEUE.
+      //
+      // Before the outbox, the sampler settled in chunks and each chunk waited
+      // `billing.settle_lock_timeout_ms` for a row lock: one org whose
+      // credit_accounts row was held by a refund, an admin adjustment or a live
+      // request settlement deferred ITS chunk to the next cycle and left every
+      // other org's metering alone. Moving the money to the shipper dropped
+      // that bound — the global transaction waited forever, so one held row
+      // stalled every settlement behind it and the sampler cycle with them.
+      //
+      // The same knob, applied where the lock is now taken. On 55P03 this
+      // settlement stays pending with attempts+1, the caller reports it as
+      // failed, and the loop moves to the next key.
+      // SET takes no bound parameter, so the value is inlined — after being
+      // forced to an integer in a sane range, which is the only reason that is
+      // safe.
+      const lockMs = Math.min(30_000, Math.max(100, Math.round(cfgNumber(K.SETTLE_LOCK_TIMEOUT_MS) || 2000)));
+      await g.execute(sql.raw(`SET LOCAL lock_timeout = '${lockMs}ms'`));
       const claimed = await g.execute(sql`
         INSERT INTO billing_settlement_claims (key, org_id) VALUES (${row.key}, ${row.org_id})
         ON CONFLICT (key) DO NOTHING RETURNING key`) as unknown as Array<{ key: string }>;
