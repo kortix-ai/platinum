@@ -1236,7 +1236,10 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           FROM app_config WHERE key = 'flags.bill_storage'
       )
       SELECT COALESCE(GREATEST(
-        (SELECT EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int
+        -- GREATEST with billable_since: settlement bills a sandbox that just
+        -- left a parked state from that instant, so its frozen watermark is not
+        -- a backlog and must not page.
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
@@ -1246,7 +1249,8 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
             -- with the pool VM's age on a fleet whose settlement is healthy.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
-        (SELECT EXTRACT(EPOCH FROM (now() - MIN(COALESCE(w.storage_billed_through, w.billed_through))))::int
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
+                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id, f
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL

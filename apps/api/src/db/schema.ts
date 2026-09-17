@@ -684,6 +684,13 @@ export const sandboxes = pgTable('sandboxes', {
   // is wedged, and the latter is a billing/actual-boot anchor.  The reconciler
   // uses this bounded hand-off clock only before a host command exists.
   lifecycleClaimedAt: timestamp('lifecycle_claimed_at', { withTimezone: true }),
+  // When this sandbox last LEFT a state the billing sampler does not bill
+  // (anything but running / stopping / stopped). Stamped by the
+  // trg_sandbox_billable_since trigger (migration 0102), never by application
+  // code, so no transition site can forget it. Billing floors both watermarks'
+  // bases here: time parked in failed-start, archived, migrating and the like is
+  // not billed on return. NULL = never parked since the column existed.
+  billableSince:     timestamp('billable_since', { withTimezone: true }),
   // Default language for /run-code (python | bash | node). Falls back to "python".
   language:          text('language'),
   // Per-sandbox env vars exported to /etc/environment in the guest at boot.
