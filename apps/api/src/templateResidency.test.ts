@@ -55,7 +55,15 @@ mock.module('./db/client', () => ({
   sql: {}, url: '',
 }));
 
-const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate } = await import('./templateResidency');
+// The SQL twin reads THIS control plane's region from the leaf module. Pin it
+// to us-east so the predicate is built for a regional control plane.
+const realCpRegion = await import('./cpRegion');
+mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east', isHomeRegion: () => false }));
+
+const { residencyFor, residencySql, chunkKeysFor, templateDirOf, replicateTemplate } = await import('./templateResidency');
+const { PgDialect } = await import('drizzle-orm/pg-core');
+const { sql } = await import('drizzle-orm');
+const render = (q: any) => new PgDialect().sqlToQuery(q);
 
 /** In-memory object store with the surface replicateTemplate uses. */
 function memStore(initial: Record<string, string> = {}) {
@@ -202,5 +210,31 @@ describe('the copy', () => {
     await expect(replicateTemplate(TPL, 'eu-west', { source: memStore(), target: memStore() })).rejects.toThrow('already lives');
     regionMap['us-east'] = { label: 'US', datacenters: ['us-east'] };
     await expect(replicateTemplate(TPL, 'us-east', { source: memStore(), target: memStore() })).rejects.toThrow('no bucket configured');
+  });
+});
+
+describe('the SQL twin (catalogue scans: prewarm, on-demand materialize)', () => {
+  test('inert while no region declares a bucket: the predicate is `true` and the bucket is the column', () => {
+    regionMap = { 'eu-west': { label: 'EU', datacenters: ['eu-west'] }, 'us-east': { label: 'US', datacenters: ['us-east'] } };
+    const r = residencySql(sql`t`);
+    expect(render(r.resident).sql).toBe('true');
+    expect(render(r.bucket).sql).toBe('t.manifest_s3_bucket');
+  });
+
+  test('on a regional control plane: resident = legacy OR home bucket is ours OR a ready copy exists; bucket prefers the copy', () => {
+    const r = residencySql(sql`t`);
+    const pred = render(r.resident);
+    // The three arms, in the order residencyFor() decides them.
+    expect(pred.sql).toMatch(/^\(t\.manifest_s3_key IS NULL OR COALESCE\(t\.manifest_s3_bucket, CASE t\.region .* END, \$\d+::text\) = \$\d+ OR \(SELECT tr\.bucket FROM template_regions tr/s);
+    expect(pred.sql).toContain("tr.region = $");
+    expect(pred.sql).toContain("tr.state = 'ready'");
+    // Home is resolved through the SAME region→bucket map as residencyFor():
+    // every datacenter of every region with a bucket gets an arm.
+    expect(pred.params).toEqual(expect.arrayContaining(['eu-west', 'nl-ams', 'platinum-production', 'us-east', 'platinum-prod-us']));
+    // The comparison target is THIS region's bucket, the last param before the copy lookup's region.
+    const regionalIdx = pred.params.lastIndexOf('platinum-prod-us');
+    expect(pred.params[regionalIdx + 1]).toBe('us-east');
+    const bucket = render(r.bucket);
+    expect(bucket.sql).toMatch(/^COALESCE\(\(SELECT tr\.bucket FROM template_regions tr\s.*\), t\.manifest_s3_bucket\)$/s);
   });
 });
