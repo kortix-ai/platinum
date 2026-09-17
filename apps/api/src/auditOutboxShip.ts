@@ -13,7 +13,7 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE, onGlobalDbRecovered } from './db/global';
 import { auditEvents, auditOutbox } from './db/schema';
 import { setAuditShipperNudge } from './audit';
 
@@ -84,6 +84,9 @@ async function tick() {
 
 export function startAuditOutboxShipper() {
   if (!GLOBAL_DB_IS_SEPARATE || timer) return;
+  // Audit rows have no backoff of their own, but a pass costs nothing and the
+  // point of the hook is that nothing sits waiting once the link is healthy.
+  onGlobalDbRecovered(() => { void tick(); });
   setAuditShipperNudge(() => { void tick(); });
   timer = setInterval(() => { void tick(); }, POLL_MS);
   timer.unref?.();

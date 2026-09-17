@@ -41,7 +41,19 @@ if (separate) console.log(`[db] global database is separate (PT_DATABASE_URL_GLO
 // queues on the small pool (measured: a create took 50 s with Frankfurt
 // firewalled off). Never wraps the single-database case — there, an
 // unreachable database is this region's own outage and must surface as one.
-const guarded = separate ? withCircuitBreaker(separate.sql, 'global database') : null;
+// Anything holding work for the home region registers here and is called once,
+// on the transition back to reachable. A registry rather than a direct import
+// because the holders (the settlement and audit shippers) import this module.
+const recoveryHooks = new Set<() => void>();
+/** Run `fn` when the global database becomes reachable again. */
+export function onGlobalDbRecovered(fn: () => void): void { recoveryHooks.add(fn); }
+const guarded = separate
+  ? withCircuitBreaker(separate.sql, 'global database', () => {
+      for (const fn of recoveryHooks) {
+        try { fn(); } catch (e: any) { console.warn(`[db] recovery hook failed: ${e?.message ?? e}`); }
+      }
+    })
+  : null;
 
 /** Drizzle handle for WRITES to global tables. Reads stay on `db`. */
 export const dbGlobal = guarded ? drizzle(guarded.client, { schema }) : db;
