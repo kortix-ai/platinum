@@ -676,6 +676,10 @@ type stopSnapMeta struct {
 	// trades process state (opencode restarts, ~2.5s boot) for data
 	// correctness until the CH-side resnap fix ships.
 	DiskOnly bool `json:"disk_only,omitempty"`
+	// FsFrozen: the guest's root filesystem was frozen (fs_freeze) across the
+	// memory snapshot, so the image holds no in-flight block I/O. The resume
+	// thaws it. See stop_quiesce.go.
+	FsFrozen bool `json:"fs_frozen,omitempty"`
 }
 
 // chRemoteCtx runs `ch-remote --api-socket <apiSock> <args...>` bounded by
@@ -1169,6 +1173,37 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return out, err
 	}
 
+	// I/O QUIESCE GATE (2026-09-17, sbx_01M2KN2… on prod ams-3; the full account
+	// is in stop_quiesce.go). Freeze the guest's root filesystem so the pause
+	// finds its block queue empty: a request in flight at snapshot time is a
+	// request the restored guest waits on forever. A guest that cannot freeze
+	// is already wedged that way, and gets the disk-only stop that clears it.
+	// Last guest-side action before the pause, after every other quiesce, so
+	// nothing above has to write into a frozen filesystem.
+	quiesce, qerr := freezeGuestForStopSnapshot(sandboxID)
+	fsFrozen := quiesce == stopQuiesceFrozen
+	switch quiesce {
+	case stopQuiesceRefused:
+		log.Printf("[host-agent] sandbox %s: guest fs would not freeze for the stop snapshot (%v); a memory image with block I/O in flight restores a wedged guest — stopping disk-only", sandboxID, qerr)
+		restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
+		sharedVolumeSnapshotMu.Unlock()
+		snapshotVolumeFenceHeld = false
+		return stopDiskOnly(sandboxID, v, fmt.Sprintf("guest fs would not freeze (%v); a memory image with block I/O in flight restores a wedged guest — cold-boot on next start", qerr), token)
+	case stopQuiesceUnsupported:
+		log.Printf("[host-agent] sandbox %s: guest agent has no fs_freeze (%v); synced instead — this memory image is not I/O-quiescent", sandboxID, qerr)
+	}
+	// Every path below that resumes the VM instead of stopping it must also
+	// thaw, or the guest's writes stay blocked until its own watchdog fires.
+	resumeVM := func() ([]byte, error) {
+		out, err := chRemote(30*time.Second, "resume")
+		if fsFrozen {
+			if terr := thawGuestFS(sandboxID); terr != nil {
+				log.Printf("[host-agent] sandbox %s: fs_thaw after an abandoned stop snapshot failed (%v); the guest's own %dms watchdog thaws it", sandboxID, terr, stopFreezeHoldMs)
+			}
+		}
+		return out, err
+	}
+
 	if out, err := chRemote(30*time.Second, "pause"); err != nil {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
 		// the VM is unusable. Force it down (bounded SIGTERM→SIGKILL via
@@ -1193,7 +1228,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// Snapshot failed but pause succeeded — try to resume (bounded) so the
 		// row returns to 'running' and the user can retry. If resume ALSO fails
 		// the VM is wedged in a paused state: force it down rather than strand it.
-		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
 			restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
 			sharedVolumeSnapshotMu.Unlock()
@@ -1213,19 +1248,19 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// return an explicit error instead of leaving a stale FUSE session captured
 	// in something callers could treat as a usable stop snapshot.
 	if _, err := sanitizeSharedVolumeSnapshotConfig(filepath.Join(snapDir, "config.json")); err != nil {
-		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: shared-volume snapshot config sanitize and resume failed: %v", sandboxID, rerr)
 		}
 		return fmt.Errorf("sanitize shared-volume snapshot config: %w", err)
 	}
 
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, FsFrozen: fsFrozen}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		// Keep the guest runnable so the deferred shared-volume reattach can
 		// establish a fresh session; returning while CH stays paused would make
 		// that recovery hang behind a frozen guest.
-		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: stop metadata write failed and resume failed: %v", sandboxID, rerr)
 		}
 		return err
@@ -1234,7 +1269,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// Same rollback as a stop-meta write failure: CH is paused but still owns
 		// the live disk. Resume it before returning so a marker fsync failure can
 		// never strand a paused guest or report a half-completed stop.
-		_, err := chRemote(30*time.Second, "resume")
+		_, err := resumeVM()
 		return err
 	}); err != nil {
 		return err
@@ -2027,6 +2062,16 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// ready inside the CP's window — start it inline now that the guest is up,
 	// same as restoreClone/restoreVM do. guestSyncClock corrects the frozen
 	// wall clock the restore leaves behind. Both best-effort.
+	if meta.FsFrozen {
+		// The snapshot was taken with the root fs frozen (stop_quiesce.go). Thaw
+		// before anything that could write; the guest's own watchdog is the
+		// fallback, and until one of them fires every write in the guest blocks.
+		if terr := thawGuestFS(sandboxID); terr != nil {
+			log.Printf("[host-agent] sandbox %s: fs_thaw after resume failed (%v); the guest's own %dms watchdog thaws it — writes block until then", sandboxID, terr, stopFreezeHoldMs)
+		} else {
+			log.Printf("[host-agent] sandbox %s: guest fs thawed after resume (snapshot was I/O-quiescent)", sandboxID)
+		}
+	}
 	guestSyncClock(sandboxID)
 	startGuestNetKeepalive(sandboxID)
 	// Re-attach the virtio-fs share we dropped from the restore config. Async +
