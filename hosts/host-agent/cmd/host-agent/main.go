@@ -6067,7 +6067,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline+guestCmdlineExtra(),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -7630,6 +7630,18 @@ func lastSSHProbe() (ok bool, known bool) {
 // a measured 100ms+ of every boot); full output when PT_SERIAL_LOG=1 is set,
 // because that is the flag an operator flips precisely to read the boot log.
 // Returns a trailing space so it concatenates cleanly, or "" when verbose.
+// PT_GUEST_CMDLINE_EXTRA: operator-supplied kernel parameters appended to
+// every cold boot's command line, for measuring boot-time knobs on one host
+// (e.g. "pci=lastbus=0 i8042.nokbd") without a rebuild per experiment. Empty
+// in production; a value is a deliberate, per-host choice.
+func guestCmdlineExtra() string {
+	v := strings.TrimSpace(os.Getenv("PT_GUEST_CMDLINE_EXTRA"))
+	if v == "" {
+		return ""
+	}
+	return " " + v
+}
+
 func guestQuietArg() string {
 	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		return ""
