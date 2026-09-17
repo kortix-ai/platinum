@@ -50,7 +50,10 @@ export async function readBillingHealth(
   try {
     const rows = (await ex.execute(sql`
       SELECT
-        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int, 0)
+        -- GREATEST with billable_since: a sandbox that just left a parked state
+        -- is billed from that instant (billing.ts), so its frozen watermark is
+        -- not a backlog. Same for storage below.
+        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int, 0)
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
@@ -83,7 +86,8 @@ export async function readBillingHealth(
         -- simply measures how long storage has not been billed, which is true),
         -- and a gauge that silently disappears when a flag flips is worse than
         -- one an operator has to interpret.
-        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(COALESCE(w.storage_billed_through, w.billed_through))))::int, 0)
+        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
+                                                                 COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int, 0)
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
