@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
+import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { hosts, hostBootstrapTokens, sandboxes, apiKeys, juicefsVolumeOperations } from '../db/schema';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
@@ -176,6 +177,16 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         FROM ${hosts} h
        ORDER BY h.region, h.zone, h.created_at
     `);
+    // ?regions=all — the whole fleet, not just this region's hosts. `hosts` is
+    // a regional table, so without this an operator on one control plane is
+    // looking at part of the fleet and cannot tell (regionFanout.ts). Regions
+    // that do not answer are named in the response rather than dropped.
+    if (wantsAllRegions(c) && fanoutPossible()) {
+      const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
+      const merged = mergeRows(rows as any[], replies, { sortKey: 'region' });
+      if (merged.unavailable.length === 0) return c.json(merged.rows);
+      return c.json({ rows: merged.rows, regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable } });
+    }
     return c.json(rows as any[]);
   })
 

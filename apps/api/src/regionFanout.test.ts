@@ -1,0 +1,113 @@
+// The aggregator's contract: ask the others, merge, and never hide a region
+// that did not answer.
+import { test, expect, describe, beforeEach, afterEach, mock } from 'bun:test';
+
+// cpRegion reads PT_REGION at module load, and regions.ts reads cpRegion the
+// same way — so this has to be set before anything imports either.
+process.env.PT_REGION = 'eu-west';
+
+const realConfig = await import('./config');
+let regionMap: Record<string, any> = {};
+mock.module('./config', () => ({
+  ...realConfig,
+  cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
+}));
+const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible } = await import('./regionFanout');
+const { PROXY_HEADER } = await import('./crossRegionProxy');
+
+const ctx = (url: string, headers: Record<string, string> = {}) => ({
+  req: {
+    url,
+    query: (k: string) => new URL(url).searchParams.get(k),
+    header: (h: string) => headers[h.toLowerCase()],
+  },
+}) as any;
+
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
+beforeEach(() => {
+  process.env.PT_REGIONAL_API = '1';
+  process.env.PT_API_HOST = 'api.example.dev';
+  regionMap = {
+    'eu-west': { label: 'EU', datacenters: ['eu-west'] },
+    'us-east': { label: 'US', datacenters: ['us-east'] },
+  };
+});
+
+describe('who gets asked', () => {
+  test('every region except this one', () => {
+    expect(siblingRegions()).toEqual(['us-east']);
+    expect(fanoutPossible()).toBe(true);
+  });
+
+  test('a request that is itself a fan-out never fans out again', () => {
+    expect(wantsAllRegions(ctx('https://x/v1/sandboxes?regions=all'))).toBe(true);
+    expect(wantsAllRegions(ctx('https://x/v1/sandboxes?regions=all', { [PROXY_HEADER]: '1' }))).toBe(false);
+    expect(wantsAllRegions(ctx('https://x/v1/sandboxes'))).toBe(false);
+  });
+});
+
+describe('the fan-out call', () => {
+  test('goes to the sibling origin, carries the caller credential, drops ?regions and marks itself', async () => {
+    const seen: Array<{ url: string; headers: any }> = [];
+    globalThis.fetch = (async (url: any, init: any) => {
+      seen.push({ url: String(url), headers: init.headers });
+      return new Response(JSON.stringify([{ id: 'sbx_us', created_at: '2026-01-02' }]), { status: 200 });
+    }) as any;
+    const replies = await fanOut(
+      ctx('https://api.example.dev/v1/sandboxes?regions=all&limit=5', { authorization: 'Bearer tok' }),
+      (b: any) => b,
+    );
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe('https://us-east.api.example.dev/v1/sandboxes?limit=5');
+    expect(seen[0].headers.authorization).toBe('Bearer tok');
+    expect(seen[0].headers[PROXY_HEADER]).toBe('1');
+    expect(replies[0]).toMatchObject({ region: 'us-east', ok: true });
+    expect(replies[0].rows).toHaveLength(1);
+  });
+
+  test('a region that errors is reported, not swallowed', async () => {
+    globalThis.fetch = (async () => new Response('nope', { status: 503 })) as any;
+    const replies = await fanOut(ctx('https://api.example.dev/v1/sandboxes?regions=all'), (b: any) => b);
+    expect(replies[0]).toMatchObject({ region: 'us-east', ok: false, error: '503' });
+    expect(replies[0].rows).toEqual([]);
+  });
+
+  test('a region that hangs is bounded by the timeout', async () => {
+    process.env.PT_FANOUT_TIMEOUT_MS = '600';
+    const mod = await import(`./regionFanout?t=${Date.now()}`);
+    globalThis.fetch = ((_u: any, init: any) => new Promise((_res, rej) => {
+      init.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    })) as any;
+    const t0 = performance.now();
+    const replies = await mod.fanOut(ctx('https://api.example.dev/v1/sandboxes?regions=all'), (b: any) => b);
+    const took = performance.now() - t0;
+    expect(took).toBeGreaterThan(500);
+    expect(took).toBeLessThan(2500);
+    expect(replies[0].ok).toBe(false);
+    expect(replies[0].error).toContain('no answer');
+    delete process.env.PT_FANOUT_TIMEOUT_MS;
+  });
+});
+
+describe('merging', () => {
+  test('newest first, de-duplicated by id, trimmed to the page', () => {
+    const local = [{ id: 'a', created_at: '2026-01-03' }, { id: 'b', created_at: '2026-01-01' }];
+    const replies = [{ region: 'us-east', ok: true, rows: [
+      { id: 'c', created_at: '2026-01-02' }, { id: 'a', created_at: '2026-01-03' },
+    ] }];
+    const { rows, unavailable } = mergeRows(local, replies as any, { limit: 2 });
+    expect(rows.map((r: any) => r.id)).toEqual(['a', 'c']);
+    expect(unavailable).toEqual([]);
+  });
+
+  test('an unreachable region ends up in `unavailable`, and its absence is visible', () => {
+    const { rows, unavailable } = mergeRows(
+      [{ id: 'a', created_at: '2026-01-03' }],
+      [{ region: 'us-east', ok: false, rows: [], error: 'no answer in 3000ms' }] as any,
+      {},
+    );
+    expect(rows.map((r: any) => r.id)).toEqual(['a']);
+    expect(unavailable).toEqual([{ region: 'us-east', error: 'no answer in 3000ms' }]);
+  });
+});
