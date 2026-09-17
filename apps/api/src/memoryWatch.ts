@@ -281,6 +281,57 @@ export function shouldForceCollection(a: {
   return { force: true, reason: `external ${gb(a.externalBytes)} at or above the ${gb(FORCE_GC_EXTERNAL_BYTES)} line` };
 }
 
+// ── A HEAP SNAPSHOT WHEN THE BYTES ARE HELD ─────────────────────────────────
+//
+// The holder line names object TYPES; 190,000 Uint8Arrays holding 5 GB with
+// the body budget idle (prod 2026-09-16 08:17 UTC, low load) needs the
+// RETAINERS, and only a heap snapshot has them. Written to disk, analysed
+// off-process by scripts/heap-holders.ts - the analysis allocates maps over a
+// million nodes, which is exactly the memory this process is short of when
+// the snapshot is worth taking. Once an hour at most; the walk pauses the
+// event loop for seconds, which a handover would cost anyway.
+export const HEAP_SNAPSHOT_AT_BYTES = parseBytesEnv('PT_HEAP_SNAPSHOT_AT_BYTES', 2.5 * 1024 ** 3);
+export const HEAP_SNAPSHOT_MIN_INTERVAL_MS = 60 * 60_000;
+export const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+export const HEAP_SNAPSHOT_KEEP = 3;
+
+function parseBytesEnv(name: string, dflt: number): number {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
+}
+
+export function shouldSnapshotHeap(a: { externalBytes: number; now: number; lastAt: number; enabled?: boolean }): boolean {
+  if (a.enabled === false) return false;
+  if (a.externalBytes < HEAP_SNAPSHOT_AT_BYTES) return false;
+  return a.now - a.lastAt >= HEAP_SNAPSHOT_MIN_INTERVAL_MS;
+}
+
+/** Take the snapshot, write it, prune to the newest HEAP_SNAPSHOT_KEEP. Returns the path or null. */
+export async function writeHeapSnapshot(dir = HEAP_SNAPSHOT_DIR): Promise<string | null> {
+  try {
+    const { mkdirSync, readdirSync, unlinkSync, statSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    mkdirSync(dir, { recursive: true });
+    const t0 = performance.now();
+    const snap = (Bun as any).generateHeapSnapshot?.();
+    if (!snap) return null;
+    const walkMs = Math.round(performance.now() - t0);
+    const path = join(dir, `heap-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+    const text = JSON.stringify(snap);
+    await Bun.write(path, text);
+    const nodes = Array.isArray(snap.nodes) ? snap.nodes.length / 4 : 0;
+    console.warn(`[mem] heap snapshot written: ${path} (${(text.length / 1048576).toFixed(0)} MB, ${nodes} nodes, walk ${walkMs} ms). ` +
+      `Analyse: bun scripts/heap-holders.ts ${path}`);
+    const files = readdirSync(dir).filter((f) => f.startsWith('heap-') && f.endsWith('.json'))
+      .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs })).sort((a, b) => b.t - a.t);
+    for (const old of files.slice(HEAP_SNAPSHOT_KEEP)) { try { unlinkSync(join(dir, old.f)); } catch { /* best effort */ } }
+    return path;
+  } catch (e: any) {
+    console.warn(`[mem] heap snapshot failed: ${e?.message ?? e}`);
+    return null;
+  }
+}
+
 /** casGC's lease flag, imported lazily so memoryWatch boots on a CP with the GC off. */
 async function sweepInProgressSafe(): Promise<boolean> {
   try { return (await import('./casGC')).sweepInProgress(); } catch { return false; }
@@ -434,6 +485,7 @@ export function startMemoryWatch(): void {
     // because lastBudgetAlertAt starts at 0.
     let lastBudgetAlertAt = 0;
     let lastForcedGcAt = 0;
+    let lastHeapSnapshotAt = 0;
     const recent: { t: number; used: number }[] = [];
     while (true) {
       await Bun.sleep(30_000);
@@ -446,6 +498,10 @@ export function startMemoryWatch(): void {
       if (fc.force) {
         lastForcedGcAt = Date.now();
         await forceCollection(fc.reason, { external: heap.external, rss: m.usedBytes });
+      }
+      if (shouldSnapshotHeap({ externalBytes: heap.external, now: Date.now(), lastAt: lastHeapSnapshotAt })) {
+        lastHeapSnapshotAt = Date.now();
+        await writeHeapSnapshot();
       }
       recent.push({ t: Date.now(), used: m.usedBytes });
       if (recent.length > SAMPLES_FOR_RATE) recent.shift();
