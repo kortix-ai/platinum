@@ -30,6 +30,7 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
+import { dbGlobal } from './db/global';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { dispatchDeletedSandboxJuicefsDetaches, JuicefsOperationRecoveryError, resumeJuicefsHostJoin } from './juicefsOperationRecovery';
@@ -5341,7 +5342,7 @@ async function cycle(): Promise<void> {
   // instant it reaches ready/failed, so a stale created_at can never re-fire.
   // Scoped UPDATE + host_event mirrors the other reaper steps; ne(deprecated)
   // guards a mid-build DELETE. build_logs preserves any partial logs.
-  const wedgedTpls = await db.execute(sql`
+  const wedgedTpls = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'failed',
            build_logs = COALESCE(NULLIF(t.build_logs, ''), '')
@@ -7878,7 +7879,7 @@ export async function enforceAutoDelete(): Promise<void> {
 // retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
 // while never handing the hosts more eviction than they can absorb.
 export async function reapNeverUsedTemplates(): Promise<void> {
-  const rows = await db.execute(sql`
+  const rows = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'deprecated',
            name  = t.name || '__unused_' || substr(t.id, 5, 8)
@@ -8903,7 +8904,12 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
       await db.transaction(async (tx) => {
         const claimed = await claimStuckCmd(tx as any);
         if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
-        const moved = await tx.execute(sql`
+        // templates is a GLOBAL table (db/ownership.ts) and cannot join this
+        // regional transaction. The host-pin move goes through dbGlobal, gated
+        // on state='building' as before. If the regional work after it fails,
+        // the move stands and the old command stays pending; the next cycle
+        // re-claims it and repeats the (idempotent) move before re-enqueueing.
+        const moved = await dbGlobal.execute(sql`
           UPDATE templates SET host_id = ${host.id}
            WHERE id = ${templateId} AND state = 'building'
            RETURNING id
@@ -8968,7 +8974,10 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     await db.transaction(async (tx) => {
       const claimed = await claimStuckCmd(tx as any);
       if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
-      const failedTpl = await tx.execute(sql`
+      // Global table, written through dbGlobal outside this regional
+      // transaction: if the claim fails to commit afterwards, the template is
+      // already failed and the next cycle's claim finds nothing left to fail.
+      const failedTpl = await dbGlobal.execute(sql`
         UPDATE templates
            SET state = 'failed',
                build_logs = COALESCE(NULLIF(build_logs, ''), '')
@@ -9264,7 +9273,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // shape of failure it would from a host-reported build error. Guard on
     // state='building' so a template that raced to ready/failed/deprecated
     // via some other path in the meantime is never clobbered.
-    const failedTpl = await db.execute(sql`
+    const failedTpl = await dbGlobal.execute(sql`
       UPDATE templates
          SET state = 'failed',
              build_logs = COALESCE(NULLIF(build_logs, ''), '')
