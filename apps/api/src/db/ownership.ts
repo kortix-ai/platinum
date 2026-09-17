@@ -37,8 +37,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // org-owned definitions edited in the dashboard: apps and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
   'apps', 'org_secrets', 'org_secret_versions',
-  // the template catalogue (a region's own residency row is written through dbGlobal)
-  'templates', 'template_regions',
+  // the template catalogue. Residency rows (template_regions) are NOT here:
+  // each region writes and reads its own, see the regional list.
+  'templates',
   // webhooks: subscriptions are edited in the dashboard; deliveries are written
   // by whichever region fires them, through dbGlobal, so one list shows them all
   'webhooks', 'webhook_deliveries',
@@ -64,6 +65,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // sandboxes
   'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
+  // which templates are resident in THIS region's bucket — written by this
+  // region's replicator, read by this region's placement; nothing else needs it
+  'template_regions',
   // storage
   'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases',
   'local_volume_quota_reservations', 'local_volume_rate_events',
