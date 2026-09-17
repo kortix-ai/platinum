@@ -48,7 +48,7 @@ let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; upd
 const ORGS_PER_TX = 'billing.settle_orgs_per_tx';
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM,
                   K.CPU_PRICE, K.RAM_PRICE, K.BILL_STORAGE, ORGS_PER_TX,
-                  'billing.settle_lock_timeout_ms', 'billing.sample_cursor'] as const;
+                  'billing.settle_lock_timeout_ms'] as const;
 
 const claim = (id: string, orgId: string): SettlementClaim => ({
   id, orgId, observed: '', storageObserved: '', next: '', nextStorage: '',
@@ -83,7 +83,9 @@ beforeAll(async () => {
   pg = intPg();
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
-  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM}, 'billing.sample_cursor')`;
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  // The sampler's rotation cursor is regional state, not shared config.
+  await pg`DELETE FROM region_state WHERE key = 'billing.sample_cursor'`;
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSettleChunk.int');
   await setConfig(K.CPU_PRICE, 9, 'billingSettleChunk.int');
   await setConfig(K.RAM_PRICE, 3, 'billingSettleChunk.int');
