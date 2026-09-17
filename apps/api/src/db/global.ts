@@ -18,6 +18,9 @@
 // off the namespace degrades to `undefined` instead, and the fallback below is
 // exactly what those suites want: dbGlobal === db.
 import * as client from './client';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import * as schema from './schema';
+import { withCircuitBreaker, type BreakerState } from './breaker';
 const db = client.db;
 const sql = client.sql;
 const url: string | undefined = (client as { url?: string }).url;
@@ -33,7 +36,16 @@ const separate = GLOBAL_DB_IS_SEPARATE && typeof makeClient === 'function'
 
 if (separate) console.log(`[db] global database is separate (PT_DATABASE_URL_GLOBAL, pool ${process.env.PT_DB_POOL_GLOBAL_MAX ?? 4}) — global-table writes go there`);
 
+// A breaker in front of the separate handle. An outage in the home region must
+// cost this region ~nothing: without it every call pays connect_timeout and
+// queues on the small pool (measured: a create took 50 s with Frankfurt
+// firewalled off). Never wraps the single-database case — there, an
+// unreachable database is this region's own outage and must surface as one.
+const guarded = separate ? withCircuitBreaker(separate.sql, 'global database') : null;
+
 /** Drizzle handle for WRITES to global tables. Reads stay on `db`. */
-export const dbGlobal = separate ? separate.db : db;
+export const dbGlobal = guarded ? drizzle(guarded.client, { schema }) : db;
 /** postgres.js handle for raw writes to global tables. */
-export const sqlGlobal = separate ? separate.sql : sql;
+export const sqlGlobal = guarded ? guarded.client : sql;
+/** Breaker state for /metrics; null when there is no separate global database. */
+export function globalDbBreaker(): BreakerState | null { return guarded ? guarded.state() : null; }

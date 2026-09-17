@@ -16,7 +16,7 @@
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE, globalDbBreaker } from './db/global';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
 
@@ -34,6 +34,12 @@ export type RegionHealth = {
   outboxPending: number;
   outboxOldestPendingAgeS: number;
   outboxFailing: number;
+  auditPending: number;
+  auditOldestPendingAgeS: number;
+  auditMaxAttempts: number;
+  /** 1 = the global database circuit is open (calls are refused without touching it). */
+  globalCircuitOpen: number | null;
+  globalCircuitShortCircuited: number | null;
 };
 
 export async function regionHealth(): Promise<RegionHealth> {
@@ -42,7 +48,21 @@ export async function regionHealth(): Promise<RegionHealth> {
     region, homeRegion: PT_HOME_REGION, home: isHomeRegion(), globalDbSeparate: GLOBAL_DB_IS_SEPARATE,
     replicationLagBytes: null, replicationHeardAgeS: null, replicationWorkerUp: null,
     outboxPending: 0, outboxOldestPendingAgeS: 0, outboxFailing: 0,
+    auditPending: 0, auditOldestPendingAgeS: 0, auditMaxAttempts: 0,
+    globalCircuitOpen: null, globalCircuitShortCircuited: null,
   };
+  const breaker = globalDbBreaker();
+  if (breaker) {
+    base.globalCircuitOpen = breaker.open ? 1 : 0;
+    base.globalCircuitShortCircuited = breaker.shortCircuited;
+  }
+
+  const auditQ = db.execute(sql`
+    SELECT count(*)::int AS pending,
+           COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at)))::int, 0) AS oldest_age_s,
+           COALESCE(MAX(attempts), 0)::int AS max_attempts
+      FROM audit_outbox
+  `).catch(() => [{ pending: 0, oldest_age_s: 0, max_attempts: 0 }]) as Promise<Array<{ pending: number; oldest_age_s: number; max_attempts: number }>>;
 
   const outboxQ = db.execute(sql`
     SELECT count(*) FILTER (WHERE shipped_at IS NULL)::int AS pending,
@@ -67,8 +87,12 @@ export async function regionHealth(): Promise<RegionHealth> {
      LIMIT 1
   `) as Promise<Array<{ worker_up: boolean; applied_lsn: string | null; heard_age_s: number }>>;
   const headQ = dbGlobal.execute(sql`SELECT pg_current_wal_lsn()::text AS head`) as Promise<Array<{ head: string }>>;
-  const [o, subs, heads] = await Promise.all([outboxQ, subQ, headQ.catch(() => [] as Array<{ head: string }>)]);
-  const out = { ...base, outboxPending: o[0]?.pending ?? 0, outboxFailing: o[0]?.failing ?? 0, outboxOldestPendingAgeS: o[0]?.oldest_age_s ?? 0 };
+  const [o, a, subs, heads] = await Promise.all([outboxQ, auditQ, subQ, headQ.catch(() => [] as Array<{ head: string }>)]);
+  const out = {
+    ...base,
+    outboxPending: o[0]?.pending ?? 0, outboxFailing: o[0]?.failing ?? 0, outboxOldestPendingAgeS: o[0]?.oldest_age_s ?? 0,
+    auditPending: a[0]?.pending ?? 0, auditOldestPendingAgeS: a[0]?.oldest_age_s ?? 0, auditMaxAttempts: a[0]?.max_attempts ?? 0,
+  };
   const s = subs[0];
   if (!s) return { ...out, replicationLagBytes: -1, replicationHeardAgeS: -1, replicationWorkerUp: 0 };
   out.replicationWorkerUp = s.worker_up ? 1 : 0;
@@ -96,6 +120,9 @@ export async function regionHealthLines(): Promise<string[]> {
       replicationLagBytes: GLOBAL_DB_IS_SEPARATE ? -1 : null, replicationHeardAgeS: GLOBAL_DB_IS_SEPARATE ? -1 : null,
       replicationWorkerUp: GLOBAL_DB_IS_SEPARATE ? 0 : null,
       outboxPending: -1, outboxOldestPendingAgeS: -1, outboxFailing: -1,
+      auditPending: -1, auditOldestPendingAgeS: -1, auditMaxAttempts: -1,
+      globalCircuitOpen: globalDbBreaker()?.open ? 1 : (GLOBAL_DB_IS_SEPARATE ? 0 : null),
+      globalCircuitShortCircuited: globalDbBreaker()?.shortCircuited ?? null,
     };
   }
   const esc = (v: string) => v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -114,6 +141,23 @@ export async function regionHealthLines(): Promise<string[]> {
     `platinum_settlement_outbox_failing ${h.outboxFailing}`,
   ];
   if (h.globalDbSeparate) {
+    lines.push(
+      `# HELP platinum_audit_outbox_pending Audit rows committed in this region and not yet in the global audit_events.`,
+      `# TYPE platinum_audit_outbox_pending gauge`,
+      `platinum_audit_outbox_pending ${h.auditPending}`,
+      `# HELP platinum_audit_outbox_oldest_pending_age_s Age of the oldest audit row still waiting to ship.`,
+      `# TYPE platinum_audit_outbox_oldest_pending_age_s gauge`,
+      `platinum_audit_outbox_oldest_pending_age_s ${h.auditOldestPendingAgeS}`,
+      `# HELP platinum_audit_outbox_max_attempts Highest retry count among waiting audit rows; above 0 a batch is stuck.`,
+      `# TYPE platinum_audit_outbox_max_attempts gauge`,
+      `platinum_audit_outbox_max_attempts ${h.auditMaxAttempts}`,
+      `# HELP platinum_global_db_circuit_open 1 = calls to the global database are being refused immediately (it is unreachable).`,
+      `# TYPE platinum_global_db_circuit_open gauge`,
+      `platinum_global_db_circuit_open ${h.globalCircuitOpen ?? 0}`,
+      `# HELP platinum_global_db_circuit_refused_total Calls refused by the breaker since this process started.`,
+      `# TYPE platinum_global_db_circuit_refused_total counter`,
+      `platinum_global_db_circuit_refused_total ${h.globalCircuitShortCircuited ?? 0}`,
+    );
     lines.push(
       `# HELP platinum_global_replication_lag_bytes WAL bytes the replicated global copy trails the publisher (pg_wal_lsn_diff). -1 = no subscription visible on this database.`,
       `# TYPE platinum_global_replication_lag_bytes gauge`,

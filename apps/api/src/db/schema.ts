@@ -3594,6 +3594,32 @@ export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
 // the flush's own transaction commits when it owns one, otherwise the region's
 // shipper loop. Shipping is at-least-once; the claims table below makes the
 // global side apply exactly once.
+// AUDIT ROWS THIS REGION OWES THE GLOBAL DATABASE.
+//
+// audit_events is global (db/ownership.ts). Security-relevant actions commit
+// their audit row BEFORE the response — that guarantee is the point of the
+// sync path in audit.ts. On a regional control plane a synchronous write to
+// the home region is an ocean round trip on every create/stop/start/delete,
+// and when that link is down it is a 5 s stall per call (measured on us-east
+// 2026-09-17: create 50 s, stop 5.1 s with Frankfurt firewalled off).
+//
+// So the guarantee is kept where it is cheap: the row commits HERE, durably,
+// in the regional database, and auditOutboxShip.ts moves it to the global
+// audit_events under the region leader. The id is the audit event's own id,
+// so shipping is idempotent (ON CONFLICT DO NOTHING) and a row can never be
+// double-counted or lost by a retry.
+export const auditOutbox = pgTable('audit_outbox', {
+  /** The audit_events.id this row will become. */
+  id:        text('id').primaryKey(),
+  /** The full audit_events insert, as it will be written globally. */
+  payload:   jsonb('payload').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  attempts:  integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+}, (t) => ({
+  byCreated: index('audit_outbox_created_idx').on(t.createdAt),
+}));
+
 export const billingSettlementOutbox = pgTable('billing_settlement_outbox', {
   /** Unique per row. A debit row's key IS the ledger idempotency key, unchanged from the pre-outbox code. */
   key:         text('key').primaryKey(),

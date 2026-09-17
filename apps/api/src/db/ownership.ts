@@ -88,6 +88,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // hand-off queue and lives with its producer)
   'billing_events', 'sandbox_billing_watermark', 'billing_usage_segments', 'billing_usage_outbox',
   'billing_settlement_outbox',
+  // Audit rows waiting to be shipped to the global audit_events (schema.ts).
+  'audit_outbox',
   // usage export (OpenMeter) runs per region: its outbox, gap and rollup accounting stay with it
   'billing_usage_export_rollup', 'billing_usage_export_gaps',
   // per-region scratch state (the sampler cursor)
