@@ -17,6 +17,7 @@ import { createAuthMiddleware, APIError } from 'better-auth/api';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
@@ -932,7 +933,7 @@ export async function reconcileAdminEmails(): Promise<void> {
     .toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
   if (!admins.length) return;
   try {
-    const promoted = await db
+    const promoted = await dbGlobal   // bauth_user is a global table (db/ownership.ts)
       .update(schema.bauthUser)
       .set({ role: 'admin' })
       .where(and(

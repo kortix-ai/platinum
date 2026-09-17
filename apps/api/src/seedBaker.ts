@@ -7,6 +7,7 @@
 // kortix runtime ~0.9s.
 
 import { db } from "./db/client";
+import { dbGlobal } from "./db/global";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -350,7 +351,9 @@ export async function ensurePoolOrg(): Promise<void> {
   // never show them. The row needs to exist in bauth_organization (where the
   // sandboxes.org_id FK now points) for the INSERT to satisfy the constraint.
   // Slug is unused for this internal row but needs to be unique — derive from id.
-  await db.execute(sql`
+  // bauth_organization is a global table (db/ownership.ts): the row is written
+  // once, through dbGlobal, and reaches every regional copy by replication.
+  await dbGlobal.execute(sql`
     INSERT INTO bauth_organization (id, name, slug)
     VALUES (${BUILDER_ORG_ID}, ${'(warm-pool internal)'}, ${'warm-pool-internal'})
     ON CONFLICT (id) DO NOTHING`);
