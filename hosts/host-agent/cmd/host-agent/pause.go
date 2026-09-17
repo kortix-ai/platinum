@@ -834,6 +834,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// UFFD-ondemand-restored VM (see stopSnapMeta.DiskOnly). Flush the guest
 	// fs, keep the rootfs, skip the memory snapshot entirely; /start cold-
 	// boots the kept disk.
+	// A rootfs the backup integrity gate called DAMAGED (rootfs_repair.go):
+	// a memory image would only carry the damaged disk to the next resume.
+	// Stop disk-only so the next start can e2fsck it with the VM down.
+	if findings, pending := rootfsRepairPending(v.jailDir); pending {
+		return stopDiskOnly(sandboxID, v, "rootfs integrity gate found structural damage on a frozen capture ("+findings+"); memory snap skipped so the next start repairs the disk offline", token)
+	}
+
 	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil {
 		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs", token)
 	}
@@ -1562,6 +1569,14 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string
 		timing.begin("disk_only_stage")
 		src := filepath.Join(jailDir, "rootfs-resume-src.ext4")
 		live := filepath.Join(jailDir, "rootfs.ext4")
+		// Step 3 of rootfs_repair.go: the file about to be booted, whichever
+		// of the two it is on this attempt, gets e2fsck'd while nothing has
+		// it open.
+		if _, err := os.Stat(live); err == nil {
+			repairRootfsBeforeColdBoot(sandboxID, jailDir, live)
+		} else if _, serr := os.Stat(src); serr == nil {
+			repairRootfsBeforeColdBoot(sandboxID, jailDir, src)
+		}
 		if _, err := os.Stat(live); err == nil {
 			if err := os.Rename(live, src); err != nil {
 				return "", fmt.Errorf("disk-only resume: stage rootfs: %w", err)

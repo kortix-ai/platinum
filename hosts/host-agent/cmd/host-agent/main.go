@@ -3342,6 +3342,9 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("%s%v", unfrozenCaptureRefusalPrefix, ferr)
 			} else {
 				errMsg = fmt.Sprintf("%s%v", frozenCaptureRefusalPrefix, ferr)
+				// The damage is on the disk itself; make the next stop/start
+				// cycle the one that repairs it (rootfs_repair.go).
+				noteRootfsDamage(v.jailDir, ferr.Error())
 			}
 			break
 		}
