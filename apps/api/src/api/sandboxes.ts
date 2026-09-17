@@ -5557,6 +5557,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (sbx.archiveS3Key && sbx.hostId) {
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
         const origAlive = origHost && origHost.state === 'ready'
+          // A cordon means no NEW work: an unarchive materializes a whole rootfs
+          // (node-6 hit ENOSPC on exactly this while cordoned for disk, 2026-09-17).
+          && String((origHost.metadata as any)?.cordoned ?? '') !== 'true'
           && origHost.lastHeartbeat
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
