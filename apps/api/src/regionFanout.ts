@@ -1,0 +1,132 @@
+// ONE ENDPOINT, EVERY REGION.
+//
+// The sandbox index is REGIONAL by design (db/ownership.ts): each control plane
+// owns the boxes on its own hosts, so a list served here is a list of what is
+// here. That is right for the hot path — it is what keeps a create at 0.9 s
+// instead of 4 s — and wrong for anything that has to show a customer or an
+// operator the whole picture. The dashboard hits one origin; from that origin,
+// `GET /v1/sandboxes` returned zero US sandboxes while the US region was
+// happily running them.
+//
+// The money does NOT need this. Credit accounts, invoices, orders, spend
+// limits and the ledger are global tables, and regional metering settles into
+// them exactly once through billing_settlement_outbox. An org's balance and its
+// period usage are already one number in one place, whatever region burned it.
+//
+// So the gap is the index, and this is the aggregator for it: ask every other
+// region the same question in parallel, merge, and say plainly which regions
+// answered. No new storage, no replication lag, no second source of truth to
+// reconcile — one extra round trip (~90 ms EU↔US), paid only by callers that
+// ask for it.
+//
+// WHY FORWARD THE CALLER'S OWN CREDENTIAL, again: same reasoning as
+// crossRegionProxy.ts. The target authenticates it exactly as it would a direct
+// request, so there is no new trust primitive and no signing key to leak. A
+// credential revoked between hops is rejected by the target, which is correct.
+//
+// LOOPS: every fanned request carries the same header crossRegionProxy uses, and
+// a request that arrives carrying it is served locally and never fans out again.
+
+import type { Context } from 'hono';
+import { PROXY_HEADER } from './crossRegionProxy';
+import { listRegions, apiOriginForRegion, myDatacenters, publicRegionForDatacenter } from './regions';
+import { PT_REGION } from './cpRegion';
+
+/** How long a sibling region gets to answer before it is reported unreachable. */
+const FANOUT_TIMEOUT_MS = Math.max(500, parseInt(process.env.PT_FANOUT_TIMEOUT_MS ?? '3000') || 3000);
+
+export type RegionReply = {
+  region: string;
+  ok: boolean;
+  rows: unknown[];
+  error?: string;
+};
+
+/** The public regions this control plane is NOT serving. */
+export function siblingRegions(): string[] {
+  const mine = publicRegionForDatacenter(PT_REGION) ?? PT_REGION;
+  return listRegions().map((r) => r.key).filter((key) => key && key !== mine);
+}
+
+/** True when the caller asked for every region and this request may fan out. */
+export function wantsAllRegions(c: Context): boolean {
+  if (c.req.header(PROXY_HEADER) === '1') return false;      // we ARE the fan-out target
+  const v = (c.req.query('regions') ?? '').trim().toLowerCase();
+  return v === 'all' || v === '*';
+}
+
+/**
+ * Ask every sibling region the same request, in parallel.
+ *
+ * Returns one entry per region — including the failures, which the caller is
+ * expected to surface rather than swallow: a list that silently drops a region
+ * is indistinguishable from a region with nothing in it, and that is exactly
+ * the confusion this aggregator exists to end.
+ */
+export async function fanOut(c: Context, pickRows: (body: any) => unknown[]): Promise<RegionReply[]> {
+  const regions = siblingRegions();
+  if (regions.length === 0) return [];
+  const auth = c.req.header('authorization');
+  const cookie = c.req.header('cookie');
+  const url = new URL(c.req.url);
+
+  return Promise.all(regions.map(async (region): Promise<RegionReply> => {
+    const origin = apiOriginForRegion(region);
+    const target = new URL(url.pathname + url.search, origin);
+    target.searchParams.delete('regions');                   // the target answers for itself
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), FANOUT_TIMEOUT_MS);
+    try {
+      const res = await fetch(target.toString(), {
+        method: 'GET',
+        headers: {
+          ...(auth ? { authorization: auth } : {}),
+          ...(cookie ? { cookie } : {}),
+          [PROXY_HEADER]: '1',
+          accept: 'application/json',
+        },
+        signal: ctl.signal,
+      });
+      if (!res.ok) return { region, ok: false, rows: [], error: `${res.status}` };
+      const body = await res.json();
+      return { region, ok: true, rows: pickRows(body) };
+    } catch (e: any) {
+      const why = e?.name === 'AbortError' ? `no answer in ${FANOUT_TIMEOUT_MS}ms` : String(e?.message ?? e).slice(0, 120);
+      return { region, ok: false, rows: [], error: why };
+    } finally {
+      clearTimeout(timer);
+    }
+  }));
+}
+
+/**
+ * Merge local rows with every region's, newest first, trimmed to `limit`.
+ *
+ * `unavailable` is the point of the return shape: a caller rendering a fleet
+ * view must be able to say "and us-east did not answer" instead of quietly
+ * showing a smaller world.
+ */
+export function mergeRows<T extends Record<string, any>>(
+  local: T[], replies: RegionReply[], opts: { limit?: number; sortKey?: string } = {},
+): { rows: T[]; unavailable: Array<{ region: string; error: string }> } {
+  const sortKey = opts.sortKey ?? 'created_at';
+  const seen = new Set<string>();
+  const all: T[] = [];
+  for (const r of [...local, ...replies.flatMap((x) => x.rows as T[])]) {
+    const id = typeof r?.id === 'string' ? r.id : null;
+    if (id) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
+    all.push(r);
+  }
+  all.sort((a, b) => String(b?.[sortKey] ?? '').localeCompare(String(a?.[sortKey] ?? '')));
+  const rows = typeof opts.limit === 'number' ? all.slice(0, opts.limit) : all;
+  const unavailable = replies.filter((r) => !r.ok).map((r) => ({ region: r.region, error: r.error ?? 'unknown' }));
+  return { rows, unavailable };
+}
+
+/** Is this deployment multi-region at all? Single-region fleets never fan out. */
+export function fanoutPossible(): boolean {
+  return myDatacenters() !== null && siblingRegions().length > 0;
+}

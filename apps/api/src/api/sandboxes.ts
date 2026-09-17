@@ -58,6 +58,7 @@ import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { residencyFor } from '../templateResidency';
+import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -3913,6 +3914,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     const out = (rows as any[]).map(withPublicRegion);
+
+    // ?regions=all — the whole fleet from one endpoint. The index is regional
+    // (db/ownership.ts), so a list served here is a list of what is HERE: the
+    // dashboard, which hits one origin, saw zero US sandboxes while the US
+    // region was running them. With this, the other regions are asked the same
+    // question in parallel and their rows are merged (regionFanout.ts).
+    //
+    // Opt-in, because the default shape is an SDK contract and because a caller
+    // that only wants its own region should not pay a cross-ocean round trip.
+    // `unavailable` is always reported rather than swallowed: a fleet view that
+    // silently drops a region looks exactly like a region with nothing in it.
+    if (wantsAllRegions(c) && fanoutPossible()) {
+      const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
+      const merged = mergeRows(out as any[], replies, { limit, sortKey: 'created_at' });
+      if (!paginated) return c.json(merged.rows);
+      const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
+      const localTotal = Number(count ?? 0);
+      const remote = replies.reduce((n, r) => n + r.rows.length, 0);
+      return c.json({
+        rows: merged.rows, total: localTotal + remote, offset, limit,
+        has_more: merged.rows.length >= limit,
+        regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
+      });
+    }
+
     if (!paginated) return c.json(out);
     const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
     return c.json({ rows: out, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
