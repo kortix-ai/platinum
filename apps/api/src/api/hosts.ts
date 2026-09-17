@@ -4589,7 +4589,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // posts progress=false → isProgress always true → output_at tracks heartbeat_at
     // in lockstep) can never produce. Do NOT stamp output_at without also stamping
     // heartbeat_at, or you break the old-agent false-kill protection.
-    const updated = await db.execute(sql`
+    // `templates` is GLOBAL (db/ownership.ts) — build output belongs to the
+    // catalogue row, which a regional control plane can only write through
+    // dbGlobal. Without this a build in another region streams its logs into a
+    // 500 loop ("permission denied for table templates").
+    const updated = await dbGlobal.execute(sql`
       UPDATE ${templates}
          SET build_logs = RIGHT(COALESCE(build_logs, '') || ${body.chunk}, 32768),
              build_last_heartbeat_at = NOW(),

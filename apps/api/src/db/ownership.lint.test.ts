@@ -21,6 +21,35 @@ const ROOT = join(import.meta.dir, '..');
 const globalIdents = new Set<string>();
 for (const [ident, v] of Object.entries(schema)) if (is(v, PgTable) && GLOBAL_TABLES.has(getTableName(v) as string)) globalIdents.add(ident);
 
+// Raw-SQL sites that still write a global table through `db`. Each one runs
+// ONLY in the home region today (billing account work and admin maintenance
+// are home-gated, db/ownership.ts) — but they are listed, not invisible, so a
+// route that starts serving them elsewhere trips this test rather than a
+// production 500.
+const RAW_ALLOWLIST = new Set<string>([
+  // ACCOUNT AND BILLING WORK IS HOME-REGION WORK. Every site below writes a
+  // global table with raw SQL through `db`, which is correct exactly as long as
+  // it only ever runs where `db` IS the global database: the billing routes,
+  // the account jobs (leader-gated to the home region, billing.ts) and the
+  // admin maintenance routes. A regional control plane that starts serving one
+  // of these gets "permission denied for table …" at runtime, so the rule is
+  // enforced twice — by this list, and by the grants on the regional role
+  // (scripts/regional-grants.ts).
+  'api/admin.ts:bauth_organization', 'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
+  'api/billing.ts:audit_events', 'api/billing.ts:billing_customers',
+  'api/promotionsAdmin.ts:billing_promotions',
+  'auth/index.ts:org_tombstones',
+  'autoTopup.ts:billing_notifications', 'autoTopup.ts:topup_attempts',
+  'billingInvoices.ts:billing_invoices', 'billingInvoices.ts:topup_attempts',
+  'billingNotify.ts:billing_notifications',
+  'billingOrders.ts:audit_events', 'billingOrders.ts:billing_orders', 'billingOrders.ts:billing_refund_requests',
+  'credits.ts:credit_accounts',
+  'paymentMethods.ts:billing_payment_methods',
+  'payments.ts:billing_refund_requests',
+  'spendLimits.ts:app_config', 'spendLimits.ts:credit_accounts',
+  'userSpendLimits.ts:user_spend_limits',
+]);
+
 const ALLOWLIST = new Set<string>([
   // settlement + money paths: regional and global writes in one transaction today (split in the billing PR)
   'api/hosts.ts:orgSecrets',
@@ -29,6 +58,25 @@ const ALLOWLIST = new Set<string>([
   'config.ts:appConfig',
 ]);
 
+// Raw SQL reaches the same tables the drizzle helpers do, and the regex above
+// cannot see it: `db.execute(sql`UPDATE templates …`)` is a write to a GLOBAL
+// table through the REGIONAL handle, and on a regional control plane it fails
+// with "permission denied for table templates" at runtime. Found exactly that
+// way on us-east: a template build streamed its logs into a 500 loop.
+const RAW_WRITE = /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:"?public"?\.)?"?([a-z_][a-z0-9_]*)"?/gi;
+/** Statements inside a db.execute(sql`…`) / sql`…` that write a global table. */
+function rawGlobalWrites(src: string, globalTables: Set<string>): string[] {
+  const out: string[] = [];
+  // Only consider text that follows a REGIONAL handle: `db.execute(`, `db.`,
+  // or a bare sql`` passed to db — dbGlobal/sqlGlobal/tx are fine.
+  for (const m of src.matchAll(/\bdb\.execute\(\s*sql`([\s\S]*?)`\s*\)/g)) {
+    for (const w of m[1].matchAll(RAW_WRITE)) {
+      if (globalTables.has(w[1].toLowerCase())) out.push(w[1].toLowerCase());
+    }
+  }
+  return out;
+}
+
 function* files(dir: string): Generator<string> {
   for (const e of readdirSync(dir)) {
     const p = join(dir, e);
@@ -36,6 +84,19 @@ function* files(dir: string): Generator<string> {
     if (p.endsWith('.ts') && !p.endsWith('.test.ts') && !p.endsWith('.d.ts')) yield p;
   }
 }
+
+test('raw SQL writes to a global table go through dbGlobal too', () => {
+  const tableNames = new Set([...GLOBAL_TABLES].map((t) => String(t).toLowerCase()));
+  const found = new Set<string>();
+  for (const f of files(ROOT)) {
+    const src = readFileSync(f, 'utf8');
+    for (const t of rawGlobalWrites(src, tableNames)) found.add(`${relative(ROOT, f)}:${t}`);
+  }
+  const violations = [...found].filter((x) => !RAW_ALLOWLIST.has(x)).sort();
+  expect(violations).toEqual([]);
+  const stale = [...RAW_ALLOWLIST].filter((x) => !found.has(x)).sort();
+  expect(stale).toEqual([]);
+});
 
 test('every direct db.insert/update/delete on a global table goes through dbGlobal (or is on the allowlist)', () => {
   const re = /\bdb\.(insert|update|delete)\((\w+)\)/g;

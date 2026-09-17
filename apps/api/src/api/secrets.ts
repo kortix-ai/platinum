@@ -1520,10 +1520,26 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // unspendable everywhere and the delete is idempotent on retry. The reverse
     // order would leave live bindings pointing at erased ciphertext, which the
     // proxy can only fail closed on.
+    // ONE DATABASE: unchanged — lock the secret, revoke, erase, bump, commit.
+    // TWO DATABASES: the secret and its ciphertext are GLOBAL and the bindings
+    // and epoch are REGIONAL (db/ownership.ts), so this cannot be one
+    // transaction, and the row lock has to be taken where the row lives — a
+    // SELECT … FOR UPDATE on a replicated copy needs UPDATE rights the regional
+    // role deliberately does not have ("permission denied for table
+    // org_secrets", us-east, 2026-09-17).
+    //
+    // So: revoke first, erase second. If the process dies between the halves
+    // the credential is already unspendable everywhere and the delete is
+    // idempotent on retry. The reverse order would leave live bindings pointing
+    // at erased ciphertext, which the proxy can only fail closed on.
     const out = await db.transaction(async (tx) => {
-      const [sec] = await tx.select().from(orgSecrets)
-        .where(and(eq(orgSecrets.id, id), eq(orgSecrets.orgId, auth.orgId), isNull(orgSecrets.deletedAt)))
-        .limit(1).for('update');
+      const [sec] = GLOBAL_DB_IS_SEPARATE
+        ? await tx.select().from(orgSecrets)
+            .where(and(eq(orgSecrets.id, id), eq(orgSecrets.orgId, auth.orgId), isNull(orgSecrets.deletedAt)))
+            .limit(1)
+        : await tx.select().from(orgSecrets)
+            .where(and(eq(orgSecrets.id, id), eq(orgSecrets.orgId, auth.orgId), isNull(orgSecrets.deletedAt)))
+            .limit(1).for('update');
       if (!sec) return null;
 
       // Read the fan-out BEFORE revoking — after the revoke the live-binding
@@ -1534,7 +1550,6 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
         .where(and(eq(sandboxSecretBindings.secretId, sec.id), isNull(sandboxSecretBindings.revokedAt)));
       if (!GLOBAL_DB_IS_SEPARATE) {
-        // One database: keep the original single-transaction erase.
         await tx.update(orgSecretVersions).set({ valueEnc: ERASED_ENVELOPE })
           .where(eq(orgSecretVersions.secretId, sec.id));
         // DESTROY(secret-delete): org_secrets, not sandboxes.
@@ -1545,13 +1560,22 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return { sec, affected };
     });
     if (out && GLOBAL_DB_IS_SEPARATE) {
-      // The cryptographic half, in the database that owns it.
-      await dbGlobal.transaction(async (gtx) => {
+      // The cryptographic half, in the database that owns it. The lock, the
+      // ownership re-check and the erase are one transaction there, so two
+      // concurrent deletes cannot interleave and a stale read from the replica
+      // above cannot delete someone else's secret.
+      const erased = await dbGlobal.transaction(async (gtx) => {
+        const [sec] = await gtx.select().from(orgSecrets)
+          .where(and(eq(orgSecrets.id, out.sec.id), eq(orgSecrets.orgId, auth.orgId)))
+          .limit(1).for('update');
+        if (!sec || sec.deletedAt) return false;   // already gone: the revoke above still stands
         await gtx.update(orgSecretVersions).set({ valueEnc: ERASED_ENVELOPE })
-          .where(eq(orgSecretVersions.secretId, out.sec.id));
+          .where(eq(orgSecretVersions.secretId, sec.id));
         // DESTROY(secret-delete): org_secrets, not sandboxes.
-        await gtx.update(orgSecrets).set({ deletedAt: new Date() }).where(eq(orgSecrets.id, out.sec.id));
+        await gtx.update(orgSecrets).set({ deletedAt: new Date() }).where(eq(orgSecrets.id, sec.id));
+        return true;
       });
+      if (!erased) console.warn(`[secrets] ${out.sec.id} was already erased globally; bindings revoked regionally`);
     }
     if (!out) return notFound(c);
 
