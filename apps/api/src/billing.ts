@@ -155,33 +155,38 @@ export function startBillingSampler(): void {
         try { await flushRequestUsage(); } catch (e: any) { console.warn(`[billing] request flush err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
+      // Everything below is ACCOUNT work on global tables — top-ups, spend
+      // limits, balance notifications, order expiry (db/ownership.ts). The
+      // sampler runs in every region now; these run once, in the home region,
+      // where those tables are writable. The period tables they judge hold every
+      // region's accruals, landed there by the settlement outbox.
       // Auto top-up runs immediately after this cycle's debits and BEFORE the
       // notification sweep. Ordering is load-bearing: a balance that just crossed
       // its threshold should be recharged first, so the customer is not emailed
       // "you are low on credits" one second before we top them up. Off-session
       // charges are claimed through a partial unique index on topup_attempts, so a
       // cycle that overruns and overlaps the next one cannot double-charge.
-      try { await sweepAutoTopups(); } catch (e: any) { console.warn(`[billing] auto-topup err: ${e.message}`); }
+      if (isHomeRegion()) try { await sweepAutoTopups(); } catch (e: any) { console.warn(`[billing] auto-topup err: ${e.message}`); }
       // Spend-limit sweep runs AFTER uptime sampling so it sees this cycle's
       // fresh usage rows when deciding whether an org has crossed its limit.
       if (metering) {
         // Both of these aggregate billing_events over a month, per limited org.
         // With metering off there is nothing new to find, and running them is
         // the read amplification this whole effort exists to remove.
-        try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
-        try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
+        if (isHomeRegion()) try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
+        if (isHomeRegion()) try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
       }
       // Balance notifications last: they read the balance AFTER debits and after
       // any successful top-up, so the state they report is the state the customer
       // would see in the dashboard. Edge-triggered and deduped in
       // billing_notifications, so a persistently low balance mails once, not every
       // 60 seconds.
-      try { await sweepBalanceNotifications(); } catch (e: any) { console.warn(`[billing] balance-notify err: ${e.message}`); }
+      if (isHomeRegion()) try { await sweepBalanceNotifications(); } catch (e: any) { console.warn(`[billing] balance-notify err: ${e.message}`); }
       // Housekeeping: mark unpaid purchase quotes past their TTL as expired. One
       // indexed UPDATE, so it is cheap to run on the billing cadence even though
       // the TTL is measured in days. Keeps /orders honest and stops an abandoned
       // quote looking claimable forever.
-      try { await expireStaleOrders(); } catch (e: any) { console.warn(`[billing] order-expiry err: ${e.message}`); }
+      if (isHomeRegion()) try { await expireStaleOrders(); } catch (e: any) { console.warn(`[billing] order-expiry err: ${e.message}`); }
       await Bun.sleep(60_000);
     }
   })();
@@ -328,6 +333,7 @@ async function debitCredits(
 // customer-favourable.
 export { MAX_SAMPLE_SECS, computeSampleSecs } from './billingMeter';
 import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
+import { isHomeRegion } from './cpRegion';
 import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZERO_DELTA,
          type SandboxDelta } from './billingAccumulator';
 import { planSegments, settlementsFromRows,
