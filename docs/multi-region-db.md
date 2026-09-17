@@ -54,7 +54,7 @@ PlanetScale Postgres documents publications and replication slots (outbound). It
 
 ## Open
 
-1. **Billing settlement** (`billingFinalize`, `credits`, `requestMeter`, usage period tables): regional metering and the global ledger are written in one transaction today. Split through the existing outbox (`billing_usage_outbox`) so the region's finalizer settles locally and ships ledger entries to `dbGlobal` idempotently (the ledger dedup guard already exists). Until then these paths stay on the lint allowlist and the global workers run in the home region only.
+1. **Billing.** The flush is split: `finalizeInterval` commits one `billing_settlement_outbox` row with its claim and `billingSettlementShip` applies the period accrual and the debit in the global database exactly once (`billing_settlement_claims`), synchronously for a flush that owns its transaction and via the region-leader shipper otherwise. Still to do: the samplers (`billing.ts`, `status.ts`) and `requestMeter` write period tables from every CP and run under the global leader, so a region outside home is not sampled yet — move them under the region leader and through the same outbox.
 2. **Template builds** are regional operations on a global row (`templates.state/host_id/build_logs`). Routed through `dbGlobal` now; the clean end state is a regional `template_builds` table with `templates` holding only the catalogue.
 3. **Subscriber choice** for the US database (above).
 4. The rig's app role and grants live only on us-cp; production roles need the same split (owner ≠ application role).
