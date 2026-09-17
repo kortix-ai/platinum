@@ -94,13 +94,13 @@ US = us-east (OGB1) on its own PlanetScale us-east-1 cluster with Frankfurt as t
 
 | route | US, p50 of 5 | EU production | note |
 |---|---|---|---|
-| create → running | **882** | 1586 | ~250 ms control plane, ~620 ms host + guest |
-| start → running | **463** | 1586 | was 1003 before the resume fix |
-| stop → stopped | **478** | 1097 | |
-| fork → running | **434** | 870 | |
-| delete | **309** | 559 | |
-| GET /sandboxes/:id | **54** | 179 | |
-| exec (warm) | **15** | 34 | |
+| create → running | **865** | 1586 | ~250 ms control plane, ~620 ms host + guest |
+| start → running | **502** | 1586 | was 1003 before the resume fix |
+| stop → stopped | **450** | 1097 | |
+| fork → running | **403** | 870 | |
+| delete | **230** | 559 | the audit row no longer crosses the Atlantic |
+| GET /sandboxes/:id | **55** | 179 | |
+| exec (warm) | **16** | 34 | |
 | expose | **163** | 178 | |
 
 Where a create's time goes now (host agent, us-east): materialize 11 ms, clone rootfs 30-41 ms, TAP 21 ms, start VM 98 ms, guest ready **551 ms**, control plane ~250 ms.

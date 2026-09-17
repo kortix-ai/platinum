@@ -8,7 +8,7 @@ Status on 2026-09-17, measured on the real boxes (CP VPS + node at Hivelocity OG
 
 | | evidence |
 |---|---|
-| **Latency beats EU on every route** | create 882 ms vs 1586, start 463 vs 1586, stop 478 vs 1097, fork 434 vs 870, delete 309 vs 559, GET 54 vs 179, exec 15 vs 34 (p50 of 5 runs) |
+| **Latency beats EU on every route** | create 865 ms vs 1586, start 502 vs 1586, stop 450 vs 1097, fork 403 vs 870, delete 230 vs 559, GET 55 vs 179, exec 16 vs 34 (p50 of 5 warmed runs) |
 | **Regional database split works** | 111 tables, both migration lanes applied, app role writes only regional tables, global copies REVOKEd; zero `permission denied` in normal operation |
 | **Replication is healthy** | `platinum_global_replication_lag_bytes` in the hundreds, worker up, subscription `pt_us_east` current |
 | **Money settles exactly once** | flush, uptime sampler and request meter write `billing_settlement_outbox`; the shipper applies them in the global database under `billing_settlement_claims`; drained to 0 after every drill |
