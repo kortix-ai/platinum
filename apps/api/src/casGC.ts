@@ -540,7 +540,10 @@ export async function readManifestText(client: any, key: string, timeoutMs = MAN
   if (response.statusCode !== 206) {
     if ((response.statusCode ?? 0) >= 400) {
       const detail = await readNodeResponseText(response, timeoutMs).catch((error) => error instanceof Error ? error.message : '');
-      throw new Error(detail || `manifest GET ${response.statusCode ?? 0}`);
+      // The status travels in the message: transientS3Err() decides retry-vs-
+      // abort from the text alone, and Scaleway's 500 body is the bare phrase
+      // "an unexpected error has occurred" with nothing in it to match.
+      throw new Error(`manifest GET ${response.statusCode ?? 0}${detail ? `: ${detail}` : ''}`);
     }
     destroyResponse(response);
     throw new Error(`manifest range response was ${response.statusCode ?? 0}, expected 206`);
@@ -583,16 +586,10 @@ export async function readManifestTextWithRetry(
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
   for (let attempt = 1; ; attempt++) {
     try {
-      return await readManifestText(client, key); // prod's reader streams; no per-request timeout to pass
+      return await readManifestText(client, key, opts.timeoutMs);
     } catch (e: any) {
       const msg = String(e?.message ?? e);
-      // Prod's reader is Bun's S3 client, whose S3Error carries the status in
-      // `code`, not in the message: Scaleway's 500 arrives as code "UnknownError"
-      // with the bare body "an unexpected error has occurred" (measured against
-      // a loopback server, 2026-09-17). NoSuchKey and AccessDenied keep their
-      // own codes and are not in this list.
-      const code = String(e?.code ?? '');
-      if (attempt >= attempts || !(transientS3Err(msg) || transientConnErr(msg) || transientS3Code(code))) throw e;
+      if (attempt >= attempts || !(transientS3Err(msg) || transientConnErr(msg))) throw e;
       opts.onRetry?.(attempt, msg);
       await sleep(1000 * 2 ** (attempt - 1)); // 1 s, 2 s, 4 s: 7 s worst case per manifest
     }
@@ -792,8 +789,6 @@ const transientS3Err = (msg: string) =>
   /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
 // The connection failing under the request rather than S3 answering: same
 // remedy, a short wait and another try.
-const transientS3Code = (code: string) =>
-  /^(UnknownError|InternalError|ServiceUnavailable|SlowDown|RequestTimeout|Throttling|ThrottlingException|InternalServerError)$/.test(code);
 const transientConnErr = (msg: string) =>
   /ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|socket hang up|timed out|502|504/i.test(msg);
 

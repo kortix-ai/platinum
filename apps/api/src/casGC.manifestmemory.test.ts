@@ -124,6 +124,31 @@ describe('readManifestText', () => {
     await expect(readManifestText(client, 'm/stall.json', 10)).rejects.toThrow(/timed out|abort/i);
   });
 
+  test('THE 04:13 ABORT: a transient 500 on one manifest is retried, not the end of the sweep', async () => {
+    const waits: number[] = [];
+    const retried: string[] = [];
+    const sleep = async (ms: number) => { waits.push(ms); };
+    const text = await readManifestTextWithRetry(client, 'm/flaky-500.json', { sleep, onRetry: (_a, msg) => retried.push(msg) });
+    expect(text).toBe(BODY);
+    expect(hits.get('/b/m/flaky-500.json')).toBe(3);
+    expect(waits).toEqual([1000, 2000]);
+    expect(retried[0]).toMatch(/manifest GET 500: an unexpected error has occurred/);
+  });
+
+  test('an S3 that keeps answering 500 still aborts, after the last attempt', async () => {
+    const sleep = async () => {};
+    await expect(readManifestTextWithRetry(client, 'm/always-500.json', { sleep })).rejects.toThrow(/manifest GET 500/);
+    expect(hits.get('/b/m/always-500.json')).toBe(MANIFEST_READ_ATTEMPTS);
+  });
+
+  test('NoSuchKey and AccessDenied are not retried: patience does not bring a manifest back', async () => {
+    const sleep = async () => { throw new Error('must not sleep'); };
+    await expect(readManifestTextWithRetry(client, 'm/missing-once.json', { sleep })).rejects.toThrow(/NoSuchKey/);
+    await expect(readManifestTextWithRetry(client, 'm/denied-once.json', { sleep })).rejects.toThrow(/AccessDenied/);
+    expect(hits.get('/b/m/missing-once.json')).toBe(1);
+    expect(hits.get('/b/m/denied-once.json')).toBe(1);
+  });
+
   test('rejects a truncated fixed-length range response', async () => {
     const raw = createServer((socket) => {
       socket.on('error', () => {});
@@ -220,31 +245,6 @@ describe('readManifestText', () => {
     } finally {
       await closeRawServer(raw);
     }
-  });
-
-  test('THE 04:13 ABORT: a transient 500 on one manifest is retried, not the end of the sweep', async () => {
-    const waits: number[] = [];
-    const retried: string[] = [];
-    const sleep = async (ms: number) => { waits.push(ms); };
-    const text = await readManifestTextWithRetry(client, 'm/flaky-500.json', { sleep, onRetry: (_a, msg) => retried.push(msg) });
-    expect(text).toBe(BODY);
-    expect(hits.get('/b/m/flaky-500.json')).toBe(3);
-    expect(waits).toEqual([1000, 2000]);
-    expect(retried).toHaveLength(2);
-  });
-
-  test('an S3 that keeps answering 500 still aborts, after the last attempt', async () => {
-    const sleep = async () => {};
-    await expect(readManifestTextWithRetry(client, 'm/always-500.json', { sleep })).rejects.toThrow();
-    expect(hits.get('/b/m/always-500.json')).toBe(MANIFEST_READ_ATTEMPTS);
-  });
-
-  test('NoSuchKey and AccessDenied are not retried: patience does not bring a manifest back', async () => {
-    const sleep = async () => { throw new Error('must not sleep'); };
-    await expect(readManifestTextWithRetry(client, 'm/missing-once.json', { sleep })).rejects.toThrow(/NoSuchKey/);
-    await expect(readManifestTextWithRetry(client, 'm/denied-once.json', { sleep })).rejects.toThrow(/AccessDenied/);
-    expect(hits.get('/b/m/missing-once.json')).toBe(1);
-    expect(hits.get('/b/m/denied-once.json')).toBe(1);
   });
 
   test('reassembles a character split across two stream chunks', async () => {
