@@ -511,10 +511,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // from the same base, or drizzle skips this whole chain on any database that
   // took that branch first. 1789467736487 > 1789224051632, so that holds.
   // Moved again for 0101 (sandboxes.snap_refs_capture_token): 1789584138742.
+  // Moved again for 0102 (sandboxes.billable_since + its state trigger):
+  // 1789663200589.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789584138742);
+  expect(finalMigration.folderMillis).toBe(1789663200589);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
