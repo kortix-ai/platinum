@@ -1,6 +1,6 @@
 # One database per region
 
-**Status:** groundwork merged into `us-east/integration`; proven on the us-east rig (2026-09-17). Not yet in production.
+**Status:** live for the us-east region on real clusters since 2026-09-17 (integration branch on the us-east CP). Production EU control planes are unchanged; the production database only gained four additive tables and a publication.
 
 ## Why
 
@@ -58,3 +58,27 @@ PlanetScale Postgres documents publications and replication slots (outbound). It
 2. **Template builds** are regional operations on a global row (`templates.state/host_id/build_logs`). Routed through `dbGlobal` now; the clean end state is a regional `template_builds` table with `templates` holding only the catalogue.
 3. **Subscriber choice** for the US database (above).
 4. The rig's app role and grants live only on us-cp; production roles need the same split (owner ≠ application role).
+
+## As deployed (2026-09-17)
+
+- **US database:** PlanetScale `prod-us-east`, AWS us-east-1 (the `us-east-2.pg.psdb.cloud` hostname is a gateway name), PS-20 HA, 100 direct connections. Roles: `platinum_admin_us` (postgres + pg_create_subscription: migrations, subscription) and `platinum_app_us` (pg_read_all_data plus per-table INSERT/UPDATE/DELETE on regional tables; global copies revoked via `scripts/regional-grants.ts`). Both lanes applied: drizzle through `src/db/migrate.ts` and `migrations/*.sql` with `PGSSLMODE=require`. Skipping the second lane leaves the schema drifted from prod's and blocks the initial copy (webhooks.secret NOT NULL).
+- **Home database:** production `prod` in Frankfurt. `CREATE PUBLICATION pt_global` for the global tables that exist there (41). Roles `platinum_repl` (postgres + REPLICATION, the publisher side) and `platinum_global_writer` (pg_read_all_data + pg_write_all_data, the US CP's `PT_DATABASE_URL_GLOBAL`). Migrations 0101–0104 applied (additive tables only); 0101 had to be re-stamped above the ledger head because prod had taken a later migration first.
+- **Replication:** `CREATE SUBSCRIPTION pt_us_east ... WITH (copy_data = true)` on the US database as `platinum_admin_us`; initial copy of 40 tables took about two minutes; lag holds at 0 s; the slot on prod retains bytes, not megabytes. A PlanetScale cluster can subscribe (role membership in `pg_create_subscription` is all it needs) and publish (a role with REPLICATION, granted through their `postgres` role).
+- **CP environment** (`/etc/platinum/node.env`): `DATABASE_URL` = app role with `?sslmode=verify-full` and no `sslrootcert` parameter (postgres.js forwards unknown parameters to the server), `PT_DATABASE_URL_GLOBAL` = writer role, `PT_DB_POOL_MIN=4`, `PT_HOME_REGION=eu-west`, `PT_S3_PEER_*` = the home bucket for template replication. The edge on the host uses the app role too.
+- **Host re-home:** a host whose key was minted in another database re-registers with a fresh `htok_` from `POST /v1/admin/hosts/bootstrap-tokens` placed in `ADMIN_TOKEN` of `/etc/platinum/host.env`; the new key is written through `dbGlobal` and replicates back for host auth.
+- **Templates:** the catalogue is global; residency rows (`template_regions`) are regional; chunks fan out as `<prefix>/chunks/<sha[0:2]>/<sha>`; a control plane's own region falls back to `PT_S3_BUCKET`, the home region to `PT_S3_PEER_BUCKET`. The warm-pool baker bakes only resident templates — before that gate it cordoned the only US host through the boot-health guard.
+
+## Measured, real clusters, medians of 3 (US) vs production EU
+
+| route | EU prod | US | delta |
+|---|---|---|---|
+| create → running | 1586 ms | 1080 ms | −506 |
+| stop → stopped | 1097 | 503 | −594 |
+| start → running | 1586 | 1073 | −513 |
+| fork → running | 870 | 502 | −368 |
+| delete | 559 | 453 | −106 |
+| GET sandbox | 179 | 50 | −129 |
+| exec warm | 34 | 15 | −19 |
+| expose port | 178 | 173 | −5 |
+
+Six parallel creates on the US: p50 1.16 s, max 1.34 s. The EU numbers are production code today; the US numbers include the round-trip cuts (#1110–#1113, #1120), so the EU column moves down by the same cuts once those merge.
