@@ -20,6 +20,14 @@
 // caller that already maps a dead database to a 503, a warn line or a skip
 // keeps working unchanged, and the settlement/audit outboxes keep their rows.
 
+// A call that is already queued when the link dies is not saved by the gate:
+// postgres.js hands it a pool slot that is itself stuck connecting, so it waits
+// behind connect_timeout after connect_timeout. Measured in the same drill: a
+// template registration — a route that MUST write globally — took 51 s to
+// answer 500. So every call also carries a deadline; hitting it is a
+// connection failure like any other, and it is what trips the breaker for the
+// calls behind it.
+const CALL_TIMEOUT_MS = Math.max(1_000, parseInt(process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS ?? '10000') || 10_000);
 const OPEN_MS = 5_000;        // first cooldown
 const MAX_OPEN_MS = 30_000;   // cap after repeated failures
 const TRIP_AFTER = 3;         // consecutive connection failures
@@ -133,8 +141,21 @@ export function withCircuitBreaker<T extends object>(client: T, label: string): 
     // caller that only attaches `.catch()` — which is most of the global-write
     // call sites — would never tell the breaker anything.
     let settled = false;
+    const withDeadline = (p: Promise<any>) => new Promise<any>((resolve, reject) => {
+      const t = setTimeout(() => {
+        const e: any = new Error(`${label} did not answer within ${CALL_TIMEOUT_MS}ms`);
+        e.code = 'CONNECT_TIMEOUT';
+        e.ptCallTimeout = true;
+        reject(e);
+      }, CALL_TIMEOUT_MS);
+      (t as any).unref?.();
+      p.then(
+        (v) => { clearTimeout(t); resolve(v); },
+        (e) => { clearTimeout(t); reject(e); },
+      );
+    });
     const then = (onOk?: any, onErr?: any) =>
-      q.then(
+      withDeadline(q).then(
         (v: any) => { if (!settled) { settled = true; b.onSuccess(); } return onOk ? onOk(v) : v; },
         (e: any) => { if (!settled) { settled = true; b.onFailure(e); } if (onErr) return onErr(e); throw e; },
       );
