@@ -6381,7 +6381,19 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
             AND (s.metadata->>'pool') IS NULL AND s.org_id <> ${BUILDER_ORG_ID}
             AND s.snap_refs_rootfs_key IS NOT NULL AND s.snap_refs_mem_key IS NOT NULL)
      LIMIT 1`);
-  if ((draining as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
+  if ((draining as any[]).length) {
+    // Unless a host is cordoned for disk: it cannot receive, and it cannot wait
+    // for the drain to finish — node-5 drained for hours on 2026-09-16 while
+    // node-6 sat on the 90 % floor with the rebalancer standing down. Two moves
+    // per cycle behind a 120 s cooldown do not compete with a drain in any way
+    // that matters, and the drain ranks its targets by disk too (drainTargets.ts).
+    const cordonedSource = await db.execute(sql`
+      SELECT 1 FROM hosts h
+       WHERE h.state = 'ready' AND (h.metadata->>'cordoned') = 'true'
+         AND (h.metadata->>'cordonReason') = 'disk_pressure' AND ${regionScope(sql`h.region`)}
+       LIMIT 1`);
+    if (!(cordonedSource as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
+  }
 
   // One query answers both questions. Inside the cooldown we must not move at
   // all (disk metrics have not caught up); inside the wider episode window we
