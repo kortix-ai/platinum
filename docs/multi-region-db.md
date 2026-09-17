@@ -86,17 +86,36 @@ The catalogue is global, so anything that walks it and hands hosts work must app
 - **Host re-home:** a host whose key was minted in another database re-registers with a fresh `htok_` from `POST /v1/admin/hosts/bootstrap-tokens` placed in `ADMIN_TOKEN` of `/etc/platinum/host.env`; the new key is written through `dbGlobal` and replicates back for host auth.
 - **Templates:** the catalogue is global; residency rows (`template_regions`) are regional; chunks fan out as `<prefix>/chunks/<sha[0:2]>/<sha>`; a control plane's own region falls back to `PT_S3_BUCKET`, the home region to `PT_S3_PEER_BUCKET`. The warm-pool baker bakes only resident templates — before that gate it cordoned the only US host through the boot-health guard.
 
-## Measured, real clusters, medians of 3 (US) vs production EU
+## Measured, real clusters, US vs production EU
 
-| route | EU prod | US | delta |
+US = us-east (OGB1) on its own PlanetScale us-east-1 cluster with Frankfurt as the global database; EU = production, unchanged code. Milliseconds, medians.
+
+| route | US, 2026-09-17 | EU production | note |
 |---|---|---|---|
-| create → running | 1586 ms | 1080 ms | −506 |
-| stop → stopped | 1097 | 503 | −594 |
-| start → running | 1586 | 1073 | −513 |
-| fork → running | 870 | 502 | −368 |
-| delete | 559 | 453 | −106 |
-| GET sandbox | 179 | 50 | −129 |
-| exec warm | 34 | 15 | −19 |
-| expose port | 178 | 173 | −5 |
+| create → running | **846** | 1586 | 250 ms control plane, ~600 ms host+guest |
+| start → running | **447** | 1586 | was 1003 before the resume fix |
+| stop → stopped | **428** | 1097 | |
+| fork → running | **447** | 870 | |
+| delete | **281** | 559 | |
+| GET /sandboxes/:id | **49** | 179 | |
+| exec (warm) | **15** | 34 | |
+| expose | **159** | 178 | |
 
-Six parallel creates on the US: p50 1.16 s, max 1.34 s. The EU numbers are production code today; the US numbers include the round-trip cuts (#1110–#1113, #1120), so the EU column moves down by the same cuts once those merge.
+Where a create's time goes now (host agent, us-east): materialize 11 ms, clone rootfs 65 ms, TAP 21 ms, start VM 98 ms, guest ready **551 ms**, control plane ~250 ms.
+
+Three things bought this, and **all three apply to EU unchanged**:
+
+1. **Fewer database round trips** per route (#1110-#1113, #1120, #1040) — what makes a regional database worth having.
+2. **The guest kernel is staged decompressed** (#1138). Cloud Hypervisor was handed a bzImage, so every microVM decompressed 15 MB into 66 MB on its single vCPU at every boot: 720 ms to guest-ready, against 552 ms for the byte-identical kernel pre-decompressed. `infra/deploy-hosts.sh` converts a host's staged kernel on roll and keeps the bzImage for rollback.
+3. **A resume no longer waits for a best-effort keepalive** (#1139). The net-keepalive launcher ran `sleep 0.5` inside the guest so the host could see it had started; the host resume phase read 627 ms while the guest answered vsock in 40 ms.
+
+Kernel choices measured on the US node (5 boots each, guest-ready p50), for the record:
+
+| guest kernel | p50 | notes |
+|---|---|---|
+| Ubuntu 6.8.0-88 bzImage | 720 ms | what the fleet ran |
+| Ubuntu 6.8.0-88 ELF (shipped) | 552 ms | identical kernel, modules intact |
+| cloud-hypervisor 6.16.9 minimal ELF | 306 ms | no loadable modules — viable per template (`templates.kernel_path`), not for GPU templates |
+| `mitigations=off` on 6.8.0-88 | 682 ms | a guest-side security trade, not taken |
+| `i8042.*` / `8250.nr_uarts=1` | 1311 ms | worse, do not use |
+
