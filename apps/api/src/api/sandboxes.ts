@@ -3219,7 +3219,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // (the collision read itself ran alongside the host row above)
       if (body.name && dupe) { outcome = { kind: 'name_taken', name: body.name }; return; }
 
-      await tx.insert(sandboxes).values({
+      const sandboxInsert = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
         orgId: auth.orgId,
@@ -3263,6 +3263,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           } : {}),
         },
       });
+      // The billing anchor, in the SAME transaction as the sandbox row (a
+      // sandbox without a watermark is invisible to billing and accrues $0
+      // forever — the note that used to sit at its old position below).
+      // Awaited together with the sandbox INSERT so the two travel as one
+      // round trip on the transaction's connection. There is no foreign key
+      // between them, so their order on the wire does not matter; if the
+      // INSERT fails (name collision) that is the error that surfaces, and the
+      // transaction rolls the watermark back with it. The early catch only
+      // avoids an unhandled rejection.
+      const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
+      watermarkWrite.catch(() => {});
+      await Promise.all([sandboxInsert, watermarkWrite]);
 
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
       //
@@ -3321,13 +3333,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // blip in that window minted a permanently free sandbox that the
       // reconciler could only adopt later at now(), forfeiting everything it had
       // already run. A sandbox row and its meter are now one write.
-      // Issued now, awaited together with the command INSERT below: the two
-      // are independent writes on the transaction's one connection, so they
-      // travel as one round trip instead of two (postgres.js pipelines). The
-      // early catch only prevents an unhandled rejection if something between
-      // here and that await throws first; the await still surfaces the error.
-      const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
-      watermarkWrite.catch(() => {});
 
       // Idempotency record, in the SAME transaction as the sandbox row and in
       // the success arm ONLY. Every soft-failure outcome above returns before
@@ -3517,7 +3522,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               manifestS3Bucket: manifestBucketForPlacement ?? undefined,
               totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
-      await watermarkWrite;
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
     }), { alsoRetry: isVsockCidCollision }));
