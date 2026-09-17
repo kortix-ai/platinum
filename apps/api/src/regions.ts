@@ -94,7 +94,12 @@ export const listRegions = () =>
 export function bucketForRegion(publicRegion: string | null | undefined): string | null {
   if (!publicRegion) return null;
   const b = getRegions()[publicRegion]?.bucket?.trim();
-  return b || null;
+  if (b) return b;
+  // A control plane knows its OWN region's bucket without being told: it is
+  // the bucket it writes to (PT_S3_BUCKET). The map only has to name buckets
+  // for the OTHER regions, and a single-region deployment names none.
+  if (publicRegion === publicRegionForDatacenter(PT_REGION)) return (process.env.PT_S3_BUCKET ?? '').trim() || null;
+  return null;
 }
 
 /**
