@@ -4231,7 +4231,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id });
+          .returning({ id: sandboxes.id, orgId: sandboxes.orgId });
         // The command row is still finalized above, but every effect below
         // (capacity release, billing flush, attachment replay, webhooks) belongs
         // to the state transition.  A stale stop that lost the causal guard must
@@ -4288,8 +4288,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             error: null,
           });
         }
-        const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
-        webhookSbxRow = sbxRow as any;
+        // The transition UPDATE above returned the row; the webhook fan-out
+        // needs only its org. One round trip less between "host says running"
+        // and "state = running" — at 14 ms to Frankfurt that is the whole
+        // budget of a warm exec, and the same row was just locked and written.
+        webhookSbxRow = { orgId: appliedState[0].orgId };
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });

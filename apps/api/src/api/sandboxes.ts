@@ -14,6 +14,7 @@ import {
 } from './network';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
+import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
@@ -3880,9 +3881,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
     if (sbx.templateId) {
-      const [t] = await db.select({ name: templates.name })
-        .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-      if (t) (sbx as any).templateName = t.name;
+      const name = await templateNameById(sbx.templateId);
+      if (name !== null) (sbx as any).templateName = name;
     }
     // Ask the guest directly when readiness is still pending and the sandbox is
     // young — otherwise this answers from a cache the host only refreshes every

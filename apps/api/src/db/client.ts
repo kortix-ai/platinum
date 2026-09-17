@@ -301,6 +301,24 @@ export const sql = withReadOnlyRetry(postgres(url, {
 }));
 export const db = drizzle(sql, { schema });
 
+// POOL FLOOR. postgres.js opens connections lazily and closes them after
+// idle_timeout (30 s), so a quiet control plane meets every burst with cold
+// connections — and a cold connection to a remote Postgres costs TCP + TLS +
+// SCRAM + the driver's type fetch before its first statement. Measured on the
+// us-east CP: two fresh backends opened in the middle of one create. That is
+// ~6 round trips each, 84 ms from nl-ams to Frankfurt, ~540 ms from us-east.
+// PT_DB_POOL_MIN keeps that many connections warm by touching them in
+// PARALLEL every idle_timeout/2 — parallel is what makes N distinct
+// connections carry the ping instead of the same one N times. Default 0: prod
+// is never idle long enough to matter; a regional CP with one host is.
+const poolMin = Math.min(poolMax, Math.max(0, parseInt(process.env.PT_DB_POOL_MIN ?? '0') || 0));
+if (poolMin > 0) {
+  const warm = () => Promise.all(Array.from({ length: poolMin }, () => sql`select 1`)).catch(() => {});
+  void warm();
+  setInterval(warm, (baseOpts.idle_timeout * 1000) / 2).unref();
+  console.log(`[db] pool floor ${poolMin} (PT_DB_POOL_MIN) — warmed every ${baseOpts.idle_timeout / 2}s`);
+}
+
 // withWriteRetry() USED TO LIVE HERE. It did exactly what readOnlyRetry.ts now
 // does, but callers had to remember to wrap — and by 2026-08-11 it guarded ONE
 // of the 306 write statements in this codebase. The retry is now unconditional
