@@ -53,6 +53,8 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
   'billing_usage_export_rollup', 'billing_usage_export_gaps',
+  // exactly-once gate for shipped settlements (billingSettlementShip.ts)
+  'billing_settlement_claims',
 ]);
 
 /** Tables owned by each region's own database. Listed explicitly so the test can demand a decision for every table. */
@@ -82,6 +84,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // by the region's own finalizer through dbGlobal (billing_usage_outbox is the
   // hand-off queue and lives with its producer)
   'billing_events', 'sandbox_billing_watermark', 'billing_usage_segments', 'billing_usage_outbox',
+  'billing_settlement_outbox',
   'billing_request_watermarks', 'billing_writer_fence_hits', 'status_samples',
   // coordination among this region's control planes
   'leader_lease',

@@ -91,6 +91,7 @@ import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
+import { startSettlementShipper } from './billingSettlementShip';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
@@ -3340,6 +3341,9 @@ regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
   startHostReachabilityProbe();
+  // The regional half of a flush hands the global half (period accrual, the
+  // debit) to this loop when it cannot ship it itself — billingSettlementShip.
+  startSettlementShipper();
 });
 // Memory self-watch. Deliberately NOT a leader singleton: every colour has its
 // own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08
