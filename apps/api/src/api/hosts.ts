@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
+import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, juicefsVolumeOperations, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -4389,7 +4390,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // a "rootfs missing on this host (not built here)" that nothing could
         // have foreseen from the row. The completing host is the pin: the
         // scheduler places on it while manifest_s3_key is NULL (sandboxes.ts).
-        updateSet.hostId = hostId;
+        if (CAN_PIN_TEMPLATE_HOST) {
+          updateSet.hostId = hostId;
+        } else {
+          // A regional control plane cannot write that pin: the catalogue is
+          // global and this host is not in it (templateHostPin.ts). A ready
+          // template whose only copy sits on a host the catalogue cannot name
+          // is exactly the silent brick described above, so fail the build
+          // with the reason instead of publishing one.
+          updateSet.state = 'failed';
+          updateSet.buildLogs = `${updateSet.buildLogs ?? ''}\n[ratify] the rootfs never reached object storage, and this region cannot pin a template to host ${hostId} in the global catalogue — check PT_S3_* on the host, then rebuild`;
+        }
       }
       // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
       // soft-deletes a still-building row (no sandboxes reference it, so the
