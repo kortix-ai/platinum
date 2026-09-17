@@ -25,7 +25,6 @@ const ALLOWLIST = new Set<string>([
   // settlement + money paths: regional and global writes in one transaction today (split in the billing PR)
   'api/hosts.ts:orgSecrets',
   'api/auth.ts:apiKeys',
-  'api/secrets.ts:orgSecrets', 'api/secrets.ts:orgSecretVersions', 'orgSecrets/rewrap.ts:orgSecretVersions',
   'api/apps.ts:apps', 'apps/rollout.ts:apps', 'api/providers.ts:cloudProviders',
   'config.ts:appConfig',
 ]);
