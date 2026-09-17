@@ -125,3 +125,32 @@ describe('notify clock: sandboxNotifiedSince', () => {
     expect(sandboxNotifiedSince('sbx_r', 0)).toBe(false);
   });
 });
+
+describe('the event carries the committed state', () => {
+  afterEach(() => resetSandboxEventsForTests());
+
+  test('a waiter receives the state the writer committed', async () => {
+    const { waitForSandboxState } = await import('./sandboxEvents');
+    const p = waitForSandboxState('sbx_p', 5_000);
+    notifySandbox('sbx_p', { state: 'running' });
+    expect(await p).toEqual({ woken: true, payload: { state: 'running' } });
+  });
+
+  test('a notify without a payload still wakes, with no state (the waiter re-reads)', async () => {
+    const { waitForSandboxState } = await import('./sandboxEvents');
+    const p = waitForSandboxState('sbx_q', 5_000);
+    notifySandbox('sbx_q');
+    expect(await p).toEqual({ woken: true, payload: undefined });
+  });
+
+  test('the timeout carries no state', async () => {
+    const { waitForSandboxState } = await import('./sandboxEvents');
+    expect(await waitForSandboxState('sbx_r', 30)).toEqual({ woken: false, payload: undefined });
+  });
+
+  test('the boolean API is unchanged', async () => {
+    const p = waitForSandboxEvent('sbx_s', 5_000);
+    notifySandbox('sbx_s', { state: 'stopped' });
+    expect(await p).toBe(true);
+  });
+});

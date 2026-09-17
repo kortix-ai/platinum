@@ -24,30 +24,32 @@
 // Leaf module on purpose: no db import, so both callers and their tests stay
 // free of one.
 
-const waiters = new Map<string, Set<() => void>>();
+type Payload = Record<string, unknown> | undefined;
+const waiters = new Map<string, Set<(payload: Payload) => void>>();
 
 /** Wake everything waiting on `key`. Never throws, never blocks the caller. */
-function notify(key: string): void {
+function notify(key: string, payload?: Payload): void {
   const set = waiters.get(key);
   if (!set || set.size === 0) return;
-  for (const fire of [...set]) { try { fire(); } catch { /* a dead waiter must not block the rest */ } }
+  for (const fire of [...set]) { try { fire(payload); } catch { /* a dead waiter must not block the rest */ } }
 }
 
-/** Resolve true when `key` is notified, false when `timeoutMs` passes first. */
-function waitFor(key: string, timeoutMs: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
+export type WaitOutcome<T> = { woken: boolean; payload?: T };
+/** Resolve { woken: true, payload } when `key` is notified, { woken: false } when `timeoutMs` passes first. */
+function waitFor<T extends Payload>(key: string, timeoutMs: number): Promise<WaitOutcome<T>> {
+  return new Promise<WaitOutcome<T>>((resolve) => {
     let done = false;
-    const set = waiters.get(key) ?? new Set<() => void>();
+    const set = waiters.get(key) ?? new Set<(payload: Payload) => void>();
     if (!waiters.has(key)) waiters.set(key, set);
-    const finish = (woken: boolean) => {
+    const finish = (woken: boolean, payload?: Payload) => {
       if (done) return;
       done = true;
       set.delete(fire);
       if (set.size === 0) waiters.delete(key);
       clearTimeout(timer);
-      resolve(woken);
+      resolve({ woken, payload: payload as T });
     };
-    const fire = () => finish(true);
+    const fire = (payload: Payload) => finish(true, payload);
     const timer = setTimeout(() => finish(false), timeoutMs);
     set.add(fire);
   });
@@ -78,15 +80,28 @@ export function sandboxNotifiedSince(sandboxId: string, sinceMs: number): boolea
   return t !== undefined && t >= sinceMs;
 }
 
-/** A sandbox row changed (state, host, ip). Called after the write COMMITS. */
-export function notifySandbox(sandboxId: string): void { stamp(sandboxId); notify(`sbx:${sandboxId}`); }
+/** What a committed sandbox transition can hand its waiters, so they need not re-read. */
+export type SandboxEventPayload = { state: string };
+/**
+ * A sandbox row changed (state, host, ip). Called after the write COMMITS.
+ * Pass the committed `state` when the caller has it (the RETURNING row of the
+ * transition UPDATE): a waiter that receives it does not go back to the
+ * database for the value the writer just committed. Without it the waiter
+ * re-reads, exactly as before.
+ */
+export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload): void {
+  stamp(sandboxId);
+  notify(`sbx:${sandboxId}`, committed);
+}
 /** A host command reached a terminal status. Called after the write COMMITS. */
 export function notifyCommand(commandId: string): void { notify(`cmd:${commandId}`); }
 
 /** Block until the sandbox is notified or `timeoutMs` passes; then RE-READ the row. */
-export function waitForSandboxEvent(sandboxId: string, timeoutMs: number): Promise<boolean> { return waitFor(`sbx:${sandboxId}`, timeoutMs); }
+export async function waitForSandboxEvent(sandboxId: string, timeoutMs: number): Promise<boolean> { return (await waitFor(`sbx:${sandboxId}`, timeoutMs)).woken; }
+/** Like waitForSandboxEvent, but also returns the committed state when the writer supplied it. */
+export function waitForSandboxState(sandboxId: string, timeoutMs: number): Promise<WaitOutcome<SandboxEventPayload>> { return waitFor<SandboxEventPayload>(`sbx:${sandboxId}`, timeoutMs); }
 /** Block until the command is notified or `timeoutMs` passes; then RE-READ the row. */
-export function waitForCommandEvent(commandId: string, timeoutMs: number): Promise<boolean> { return waitFor(`cmd:${commandId}`, timeoutMs); }
+export async function waitForCommandEvent(commandId: string, timeoutMs: number): Promise<boolean> { return (await waitFor(`cmd:${commandId}`, timeoutMs)).woken; }
 
 /** How long a waiter sleeps between backstop re-reads when no event arrives. */
 export const SANDBOX_STATE_BACKSTOP_MS = 500;
@@ -102,6 +117,6 @@ export function eventWaiterCount(): number {
 /** Test-only: release and forget every waiter. */
 export function resetSandboxEventsForTests(): void {
   lastNotifyAt.clear();
-  for (const set of waiters.values()) for (const fire of [...set]) { try { fire(); } catch {} }
+  for (const set of waiters.values()) for (const fire of [...set]) { try { fire(undefined); } catch {} }
   waiters.clear();
 }

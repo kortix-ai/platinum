@@ -2,7 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { Hono } from 'hono';
-import { waitForSandboxEvent, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
+import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
@@ -1083,10 +1083,23 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
   const deadline = Date.now() + timeoutMs;
   let state = currentState;
   let skipRead = opts.since !== undefined && !sandboxNotifiedSince(sbxId, opts.since);
+  // One sleep, shared by both branches. A completion that commits a state
+  // hands it over on the event (sandboxEvents.notifySandbox), so the common
+  // case never touches the database here at all: the value was just written
+  // by the process we are running in. An event without a payload, or the
+  // backstop, falls through to a read, exactly as before.
+  const sleep = async (): Promise<boolean> => {
+    const ev = await waitForSandboxState(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
+    if (ev.woken && ev.payload?.state) { state = ev.payload.state; return true; }
+    return false;
+  };
   while (Date.now() < deadline) {
     if (skipRead) {
       skipRead = false;
-      await waitForSandboxEvent(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
+      if (await sleep()) {
+        if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
+        skipRead = true;   // we know the state; keep waiting on events, not reads
+      }
       continue;
     }
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
@@ -1096,7 +1109,10 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
     // Sleep until the host's completion handler says this row changed, or the
     // backstop passes — then re-read. One create used to spend 18 of its ~35
     // database round trips in this loop (sandboxEvents.ts).
-    await waitForSandboxEvent(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
+    if (await sleep()) {
+      if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
+      skipRead = true;
+    }
   }
   return state;
 }
