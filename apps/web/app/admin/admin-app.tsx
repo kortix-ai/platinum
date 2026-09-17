@@ -28,6 +28,7 @@ import {
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
+import './cache-statistics.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
 import {
@@ -2422,14 +2423,18 @@ const SkelCacheNodeCard = () => html`
 // This is the only place L2 timeouts show up: the cache node never sees a read
 // the client abandoned or the circuit breaker skipped, so its error counter
 // stays at 0 while those chunks quietly come from S3 instead.
-const CAS_TIER_BAR = { l1: 'bg-emerald-500', l2: 'bg-violet-500', s3: 'bg-amber-500', trash: 'bg-red-500' };
+const CAS_TIER_BAR = { l1: 'cas-source-l1', l2: 'cas-source-l2', s3: 'cas-source-s3', trash: 'cas-source-trash' };
+const CAS_TIER_SHORT_LABEL = { l1: 'L1', l2: 'L2', s3: 'S3', trash: 'Trash' };
 const CAS_TIER_TONE_TEXT = { ok: 'text-zinc-300', warn: 'text-amber-400', bad: 'text-red-400' };
-const CasTierBar = ({ shares }) => html`
-  <div class="flex h-2 w-full overflow-hidden bg-zinc-900">
+const CasTierBar = ({ shares, compact = false }) => html`
+  <div role="img" aria-label=${shares.tiers.map((t) => `${t.label}: ${formatCasTierPct(t.pct)}`).join(', ')}
+    class=${`cas-tier-bar flex w-full overflow-hidden bg-zinc-900 ${compact ? 'h-2' : 'h-8'}`}>
     ${shares.tiers.filter((t) => t.count > 0).map((t) => html`
-      <div key=${t.key} class=${CAS_TIER_BAR[t.key]}
-           style=${{ width: `${Math.max(0.5, t.pct)}%` }}
-           title=${`${t.label}: ${t.count.toLocaleString()} chunks (${formatCasTierPct(t.pct)})`} />`)}
+      <div key=${t.key} class=${`cas-tier-segment ${CAS_TIER_BAR[t.key]}`}
+           style=${{ width: `${t.pct}%` }}
+           title=${`${t.label}: ${t.count.toLocaleString()} chunks (${formatCasTierPct(t.pct)})`}>
+        ${!compact && html`<span class="cas-tier-label" aria-hidden="true">${CAS_TIER_SHORT_LABEL[t.key]}</span>`}
+      </div>`)}
   </div>`;
 
 const CasTierPanel = ({ token }) => {
@@ -2440,50 +2445,60 @@ const CasTierPanel = ({ token }) => {
   const reporting = hostRows.filter((h) => h.reporting);
   const l2 = shares?.l2;
   const outcome = (label, o, tone = 'text-zinc-300') => html`
-    <div class="frame px-3 py-2">
-      <div class="text-[9px] uppercase text-zinc-600">${label}</div>
-      <div class=${`text-sm tabular-nums mt-0.5 ${tone}`}>${formatCasTierPct(o.pct)}</div>
-      <div class="text-[10px] text-zinc-600 tabular-nums">${o.count.toLocaleString()}</div>
+    <div class="py-5 px-5 sm:px-6">
+      <div class="text-xs text-zinc-400">${label}</div>
+      <div class=${`text-2xl tabular-nums mt-3 ${tone}`}>${formatCasTierPct(o.pct)}</div>
+      <div class="text-xs text-zinc-500 tabular-nums mt-2">${o.count.toLocaleString()}</div>
     </div>`;
 
   return html`
-    <div class="border-b border-zinc-800">
-      <div class="flex flex-wrap items-center gap-2 px-3 py-2">
-        <div class="text-[11px] text-zinc-500 sm:mr-auto">
-          where chunks come from
-          <div class="text-[9px] text-zinc-600 mt-0.5">measured by each compute host per chunk, so reads L2 never saw still count</div>
+    <div class="cas-statistics p-5 sm:p-8">
+      <div class="flex flex-wrap items-start justify-between gap-5 mb-8">
+        <div>
+          <h3 class="text-sm text-zinc-200">Chunk sources</h3>
+          <p class="text-xs leading-relaxed text-zinc-500 mt-2 max-w-md">Where compute hosts fetched chunks, including reads that fell back to S3.</p>
         </div>
-        <div class="inline-flex frame bg-black/40 overflow-hidden">
+        <div class="inline-flex frame overflow-hidden shrink-0" role="group" aria-label="Statistics window">
           ${[['24h', '24h'], ['7d', '7d']].map(([k, l], i) => html`
-            <button key=${k} onClick=${() => setWin(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+            <button key=${k} onClick=${() => setWin(k)} aria-pressed=${win === k} class=${'px-4 py-2 text-xs leading-5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
         </div>
       </div>
-      ${err ? html`<div class="px-3 pb-3 text-red-400 text-xs">${err}</div>` :
-        loading && !data ? html`<div class="px-3 pb-3"><${SkelLine} w=${100} /></div>` :
-        reporting.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no host reports chunk sources yet. hosts start reporting once their agent is rolled.</div>` :
-        shares.served === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no chunks served in the last ${win}.</div>` : html`
-        <div class="px-3 pb-3 space-y-3">
-          <div class="space-y-1.5">
-            <${CasTierBar} shares=${shares} />
-            <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
-              ${shares.tiers.map((t) => html`
-                <span key=${t.key} class="inline-flex items-center gap-1.5">
-                  <span class=${`inline-block w-2 h-2 ${CAS_TIER_BAR[t.key]}`}></span>
-                  <span class="text-zinc-400">${t.label}</span>
-                  <span class="text-zinc-200 tabular-nums">${formatCasTierPct(t.pct)}</span>
-                  <span class="text-zinc-600 tabular-nums">${t.count.toLocaleString()}</span>
-                </span>`)}
+      ${err ? html`<div class="py-6 text-red-400 text-sm">${err}</div>` :
+        loading && !data ? html`<div class="py-6"><${SkelLine} w=${100} /></div>` :
+        reporting.length === 0 ? html`<div class="py-12 text-center text-zinc-500 text-sm">no host reports chunk sources yet. hosts start reporting once their agent is rolled.</div>` :
+        shares.served === 0 ? html`<div class="py-12 text-center text-zinc-500 text-sm">no chunks served in the last ${win}.</div>` : html`
+        <div class="space-y-8">
+          <div>
+            <div class="flex flex-wrap items-baseline gap-x-3 gap-y-2 mb-5 text-sm">
+              <span class="text-zinc-400">Chunks served</span>
+              <span class="text-zinc-100 tabular-nums">${shares.served.toLocaleString()}</span>
+              <span class="text-xs text-zinc-500 sm:ml-auto">${reporting.length} of ${hostRows.length} hosts reporting</span>
             </div>
-            <div class="text-[10px] text-zinc-600 tabular-nums">
-              ${shares.served.toLocaleString()} chunks served · ${shares.zeroed.toLocaleString()} zero chunks skipped ·
-              fetched ${fmtBytes(Number(data.totals.bytes_l2 || 0))} from L2, ${fmtBytes(Number(data.totals.bytes_s3 || 0))} from S3
+            <${CasTierBar} shares=${shares} />
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-5 mt-5">
+              ${shares.tiers.map((t) => html`
+                <div key=${t.key}>
+                  <div class="flex items-center gap-2 text-xs text-zinc-300">
+                    <span class=${`inline-block w-3 h-3 shrink-0 ${CAS_TIER_BAR[t.key]}`}></span>${t.label}
+                  </div>
+                  <div class="text-lg text-zinc-200 tabular-nums mt-2">${formatCasTierPct(t.pct)}</div>
+                  <div class="text-xs text-zinc-500 tabular-nums mt-1">${t.count.toLocaleString()} chunks</div>
+                </div>`)}
+            </div>
+            <div class="flex flex-wrap gap-x-6 gap-y-2 mt-6 text-xs text-zinc-500 tabular-nums leading-relaxed">
+              <span>L2 fetched <span class="text-zinc-300">${fmtBytes(Number(data.totals.bytes_l2 || 0))}</span></span>
+              <span>S3 fetched <span class="text-zinc-300">${fmtBytes(Number(data.totals.bytes_s3 || 0))}</span></span>
+              <span>${shares.zeroed.toLocaleString()} zero chunks skipped</span>
             </div>
           </div>
 
-          <div>
-            <div class="text-[10px] text-zinc-500 mb-1">L2 reads · ${l2.attempts.toLocaleString()} requests</div>
+          <div class="border-t border-zinc-800 pt-7">
+            <div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+              <h3 class="text-sm text-zinc-200">L2 reads</h3>
+              <span class="text-xs text-zinc-500 tabular-nums">${l2.attempts.toLocaleString()} requests</span>
+            </div>
             ${l2.attempts === 0 ? html`<div class="text-[11px] text-zinc-600">no L2 requests in this window</div>` : html`
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div class="cas-statistics-outcomes grid grid-cols-2 sm:grid-cols-4 border border-zinc-800 divide-zinc-800">
               ${outcome('hit', l2.hits, 'text-emerald-400')}
               ${outcome('miss', l2.misses)}
               ${outcome('timeout → S3', l2.timeouts, CAS_TIER_TONE_TEXT[l2.fallthroughTone])}
@@ -2491,8 +2506,10 @@ const CasTierPanel = ({ token }) => {
             </div>`}
           </div>
 
-          <div class="table-scroll"><table class="w-full text-xs data-table">
-            <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+          <div class="border-t border-zinc-800 pt-7">
+            <h3 class="text-sm text-zinc-200 mb-4">By host</h3>
+            <div class="table-scroll"><table class="w-full text-xs data-table cas-statistics-table">
+            <thead class="text-zinc-500"><tr class="text-left">
               <th>host</th><th class="w-40">sources</th><th>L1</th><th>L2</th><th>S3</th>
               <th>L2 requests</th><th>L2 → S3</th><th>last sample</th>
             </tr></thead>
@@ -2502,17 +2519,17 @@ const CasTierPanel = ({ token }) => {
               const hostCell = html`
                 <td class="text-zinc-300">
                   ${h.id.slice(0, 24)}
-                  <div class="text-[10px] text-zinc-600">${h.region}/${h.zone}</div>
+                  <div class="text-[11px] text-zinc-500 mt-1.5">${h.region}/${h.zone}</div>
                 </td>`;
               if (!h.reporting) return html`
-              <tr key=${h.id} class="opacity-50">
+              <tr key=${h.id} class="opacity-60">
                 ${hostCell}
-                <td colSpan=${7} class="text-zinc-600">agent predates chunk-source reporting, or S3 is off on this host</td>
+                <td colSpan=${7} class="text-zinc-600">No chunk-source data reported</td>
               </tr>`;
               return html`
               <tr key=${h.id}>
                 ${hostCell}
-                <td>${hs.served > 0 ? html`<${CasTierBar} shares=${hs} />` : html`<span class="text-zinc-600">idle</span>`}</td>
+                <td>${hs.served > 0 ? html`<${CasTierBar} shares=${hs} compact=${true} />` : html`<span class="text-zinc-600">idle</span>`}</td>
                 <td class="tabular-nums">${pct('l1')}</td>
                 <td class="tabular-nums">${pct('l2')}</td>
                 <td class="tabular-nums">${pct('s3')}</td>
@@ -2521,7 +2538,7 @@ const CasTierPanel = ({ token }) => {
                 <td class="text-zinc-500">${h.last_sample_at ? `${ageStr(h.last_sample_at)} ago` : 'none in window'}</td>
               </tr>`;
             })}</tbody>
-          </table></div>
+          </table></div></div>
         </div>`}
     </div>`;
 };
@@ -2537,13 +2554,13 @@ const CacheStatisticsModal = ({ token, onClose }) => {
 
   return html`
     <dialog ref=${dialogRef} aria-labelledby="cache-statistics-title"
-      class="m-auto p-0 border-0 bg-transparent text-inherit backdrop:bg-black/80"
-      style=${{ width: 'calc(100% - 2rem)', maxWidth: '960px', maxHeight: 'calc(100dvh - 2rem)' }}
+      class="cache-statistics-modal m-auto p-0 border-0 bg-transparent text-inherit backdrop:bg-black/80"
+      style=${{ width: 'calc(100% - 2rem)', maxWidth: '1120px', maxHeight: 'calc(100dvh - 2rem)' }}
       onCancel=${(e) => { e.preventDefault(); onClose(); }}
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="modal-shell" style=${{ maxWidth: 'none', maxHeight: 'calc(100dvh - 2rem)' }}>
-        <div class="modal-head">
-          <h2 id="cache-statistics-title" class="text-[11px] uppercase tracking-wider text-zinc-400">cache statistics</h2>
+        <div class="modal-head" style=${{ padding: '1.25rem 2rem' }}>
+          <h2 id="cache-statistics-title" class="text-sm text-zinc-200">Cache statistics</h2>
           <button type="button" onClick=${onClose} class="icon-btn" aria-label="Close cache statistics">
             <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
           </button>
@@ -2590,7 +2607,7 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
           <div class="text-[9px] text-zinc-600 mt-0.5">endpoint and capacity are bound when you choose a disk, not typed on the box</div>
         </div>
         <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
-        <${Btn} onClick=${() => setShowStatistics(true)} aria-haspopup="dialog"><${TrendingUp} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />cache statistics<//>
+        <${Btn} className="cache-statistics-trigger" onClick=${() => setShowStatistics(true)} aria-haspopup="dialog" aria-expanded=${showStatistics}><${TrendingUp} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />cache statistics<//>
         <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add cache node<//>
       </div>
       ${darkRegions.map((rg) => html`

@@ -1,0 +1,68 @@
+/* Cache statistics: keep the admin's type and frames, with room to read. */
+.cas-statistics-table th { font-size: 11px; font-weight: 400; text-transform: none; letter-spacing: 0; }
+.cas-statistics-table th, .cas-statistics-table td { padding-top: 1rem; padding-bottom: 1rem; }
+.cas-statistics-outcomes > :nth-child(even) { border-left: 1px solid var(--color-zinc-800); }
+.cas-statistics-outcomes > :nth-child(n+3) { border-top: 1px solid var(--color-zinc-800); }
+@media (min-width: 640px) {
+  .cas-statistics-outcomes > :nth-child(n+2) { border-left: 1px solid var(--color-zinc-800); }
+  .cas-statistics-outcomes > :nth-child(n+3) { border-top: 0; }
+}
+.pt-light .cas-statistics [aria-pressed="true"] { color: #047857; }
+.pt-light .cas-statistics .text-emerald-400 { color: #047857; }
+.pt-light .cas-statistics-outcomes > div { border-color: #e4e4e7; }
+
+/* Restrained accents respond to interaction; the data never pulses or loops. */
+.cache-statistics-trigger { transition: border-color 160ms ease, background-color 160ms ease; }
+.cache-statistics-trigger svg { color: #a78bfa; }
+.cache-statistics-trigger:hover:not(:disabled) {
+  border-color: rgba(167, 139, 250, .45);
+  background: rgba(167, 139, 250, .06);
+}
+.cache-statistics-trigger:focus-visible,
+.cache-statistics-modal .icon-btn:focus-visible {
+  outline: 2px solid #a78bfa;
+  outline-offset: 3px;
+}
+.cache-statistics-modal[open] { animation: dlgPop 160ms ease-out; }
+.cache-statistics-modal[open]::backdrop { animation: dlgFade 160ms ease-out; }
+.cache-statistics-modal .modal-head { background: rgba(52, 211, 153, .025); }
+.cas-tier-segment { transition: width 240ms ease-out; }
+.cas-statistics-table tbody tr { transition: background-color 140ms ease; }
+@media (hover: hover) {
+  .cas-statistics-table tbody tr:hover { background: rgba(52, 211, 153, .035); }
+}
+.pt-light .cache-statistics-trigger svg { color: #7c3aed; }
+.pt-light .cache-statistics-trigger:hover:not(:disabled) {
+  border-color: rgba(124, 58, 237, .4);
+  background: rgba(124, 58, 237, .04);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cache-statistics-modal[open], .cache-statistics-modal[open]::backdrop { animation: none; }
+  .cache-statistics-trigger, .cas-tier-segment, .cas-statistics-table tbody tr,
+  .cas-statistics button { transition: none; }
+}
+
+/* Separate cache tiers from origin reads, with labels as a second cue. */
+.cas-source-l1 { background: #6ee7b7; color: #052e22; }
+.cas-source-l2 { background: #047857; color: #ffffff; }
+.cas-source-s3 { background: #a78bfa; color: #21143d; }
+.cas-source-trash {
+  background: repeating-linear-gradient(135deg, #a1a1aa 0 2px, #52525b 2px 5px);
+  color: #ffffff;
+}
+.cas-tier-segment {
+  container: cas-source / inline-size;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.cas-tier-segment + .cas-tier-segment { box-shadow: inset 2px 0 #0a0a0a; }
+.cas-tier-label { display: none; font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap; }
+/* Hide in-bar text when its segment is too narrow; the legend is always visible. */
+@container cas-source (min-width: 34px) {
+  .cas-tier-label { display: block; }
+}
+.pt-light .cas-tier-segment + .cas-tier-segment { box-shadow: inset 2px 0 #ffffff; }
