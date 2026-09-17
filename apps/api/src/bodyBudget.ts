@@ -123,6 +123,19 @@ function grant(bytes: number): BodyBudgetLease {
 // from then on it has earned the next free bytes and nobody passes it, so a
 // big read is delayed by small ones for a bounded time rather than starved.
 export const BODY_BUDGET_HEAD_PATIENCE_MS = 5_000;
+
+// A GET /files read admits the whole file (up to 256 MiB) into the budget and
+// holds it while the payload streams from the host. One tenant reading dozens
+// of files at once fills the 1.28 GiB budget, and every read behind it waited
+// the FULL BODY_BUDGET_WAIT_MS (15 s) before answering 503 — a 15-second hang,
+// and worse, after BODY_BUDGET_HEAD_PATIENCE_MS a stuck read earns head-of-line
+// priority and blocks OTHER tenants' reads too. So a file read waits only this
+// long, strictly BELOW the head-patience line, so a read that cannot fit fails
+// fast (503, retryable) and can never become a head-of-line blocker. This does
+// NOT change the budget SIZE (the CP-OOM guardrail) — only how long a read
+// waits before giving up. The dev branch's org-fairness transfer subsystem is
+// the durable fix; this is the prod-side stopgap until that lands here.
+export const BODY_BUDGET_FILE_READ_WAIT_MS = 4_000;
 let headPatienceMs = BODY_BUDGET_HEAD_PATIENCE_MS;
 export function _setHeadPatienceForTests(ms: number): void { headPatienceMs = ms; }
 

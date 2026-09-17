@@ -1,5 +1,5 @@
 import { test, expect, beforeEach } from 'bun:test';
-import { acquireBodyBudget, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, _resetBodyBudgetForTests, _setHeadPatienceForTests } from './bodyBudget';
+import { acquireBodyBudget, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, BODY_BUDGET_FILE_READ_WAIT_MS, BODY_BUDGET_HEAD_PATIENCE_MS, _resetBodyBudgetForTests, _setHeadPatienceForTests } from './bodyBudget';
 
 beforeEach(() => _resetBodyBudgetForTests());
 
@@ -162,4 +162,19 @@ test('a waiter that has waited its patience out gets the next free bytes; newcom
   const l = await late;                                         // then the newcomer
   l();
   expect(bodyBudgetStats().inUseBytes).toBe(0);
+});
+
+test('a file read fails fast within its bounded wait, strictly under the head-of-line threshold — the 15s /files hang', async () => {
+  // The invariant that makes the stopgap safe: a file read gives up before it
+  // can earn head-of-line priority and block other tenants' reads.
+  expect(BODY_BUDGET_FILE_READ_WAIT_MS).toBeLessThan(BODY_BUDGET_HEAD_PATIENCE_MS);
+
+  // Fill the budget so a new read cannot fit, then admit with the file-read wait.
+  const hog = await acquireBodyBudget(BODY_BUDGET_BYTES);
+  const t0 = Date.now();
+  await expect(acquireBodyBudget(10, BODY_BUDGET_FILE_READ_WAIT_MS)).rejects.toBeInstanceOf(BodyBudgetExhausted);
+  const waited = Date.now() - t0;
+  expect(waited).toBeGreaterThanOrEqual(BODY_BUDGET_FILE_READ_WAIT_MS - 50);
+  expect(waited).toBeLessThan(BODY_BUDGET_HEAD_PATIENCE_MS); // never the 15s hang, never past the head line
+  hog();
 });

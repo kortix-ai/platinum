@@ -33,7 +33,7 @@ import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
-import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from '../bodyBudget';
+import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_FILE_READ_WAIT_MS } from '../bodyBudget';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
 function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
@@ -4446,6 +4446,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST  /v1/sandboxes/:id/files/mkdir?path=/tmp/y         → mkdir -p
   .get('/:id/files', async (c) => {
     const sbx = await loadRunning(c);
+    // File reads give up after a bounded wait (BODY_BUDGET_FILE_READ_WAIT_MS)
+    // so one tenant's big reads fail fast instead of hanging 15 s and blocking
+    // others (bodyBudget.ts). Budget SIZE is unchanged.
+    const admitFileRead = (bytes: number) => acquireBodyBudget(bytes, BODY_BUDGET_FILE_READ_WAIT_MS);
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
@@ -4465,7 +4469,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!Number.isInteger(limit) || limit <= 0) return err(c, 400, 'bad_request', 'limit must be a positive integer');
       if (limit > MAX_RANGE_READ_BYTES) return err(c, 400, 'bad_request', `limit exceeds ${MAX_RANGE_READ_BYTES} byte cap`, { max_bytes: MAX_RANGE_READ_BYTES });
       try {
-        const { data, totalBytes, eof, mode, release } = await readFileRange(sbx.id, path, { offset, length: limit }, 120000, acquireBodyBudget);
+        const { data, totalBytes, eof, mode, release } = await readFileRange(sbx.id, path, { offset, length: limit }, 120000, admitFileRead);
         release?.();
         return new Response(data, {
           status: 206,
@@ -4489,7 +4493,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // consumes it and the budget holds a small window for the stream's life.
       // The buffered form held the whole file until the client finished and had
       // released its budget on construction — see readFileStream.
-      const { size, mode, stream } = await readFileStream(sbx.id, path, 120000, acquireBodyBudget);
+      const { size, mode, stream } = await readFileStream(sbx.id, path, 120000, admitFileRead);
       return new Response(stream, {
         status: 200,
         headers: {
