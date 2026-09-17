@@ -3645,6 +3645,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
     let sandboxStateUpdateCausallyOwned = false;
+    // Set inside the transaction, read after it: the row the completion
+    // locked, so the post-commit audit does not read it again.
+    let lockedSandboxRow: typeof sandboxes.$inferSelect | undefined;
     const rebuildVolumeGraphOps = new Set([
       'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
       'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
