@@ -11,9 +11,16 @@ ENV_FILE="$ROOT/apps/api/.env.local"
 # Load the ignored worktree profile without sourcing it as shell code and
 # without printing values. Re-exec once under dotenvx so ADMIN_TOKEN reaches
 # this process only through its environment, never through argv.
+# An ADMIN_TOKEN already in the environment is used as-is: that is how this runs
+# against a deployment whose token does not live in the worktree profile — a
+# second region, a rig, a box reached over ssh. The profile stays the default so
+# the usual invocation needs no arguments.
+if [ -n "${ADMIN_TOKEN:-}" ]; then
+  PT_SECRETS_E2E_ENV_LOADED=1
+fi
 if [ "${PT_SECRETS_E2E_ENV_LOADED:-}" != "1" ]; then
   if [ ! -f "$ENV_FILE" ]; then
-    printf 'missing %s; run (cd apps/api && bun run env:pull dev) first\n' "$ENV_FILE" >&2
+    printf 'missing %s; run (cd apps/api && bun run env:pull dev) first, or export ADMIN_TOKEN for another deployment\n' "$ENV_FILE" >&2
     exit 1
   fi
   export PT_SECRETS_E2E_ENV_LOADED=1
@@ -30,10 +37,26 @@ if [[ ! "$ADMIN_TOKEN" =~ ^[A-Za-z0-9._~-]+$ ]]; then
   exit 1
 fi
 
-API=${API:-http://localhost:3007}
-HOST_IP=51.159.203.248
-HOST_TAILSCALE_IP=100.85.91.114
-HOSTSSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$HOME/.ssh/id_ed25519" "ubuntu@$HOST_TAILSCALE_IP")
+# WHICH DEPLOYMENT. This proof reads the ORIGIN's own log on the host that ran
+# the sandbox, so it needs the API and that host together — and both move when
+# the region does. Defaults are production's, so every existing invocation is
+# unchanged; a second region is PT_API + PT_HOST_SSH away:
+#
+#   PT_API=https://us-east.api.platinum.dev PT_HOST_SSH=us-node1 \
+#   PT_HOST_IP=23.29.127.142 verify/secrets-live-e2e.sh
+#
+# PT_HOST_SSH is passed to ssh verbatim, so an alias in ~/.ssh/config carries
+# its own user, key and hostname — which is how a region whose hosts are not on
+# the tailnet is reached at all.
+API=${PT_API:-${API:-http://localhost:3007}}
+HOST_IP=${PT_HOST_IP:-51.159.203.248}
+HOST_SSH_TARGET=${PT_HOST_SSH:-}
+if [ -n "$HOST_SSH_TARGET" ]; then
+  HOSTSSH=(ssh -o BatchMode=yes "$HOST_SSH_TARGET")
+else
+  HOST_TAILSCALE_IP=${PT_HOST_TAILSCALE_IP:-100.85.91.114}
+  HOSTSSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$HOME/.ssh/id_ed25519" "ubuntu@$HOST_TAILSCALE_IP")
+fi
 ORIGIN=e2e-origin.pt-test
 UNRELATED=https://example.com/
 CANARY="Bearer pt-live-$(openssl rand -hex 16)"
@@ -84,20 +107,61 @@ cleanup(){
 }
 trap cleanup EXIT INT TERM
 
-H1 "verify the exact development host before mutation"
-HOST_IDENTITY=$("${HOSTSSH[@]}" '
-  public=$(ip -4 -o addr show dev enp3s0f0np0 | awk "{print \$4}" | cut -d/ -f1)
-  printf "%s %s %s\n" "$(hostname)" "$(tailscale ip -4)" "$public"
-')
-if [ "$HOST_IDENTITY" = "allen-metal $HOST_TAILSCALE_IP $HOST_IP" ]; then
-  ok "strict SSH identity is allen-metal at the approved Tailscale and public addresses"
+# A GUEST FETCH THAT DOES NOT ASSUME A TOOLCHAIN.
+#
+# Every probe below asks the guest to make one HTTPS request and report the
+# exit code. Hard-coding wget made the whole proof template-specific: on an
+# image without it every request "failed", which reads identically to "the
+# policy blocked it" — five checks reported a blocked internet on a template
+# whose internet was fine. So the guest picks whatever it actually has, in
+# order, and says plainly when it has nothing.
+guest_fetch_cmd() {
+  local url=$1 timeout=${2:-12}
+  printf '%s' "if command -v wget >/dev/null 2>&1; then wget -q -O /dev/null -T ${timeout} '${url}'; rc=\$?;
+elif command -v curl >/dev/null 2>&1; then curl -fsS -m ${timeout} -o /dev/null '${url}'; rc=\$?;
+elif command -v python3 >/dev/null 2>&1; then python3 -c \"import sys,urllib.request;urllib.request.urlopen('${url}',timeout=${timeout}).read()\" >/dev/null 2>&1; rc=\$?;
+else rc=127; fi; printf 'rc=%s\\n' \"\$rc\""
+}
+
+H1 "verify the exact host before mutation"
+# The gate is the same in either shape: the box whose logs this proof reads must
+# be a host THIS deployment owns, so a stray ssh alias cannot quietly point the
+# run at someone else's machine.
+if [ -n "$HOST_SSH_TARGET" ]; then
+  # Another region: the deployment itself says which public addresses are its
+  # hosts. The NIC name is not assumed — it varies per machine — so the address
+  # is read from the route to the internet.
+  REMOTE_PUBLIC=$("${HOSTSSH[@]}" 'ip -4 route get 1.1.1.1 2>/dev/null | sed -n "s/.* src \([0-9.]*\).*/\1/p" | head -1')
+  REMOTE_NAME=$("${HOSTSSH[@]}" hostname)
+  FLEET=$(api "$API/v1/admin/hosts" | python3 -c '
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: rows=[]
+rows = rows if isinstance(rows, list) else rows.get("rows", [])
+print(" ".join(str(r.get("public_ip") or "") for r in rows))')
+  case " $FLEET " in
+    *" $REMOTE_PUBLIC "*)
+      ok "ssh target $HOST_SSH_TARGET ($REMOTE_NAME, $REMOTE_PUBLIC) is a host this deployment owns" ;;
+    *)
+      no "ssh target $HOST_SSH_TARGET reports $REMOTE_PUBLIC, which this deployment does not list as a host"
+      exit 1 ;;
+  esac
 else
-  no "remote identity does not match the approved allen-metal target"
-  exit 1
+  HOST_IDENTITY=$("${HOSTSSH[@]}" '
+    public=$(ip -4 -o addr show dev enp3s0f0np0 | awk "{print \$4}" | cut -d/ -f1)
+    printf "%s %s %s\n" "$(hostname)" "$(tailscale ip -4)" "$public"
+  ')
+  if [ "$HOST_IDENTITY" = "allen-metal $HOST_TAILSCALE_IP $HOST_IP" ]; then
+    ok "strict SSH identity is allen-metal at the approved Tailscale and public addresses"
+  else
+    no "remote identity does not match the approved allen-metal target"
+    exit 1
+  fi
 fi
 
 H1 "boot a real VM with the ordinary open base"
-CREATE_BODY='{"template":"pt-base","ram_mb":1024,"cpu":1,"wait":true,"timeout_seconds":180}'
+# The template is the deployment's, not this file's: a region carries its own.
+CREATE_BODY="{\"template\":\"${PT_TEMPLATE:-pt-base}\",\"ram_mb\":1024,\"cpu\":1,\"wait\":true,\"timeout_seconds\":180}"
 CREATE_CODE=$(printf '%s' "$CREATE_BODY" \
   | api --request POST "$API/v1/sandboxes" --data-binary @- \
       --output "$RUN_TMP/create.json" --write-out '%{http_code}')
@@ -181,7 +245,7 @@ done
 [ "$ARMED" -eq 1 ] && ok "control plane confirms the host lease is armed" || no "host did not arm before timeout"
 
 H1 "unrelated internet remains reachable without a managed credential"
-UNRELATED_RESULT=$(guest_exec "wget -q -O /dev/null -T 12 '$UNRELATED'; rc=\$?; printf 'rc=%s\\n' \"\$rc\"")
+UNRELATED_RESULT=$(guest_exec "$(guest_fetch_cmd "$UNRELATED" 12)")
 if printf '%s' "$UNRELATED_RESULT" | jq -er '.result.stdout // ""' 2>/dev/null | grep -q 'rc=0'; then
   ok "unrelated HTTPS destination remains reachable"
 else
@@ -190,7 +254,7 @@ fi
 
 H1 "exact origin receives the injected credential"
 "${HOSTSSH[@]}" 'sudo truncate -s0 /tmp/pt-e2e-origin/received.log'
-ORIGIN_RESULT=$(guest_exec "printf '\\n$HOST_IP $ORIGIN\\n' >> /etc/hosts; wget -q -O /dev/null -T 12 'https://$ORIGIN/'; rc=\$?; printf 'rc=%s\\n' \"\$rc\"")
+ORIGIN_RESULT=$(guest_exec "printf '\\n$HOST_IP $ORIGIN\\n' >> /etc/hosts; $(guest_fetch_cmd "https://$ORIGIN/" 12)")
 if printf '%s' "$ORIGIN_RESULT" | jq -er '.result.stdout // ""' 2>/dev/null | grep -q 'rc=0'; then
   ok "guest request reached the exact origin"
 else
@@ -239,7 +303,7 @@ else
   no "restricted policy did not derive the secret destination"
 fi
 "${HOSTSSH[@]}" 'sudo truncate -s0 /tmp/pt-e2e-origin/received.log'
-RESTRICTED_ORIGIN=$(guest_exec "wget -q -O /dev/null -T 12 'https://$ORIGIN/'; rc=\$?; printf 'rc=%s\\n' \"\$rc\"")
+RESTRICTED_ORIGIN=$(guest_exec "$(guest_fetch_cmd "https://$ORIGIN/" 12)")
 RESTRICTED_RECV=$("${HOSTSSH[@]}" 'sudo cat /tmp/pt-e2e-origin/received.log 2>/dev/null')
 if printf '%s' "$RESTRICTED_ORIGIN" | jq -er '.result.stdout // ""' 2>/dev/null | grep -q 'rc=0' \
   && printf '%s' "$RESTRICTED_RECV" | grep -qFf "$CANARY_FILE"; then
@@ -247,7 +311,7 @@ if printf '%s' "$RESTRICTED_ORIGIN" | jq -er '.result.stdout // ""' 2>/dev/null 
 else
   no "restricted mode failed at the exact origin"
 fi
-RESTRICTED_OTHER=$(guest_exec "wget -q -O /dev/null -T 6 '$UNRELATED'; rc=\$?; printf 'rc=%s\\n' \"\$rc\"")
+RESTRICTED_OTHER=$(guest_exec "$(guest_fetch_cmd "$UNRELATED" 6)")
 if printf '%s' "$RESTRICTED_OTHER" | jq -er '.result.stdout // ""' 2>/dev/null | grep -q 'rc=0'; then
   no "restricted mode allowed an unrelated destination"
 else
@@ -275,7 +339,7 @@ if jq -e \
 else
   no "detached sandbox did not return to plain open egress"
 fi
-DETACHED_OTHER=$(guest_exec "wget -q -O /dev/null -T 12 '$UNRELATED'; rc=\$?; printf 'rc=%s\\n' \"\$rc\"")
+DETACHED_OTHER=$(guest_exec "$(guest_fetch_cmd "$UNRELATED" 12)")
 if printf '%s' "$DETACHED_OTHER" | jq -er '.result.stdout // ""' 2>/dev/null | grep -q 'rc=0'; then
   ok "ordinary internet remains reachable after detach"
 else

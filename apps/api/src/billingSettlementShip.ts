@@ -32,7 +32,7 @@
 // local transactions instead of one; the behaviour is identical.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { dbGlobal } from './db/global';
+import { dbGlobal, onGlobalDbRecovered } from './db/global';
 import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
@@ -208,15 +208,24 @@ export async function shipPendingWithPrefix(prefix: string): Promise<{ debitedMi
 }
 
 /** Ship every unshipped row old enough for its attempt count. */
-export async function shipPendingSettlements(limit = 200): Promise<{ shipped: number; failed: number }> {
+export async function shipPendingSettlements(
+  limit = 200, opts: { ignoreBackoff?: boolean } = {},
+): Promise<{ shipped: number; failed: number }> {
   // Backoff by attempts: 0 → now, 1 → 5 s, 2 → 30 s, 3+ → 5 min. Oldest first.
+  //
+  // ignoreBackoff is for the one moment the backoff is provably wrong: the link
+  // to the home region has just come back. Every delay in this table was
+  // computed FROM the outage, so honouring it makes money sit idle while the
+  // database is healthy — measured on us-east, five settlements waiting out
+  // five minutes after a link that had already recovered.
   const rows = await db.execute(sql`
     SELECT key FROM billing_settlement_outbox
      WHERE shipped_at IS NULL
-       AND created_at < now() - (CASE WHEN attempts = 0 THEN interval '0'
-                                      WHEN attempts = 1 THEN interval '5 seconds'
-                                      WHEN attempts = 2 THEN interval '30 seconds'
-                                      ELSE interval '5 minutes' END)
+       AND (${opts.ignoreBackoff ?? false}
+            OR created_at < now() - (CASE WHEN attempts = 0 THEN interval '0'
+                                          WHEN attempts = 1 THEN interval '5 seconds'
+                                          WHEN attempts = 2 THEN interval '30 seconds'
+                                          ELSE interval '5 minutes' END))
      ORDER BY created_at ASC
      LIMIT ${limit}`) as unknown as Array<{ key: string }>;
   let shipped = 0, failed = 0;
@@ -245,6 +254,14 @@ async function pass(): Promise<void> {
 
 /** Region-leader loop: moves the rows the writers could not ship themselves. */
 export function startSettlementShipper(): void {
+  // The home region coming back is the signal to stop waiting.
+  onGlobalDbRecovered(() => {
+    console.log('[billing] global database recovered — retrying held settlements now');
+    void shipPendingSettlements(500, { ignoreBackoff: true })
+      .then((r) => { if (r.shipped) console.log(`[billing] ${r.shipped} held settlement(s) shipped after recovery`); })
+      .catch((e: any) => console.warn(`[billing] recovery pass failed: ${e?.message ?? e}`));
+  });
+
   if (timer) return;
   timer = setInterval(() => { void pass(); }, TICK_MS);
   timer.unref?.();

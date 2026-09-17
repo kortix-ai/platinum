@@ -57,7 +57,7 @@ class Breaker {
   trialInFlight = false;
   lastError: string | null = null;
   shortCircuited = 0;
-  constructor(private label: string) {}
+  constructor(private label: string, private onRecover?: () => void) {}
 
   /** null = go ahead; an Error = refuse now. */
   gate(): Error | null {
@@ -84,8 +84,15 @@ class Breaker {
 
   onSuccess() {
     this.trialInFlight = false;
-    if (this.openUntil !== 0) {
+    const wasOpen = this.openUntil !== 0;
+    if (wasOpen) {
       console.log(`[db] ${this.label} reachable again — circuit closed`);
+      // Tell whoever is holding work for this link that it can go now. Without
+      // it, everything queued during the outage waits out a backoff that was
+      // computed FROM the outage: measured on us-east, settlement rows that had
+      // failed three times sat for five more minutes after the link came back,
+      // while the link was healthy the whole time.
+      try { this.onRecover?.(); } catch { /* a recovery hook must never re-break the recovery */ }
     }
     this.failures = 0;
     this.openUntil = 0;
@@ -129,8 +136,10 @@ class Breaker {
  * tagged-template calls, `unsafe()` (drizzle's path) and `begin()/savepoint()`
  * all route through the same gate.
  */
-export function withCircuitBreaker<T extends object>(client: T, label: string): { client: T; state: () => BreakerState } {
-  const b = new Breaker(label);
+export function withCircuitBreaker<T extends object>(
+  client: T, label: string, onRecover?: () => void,
+): { client: T; state: () => BreakerState } {
+  const b = new Breaker(label, onRecover);
 
   const observe = (q: any): any => {
     if (!q || typeof q.then !== 'function') return q;
