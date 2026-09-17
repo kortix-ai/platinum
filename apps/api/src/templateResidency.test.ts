@@ -149,11 +149,11 @@ describe('with buckets declared', () => {
 });
 
 describe('chunk keys', () => {
-  test('sit under the same global prefix as the manifest, like the host derives them', () => {
-    expect(chunkKeysFor('prod/templates/tpl_1/manifest.json', ['aa', 'bb'])).toEqual(['prod/chunks/aa', 'prod/chunks/bb']);
-    expect(chunkKeysFor('templates/tpl_1/manifest.json', ['aa'])).toEqual(['chunks/aa']);
-    expect(chunkKeysFor('/prod/templates/tpl_1/manifest.json', ['aa'])).toEqual(['prod/chunks/aa']);
-    expect(chunkKeysFor('prod/vms/sbx_1/gen/3/manifest.json', ['aa'])).toEqual(['prod/chunks/aa']);
+  test('sit under the same global prefix as the manifest, fanned out by the first two hex chars, like the host writes them', () => {
+    expect(chunkKeysFor('prod/templates/tpl_1/manifest.json', ['aa11', 'bb22'])).toEqual(['prod/chunks/aa/aa11', 'prod/chunks/bb/bb22']);
+    expect(chunkKeysFor('templates/tpl_1/manifest.json', ['aa11'])).toEqual(['chunks/aa/aa11']);
+    expect(chunkKeysFor('/prod/templates/tpl_1/manifest.json', ['aa11'])).toEqual(['prod/chunks/aa/aa11']);
+    expect(chunkKeysFor('prod/vms/sbx_1/gen/3/manifest.json', ['aa11'])).toEqual(['prod/chunks/aa/aa11']);
     expect(templateDirOf('prod/templates/tpl_1/manifest.json')).toBe('prod/templates/tpl_1/');
   });
 });
@@ -163,20 +163,20 @@ describe('the copy', () => {
   const sourceObjects = {
     'prod/templates/tpl_1/manifest.json': manifest,
     'prod/templates/tpl_1/meta.json': '{"cpu":2}',
-    'prod/chunks/c1': 'AAAA', 'prod/chunks/c2': 'BBBB', 'prod/chunks/c3': 'CCCC',
-    'prod/chunks/unrelated': 'ZZZZ',
+    'prod/chunks/c1/c1': 'AAAA', 'prod/chunks/c2/c2': 'BBBB', 'prod/chunks/c3/c3': 'CCCC',
+    'prod/chunks/un/unrelated': 'ZZZZ',
   };
 
   test('copies chunks, then the directory, then the manifest LAST; skips chunks the target already holds', async () => {
     const source = memStore(sourceObjects);
-    const target = memStore({ 'prod/chunks/c2': 'BBBB' });          // shared with another template
+    const target = memStore({ 'prod/chunks/c2/c2': 'BBBB' });          // shared with another template
     const r = await replicateTemplate(TPL, 'us-east', { source, target });
     expect(r.chunksTotal).toBe(3); expect(r.chunksCopied).toBe(2); expect(r.chunksSkipped).toBe(1);
     expect(r.objectsCopied).toBe(2);                                  // meta.json + manifest
     expect(r.bytesCopied).toBe(8 + '{"cpu":2}'.length + manifest.length);
     expect(target.writes.at(-1)).toBe('prod/templates/tpl_1/manifest.json');
-    expect(target.writes.indexOf('prod/templates/tpl_1/manifest.json')).toBeGreaterThan(target.writes.indexOf('prod/chunks/c3'));
-    expect(target.objects.has('prod/chunks/unrelated')).toBe(false);  // only what the manifest references
+    expect(target.writes.indexOf('prod/templates/tpl_1/manifest.json')).toBeGreaterThan(target.writes.indexOf('prod/chunks/c3/c3'));
+    expect(target.objects.has('prod/chunks/un/unrelated')).toBe(false);  // only what the manifest references
     expect(table.get('tpl_1:us-east')!.state).toBe('ready');
     expect(await residencyFor(TPL, 'us-east')).toEqual({ resident: true, bucket: 'platinum-prod-us' });
   });
@@ -184,11 +184,11 @@ describe('the copy', () => {
   test('a failure is recorded with its reason, the manifest is NOT written, and a re-run resumes', async () => {
     const source = memStore(sourceObjects);
     const target = memStore();
-    target.failNextWriteOf('prod/chunks/c3');
+    target.failNextWriteOf('prod/chunks/c3/c3');
     await expect(replicateTemplate(TPL, 'us-east', { source, target })).rejects.toThrow('injected write failure');
     const row = table.get('tpl_1:us-east')!;
     expect(row.state).toBe('failed');
-    expect(String(row.error)).toContain('prod/chunks/c3');
+    expect(String(row.error)).toContain('prod/chunks/c3/c3');
     expect(target.objects.has('prod/templates/tpl_1/manifest.json')).toBe(false);
     expect((await residencyFor(TPL, 'us-east')).resident).toBe(false);
 
