@@ -445,6 +445,50 @@ export async function readManifestText(client: any, key: string): Promise<string
   return out + dec.decode();
 }
 
+export const MANIFEST_READ_ATTEMPTS = 4;
+
+/**
+ * readManifestText, with the persistence a multi-hour job owes each request.
+ *
+ * PROD 2026-09-17 04:13Z: sweep number 31,7xx of the night's manifests, one
+ * GET answered 500 "an unexpected error has occurred", and the sweep aborted
+ * fail-closed with nothing deleted — correct for a manifest we truly cannot
+ * read, and the wrong answer for an object store that hiccupped once in 30k
+ * requests. Yesterday's run had already stood down on memory; the fleet had
+ * gone two nights without reclaiming a chunk, and the same odds apply to
+ * every night after. Fail-closed is the contract; it is not a reason to give
+ * up on the first try.
+ *
+ * Retries ONLY what transientS3Err() and the connection layer classify as
+ * transient (5xx, throttling, timeouts, resets). NoSuchKey and AccessDenied
+ * still throw on the first answer: a manifest that is gone or forbidden does
+ * not come back with patience, and the sweep must not spend 7 s learning that
+ * for each of them.
+ */
+export async function readManifestTextWithRetry(
+  client: any, key: string,
+  opts: { attempts?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<unknown>; onRetry?: (attempt: number, msg: string) => void } = {},
+): Promise<string> {
+  const attempts = Math.max(1, opts.attempts ?? MANIFEST_READ_ATTEMPTS);
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readManifestText(client, key); // prod's reader streams; no per-request timeout to pass
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      // Prod's reader is Bun's S3 client, whose S3Error carries the status in
+      // `code`, not in the message: Scaleway's 500 arrives as code "UnknownError"
+      // with the bare body "an unexpected error has occurred" (measured against
+      // a loopback server, 2026-09-17). NoSuchKey and AccessDenied keep their
+      // own codes and are not in this list.
+      const code = String(e?.code ?? '');
+      if (attempt >= attempts || !(transientS3Err(msg) || transientConnErr(msg) || transientS3Code(code))) throw e;
+      opts.onRetry?.(attempt, msg);
+      await sleep(1000 * 2 ** (attempt - 1)); // 1 s, 2 s, 4 s: 7 s worst case per manifest
+    }
+  }
+}
+
 // THE live-manifest set, shared by both sweeps. This used to exist twice —
 // here and inline in the /internal/gc/chunk-manifests route — under a comment
 // asserting the two predicates were identical. They now differ on purpose, so
@@ -636,6 +680,12 @@ export function isNewReference(
 
 const transientS3Err = (msg: string) =>
   /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
+// The connection failing under the request rather than S3 answering: same
+// remedy, a short wait and another try.
+const transientS3Code = (code: string) =>
+  /^(UnknownError|InternalError|ServiceUnavailable|SlowDown|RequestTimeout|Throttling|ThrottlingException|InternalServerError)$/.test(code);
+const transientConnErr = (msg: string) =>
+  /ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|socket hang up|timed out|502|504/i.test(msg);
 
 /**
  * May this sweep move chunks into the quarantine namespace yet?
@@ -741,6 +791,12 @@ export class ShaPrefixSet {
   private sealedAt = -1;
   /** Non-hex or wrong-length SHAs — expected empty; keeps exact Set parity. */
   private readonly odd = new Set<string>();
+
+  /** Bytes this structure holds for its entries — the number the sweep's memory
+   *  budget actually pays. Deterministic (the backing array's length), unlike an
+   *  RSS delta, which is whatever the allocator and the collector were doing at
+   *  the moment of measurement. */
+  get byteLength(): number { return this.buf.byteLength; }
 
   private static prefix(sha: string): bigint | null {
     if (sha.length !== 64) return null;
@@ -1348,7 +1404,9 @@ async function runCasChunkGcInner(
     if (m.bucket && m.bucket !== cfg.bucket) { otherBuckets.add(m.bucket); continue; }
     let text: string;
     try {
-      text = await readManifestText(clientFor(m.bucket), m.key);
+      text = await readManifestTextWithRetry(clientFor(m.bucket), m.key, {
+        onRetry: (attempt, msg) => console.warn(`[cas-gc-s3] manifest ${m.key} attempt ${attempt} of ${MANIFEST_READ_ATTEMPTS}: ${msg} — retrying`),
+      });
     } catch (e: any) {
       // A manifest in OUR OWN bucket that we cannot read still aborts: the live
       // set would be incomplete and we would delete chunks that are in use.
