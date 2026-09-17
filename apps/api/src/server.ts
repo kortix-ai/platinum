@@ -89,6 +89,7 @@ import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
+import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startSettlementShipper } from './billingSettlementShip';
@@ -2292,6 +2293,7 @@ app.get('/metrics', async (c) => {
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
   // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
+  const regionLines = await regionHealthLines();
   const perHost = await db.execute(sqlExpr`
     SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb, metadata,
            COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
@@ -3003,6 +3005,7 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_peak_persist_failed 1 = the high-water mark cannot be written, so the next restart will lose it.`,
     `# TYPE platinum_cp_memory_peak_persist_failed gauge`,
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
+    ...regionLines,
     ...hostLines,
     ...memLines,
     ...allocLines,

@@ -45,6 +45,24 @@ PlanetScale Postgres documents publications and replication slots (outbound). It
 - **Regional database unreachable:** that region is down, others are unaffected.
 - **A CP crashes:** nothing lives in process; the two databases hold every committed fact.
 
+## Watching it
+
+Two things can fall behind without any request failing: the subscription (stale keys, tiers, templates) and the settlement shipper (unbilled usage). Both are on the admin-only `/metrics` of every control plane (`regionHealth.ts`):
+
+| gauge | meaning | alert on |
+|---|---|---|
+| `platinum_region_info{region,home_region,home,global_db}` | which region this CP serves; `home=1` owns the global database; `global_db=separate` settles through the outbox | — |
+| `platinum_global_replication_lag_bytes` | WAL bytes the replicated global copy trails the publisher (`pg_wal_lsn_diff`, head read from the global side, applied position from `pg_stat_subscription`); `-1` = no subscription visible | growing for minutes |
+| `platinum_global_replication_heard_age_s` | seconds since the subscriber last heard from the publisher (keepalives included) | > 60 |
+| `platinum_global_replication_worker_up` | 1 = the apply worker is running; 0 = subscription missing or stalled | 0 |
+| `platinum_settlement_outbox_pending` | settlement rows written here and not yet applied globally | steady growth |
+| `platinum_settlement_outbox_oldest_pending_age_s` | age of the oldest unshipped row | > 600 |
+| `platinum_settlement_outbox_failing` | unshipped rows that have failed at least once; the shipper stops at the first failure, so one blocks everything behind it | > 0 for more than a few minutes |
+
+The replication gauges appear only where `PT_DATABASE_URL_GLOBAL` names a different database; the outbox gauges appear everywhere (at home they read the local table, which stays empty because home writes settle directly).
+
+The catalogue is global, so anything that walks it and hands hosts work must apply the residency rule the create path applies (`templateResidency.residencySql`): the prewarm pass and the on-demand materializer did not, and the US host was ordered to materialize Frankfurt-only templates every ~11 s (322 failures in the 30 min before the fix, 0 after). The seed baker checks `residencyFor` before baking.
+
 ## Scale
 
 - Regions add a database and a subscription each; the home database publishes once, N subscribers. Watch `pg_replication_slots` retention on the publisher: a region that falls behind holds WAL.
