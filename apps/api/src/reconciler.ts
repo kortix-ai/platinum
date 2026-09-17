@@ -31,6 +31,7 @@
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
 import { dbGlobal } from './db/global';
+import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { dispatchDeletedSandboxJuicefsDetaches, JuicefsOperationRecoveryError, resumeJuicefsHostJoin } from './juicefsOperationRecovery';
@@ -5577,7 +5578,8 @@ async function cycle(): Promise<void> {
     // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
     // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
     // the 30s statement_timeout. Rides audit_org_time_idx.
-    try {
+    // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
+    if (isHomeRegion()) try {
       const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
       const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
       const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
@@ -5730,7 +5732,7 @@ async function cycle(): Promise<void> {
     // rootfs.ext4 files stay until an operator runs the cleanup script;
     // we don't auto-rm them from a reconciler because the wrong delete is
     // unrecoverable.
-    const reapedTpls = await db.execute(sql`
+    const reapedTpls = await dbGlobal.execute(sql`
       DELETE FROM templates t
        WHERE t.state = 'deprecated'
          AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = t.id)

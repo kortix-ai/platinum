@@ -28,10 +28,13 @@
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { sql } from 'drizzle-orm';
-import { bucketForRegion } from './regions';
+import { bucketForRegion, publicRegionForDatacenter } from './regions';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
 
-export type TemplateLike = { id: string; manifestS3Key: string | null; manifestS3Bucket: string | null };
+export type TemplateLike = { id: string; manifestS3Key: string | null; manifestS3Bucket: string | null
+  /** The datacenter/region that built it; resolves the home bucket for rows that predate manifestS3Bucket. */
+  region?: string | null;
+};
 
 export type Residency =
   | { resident: true; bucket: string | null }
@@ -43,7 +46,10 @@ export type Residency =
  * placing at home, the regional copy's bucket otherwise.
  */
 export async function residencyFor(tpl: TemplateLike, region: string | null | undefined): Promise<Residency> {
-  const home = tpl.manifestS3Bucket ?? s3Cfg()?.bucket ?? null;
+  // A template row that predates manifest_s3_bucket lives in the bucket of the
+  // region that built it — resolve that before assuming our own bucket, or a
+  // regional control plane concludes every home template "already lives here".
+  const home = tpl.manifestS3Bucket ?? bucketForRegion(publicRegionForDatacenter(tpl.region)) ?? s3Cfg()?.bucket ?? null;
   if (!region) return { resident: true, bucket: home };
   const regional = bucketForRegion(region);
   if (!regional) return { resident: true, bucket: home };          // single-bucket world: nothing to check
@@ -147,7 +153,10 @@ export async function replicateTemplate(
   if (!tpl.manifestS3Key) throw new Error(`template ${tpl.id} has no manifest (legacy host-pinned template) — chunkify it first`);
   const targetBucket = bucketForRegion(region);
   if (!targetBucket) throw new Error(`region '${region}' has no bucket configured (RegionDef.bucket in placement.regions)`);
-  const home = tpl.manifestS3Bucket ?? s3Cfg()?.bucket ?? null;
+  // A template row that predates manifest_s3_bucket lives in the bucket of the
+  // region that built it — resolve that before assuming our own bucket, or a
+  // regional control plane concludes every home template "already lives here".
+  const home = tpl.manifestS3Bucket ?? bucketForRegion(publicRegionForDatacenter(tpl.region)) ?? s3Cfg()?.bucket ?? null;
   if (!home) throw new Error(`template ${tpl.id} has no home bucket and PT_S3_BUCKET is unset`);
   if (home === targetBucket) throw new Error(`template ${tpl.id} already lives in ${targetBucket}; nothing to copy`);
   const manifestKey = tpl.manifestS3Key;

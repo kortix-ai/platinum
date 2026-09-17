@@ -15,7 +15,7 @@
 // and stays SYNCHRONOUS — the scheduler hot path is unchanged.
 import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
 import { cfgJson, K } from './config';
-import { PT_REGION } from './cpRegion';
+import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 
 export type { RegionDef };
 
@@ -99,6 +99,9 @@ export function bucketForRegion(publicRegion: string | null | undefined): string
   // the bucket it writes to (PT_S3_BUCKET). The map only has to name buckets
   // for the OTHER regions, and a single-region deployment names none.
   if (publicRegion === publicRegionForDatacenter(PT_REGION)) return (process.env.PT_S3_BUCKET ?? '').trim() || null;
+  // Likewise the HOME region's bucket, on a control plane outside it: that is
+  // the peer store it replicates templates FROM (PT_S3_PEER_BUCKET).
+  if (!isHomeRegion() && publicRegion === PT_HOME_REGION) return (process.env.PT_S3_PEER_BUCKET ?? '').trim() || null;
   return null;
 }
 
