@@ -902,7 +902,12 @@ func main() {
 				// is disk-metadata-heavy; letting it run while a guest boots
 				// stretches the guest's virtio-blk reads past the ready deadline
 				// (root cause of the 2026-07-08 new-project first-boot failures).
-				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit
+				//
+				// AND on the data-disk headroom floor. Prefetch is optional bytes;
+				// node-6 2026-09-16 pulled ~215 GB of snap:memory chunks while the
+				// disk sat at 92-99% used, over half of the climb to 100% that
+				// failed its guests' writes. Checked per chunk; one statfs each.
+				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit || dataDiskBelowHeadroom()
 			}, casMat)
 			// Prove the credentials before claiming the capability. s3.New()
 			// makes no network call, so this line used to assert "ready" on the
@@ -3347,6 +3352,20 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("backup staging dir %s: %v", bkDir, mkErr)
 			break
 		}
+		// HEADROOM FLOOR, before the reflink clone and before an archive slot is
+		// taken. The clone shares blocks only until the guest overwrites them, and
+		// the tar.zst is new bytes outright, so staging a backup on a disk at the
+		// floor spends the room running guests need for their own writes (node-6
+		// 2026-09-16: a guest whose writes hit StorageFull at 100% came back with
+		// ext4 damage no later backup could get past). Deferred, not failed hard:
+		// the next due cycle retries once the disk has room.
+		if herr := dataDiskHeadroomErr(allocatedBytes(filepath.Join(v.jailDir, "rootfs.ext4")), "backup "+p.SandboxID); herr != nil {
+			// Logged here because the page gate below keeps it out of captureErr,
+			// which is otherwise the only journal line a failed command gets.
+			log.Printf("[backup] %s", herr)
+			errMsg = herr.Error()
+			break
+		}
 		stagingRootfs := filepath.Join(bkDir, p.SandboxID+".rootfs.ext4")
 		liveRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
 		metaPath := filepath.Join(bkDir, p.SandboxID+".meta.json")
@@ -5655,12 +5674,16 @@ commandCompletion:
 		// only for a refusal that would genuinely have paged: recording a page that
 		// another predicate then silenced would start a 6h silence nobody was told
 		// about.
+		// AND a backup deferred at the data-disk headroom floor: the host is at
+		// the floor, which the CP's cordon and disk alerts already report, and
+		// every due sandbox would otherwise page once per attempt. The CP files
+		// it warn. See isDataDiskHeadroomDeferral.
 		// AND the transient JuiceFS precondition refusal, on the same argument
 		// as the two above: the control plane replays it within seconds, so a
 		// page can only tell on-call about work the retry already does.
 		if !juicefsReceiptUncertain && !juicefsTransientRefusal && !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
-			!isGuestIPConflictRefusal(errMsg) {
+			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {

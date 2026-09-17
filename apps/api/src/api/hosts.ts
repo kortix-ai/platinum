@@ -12,7 +12,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -4385,10 +4385,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const buildLogs = (body.result as any)?.buildLogs as string | undefined;
       // isSelfHealingCaptureRefusal is severity-only ON PURPOSE — it must not
       // join the willRetry benignFailure above, because for a torn unfrozen
-      // capture the retry IS the heal.
+      // capture the retry IS the heal. isDataDiskHeadroomDeferral likewise:
+      // its retry budget is what engages the claimDueBackups backoff.
       const benign = isBenignCommandFailure(origCmd.op, body.errorMessage)
         || isGuestIpConflict(body.errorMessage)
         || isSelfHealingCaptureRefusal(origCmd.op, body.errorMessage)
+        || isDataDiskHeadroomDeferral(origCmd.op, body.errorMessage)
         || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs));
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
