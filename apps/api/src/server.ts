@@ -3310,15 +3310,9 @@ if (import.meta.main) { guardBillingEnforcement(); void assertLedgerDedupIndex()
 // In a single-region deploy regionLeader === globalLeader, so all seven run on the
 // one elected CP exactly as before.
 globalLeader.runAsLeader(() => {
-  startBillingSampler();
-  startStatusSampler();
+  // Global tables only (db/ownership.ts): webhook deliveries live in the home
+  // database, so their retry loop runs where they are writable.
   startWebhookRetryLoop();
-  startCasChunkGc();
-  // Shadow usage delivery. Leader-gated because two exporters delivering the
-  // same rows is wasted work, not because correctness depends on it: claims
-  // are lease-based and acknowledgements are conditional, so the brief overlap
-  // a blue-green swap creates is already safe.
-  startUsageExport(db, `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`);
 });
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
@@ -3341,8 +3335,19 @@ regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
   startHostReachabilityProbe();
-  // The regional half of a flush hands the global half (period accrual, the
-  // debit) to this loop when it cannot ship it itself — billingSettlementShip.
+  // Metering is regional: the sampler reads this region's sandboxes and
+  // hosts, the status sampler this region's components, CAS GC this region's
+  // bucket, the usage exporter this region's outbox. Each region runs its own;
+  // the money side they produce reaches the global database through the
+  // settlement outbox (billingSettlementShip), whose shipper runs here too.
+  startBillingSampler();
+  startStatusSampler();
+  startCasChunkGc();
+  // Shadow usage delivery. Leader-gated because two exporters delivering the
+  // same rows is wasted work, not because correctness depends on it: claims
+  // are lease-based and acknowledgements are conditional, so the brief overlap
+  // a blue-green swap creates is already safe.
+  startUsageExport(db, `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`);
   startSettlementShipper();
 });
 // Memory self-watch. Deliberately NOT a leader singleton: every colour has its

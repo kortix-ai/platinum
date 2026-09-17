@@ -1,26 +1,76 @@
-// SHIP A SETTLEMENT: the regional outbox row becomes period accrual and a
-// credit debit in the GLOBAL database, exactly once.
+// THE SETTLEMENT OUTBOX: regional metering hands its money side to the
+// global database, exactly once.
 //
-// Why this exists: a flush (billingFinalize) runs in the region's database —
-// watermark, usage rows, segments — and the money side of the same interval
-// lives in the home region's database (db/ownership.ts). One transaction
-// cannot span the two. The flush commits an outbox row keyed by the usage
-// idempotency key; this module moves it.
+// Three writers meter usage in a REGION's database — the flush
+// (billingFinalize), the uptime sampler (billing.ts) and the request meter
+// (requestMeter.ts) — and all three used to write the money side of the same
+// interval in the same transaction: the period accumulators
+// (billing_usage_period_org/user) and the credit debit (credit_ledger). Those
+// are GLOBAL tables (db/ownership.ts). One transaction cannot span the two
+// databases, so each writer now records what it owes as rows here, in its own
+// regional transaction, and this module ships them.
 //
-// Exactly once, from at-least-once: the global transaction first INSERTs the
-// key into billing_settlement_claims ON CONFLICT DO NOTHING RETURNING. Only a
-// returned row proceeds to the period upserts (which are additive and would
-// double-count on a blind retry) and to the debit (which dedups on the same
-// key in credit_ledger anyway). A shipment that applied but lost its
-// acknowledgement — crash between the global commit and the outbox stamp — is
-// retried, finds no returned row, and just stamps the outbox.
+// A row has one TARGET: 'org' adds micros/settles to billing_usage_period_org,
+// 'user' to billing_usage_period_user, 'debit' takes micros out of the org's
+// credits under the row's key — which for a debit row IS the ledger
+// idempotency key the pre-outbox code used, byte for byte, so an interval in
+// flight at deploy still dedups against a ledger row the old code wrote.
+//
+// Exactly once from at-least-once: the global transaction first INSERTs the
+// row's key into billing_settlement_claims ON CONFLICT DO NOTHING RETURNING.
+// Only a returned row proceeds; the accruals are additive and would double on
+// a blind retry. A shipment that applied but lost its acknowledgement — a
+// crash between the global commit and the outbox stamp — is retried, finds no
+// returned row, and just stamps the outbox.
+//
+// Writers that own their transaction ship right after it commits (shipKeys),
+// so callers and tests read the settled state on return. A flush nested in a
+// caller's transaction, and any row a synchronous ship could not deliver, is
+// picked up by the region-leader loop within seconds and retried with backoff.
 //
 // In a single-database deployment dbGlobal === db and all of this is two short
-// local transactions instead of one. The behaviour is identical.
+// local transactions instead of one; the behaviour is identical.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { useCredits } from './credits';
+
+export type SettlementTarget = 'org' | 'user' | 'debit';
+export type SettlementKind = 'flush' | 'sampler' | 'requests';
+
+export type SettlementRow = {
+  key: string;
+  kind: SettlementKind;
+  target: SettlementTarget;
+  orgId: string;
+  userId?: string | null;
+  sandboxId?: string | null;
+  /** ISO timestamp of the UTC period start (billingAccumulator.periodStartMs). */
+  periodStart: string;
+  micros: number;
+  settles?: number;
+  /** debit rows: also advance period_org.debited_micros. */
+  bumpDebited?: boolean;
+  metadata?: Record<string, unknown> | null;
+};
+
+/** Insert the rows a writer owes, inside the writer's own regional transaction. Duplicate keys are ignored. */
+export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
+  const keys: string[] = [];
+  for (const r of rows) {
+    const micros = Math.round(r.micros);
+    if (!(micros > 0)) continue;
+    await tx.execute(sql`
+      INSERT INTO billing_settlement_outbox
+        (key, kind, target, org_id, user_id, sandbox_id, period_start, micros, settles, bump_debited, metadata)
+      VALUES (${r.key}, ${r.kind}, ${r.target}, ${r.orgId}, ${r.userId ?? null}, ${r.sandboxId ?? null},
+              ${r.periodStart}::timestamptz, ${micros}, ${r.settles ?? 1}, ${r.bumpDebited ?? false},
+              ${r.metadata ? JSON.stringify(r.metadata) : null}::jsonb)
+      ON CONFLICT (key) DO NOTHING`);
+    keys.push(r.key);
+  }
+  return keys;
+}
 
 export type ShipOutcome =
   | { status: 'shipped'; applied: boolean; debitedMicros: number }
@@ -29,16 +79,15 @@ export type ShipOutcome =
   | { status: 'failed'; error: string };
 
 type OutboxRow = {
-  key: string; sandbox_id: string; org_id: string; user_id: string | null;
-  period_start: string; micros: number | string; settles: number;
-  enforced: boolean; accrue: boolean; metadata: Record<string, unknown> | null;
-  shipped_at: string | null; attempts: number;
+  key: string; kind: string; target: SettlementTarget; org_id: string; user_id: string | null; sandbox_id: string | null;
+  period_start: string; micros: number | string; settles: number; bump_debited: boolean;
+  metadata: Record<string, unknown> | null; shipped_at: string | null; attempts: number;
 };
 
 export async function shipSettlement(key: string): Promise<ShipOutcome> {
   const rows = await db.execute(sql`
-    SELECT key, sandbox_id, org_id, user_id, period_start::text AS period_start, micros, settles,
-           enforced, accrue, metadata, shipped_at::text AS shipped_at, attempts
+    SELECT key, kind, target, org_id, user_id, sandbox_id, period_start::text AS period_start, micros, settles,
+           bump_debited, metadata, shipped_at::text AS shipped_at, attempts
       FROM billing_settlement_outbox WHERE key = ${key}`) as unknown as OutboxRow[];
   const row = rows[0];
   if (!row) return { status: 'missing' };
@@ -50,7 +99,7 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
         INSERT INTO billing_settlement_claims (key, org_id) VALUES (${row.key}, ${row.org_id})
         ON CONFLICT (key) DO NOTHING RETURNING key`) as unknown as Array<{ key: string }>;
       if (!claimed.length) return { applied: false, debitedMicros: 0 };
-      if (row.accrue && micros > 0) {
+      if (row.target === 'org') {
         await g.execute(sql`
           INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
           VALUES (${row.org_id}, ${row.period_start}::timestamptz, ${micros}, ${row.settles})
@@ -58,39 +107,39 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
             SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
                 settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
                 updated_at     = now()`);
-        if (row.user_id) {
-          await g.execute(sql`
-            INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
-            VALUES (${row.org_id}, ${row.user_id}, ${row.period_start}::timestamptz, ${micros}, ${row.settles})
-            ON CONFLICT (org_id, user_id, period_start) DO UPDATE
-              SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
-                  settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,
-                  updated_at     = now()`);
-        }
+        return { applied: true, debitedMicros: 0 };
       }
-      let debitedMicros = 0;
-      if (row.enforced && micros > 0) {
-        const res = await useCredits({
-          orgId: row.org_id,
-          amountMicros: micros,
-          idempotencyKey: row.key,
-          description: 'sandbox usage',
-          metadata: row.metadata ?? undefined,
-          tx: g,
-        });
-        if (!res.applied) {
-          console.warn(`[billing] debit already applied, not charging again sandbox=${row.sandbox_id} key=${row.key} micros=${micros}`);
-        } else {
-          debitedMicros = micros;
-          if (row.accrue) {
-            await g.execute(sql`
-              UPDATE billing_usage_period_org
-                 SET debited_micros = debited_micros + ${debitedMicros}, updated_at = now()
-               WHERE org_id = ${row.org_id} AND period_start = ${row.period_start}::timestamptz`);
-          }
-        }
+      if (row.target === 'user') {
+        if (!row.user_id) return { applied: true, debitedMicros: 0 };
+        await g.execute(sql`
+          INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
+          VALUES (${row.org_id}, ${row.user_id}, ${row.period_start}::timestamptz, ${micros}, ${row.settles})
+          ON CONFLICT (org_id, user_id, period_start) DO UPDATE
+            SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
+                settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,
+                updated_at     = now()`);
+        return { applied: true, debitedMicros: 0 };
       }
-      return { applied: true, debitedMicros };
+      // debit
+      const res = await useCredits({
+        orgId: row.org_id,
+        amountMicros: micros,
+        idempotencyKey: row.key,
+        description: row.kind === 'requests' ? 'sandbox requests' : 'sandbox usage',
+        metadata: row.metadata ?? undefined,
+        tx: g,
+      });
+      if (!res.applied) {
+        console.warn(`[billing] debit already applied, not charging again org=${row.org_id} key=${row.key} micros=${micros}`);
+        return { applied: true, debitedMicros: 0 };
+      }
+      if (row.bump_debited) {
+        await g.execute(sql`
+          UPDATE billing_usage_period_org
+             SET debited_micros = debited_micros + ${micros}, updated_at = now()
+           WHERE org_id = ${row.org_id} AND period_start = ${row.period_start}::timestamptz`);
+      }
+      return { applied: true, debitedMicros: micros };
     });
     await db.execute(sql`
       UPDATE billing_settlement_outbox SET shipped_at = now(), attempts = attempts + 1, last_error = NULL WHERE key = ${key}`);
@@ -103,9 +152,45 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
   }
 }
 
-/** Ship every unshipped row old enough for its attempt count. Returns how many shipped. */
-export async function shipPendingSettlements(limit = 100): Promise<{ shipped: number; failed: number }> {
-  // Backoff by attempts: 0 → now, 1 → 5 s, 2 → 30 s, 3+ → 5 min. Ordered oldest first.
+/**
+ * Ship the rows a writer just committed, IN ORDER, stopping at the first
+ * failure. A writer records its accruals before its debit; if the accrual
+ * cannot be applied (the org row is gone, the home database is down) the debit
+ * is not attempted either, so one settlement's rows land together or wait
+ * together — the closest the outbox comes to the old single transaction. The
+ * rows left behind carry no attempt and are retried by the shipper loop or by
+ * the writer's own replay. Never throws; returns the micros actually debited
+ * and whether every row shipped.
+ */
+export async function shipKeys(keys: string[]): Promise<{ debitedMicros: number; allShipped: boolean }> {
+  let debitedMicros = 0;
+  for (const key of keys) {
+    const out = await shipSettlement(key).catch((e: any) => ({ status: 'failed', error: String(e?.message ?? e) } as ShipOutcome));
+    if (out.status === 'shipped') { debitedMicros += out.debitedMicros; continue; }
+    if (out.status === 'failed') {
+      console.error(`[billing] settlement ship failed for ${key} (kept in the outbox, later rows of this settlement wait with it): ${out.error}`);
+      return { debitedMicros, allShipped: false };
+    }
+  }
+  return { debitedMicros, allShipped: true };
+}
+
+/**
+ * Ship every unshipped row whose key starts with `prefix` — a writer catching
+ * up on its OWN earlier rows (a receipt replayed after a lost acknowledgement
+ * ships what the interrupted attempt committed but never shipped).
+ */
+export async function shipPendingWithPrefix(prefix: string): Promise<{ debitedMicros: number; allShipped: boolean }> {
+  const rows = await db.execute(sql`
+    SELECT key FROM billing_settlement_outbox
+     WHERE shipped_at IS NULL AND key LIKE ${prefix.replace(/[%_\\]/g, (c) => '\\' + c) + '%'}
+     ORDER BY created_at ASC`) as unknown as Array<{ key: string }>;
+  return shipKeys(rows.map((r) => r.key));
+}
+
+/** Ship every unshipped row old enough for its attempt count. */
+export async function shipPendingSettlements(limit = 200): Promise<{ shipped: number; failed: number }> {
+  // Backoff by attempts: 0 → now, 1 → 5 s, 2 → 30 s, 3+ → 5 min. Oldest first.
   const rows = await db.execute(sql`
     SELECT key FROM billing_settlement_outbox
      WHERE shipped_at IS NULL
@@ -139,7 +224,7 @@ async function pass(): Promise<void> {
   } finally { passing = false; }
 }
 
-/** Region-leader loop: moves outbox rows the flushes could not ship themselves. */
+/** Region-leader loop: moves the rows the writers could not ship themselves. */
 export function startSettlementShipper(): void {
   if (timer) return;
   timer = setInterval(() => { void pass(); }, TICK_MS);
@@ -148,7 +233,7 @@ export function startSettlementShipper(): void {
   console.log(`[billing] settlement shipper started (every ${TICK_MS / 1000}s)`);
 }
 
-/** A flush inside a caller's transaction asks for a pass soon after that transaction can have committed. */
+/** A writer inside a caller's transaction asks for a pass soon after that transaction can have committed. */
 export function nudgeSettlementShipper(): void {
   if (!timer || nudged) return;
   nudged = setTimeout(() => { nudged = null; void pass(); }, 250);

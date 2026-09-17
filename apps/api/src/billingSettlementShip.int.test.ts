@@ -61,10 +61,13 @@ test.skipIf(!DB_READY)('own transaction: the flush commits an outbox row and shi
   expect(r.billed).toBe(true);
   expect(r.settlement).not.toBeNull();
   expect(r.settlement!.shipped).toBe(true);
-  const [ob] = await q`SELECT shipped_at, attempts FROM billing_settlement_outbox WHERE key = ${r.settlement!.key}`;
-  expect(ob.shipped_at).not.toBeNull();
-  const claims = await q`SELECT key FROM billing_settlement_claims WHERE key = ${r.settlement!.key}`;
-  expect(claims.length).toBe(1);
+  for (const key of r.settlement!.keys) {
+    const [ob] = await q`SELECT shipped_at, target FROM billing_settlement_outbox WHERE key = ${key}`;
+    expect(ob.shipped_at).not.toBeNull();
+    const claims = await q`SELECT key FROM billing_settlement_claims WHERE key = ${key}`;
+    expect(claims.length).toBe(1);
+  }
+  expect(r.settlement!.keys.some((k) => k.endsWith('#org'))).toBe(true);
 });
 
 test.skipIf(!DB_READY)('shipping the same key again applies nothing and keeps the outbox stamped', async () => {
@@ -73,7 +76,7 @@ test.skipIf(!DB_READY)('shipping the same key again applies nothing and keeps th
     spec: { sandboxId: id, orgId, userId: null, cpu: 1, ramMb: 512, diskGb: 2 } as any,
     endAt: new Date(), computeUntil: true, terminal: false,
   });
-  const key = r.settlement!.key;
+  const key = r.settlement!.keys.find((k) => k.endsWith('#org'))!;
   const [before] = await q`SELECT accrued_micros, settle_count FROM billing_usage_period_org WHERE org_id = ${orgId} ORDER BY period_start DESC LIMIT 1`;
   // Pretend the acknowledgement was lost: un-stamp the outbox and ship again.
   await q`UPDATE billing_settlement_outbox SET shipped_at = NULL WHERE key = ${key}`;
@@ -97,7 +100,7 @@ test.skipIf(!DB_READY)("inside a caller's transaction: the row waits for the shi
     expect(r.settlement).not.toBeNull();
     expect(r.settlement!.shipped).toBe(false);
     expect(r.debitedMicros).toBe(0);
-    key = r.settlement!.key;
+    key = r.settlement!.keys.find((k) => k.endsWith('#org'))!;
   });
   const [pending] = await q`SELECT shipped_at FROM billing_settlement_outbox WHERE key = ${key}`;
   expect(pending.shipped_at).toBeNull();
@@ -107,6 +110,8 @@ test.skipIf(!DB_READY)("inside a caller's transaction: the row waits for the shi
   expect(done.shipped_at).not.toBeNull();
   const claims = await q`SELECT count(*)::int AS n FROM billing_settlement_claims WHERE key = ${key}`;
   expect(claims[0].n).toBe(1);
-  const pass2 = await shipPendingSettlements();
-  expect(pass2.failed).toBe(0);
+  // A second pass has nothing left for this key (other suites' rows on the shared database are not this test's concern).
+  await shipPendingSettlements();
+  const claimsAgain = await q`SELECT count(*)::int AS n FROM billing_settlement_claims WHERE key = ${key}`;
+  expect(claimsAgain[0].n).toBe(1);
 });

@@ -52,7 +52,6 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
-  'billing_usage_export_rollup', 'billing_usage_export_gaps',
   // exactly-once gate for shipped settlements (billingSettlementShip.ts)
   'billing_settlement_claims',
 ]);
@@ -85,6 +84,10 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // hand-off queue and lives with its producer)
   'billing_events', 'sandbox_billing_watermark', 'billing_usage_segments', 'billing_usage_outbox',
   'billing_settlement_outbox',
+  // usage export (OpenMeter) runs per region: its outbox, gap and rollup accounting stay with it
+  'billing_usage_export_rollup', 'billing_usage_export_gaps',
+  // per-region scratch state (the sampler cursor)
+  'region_state',
   'billing_request_watermarks', 'billing_writer_fence_hits', 'status_samples',
   // coordination among this region's control planes
   'leader_lease',
