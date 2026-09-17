@@ -506,16 +506,19 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // from being silently omitted from a future chain update.
   //
   // It moved with the renumber from 0086-0097 to 0088-0099, again for 0100
-  // (the JuiceFS usage-batch capability column), and again for 0101
-  // (template_regions, the per-region template residency table). The value is
-  // what matters, not the number in it: it has to sit ABOVE the entries the
-  // other branch numbered from the same base, or drizzle skips this whole chain
-  // on any database that took that branch first. 1789647967003 (0104, the settlement outbox flags) > 1789646214788 > 1789550827228 > 1789467736487,
-  // so that holds.
+  // (the JuiceFS usage-batch capability column), again for 0101
+  // (template_regions, the per-region template residency table), and now for
+  // 0105 (audit_outbox, the regional audit hand-off). The value is what
+  // matters, not the number in it: it has to sit ABOVE the entries the other
+  // branch numbered from the same base, or drizzle skips this whole chain on
+  // any database that took that branch first. The settlement-outbox trio
+  // (0102-0104) was lifted to 1789648001000-1789648003000 for exactly that
+  // reason — they had been numbered below the 0101 re-stamp and were being
+  // skipped in silence — and 1789677643517 (0105) sits above all of them.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789648000000);
+  expect(finalMigration.folderMillis).toBe(1789677643517);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
