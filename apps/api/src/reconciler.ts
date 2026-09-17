@@ -8063,7 +8063,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         console.log(`[reconciler] resuming w/ failed restore cmd (${row.cmd_status}) → stopped (data intact, no delete): ${id}`);
         continue;
       }
-      await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+      await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
       await releaseAndMaybeReap('failed start cmd');
       console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
       continue;
@@ -8146,7 +8146,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // are on that host. So the mark frees the capacity and the delete is
         // proof-gated (releaseAndMaybeReap).
         const msg = `reconcile: stuck ${row.state}, guest dead`;
-        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
         await releaseAndMaybeReap('stuck start, guest dead');
         console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
