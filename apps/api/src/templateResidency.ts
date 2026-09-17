@@ -85,7 +85,11 @@ export function chunkKeysFor(manifestKey: string, chunks: string[]): string[] {
     if (i >= 0) { prefix = clean.slice(0, i); break; }
   }
   const base = prefix ? `${prefix}/chunks/` : 'chunks/';
-  return chunks.map((sha) => base + sha);
+  // Fanned out by the first two hex characters, as the host writes them
+  // (<prefix>/chunks/<sha[0:2]>/<sha>): a flat directory of a million objects
+  // is what the fan-out exists to avoid. Verified against the production
+  // bucket 2026-09-17 — the flat key 404s, the fanned key is the object.
+  return chunks.map((sha) => `${base}${sha.slice(0, 2)}/${sha}`);
 }
 
 /** The directory a template's objects live under (manifest, sidecars). */
