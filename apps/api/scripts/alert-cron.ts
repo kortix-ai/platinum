@@ -1241,12 +1241,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping')
+            -- Warm-pool VMs: the sampler's candidate query excludes them by this
+            -- exact predicate, so their watermark never moves and would page
+            -- with the pool VM's age on a fleet whose settlement is healthy.
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
         (SELECT EXTRACT(EPOCH FROM (now() - MIN(COALESCE(w.storage_billed_through, w.billed_through))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id, f
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping', 'stopped')
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND COALESCE(s.disk_gb, 0) > 0)
       ), 0)::int AS n`],
     // The evaluator's own heartbeat. 0 when the key has never been written —
