@@ -1,3 +1,4 @@
+import { dbPrepareFor } from './prepare';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
@@ -213,6 +214,8 @@ if (_limit) {
       `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
+const dbPrepare = dbPrepareFor(url);
+console.log(`[db] prepared statements ${dbPrepare ? 'ON' : 'OFF'} (${dbPrepare ? 'direct endpoint' : 'pooler port or PT_DB_PREPARE=0'})`);
 const baseOpts = {
   idle_timeout: 30,
   // 1800 (30 min) — RESTORED to its original plan-cache value on 2026-08-13.
@@ -235,10 +238,11 @@ const baseOpts = {
   // mitigation is correct for that world and only that world.
   max_lifetime: 1800,
   connect_timeout: 5,
-  // PlanetScale/PSBouncer (transaction pooler) can't reuse server-side prepared
-  // statements across pooled connections — disable them. Harmless on a direct
-  // connection (small per-query parse cost). Matches comp's pooler-safe client.
-  prepare: false,
+  // Server-side prepared statements: on for a direct endpoint, off behind
+  // PgBouncer, PT_DB_PREPARE overrides. `prepare: false` used to be
+  // unconditional and cost a Describe round trip on EVERY parameterized
+  // statement — see db/prepare.ts for the measurement.
+  prepare: dbPrepare,
 };
 
 // STARTUP PARAMETERS — only PgBouncer-tracked ones belong in the connection{}
