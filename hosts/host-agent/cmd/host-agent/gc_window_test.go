@@ -26,3 +26,14 @@ func TestCasGCSafetyWindowShrinksOnlyUnderDiskPressure(t *testing.T) {
 		t.Fatal("the pressured window must stay well above a push's 30-minute deadline")
 	}
 }
+
+// A manifest read that stalls must be retried quickly and often, never sat
+// out for a minute three times (gc.go).
+func TestCasGCManifestFetchRetriesAreShortAndMany(t *testing.T) {
+	if casGCManifestFetchTimeout > 20*time.Second {
+		t.Fatalf("one attempt must not sit out a stalled socket for long, got %s", casGCManifestFetchTimeout)
+	}
+	if casGCManifestFetchTries < 6 {
+		t.Fatalf("a stalled socket is a retry, not an abort: want ≥ 6 attempts, got %d", casGCManifestFetchTries)
+	}
+}
