@@ -84,6 +84,29 @@ describe('global database circuit breaker', () => {
     expect(calls.n).toBe(before);                        // refused, client untouched
   });
 
+  test('a call that never answers is bounded by the deadline and counts as a failure', async () => {
+    const prev = process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
+    process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = '1000';
+    // Re-import so the module picks up the shorter deadline.
+    const mod = await import(`./breaker?deadline=${Date.now()}`);
+    try {
+      const hang: any = (..._a: any[]) => ({ then: (_ok: any, _err: any) => new Promise(() => {}) });
+      hang.unsafe = hang;
+      const { client, state } = mod.withCircuitBreaker(hang, 'global database');
+      const t0 = performance.now();
+      const e = await (client as any).unsafe('select 1').catch((x: any) => x);
+      const took = performance.now() - t0;
+      expect(took).toBeGreaterThan(900);
+      expect(took).toBeLessThan(3000);
+      expect(e.code).toBe('CONNECT_TIMEOUT');
+      expect(e.ptCallTimeout).toBe(true);
+      expect(state().consecutiveFailures).toBe(1);
+    } finally {
+      if (prev === undefined) delete process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS;
+      else process.env.PT_GLOBAL_DB_CALL_TIMEOUT_MS = prev;
+    }
+  });
+
   test('classification', () => {
     expect(isConnectionError({ code: 'CONNECT_TIMEOUT' })).toBe(true);
     expect(isConnectionError({ code: '08006' })).toBe(true);

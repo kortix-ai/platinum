@@ -86,8 +86,22 @@ export async function regionHealth(): Promise<RegionHealth> {
      ORDER BY heard_age_s DESC
      LIMIT 1
   `) as Promise<Array<{ worker_up: boolean; applied_lsn: string | null; heard_age_s: number }>>;
-  const headQ = dbGlobal.execute(sql`SELECT pg_current_wal_lsn()::text AS head`) as Promise<Array<{ head: string }>>;
-  const [o, a, subs, heads] = await Promise.all([outboxQ, auditQ, subQ, headQ.catch(() => [] as Array<{ head: string }>)]);
+  // /metrics must answer even while the home region is unreachable — a scrape
+  // that hangs is how a monitoring system goes blind exactly when it matters.
+  // The breaker usually refuses this instantly; the cap covers the first call
+  // after a link dies, before it has tripped.
+  const withCap = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+    new Promise<T>((resolve) => {
+      const t = setTimeout(() => resolve(fallback), ms);
+      (t as any).unref?.();
+      p.then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve(fallback); });
+    });
+  const headQ = withCap(
+    dbGlobal.execute(sql`SELECT pg_current_wal_lsn()::text AS head`) as Promise<Array<{ head: string }>>,
+    2_000,
+    [] as Array<{ head: string }>,
+  );
+  const [o, a, subs, heads] = await Promise.all([outboxQ, auditQ, subQ, headQ]);
   const out = {
     ...base,
     outboxPending: o[0]?.pending ?? 0, outboxFailing: o[0]?.failing ?? 0, outboxOldestPendingAgeS: o[0]?.oldest_age_s ?? 0,
