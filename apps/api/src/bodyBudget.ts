@@ -113,11 +113,36 @@ function grant(bytes: number): BodyBudgetLease {
   return release;
 }
 
+// HEAD-OF-LINE. The queue was strict FIFO: a waiter that could not fit —
+// typically one whole-file GET streamed at its full size, up to the entire
+// budget — sat at the head while every smaller request behind it, which
+// would have fit beside the bytes in use, waited out its 15 s and answered
+// 503. 2026-09-17 01:00–01:30Z: 94 /files 503s in 45 min with the budget
+// reporting inUse≈0 GB and 70+ waiters. A waiter that does not fit now lets
+// the ones behind it through, until it has waited BODY_BUDGET_HEAD_PATIENCE_MS:
+// from then on it has earned the next free bytes and nobody passes it, so a
+// big read is delayed by small ones for a bounded time rather than starved.
+export const BODY_BUDGET_HEAD_PATIENCE_MS = 5_000;
+let headPatienceMs = BODY_BUDGET_HEAD_PATIENCE_MS;
+export function _setHeadPatienceForTests(ms: number): void { headPatienceMs = ms; }
+
+/** True when the oldest waiter has waited its patience out: newcomers queue behind it. */
+function headHasPriority(now = Date.now()): boolean {
+  return waiters.length > 0 && now - waiters[0].since >= headPatienceMs;
+}
+
 function drain() {
-  while (waiters.length && inUse + waiters[0].bytes <= BODY_BUDGET_BYTES) {
-    const w = waiters.shift()!;
-    clearTimeout(w.timer);
-    w.resolve(grant(w.bytes));
+  const now = Date.now();
+  for (let i = 0; i < waiters.length;) {
+    const w = waiters[i];
+    if (inUse + w.bytes <= BODY_BUDGET_BYTES) {
+      waiters.splice(i, 1);
+      clearTimeout(w.timer);
+      w.resolve(grant(w.bytes));
+      continue;
+    }
+    if (now - w.since >= headPatienceMs) return; // it has earned the next free bytes
+    i++;
   }
 }
 
@@ -146,7 +171,7 @@ export function budgetBytesFor(declared: number | null | undefined, fallback = M
 export function acquireBodyBudget(bytes: number, waitMs = BODY_BUDGET_WAIT_MS): Promise<BodyBudgetLease> {
   const want = Math.min(Math.max(0, Math.floor(bytes)), BODY_BUDGET_BYTES);
   drain();
-  if (!waiters.length && inUse + want <= BODY_BUDGET_BYTES) {
+  if (!headHasPriority() && inUse + want <= BODY_BUDGET_BYTES) {
     return Promise.resolve(grant(want));
   }
   stats.waited++;
@@ -177,5 +202,6 @@ export function bodyBudgetStats() {
 export function _resetBodyBudgetForTests() {
   for (const w of waiters.splice(0)) { clearTimeout(w.timer); w.reject(new BodyBudgetExhausted(w.bytes, 0)); }
   inUse = 0;
+  headPatienceMs = BODY_BUDGET_HEAD_PATIENCE_MS;
   stats.admitted = 0; stats.waited = 0; stats.refused = 0; stats.settled = 0; stats.peakInUse = 0; stats.peakWaiters = 0;
 }

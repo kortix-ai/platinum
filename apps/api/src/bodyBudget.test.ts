@@ -1,5 +1,5 @@
 import { test, expect, beforeEach } from 'bun:test';
-import { acquireBodyBudget, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, _resetBodyBudgetForTests } from './bodyBudget';
+import { acquireBodyBudget, bodyBudgetStats, budgetBytesFor, BodyBudgetExhausted, BODY_BUDGET_BYTES, BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, _resetBodyBudgetForTests, _setHeadPatienceForTests } from './bodyBudget';
 
 beforeEach(() => _resetBodyBudgetForTests());
 
@@ -115,7 +115,9 @@ test('a timed-out head of the line does not strand the waiters behind it — the
   const big = acquireBodyBudget(BODY_BUDGET_BYTES, 100);
   const behind = acquireBodyBudget(10, 5000);
   await Bun.sleep(20);
-  expect(bodyBudgetStats().waiters).toBe(2);
+  // Since the head-of-line change the small one is admitted past the giant at
+  // once; the giant still times out alone and must leave a clean queue.
+  expect(bodyBudgetStats().waiters).toBe(1);
   await expect(big).rejects.toBeInstanceOf(BodyBudgetExhausted);
   const t0 = Date.now();
   const rBehind = await behind;
@@ -126,5 +128,38 @@ test('a timed-out head of the line does not strand the waiters behind it — the
   expect(Date.now() - t1).toBeLessThan(50);
   expect(bodyBudgetStats().admitted).toBe(3);
   rBehind(); fresh(); small();
+  expect(bodyBudgetStats().inUseBytes).toBe(0);
+});
+
+test('a cap-sized waiter does not block the smaller requests behind or after it — the 2026-09-17 /files 503 burst', async () => {
+  const small = await acquireBodyBudget(10);                    // inUse > 0: the giant cannot fit
+  const giant = acquireBodyBudget(BODY_BUDGET_BYTES, 3000);
+  await Bun.sleep(10);
+  expect(bodyBudgetStats().waiters).toBe(1);
+  const t0 = Date.now();
+  const behind = await acquireBodyBudget(10, 5000);             // fits beside `small`: admitted at once, past the giant
+  expect(Date.now() - t0).toBeLessThan(50);
+  expect(bodyBudgetStats().waiters).toBe(1);
+  behind(); small();                                            // budget empty → the giant is admitted
+  const g = await giant;
+  expect(bodyBudgetStats().inUseBytes).toBe(BODY_BUDGET_BYTES);
+  expect(bodyBudgetStats().waiters).toBe(0);
+  g();
+});
+
+test('a waiter that has waited its patience out gets the next free bytes; newcomers queue behind it', async () => {
+  _setHeadPatienceForTests(30);
+  const small = await acquireBodyBudget(10);
+  const giant = acquireBodyBudget(BODY_BUDGET_BYTES, 5000);
+  await Bun.sleep(60);                                          // the giant has waited its patience out
+  const late = acquireBodyBudget(10, 5000);                     // must not pass it now
+  await Bun.sleep(10);
+  expect(bodyBudgetStats().waiters).toBe(2);
+  small();                                                      // frees everything: the giant goes first
+  const g = await giant;
+  expect(bodyBudgetStats().waiters).toBe(1);
+  g();
+  const l = await late;                                         // then the newcomer
+  l();
   expect(bodyBudgetStats().inUseBytes).toBe(0);
 });
