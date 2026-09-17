@@ -1752,7 +1752,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const token = `pt_live_${pub}_${sec}`;
       const prefix = `pt_live_${pub}`;
       const hash = await sha256Hex(token);
-      await db.insert(apiKeys).values({
+      await dbGlobal.insert(apiKeys).values({
         id: keyId,
         orgId: await getAdminOrgId(),
         userId: null,
