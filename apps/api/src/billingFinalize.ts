@@ -494,7 +494,27 @@ export async function finalizeInterval(args: {
     // transition takes its exclusive counterpart first, so an old generation
     // cannot claim after the transition commits and the two paths cannot invert
     // their lock order.
-    const generation = await lockBillingConfig(tx, 'try-shared');
+    // Three reads that used to be four sequential round trips: the advisory
+    // lock (inside lockBillingConfig, awaited first there), the watermark row
+    // under FOR UPDATE, and the liveness check. Started together they are
+    // pipelined on the transaction's connection in exactly this send order —
+    // lock first, then the two row reads, then lockBillingConfig's config
+    // reads once the lock resolves — so every read still executes after the
+    // lock is held. If the lock is not granted the two row reads were wasted
+    // and the transaction ends; nothing was written.
+    const [generation, wmRows, aliveRows] = await Promise.all([
+      lockBillingConfig(tx, 'try-shared'),
+      tx.execute(sql`
+        SELECT billed_through, storage_billed_through, finalized_at, open_ver,
+               billed_through::text         AS billed_txt,
+               storage_billed_through::text AS storage_txt
+          FROM sandbox_billing_watermark
+         WHERE sandbox_id = ${spec.sandboxId}
+         FOR UPDATE
+      `) as Promise<any[]>,
+      tx.execute(sql`
+        SELECT 1 AS ok FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
+    ]);
     if (!generation) return DEFERRED;
     // A lifecycle flush can replan from the authoritative mode because it has
     // not yet read an anchor. Do not discard a stop interval merely because a
@@ -529,14 +549,7 @@ export async function finalizeInterval(args: {
     // while a JS Date truncates to milliseconds, so comparing a round-tripped Date
     // back to the column silently never matches and every interval is dropped as a
     // lost race. Comparing the DB's own text to itself is exact by construction.
-    const [wm] = await tx.execute(sql`
-      SELECT billed_through, storage_billed_through, finalized_at, open_ver,
-             billed_through::text         AS billed_txt,
-             storage_billed_through::text AS storage_txt
-        FROM sandbox_billing_watermark
-       WHERE sandbox_id = ${spec.sandboxId}
-       FOR UPDATE
-    `) as any[];
+    const [wm] = wmRows;
 
     // The open segments, read AFTER the FOR UPDATE above and therefore behind the
     // same row lock. The sampler needs open_ver in its compare-and-swap to fence
@@ -581,8 +594,7 @@ export async function finalizeInterval(args: {
     // legitimately disappeared (a delete flush that throws wedges the delete).
     // Logged at error level because a ghost flush means something upstream is
     // still holding an id past its row, and that is worth finding.
-    const [alive] = await tx.execute(sql`
-      SELECT 1 AS ok FROM sandboxes WHERE id = ${spec.sandboxId}`) as any[];
+    const [alive] = aliveRows;
     if (!alive) {
       console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the sandboxes row is GONE `
         + '(hard-purged), so this flush would debit an org for a sandbox that no longer exists. Nothing is '
