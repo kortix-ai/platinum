@@ -1014,12 +1014,22 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Lock the secret so a concurrent DELETE cannot land between the
       // existence check and the binding insert — a binding to an erased secret
       // is a lease request the host can never satisfy.
-      const [sec] = await tx.select().from(orgSecrets)
+      //
+      // Two databases: org_secrets is GLOBAL and this transaction is REGIONAL
+      // (db/ownership.ts), so the row is read from the database that owns it
+      // and the lock is dropped rather than faked — it could not hold this
+      // transaction anyway, and FOR UPDATE on the regional replica is refused
+      // outright. The delete path covers the race by revoking bindings BEFORE
+      // erasing, so a bind that races a delete ends up revoked and the lease
+      // fails closed.
+      const secretsReader: any = GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx;
+      const secretQuery = secretsReader.select().from(orgSecrets)
         .where(and(
           isSecretId(secretRef) ? eq(orgSecrets.id, secretRef) : eq(orgSecrets.name, secretRef),
           eq(orgSecrets.orgId, auth.orgId),          // resolution is ALWAYS in-org
           isNull(orgSecrets.deletedAt),
-        )).limit(1).for('update');
+        )).limit(1);
+      const [sec] = await (GLOBAL_DB_IS_SEPARATE ? secretQuery : secretQuery.for('update'));
       if (!sec) return { kind: 'no_secret' as const };
 
       // Lock the sandbox row too: it serializes concurrent binds for the same
