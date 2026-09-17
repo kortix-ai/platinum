@@ -3757,12 +3757,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // rows. Preserve that global order here too: completion used to update
       // create-time Local attachments first and then the sandbox, which could
       // deadlock against restore/clone admission (sandbox -> attachments).
+      let lockedSandbox: typeof sandboxes.$inferSelect | undefined;
       if (body.sandboxStateUpdate?.sandboxId) {
-        const [lockedSandbox] = await tx.select({
-          hostId: sandboxes.hostId, state: sandboxes.state,
-          deletedAt: sandboxes.deletedAt,
-          snapCaptureToken: sandboxes.snapCaptureToken,
-        })
+        // The whole row, not two columns: the terminal-state branch below used
+        // to SELECT this same locked row again for capacity release and the
+        // billing spec — one round trip per stop/delete/failed completion for
+        // data the lock already fetched. Nothing in this transaction writes
+        // the sandboxes row between here and that use (the state UPDATE comes
+        // after it), so the locked row is exactly what a re-read would return.
+        [lockedSandbox] = await tx.select()
           .from(sandboxes)
           .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
           .limit(1)
@@ -4019,7 +4022,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           upd.stoppedAt = u.state === 'failed-start'
             ? sql`COALESCE(${sandboxes.stoppedAt}, NOW())`
             : stoppedAt;
-          const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+          const sbx = lockedSandbox && lockedSandbox.id === u.sandboxId ? lockedSandbox : undefined;
           // RESIDUAL FLUSH. This is the single place every stop funnels through
           // (user /stop, /pause, auto-stop, the negative-balance reaper, drain), so
           // the interval is closed out here rather than at six separate claim sites.
