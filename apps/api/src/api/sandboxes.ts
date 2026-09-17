@@ -7825,6 +7825,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
         computeUntil: isPoolVm ? false : wasCompute,
         terminal: true,
+        shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
       });
       // A deferral does not stamp finalized_at either, so the watermark is left
       // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
