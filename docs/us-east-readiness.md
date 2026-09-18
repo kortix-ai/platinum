@@ -37,9 +37,31 @@ Status on 2026-09-17, measured on the real boxes (CP VPS + node at Hivelocity OG
 Each line is a thing to do, not a thing to believe. The four suites in
 `tests/README.md` are how the first three are checked.
 
-1. **Merge the stack in order** — #1138, #1139, #1141, #1144 stand alone;
-   then #1029 → #1140; then #1142 → #1143. Out of order, a slice lands without
-   the migration or the guard that belongs to it.
+1. **Merge the queue in order.** It is 21 pull requests, not the seven this
+   line used to name — the region also needs the multi-region groundwork and
+   the round-trip work it was built on:
+
+   ```
+   1018 1019 1023 1026 1030 1031   independent
+   1029 → 1140                     residency, then prewarm
+   1040  1041                      in-process waits, installer lessons
+   1110 → 1111 → 1120 → 1112 → 1113   round trips, in this order
+   1138 1139 1141 1144             independent
+   1142 → 1143                     the two multi-region slices
+   ```
+
+   `multiregion/base`, which #1142 targets, is a staging branch with no pull
+   request of its own: merging #1142 into it lands nothing in main. Retarget
+   #1142 at main once its predecessors are in, or the two largest slices have
+   no path home.
+
+   A green "Mergeable" on a pull request means it merges into *its own base*,
+   not that it merges after its siblings. Seven of these conflict against the
+   queue ahead of them — `regionsDefault.ts` and `server.ts` (both additive,
+   keep both sides), `api/hosts.ts` and `api/sandboxes.ts` (sibling perf edits
+   to the same statement), and the migration chain. `us-east/integration` is
+   the already-resolved merge of all of them and is what the suites ran
+   against, so it is the reference for every one of those resolutions.
 2. **Roll EU and re-run the battery there.** Every multi-region path is
    conditional on a separate global database, so EU's behaviour should be
    byte-identical — and that is a claim to test, not to assert. The same
