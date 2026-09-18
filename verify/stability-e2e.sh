@@ -22,10 +22,30 @@ N=${N:-5}
 DURATION=${DURATION:-90}    # seconds of liveness probing
 PROBE_EVERY=${PROBE_EVERY:-30}
 API=${API:-http://127.0.0.1:3000}
+TPL=${PT_TEMPLATE:-pt-base}
+# A template can declare a minimum; the API refuses anything under it.
+RAM_MB=${PT_RAM_MB:-512}
+CPU=${PT_CPU:-1}
+DISK_GB=${PT_DISK_GB:-2}
+# WHERE THE SERVICES ACTUALLY LIVE. On a dev box the control plane and the host
+# agent share one machine and `sudo systemctl` is enough. In a real region they
+# are different machines, and a suite that restarts "the host agent" locally on
+# the control-plane box proves nothing about the host. Give it ssh targets and
+# it restarts each service where that service runs.
+CP_SSH=${PT_CP_SSH:-}
+HOST_SSH=${PT_HOST_SSH:-}
+cp_restart()   { if [ -n "$CP_SSH" ];   then ssh -o BatchMode=yes "$CP_SSH" 'sudo systemctl restart "platinum-control-plane@*" || sudo systemctl restart platinum-control-plane'; else sudo systemctl restart platinum-control-plane; fi; }
+host_restart() { if [ -n "$HOST_SSH" ]; then ssh -o BatchMode=yes "$HOST_SSH" 'sudo systemctl restart platinum-host-agent'; else sudo systemctl restart platinum-host-agent; fi; }
+ch_kill_one()  { if [ -n "$HOST_SSH" ]; then ssh -o BatchMode=yes "$HOST_SSH" "$1"; else bash -c "$1"; fi; }
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
 
-[ -r /proc/1/status ] || { echo "must run on the host"; exit 1; }
+# Run FROM the host when no ssh targets are given (the dev-box shape), or from
+# anywhere when they are: the restarts and the kill go over ssh then, and this
+# machine only needs to reach the API.
+if [ -z "$CP_SSH" ] && [ -z "$HOST_SSH" ]; then
+  [ -r /proc/1/status ] || { echo "must run on the host, or pass PT_CP_SSH and PT_HOST_SSH"; exit 1; }
+fi
 
 fail() { echo "FAIL: $*"; FAILED=1; }
 FAILED=0
@@ -39,7 +59,7 @@ echo "── 1. boot $N sandboxes ──"
 IDS=()
 for i in $(seq 1 $N); do
   ID=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-    -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' \
+    -d "{\"template\":\"$TPL\",\"ram_mb\":$RAM_MB,\"cpu\":$CPU,\"disk_gb\":$DISK_GB}" \
     | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || echo "")
   [ -n "$ID" ] && IDS+=("$ID")
 done
@@ -49,7 +69,7 @@ echo "booted ${#IDS[@]} / $N"
 # Verify each sandbox really is reachable before continuing. Without this check
 # the loop below silently times out and treats "never came up" as "reached running".
 not_ready=()
-for id in "${IDS[@]}"; do
+for id in "${IDS[@]:-}"; do
   ok=0
   for i in $(seq 1 60); do
     R=$(curl -fsS --max-time 3 -X POST "$API/v1/sandboxes/$id/exec" -H "$H" -H "$J" --data-binary '{"cmd":["true"]}' 2>/dev/null || echo "")
@@ -67,7 +87,7 @@ echo "$((N - ${#not_ready[@]})) of $N reachable via exec"
 
 probe_all() {
   local alive=0 dead=0 dead_ids=""
-  for id in "${IDS[@]}"; do
+  for id in "${IDS[@]:-}"; do
     # 8 s tolerates a brief control-plane stutter during reconciler churn.
     # Two retries on failure absorbs transient connect blips.
     local ok=0
@@ -99,7 +119,7 @@ echo "  total dead-detections during liveness: $LIVE_FAIL"
 # ── Section 3: control-plane restart recovery ──
 echo
 echo "── 3. control-plane restart recovery ──"
-sudo systemctl restart platinum-control-plane
+cp_restart
 # Poll up to 30 s for health (Bun cold-start + reconciler init can be 5-15 s).
 for i in $(seq 1 30); do
   HE=$(curl -fsS --max-time 2 "$API/health" 2>/dev/null | grep -c '"status":"ok"' || echo 0)
@@ -114,8 +134,8 @@ echo "  control-plane recovery  ✓"
 # ── Section 4: host-agent restart recovery ──
 echo
 echo "── 4. host-agent restart recovery ──"
-sudo systemctl restart platinum-host-agent
-sleep 4
+host_restart
+sleep 6
 d=$(probe_all)
 [ "$d" = "0" ] || fail "$d sandboxes unreachable after host-agent restart"
 echo "  host-agent recovery  ✓"
@@ -127,13 +147,14 @@ VICTIM=${IDS[0]}
 # CH cmdline contains the sandbox dir path (vms/<sbx>/api.sock). pgrep on the full
 # cmdline matches reliably; `pgrep -af cloud-hyper | grep` was case-sensitive on
 # the ulid suffix and missed sometimes.
-VICTIM_PID=$(pgrep -af "vms/${VICTIM}/" | awk '{print $1}' | head -1)
-[ -z "$VICTIM_PID" ] && VICTIM_PID=$(pgrep -af "$VICTIM" | grep cloud-hyper | awk '{print $1}' | head -1)
+# The hypervisor runs on the HOST, which is not necessarily this machine.
+VICTIM_PID=$(ch_kill_one "pgrep -af 'vms/${VICTIM}/' | awk '{print \$1}' | head -1")
+[ -z "$VICTIM_PID" ] && VICTIM_PID=$(ch_kill_one "pgrep -af '$VICTIM' | grep cloud-hyper | awk '{print \$1}' | head -1")
 if [ -z "$VICTIM_PID" ]; then
   fail "couldn't find CH pid for victim $VICTIM"
 else
   echo "  killing CH pid $VICTIM_PID (sandbox $VICTIM)..."
-  sudo kill -9 "$VICTIM_PID"
+  ch_kill_one "sudo kill -9 $VICTIM_PID"
   # Wait up to 90s for reconciler. Pass = state flips to failed-start
   # OR sandbox is reaped (404). Both prove the reconciler did its job.
   detected=0
@@ -154,7 +175,7 @@ fi
 # ── Cleanup ──
 echo
 echo "── cleanup ──"
-for id in "${IDS[@]}"; do
+for id in "${IDS[@]:-}"; do
   curl -fsS -X DELETE "$API/v1/sandboxes/$id" -H "$H" >/dev/null 2>&1 &
 done
 wait
