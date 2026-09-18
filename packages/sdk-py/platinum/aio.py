@@ -38,6 +38,7 @@ from . import (
     _DEFAULT_TIMEOUT,
     _SHARE_TIMEOUT,
     _shared_volume_upload_headers,
+    _volume_create_size_gib,
     _volume_idempotency_headers,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
@@ -489,14 +490,25 @@ class _AsyncVolumes:
         self.git = _AsyncGitWorkspaces(client)
 
     async def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-                     size_gb: Optional[int] = None, inode_quota: Optional[int] = None,
+                     size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
                      mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
                      host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """``size_gib`` and ``size_gb`` are the same field: GiB (2**30 bytes)."""
         return cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes",
-                                     json=_compact({"name": name, "type": type, "driver": driver, "size_gb": size_gb,
+                                     json=_compact({"name": name, "type": type, "driver": driver,
+                                                    "size_gb": _volume_create_size_gib(size_gb, size_gib),
                                                     "inode_quota": inode_quota, "mount_path": mount_path,
                                                     "sandbox_id": sandbox_id, "host_id": host_id}),
                                      headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def limits(self) -> dict[str, Any]:
+        """The effective capacity policy for this organization.
+
+        Mirrors :meth:`platinum.Platinum.volumes.limits`. Read it instead of
+        hardcoding a maximum; capacity is in GiB (2**30 bytes) and exceeding
+        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max``.
+        """
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/limits"))
 
     async def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/volumes",
