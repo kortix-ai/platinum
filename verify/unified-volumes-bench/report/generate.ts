@@ -228,7 +228,24 @@ export function renderReport(
   for (const wl of workloads) {
     const group = runs.filter((r) => r.workload === wl && r.status !== 'SKIPPED');
     const ops = [...new Set(group.flatMap((r) => r.measurements.map((m) => m.op)))];
+    if (group.length < 2) {
+      out.push(
+        `### ${wl}: no comparison possible — only ${group.length} configuration produced results. ` +
+          'Single-configuration numbers are in the per-configuration section above.',
+      );
+      out.push('');
+      continue;
+    }
     for (const rung of RUNGS) {
+      // A rung no configuration measured gets one line, not a refusal per operation.
+      const anyMeasured = group.some((r) =>
+        ops.some((op) => pickMeasurement(r, rung as Rung, op).state === 'measured'),
+      );
+      if (!anyMeasured) {
+        out.push(`### ${wl} — ${rung} (${RUNG_NAMES[rung as Rung]}): no configuration measured this rung.`);
+        out.push('');
+        continue;
+      }
       for (const op of ops) {
         const res = buildHeadToHead(group, rung as Rung, op);
         if (!res.ok) {

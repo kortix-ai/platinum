@@ -156,7 +156,33 @@ These are hard rules in `lib/safety.sh`, not guidance.
 8. Credentials are read from the environment or SSH agent and are never echoed, never
    placed in a command argument, never written to `results/`.
 
-## 8. What must be true before a real run
+## 8. Components
+
+| Path | What it is |
+|---|---|
+| `run.sh` | the only entry point: `--config --workload --concurrency --duration --runid --dry-run`; refuses to start without `--runid`; ends with an explicit PASSED/FAILED/SKIPPED ledger |
+| `configs/*.json` | the declared durability contract per configuration, including `close_implies` and per-rung availability with reasons |
+| `configs/hosts.json` | host inventory; `enabled:false` is a refusal, and both compute hosts are disabled while they serve another rig |
+| `configs/thresholds.json` | per-config, per-rung p99 ceilings that FAIL a run; provisional, and not measurements |
+| `lib/safety.sh` | runid validation, `uvbench_owns` (the only teardown gate), bucket and key confinement, disk floors, host enable gate |
+| `lib/guards.sh` | `/proc/mdstat` parsing and the fio refusal |
+| `k6/volumes-api.js` | the API/SDK workload; records only on rungs the configuration declares measurable |
+| `fsload/` | the in-sandbox mount workload; observes D0 and D1 with monotonic clocks, emits NDJSON |
+| `fio/` | raw device profiles, gated on the resync guard, reported in their own section |
+| `correctness/` | `uvcheck` plus one documented contract per configuration in `correctness/contracts/` |
+| `collect/` | read-only SSH sampling and the abort floors |
+| `report/` | `REPORT.md` + `summary.json`; `assertComparable` is the refusal |
+| `tests/run-all.sh` | every unit test, plus the dry-run entry point |
+
+### On the conflict probe
+
+`uvcheck -conflict` deliberately writes one shared path from several writers. For a
+configuration documented as `one-writer`, the documented result is that the platform
+refuses the second writer. If instead both writes are acknowledged and only one survives,
+the checker reports `silent_conflict_resolution` and fails: a discarded acknowledged
+write that nobody was told about is the exact failure this harness exists to catch.
+
+## 9. What must be true before a real run
 
 - [ ] Compute hosts freed from the other rig, or a dedicated host provisioned.
 - [ ] `configs/hosts.json` flipped to `"enabled": true` for the hosts actually used.
