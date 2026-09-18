@@ -207,6 +207,29 @@ dbTest('the maximum refuses a create on the JuiceFS path', async () => {
   expect((await pg!`SELECT size_gb FROM volumes WHERE org_id = ${orgId}`)[0].size_gb).toBe(5);
 });
 
+dbTest('an already-accepted durable create stays replayable after the maximum is lowered', async () => {
+  // A JuiceFS create accepted at 50 GiB, then the ceiling drops to 5. The
+  // client's retry after a lost response must recover its operation, not meet
+  // a limit that did not exist when the request was accepted — otherwise a
+  // policy change turns an accepted 202 into a permanent failure for a volume
+  // that already exists.
+  const orgId = await grantedOrg({ volumeCapacityMaxGib: 50 });
+  await createJuicefs(orgId, 50);
+  await setOrgField(orgId, { volumeCapacityMaxGib: 5 });
+
+  let replayProbed = false;
+  const replayed = await admitJuicefsVolumeCreate({
+    orgId, sizeGiB: 50, inodeQuota: 1024,
+    replay: async () => { replayProbed = true; return true; },
+    insertPending: async () => { throw new Error('a replay must not insert a second row'); },
+  });
+  expect(replayProbed).toBe(true);
+  expect(replayed).toEqual({ replayed: true });
+
+  // A genuinely NEW create at the same size is still refused.
+  await expect(createJuicefs(orgId, 50)).rejects.toThrow(VolumeCapacityLimitError);
+});
+
 // ── 2. not retroactive ──────────────────────────────────────────────────────
 
 dbTest('lowering the maximum leaves an existing larger volume entirely usable', async () => {
@@ -477,14 +500,32 @@ dbTest('the capacity assertion runs on create and resize, and nowhere else', asy
   // consult the capacity policy, or a lowered maximum would strand data behind
   // a limit it was never meant to enforce.
   const source = await Bun.file(import.meta.dir + '/api/volumes.ts').text();
-  const calls = source.match(/assertVolumeCapacityWithinMax\(/g) ?? [];
-  expect(calls).toHaveLength(2);
+  // One assertion, reached through one helper. A second raw call site is how
+  // two routes drift into two different rules.
+  expect(source.match(/assertVolumeCapacityWithinMax\(/g) ?? []).toHaveLength(1);
+  // Three call sites: the JuiceFS branch (after its replay probe), the two
+  // drivers with no durable retry identity, and resize.
+  expect(source.match(/refuseOversizedCapacity\(c,/g) ?? []).toHaveLength(3);
 
   const routeBody = (marker: string, end: string) => {
     const start = source.indexOf(marker);
     expect(start).toBeGreaterThan(-1);
     return source.slice(start, source.indexOf(end, start));
   };
-  expect(routeBody(".post('/:id/attach'", ".post('/:id/detach'")).not.toContain('assertVolumeCapacityWithinMax');
-  expect(routeBody(".post('/:id/detach'", ".delete('/:id'")).not.toContain('assertVolumeCapacityWithinMax');
+  for (const body of [
+    routeBody(".post('/:id/attach'", ".post('/:id/detach'"),
+    routeBody(".post('/:id/detach'", ".delete('/:id'"),
+    routeBody(".delete('/:id', async (c)", ".put('/:id/files'"),
+  ]) {
+    expect(body).not.toContain('refuseOversizedCapacity');
+    expect(body).not.toContain('assertVolumeCapacityWithinMax');
+  }
+
+  // An already-accepted JuiceFS create must stay recoverable: the ceiling is
+  // asserted AFTER the idempotency replay probe returns, never before it.
+  const createRoute = routeBody(".post('/', async (c)", ".post('/bootstrap'");
+  const replayAt = createRoute.indexOf('if (earlyReplay)');
+  const assertAt = createRoute.indexOf('refuseOversizedCapacity(c,');
+  expect(replayAt).toBeGreaterThan(-1);
+  expect(assertAt).toBeGreaterThan(replayAt);
 });

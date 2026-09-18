@@ -272,6 +272,34 @@ function createVolumeDriver(body: { type?: 'local' | 'shared'; driver?: VolumeDr
   return { type, driver };
 }
 
+/**
+ * THE capacity refusal, in one place, for every driver.
+ *
+ * Returns the 413 to send, or null when the request is admitted. It is a
+ * courtesy check: each product's admission transaction asserts the same rule
+ * again under its own org lock, which is the fence a non-HTTP caller meets.
+ * This one exists so the refusal arrives before any driver work and carries
+ * the numbers the caller needs (requested, permitted, unit).
+ *
+ * WHERE IT IS CALLED MATTERS. A durable create that was already accepted must
+ * stay replayable: a retry after a lost response has to recover its operation,
+ * not meet a ceiling the operator lowered in between. So on the JuiceFS path
+ * this runs AFTER the idempotency replay probe, exactly as the product gate
+ * does, and never turns an accepted 202 into a later 413.
+ */
+function refuseOversizedCapacity(
+  c: any, orgId: string, requestedGib: number, options: { currentGib?: number } = {},
+): Response | null {
+  try {
+    assertVolumeCapacityWithinMax(orgId, requestedGib, options);
+    return null;
+  } catch (error) {
+    const limited = volumeCapacityLimitResponse(error);
+    if (limited) return c.json(limited.body, limited.status as any);
+    throw error;
+  }
+}
+
 function juicefsLifecycleError(c: any, error: unknown): Response | null {
   const limited = juicefsVolumeLimitResponse(error);
   if (limited) return c.json(limited.body, limited.status as any);
@@ -525,17 +553,6 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    // ONE capacity ceiling, before any driver branch, so local, object-FUSE and
-    // JuiceFS are all covered by the same rule and the caller reads the same
-    // refusal whichever engine would have served the request. Each product's
-    // admission transaction asserts it again under its own org lock; this call
-    // exists so the refusal is structured and arrives before any work is done.
-    try { assertVolumeCapacityWithinMax(auth.orgId, body.size_gb); }
-    catch (error) {
-      const limited = volumeCapacityLimitResponse(error);
-      if (limited) return c.json(limited.body, limited.status as any);
-      throw error;
-    }
     const id = `vol_${ulid()}`;
     let requested: { type: 'local' | 'shared'; driver: VolumeDriver };
     try { requested = createVolumeDriver(body); }
@@ -568,6 +585,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? await db.select().from(volumes).where(eq(volumes.id, earlyReplay.volumeId)).limit(1) : [];
         return c.json(juicefsCreateReplayBody(earlyReplay, replayed ?? null), juicefsReplayStatus(earlyReplay));
       }
+      // After the replay probe, for the reason refuseOversizedCapacity spells
+      // out: an already-accepted create must stay recoverable.
+      const oversized = refuseOversizedCapacity(c, auth.orgId, body.size_gb);
+      if (oversized) return oversized;
       if (!juicefsVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       if (!body.inode_quota) return c.json({ error: 'inode_quota is required for JuiceFS volumes', code: 'inode_quota_required' }, 400);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -645,6 +666,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(auth, 'juicefs_volume.create', id, c, { driver: 'juicefs', size_gib: body.size_gb, inode_quota: body.inode_quota, operation_id: operation.id });
       return c.json({ id, name, type: 'shared', driver: 'juicefs', size_gb: body.size_gb, inode_quota: body.inode_quota, state: 'pending', operation_id: operation.id }, 202);
     }
+
+    // Neither of the two remaining drivers carries a durable retry identity, so
+    // there is no accepted request to protect and the ceiling applies up front.
+    const oversized = refuseOversizedCapacity(c, auth.orgId, body.size_gb);
+    if (oversized) return oversized;
 
     if (requested.driver === 'object_fuse') {
       if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
@@ -1130,12 +1156,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // capacity is what makes a lowered maximum non-retroactive: a volume that
     // is already larger keeps working and may still be resized DOWN to any
     // legal value — only growth past the ceiling is refused.
-    try { assertVolumeCapacityWithinMax(v.orgId, body.size_gb, { currentGib: v.sizeGb }); }
-    catch (error) {
-      const limited = volumeCapacityLimitResponse(error);
-      if (limited) return c.json(limited.body, limited.status as any);
-      throw error;
-    }
+    const oversized = refuseOversizedCapacity(c, v.orgId, body.size_gb, { currentGib: v.sizeGb });
+    if (oversized) return oversized;
     if (v && volumeDriver(v) === 'juicefs') {
       let idempotencyKey: string; try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); } catch (error) { return juicefsLifecycleError(c, error)!; }
       const resizeRequest = { volumeId: v.id, sizeGb: body.size_gb };
