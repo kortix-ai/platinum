@@ -27,7 +27,7 @@ export UV_WEB_LOG="${UV_WEB_LOG:-/tmp/uv-web.log}"
 # the CP at boot inside a mkdtemp before it ever binds. Pin it somewhere writable.
 export TMPDIR="${TMPDIR_OVERRIDE:-/tmp}"
 
-uv_pid_on_port() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1; }
+uv_pid_on_port() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1 || true; }
 
 uv_require_bun() {
   [ -x "$UV_BUN" ] || { echo "bun not found at $UV_BUN" >&2; return 1; }
