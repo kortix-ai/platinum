@@ -723,13 +723,25 @@ export function observeSample(usedBytes: number, atMs: number): {
  * Fast growth with ample headroom is a diagnostic, not a proven capability
  * loss. On 2026-09-18 all 21 morning alerts recovered within the next report,
  * in the same process, below half of its 7 GiB limit. Use the existing
- * handover fraction as the escalation line; retain errors for an unknown
+ * handover fraction as the escalation line. Below it, keep logs and metrics
+ * without sending even warning events. Retain errors for an unknown
  * limit, where there is no evidence that the process has safe headroom.
  */
-export function memoryExcursionSeverity(a: { usedBytes: number; limitBytes: number }): 'warning' | 'error' {
-  return Number.isFinite(a.limitBytes) && a.limitBytes > 0 &&
+export function shouldReportMemoryExcursion(a: { usedBytes: number; limitBytes: number }): boolean {
+  const hasHeadroom = Number.isFinite(a.limitBytes) && a.limitBytes > 0 &&
     Number.isFinite(a.usedBytes) && a.usedBytes >= 0 &&
-    a.usedBytes < a.limitBytes * HANDOVER_FRACTION ? 'warning' : 'error';
+    a.usedBytes < a.limitBytes * HANDOVER_FRACTION;
+  return !hasHeadroom;
+}
+
+/** A logged benign spike must not consume a dangerous spike's alert cooldown. */
+export function excursionDelivery(a: {
+  usedBytes: number; limitBytes: number; now: number; lastLogAt: number; lastAlertAt: number;
+}): { log: boolean; alert: boolean } {
+  return {
+    log: a.now - a.lastLogAt >= 60_000,
+    alert: shouldReportMemoryExcursion(a) && a.now - a.lastAlertAt >= 60_000,
+  };
 }
 
 /** A rate sample establishes growth, not its cause or whether it will persist. */
@@ -819,6 +831,7 @@ export function startMemoryWatch(): void {
     const recent: { t: number; used: number }[] = [];
     let lastReportAt = 0;
     let lastExcursionAlertAt = 0;
+    let lastExcursionLogAt = 0;
     let previousShed = shedBrakeCounters();
     while (true) {
       await Bun.sleep(SAMPLE_INTERVAL_MS());
@@ -838,26 +851,31 @@ export function startMemoryWatch(): void {
       // whole file is about.
       await persistPeak(peakBytes, m.limitBytes, now);
 
-      // THE EXCURSION ALERT, raised on the fast loop and independent of level.
-      // The level thresholds answer "how close to the cap"; nothing answered
-      // "moving faster than anything can respond to", which is what the
-      // four-second 0.23 -> 5.45 GB climb was. Rate-limited to one per minute so
-      // a sustained excursion pages once rather than sixty times.
-      if (excursion && now - lastExcursionAlertAt >= 60_000) {
-        lastExcursionAlertAt = now;
+      // Every excursion remains in metrics and the persisted peak. With ample
+      // headroom it produces only a rate-limited journal line, not an external
+      // error-tracking event. Error reporting has its own cooldown so a benign
+      // sample cannot silence a dangerous one seconds later.
+      if (excursion) {
+        const delivery = excursionDelivery({ ...m, now,
+          lastLogAt: lastExcursionLogAt, lastAlertAt: lastExcursionAlertAt });
         const q0 = inFlightProbe?.() ?? { now: -1, peak: -1 };
-        console.warn(`[mem] EXCURSION ${(bytesPerS! / 1024 ** 2).toFixed(0)} MB/s ` +
-          `rss=${gb(m.usedBytes)} peak=${gb(peakBytes)} inFlight=${q0.now}`);
-        capabilityLost(
-          'cp.memory.excursion',
-          memoryExcursionMessage({ ...m, peakBytes, bytesPerSecond: bytesPerS!, sampleIntervalMs: sampleIntervalMs! }),
-          { usedBytes: m.usedBytes, limitBytes: m.limitBytes, peakBytes,
-            bytesPerSecond: Math.round(bytesPerS!), sampleIntervalMs,
-            excursions, inFlight: q0.now, inFlightPeak: q0.peak,
-            ...heap, sweepRunning, shedBrakedInSample, shedUnbrakedInSample,
-            shedDelayed: shed.delayed, shedMaxDelayed: shed.maxDelayed },
-          memoryExcursionSeverity(m),
-        );
+        if (delivery.log) {
+          lastExcursionLogAt = now;
+          console.warn(`[mem] EXCURSION ${(bytesPerS! / 1024 ** 2).toFixed(0)} MB/s ` +
+            `rss=${gb(m.usedBytes)} peak=${gb(peakBytes)} inFlight=${q0.now}`);
+        }
+        if (delivery.alert) {
+          lastExcursionAlertAt = now;
+          capabilityLost(
+            'cp.memory.excursion',
+            memoryExcursionMessage({ ...m, peakBytes, bytesPerSecond: bytesPerS!, sampleIntervalMs: sampleIntervalMs! }),
+            { usedBytes: m.usedBytes, limitBytes: m.limitBytes, peakBytes,
+              bytesPerSecond: Math.round(bytesPerS!), sampleIntervalMs,
+              excursions, inFlight: q0.now, inFlightPeak: q0.peak,
+              ...heap, sweepRunning, shedBrakedInSample, shedUnbrakedInSample,
+              shedDelayed: shed.delayed, shedMaxDelayed: shed.maxDelayed },
+          );
+        }
       }
 
       const { level, announce } = decideMemoryLevel({ ...m, prevLevel });

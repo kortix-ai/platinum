@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import {
   observeSample, memorySnapshot, __resetMemoryWatch,
   SAMPLE_INTERVAL_MS, REPORT_INTERVAL_MS, EXCURSION_BYTES_PER_S,
-  growthRateMbPerMin, memoryExcursionMessage, memoryExcursionSeverity,
+  growthRateMbPerMin, memoryExcursionMessage, shouldReportMemoryExcursion, excursionDelivery,
 } from './memoryWatch';
 import { SUSTAIN_SAMPLES } from './selfHeal';
 
@@ -176,21 +176,32 @@ test('the first sample has no measured interval or growth rate', () => {
 });
 
 
-test('the recovered morning excursions are warnings with headroom, not outage pages', () => {
+test('the recovered morning excursions remain local diagnostics without external notification events', () => {
   // Incident-time cgroup readings from one PID; each next report was lower.
   const recoveredGiB = [1.72, 0.95, 0.93, 1.43, 1.59, 1.75, 1.92, 2.08, 1.65,
     2.47, 2.40, 1.46, 1.80, 2.16, 2.55, 2.99, 2.50, 3.28, 2.02, 2.73, 3.44];
   for (const used of recoveredGiB) {
-    expect(memoryExcursionSeverity({ usedBytes: used * GB, limitBytes: 7 * GB })).toBe('warning');
+    expect(shouldReportMemoryExcursion({ usedBytes: used * GB, limitBytes: 7 * GB })).toBe(false);
   }
 });
 
 test('rapid growth escalates at the handover line and still pages on the historic OOM trace', () => {
-  expect(memoryExcursionSeverity({ usedBytes: 3.5 * GB, limitBytes: 7 * GB })).toBe('error');
+  expect(shouldReportMemoryExcursion({ usedBytes: 3.5 * GB, limitBytes: 7 * GB })).toBe(true);
   // No extra 30-second wait for the sustained-pressure handover gate.
-  const severities = EXCURSION_GB.map((used) => memoryExcursionSeverity({ usedBytes: used * GB, limitBytes: 6 * GB }));
-  expect(severities).toEqual(['warning', 'warning', 'warning', 'error', 'error']);
+  const severities = EXCURSION_GB.map((used) => shouldReportMemoryExcursion({ usedBytes: used * GB, limitBytes: 6 * GB }));
+  expect(severities).toEqual([false, false, false, true, true]);
   for (const limitBytes of [0, Infinity, NaN]) {
-    expect(memoryExcursionSeverity({ usedBytes: 2 * GB, limitBytes })).toBe('error');
+    expect(shouldReportMemoryExcursion({ usedBytes: 2 * GB, limitBytes })).toBe(true);
   }
+});
+
+
+test('a muted spike does not delay a dangerous excursion one second later', () => {
+  const now = 1_000_000;
+  expect(excursionDelivery({ usedBytes: 2 * GB, limitBytes: 7 * GB, now, lastLogAt: 0, lastAlertAt: 0 }))
+    .toEqual({ log: true, alert: false });
+  expect(excursionDelivery({ usedBytes: 4 * GB, limitBytes: 7 * GB, now: now + 1000, lastLogAt: now, lastAlertAt: 0 }))
+    .toEqual({ log: false, alert: true });
+  expect(excursionDelivery({ usedBytes: 5 * GB, limitBytes: 7 * GB, now: now + 2000, lastLogAt: now, lastAlertAt: now + 1000 }))
+    .toEqual({ log: false, alert: false });
 });
