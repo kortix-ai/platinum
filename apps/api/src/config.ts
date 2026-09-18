@@ -977,6 +977,16 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.usage_export_reconcile_lookback_hours': { type: 'number', default: 6, min: 1, max: 168, category: 'limits', description: 'How many recent settled UTC hours one reconciliation sweep re-checks. A period is re-checked until it reports match or mismatch, so this is also how long a pending period has to settle before it stops being watched.' },
   'limits.usage_export_reconcile_settlement_delay_minutes': { type: 'number', default: 10, min: 0, max: 1440, category: 'limits', description: 'How far behind the current UTC hour reconciliation starts comparing. Ingest acceptance and query visibility are not the same event; comparing a window that is still filling reports lag as loss.' },
   'limits.usage_export_reconcile_max_orgs': { type: 'number', default: 200, min: 1, max: 5000, category: 'limits', description: 'Organizations compared per period in one reconciliation sweep. A sweep that hits this ceiling reports reduced coverage rather than silently checking a subset.' },
+  // JuiceFS metadata backup freshness. The object bucket holds file content
+  // addressed only by integer slice id; the metadata engine holds everything
+  // that turns those integers back into a filesystem. A metadata backup older
+  // than this ceiling means the recovery point has silently slipped, and a
+  // filesystem with NO dump at all is object data that is present but not
+  // recoverable. Paired with infra/systemd/platinum-juicefs-meta-backup.timer,
+  // which runs every 6h: keep this comfortably above the timer interval so one
+  // skipped run does not page and two consecutive misses do. 0 reports the
+  // newest backup's age without ever calling it stale.
+  'limits.juicefs_meta_backup_max_age_hours': { type: 'number', default: 26, min: 0, max: 8_760, category: 'limits', description: 'How old the newest JuiceFS metadata dump may be before the filesystem is reported as having no usable recovery point. The dump is what turns the object bucket back into a filesystem, so past this age the stated RPO is no longer being met. Evaluated against the backup prefix live on every read, never against a recorded verdict. 0 disables the judgement without hiding the age.' },
   'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
   'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
   // Storage-node placement floors, the same pair and the same fail-closed
@@ -1371,6 +1381,7 @@ export const K = {
   METERING_SOURCE:               'billing.metering_source',
   LOCAL_VOLUMES_ENABLED: 'flags.local_volumes_enabled',
   LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
+  JUICEFS_META_BACKUP_MAX_AGE_HOURS: 'limits.juicefs_meta_backup_max_age_hours',
   LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
   LOCAL_VOLUME_HOST_MIN_FREE_PCT: 'limits.local_volume_host_min_free_pct',
   STORAGE_NODES_ENABLED: 'flags.storage_nodes_enabled',

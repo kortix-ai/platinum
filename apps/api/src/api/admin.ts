@@ -28,6 +28,7 @@ import { usageExportDiagnostics } from '../openmeter/runtime';
 import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
 import { JuicefsHeartbeatMetrics } from './hosts';
 import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
+import { juicefsMetaBackupFreshness } from '../juicefsMetaBackupFreshness';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
@@ -671,6 +672,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         (SELECT max(observed_at) FROM juicefs_git_usage_evidence_samples) AS git_billing_evidence_last_observed_at,
         (SELECT count(*)::int FROM juicefs_git_usage_evidence_watermarks WHERE cleanup_confirmed_at IS NOT NULL) AS git_billing_evidence_cleanup_confirmed`);
     const summary = summaryRows?.[0] ?? {};
+    // Read live, on every request, from the backup prefix itself. There is no
+    // stored verdict to go stale and nothing to clear after a fix: a dump that
+    // lands one second before this call is already reported as healthy.
+    const metadataBackup = await juicefsMetaBackupFreshness();
     const uncertain: any = await db.execute(sql`
       SELECT id, kind, state, volume_id, target_volume_id, attachment_id, snapshot_id,
              host_id, attempt, manual_required_at, manual_resolution, created_at, updated_at
@@ -702,6 +707,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // host-global health/age—not a URL, database role, bucket or endpoint.
       metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
       object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
+      // Whether this filesystem could be rebuilt at all. The two probes above
+      // answer "are the halves reachable right now"; this answers "if the
+      // metadata half were lost, is there anything to restore it from". A
+      // healthy metadata_database with a missing metadata_backup is object data
+      // that is present and not recoverable.
+      metadata_backup: metadataBackup,
       trash: filesystemTrash,
       expected_fingerprint_recorded: Boolean(expectedFingerprint),
       // The value each host's own fingerprint above is compared against: what

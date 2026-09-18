@@ -92,6 +92,7 @@ import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startStorageNodeStaleWatch } from './storageNodeStaleWatch';
+import { startJuicefsMetaBackupWatch } from './juicefsMetaBackupFreshness';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
@@ -3446,10 +3447,18 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
-// Same watch for the storage fleet, and it matters more there: a cache node
-// that disappears costs latency, a storage node takes the bytes it holds with
-// it. See storageNodeStaleWatch.ts.
+// Same watch for the storage fleet. A storage node holds no authoritative
+// bytes, so losing one costs read latency rather than data — but a node that
+// went quiet is still being counted on for placement until something notices.
+// See storageNodeStaleWatch.ts.
 startStorageNodeStaleWatch(() => globalLeader.isLeader());
+
+// Leader-only: the JuiceFS object bucket is unreadable without its metadata, so
+// a metadata backup that quietly stopped turns a healthy-looking filesystem
+// into unrecoverable data. Every pass re-reads the backup prefix rather than a
+// stored verdict, so a fixed backup stops paging at the next tick instead of
+// after a backoff. See juicefsMetaBackupFreshness.ts.
+startJuicefsMetaBackupWatch(() => globalLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.

@@ -1,0 +1,44 @@
+[Unit]
+Description=Platinum Development JuiceFS metadata dump to object storage
+# The dump reads the metadata engine directly and never touches the mount, so
+# it deliberately does NOT require platinum-juicefs-mount.service: a host whose
+# FUSE client is wedged must still be able to back the metadata up. That is
+# precisely when a backup is most valuable.
+After=network-online.target
+Wants=network-online.target
+OnFailure=platinum-juicefs-meta-backup-alert.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=-/etc/platinum/juicefs.env
+ExecStart=/opt/platinum/infra/scripts/juicefs-meta-backup.sh
+# A dump of a large filesystem plus its upload and read-back verification. Long
+# enough that a slow metadata engine does not fail the unit, bounded so a hung
+# run cannot block the next interval for ever (the script also takes its own
+# non-blocking lock and skips rather than queues).
+TimeoutStartSec=45min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectProc=invisible
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+# Same note as platinum-juicefs-health.service: /var/log/platinum is created by
+# nothing in this repo and a missing ReadWritePaths entry is a hard
+# 226/NAMESPACE failure, so it is listed optional. The staging directory, the
+# lock and the root-only log all live under /var/lib/platinum.
+ReadWritePaths=/var/lib/platinum -/var/log/platinum
+
+[Install]
+WantedBy=multi-user.target
