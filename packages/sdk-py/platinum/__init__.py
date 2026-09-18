@@ -87,10 +87,11 @@ def _volume_create_size_gib(size_gb: Optional[int], size_gib: Optional[int]) -> 
     if size_gib is None:
         return size_gb
     if size_gb is not None and size_gb != size_gib:
-        raise ValidationError(
+        raise PlatinumError(
+            0, None,
             "volume create received both size_gib and size_gb with different values; "
             "they are the same field (GiB, 2**30 bytes)",
-        )
+            "invalid_volume_size")
     return size_gib
 
 
