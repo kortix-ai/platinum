@@ -65,4 +65,8 @@ dbTest('real Postgres outage retains more than one page and recovers every batch
   expect({ events: Number(rows.events), quantity: Number(rows.quantity), receipts: Number(rows.receipts) })
     .toEqual({ events: 513, quantity: 513, receipts: 513 });
   expect(buffer.diagnostics()).toMatchObject({ active: 0, pending: 0, failingStreams: 0 });
-});
+}, 60_000);   // a load test: 513 settlements through a real outage and back.
+              // Measured ~1.0 s down and ~3.1-3.8 s to recover on an idle
+              // machine, which is inside bun's 5 s default by too little to
+              // survive a shared runner. The assertion is the outcome — every
+              // batch recovered, every receipt written — not the clock.
