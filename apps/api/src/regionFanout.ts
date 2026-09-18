@@ -137,22 +137,28 @@ export function fanoutPossible(): boolean {
 // cached: one caller presenting a credential the sibling rejects must not blank
 // the picker for everyone else until the entry expires.
 export const SIBLING_REGIONS_TTL_MS = 10_000;
-let siblingRegionsCache: { at: number; rows: any[] } | null = null;
+// A sibling that keeps refusing (a credential it does not accept, a region that
+// is down) would otherwise be re-dialled on EVERY request, because only a good
+// answer was being cached — measured at ~0.5 s per call on us-east while EU
+// rejected an ops token. So a failure is cached too, briefly: the tax is capped
+// at one dial per window, and a working credential repopulates within it. The
+// cost of the short window is that the picker can miss a region for a moment,
+// which is the same thing a caller already sees when a sibling is slow.
+export const SIBLING_REGIONS_FAIL_TTL_MS = 2_000;
+let siblingRegionsCache: { at: number; rows: any[]; ok: boolean } | null = null;
 
 export async function mergeSiblingRegions(c: any, mine: any[]): Promise<any[]> {
   if (c.req.header(PROXY_HEADER) === '1') return mine;   // we ARE the fan-out target
   if (!fanoutPossible()) return mine;
   let theirs: any[] | null = null;
-  if (siblingRegionsCache && Date.now() - siblingRegionsCache.at < SIBLING_REGIONS_TTL_MS) {
+  const ttl = siblingRegionsCache?.ok ? SIBLING_REGIONS_TTL_MS : SIBLING_REGIONS_FAIL_TTL_MS;
+  if (siblingRegionsCache && Date.now() - siblingRegionsCache.at < ttl) {
     theirs = siblingRegionsCache.rows;
   } else {
     const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : []));
-    if (replies.every((r) => r.ok)) {
-      theirs = replies.flatMap((r) => r.rows as any[]);
-      siblingRegionsCache = { at: Date.now(), rows: theirs };
-    } else {
-      theirs = replies.filter((r) => r.ok).flatMap((r) => r.rows as any[]);
-    }
+    const ok = replies.every((r) => r.ok);
+    theirs = replies.filter((r) => r.ok).flatMap((r) => r.rows as any[]);
+    siblingRegionsCache = { at: Date.now(), rows: theirs, ok };
   }
   const seen = new Set(mine.map((r) => r.region));
   for (const row of theirs) {
