@@ -1,6 +1,10 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { capabilityLost } from './capabilityLoss';
+import { assertSupportedBunRuntime } from './bunRuntime';
+import { bodyBudgetStats } from './bodyBudget';
+import { proxyAdmissionStats } from './proxyAdmission';
+import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -72,7 +76,7 @@ import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
-import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
@@ -82,7 +86,7 @@ import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
@@ -105,6 +109,9 @@ import { workersRoute } from './api/workers';
 
 type Variables = { auth: AuthCtx };
 
+// Streamed file responses are only bounded on Bun >= 1.4.2 (bunRuntime.ts).
+// Refuse to serve below the floor rather than stream unbounded.
+assertSupportedBunRuntime();
 const app = new Hono<{ Variables: Variables }>();
 // Request log — one structured line per NON-CHATTY request.
 //
@@ -1090,6 +1097,14 @@ HOST_ID_FILE=/etc/platinum/host-id
 # host is invisible to the operator because the failure happens post-reboot.
 REGION=$PT_REGION
 ZONE=$PT_ZONE
+# Anti-spoof ENFORCE from the first boot. secretsCapability() is an AND of the
+# credential path and antispoofEnforcing(); l2Mode() parses an UNSET value as
+# 'audit', so a host installed without this line advertised no org-secret
+# datapath and every /secrets/lease on it answered 503 — prod node-5/6,
+# 2026-09-16, promoted by hand with promote-host-secret-carrier.sh. A fresh host
+# has no guests to grandfather, which is exactly why host-install.sh writes it
+# and why the audit default is wrong here (see OPS.md 6b).
+PT_L2_ISOLATION=enforce
 ${[
   // S3 credentials propagated FROM THE CP at install-time. Without these
   // the host-agent's cas materializer is off and the host can't fetch
@@ -2251,6 +2266,10 @@ app.get('/metrics', async (c) => {
   // rate; see that module for what it no longer computes and why.
   const meter = requestMeterDiagnostics();
   const proxyMeter = sandboxProxyMeteringDiagnostics();
+  const runtimeMemory = readHeap();
+  const responseStreams = responseStreamDiagnostics();
+  const bodyTransfers = bodyBudgetStats();
+  const proxyResponses = proxyAdmissionStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2961,6 +2980,36 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_bytes This control plane's cgroup memory.current at the last sample.`,
     `# TYPE platinum_cp_memory_bytes gauge`,
     `platinum_cp_memory_bytes ${memorySnapshot().usedBytes}`,
+    `# HELP platinum_cp_process_rss_bytes Resident set reported by process.memoryUsage, distinct from cgroup memory.current.`,
+    `# TYPE platinum_cp_process_rss_bytes gauge`,
+    `platinum_cp_process_rss_bytes ${runtimeMemory.rss}`,
+    `# HELP platinum_cp_process_external_bytes Native memory attached to JavaScript objects.`,
+    `# TYPE platinum_cp_process_external_bytes gauge`,
+    `platinum_cp_process_external_bytes ${runtimeMemory.external}`,
+    `# HELP platinum_cp_response_transports Streamed response bodies that have not yet closed, errored or been cancelled.`,
+    `# TYPE platinum_cp_response_transports gauge`,
+    `platinum_cp_response_transports{state="active"} ${responseStreams.active}`,
+    `# HELP platinum_cp_body_transfers Streamed file transfer slots: active and waiting now, refused since boot.`,
+    `# TYPE platinum_cp_body_transfers gauge`,
+    `platinum_cp_body_transfers{state="active"} ${bodyTransfers.activeTransfers}`,
+    `platinum_cp_body_transfers{state="waiting"} ${bodyTransfers.transferWaiters}`,
+    `platinum_cp_body_transfers{state="refused"} ${bodyTransfers.transfersRefused}`,
+    `# HELP platinum_cp_body_transfers_refused_org_cap_total Transfers refused because their organization was at its per-org cap.`,
+    `# TYPE platinum_cp_body_transfers_refused_org_cap_total counter`,
+    `platinum_cp_body_transfers_refused_org_cap_total ${bodyTransfers.transfersRefusedOrgCap}`,
+    `# HELP platinum_cp_body_transfers_busiest_org Active plus waiting transfers of the busiest organization (no org label, by design).`,
+    `# TYPE platinum_cp_body_transfers_busiest_org gauge`,
+    `platinum_cp_body_transfers_busiest_org ${bodyTransfers.perOrg[0] ? bodyTransfers.perOrg[0].active + bodyTransfers.perOrg[0].waiting : 0}`,
+    `# HELP platinum_cp_proxy_responses Proxied sandbox responses: admitted and not yet settled now, refused since boot.`,
+    `# TYPE platinum_cp_proxy_responses gauge`,
+    `platinum_cp_proxy_responses{state="active"} ${proxyResponses.active}`,
+    `platinum_cp_proxy_responses{state="refused"} ${proxyResponses.refused}`,
+    `# HELP platinum_cp_proxy_responses_refused_sandbox_cap_total Proxied responses refused because their sandbox was at its per-sandbox cap.`,
+    `# TYPE platinum_cp_proxy_responses_refused_sandbox_cap_total counter`,
+    `platinum_cp_proxy_responses_refused_sandbox_cap_total ${proxyResponses.refusedSandboxCap}`,
+    `# HELP platinum_cp_proxy_responses_busiest_sandbox Active proxied responses of the busiest sandbox (no sandbox label, by design).`,
+    `# TYPE platinum_cp_proxy_responses_busiest_sandbox gauge`,
+    `platinum_cp_proxy_responses_busiest_sandbox ${proxyResponses.busiestSandbox}`,
     `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
     `# TYPE platinum_cp_memory_peak_bytes gauge`,
     `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
@@ -3350,9 +3399,13 @@ const server = Bun.serve({
   // Second consumer, added later: this value is also the sandbox preview
   // proxy's effective upstream deadline. Bun aborts req.signal at
   // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort instead of running its own timer. Retuning this number for API
-  // reasons moves that bound too.
-  idleTimeout: 60,
+  // that abort. Once a proxied body is open the timer is suspended and
+  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
+  // value for a silent upstream. Retuning this number moves that bound too.
+  // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
+  // stalled upload gets its 408 before Bun closes the socket, and file
+  // downloads suspend it per request (responseStream.ts).
+  idleTimeout: SERVER_IDLE_TIMEOUT_S,
   // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
   // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
   // is the transport backstop — streamed routes reject oversize earlier on the
@@ -3378,6 +3431,8 @@ const server = Bun.serve({
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+    // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
+    bindServerRequest(reqWithPeer, req);
 
     // Admission control. This is the ONLY choke point that also covers the
     // pre-Hono short-circuits below (e2b hosts, sandbox preview, terminal
@@ -3480,7 +3535,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal);
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 
@@ -3512,7 +3567,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal);
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 

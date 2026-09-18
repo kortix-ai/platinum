@@ -63,6 +63,7 @@
 // a leak from freed-but-unreturned pages — see readHeap().
 
 import { capabilityLost } from './capabilityLoss';
+import { responseStreamDiagnostics } from './responseStream';
 import {
   announceHandover,
   announceBudgetExhausted,
@@ -74,8 +75,7 @@ import {
   recordAttempt,
   saveState,
   MAX_PER_DAY,
-  type HandoverState,
-} from './selfHeal';
+  type HandoverState, handoverTookUsDown } from './selfHeal';
 
 /** Set by server.ts so the memory sample can report queue depth beside it. */
 let inFlightProbe: (() => { now: number; peak: number }) | null = null;
@@ -218,20 +218,24 @@ export async function readOwnMemory(): Promise<{ usedBytes: number; limitBytes: 
  * The cgroup counts RESIDENT PAGES, which includes heap the collector has freed
  * but the allocator has not returned to the kernel. So:
  *
- *   heapUsed ≈ rss   → live objects are genuinely retained: a real leak, hunt it
- *   heapUsed << rss  → freed-but-unreturned pages: the ceiling contains it and
- *                      the fix is allocation rate, not object lifetime
+ * `heapUsed` covers JavaScript objects; `external` covers native allocations
+ * attributed to those objects; process RSS covers resident pages for the Bun
+ * process; cgroup memory.current additionally includes other charged pages in
+ * the unit. A large RSS/cgroup gap above heapUsed can therefore mean live native
+ * socket buffers (a stalled streamed response below the Bun floor), external
+ * buffers, allocator-retained pages, or some combination. These readings locate
+ * the ownership domain; none alone proves that the pages are garbage.
  *
  * One cheap call, reported on every sample. Without it, any conclusion about
  * "the CP leaks" is a guess — and the last guess (a 283 MB working set, taken
  * from a freshly-booted process) is what miscalibrated this file's thresholds.
  */
-export function readHeap(): { heapUsed: number; heapTotal: number; external: number } {
+export function readHeap(): { rss: number; heapUsed: number; heapTotal: number; external: number } {
   try {
     const m = process.memoryUsage();
-    return { heapUsed: m.heapUsed ?? 0, heapTotal: m.heapTotal ?? 0, external: (m as any).external ?? 0 };
+    return { rss: m.rss ?? 0, heapUsed: m.heapUsed ?? 0, heapTotal: m.heapTotal ?? 0, external: (m as any).external ?? 0 };
   } catch {
-    return { heapUsed: 0, heapTotal: 0, external: 0 };
+    return { rss: 0, heapUsed: 0, heapTotal: 0, external: 0 };
   }
 }
 
@@ -282,6 +286,57 @@ export function shouldForceCollection(a: {
   return { force: true, reason: `external ${gb(a.externalBytes)} at or above the ${gb(FORCE_GC_EXTERNAL_BYTES)} line` };
 }
 
+// ── A HEAP SNAPSHOT WHEN THE BYTES ARE HELD ─────────────────────────────────
+//
+// The holder line names object TYPES; 190,000 Uint8Arrays holding 5 GB with
+// the body budget idle (prod 2026-09-16 08:17 UTC, low load) needs the
+// RETAINERS, and only a heap snapshot has them. Written to disk, analysed
+// off-process by scripts/heap-holders.ts - the analysis allocates maps over a
+// million nodes, which is exactly the memory this process is short of when
+// the snapshot is worth taking. Once an hour at most; the walk pauses the
+// event loop for seconds, which a handover would cost anyway.
+export const HEAP_SNAPSHOT_AT_BYTES = parseBytesEnv('PT_HEAP_SNAPSHOT_AT_BYTES', 2.5 * 1024 ** 3);
+export const HEAP_SNAPSHOT_MIN_INTERVAL_MS = 60 * 60_000;
+export const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+export const HEAP_SNAPSHOT_KEEP = 3;
+
+function parseBytesEnv(name: string, dflt: number): number {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
+}
+
+export function shouldSnapshotHeap(a: { externalBytes: number; now: number; lastAt: number; enabled?: boolean }): boolean {
+  if (a.enabled === false) return false;
+  if (a.externalBytes < HEAP_SNAPSHOT_AT_BYTES) return false;
+  return a.now - a.lastAt >= HEAP_SNAPSHOT_MIN_INTERVAL_MS;
+}
+
+/** Take the snapshot, write it, prune to the newest HEAP_SNAPSHOT_KEEP. Returns the path or null. */
+export async function writeHeapSnapshot(dir = HEAP_SNAPSHOT_DIR): Promise<string | null> {
+  try {
+    const { mkdirSync, readdirSync, unlinkSync, statSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    mkdirSync(dir, { recursive: true });
+    const t0 = performance.now();
+    const snap = (Bun as any).generateHeapSnapshot?.();
+    if (!snap) return null;
+    const walkMs = Math.round(performance.now() - t0);
+    const path = join(dir, `heap-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+    const text = JSON.stringify(snap);
+    await Bun.write(path, text);
+    const nodes = Array.isArray(snap.nodes) ? snap.nodes.length / 4 : 0;
+    console.warn(`[mem] heap snapshot written: ${path} (${(text.length / 1048576).toFixed(0)} MB, ${nodes} nodes, walk ${walkMs} ms). ` +
+      `Analyse: bun scripts/heap-holders.ts ${path}`);
+    const files = readdirSync(dir).filter((f) => f.startsWith('heap-') && f.endsWith('.json'))
+      .map((f) => ({ f, t: statSync(join(dir, f)).mtimeMs })).sort((a, b) => b.t - a.t);
+    for (const old of files.slice(HEAP_SNAPSHOT_KEEP)) { try { unlinkSync(join(dir, old.f)); } catch { /* best effort */ } }
+    return path;
+  } catch (e: any) {
+    console.warn(`[mem] heap snapshot failed: ${e?.message ?? e}`);
+    return null;
+  }
+}
+
 /** casGC's lease flag, imported lazily so memoryWatch boots on a CP with the GC off. */
 async function sweepInProgressSafe(): Promise<boolean> {
   try { return (await import('./casGC')).sweepInProgress(); } catch { return false; }
@@ -319,7 +374,10 @@ export async function forceCollection(reason: string, before: { external: number
     try {
       const { bodyBudgetStats } = await import('./bodyBudget');
       const b = bodyBudgetStats();
-      budget = `inUse=${gb(b.inUseBytes)} waiters=${b.waiters} admitted=${b.admitted} refused=${b.refused} peakInUse=${gb(b.peakInUse)}`;
+      const busiest = b.perOrg[0];
+      budget = `inUse=${gb(b.inUseBytes)} totalReserved=${gb(b.totalReservedBytes)} waiters=${b.waiters} transfers=${b.activeTransfers} ` +
+        `transferWaiters=${b.transferWaiters} busiestOrgTransfers=${busiest ? busiest.active + busiest.waiting : 0} ` +
+        `admitted=${b.admitted} refused=${b.refused} transfersRefused=${b.transfersRefused} peakInUse=${gb(b.peakInUse)} peakTotalReserved=${gb(b.peakTotalReserved)}`;
     } catch { /* absent */ }
     const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
     console.warn(`[mem] collection freed <20% of ${gb(before.external)} external — the bytes are HELD. ` +
@@ -725,6 +783,7 @@ export function startMemoryWatch(): void {
     // because lastBudgetAlertAt starts at 0.
     let lastBudgetAlertAt = 0;
     let lastForcedGcAt = 0;
+    let lastHeapSnapshotAt = 0;
     const recent: { t: number; used: number }[] = [];
     let lastReportAt = 0;
     let lastExcursionAlertAt = 0;
@@ -785,6 +844,10 @@ export function startMemoryWatch(): void {
         lastForcedGcAt = now;
         await forceCollection(fc.reason, { external: heap.external, rss: m.usedBytes });
       }
+      if (shouldSnapshotHeap({ externalBytes: heap.external, now, lastAt: lastHeapSnapshotAt })) {
+        lastHeapSnapshotAt = now;
+        await writeHeapSnapshot();
+      }
       // The growth window stays on the REPORT cadence: SAMPLES_FOR_RATE is
       // documented as "10 x 30 s = a 5-minute window", and feeding it one-second
       // samples would quietly turn it into a ten-second one.
@@ -801,6 +864,7 @@ export function startMemoryWatch(): void {
       // for it are the same event, and correlating them after the fact across
       // two log streams is how the cause stayed unidentified for eight OOMs.
       const q = inFlightProbe?.() ?? { now: -1, peak: -1 };
+      const transport = responseStreamDiagnostics();
       // THE PEAK IS ON THE LINE, next to the instantaneous value.
       //
       // `rss=0.17 GB ... level=ok growth=-7MB/min` was logged sixteen seconds
@@ -813,11 +877,13 @@ export function startMemoryWatch(): void {
       // happened.
       if (dueForReport) {
         lastReportAt = now;
-        console.log(`[mem] rss=${gb(m.usedBytes)} rssPeak=${gb(peakBytes)} ` +
+        // `rss=`/`rssPeak=` are the cgroup reading (the keys operators and
+        // alert-cron grep for); `processRss=` is this process alone.
+        console.log(`[mem] rss=${gb(m.usedBytes)} rssPeak=${gb(peakBytes)} processRss=${gb(heap.rss)} ` +
           `maxRate=${(fastestBytesPerS / 1024 ** 2).toFixed(0)}MB/s excursions=${excursions} ` +
           `heapUsed=${gb(heap.heapUsed)} ` +
           `heapTotal=${gb(heap.heapTotal)} external=${gb(heap.external)} ` +
-          `inFlight=${q.now} peak=${q.peak} level=${level} ` +
+          `inFlight=${q.now} peak=${q.peak} responseStreams=${transport.active} level=${level} ` +
           `growth=${growthMbMin === null ? '?' : growthMbMin.toFixed(0)}MB/min`);
       }
       if (announce) {
@@ -897,8 +963,12 @@ export function startMemoryWatch(): void {
         uptimeMs: process.uptime() * 1000,
         consecutiveOver,
         state,
-        inProgress: handoverInProgress,
+        // A draining instance (its own handover client already terminated by
+        // the unit stop) must never launch again — systemd would refuse the
+        // duplicate and page cp.memory.handover_failed for nothing.
+        inProgress: handoverInProgress || handoverTookUsDown(),
         sweepRunning,
+        growthBytesPerMin: growthMbMin === null ? null : growthMbMin * 1024 ** 2,
       });
       if (d.handover) {
         handoverInProgress = true;

@@ -223,3 +223,31 @@ test('the line sits well under the handover line, or it could never pre-empt it'
   expect(FORCE_GC_EXTERNAL_BYTES).toBe(GIB);
   expect(FORCE_GC_EXTERNAL_BYTES).toBeLessThan(3 * 1e9);
 });
+
+// ── heap snapshot on a held climb ────────────────────────────────────────────
+
+import { shouldSnapshotHeap, HEAP_SNAPSHOT_AT_BYTES, HEAP_SNAPSHOT_MIN_INTERVAL_MS, writeHeapSnapshot } from './memoryWatch';
+import { readdirSync, rmSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+
+test('a snapshot is taken at the line, at most once an hour', () => {
+  const T = 1_800_000_000_000;
+  expect(shouldSnapshotHeap({ externalBytes: HEAP_SNAPSHOT_AT_BYTES - 1, now: T, lastAt: 0 })).toBe(false);
+  expect(shouldSnapshotHeap({ externalBytes: HEAP_SNAPSHOT_AT_BYTES, now: T, lastAt: 0 })).toBe(true);
+  expect(shouldSnapshotHeap({ externalBytes: 5e9, now: T, lastAt: T - HEAP_SNAPSHOT_MIN_INTERVAL_MS + 1 })).toBe(false);
+  expect(shouldSnapshotHeap({ externalBytes: 5e9, now: T, lastAt: T - HEAP_SNAPSHOT_MIN_INTERVAL_MS })).toBe(true);
+  expect(shouldSnapshotHeap({ externalBytes: 5e9, now: T, lastAt: 0, enabled: false })).toBe(false);
+});
+
+test('the snapshot lands on disk as parseable JSON and old ones are pruned', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'heap-'));
+  try {
+    const paths: string[] = [];
+    for (let i = 0; i < 4; i++) { const p = await writeHeapSnapshot(dir); expect(p).toBeTruthy(); paths.push(p!); await Bun.sleep(5); }
+    const files = readdirSync(dir).filter((f) => f.startsWith('heap-'));
+    expect(files.length).toBe(3);
+    const snap = JSON.parse(await Bun.file(paths[3]).text());
+    expect(Array.isArray(snap.nodes)).toBe(true);
+    expect(snap.nodes.length % 4).toBe(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

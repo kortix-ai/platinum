@@ -505,17 +505,23 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // and the recovery authority objects; this timestamp prevents either side
   // from being silently omitted from a future chain update.
   //
-  // It moved with the renumber from 0086-0097 to 0088-0099, again for 0100
-  // (the JuiceFS usage-batch capability column), and again for 0101
-  // (template_regions, the per-region template residency table). The value is
-  // what matters, not the number in it: it has to sit ABOVE the entries the
-  // other branch numbered from the same base, or drizzle skips this whole chain
-  // on any database that took that branch first. 1789550827228 > 1789467736487,
-  // so that holds.
+  // It moved with the renumber from 0086-0097 to 0088-0099, and again for 0100
+  // (the JuiceFS usage-batch capability column). The value is what matters, not
+  // the number in it: it has to sit ABOVE the entries the other branch numbered
+  // from the same base, or drizzle skips this whole chain on any database that
+  // took that branch first. 1789467736487 > 1789224051632, so that holds.
+  // Moved again for 0101 (sandboxes.snap_refs_capture_token): 1789584138742.
+  // Moved again for 0102 (sandboxes.billable_since + its state trigger):
+  // 1789663200589. Moved again for 0103 (template_regions, the per-region
+  // template residency table): 1789691957673. main took 0101 and 0102 while
+  // this branch was open, so the residency migration was regenerated on top of
+  // main's head rather than renumbered by hand — a hand-renumbered snapshot
+  // still describes the schema BEFORE those two, and the next db:gen would
+  // read the columns they added as missing and generate a DROP.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789550827228);
+  expect(finalMigration.folderMillis).toBe(1789691957673);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

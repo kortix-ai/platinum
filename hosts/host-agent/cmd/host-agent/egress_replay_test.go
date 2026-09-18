@@ -130,7 +130,7 @@ func funcBody(t *testing.T, src, decl string) string {
 func TestTapCreatingPathsApplyThePolicyBeforeTheGuestCanReachTheNetwork(t *testing.T) {
 	for _, tc := range []struct{ file, decl, gate string }{
 		{"main.go", "func startVM(", "launchCH("},
-		{"pause.go", "func loadAndResume(", "launchCH("},
+		{"pause.go", "func loadAndResumeLocked(", "launchCH("},
 		{"snapshot.go", "func restoreVM(", "launchCH("},
 		{"snapshot.go", "func restoreClone(", "attachTAPBridge("},
 	} {

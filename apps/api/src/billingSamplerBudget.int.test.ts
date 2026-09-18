@@ -199,6 +199,24 @@ dbTest('alert-cron sees a stranded stopped sandbox that the compute gauge cannot
   expect(fired[0].severity).toBe('critical');
 });
 
+// ── 2c. a warm-pool VM is inventory, not a settlement backlog ──────────────
+
+dbTest('a warm-pool VM two days behind pins neither the gauges nor the unsettled alert', async () => {
+  // The sampler never bills pool:true rows, so their watermark sits at creation
+  // for as long as the pool keeps the VM warm. Prod paged billing_unsettled_age
+  // at 143,533 s on exactly this while settlement was healthy.
+  const org = await newOrg();
+  const pool = await seed(org, { state: 'running', secsAgo: 2 * 86_400 });
+  await pg!`UPDATE sandboxes SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"pool":"true"}'::jsonb WHERE id = ${pool}`;
+  resetBillingHealthCache();
+  const h = await readBillingHealth(db);
+  expect(Number(h.oldest_unsettled_compute_s ?? 0)).toBeLessThan(86_400);
+  expect(Number(h.oldest_unsettled_storage_s ?? 0)).toBeLessThan(86_400);
+  const g = await gather(pg!, readConfig({}));
+  expect(g.failed).toEqual([]);
+  expect(g.metrics.billingUnsettledSec).toBeLessThan(86_400);
+});
+
 // ── 3. the cycle line's three money numbers reconcile ──────────────────────
 
 dbTest('the cycle log rounds `micros` where the money is rounded', async () => {

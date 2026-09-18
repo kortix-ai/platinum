@@ -32,7 +32,7 @@ const casGCConcurrency = 16
 // casGCManifestFetchTries is the per-manifest retry budget. We only give up on a
 // manifest (and thus abort the whole run, fail-closed) after this many failed
 // attempts, so a transient S3 blip doesn't needlessly skip a sweep.
-const casGCManifestFetchTries = 3
+const casGCManifestFetchTries = 8
 
 // casGCMu serializes casGC runs. Two concurrent runs would double the S3 fetch
 // load and race the same local walk/delete for no benefit (and could thrash a
@@ -125,7 +125,10 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	if s3Client == nil {
 		return casGCStats{}, fmt.Errorf("S3 not configured (PT_S3_* unset) — chunk GC needs S3 to enumerate manifests")
 	}
-	const safetyWindow = 24 * time.Hour
+	safetyWindow := casGCSafetyWindowFor(dataDiskUsedPct())
+	if safetyWindow != casGCSafetyWindow {
+		log.Printf("[cas-gc] data disk at/above %d%% — sweeping orphans older than %s instead of %s", diskPressureHighWaterPct, safetyWindow, casGCSafetyWindow)
+	}
 	started := time.Now()
 
 	// 1) Live manifest keys from the CP (global set across all templates+snaps).
@@ -428,8 +431,18 @@ func fetchManifestChunks(ctx context.Context, bucket, key string) ([]string, err
 }
 
 // getManifestChunksOnce performs a single get+read+decode of a manifest object.
+// casGCManifestFetchTimeout bounds ONE attempt. A manifest is ~1.4 MB and
+// reads in well under a second; what the attempt is really waiting out is a
+// stalled connection. 2026-09-17 00:13–00:30Z, node-6 at 94 % disk: every
+// sweep fetched ~500 manifests in 10 s and then hung on one GET for 60 s,
+// three times over, and aborted fail-closed — a different template each run
+// — so the host under the most pressure never completed a sweep (node-1 and
+// node-4 hit the same at 00:10). Short attempts and more of them turn a
+// stalled socket into a retry instead of an abort; fail-closed stays.
+const casGCManifestFetchTimeout = 15 * time.Second
+
 func getManifestChunksOnce(ctx context.Context, bucket, key string) ([]string, error) {
-	gctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	gctx, cancel := context.WithTimeout(ctx, casGCManifestFetchTimeout)
 	defer cancel()
 	obj, err := s3Client.Mc().GetObject(gctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
@@ -445,4 +458,26 @@ func getManifestChunksOnce(ctx context.Context, bucket, key string) ([]string, e
 		return nil, fmt.Errorf("decode: %w", derr)
 	}
 	return man.Chunks, nil
+}
+
+// casGCSafetyWindow: a local chunk younger than this is never swept, so a
+// chunk written for a push whose manifest is not yet in the live set (the
+// "pre-manifest write") survives until the manifest lands.
+const casGCSafetyWindow = 24 * time.Hour
+
+// casGCSafetyWindowUnderPressure: the window once the data disk is at or
+// above diskPressureHighWaterPct. The race the window guards against is
+// bounded by a push's own 30-minute deadline (pause.go) and a transfer's
+// fetch_snap; two hours is four times the longest of them. 24 hours was
+// chosen for a host that is not in trouble. node-6, 2026-09-16 23:55Z: at
+// 96 % disk, 4.2 M of its 4.6 M local chunks were orphans the sweep skipped
+// as "fresh" — every chunk on a host one day old is younger than a day — so
+// unpinning could free nothing and the host climbed toward ENOSPC.
+const casGCSafetyWindowUnderPressure = 2 * time.Hour
+
+func casGCSafetyWindowFor(usedPct int, ok bool) time.Duration {
+	if ok && usedPct >= diskPressureHighWaterPct {
+		return casGCSafetyWindowUnderPressure
+	}
+	return casGCSafetyWindow
 }
