@@ -39,6 +39,56 @@ export function loadRuns(dir: string): RunResult[] {
     .map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')) as RunResult);
 }
 
+export interface CollectSummary {
+  schema: 'uvbench/collect-summary/v1';
+  host: string;
+  samples: number;
+  peak_load1: number | null;
+  min_root_free_pct: number | null;
+  min_bench_free_pct: number | null;
+  peak_dirty_mib: number | null;
+  peak_staging_bytes: number | null;
+  abort_events: number;
+}
+
+/** Reduce the read-only host samples. A field never observed stays null, and null prints NOT MEASURED. */
+export function summarizeCollect(dir: string): CollectSummary[] {
+  if (!existsSync(dir)) return [];
+  const files = readdirSync(dir).filter((f) => f.startsWith('collect-') && f.endsWith('.ndjson'));
+  return files.map((f) => {
+    const host = f.slice('collect-'.length, -'.ndjson'.length);
+    const lines = readFileSync(join(dir, f), 'utf8').split('\n').filter(Boolean);
+    let samples = 0, aborts = 0;
+    let peakLoad: number | null = null, minRoot: number | null = null, minBench: number | null = null;
+    let peakDirty: number | null = null, peakStaging: number | null = null;
+    const max = (a: number | null, b: unknown) => (typeof b === 'number' ? (a === null ? b : Math.max(a, b)) : a);
+    const min = (a: number | null, b: unknown) => (typeof b === 'number' ? (a === null ? b : Math.min(a, b)) : a);
+    for (const line of lines) {
+      let rec: any;
+      try { rec = JSON.parse(line); } catch { continue; }
+      if (rec.state !== 'measured') continue;
+      samples++;
+      if (Array.isArray(rec.abort) && rec.abort.length > 0) aborts++;
+      peakLoad = max(peakLoad, rec.load1);
+      peakDirty = max(peakDirty, typeof rec.dirty_kb === 'number' ? rec.dirty_kb / 1024 : undefined);
+      peakStaging = max(peakStaging, rec.staging_bytes);
+      const fs = rec.filesystems || {};
+      minRoot = min(minRoot, fs['/'] && fs['/'].free_pct);
+      for (const mount of Object.keys(fs)) {
+        if (mount === '/') continue;
+        minBench = min(minBench, fs[mount].free_pct);
+      }
+    }
+    return {
+      schema: 'uvbench/collect-summary/v1' as const,
+      host, samples,
+      peak_load1: peakLoad, min_root_free_pct: minRoot, min_bench_free_pct: minBench,
+      peak_dirty_mib: peakDirty === null ? null : Math.round(peakDirty),
+      peak_staging_bytes: peakStaging, abort_events: aborts,
+    };
+  });
+}
+
 export function loadFio(dir: string): FioResult[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
@@ -50,7 +100,12 @@ function num(v: number | null | undefined): string {
   return v === null || v === undefined ? NOT_MEASURED : String(v);
 }
 
-export function renderReport(runs: RunResult[], fio: FioResult[], runid: string): string {
+export function renderReport(
+  runs: RunResult[],
+  fio: FioResult[],
+  runid: string,
+  collect: CollectSummary[] = [],
+): string {
   const out: string[] = [];
   const now = new Date().toISOString();
 
@@ -223,6 +278,26 @@ export function renderReport(runs: RunResult[], fio: FioResult[], runid: string)
   }
   out.push('');
 
+  // --- Resource sampling ----------------------------------------------------
+  out.push('## Resource sampling during the run');
+  out.push('');
+  if (collect.length === 0) {
+    out.push(`No host samples were collected: ${NOT_MEASURED}`);
+  } else {
+    out.push('| Host | samples | peak load1 | min root free % | min bench fs free % | peak dirty MiB | peak sync backlog bytes | abort events |');
+    out.push('|---|---|---|---|---|---|---|---|');
+    for (const c of collect) {
+      out.push(
+        `| ${c.host} | ${c.samples} | ${num(c.peak_load1)} | ${num(c.min_root_free_pct)} | ` +
+          `${num(c.min_bench_free_pct)} | ${num(c.peak_dirty_mib)} | ${num(c.peak_staging_bytes)} | ${c.abort_events} |`,
+      );
+    }
+  }
+  out.push('');
+  out.push(`S3 request counts and cost drivers: ${NOT_MEASURED} — not observable from the hosts; ` +
+    'they come from the bucket\'s own request metrics and are only reported when that export is attached.');
+  out.push('');
+
   // --- Case ledger ----------------------------------------------------------
   out.push('## Case ledger');
   out.push('');
@@ -248,7 +323,12 @@ export function renderReport(runs: RunResult[], fio: FioResult[], runid: string)
   return out.join('\n');
 }
 
-export function renderSummary(runs: RunResult[], fio: FioResult[], runid: string) {
+export function renderSummary(
+  runs: RunResult[],
+  fio: FioResult[],
+  runid: string,
+  collect: CollectSummary[] = [],
+) {
   return {
     schema: 'uvbench/summary/v1',
     runid,
@@ -267,6 +347,7 @@ export function renderSummary(runs: RunResult[], fio: FioResult[], runid: string
       measurements: r.measurements,
     })),
     fio,
+    collect,
     ledger: {
       passed: runs.filter((r) => r.status === 'PASSED').length,
       failed: runs.filter((r) => r.status === 'FAILED').length,
@@ -289,10 +370,14 @@ function main(argv: string[]) {
   const runDir = join(dir, runid);
   const runs = loadRuns(runDir);
   const fio = loadFio(runDir);
+  const collect = summarizeCollect(runDir);
   mkdirSync(runDir, { recursive: true });
-  writeFileSync(join(runDir, 'REPORT.md'), renderReport(runs, fio, runid));
-  writeFileSync(join(runDir, 'summary.json'), JSON.stringify(renderSummary(runs, fio, runid), null, 2));
-  console.log(`wrote ${join(runDir, 'REPORT.md')} and summary.json (${runs.length} run files, ${fio.length} fio files)`);
+  writeFileSync(join(runDir, 'REPORT.md'), renderReport(runs, fio, runid, collect));
+  writeFileSync(join(runDir, 'summary.json'), JSON.stringify(renderSummary(runs, fio, runid, collect), null, 2));
+  console.log(
+    `wrote ${join(runDir, 'REPORT.md')} and summary.json ` +
+      `(${runs.length} run files, ${fio.length} fio files, ${collect.length} sampled hosts)`,
+  );
 }
 
 if (import.meta.main) main(process.argv.slice(2));

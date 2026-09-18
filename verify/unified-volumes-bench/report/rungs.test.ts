@@ -12,7 +12,10 @@ import {
   type RunResult,
   type Rung,
 } from './rungs.ts';
-import { renderReport } from './generate.ts';
+import { renderReport, summarizeCollect } from './generate.ts';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 function stats(p99: number) {
   return { count: 1000, discarded_warmup: 200, p50_ms: p99 / 4, p95_ms: p99 / 2, p99_ms: p99, max_ms: p99 * 2 };
@@ -189,5 +192,40 @@ describe('report hygiene', () => {
     ], 'uvbench-test');
     expect(md).toContain('NOT comparable');
     expect(md).toContain('not comparable to any end-to-end result');
+  });
+});
+
+describe('resource sampling summary', () => {
+  const dir = join(tmpdir(), `uvbench-collect-${Date.now()}`);
+
+  test('an unobserved field stays null and prints NOT MEASURED', () => {
+    mkdirSync(dir, { recursive: true });
+    // staging_bytes is null here: the host exposes no sync backlog. It must not become 0.
+    writeFileSync(
+      join(dir, 'collect-kalam.ndjson'),
+      [
+        JSON.stringify({ state: 'measured', load1: 3.5, dirty_kb: 2048, staging_bytes: null, filesystems: { '/': { free_pct: 62 }, '/mnt/bench-local': { free_pct: 88 } }, abort: null }),
+        JSON.stringify({ state: 'measured', load1: 9.1, dirty_kb: 8192, staging_bytes: null, filesystems: { '/': { free_pct: 41 }, '/mnt/bench-local': { free_pct: 12 } }, abort: ['root free 41% < 15%'] }),
+        JSON.stringify({ state: 'not_measured', reason: 'host unreachable' }),
+      ].join('\n'),
+    );
+    const [s] = summarizeCollect(dir);
+    expect(s.host).toBe('kalam');
+    expect(s.samples).toBe(2); // the unreachable sample is not counted as an observation
+    expect(s.peak_load1).toBe(9.1);
+    expect(s.min_root_free_pct).toBe(41);
+    expect(s.min_bench_free_pct).toBe(12);
+    expect(s.peak_dirty_mib).toBe(8);
+    expect(s.peak_staging_bytes).toBeNull();
+    expect(s.abort_events).toBe(1);
+
+    const md = renderReport([], [], 'uvbench-test', [s]);
+    expect(md).toContain('| kalam | 2 | 9.1 | 41 | 12 | 8 | NOT MEASURED | 1 |');
+    expect(md).toContain(`S3 request counts and cost drivers: ${NOT_MEASURED}`);
+  });
+
+  test('no samples at all prints NOT MEASURED rather than an empty table', () => {
+    const md = renderReport([], [], 'uvbench-test', []);
+    expect(md).toContain(`No host samples were collected: ${NOT_MEASURED}`);
   });
 });

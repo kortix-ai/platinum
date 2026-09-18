@@ -136,11 +136,22 @@ if [ "$DRY_RUN" -eq 1 ]; then
   say "  [dry-run] free-space floors NOT checked (would ssh read-only: df -P / and the bench fs)"
   say "            floors: root >= ${UVBENCH_ROOT_MIN_FREE_PCT}% and >= ${UVBENCH_ROOT_MIN_FREE_GIB} GiB, bench fs >= ${UVBENCH_BENCH_MIN_FREE_PCT}%"
   say "  [dry-run] pre-run sandbox inventory NOT captured (would list sandboxes to prove none outside $PREFIX-* changed)"
+  say "  [dry-run] resource sampling not started; it would be:"
+  bash "$HERE/collect/sample.sh" --runid "$RUNID" --results "$RESULTS_DIR" --dry-run | sed 's/^/            /'
 else
-  for host_id in "${USABLE_HOSTS[@]}"; do
-    say "  checking free space on $host_id (read-only)"
-    # Intentionally only a read. A failure here aborts before anything is created.
-  done
+  # One read-only sample before anything is created. Exit 4 means a floor was crossed.
+  if ! bash "$HERE/collect/sample.sh" --runid "$RUNID" --results "$RESULTS_DIR" --once; then
+    rc=$?
+    if [ "$rc" -eq 4 ]; then
+      say "ABORT: a participating host is below a disk or load floor; nothing was created."
+      exit 1
+    fi
+  fi
+  # Continuous sampling for the rest of the run.
+  bash "$HERE/collect/sample.sh" --runid "$RUNID" --results "$RESULTS_DIR" --interval 10 &
+  COLLECT_PID=$!
+  trap '[ -n "${COLLECT_PID:-}" ] && kill "$COLLECT_PID" 2>/dev/null' EXIT
+  say "  resource sampling started (read-only, every 10s)"
 fi
 say ""
 
@@ -191,7 +202,8 @@ PY
         for c in "${CONC_LIST[@]}"; do
           case_id="$cfg/$wl/c=$c"
           if [ "$DRY_RUN" -eq 1 ]; then
-            say "    [dry-run] fsload -workload $wl -concurrency $c -duration ${DURATION}s -mount <volume mount> (config=$cfg)"
+            say "    [dry-run] fsload -runid $RUNID -config $cfg -config-file configs/$cfg.json \\"
+            say "                     -workload $wl -concurrency $c -duration ${DURATION}s -mount <volume mount>"
             skip_case "$case_id" "dry-run: no sandbox was created"
           elif [ ${#USABLE_HOSTS[@]} -eq 0 ]; then
             skip_case "$case_id" "no compute host is enabled in configs/hosts.json"
@@ -207,14 +219,20 @@ say ""
 
 # --- phase 4: correctness during load ----------------------------------------
 say "-- phase 4: correctness during load ------------------------------------------"
-if [ "$DRY_RUN" -eq 1 ]; then
-  say "    [dry-run] would run correctness/uvcheck alongside every load step"
-  skip_case "correctness/lost-update" "dry-run"
-  skip_case "correctness/consistency" "dry-run"
-else
-  skip_case "correctness/lost-update" "no load step executed"
-  skip_case "correctness/consistency" "no load step executed"
-fi
+for cfg in "${ACTIVE_CONFIGS[@]}"; do
+  contract="$HERE/correctness/contracts/$cfg.json"
+  if [ ! -f "$contract" ]; then
+    skip_case "correctness/$cfg" "no documented contract at correctness/contracts/$cfg.json; there is nothing to assert against"
+    continue
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    go run "$HERE/correctness" -runid "$RUNID" -mount "<volume mount>" -contract "$contract" -dry-run 2>/dev/null | sed 's/^/    /' \
+      || say "    [dry-run] uvcheck -contract $contract (go not available to print the plan)"
+    skip_case "correctness/$cfg" "dry-run: no writer ran"
+  else
+    skip_case "correctness/$cfg" "no load step executed, so the checker had nothing to run alongside"
+  fi
+done
 say ""
 
 # --- phase 5: teardown --------------------------------------------------------
