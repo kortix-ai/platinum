@@ -12,7 +12,7 @@ mock.module('./config', () => ({
   ...realConfig,
   cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
 }));
-const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible, mergeSiblingRegions, __resetSiblingRegionsCacheForTests } = await import('./regionFanout');
+const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible, mergeSiblingRegions, __resetSiblingRegionsCacheForTests, SIBLING_REGIONS_FAIL_TTL_MS } = await import('./regionFanout');
 const { PROXY_HEADER } = await import('./crossRegionProxy');
 
 const ctx = (url: string, headers: Record<string, string> = {}) => ({
@@ -146,13 +146,25 @@ describe('the region picker shows the whole fleet', () => {
     expect(out.map((r: any) => r.region)).toEqual(['eu-west']);
   });
 
-  test('a rejected answer is NOT cached — the next caller asks again', async () => {
+  test('a refusal does not cost a dial per request', async () => {
+    // It used to: only a good answer was cached, so a sibling that kept saying
+    // 401 was re-dialled on every call — half a second of transatlantic round
+    // trip added to a cheap endpoint, forever.
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; return { ok: false, status: 401, json: async () => [] }; }) as any;
+    await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    expect(calls).toBe(1);
+  });
+
+  test('a refusal is forgotten quickly, so a good credential recovers', async () => {
     reply([], 401);
     await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    await new Promise((r) => setTimeout(r, SIBLING_REGIONS_FAIL_TTL_MS + 50));
     reply([{ region: 'us-east', label: 'US', gpuAvailable: false }]);
     const out = await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
     expect(out.map((r: any) => r.region)).toEqual(['eu-west', 'us-east']);
-  });
+  }, 10_000);
 
   test('a good answer IS cached — the hop is not paid per request', async () => {
     let calls = 0;
