@@ -428,7 +428,19 @@ else
 fi
 rm -f /tmp/big-$RUN.bin /tmp/back-$RUN.bin
 
+# Shared volumes are a fleet-wide flag living in the GLOBAL config table — the
+# same row every region reads. With it off there is no share mount to test, and
+# scoring checks 24/43/44 as failures says "this region is broken" when the
+# feature is simply not turned on anywhere. Ask the control plane, then skip
+# with the reason instead of guessing from a 404.
+SHARES_ON=$(curl -sS --max-time 10 -H "$H" "$API/internal/admin/config.json" 2>/dev/null \
+  | tr '}' '\n' | grep 'flags.shared_volumes_enabled' | grep -c '"value":true')
+[ "${SHARES_ON:-0}" = "0" ] && SHARE_WHY="flags.shared_volumes_enabled=false (fleet-wide)"
+
 # 24. share PUT 10 MB to virtio-fs, GET back, bytewise equal
+if [ "${SHARES_ON:-0}" = "0" ]; then
+  skip "24. share PUT/GET ${SIZE_MB}MB roundtrip" "$SHARE_WHY"
+else
 dd if=/dev/urandom of=/tmp/share-$RUN.bin bs=1M count=$SIZE_MB 2>/dev/null
 orig_hash=$(shasum -a 256 /tmp/share-$RUN.bin | awk '{print $1}')
 http_code -X POST -H "$H" --data-binary @/tmp/share-$RUN.bin "$API/v1/sandboxes/$SBX/share/put?path=big-$RUN.bin" > /tmp/scode.tmp
@@ -441,6 +453,7 @@ else
   nope "24. share PUT/GET ${SIZE_MB}MB roundtrip" "s=$scode orig=${orig_hash:0:12} back=${back_hash:0:12}"
 fi
 rm -f /tmp/share-$RUN.bin /tmp/share-back-$RUN.bin
+fi
 
 # 25. NUL in files path → 400 (real injection vector unlike `..` which just
 #     resolves to a guest absolute path; the guest IS the security boundary).
@@ -729,15 +742,21 @@ URL=$(printf '%s' "$exp" | grep -oE '"url":"[^"]+"' | cut -d'"' -f4)
 if [ -n "$URL" ]; then
   # Make a guest file the http server will serve
   http_code -X PUT -H "$H" --data-binary "hello-from-exposed" "$API/v1/sandboxes/$SBX/files?path=/tmp/index.html" >/dev/null
+  # The minted URL carries its auth token in the query string. Appending the
+  # path to it directly ("$URL/index.html") puts the path INSIDE the token —
+  # the edge rejects the token and answers its own 404, which reads as a broken
+  # preview when the preview is fine. Splice the path in before the query.
+  base=${URL%%\?*}
+  if [ "$base" = "$URL" ]; then hit="${base%/}/index.html"; else hit="${base%/}/index.html?${URL#*\?}"; fi
   # Hit it externally
   sleep 1
-  ext=$(curl -sSk --max-time 10 "$URL/index.html")
+  ext=$(curl -sSk --max-time 10 "$hit")
   if [ "$ext" = "hello-from-exposed" ]; then
     ok "41. exposed URL externally reachable" "got expected body"
   elif printf '%s' "$ext" | grep -q "hello-from-exposed"; then
     ok "41. exposed URL externally reachable" "body contains marker"
   else
-    nope "41. exposed URL externally reachable" "URL=$URL got=$(echo $ext | head -c80)"
+    nope "41. exposed URL externally reachable" "hit=$hit got=$(echo $ext | head -c80)"
   fi
 else
   skip "41. exposed URL externally reachable" "no URL minted"
@@ -765,6 +784,9 @@ else
 fi
 
 # 43. share — host PUT immediately visible inside guest via exec
+if [ "${SHARES_ON:-0}" = "0" ]; then
+  skip "43. share host->guest visibility (virtio-fs)" "$SHARE_WHY"
+else
 SH_KEY="visible-from-guest-$RUN"
 http_code -X POST -H "$H" --data-binary "$SH_KEY" "$API/v1/sandboxes/$SBX/share/put?path=visibility-test.txt" >/dev/null
 sleep 1
@@ -776,8 +798,12 @@ if printf '%s' "$guest_read" | grep -q "$SH_KEY"; then
 else
   nope "43. share host→guest visibility" "guest=$(echo $guest_read | head -c100)"
 fi
+fi
 
 # 44. share — guest writes via exec, host reads via /share/get
+if [ "${SHARES_ON:-0}" = "0" ]; then
+  skip "44. share guest->host visibility (virtio-fs)" "$SHARE_WHY"
+else
 GUEST_KEY="written-by-guest-$RUN"
 curl -sS -X POST -H "$H" -H "$JSON" \
   -d "{\"cmd\":[\"sh\",\"-c\",\"echo -n '$GUEST_KEY' > /mnt/pt-share/from-guest.txt\"],\"timeout_ms\":5000}" \
@@ -788,6 +814,7 @@ if [ "$host_read" = "$GUEST_KEY" ]; then
   ok "44. share guest→host visibility (virtio-fs)" "host reads what guest wrote"
 else
   nope "44. share guest→host visibility" "host=$host_read"
+fi
 fi
 
 # 45. metadata round-trip with special chars (emoji, quotes, slashes)
