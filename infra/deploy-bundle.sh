@@ -356,7 +356,22 @@ echo "▶ applying DB migrations (expand-only) before swap"
 # the outgoing blue/green color and run migrations with stale, non-owner
 # credentials. Fall back to a live process only for legacy hand-managed boxes
 # whose env file does not contain DATABASE_URL.
-PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
+# RESOLVE IT THE WAY SYSTEMD DOES. The unit loads /etc/platinum.env, then
+# /etc/platinum/node.env, so the per-node file WINS — that is the whole point of
+# the per-node override: one lane profile running a control plane in a second
+# region. This resolver only ever read the lane profile, so on a node that
+# overrides the endpoint it migrated the lane's database while the control plane
+# served from the node's. That is not a hypothetical: us-cp's lane profile names
+# a local rig and its node.env names us-east-2.pg.psdb.cloud.
+#
+# PT_MIGRATE_DATABASE_URL wins over both, for the common case where the runtime
+# role is deliberately not migration-capable (a managed provider's scoped
+# credential cannot run DDL) and migrations need an owner role against the same
+# database.
+PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum/node.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum/node.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
 if [ -z "\$PT_DBURL" ]; then
   PT_PID=\$(pgrep -f 'src/server.ts' | head -1)
   PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
@@ -386,9 +401,9 @@ if [ -n "\$PT_LIVE_PID" ] && [ "\${PT_ALLOW_DB_MISMATCH:-}" != "1" ]; then
       'const u=new URL(process.env.DATABASE_URL); console.log(u.hostname+"|"+decodeURIComponent(u.pathname.slice(1)))'; }
     PT_FILE_ID=\$(pt_dbid "\$PT_DBURL"); PT_LIVE_ID=\$(pt_dbid "\$PT_LIVEURL")
     if [ "\$PT_FILE_ID" != "\$PT_LIVE_ID" ]; then
-      echo "FATAL: /etc/platinum.env names a DIFFERENT database than the running control plane." >&2
-      echo "         env file: \$PT_FILE_ID" >&2
-      echo "         process:  \$PT_LIVE_ID" >&2
+      echo "FATAL: the resolved migration target is a DIFFERENT database than the running control plane." >&2
+      echo "         migrate target: \$PT_FILE_ID" >&2
+      echo "         control plane:  \$PT_LIVE_ID" >&2
       echo "       Migrating the first while the second serves traffic leaves the live database" >&2
       echo "       behind its own code, silently. Fix /etc/platinum.env, or set" >&2
       echo "       PT_ALLOW_DB_MISMATCH=1 if this deploy really is moving the endpoint." >&2
