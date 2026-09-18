@@ -57,6 +57,13 @@ export interface Config {
   billingCeilingCritPct: number;
   /** Seconds of unsettled watermark age at which to warn / page. */
   billingUnsettledWarnSec: number;
+  // Connections held by our processes at which db_conn_leak pages. Derived from
+  // the CP's pool size, because the number is an architecture fact, not a
+  // constant: 2026-09-17 PT_DB_POOL_MAX went 8 → 16 and a fixed 34 paged on the
+  // very next blue-green swap (35 held, all healthy). Healthy steady state is
+  // ~2×pool per colour, a swap doubles it, and one leaked colour on top of that
+  // is what a leak looks like — so 4×pool + 2 (8 → 34, the measured original).
+  dbConnLeakAt: number;
   billingUnsettledCritSec: number;
   /** Seconds since the spend-limit evaluator last swept, at which to page. */
   spendGateStaleSec: number;
@@ -142,6 +149,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // 3600 means it has been compounding for an hour and the drain rate (~15x
     // wall-clock) is no longer keeping up — or nothing is sampling at all.
     billingUnsettledWarnSec: num('PT_ALERT_BILLING_UNSETTLED_WARN_SEC', 900),
+    dbConnLeakAt: 4 * num('PT_DB_POOL_MAX', 8) + 2,
     billingUnsettledCritSec: num('PT_ALERT_BILLING_UNSETTLED_CRIT_SEC', 3600),
     // GATE_MAX_AGE_MS is 10 minutes: past it every cached verdict is discarded
     // and the gate answers "not over limit" for everyone. 15 minutes is one
@@ -1228,17 +1236,26 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           FROM app_config WHERE key = 'flags.bill_storage'
       )
       SELECT COALESCE(GREATEST(
-        (SELECT EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int
+        -- GREATEST with billable_since: settlement bills a sandbox that just
+        -- left a parked state from that instant, so its frozen watermark is not
+        -- a backlog and must not page.
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping')
+            -- Warm-pool VMs: the sampler's candidate query excludes them by this
+            -- exact predicate, so their watermark never moves and would page
+            -- with the pool VM's age on a fleet whose settlement is healthy.
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
-        (SELECT EXTRACT(EPOCH FROM (now() - MIN(COALESCE(w.storage_billed_through, w.billed_through))))::int
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
+                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id, f
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping', 'stopped')
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND COALESCE(s.disk_gb, 0) > 0)
       ), 0)::int AS n`],
     // The evaluator's own heartbeat. 0 when the key has never been written —
@@ -1446,9 +1463,9 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // healthy baseline ~84%. An alert that fires on the steady state is the noise
   // that trains people to ignore the channel — which is exactly what the stale
   // 16 became the moment the architecture moved beneath it.
-  if (m.ourDbConns >= 34)
+  if (m.ourDbConns >= cfg.dbConnLeakAt)
     alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
-      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~16, ~32 mid-deploy). `
+      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~${(cfg.dbConnLeakAt - 2) / 2}, ~${cfg.dbConnLeakAt - 2} mid-deploy). `
         + `A colour that leaked its pools exhausts the server, and exhaustion is silent: PgBouncer loses its `
         + `auth connection and serves the READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while `
         + `pg_is_in_recovery() still says primary and /health stays green. `

@@ -252,9 +252,8 @@ const QUARANTINE_BATCH = 500;
 // So half the limit (3.0 GiB) would sit ~15% above normal operation and stand
 // the sweep down on good nights. 0.75 — 4.5 GiB — is ~1.7x the measured healthy
 // peak, and still leaves 1.5 GiB of headroom below the 6 GiB the kernel kills
-// at. For scale, the growth this replaces ran at ~4.6 MB/s, so even an
-// unbounded regression takes minutes to cross that last 1.5 GiB and the check
-// below runs every ~23 s.
+// at. Manifest reads check this before every object: rapid allocation can
+// exhaust the remaining headroom within the old 100-manifest interval.
 const SWEEP_MEM_ABORT_FRACTION = 0.75;
 
 // The abort reason's stable prefix. reportAbort dispatches on it, so it is a
@@ -1405,7 +1404,8 @@ export async function quarantineInBatches(args: {
       try {
         relive = await args.revalidate();
       } catch (e: any) {
-        const reason = `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`;
+        const detail = String(e?.message ?? e);
+        const reason = detail.startsWith(MEM_ABORT) ? detail : `live-set revalidation failed (abort, fail-closed): ${detail}`;
         console.warn(`[cas-gc-s3] stopping after ${moved} of ${args.keys.length}: ${reason}`);
         return { moved, skippedRelive, stoppedBy: reason };
       }
@@ -1440,11 +1440,12 @@ export function mergeQuarantineStop(
   return finalDeleteStop ?? stoppedBy;
 }
 
-export type QuarantineStopKind = 'duration' | 'lease' | 'gate' | undefined;
+export type QuarantineStopKind = 'duration' | 'lease' | 'memory' | 'gate' | undefined;
 export function quarantineStopKind(stop: string | undefined): QuarantineStopKind {
   if (!stop) return undefined;
   if (stop.startsWith(SWEEP_DURATION_ABORT)) return 'duration';
   if (stop.startsWith(SWEEP_LEASE_ABORT)) return 'lease';
+  if (stop.startsWith(MEM_ABORT)) return 'memory';
   return 'gate';
 }
 
@@ -1489,16 +1490,15 @@ async function runCasChunkGcInner(
         ms: Date.now() - t0 };
     }
     const m = manifests[i]!;
-    // Every 100 manifests: ~54 cgroup reads across the whole phase, against a
-    // phase that issues 5,390 network GETs. The cost is not measurable and the
-    // check is what keeps a bad day from becoming an outage.
-    if (i > 0 && i % 100 === 0) {
-      const stop = sweepMemoryAbort(await readOwnMemory());
-      if (stop) {
-        return { ...base, liveManifests: manifests.length,
-          reason: `${stop} — stopped after ${i} of ${manifests.length} manifests, nothing deleted; next run retries`,
-          ms: Date.now() - t0 };
-      }
+    // Check before EVERY manifest, including the first. Up to 100 bounded
+    // 64 MiB bodies plus their decoded/parsed copies can exceed the cgroup
+    // limit between the former checkpoints. A sweep must yield its headroom
+    // to serving requests before it starts another allocation.
+    const stop = sweepMemoryAbort(await readOwnMemory());
+    if (stop) {
+      return { ...base, liveManifests: manifests.length,
+        reason: `${stop} — stopped after ${i} of ${manifests.length} manifests, nothing deleted; next run retries`,
+        ms: Date.now() - t0 };
     }
     // A manifest in ANOTHER region's bucket is not ours to read, and not ours
     // to protect: with region-local storage its chunks live in that bucket too,
@@ -1666,6 +1666,8 @@ async function runCasChunkGcInner(
         // Not ours to read and not ours to protect — same reasoning as phase 2.
         if (m.bucket && m.bucket !== cfg.bucket) continue;
         if (!isNewReference(m, ingestedAt)) continue;
+        const memoryStop = sweepMemoryAbort(await readOwnMemory());
+        if (memoryStop) throw new Error(memoryStop);
         // Any failure here THROWS, which stops the run. A manifest we could not
         // read may reference any orphan in this list.
         const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
@@ -1718,7 +1720,7 @@ async function runCasChunkGcInner(
         ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
         orphans: orphanKeys.length, skippedFresh, skippedRelive, bytesOrphan,
         otherBuckets: [...otherBuckets],
-        reason: stopKind === 'duration' || stopKind === 'lease'
+        reason: stopKind === 'duration' || stopKind === 'lease' || stopKind === 'memory'
           ? gateStop : `quarantine gate closed: ${gateStop}`,
         ms: Date.now() - t0,
       };
@@ -1763,6 +1765,10 @@ async function runCasChunkGcInner(
         `the S3 chunk sweep stopped after losing its database lease (${freed} of ${orphanKeys.length} moved): `
         + `${gateStop}. The run fenced itself before any further source deletes; the next fresh sweep will `
         + 'rebuild its live set and retry the remaining backlog.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    } else if (quarantineStopKind(gateStop) === 'memory') {
+      capabilityLost('cas.gc.memory',
+        `the S3 chunk sweep stopped on memory pressure after moving ${freed} of ${orphanKeys.length} chunks: ${gateStop}`,
         { reason: gateStop, moved: freed, planned: orphanKeys.length });
     } else {
       capabilityLost('cas.gc.gated',
