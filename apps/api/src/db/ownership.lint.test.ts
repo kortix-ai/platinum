@@ -55,7 +55,12 @@ const ALLOWLIST = new Set<string>([
   'api/hosts.ts:orgSecrets',
   'api/auth.ts:apiKeys',
   'api/apps.ts:apps', 'apps/rollout.ts:apps', 'api/providers.ts:cloudProviders',
-  'config.ts:appConfig',
+  // config.ts:appConfig is GONE from this list on purpose: setConfig,
+  // editConfigDoc and resetConfig now write through dbGlobal, so a regional
+  // control plane can edit a flag, a limit or the region map. What is left on
+  // `db` there is the two billing paired keys, whose transaction also closes
+  // REGIONAL billing segments — refuseCrossRegionPairedEdit() keeps that path
+  // in the home region, where the two databases are the same one.
 ]);
 
 // Raw SQL reaches the same tables the drizzle helpers do, and the regex above

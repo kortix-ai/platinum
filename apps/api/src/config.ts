@@ -15,6 +15,8 @@
 // change propagates fleet-wide within REFRESH_MS.
 
 import { db } from './db/client';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { isHomeRegion, PT_HOME_REGION } from './cpRegion';
 import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { accumulatorsReadiness } from './accumulatorsReadiness';
@@ -2620,6 +2622,7 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
   refuseFreeformCutover(key, updatedBy);
+  refuseCrossRegionPairedEdit(key);
   let old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
   // on must not bill that week. A persisted epoch floors each later settlement,
@@ -2651,13 +2654,47 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
         .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
     });
   } else {
-    await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+    // app_config is a GLOBAL table: the write goes to the global database, not
+    // to this region's read-only replica of it. Writing through `db` worked
+    // only in the home region — anywhere else the regional REVOKE (see
+    // scripts/regional-grants.ts) turned every config edit into a raw
+    // "permission denied for table app_config", so an operator on a regional
+    // admin could not change a flag, a limit or the region map at all.
+    // `dbGlobal` is `db` in a single-database deployment, so this is a no-op
+    // there.
+    await dbGlobal.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
       .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   }
   if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${value}): ` +
     `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
+  // loadConfig() reads this region's REPLICA of app_config. The row was just
+  // written to the global primary, so on a regional control plane it is one
+  // replication lag away — the admin's own next request would answer with the
+  // pre-edit value and read as "the write did nothing". The value was already
+  // validated above, so seed it: fleet-wide convergence still happens on the
+  // normal refresh, but the writing instance is instant, which is what the
+  // endpoint has always promised.
+  cache.set(key, value as any);
   return { old, value };
+}
+
+/**
+ * The two billing keys move a boundary that only the home region can move: the
+ * transition closes open segments and bumps open_ver in `billing_usage_segments`
+ * — a REGIONAL table — inside the same transaction as the config write, under
+ * the lock a settlement takes. From another region those two halves would land
+ * in two different databases and could not be one decision. Refuse in words
+ * instead of failing later on a permission error that names a table.
+ */
+function refuseCrossRegionPairedEdit(key: string): void {
+  if (!BILLING_PAIRED_KEYS.has(key)) return;
+  if (!GLOBAL_DB_IS_SEPARATE || isHomeRegion()) return;
+  throw new Error(
+    `${key} can only be changed from the home region (${PT_HOME_REGION}): the transition closes this `
+    + 'region\'s open billing segments in the same transaction as the config write, and a regional '
+    + 'control plane cannot hold both. Every other config key is editable from any region.',
+  );
 }
 
 /**
@@ -2680,7 +2717,7 @@ export async function mergeJsonConfig(
   if (!def || def.type !== 'json') throw new Error(`unknown JSON config key: ${key}`);
   let old: Record<string, unknown> = {};
   let value: Record<string, unknown> = {};
-  await db.transaction(async (tx) => {
+  await dbGlobal.transaction(async (tx) => {
     // `FOR UPDATE` cannot lock an absent override row. Serialize by the
     // immutable config key first so two first-tier/org edits merge against the
     // same post-default JSON instead of racing two last-writer-wins upserts.
@@ -2702,6 +2739,7 @@ export async function mergeJsonConfig(
       .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   });
   await loadConfig();
+  cache.set(key, value as any);   // see setConfig: the replica is one lag behind
   return { old, value };
 }
 
@@ -2714,6 +2752,7 @@ export async function mergeJsonConfig(
 export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
+  refuseCrossRegionPairedEdit(key);
   // A RESET IS A WRITE. It was not going through either refusal, so
   // `DELETE /internal/admin/config/billing.compact_read_from` -- the ordinary
   // "put billing config back to defaults" gesture -- unset the coverage boundary
@@ -2746,11 +2785,12 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
       await tx.delete(appConfig).where(eq(appConfig.key, key));
     });
   } else {
-    await db.delete(appConfig).where(eq(appConfig.key, key));
+    await dbGlobal.delete(appConfig).where(eq(appConfig.key, key));
   }
   if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${def.default}): ` +
     `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
+  cache.delete(key);   // the override is gone; the writer must read the default now
 }
 
 // ── the billing write mode, as a snapshot ──────────────────────────────────
