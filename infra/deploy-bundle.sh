@@ -457,9 +457,9 @@ esac
 # PT_MIGRATE_ALLOW_SKIPPED is forwarded so the migrator's silent-skip gate has a
 # reachable override. It blocks the deploy without one, which is the point: a
 # deploy that swaps onto a schema the tree does not describe is how us-east came
-# to answer every create with `column "billable_since" ... does not exist`.
+# to answer every create with \`column "billable_since" ... does not exist\`.
 # psql and the JS driver disagree about one parameter. A managed provider hands
-# out `?sslmode=verify-full&sslrootcert=system`; psql needs the sslrootcert to
+# out \`?sslmode=verify-full&sslrootcert=system\`; psql needs the sslrootcert to
 # find a trust store at all, and postgres.js does not know the key, forwards it
 # as a server setting, and the connection dies with
 #   unrecognized configuration parameter "sslrootcert"
