@@ -51,14 +51,16 @@
       "enabled": true,
       "bench_fs": "/mnt/bench-file",
       "fs_type": "virtiofs",
-      "failure_domain": "UNVERIFIED",
-      "failure_domain_verified": false,
-      "failure_domain_note": "virtiofs backend not traced to physical media; must not be counted as an independent domain"
+      "failure_domain": "NOT-INDEPENDENT",
+      "failure_domain_verified": true,
+      "failure_domain_note": "traced 2026-09-19: /mnt/bench-file is virtiofs with a hypervisor-supplied tag (73519ac5-...), and the root disk is Scaleway Block Storage (MODEL=sbs, ROTA=1), i.e. network-attached. Neither is local media and neither is independent of the provider storage fabric. This host must never be counted as a replica failure domain."
     }
   ],
   "object_storage": {
     "bucket": "platinum-storage-bench-disposable",
     "prefix_template": "uvbench/{runid}/",
-    "forbidden_buckets": ["platinum-local-storage"]
+    "forbidden_buckets": [
+      "platinum-local-storage"
+    ]
   }
 }
