@@ -1,0 +1,64 @@
+{
+  "schema": "uvbench/hosts/v1",
+  "_comment": "enabled:false is a hard refusal, not a hint. The harness will not target a disabled host.",
+  "hosts": [
+    {
+      "id": "allen-metal",
+      "role": "compute",
+      "ssh": "ubuntu@100.85.91.114",
+      "tailnet": "100.85.91.114",
+      "enabled": false,
+      "disabled_reason": "currently serving another rig; do not point load at it",
+      "bench_fs": null,
+      "failure_domain": "scaleway-fr-par-em"
+    },
+    {
+      "id": "pt-jfs-b",
+      "role": "compute",
+      "ssh": "ubuntu@100.84.113.65",
+      "tailnet": "100.84.113.65",
+      "enabled": false,
+      "disabled_reason": "em-trusting-jang currently serving another rig; do not point load at it",
+      "bench_fs": null,
+      "failure_domain": "scaleway-fr-par-em"
+    },
+    {
+      "id": "midday-hot-storage",
+      "role": "storage",
+      "ssh": "ubuntu@100.110.106.21",
+      "tailnet": "100.110.106.21",
+      "enabled": true,
+      "bench_fs": "/mnt/bench-raid",
+      "md_device": "md0",
+      "requires_mdstat_clean": true,
+      "failure_domain": "midday-chassis",
+      "failure_domain_verified": true
+    },
+    {
+      "id": "kalam",
+      "role": "aux",
+      "ssh": "root@51.159.174.91",
+      "enabled": true,
+      "bench_fs": "/mnt/bench-local",
+      "fs_type": "xfs",
+      "failure_domain": "kalam-chassis",
+      "failure_domain_verified": true
+    },
+    {
+      "id": "carson",
+      "role": "aux",
+      "ssh": "root@151.115.149.209",
+      "enabled": true,
+      "bench_fs": "/mnt/bench-file",
+      "fs_type": "virtiofs",
+      "failure_domain": "UNVERIFIED",
+      "failure_domain_verified": false,
+      "failure_domain_note": "virtiofs backend not traced to physical media; must not be counted as an independent domain"
+    }
+  ],
+  "object_storage": {
+    "bucket": "platinum-storage-bench-disposable",
+    "prefix_template": "uvbench/{runid}/",
+    "forbidden_buckets": ["platinum-local-storage"]
+  }
+}

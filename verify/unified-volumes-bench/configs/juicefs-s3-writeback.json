@@ -1,0 +1,19 @@
+{
+  "schema": "uvbench/config/v1",
+  "id": "juicefs-s3-writeback",
+  "label": "Shared Volume, JuiceFS over S3, writeback cache ON",
+  "hosts": ["midday-hot-storage"],
+  "volume_type": "shared",
+  "close_implies": "D1",
+  "close_implies_note": "close() returns on the local staging write. D3 is reached asynchronously and must be polled; it is never implied by close().",
+  "failure_domain": "scaleway-fr-par-s3",
+  "failure_domain_verified": true,
+  "rungs": {
+    "D0": { "state": "measurable", "observer": "fsload" },
+    "D1": { "state": "measurable", "observer": "fsload" },
+    "D2": { "state": "unavailable", "reason": "one object-store region configured; a second independent domain is not provisioned for this run" },
+    "D3": { "state": "measurable", "observer": "collect", "caveat": "observed by polling the upload backlog, not by close()" },
+    "V1": { "state": "measurable", "observer": "k6" },
+    "V2": { "state": "measurable", "observer": "k6" }
+  }
+}
