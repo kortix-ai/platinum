@@ -182,7 +182,7 @@ PY
           else
             run_or_echo k6 run --vus "$c" --duration "${DURATION}s" \
               -e UVBENCH_RUNID="$RUNID" -e UVBENCH_CONFIG="$cfg" -e UVBENCH_WORKLOAD="$wl" \
-              -e UVBENCH_RESULTS="$RESULTS_DIR" "$HERE/k6/volumes-api.js" \
+              -e UVBENCH_RESULTS="$RESULTS_DIR" -e UVBENCH_CONCURRENCY="$c" "$HERE/k6/volumes-api.js" \
               && pass_case "$case_id" || fail_case "$case_id" "k6 thresholds failed or the script errored"
           fi
         done
