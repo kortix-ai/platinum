@@ -91,6 +91,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/{id}/files/replace': 'Find-and-replace across files (sed -E)',
   'GET /v1/sandboxes/{id}/files/watch':    'Watch a directory for changes (SSE)',
   'GET /v1/audit':                         'Org audit log (owner/admin; filters + pagination)',
+  'GET /v1/volumes/limits':                'Volume capacity policy for this org (GiB)',
 };
 
 function operationId(method: string, path: string): string {

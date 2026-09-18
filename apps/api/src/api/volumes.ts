@@ -77,6 +77,12 @@ import { findJuicefsOperationReplay, getOrCreateJuicefsOperation, JuicefsFilesys
 import { sha256hex } from '../idempotency';
 import { admitJuicefsClientCheckpoint } from '../juicefsCheckpointProtocol';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
+import {
+  assertVolumeCapacityWithinMax,
+  effectiveVolumeCapacityLimits,
+  volumeCapacityBytes,
+  volumeCapacityLimitResponse,
+} from '../volumeCapacity';
 
 // Keep this aligned with hostCommandPolicy's volume.shared_* visibility
 // budget. A shorter HTTP wait is not a failure: the command can still finish
@@ -266,6 +272,34 @@ function createVolumeDriver(body: { type?: 'local' | 'shared'; driver?: VolumeDr
   return { type, driver };
 }
 
+/**
+ * THE capacity refusal, in one place, for every driver.
+ *
+ * Returns the 413 to send, or null when the request is admitted. It is a
+ * courtesy check: each product's admission transaction asserts the same rule
+ * again under its own org lock, which is the fence a non-HTTP caller meets.
+ * This one exists so the refusal arrives before any driver work and carries
+ * the numbers the caller needs (requested, permitted, unit).
+ *
+ * WHERE IT IS CALLED MATTERS. A durable create that was already accepted must
+ * stay replayable: a retry after a lost response has to recover its operation,
+ * not meet a ceiling the operator lowered in between. So on the JuiceFS path
+ * this runs AFTER the idempotency replay probe, exactly as the product gate
+ * does, and never turns an accepted 202 into a later 413.
+ */
+function refuseOversizedCapacity(
+  c: any, orgId: string, requestedGib: number, options: { currentGib?: number } = {},
+): Response | null {
+  try {
+    assertVolumeCapacityWithinMax(orgId, requestedGib, options);
+    return null;
+  } catch (error) {
+    const limited = volumeCapacityLimitResponse(error);
+    if (limited) return c.json(limited.body, limited.status as any);
+    throw error;
+  }
+}
+
 function juicefsLifecycleError(c: any, error: unknown): Response | null {
   const limited = juicefsVolumeLimitResponse(error);
   if (limited) return c.json(limited.body, limited.status as any);
@@ -435,6 +469,47 @@ const CreateBody = z.object({
 
 export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
+  // THE EFFECTIVE CAPACITY POLICY, read by the thing that has to obey it.
+  //
+  // A dashboard create form, an SDK and the CLI all need to know how big a
+  // Volume may be before they ask for one. Every one of them previously had to
+  // hardcode a number, which is a constant that drifts the moment an operator
+  // moves the server-side maximum: the form keeps offering a size the API now
+  // refuses, and the customer meets the ceiling as a failed request instead of
+  // a disabled control. This endpoint is the single source that resolution
+  // comes from — the SAME resolver admission calls, so the two can never
+  // disagree.
+  //
+  // Org-scoped and deliberately thin. It answers what THIS organization may do:
+  // no host topology, no fleet capacity, no engine names, no other org's
+  // policy, and no indication of where in the configuration the number came
+  // from (that is an operator question, answered by the admin surface).
+  //
+  // Units are GiB, meaning 2^30 bytes, and the byte counts are published
+  // alongside so no client has to perform the multiplication itself.
+  .get('/limits', (c) => {
+    const auth = c.get('auth');
+    const isAdmin = auth.role === 'admin';
+    const capacity = effectiveVolumeCapacityLimits(auth.orgId);
+    return c.json({
+      capacity: {
+        default_gib: capacity.defaultGib,
+        max_gib: capacity.maxGib,
+        unit: 'GiB' as const,
+        default_bytes: volumeCapacityBytes(capacity.defaultGib),
+        max_bytes: volumeCapacityBytes(capacity.maxGib),
+      },
+      // What this organization is permitted to create at all. Same booleans
+      // GET /availability publishes as `enabled`, repeated here so a client
+      // that only wants policy does not have to probe backing-service health.
+      permitted: {
+        local: localVolumesEnabled(auth.orgId, isAdmin),
+        shared: sharedVolumesEnabled(auth.orgId, isAdmin),
+        juicefs: juicefsVolumesEnabled(auth.orgId, isAdmin),
+      },
+    });
+  })
+
   // Tenant-safe product availability. Feature grants answer whether an
   // organization may use a storage product; this endpoint separately answers
   // whether the backing service can accept a new operation right now. Keep the
@@ -510,6 +585,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? await db.select().from(volumes).where(eq(volumes.id, earlyReplay.volumeId)).limit(1) : [];
         return c.json(juicefsCreateReplayBody(earlyReplay, replayed ?? null), juicefsReplayStatus(earlyReplay));
       }
+      // After the replay probe, for the reason refuseOversizedCapacity spells
+      // out: an already-accepted create must stay recoverable.
+      const oversized = refuseOversizedCapacity(c, auth.orgId, body.size_gb);
+      if (oversized) return oversized;
       if (!juicefsVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       if (!body.inode_quota) return c.json({ error: 'inode_quota is required for JuiceFS volumes', code: 'inode_quota_required' }, 400);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -541,6 +620,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           insertPending: async (tx) => {
             await tx.insert(volumes).values({
               id, orgId: auth.orgId, name, type: 'shared', driver: 'juicefs',
+              // Every row written from here on is one product: a Volume. The
+              // driver stays the operational truth; `kind` is the word a
+              // tenant reads, and a NULL here is what marks a legacy row.
+              kind: 'volume',
               sizeGb: body.size_gb, inodeQuota: body.inode_quota, state: 'pending',
               backingType: 'juicefs', mountPath: null, storageConfigFingerprint: namespaceFingerprint,
             });
@@ -571,6 +654,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return c.json(juicefsCreateReplayBody(operation, replayed ?? null), juicefsReplayStatus(operation));
         }
       } catch (error) {
+        const capped = volumeCapacityLimitResponse(error);
+        if (capped) return c.json(capped.body, capped.status as any);
         const response = juicefsLifecycleError(c, error);
         if (response) return response;
         if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
@@ -582,6 +667,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id, name, type: 'shared', driver: 'juicefs', size_gb: body.size_gb, inode_quota: body.inode_quota, state: 'pending', operation_id: operation.id }, 202);
     }
 
+    // Neither of the two remaining drivers carries a durable retry identity, so
+    // there is no accepted request to protect and the ceiling applies up front.
+    const oversized = refuseOversizedCapacity(c, auth.orgId, body.size_gb);
+    if (oversized) return oversized;
+
     if (requested.driver === 'object_fuse') {
       if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
       // Validate the dedicated configuration before admitting an otherwise
@@ -591,6 +681,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try {
         await createSharedVolumeWithLimits({ id, orgId: auth.orgId, name, sizeGiB: body.size_gb, storageConfigFingerprint });
       } catch (error) {
+        const capped = volumeCapacityLimitResponse(error);
+        if (capped) return c.json(capped.body, capped.status as any);
         const limited = sharedVolumeLimitResponse(error);
         if (limited) return c.json(limited.body, limited.status as any);
         if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
@@ -648,7 +740,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             await tx.insert(volumes).values({
               id, orgId: auth.orgId, hostId,
               name, type: 'local', sizeGb: body.size_gb, mountPath: resolvedMountPath,
-              driver: 'local', state: 'pending',
+              // A host-local backing file is still one product: a Volume. Its
+              // single-host pinning is published as `placement`, not as a
+              // second kind of thing for a customer to learn.
+              driver: 'local', kind: 'volume', state: 'pending',
             });
           } catch (error) {
             if (isDuplicateVolumeName(error)) { duplicateName = true; }
@@ -658,6 +753,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     } catch (error) {
       if (duplicateName) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+      const capped = volumeCapacityLimitResponse(error);
+      if (capped) return c.json(capped.body, capped.status as any);
       const limited = localVolumeLimitResponse(error);
       if (limited) return c.json(limited.body, limited.status as any);
       throw error;
@@ -1055,6 +1152,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ size_gb: z.number().int().min(1).max(8192) }).parse(await c.req.json().catch(() => ({})));
     const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    // Resize-UP only, for every driver. Passing the volume's current declared
+    // capacity is what makes a lowered maximum non-retroactive: a volume that
+    // is already larger keeps working and may still be resized DOWN to any
+    // legal value — only growth past the ceiling is refused.
+    const oversized = refuseOversizedCapacity(c, v.orgId, body.size_gb, { currentGib: v.sizeGb });
+    if (oversized) return oversized;
     if (v && volumeDriver(v) === 'juicefs') {
       let idempotencyKey: string; try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); } catch (error) { return juicefsLifecycleError(c, error)!; }
       const resizeRequest = { volumeId: v.id, sizeGb: body.size_gb };
@@ -1140,10 +1243,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (v.type !== 'shared') return c.json({ error: 'online Local Volume resize is not supported' }, 409);
     if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
     try {
-      await resizeSharedVolumeWithLimits({ orgId: v.orgId, volumeId: v.id, sizeGiB: body.size_gb });
+      await resizeSharedVolumeWithLimits({ orgId: v.orgId, volumeId: v.id, sizeGiB: body.size_gb, currentGiB: v.sizeGb });
       await audit(auth, 'shared_volume.resize', v.id, c, { previous_size_gib: v.sizeGb, size_gib: body.size_gb }, v.orgId);
       return c.json({ id: v.id, size_gb: body.size_gb });
     } catch (error) {
+      const capped = volumeCapacityLimitResponse(error);
+      if (capped) return c.json(capped.body, capped.status as any);
       return sharedFileError(c, error);
     }
   })
@@ -1558,7 +1663,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return Boolean(prior);
       }, insertPending: async (tx) => {
         const [snap] = await tx.select().from(volumeSnapshots).where(and(eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.driver, 'juicefs'), eq(volumeSnapshots.state, 'ready'))).limit(1).for('update'); if (!snap) throw new JuicefsVolumeLimitError('juicefs_snapshot_not_ready', 'ready JuiceFS checkpoint not found');
-        await tx.insert(volumes).values({ id: targetId, orgId: v.orgId, name: targetName, type: 'shared', driver: 'juicefs', sizeGb: v.sizeGb, inodeQuota: v.inodeQuota, state: 'restoring', backingType: 'juicefs', storageConfigFingerprint: namespaceFingerprint, generation: v.generation });
+        await tx.insert(volumes).values({ id: targetId, orgId: v.orgId, name: targetName, type: 'shared', driver: 'juicefs', kind: 'volume', sizeGb: v.sizeGb, inodeQuota: v.inodeQuota, state: 'restoring', backingType: 'juicefs', storageConfigFingerprint: namespaceFingerprint, generation: v.generation });
         const r = await getOrCreateJuicefsOperation(tx, { orgId: v.orgId, kind: 'restore', idempotencyKey, request: restoreRequest, expected: { sourceVolumeId: v.id, targetVolumeId: targetId, snapshotId, sourceGeneration: snap.sourceGeneration, targetGeneration: v.generation, volumeGeneration: v.generation, targetQuotaBytes: v.sizeGb * JUICEFS_GIB, targetInodeQuota: v.inodeQuota, targetName }, volumeId: v.id, targetVolumeId: targetId, snapshotId, hostId: host.id });
         // Lock the immutable checkpoint before the first restore operation
         // exists, then insert the complete target/snapshot/generation graph in

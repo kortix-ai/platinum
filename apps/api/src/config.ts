@@ -159,6 +159,9 @@ const TIER_NUMERIC_FIELDS = new Set([
   'localVolumeMaxSnapshotsPerVolume', 'localVolumeMaxMountedPerSandbox',
   'localVolumeCreatePerMinute', 'localVolumeCreatePerHour',
   'localVolumeSnapshotPerTenMinutes', 'localVolumeSnapshotPerDay',
+  // Engine-independent customer-facing capacity policy. Both carry GiB (2^30
+  // bytes), which is what the `Gib` suffix means everywhere in this file.
+  'volumeCapacityMaxGib', 'volumeCapacityDefaultGib',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -201,6 +204,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'localVolumeAllowCreate', 'localVolumeCreatePerMinute',
   'localVolumeCreatePerHour', 'localVolumeSnapshotPerTenMinutes',
   'localVolumeSnapshotPerDay',
+  // Engine-independent capacity policy. A per-org entry may RAISE or LOWER the
+  // effective maximum; the global key is only the default.
+  'volumeCapacityMaxGib', 'volumeCapacityDefaultGib',
   // JuiceFS. Every field below was missing, so this endpoint answered
   // `field "juicefsVolumeMaxRwAttachments" is not patchable` for all of them
   // while the whole-map PUT is 409-refused by design — leaving direct SQL as
@@ -253,6 +259,30 @@ export const LOCAL_VOLUME_HARD_CEILINGS = {
   localVolumeSnapshotPerTenMinutes: 10,
   localVolumeSnapshotPerDay: 100,
 } as const;
+
+/**
+ * Outer bound on the customer-facing capacity policy, in GiB (2^30 bytes).
+ *
+ * 8192 is not a round number picked for looks: it is exactly what the public
+ * `size_gb` request schema accepts (`z.number().int().min(1).max(8192)`), so a
+ * configured maximum above it would be a limit no request could ever reach —
+ * an admin control that silently does nothing. Keeping the two equal means the
+ * Admin panel can never express a capacity the API would reject anyway.
+ */
+export const VOLUME_CAPACITY_HARD_CEILINGS = {
+  volumeCapacityMaxGib: 8_192,
+  volumeCapacityDefaultGib: 8_192,
+} as const;
+
+/** A pre-filled default larger than the maximum is a form that cannot submit. */
+function volumeCapacityBundleError(at: string, bundle: Record<string, unknown>): string | null {
+  const maximum = bundle.volumeCapacityMaxGib;
+  const preset = bundle.volumeCapacityDefaultGib;
+  if (typeof maximum === 'number' && typeof preset === 'number' && preset > maximum) {
+    return `${at}.volumeCapacityDefaultGib cannot exceed volumeCapacityMaxGib`;
+  }
+  return null;
+}
 
 function localVolumeBundleError(at: string, bundle: Record<string, unknown>): string | null {
   const num = (f: string) => (typeof bundle[f] === 'number' ? bundle[f] as number : undefined);
@@ -332,6 +362,11 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
       juicefsGitProjectMaxSizeGiB: 8_192,
       juicefsGitProjectMaxTotalGiB: 65_536,
       juicefsGitProjectMaxInodes: 100_000_000,
+      // Same outer bound as the `size_gb` wire field accepts. A per-org
+      // override may raise the effective maximum above the global default,
+      // but never past what the request schema can carry.
+      volumeCapacityMaxGib: VOLUME_CAPACITY_HARD_CEILINGS.volumeCapacityMaxGib,
+      volumeCapacityDefaultGib: VOLUME_CAPACITY_HARD_CEILINGS.volumeCapacityDefaultGib,
     };
     if (maximums[field] !== undefined && raw > maximums[field]!) {
       return `${at}.${field} exceeds the hard safety maximum ${maximums[field]}`;
@@ -557,7 +592,8 @@ export function validateTiers(v: unknown): string | null {
     }
     const contradictory = sharedVolumeBundleError(at, bundle as Record<string, unknown>)
       ?? juicefsVolumeBundleError(at, bundle as Record<string, unknown>)
-      ?? localVolumeBundleError(at, bundle as Record<string, unknown>);
+      ?? localVolumeBundleError(at, bundle as Record<string, unknown>)
+      ?? volumeCapacityBundleError(at, bundle as Record<string, unknown>);
     if (contradictory) return contradictory;
   }
   return null;
@@ -594,7 +630,8 @@ export function validateOrgOverrides(v: unknown): string | null {
     }
     const contradictory = sharedVolumeBundleError(at, entry as Record<string, unknown>)
       ?? juicefsVolumeBundleError(at, entry as Record<string, unknown>)
-      ?? localVolumeBundleError(at, entry as Record<string, unknown>);
+      ?? localVolumeBundleError(at, entry as Record<string, unknown>)
+      ?? volumeCapacityBundleError(at, entry as Record<string, unknown>);
     if (contradictory) return contradictory;
   }
   return null;
@@ -998,6 +1035,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.storage_node_min_free_gib': { type: 'number', default: 50, min: 0, max: 1_048_576, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a storage node AFTER a placement. Admission fails closed when the node\'s telemetry is missing or stale.' },
   'limits.storage_node_min_free_pct': { type: 'number', default: 10, min: 0, max: 90, category: 'limits', description: 'Percentage of a storage node\'s capacity that must remain free AFTER a placement. Applied together with the absolute floor; the stricter of the two wins.' },
   'limits.storage_node_telemetry_max_age_seconds': { type: 'number', default: 120, min: 5, max: 86_400, category: 'limits', description: 'How old a storage node\'s last heartbeat may be and still support a placement decision. Past it the node is not a candidate at all — usage numbers older than this describe the box as it was, not as it is, and admitting on them is how a node is filled past its floor.' },
+  // ── Volume capacity, in GiB, for every storage engine ──────────────────────
+  //
+  // UNITS. The wire field is `size_gb` and it has always meant GiB (2^30
+  // bytes) — JUICEFS_GIB and sharedVolumeQuota.GIB both multiply by 1024^3.
+  // The wire name is frozen for compatibility; every NEW field spells the unit
+  // it carries, so `*_gib` is 2^30 bytes and `*_bytes` is bytes. There is no
+  // decimal gigabyte anywhere in this product.
+  //
+  // These two are the CUSTOMER-FACING capacity policy, deliberately separate
+  // from the per-engine tier caps (localVolumeMaxSizeGiB and friends). Those
+  // ration an engine; this one answers "how big may a Volume be", which is the
+  // question the dashboard's create form and the SDKs ask. Both gates apply:
+  // whichever refuses first refuses.
+  'limits.volume_capacity_max_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Largest capacity (GiB, 2^30 bytes) a Volume may be CREATED at, or grown to by resize, for any storage engine. Lowering it never shrinks or breaks an existing volume: it is enforced only at create and at resize-up, so a larger volume keeps working, stays attachable, and may still be resized DOWN. Per-org raise or lower via limits.org_overrides[org].volumeCapacityMaxGib (or its tier bundle).' },
+  'limits.volume_capacity_default_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Capacity (GiB, 2^30 bytes) a create form should pre-fill when the caller expresses no preference. ADVISORY ONLY: it is never substituted for a size the caller actually sent, and it does NOT change what POST /v1/volumes does when size_gb is omitted — that request-schema default is unchanged. It is clamped to the effective maximum on read, so a form can never open pre-filled with a value the next call would refuse. Per-org via limits.org_overrides[org].volumeCapacityDefaultGib (or its tier bundle).' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -1389,6 +1441,8 @@ export const K = {
   STORAGE_NODE_MIN_FREE_GIB: 'limits.storage_node_min_free_gib',
   STORAGE_NODE_MIN_FREE_PCT: 'limits.storage_node_min_free_pct',
   STORAGE_NODE_TELEMETRY_MAX_AGE_SECONDS: 'limits.storage_node_telemetry_max_age_seconds',
+  VOLUME_CAPACITY_MAX_GIB:     'limits.volume_capacity_max_gib',
+  VOLUME_CAPACITY_DEFAULT_GIB: 'limits.volume_capacity_default_gib',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -2223,6 +2277,73 @@ export function localVolumeLimits(orgId: string): LocalVolumeLimits {
     hostMinFreeGiB: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_GIB),
     hostMinFreePct: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_PCT),
   };
+}
+
+
+/**
+ * THE VOLUME CAPACITY POLICY, resolved once for every caller.
+ *
+ * UNITS: GiB everywhere, meaning 2^30 bytes. The wire field stays `size_gb`
+ * because renaming a published field would break every existing client, but it
+ * has always carried GiB (JUICEFS_GIB and sharedVolumeQuota.GIB are both
+ * 1024**3). Every field this function returns spells its unit.
+ *
+ * PRECEDENCE, highest first:
+ *   1. an explicit number on the org's limits.org_overrides entry, which may
+ *      RAISE the maximum above the global default as well as lower it;
+ *   2. the same field on the tier bundle that entry names;
+ *   3. the global limits.volume_capacity_max_gib / _default_gib key.
+ * Each is clamped to VOLUME_CAPACITY_HARD_CEILINGS, and the pre-fill default is
+ * additionally clamped to the resolved maximum so a stale bundle can never hand
+ * a create form a value the same policy would then refuse.
+ *
+ * FAILS CLOSED, in the spirit of localVolumeQuota's stale-telemetry rule: if
+ * the configuration cannot be read at all, this returns the registry defaults
+ * (the strictest thing we know to be true) rather than an open limit. A
+ * capacity gate that answers "unlimited" when it cannot see its policy is not
+ * a gate.
+ */
+export type VolumeCapacityLimits = {
+  /** Pre-fill for a create form. Advisory: never substituted for a real size. */
+  defaultGib: number;
+  /** Largest capacity a create or a resize-UP may ask for. */
+  maxGib: number;
+  /** Where maxGib came from. Operator-facing; not exposed to tenants. */
+  source: 'org_override' | 'tier' | 'global' | 'fallback';
+};
+
+export function effectiveVolumeCapacityLimits(orgId: string): VolumeCapacityLimits {
+  const ceiling = VOLUME_CAPACITY_HARD_CEILINGS;
+  const clamp = (value: number, hard: number) => Math.min(Math.max(1, Math.floor(value)), hard);
+  try {
+    const globalMax = cfgNumber(K.VOLUME_CAPACITY_MAX_GIB);
+    const globalDefault = cfgNumber(K.VOLUME_CAPACITY_DEFAULT_GIB);
+    const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
+    const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
+    const bundle = (entry.tier && tiers[entry.tier] && typeof tiers[entry.tier] === 'object')
+      ? tiers[entry.tier] as Record<string, unknown>
+      : {};
+    const positive = (raw: unknown): number | undefined =>
+      (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) ? raw : undefined;
+
+    const overrideMax = positive(entry.volumeCapacityMaxGib);
+    const tierMax = positive(bundle.volumeCapacityMaxGib);
+    const source: VolumeCapacityLimits['source'] =
+      overrideMax !== undefined ? 'org_override' : tierMax !== undefined ? 'tier' : 'global';
+    const maxGib = clamp(overrideMax ?? tierMax ?? globalMax, ceiling.volumeCapacityMaxGib);
+
+    const preset = positive(entry.volumeCapacityDefaultGib)
+      ?? positive(bundle.volumeCapacityDefaultGib)
+      ?? globalDefault;
+    // A default above the maximum is a form whose pre-filled value the very
+    // next call would refuse, so clamp rather than surface the contradiction.
+    const defaultGib = Math.min(clamp(preset, ceiling.volumeCapacityDefaultGib), maxGib);
+    return { defaultGib, maxGib, source };
+  } catch {
+    const fallback = clamp(Number(REGISTRY[K.VOLUME_CAPACITY_MAX_GIB]?.default ?? 5), ceiling.volumeCapacityMaxGib);
+    const preset = clamp(Number(REGISTRY[K.VOLUME_CAPACITY_DEFAULT_GIB]?.default ?? 5), ceiling.volumeCapacityDefaultGib);
+    return { defaultGib: Math.min(preset, fallback), maxGib: fallback, source: 'fallback' };
+  }
 }
 
 

@@ -37,6 +37,10 @@ export function volumeKindLabel(volume: VolumeLike): VolumeKind {
 // spaced still says "host command failed", which is engine trivia to a tenant
 // and tells them nothing about what to do next.
 const STORAGE_ERROR_COPY: Record<string, string> = {
+  // Engine-independent: the size asked for is above what this organization may
+  // create. The exact numbers travel on the error body (requested_gib/max_gib),
+  // so the sentence stays general rather than baking in a limit that moves.
+  volume_capacity_above_max: 'That size is larger than this organization can create. Choose a smaller size.',
   juicefs_attachment_not_attached: 'That mount is no longer attached. Refresh and try again.',
   juicefs_bootstrap_busy: 'Shared storage is still starting up. Try again shortly.',
   juicefs_bootstrap_configuration_unavailable: 'Shared storage is not configured. Contact your operator.',

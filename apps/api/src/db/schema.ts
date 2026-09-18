@@ -1128,6 +1128,14 @@ export const volumes = pgTable('volumes', {
   // the Drizzle field nullable only so an older binary can rely on the DB
   // trigger during a mixed-version rollout; it can never default to JuiceFS.
   driver: text('driver'), // local | object_fuse | juicefs
+  // The CUSTOMER-FACING product kind, deliberately not the storage engine.
+  // Every row written from now on is a plain 'volume'; the engine behind it is
+  // an operational detail that no tenant chose and cannot act on. NULL means
+  // "written before the product was unified", and publicVolume() derives the
+  // legacy badge ('local-legacy' / 'shared-object-legacy') from the driver for
+  // exactly those rows. Nullable and never backfilled on purpose: the null is
+  // the evidence that the row predates the unification.
+  kind: text('kind'), // null (legacy) | volume
   // ON DELETE SET NULL: a soft-deleted volume still references its host
   // via FK; SET NULL keeps the audit row intact when the host is removed.
   // Live volumes block the host delete via the API handler's volume_count check.

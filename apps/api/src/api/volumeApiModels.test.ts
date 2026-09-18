@@ -20,6 +20,20 @@ test('Volume API models use canonical snake_case and never expose backing paths'
   });
   expect(body).toEqual({
     id: 'vol_1', name: 'project-data', type: 'shared', driver: 'object_fuse', size_gb: 20, state: 'available',
+    // A row written before the `kind` column existed is the only kind of row
+    // that is badged legacy, and it is derived from the driver, not guessed.
+    kind: 'shared-object-legacy',
+    placement: { pinned: false },
+    // 20 GiB is 20 * 2^30 bytes. Never 20 * 10^9.
+    capacity: { gib: 20, bytes: 21474836480 },
+    consistency: {
+      model: 'whole-object-replace',
+      atomic_append: false,
+      advisory_locks: false,
+      shared_file_writes: 'single-writer',
+      attachment_model: 'single-writer',
+      safe_pattern: 'write whole files; one read-write attachment at a time',
+    },
     host_id: null, mount_path: '/mnt/project', attachment_count: 2, attachments: [],
     usage_bytes: 42, inode_quota: null, usage_inodes: 0, usage_drift_bytes: 0, usage_drift_inodes: 0,
     usage_reconciled_at: null, generation: 1, write_locked: false, object_count: 3, usage_updated_at: '2026-08-24T00:00:00.000Z',

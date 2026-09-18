@@ -666,6 +666,13 @@
       "when": 1789749600589,
       "tag": "0103_storage_nodes",
       "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1789772291873,
+      "tag": "0104_volume_product_kind",
+      "breakpoints": true
     }
   ]
 }
