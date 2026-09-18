@@ -53,6 +53,35 @@ when it stops.
 > **When copies 1 and 2 disagree, restore from copy 1.** It is the one whose age
 > is monitored, so it is the only one whose freshness you know without looking.
 
+## 2a. Configuration
+
+**Hosts** — through the encrypted Development profile, rendered by
+`infra/env.sh host-juicefs` and applied by `infra/scripts/apply-host-juicefs-env.sh`.
+All optional; the backup script exits 0 unless the first is `1`.
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `PT_JUICEFS_META_BACKUP_ENABLED` | `0` | The opt-in. |
+| `PT_JUICEFS_META_BACKUP_BUCKET` | `PT_JUICEFS_S3_BUCKET` | A separate bucket is strictly better. Refused if it is the CAS or object-FUSE bucket. |
+| `PT_JUICEFS_META_BACKUP_PREFIX` | `<PT_JUICEFS_S3_PREFIX>-meta-backups` | Refused if it overlaps the object-data prefix or either existing S3 namespace in a shared bucket. |
+| `PT_JUICEFS_META_BACKUP_RETENTION_DAYS` | `30` | `0` never deletes. |
+| `PT_JUICEFS_META_BACKUP_RETENTION_MIN` | `14` | Count floor, applied first. A filesystem whose backups stopped keeps its last dumps whatever their age. |
+| `PT_JUICEFS_META_BACKUP_OWNER` | follows `PT_JUICEFS_BOOTSTRAP_OWNER` | **Per-host**; refused in the shared carrier. |
+
+**Control plane** — process environment, deliberately separate from `PT_S3_*`
+so one credential cannot reach both namespaces. Without all five the health
+rail reports `metadata_backup.observable: false` rather than guessing.
+
+`PT_JUICEFS_META_BACKUP_BUCKET`, `PT_JUICEFS_META_BACKUP_PREFIX`,
+`PT_JUICEFS_META_BACKUP_S3_ENDPOINT`, `PT_JUICEFS_META_BACKUP_S3_ACCESS_KEY`,
+`PT_JUICEFS_META_BACKUP_S3_SECRET_KEY`, and optionally
+`PT_JUICEFS_META_BACKUP_S3_REGION`. A list-only credential is sufficient and is
+what should be used.
+
+The ceiling is the `app_config` key `limits.juicefs_meta_backup_max_age_hours`
+(default 26 h against the 6 h timer: one missed run is silent, two consecutive
+misses page). `0` reports the age without ever calling it stale.
+
 ## 3. Consistency: what a dump does and does not promise
 
 `juicefs dump` is **not** a snapshot. The JuiceFS documentation states that if
