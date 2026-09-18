@@ -42,6 +42,12 @@ export const apiKeys = pgTable('api_keys', {
   // never become scheduler candidates. A cache credential therefore has its
   // own binding and role instead of borrowing `host_id`/`host:*`.
   cacheNodeId: text('cache_node_id'),
+  // Structural binding for a storage-node credential, exactly parallel to
+  // cacheNodeId and for the same reason: a storage node is not a compute host
+  // and must never be a scheduler candidate, so it gets its own binding and
+  // its own role rather than borrowing either of the other two. The three
+  // bindings are mutually exclusive — see machineBindingCk below.
+  storageNodeId: text('storage_node_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
@@ -53,7 +59,18 @@ export const apiKeys = pgTable('api_keys', {
   // looked up this way, and they are a rounding error of the table.
   hostIdIdx: index('api_keys_host_id_idx').on(t.hostId).where(sql`${t.hostId} is not null`),
   cacheNodeIdIdx: index('api_keys_cache_node_id_idx').on(t.cacheNodeId).where(sql`${t.cacheNodeId} is not null`),
-  machineBindingCk: check('api_keys_one_machine_binding_ck', sql`not (${t.hostId} is not null and ${t.cacheNodeId} is not null)`),
+  storageNodeIdIdx: index('api_keys_storage_node_id_idx').on(t.storageNodeId).where(sql`${t.storageNodeId} is not null`),
+  // AT MOST ONE machine binding, expressed as a count rather than as pairwise
+  // NOTs. The pairwise form was already the whole constraint with two columns;
+  // with three it would need three clauses, and a fourth binding would need
+  // six. Counting scales and reads as the invariant itself: a credential
+  // belongs to one machine, or to none (every ordinary org key).
+  //
+  // authenticate() enforces the same rule independently (a row carrying two
+  // bindings authenticates as nobody), because a CHECK added by an expand-only
+  // migration cannot retroactively describe rows written before it existed.
+  machineBindingCk: check('api_keys_one_machine_binding_ck',
+    sql`(${t.hostId} is not null)::int + (${t.cacheNodeId} is not null)::int + (${t.storageNodeId} is not null)::int <= 1`),
 }));
 
 // One-time bootstrap tokens minted by a super-admin to authorise a new
@@ -172,6 +189,134 @@ export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
   nodeIdx: index('cache_node_bootstrap_tokens_node_id_idx').on(t.nodeId),
   capacityCk: check('cache_node_bootstrap_capacity_range_ck', sql`${t.capacityBytes} between 1 and 32000000000000`),
   weightCk: check('cache_node_bootstrap_weight_range_ck', sql`${t.weight} between 1 and 10000`),
+}));
+
+// ── Storage nodes ────────────────────────────────────────────────────────
+//
+// Dedicated storage machines, registered and operated exactly like the L2
+// cache fleet and for the same structural reason: they are NOT compute hosts,
+// they can never be scheduler candidates, and nothing that queries `hosts` for
+// placement may accidentally land a sandbox on one.
+//
+// What separates these from cache_nodes is durability. A cache node is
+// disposable — object storage remains authoritative and losing a node costs
+// latency. A storage node holds bytes somebody expects back, so the row
+// carries the two things that decision needs: a `reserved_bytes` headroom the
+// placer will not spend, and a `failure_domain` so replicas of one thing can
+// be kept off one rack/PSU/switch.
+//
+// `service_kind` is deliberately an opaque string. WHICH data service runs on
+// a storage node is a separate decision that plugs in later; this subsystem
+// owns node identity, enrollment and lifecycle, and must not encode the
+// daemon. Everything here works the same whether that string ends up naming
+// one service or five.
+export const storageNodes = pgTable('storage_nodes', {
+  id:             text('id').primaryKey(),
+  label:          text('label').notNull(),
+  region:         text('region').notNull(),
+  // Nullable: a region without an internal zone concept has nothing to put
+  // here, and an empty string would be a lie the placer has to special-case.
+  zone:           text('zone'),
+  endpoint:       text('endpoint').notNull(),
+  state:          text('state').notNull().default('registering'),
+  capacityBytes:  bigint('capacity_bytes', { mode: 'number' }).notNull(),
+  // Headroom the placer subtracts before it will admit anything. Distinct from
+  // the config floor (limits.storage_node_min_free_*), which is a fleet-wide
+  // policy: this is per-node and is approved with the plan, for the box whose
+  // filesystem also holds something else.
+  reservedBytes:  bigint('reserved_bytes', { mode: 'number' }).notNull().default(0),
+  usedBytes:      bigint('used_bytes', { mode: 'number' }).notNull().default(0),
+  weight:         integer('weight').notNull().default(100),
+  // The data service this node was enrolled to run, and the version of it the
+  // node last reported. Approved by an admin in the enrollment plan and
+  // re-asserted at register — never a free self-assertion by the box, because
+  // it decides what the node is asked to hold.
+  serviceKind:    text('service_kind').notNull(),
+  serviceVersion: text('service_version'),
+  agentVersion:   text('agent_version'),
+  lastHeartbeat:  timestamp('last_heartbeat', { withTimezone: true }),
+  // Rack / PSU / switch / availability zone — whatever unit of correlated
+  // failure this fleet actually has. Approved with the plan for the same
+  // reason the endpoint is: a node that picks its own failure domain can
+  // quietly collapse a spread the placer believes it achieved.
+  failureDomain:  text('failure_domain'),
+  metadata:       jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt:      timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:      timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  regionStateIdx: index('storage_nodes_region_state_idx').on(t.region, t.state),
+  failureDomainIdx: index('storage_nodes_failure_domain_idx').on(t.region, t.failureDomain)
+    .where(sql`${t.failureDomain} is not null`),
+  endpointUq: uniqueIndex('storage_nodes_endpoint_key').on(t.endpoint),
+  capacityCk: check('storage_nodes_capacity_range_ck', sql`${t.capacityBytes} between 1 and 1000000000000000`),
+  usedCk: check('storage_nodes_used_nonnegative_ck', sql`${t.usedBytes} >= 0`),
+  reservedCk: check('storage_nodes_reserved_nonnegative_ck', sql`${t.reservedBytes} >= 0`),
+  usedCapacityCk: check('storage_nodes_used_within_capacity_ck', sql`${t.usedBytes} <= ${t.capacityBytes}`),
+  // Reserved headroom is carved OUT of capacity, so it cannot be the whole of
+  // it — a node whose reservation equals its capacity has no usable bytes and
+  // is a configuration error, not a very full node.
+  reservedCapacityCk: check('storage_nodes_reserved_within_capacity_ck', sql`${t.reservedBytes} < ${t.capacityBytes}`),
+  weightCk: check('storage_nodes_weight_range_ck', sql`${t.weight} between 1 and 10000`),
+  // Eight states, not four. A storage node has a join phase (it registered but
+  // has not proven it can serve), a degraded phase (serving, but reporting a
+  // fault), an offline phase (an operator says the box is gone but the row
+  // should stay) and a removed phase (retired, retained for reference) that a
+  // disposable cache node has no use for. See storageNodeState.ts for the
+  // transition table — the CHECK admits the alphabet, that file owns the grammar.
+  stateCk: check('storage_nodes_state_ck',
+    sql`${t.state} in ('registering','joining','ready','degraded','draining','offline','disabled','removed')`),
+}));
+
+// One-time storage enrollment credentials — the `stok_` counterpart of
+// cache_node_bootstrap_tokens, with the same shape and the same rules:
+// single-use, short-lived, SHA-256 at rest, plaintext returned exactly once,
+// and topology (endpoint/capacity) bound by an audited admin plan approval
+// rather than self-reported by the box at register time.
+export const storageNodeBootstrapTokens = pgTable('storage_node_bootstrap_tokens', {
+  id:                  text('id').primaryKey(),
+  tokenHash:           text('token_hash').notNull().unique('storage_node_bootstrap_tokens_token_hash_key'),
+  // Not unique: a disabled node may be deliberately re-enrolled once all of
+  // its old credentials are revoked. Only one UNUSED token per node is allowed,
+  // and that is enforced by the route under an advisory lock, not by an index.
+  nodeId:              text('node_id').notNull(),
+  label:               text('label').notNull(),
+  region:              text('region').notNull(),
+  // NULL until an admin approves a plan (POST .../plan). A discovery-mode mint
+  // — the normal admin-panel flow — has no box picked yet, so there is no
+  // topology to bind.
+  endpoint:            text('endpoint'),
+  capacityBytes:       bigint('capacity_bytes', { mode: 'number' }),
+  weight:              integer('weight').notNull().default(100),
+  createdBy:           text('created_by').notNull(),
+  expiresAt:           timestamp('expires_at', { withTimezone: true }).notNull(),
+  usedAt:              timestamp('used_at', { withTimezone: true }),
+  usedByStorageNodeId: text('used_by_storage_node_id'),
+  // Read-only disk/NIC/filesystem inventory the box reports after the token is
+  // pasted. Free-form jsonb because its shape is a UI/plan concern; validated
+  // on the way in by the strict zod schema on the internal inventory route.
+  inventory:           jsonb('inventory').$type<Record<string, unknown>>(),
+  inventoryReportedAt: timestamp('inventory_reported_at', { withTimezone: true }),
+  // TCP peer address of the inventory POST — the one part of that request the
+  // box cannot forge, and therefore the one thing plan approval's endpoint
+  // check is allowed to trust when the reported NIC list cannot be.
+  inventorySourceIp:   text('inventory_source_ip'),
+  installStage:        text('install_stage'),
+  installStageAt:      timestamp('install_stage_at', { withTimezone: true }),
+  installFailed:       boolean('install_failed').notNull().default(false),
+  // The admin-approved topology + disk plan, written atomically with
+  // endpoint/capacityBytes. NULL means "awaiting a human". Single-use: the
+  // approval route refuses a second write, and a re-posted inventory voids it.
+  // Carries service_kind / zone / failure_domain as well as the storage
+  // target, because all three are placement inputs a box must not self-assert.
+  plan:                jsonb('plan').$type<Record<string, unknown>>(),
+  planApprovedAt:      timestamp('plan_approved_at', { withTimezone: true }),
+  planApprovedBy:      text('plan_approved_by'),
+  createdAt:           timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  unusedIdx: index('storage_node_bootstrap_tokens_unused_idx').on(t.expiresAt).where(sql`${t.usedAt} is null`),
+  nodeIdx: index('storage_node_bootstrap_tokens_node_id_idx').on(t.nodeId),
+  capacityCk: check('storage_node_bootstrap_capacity_range_ck', sql`${t.capacityBytes} between 1 and 1000000000000000`),
+  weightCk: check('storage_node_bootstrap_weight_range_ck', sql`${t.weight} between 1 and 10000`),
 }));
 
 export const hosts = pgTable('hosts', {
