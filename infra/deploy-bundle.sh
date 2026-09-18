@@ -368,7 +368,12 @@ echo "▶ applying DB migrations (expand-only) before swap"
 # role is deliberately not migration-capable (a managed provider's scoped
 # credential cannot run DDL) and migrations need an owner role against the same
 # database.
-PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum/node.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+# /etc/platinum/migrate.env is deliberately NOT an EnvironmentFile on the
+# control-plane unit. The migration role owns the schema; the server has no use
+# for it, and putting it in node.env would hand every request handler a
+# credential that can DROP TABLE. Deploy-time only, 0600, root.
+PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum/migrate.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum/node.env 2>/dev/null | cut -d= -f2- | tr -d '"')
 [ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum.env 2>/dev/null | cut -d= -f2- | tr -d '"')
 [ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum/node.env 2>/dev/null | cut -d= -f2- | tr -d '"')
 [ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
@@ -453,7 +458,15 @@ esac
 # reachable override. It blocks the deploy without one, which is the point: a
 # deploy that swaps onto a schema the tree does not describe is how us-east came
 # to answer every create with `column "billable_since" ... does not exist`.
-( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" PT_MIGRATE_ALLOW_SKIPPED="${PT_MIGRATE_ALLOW_SKIPPED:-}" /root/.bun/bin/bun src/db/migrate.ts )
+# psql and the JS driver disagree about one parameter. A managed provider hands
+# out `?sslmode=verify-full&sslrootcert=system`; psql needs the sslrootcert to
+# find a trust store at all, and postgres.js does not know the key, forwards it
+# as a server setting, and the connection dies with
+#   unrecognized configuration parameter "sslrootcert"
+# So strip it for the driver only. Dropping it does not weaken anything: the
+# mode stays verify-full and Bun verifies against the system store by default.
+PT_DBURL_JS=\$(printf '%s' "\$PT_DBURL" | sed -E 's/[?&]sslrootcert=[^&]*//')
+( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL_JS" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" PT_MIGRATE_ALLOW_SKIPPED="${PT_MIGRATE_ALLOW_SKIPPED:-}" /root/.bun/bin/bun src/db/migrate.ts )
 
 echo "▶ applying operational DB migrations (idempotent, non-transactional)"
 for migration in /opt/platinum/apps/api/migrations/*.sql; do
