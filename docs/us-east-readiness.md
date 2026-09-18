@@ -52,6 +52,13 @@ Each line is a thing to do, not a thing to believe. The four suites in
 5. **Re-run the outage drill after any change** to `db/global.ts`, `audit.ts`,
    the breaker or a `dbGlobal` caller. It is the only check that can see the
    home region going away.
+6. **Check both halves report a clean build.** The control plane answers its
+   health port with `{"version":"git:<sha>"}` and the host advertises
+   `agent_version` in `GET /v1/admin/hosts`. A `-dirty` suffix on either means
+   the binary was built from a tree with uncommitted changes, so nothing
+   reviewed can be said to be what is running — us-east served for three hours
+   on `git:996fa72ff68c-dirty` before anyone looked. `deploy-hosts.sh` refuses
+   a stale `dist/`, but it will happily roll a dirty one.
 
 ## What a launch checklist looks like from here
 
