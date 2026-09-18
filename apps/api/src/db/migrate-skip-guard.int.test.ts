@@ -53,19 +53,27 @@ const runMigrator = (dbUrl: string, extraEnv: Record<string, string> = {}) =>
     stdout: 'pipe', stderr: 'pipe',
   });
 
-test.skipIf(!DB_READY)('a migration skipped below the watermark is named, and the deploy still proceeds', async () => {
+test.skipIf(!DB_READY)('a migration skipped below the watermark is named, and the deploy is BLOCKED', async () => {
   await withScratchDb(async (dbUrl, pg) => {
     const above = await seedForeignWatermark(pg);
     const proc = runMigrator(dbUrl);
     const [, err, code] = await Promise.all([
       new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
     ]);
-    // REPORTS, does not block. An earlier version exited 1 here, and the override
-    // it named could not be reached: infra/deploy-bundle.sh builds the migrator's
-    // environment explicitly and forwards only DATABASE_URL and
-    // PT_MIGRATE_LOCK_TIMEOUT. A gate whose escape hatch the deploy path drops
-    // strands the environment, which is worse than a warning nobody reads.
-    expect(code).toBe(0);
+    // BLOCKS. This asserted 0 — report and continue — because the override the
+    // gate named could not be reached: deploy-bundle.sh builds the migrator's
+    // environment explicitly and forwarded only DATABASE_URL and
+    // PT_MIGRATE_LOCK_TIMEOUT, so a blocking gate could strand an environment.
+    //
+    // It now forwards PT_MIGRATE_ALLOW_SKIPPED, so the gate can block and still
+    // be overridable. It had to: on 2026-09-18 a deploy to us-east printed this
+    // exact warning about main's 0101 and 0102, swapped anyway, and every create
+    // on the region failed with `column "billable_since" ... does not exist`.
+    // A warning nobody reads is worse than a stopped deploy when what continues
+    // is code its own schema cannot serve.
+    expect(code).not.toBe(0);
+    // And it must say how to proceed deliberately, or the block is a dead end.
+    expect(err).toContain('PT_MIGRATE_ALLOW_SKIPPED');
     // The visibility is the point, and it is what must not regress: before this,
     // drizzle said "up to date" about entries it had silently skipped.
     expect(err).toContain('WAS SILENTLY SKIPPED');
@@ -79,11 +87,11 @@ test.skipIf(!DB_READY)('a migration skipped below the watermark is named, and th
   });
 }, 60_000);
 
-test.skipIf(!DB_READY)('no override is needed, because the report never blocks', async () => {
-  // PT_MIGRATE_ALLOW_SKIPPED is gone. It existed to get past the hard failure
-  // this file used to assert, and it could not be set through a deploy anyway.
-  // With the report non-fatal there is nothing to override, so setting it must
-  // change nothing rather than behave as a second, hidden code path.
+test.skipIf(!DB_READY)('the override is reachable, and it still says what it let through', async () => {
+  // The escape hatch has to work from a deploy, which is the whole reason the
+  // gate was allowed to block again — deploy-bundle.sh forwards this variable.
+  // It must let the deploy proceed WITHOUT going quiet: an operator who
+  // overrode a schema mismatch deliberately still needs the list in the log.
   await withScratchDb(async (dbUrl, pg) => {
     await seedForeignWatermark(pg);
     const proc = runMigrator(dbUrl, { PT_MIGRATE_ALLOW_SKIPPED: '1' });
@@ -92,7 +100,7 @@ test.skipIf(!DB_READY)('no override is needed, because the report never blocks',
     ]);
     expect(code).toBe(0);
     expect(err).toContain('WAS SILENTLY SKIPPED');
-    expect(err).not.toContain('PT_MIGRATE_ALLOW_SKIPPED');
+    expect(err).toContain('continuing anyway');
   });
 }, 60_000);
 

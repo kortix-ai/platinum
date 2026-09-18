@@ -18,10 +18,15 @@
 #
 # Run on the host. Usage:  N=10 DURATION=300 sudo ./verify/stability-e2e.sh
 set -uo pipefail
-N=${N:-5}
-DURATION=${DURATION:-90}    # seconds of liveness probing
-PROBE_EVERY=${PROBE_EVERY:-30}
-API=${API:-http://127.0.0.1:3000}
+# PT_-prefixed names FIRST. Every other suite in verify/ takes PT_API, and this
+# one took a bare API — so `PT_API=https://... bash verify/stability-e2e.sh`
+# ran the whole battery against http://127.0.0.1:3000, failed every probe, and
+# read as a dead region rather than as a suite pointed at the wrong host. The
+# bare names still work, so existing invocations are unaffected.
+N=${PT_N:-${N:-5}}
+DURATION=${PT_DURATION:-${DURATION:-90}}    # seconds of liveness probing
+PROBE_EVERY=${PT_PROBE_EVERY:-${PROBE_EVERY:-30}}
+API=${PT_API:-${API:-http://127.0.0.1:3000}}
 TPL=${PT_TEMPLATE:-pt-base}
 # A template can declare a minimum; the API refuses anything under it.
 RAM_MB=${PT_RAM_MB:-512}
@@ -34,10 +39,23 @@ DISK_GB=${PT_DISK_GB:-2}
 # it restarts each service where that service runs.
 CP_SSH=${PT_CP_SSH:-}
 HOST_SSH=${PT_HOST_SSH:-}
-cp_restart()   { if [ -n "$CP_SSH" ];   then ssh -o BatchMode=yes "$CP_SSH" 'sudo systemctl restart "platinum-control-plane@*" || sudo systemctl restart platinum-control-plane'; else sudo systemctl restart platinum-control-plane; fi; }
+# Restart the ACTIVE colour only. `platinum-control-plane@*` matches both halves
+# of a blue/green pair and restarts them at once, which is not an operator
+# restart — it is an outage, and the suite then reports "control-plane didn't
+# come back" about a situation it created. /etc/platinum/cp-active names the
+# colour that is serving; fall back to whatever is actually active, then to the
+# unsuffixed unit for a single-instance box.
+cp_restart_cmd='c=$(cat /etc/platinum/cp-active 2>/dev/null); \
+  if [ -n "$c" ] && systemctl is-active --quiet "platinum-control-plane@$c"; then \
+    sudo systemctl restart "platinum-control-plane@$c"; \
+  else \
+    u=$(systemctl list-units --state=active --no-legend "platinum-control-plane@*" 2>/dev/null | awk "{print \$1}" | head -1); \
+    if [ -n "$u" ]; then sudo systemctl restart "$u"; else sudo systemctl restart platinum-control-plane; fi; \
+  fi'
+cp_restart()   { if [ -n "$CP_SSH" ];   then ssh -o BatchMode=yes "$CP_SSH" "$cp_restart_cmd"; else bash -c "$cp_restart_cmd"; fi; }
 host_restart() { if [ -n "$HOST_SSH" ]; then ssh -o BatchMode=yes "$HOST_SSH" 'sudo systemctl restart platinum-host-agent'; else sudo systemctl restart platinum-host-agent; fi; }
 ch_kill_one()  { if [ -n "$HOST_SSH" ]; then ssh -o BatchMode=yes "$HOST_SSH" "$1"; else bash -c "$1"; fi; }
-H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
+H="Authorization: Bearer ${PT_KEY:-${ADMIN_TOKEN:-dev_admin_token_change_me}}"
 J="Content-Type: application/json"
 
 # Run FROM the host when no ssh targets are given (the dev-box shape), or from
@@ -143,7 +161,15 @@ echo "  host-agent recovery  ✓"
 # ── Section 5: CH death → reconciler ──
 echo
 echo "── 5. CH death detection (kill -9 one sandbox's CH, expect reconciler within 60s) ──"
-VICTIM=${IDS[0]}
+# Under `set -u` an empty IDS aborts here with "IDS[0]: unbound variable", which
+# reads as a suite crash rather than as the earlier section's failure that it is.
+if [ ${#IDS[@]} -eq 0 ]; then
+  fail "no sandbox survived to section 5 — see the failures above"
+  VICTIM=""
+else
+  VICTIM=${IDS[0]}
+fi
+if [ -n "$VICTIM" ]; then
 # CH cmdline contains the sandbox dir path (vms/<sbx>/api.sock). pgrep on the full
 # cmdline matches reliably; `pgrep -af cloud-hyper | grep` was case-sensitive on
 # the ulid suffix and missed sometimes.
@@ -170,6 +196,8 @@ else
   else
     fail "reconciler didn't react to $VICTIM CH death (state=$S after 90s)"
   fi
+fi
+
 fi
 
 # ── Cleanup ──
