@@ -8,18 +8,25 @@
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './verdict';
+import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
-import { createBackpressuredWriter } from './socketWrite';
+import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
+import { assertSupportedBunRuntime } from './bunRuntime';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
 // awaited by — the edge starting to serve. A failure inside can never abort boot
 // (init swallows its own errors), and the .catch is a belt-and-braces backstop.
 initObservability().catch((e) => console.error('[observability] init failed (non-fatal):', e));
+// Guest response streaming is only bounded on Bun >= 1.4.2 (bunRuntime.ts).
+// Warn, never refuse: this is the host's only :80 listener, and a refusal would
+// crash-loop it into systemd's start limit, taking every preview on the host
+// down, where an older Bun only costs memory under stalled readers. Host rolls
+// and restart-edge-proxy.sh install the required Bun before restarting.
+assertSupportedBunRuntime(undefined, process.env, console.error, { onUnsupported: 'warn' });
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
@@ -269,273 +276,6 @@ const PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
 // The kernel's TCP RTO retries (1-3-7-15-31 s = ~75 s max) cap the
 // wait if both ends hang silent. No app-level timer needed.
 
-// HTTP forward: max response-headers section size from in-VM service.
-// Bun's `fetch()` rejects responses with too many/too-big headers
-// ("Malformed_HTTP_Response"); to avoid that the edge talks to the in-VM
-// service over raw TCP and parses HTTP/1.1 manually. 1 MiB matches Caddy's
-// default and accommodates any sane real-world app (1500+ Set-Cookie +
-// CSP + Link/preload + caching headers verified). Override via
-// PT_EDGE_MAX_HEADERS_BYTES if a future workload needs more.
-const EDGE_MAX_HEADER_BYTES = parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
-// No wall-clock dial / first-byte timeout on the HTTP forward path. An
-// app-level deadline here just biases against slow-but-legit upstreams
-// during host CPU pressure (user-reported false-negative 5xx pattern).
-// What bounds the wait instead:
-//   1. The client's own AbortSignal (req.signal) — when the browser /
-//      curl gives up we close the upstream socket immediately.
-//   2. Kernel TCP retransmit budget — ~75 s max (1+3+7+15+31+kernel
-//      timeout) before SYN retries give up and the socket errors.
-//   3. The upstream eventually responding or closing.
-// All three are real signals from the system — none are arbitrary.
-const EDGE_HOP_BY_HOP = new Set([
-  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailer', 'transfer-encoding', 'upgrade',
-]);
-
-// indexOf for the \r\n\r\n header/body delimiter in a Uint8Array.
-function indexOfCRLFCRLF(buf: Uint8Array): number {
-  for (let i = 0; i + 3 < buf.length; i++) {
-    if (buf[i] === 0x0d && buf[i + 1] === 0x0a && buf[i + 2] === 0x0d && buf[i + 3] === 0x0a) return i;
-  }
-  return -1;
-}
-function indexOfCRLF(buf: Uint8Array, from = 0): number {
-  for (let i = from; i + 1 < buf.length; i++) {
-    if (buf[i] === 0x0d && buf[i + 1] === 0x0a) return i;
-  }
-  return -1;
-}
-
-// Forward an HTTP/1.1 request to upstream over a raw TCP socket. Returns a
-// streaming Response. Bypasses Bun's `fetch()` entirely so we can handle
-// responses with headers larger than Bun's internal cap (~16 KiB).
-//
-// Body framing handled: Transfer-Encoding: chunked, Content-Length, and
-// close-delimited identity. Hop-by-hop headers stripped both directions
-// per RFC 7230 §6.1. We send `Connection: close` so the upstream signals
-// EOF by closing — simpler than keeping a connection pool alive here.
-async function forwardViaRawSocket(opts: {
-  method: string;
-  hostname: string;
-  port: number;
-  pathAndQs: string;
-  headers: Headers;
-  body: ReadableStream<Uint8Array> | null;
-  signal?: AbortSignal;  // client gave up → close upstream
-}): Promise<Response> {
-  // Build the HTTP/1.1 request preamble. Headers come from the caller already
-  // stripped of hop-by-hop entries; we add Connection: close + Host (caller
-  // gave us a Host header already, we just keep it).
-  let reqText = `${opts.method} ${opts.pathAndQs} HTTP/1.1\r\n`;
-  let sawHost = false;
-  let sawContentLength = false;
-  for (const [k, v] of opts.headers) {
-    const lk = k.toLowerCase();
-    if (EDGE_HOP_BY_HOP.has(lk)) continue;
-    if (lk === 'host') sawHost = true;
-    if (lk === 'content-length') sawContentLength = true;
-    reqText += `${k}: ${v}\r\n`;
-  }
-  if (!sawHost) reqText += `Host: ${opts.hostname}\r\n`;
-  reqText += 'Connection: close\r\n';
-  // Body: drain into a buffer first so we can set Content-Length. For
-  // sandbox previews this is fine — request bodies are small (form posts,
-  // API calls). Streaming-large-uploads can be added later if needed.
-  let reqBodyBytes: Uint8Array | null = null;
-  if (opts.body) {
-    const chunks: Uint8Array[] = [];
-    const reader = opts.body.getReader();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value) chunks.push(value);
-    }
-    const total = chunks.reduce((s, c) => s + c.byteLength, 0);
-    reqBodyBytes = new Uint8Array(total);
-    let o = 0;
-    for (const c of chunks) { reqBodyBytes.set(c, o); o += c.byteLength; }
-    if (!sawContentLength) reqText += `Content-Length: ${total}\r\n`;
-  }
-  reqText += '\r\n';
-  const reqBytes = new TextEncoder().encode(reqText);
-
-  // Preamble + body, drained across `drain` events so a body larger than the
-  // socket send buffer is not silently truncated (see socketWrite.ts).
-  const writer = createBackpressuredWriter([reqBytes, reqBodyBytes]);
-  return await new Promise<Response>((resolve, _reject) => {
-    let headerBuf = new Uint8Array(0);
-    let headersDone = false;
-    let resolved = false;
-    let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
-    let chunked = false;
-    let identityRemaining = -1;     // -1 = unknown / close-delimited
-    let chunkBuf = new Uint8Array(0);
-    let chunkRemaining = 0;
-    let chunkExpectSize = true;
-
-    const feedBody = (data: Uint8Array) => {
-      if (!chunked) {
-        if (identityRemaining === 0) return;
-        if (identityRemaining > 0) {
-          const take = Math.min(identityRemaining, data.length);
-          bodyController?.enqueue(take === data.length ? data : data.subarray(0, take));
-          identityRemaining -= take;
-          if (identityRemaining === 0) {
-            try { bodyController?.close(); } catch {}
-            try { sock.end(); } catch {}
-          }
-          return;
-        }
-        bodyController?.enqueue(data);
-        return;
-      }
-      const merged = new Uint8Array(chunkBuf.length + data.length);
-      merged.set(chunkBuf, 0); merged.set(data, chunkBuf.length);
-      chunkBuf = merged;
-      while (chunkBuf.length > 0) {
-        if (chunkExpectSize) {
-          const nl = indexOfCRLF(chunkBuf);
-          if (nl < 0) return;
-          const line = new TextDecoder('windows-1252').decode(chunkBuf.subarray(0, nl));
-          const sizeHex = line.split(';')[0].trim();
-          chunkRemaining = parseInt(sizeHex, 16);
-          chunkBuf = chunkBuf.subarray(nl + 2);
-          chunkExpectSize = false;
-          if (chunkRemaining === 0) {
-            try { bodyController?.close(); } catch {}
-            try { sock.end(); } catch {}
-            return;
-          }
-        } else {
-          if (chunkRemaining > 0) {
-            const take = Math.min(chunkRemaining, chunkBuf.length);
-            bodyController?.enqueue(chunkBuf.subarray(0, take));
-            chunkBuf = chunkBuf.subarray(take);
-            chunkRemaining -= take;
-            if (chunkRemaining > 0) return;
-          }
-          if (chunkBuf.length < 2) return;
-          chunkBuf = chunkBuf.subarray(2);
-          chunkExpectSize = true;
-        }
-      }
-    };
-
-    const finishHeaders = (raw: Uint8Array): boolean => {
-      const end = indexOfCRLFCRLF(raw);
-      if (end < 0) return false;
-      const headBytes = raw.subarray(0, end);
-      const rest = raw.subarray(end + 4);
-      const headText = new TextDecoder('windows-1252').decode(headBytes);
-      const lines = headText.split('\r\n');
-      const status = parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
-      const respHeaders = new Headers();
-      let upstreamChunked = false;
-      let upstreamContentLength = -1;
-      for (let i = 1; i < lines.length; i++) {
-        const idx = lines[i].indexOf(':');
-        if (idx < 0) continue;
-        const k = lines[i].slice(0, idx).trim().toLowerCase();
-        const v = lines[i].slice(idx + 1).trim();
-        if (k === 'transfer-encoding' && v.toLowerCase().includes('chunked')) { upstreamChunked = true; continue; }
-        if (k === 'content-length') {
-          const n = parseInt(v);
-          if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
-        }
-        if (EDGE_HOP_BY_HOP.has(k)) continue;
-        appendGuestResponseHeader(respHeaders, k, v); // guest cannot forge edge protocol facts
-      }
-      chunked = upstreamChunked;
-      if (!chunked && upstreamContentLength >= 0) identityRemaining = upstreamContentLength;
-      const body = new ReadableStream<Uint8Array>({
-        start(c) { bodyController = c; },
-        cancel() { try { sock.end(); } catch {} },
-      });
-      headersDone = true;
-      resolved = true;
-      // Only this proxy has established that the response came from the guest.
-      // Strip any guest forgery above, then stamp the reserved protocol marker.
-      stampGuestResponse(respHeaders);
-      resolve(new Response(body, { status, headers: respHeaders }));
-      if (!chunked && identityRemaining === 0) {
-        try { bodyController?.close(); } catch {}
-        try { sock.end(); } catch {}
-      } else if (rest.length) {
-        feedBody(rest);
-      }
-      return true;
-    };
-
-    // `Bun.connect` returns a Promise that REJECTS (ECONNREFUSED / EHOSTUNREACH /
-    // DNS) BEFORE any socket callback fires. Without a .catch that rejection is an
-    // unhandledRejection → Bun exits the edge process. On a single-host fleet that
-    // crash-loops the whole cluster's preview/proxy (observed ~194 restarts =
-    // cluster-wide "stuck" outage). Mirror the CP fix (sandboxProxy.ts): wrap in
-    // Promise.resolve(...).catch and resolve a 502 instead of dying.
-    let sock: any;
-    Promise.resolve(Bun.connect({
-      hostname: opts.hostname,
-      port: opts.port,
-      socket: {
-        open(s) {
-          sock = s;
-          // Bun's socket.write() SHORT-WRITES once the kernel send buffer fills
-          // and drops the rest silently. A single write() truncated every body
-          // past the send buffer (~64 KiB–1 MiB per net.ipv4.tcp_wmem), so the
-          // upstream hung on the missing Content-Length bytes and the request
-          // 502'd — every file upload above that size. Drain the request across
-          // `drain` events instead. See socketWrite.ts (mirror of the CP fix).
-          writer.pump((b) => s.write(b));
-          // If the client (browser / curl) gives up while we're still
-          // waiting on the upstream, propagate by closing the socket.
-          // No app-level timer — the client's own deadline is the only
-          // honest one.
-          opts.signal?.addEventListener('abort', () => { try { s.end(); } catch {} });
-        },
-        drain(s) {
-          try { writer.pump((b) => s.write(b)); } catch {}
-        },
-        data(_s, chunk) {
-          if (headersDone) { feedBody(new Uint8Array(chunk)); return; }
-          const merged = new Uint8Array(headerBuf.length + chunk.length);
-          merged.set(headerBuf, 0); merged.set(chunk, headerBuf.length);
-          headerBuf = merged;
-          if (headerBuf.length > EDGE_MAX_HEADER_BYTES) {
-            if (!resolved) {
-              resolved = true;
-              resolve(edgeVerdict(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, 502, 'upstream-headers-too-large'));
-            }
-            try { sock?.end?.(); } catch {}
-            return;
-          }
-          finishHeaders(headerBuf);
-        },
-        close() {
-          if (bodyController) try { bodyController.close(); } catch {}
-          else if (!resolved) {
-            resolved = true;
-            resolve(edgeVerdict('upstream-closed-before-headers', 502, 'upstream-closed-before-headers'));
-          }
-        },
-        error(_s, e) {
-          if (bodyController) try { bodyController.error(e); } catch {}
-          else if (!resolved) {
-            resolved = true;
-            resolve(edgeVerdict(`upstream-error: ${e?.message ?? e}`, 502, 'upstream-error'));
-          }
-        },
-      },
-    })).catch((e) => {
-      // TCP connect itself failed before any socket callback — the case that was
-      // crashing the process. Resolve a 502 so the request fails cleanly.
-      if (!resolved) {
-        resolved = true;
-        resolve(edgeVerdict(`upstream-unreachable: ${(e as any)?.message ?? e}`, 502, 'upstream-unreachable'));
-      }
-    });
-  });
-}
-
 // Permanent backstop (mirrors the CP, server.ts). A single bad upstream
 // connection — or any stray rejection in the proxy path — must NEVER take down
 // the edge: on a single-host fleet that is a cluster-wide preview outage. The
@@ -557,12 +297,16 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
   process.on(sig, async () => { await flushSentry(); process.exit(0); });
 }
 
+// Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
+// sandbox to come back. Default Bun idleTimeout is 10 s, which closes the
+// connection mid-resume. Lift it generously. An open guest response body
+// suspends it and uses it for a silent guest instead (rawHttpForward.ts).
+const EDGE_IDLE_TIMEOUT_S = Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5);
+
 const server = Bun.serve<WSData>({
   port: PORT,
-  // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
-  // sandbox to come back. Default Bun idleTimeout is 10 s, which closes the
-  // connection mid-resume. Lift it generously.
-  idleTimeout: Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5),
+  maxRequestBodySize: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
+  idleTimeout: EDGE_IDLE_TIMEOUT_S,
   async fetch(req, srv) {
     const start = performance.now();
     // Bun normally gives fetch() an absolute request URL, but direct loopback
@@ -682,6 +426,8 @@ const server = Bun.serve<WSData>({
         headers:   fwHeaders,
         body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
         signal:    req.signal,
+        sandboxKey: parsed.shortId,
+        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_IDLE_TIMEOUT_S * 1000 },
       }), { justWoke, method: req.method, log: (l) => console.log(l) });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);

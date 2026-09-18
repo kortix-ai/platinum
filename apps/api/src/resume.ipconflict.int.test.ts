@@ -106,7 +106,9 @@ test('SOURCE GUARD: /start and /resume use active states, prior refusal, and sou
   expect(first).toBeGreaterThan(-1);
   expect(second).toBeGreaterThan(first);
   for (const i of [first, second]) {
-    const block = src.slice(i, i + 1000);
+    // The neighbour query plus the refusal check after it; not whatever code the
+    // route happens to place next.
+    const block = src.slice(i, src.indexOf('isGuestIpConflict(sbx.errorMessage)', i) + 40);
     expect(block).toContain("'running'");
     expect(block).not.toContain("'stopped'");
     expect(block).toContain('isGuestIpConflict(sbx.errorMessage)');

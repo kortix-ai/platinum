@@ -1,0 +1,1 @@
+ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_capture_token" text;

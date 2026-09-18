@@ -36,6 +36,8 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
 
 Writes create parent directories automatically. There is no batch upload — send one file per call.
 
+Downloads stream with standard HTTP framing; clients must consume the response body rather than require a `Content-Length` header. Ranged reads report the complete file size and EOF state in `X-Total-Bytes` and `X-PT-EOF`.
+
 ## List, stat, mkdir
 
 ```ts

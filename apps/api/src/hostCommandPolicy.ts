@@ -182,6 +182,7 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.restore':              { visibilityTimeoutS: 900, maxAttempts: 1 },
   'sandbox.snapshot.delete':      { visibilityTimeoutS: 60,  maxAttempts: 2 },
   'sandbox.archive':              { visibilityTimeoutS: 1800, maxAttempts: 3 }, // S3 upload, flaky
+  'sandbox.push_snap':            { visibilityTimeoutS: 300,  maxAttempts: 2 }, // hands the push to the background path; answers fast
   'sandbox.unarchive':            { visibilityTimeoutS: 1800, maxAttempts: 3 },
   'sandbox.backup':               { visibilityTimeoutS: 1800, maxAttempts: 3 },
   'sandbox.restore-from-backup':  { visibilityTimeoutS: 1800, maxAttempts: 1 },
@@ -720,6 +721,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.delete':               'no-tap',
   'sandbox.delete_dir':           'no-tap',
   'sandbox.archive':              'no-tap',
+  'sandbox.push_snap':            'no-tap',
   // Extracts the tarball only. The chained sandbox.start does the booting and
   // carries the policy.
   'sandbox.unarchive':            'no-tap',

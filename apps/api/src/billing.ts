@@ -333,7 +333,7 @@ import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
-         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, anchorSubMs,
+         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, anchorSubMs, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
@@ -834,7 +834,7 @@ export async function sampleUptime(
     // finalized_at excludes sandboxes that have been closed out for good.
     const found = await db.execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
-             s.started_at, s.created_at,
+             s.started_at, s.created_at, s.billable_since,
              w.billed_through         AS anchor_ts,
              w.storage_billed_through AS storage_anchor_ts,
              -- Exact text renderings for the compare-and-swap. Postgres keeps
@@ -940,9 +940,17 @@ export async function sampleUptime(
     for (const r of found) {
       // `raw` is already a millisecond instant here (see anchorMsCeil at the
       // call site); this only applies the persisted resume epoch as a floor.
+      //
+      // billable_since is the same kind of floor, per sandbox: the instant it
+      // last left a state this sampler does not bill (failed-start, archived,
+      // migrating, ...). Without it the watermark, frozen while parked, would
+      // catch the whole parked span up on return. Policy, not arrears: the
+      // skipped span is never counted as forgiven.
+      const billableSinceMs = r.billable_since == null ? null : new Date(r.billable_since).getTime();
+      const lo = parkedFloorMs(resumeMs, billableSinceMs);
       const floor = (raw: number | null) => {
-        if (raw == null || !Number.isFinite(raw)) return resumeMs ?? null;
-        return resumeMs == null ? raw : Math.max(raw, resumeMs);
+        if (raw == null || !Number.isFinite(raw)) return lo;
+        return lo == null ? raw : Math.max(raw, lo);
       };
       const built = buildSampleRows({
         id: r.id,
