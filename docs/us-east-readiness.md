@@ -16,6 +16,7 @@ Status on 2026-09-17, measured on the real boxes (CP VPS + node at Hivelocity OG
 | **A Frankfurt outage does not slow this region** | with the global database firewalled off: create 920 ms, stop 496, start 508, delete 309, exec 63, GET 46 — against 50.1 s / 5.1 / 5.3 / 5.6 before the breaker and audit outbox |
 | **Health is observable** | replication lag, both outbox backlogs, circuit state and refusals on `/metrics`; the scrape answers during an outage (2 s cap on its one global read) |
 | **The rig database is closed** | local Postgres bound to localhost; nothing off-box used it |
+| **Concurrency matches production** | the spawn cap is derived from the database pool (pool − 2); us-east ran pool 8 against production's 16, so it shed at 6 concurrent creates where production sheds at 14. Now 16: **20 of 20** parallel creates succeed, and a burst of 30 sheds 7 with the documented 503 and a Retry-After, exactly as production does |
 | **A fresh database comes up complete** | every migration applied to an empty database yields 112 tables, including `billing_settlement_outbox`, `billing_settlement_claims`, `region_state`, `audit_outbox` and `template_regions` |
 | **Org secrets work, end to end** | create in the region (global write), bind at sandbox create (regional binding), host leases and arms it, the proxy injects it into the allowed header over HTTPS (destination answered 204), plaintext is refused, a response that echoes it is blocked, and the guest's environment never holds the value |
 | **A customer can use an image the region has never seen** | `POST /v1/sandboxes` with an image spec: pull, build on a US host, chunks to the US bucket, boot — 6.3 s cold, 940 ms for the next one; the row lands `ready` with no host pin and its manifest in `platinum-prod-us` |
@@ -30,6 +31,27 @@ Status on 2026-09-17, measured on the real boxes (CP VPS + node at Hivelocity OG
 5. **No private network.** The Hivelocity VLAN still passes no frames between the CP VPS and the node, so CP↔node traffic uses public addresses. The cutover (node `PT_INTERNAL_IP`, vsock cert SAN, edge database route) is written and waiting on their side.
 6. **The multi-region code is not merged.** It lives on `us-east/integration` as a stack of pull requests. Production runs `main`.
 7. **A build whose chunks never reach object storage now fails in a regional control plane** instead of falling back to a host pin, because the global catalogue cannot name a regional host. That is deliberate (`templateHostPin.ts`), but it means S3 credentials on a regional host are load-bearing: if they break, builds fail loudly rather than degrading.
+
+## Before routing real traffic here
+
+Each line is a thing to do, not a thing to believe. The four suites in
+`tests/README.md` are how the first three are checked.
+
+1. **Merge the stack in order** — #1138, #1139, #1141, #1144 stand alone;
+   then #1029 → #1140; then #1142 → #1143. Out of order, a slice lands without
+   the migration or the guard that belongs to it.
+2. **Roll EU and re-run the battery there.** Every multi-region path is
+   conditional on a separate global database, so EU's behaviour should be
+   byte-identical — and that is a claim to test, not to assert. The same
+   `verify/feature-matrix-e2e.sh` against EU proves it.
+3. **Set the two `api_origin` rows** in the regions map, then re-run
+   `verify/region-e2e.sh` on both regions: the fan-out check turns green only
+   when each region can actually reach the other.
+4. **Add a second host and a second control plane** in us-east. One of each is
+   a regional outage waiting for a hardware fault, and no code fixes that.
+5. **Re-run the outage drill after any change** to `db/global.ts`, `audit.ts`,
+   the breaker or a `dbGlobal` caller. It is the only check that can see the
+   home region going away.
 
 ## What a launch checklist looks like from here
 
