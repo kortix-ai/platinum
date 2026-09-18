@@ -140,7 +140,14 @@ func (p *proxy) forward(r *http.Request, override map[string]string) (*http.Resp
 		}
 		req.Header[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
 	}
+	// An empty override value DELETES the header. A revalidation must not
+	// carry the caller's Range, and sending `Range:` with an empty value is a
+	// different request from sending none at all.
 	for name, value := range override {
+		if value == "" {
+			req.Header.Del(name)
+			continue
+		}
 		req.Header.Set(name, value)
 	}
 	if req.Header.Get("X-Amz-Content-Sha256") == "" {
