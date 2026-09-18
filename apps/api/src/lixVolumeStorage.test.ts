@@ -1,0 +1,303 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import {
+  LIX_FORBIDDEN_S3_BUCKET,
+  LIX_REQUIRED_S3_PREFIX,
+  lixBackendConfigResult,
+  lixVolumesEnabled,
+} from './config';
+import {
+  LixDaemonError,
+  LixDurabilityUnprovenError,
+  LixNoRemoteConfiguredError,
+  LixUnsupportedOperationError,
+  LixVolumeStorage,
+  clampBarrierTimeout,
+  lixCheckpointManifestKey,
+  lixCommitIdFromManifestKey,
+  openLixVolumeStorage,
+  openVolumeStorage,
+} from './lixVolumeStorage';
+import { SharedVolumeNotFoundError } from './sharedVolumeStorage';
+
+const GOOD_ENV = {
+  PT_LIX_DAEMON_URL: 'http://127.0.0.1:18081',
+  PT_LIX_DAEMON_TOKEN: 'sekrit-daemon-token',
+  PT_LIX_SERVER_URL: 'http://127.0.0.1:3010',
+  PT_LIX_S3_BUCKET: 'platinum-uvlix-eval',
+  PT_LIX_S3_PREFIX: 'uvlix/dev',
+};
+
+// ── the daemon stub ──────────────────────────────────────────────────────────
+// Every test below drives a real LixVolumeStorage over a stubbed global fetch.
+// No live daemon, no live server, no network.
+
+type StubHandler = (url: URL, init: RequestInit) => Response | Promise<Response>;
+const realFetch = globalThis.fetch;
+const seen: Array<{ method: string; path: string; authorization: string | null; body: string | null }> = [];
+
+function stubDaemon(handler: StubHandler): void {
+  globalThis.fetch = (async (input: any, init: any = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url);
+    const headers = new Headers(init.headers ?? {});
+    seen.push({
+      method: init.method ?? 'GET',
+      path: `${url.pathname}${url.search}`,
+      authorization: headers.get('authorization'),
+      body: typeof init.body === 'string' ? init.body : null,
+    });
+    return await handler(url, init);
+  }) as typeof fetch;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function store(): LixVolumeStorage {
+  const opened = openLixVolumeStorage('org_alice', 'vol_01LIX', GOOD_ENV);
+  if (!opened) throw new Error('the good environment must open a Lix store');
+  return opened;
+}
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  seen.length = 0;
+});
+
+describe('S3 isolation is a startup requirement, not hygiene', () => {
+  test('the production CAS bucket is refused outright', () => {
+    const result = lixBackendConfigResult({ ...GOOD_ENV, PT_LIX_S3_BUCKET: LIX_FORBIDDEN_S3_BUCKET });
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toContain(LIX_FORBIDDEN_S3_BUCKET);
+    // and it is refused even under a well-formed uvlix/ prefix.
+    expect(lixBackendConfigResult({
+      ...GOOD_ENV, PT_LIX_S3_BUCKET: LIX_FORBIDDEN_S3_BUCKET, PT_LIX_S3_PREFIX: 'uvlix/anything',
+    }).ok).toBe(false);
+  });
+
+  test('the prefix must be inside the reserved uvlix/ namespace', () => {
+    for (const prefix of ['', 'local', 'shared-volumes', 'uvlix', 'uvlixel/dev', 'dev/uvlix/']) {
+      expect(lixBackendConfigResult({ ...GOOD_ENV, PT_LIX_S3_PREFIX: prefix }).ok).toBe(false);
+    }
+    expect(lixBackendConfigResult({ ...GOOD_ENV, PT_LIX_S3_PREFIX: 'uvlix/dev' }).ok).toBe(true);
+    // A leading slash is normalised away rather than sneaking past the check.
+    const slashed = lixBackendConfigResult({ ...GOOD_ENV, PT_LIX_S3_PREFIX: '/uvlix/dev' });
+    expect(slashed.ok && slashed.cfg.s3Prefix).toBe('uvlix/dev');
+  });
+
+  test('a refused configuration opens no store at all', () => {
+    expect(openLixVolumeStorage('org_alice', 'vol_1', { ...GOOD_ENV, PT_LIX_S3_BUCKET: LIX_FORBIDDEN_S3_BUCKET })).toBeNull();
+    expect(openLixVolumeStorage('org_alice', 'vol_1', { ...GOOD_ENV, PT_LIX_S3_PREFIX: 'local' })).toBeNull();
+    expect(openLixVolumeStorage('org_alice', 'vol_1', {})).toBeNull();
+    expect(LIX_REQUIRED_S3_PREFIX).toBe('uvlix/');
+  });
+
+  test('the daemon token never survives serialization', () => {
+    const result = lixBackendConfigResult(GOOD_ENV);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.cfg.daemonToken).toBe('sekrit-daemon-token');
+    expect(JSON.stringify(result.cfg)).not.toContain('sekrit-daemon-token');
+    expect(JSON.stringify({ cfg: result.cfg })).toContain('[redacted]');
+  });
+});
+
+describe('the feature gate defaults to off', () => {
+  test('a valid configuration alone does not enable the backend', () => {
+    // flags.lix_volumes_enabled is default-false and no org grant exists, so a
+    // perfectly configured deployment still admits nothing.
+    expect(lixVolumesEnabled('org_alice', false, GOOD_ENV)).toBe(false);
+    // and an admin bypass is deliberately not honoured either.
+    expect(lixVolumesEnabled('org_alice', true, GOOD_ENV)).toBe(false);
+  });
+});
+
+describe('the backend refuses what it cannot honestly do', () => {
+  test('presign has no answer and says so, rather than inventing a URL', async () => {
+    stubDaemon(() => json({ error: 'the daemon must never be asked' }, 500));
+    const error = await store().presign('a/b.txt', 'GET', 900).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixUnsupportedOperationError);
+    expect(error.code).toBe('lix_unsupported_operation');
+    expect(error.operation).toBe('presign');
+    expect(error.reason).toContain('pre-signable');
+    // It is refused locally: presign must not even reach the daemon.
+    expect(seen).toHaveLength(0);
+  });
+
+  test('physicalUsage refuses rather than passing logical bytes off as physical', async () => {
+    const error = await store().physicalUsage().then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixUnsupportedOperationError);
+    expect(error.operation).toBe('physicalUsage');
+  });
+
+  test('checkpoint deletion refuses: Lix history is append-only', async () => {
+    const error = await store().removeSnapshotGeneration('vsnap_01ABC').then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixUnsupportedOperationError);
+    expect(error.operation).toBe('removeSnapshotGeneration');
+    expect(error.reason).toContain('append-only');
+  });
+
+  test("the daemon's own lix_unsupported_operation is carried through verbatim", async () => {
+    stubDaemon(() => json({
+      error: 'unsupported', code: 'lix_unsupported_operation',
+      operation: 'files/copy', reason: 'lix has no server-side copy primitive',
+    }, 409));
+    const error = await store().copy('a.txt', 'b.txt').then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixUnsupportedOperationError);
+    expect(error.operation).toBe('files/copy');
+    expect(error.reason).toBe('lix has no server-side copy primitive');
+  });
+});
+
+describe('the durability barrier never manufactures a proof', () => {
+  test('an unproven commit raises the typed unproven error', async () => {
+    stubDaemon(() => json({
+      proven: false, commitId: 'commit_abc', method: 'remote_read_back', elapsedMs: 30000,
+      code: 'lix_durability_unproven',
+      reason: 'the commit was not observable on the server within the barrier timeout',
+    }));
+    const error = await store().syncBarrier({ commitId: 'commit_abc', timeoutMs: 30000 }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixDurabilityUnprovenError);
+    expect(error.code).toBe('lix_durability_unproven');
+    expect(error.commitId).toBe('commit_abc');
+    expect(error.reason).toContain('not observable on the server');
+  });
+
+  test('a daemon 504 is unproven, not a transport error', async () => {
+    stubDaemon(() => json({ error: 'timed out', code: 'lix_durability_unproven' }, 504));
+    const error = await store().syncBarrier({ commitId: 'commit_zzz' }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixDurabilityUnprovenError);
+    expect(error.commitId).toBe('commit_zzz');
+  });
+
+  test('a daemon reply with proven:true but no commit id is NOT a proof', async () => {
+    stubDaemon(() => json({ proven: true, method: 'remote_read_back', elapsedMs: 5 }));
+    const error = await store().syncBarrier({}).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixDurabilityUnprovenError);
+  });
+
+  test('a healthy sync status can never be substituted for a proof', async () => {
+    // The shape a "green" GET /sync would return. The barrier must reject it:
+    // it is not a read-back of a commit id.
+    stubDaemon(() => json({ mode: 'partial_replica', state: 'running', appliedCursor: 91, observedCursor: 91, unprovenCommits: 0 }));
+    const error = await store().syncBarrier({ commitId: 'commit_abc' }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixDurabilityUnprovenError);
+  });
+
+  test('a genuine read-back proof is returned, with the timeout clamped', async () => {
+    stubDaemon(() => json({ proven: true, commitId: 'commit_ok', method: 'remote_read_back', elapsedMs: 412, verifiedFiles: 1 }));
+    const proof = await store().syncBarrier({ commitId: 'commit_ok', timeoutMs: 999_999 });
+    expect(proof).toMatchObject({ proven: true, commitId: 'commit_ok', method: 'remote_read_back', verifiedFiles: 1 });
+    expect(proof.serverUrl).toBe(GOOD_ENV.PT_LIX_SERVER_URL);
+    expect(JSON.parse(seen[0]!.body!)).toMatchObject({ commitId: 'commit_ok', timeoutMs: 120_000 });
+  });
+
+  test('no configured Lix server is a refusal, never a proof', async () => {
+    stubDaemon(() => json({ error: 'no remote', code: 'lix_no_remote_configured' }, 409));
+    const error = await store().syncBarrier({}).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixNoRemoteConfiguredError);
+  });
+
+  test('the barrier timeout is clamped to the documented window', () => {
+    expect(clampBarrierTimeout(undefined)).toBe(30_000);
+    expect(clampBarrierTimeout(1)).toBe(1_000);
+    expect(clampBarrierTimeout(500_000)).toBe(120_000);
+    expect(clampBarrierTimeout(45_000)).toBe(45_000);
+  });
+});
+
+describe('daemon addressing and tenancy', () => {
+  test('every request is org+volume scoped and carries the bearer token', async () => {
+    stubDaemon(() => json({ usageBytes: 42, objectCount: 3 }));
+    const usage = await store().usage();
+    expect(usage).toEqual({ sizeBytes: 42, objectCount: 3 });
+    expect(seen[0]!.path).toBe('/lixvol/v1/orgs/org_alice/volumes/vol_01LIX');
+    expect(seen[0]!.authorization).toBe('Bearer sekrit-daemon-token');
+  });
+
+  test('the reserved in-repo namespaces are not addressable through the file API', async () => {
+    stubDaemon(() => json({ sizeBytes: 1 }));
+    for (const path of ['.ptstaging/vup_1', '.ptlixfs/meta.json']) {
+      const error = await store().stat(path).then(() => null, (e) => e);
+      expect(error).toBeInstanceOf(SharedVolumeNotFoundError);
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test('a listing never leaks the reserved namespaces back to a tenant', async () => {
+    stubDaemon(() => json({ entries: [
+      { path: 'readme.md', type: 'file', sizeBytes: 10 },
+      { path: '.ptstaging/vup_01', type: 'file', sizeBytes: 99 },
+      { path: '.ptlixfs/meta.json', type: 'file', sizeBytes: 5 },
+    ] }));
+    const page = await store().list('');
+    expect(page.entries.map((entry) => entry.path)).toEqual(['readme.md']);
+  });
+
+  test('a transport failure is a daemon error, never an unsupported operation', async () => {
+    globalThis.fetch = (async () => { throw new Error('connection refused'); }) as unknown as typeof fetch;
+    const error = await store().usage().then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixDaemonError);
+    expect(error).not.toBeInstanceOf(LixUnsupportedOperationError);
+  });
+});
+
+describe('snapshots are Lix checkpoints', () => {
+  test('a checkpoint records its commit id and claims no new physical bytes', async () => {
+    stubDaemon((url) => url.pathname.endsWith('/checkpoints')
+      ? json({ commitId: 'commit_snap' })
+      : json({ usageBytes: 1024, objectCount: 2 }));
+    const result = await store().createSnapshotGeneration('vsnap_01ABC');
+    expect(result.manifestKey).toBe('lix:commit:commit_snap');
+    expect(result.usage).toEqual({ sizeBytes: 1024, objectCount: 2 });
+    // A commit copies nothing, so claiming duplicated bytes here would be false.
+    expect(result.physicalBytes).toBe(0);
+  });
+
+  test('the manifest key round-trips to a commit id and rejects an object key', () => {
+    expect(lixCommitIdFromManifestKey(lixCheckpointManifestKey('c1'))).toBe('c1');
+    expect(lixCommitIdFromManifestKey('uvlix/dev/orgs/o/volumes/v/snapshots/s/manifest.json')).toBeNull();
+    expect(lixCommitIdFromManifestKey(null)).toBeNull();
+  });
+
+  test('a snapshot-id-addressed restore is refused; restore is by commit id', async () => {
+    const error = await store().restoreSnapshotGeneration('vsnap_01ABC').then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixUnsupportedOperationError);
+    expect(error.reason).toContain('commit id');
+  });
+
+  test('restoring a commit appends, and reports the usage afterwards', async () => {
+    stubDaemon((url) => url.pathname.endsWith('/restore')
+      ? json({ restoredFiles: 7, commitId: 'commit_snap' })
+      : json({ usageBytes: 2048, objectCount: 7 }));
+    const restored = await store().restoreCommit('commit_snap');
+    expect(restored).toMatchObject({ restoredFiles: 7, commitId: 'commit_snap' });
+    expect(restored.usage).toEqual({ sizeBytes: 2048, objectCount: 7 });
+  });
+});
+
+describe('backend selection by driver', () => {
+  test('an unconfigured deployment opens nothing, for any driver', () => {
+    // `openVolumeStorage` reads process.env, which carries no PT_LIX_* here.
+    // Fail-closed is the whole point: no store, rather than a half-built one.
+    for (const driver of ['lix', 'local', 'object_fuse', 'juicefs', null]) {
+      expect(openVolumeStorage('org_alice', 'vol_1', driver)).toBeNull();
+    }
+  });
+
+  test("only 'lix' reaches the experimental backend", () => {
+    const saved = { ...process.env };
+    try {
+      Object.assign(process.env, GOOD_ENV);
+      expect(openVolumeStorage('org_alice', 'vol_1', 'lix')).toBeInstanceOf(LixVolumeStorage);
+      for (const driver of ['local', 'object_fuse', 'juicefs', null]) {
+        // A valid Lix configuration must never capture another driver: these
+        // resolve to the object backend (null here, absent PT_VOLUME_S3_*).
+        expect(openVolumeStorage('org_alice', 'vol_1', driver)).not.toBeInstanceOf(LixVolumeStorage);
+      }
+    } finally {
+      for (const key of Object.keys(GOOD_ENV)) delete (process.env as Record<string, string | undefined>)[key];
+      Object.assign(process.env, saved);
+    }
+  });
+});

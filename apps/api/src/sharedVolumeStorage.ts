@@ -247,11 +247,56 @@ const noSnapshotGuard: SnapshotGuard = async () => {};
 export type SharedVolumeMutationGuard = () => Promise<void>;
 const noMutationGuard: SharedVolumeMutationGuard = async () => {};
 
+/** Stat shape every volume backend must produce. Structurally identical to
+ * `Bun.S3Stats` so the existing S3 implementation satisfies it unchanged. */
+export type VolumeObjectStat = { size: number; etag: string; type: string; lastModified: Date };
+
+/**
+ * The backend-facing contract behind the volume file/snapshot HTTP routes.
+ *
+ * This interface was extracted from `SharedVolumeStorage` without altering a
+ * single one of its method signatures or behaviours: it exists so a second,
+ * EXPERIMENTAL backend (`driver = 'lix'`) can be selected by the volume's
+ * driver at `openVolumeStorage()` without the route layer branching per
+ * driver. `SharedVolumeStorage` remains the only implementation reachable for
+ * local / object_fuse / juicefs volumes.
+ *
+ * A backend that cannot honour a method must THROW a typed error the route
+ * layer maps to a 4xx. It may never return a fabricated success.
+ */
+export interface VolumeObjectStorage {
+  readonly orgId: string;
+  readonly volumeId: string;
+  putStaged(uploadId: string, body: Response, contentType?: string): Promise<number>;
+  discardStaged(uploadId: string): Promise<void>;
+  commitStaged(uploadId: string, path: string, guard?: SharedVolumeMutationGuard): Promise<void>;
+  reapStaleUploads(cutoff: Date, maxPages?: number, pageSize?: number): Promise<number>;
+  put(path: string, body: Response, contentType?: string): Promise<number>;
+  stat(path: string): Promise<VolumeObjectStat | null>;
+  /** Byte stream for a download response. Kept separate from the S3-specific
+   * `file()` accessor so no route needs a `Bun.S3File` to serve a download. */
+  readableStream(path: string): ReadableStream<Uint8Array> | Promise<ReadableStream<Uint8Array>>;
+  remove(path: string, guard?: SharedVolumeMutationGuard): Promise<boolean>;
+  mkdir(path: string, guard?: SharedVolumeMutationGuard): Promise<void>;
+  presign(path: string, method: 'GET' | 'PUT', expiresIn: number, contentType?: string): Promise<string>;
+  usage(): Promise<SharedVolumeUsage>;
+  physicalUsage(): Promise<SharedVolumeUsage>;
+  createSnapshotGeneration(snapshotId: string, guard?: () => Promise<void>): Promise<{ manifestKey: string; usage: SharedVolumeUsage; physicalBytes: number }>;
+  restoreSnapshotGeneration(snapshotId: string, guard?: () => Promise<void>): Promise<SharedVolumeUsage>;
+  removeSnapshotGeneration(snapshotId: string, guard?: () => Promise<void>): Promise<void>;
+  copy(sourcePath: string, destinationPath: string, guard?: SharedVolumeMutationGuard): Promise<void>;
+  move(sourcePath: string, destinationPath: string, guard?: SharedVolumeMutationGuard): Promise<void>;
+  list(path?: string, cursor?: string, limit?: number): Promise<SharedVolumeListPage>;
+  removeDirectory(path: string, maxObjects?: number, guard?: SharedVolumeMutationGuard): Promise<number>;
+  removeDataPage(limit?: number): Promise<{ deleted: number; remaining: boolean }>;
+  removeVolumePage(limit?: number): Promise<{ deleted: number; remaining: boolean }>;
+}
+
 /**
  * A tenant-scoped object namespace.  No method accepts a raw S3 key, so callers
  * cannot escape into another volume even if their request path is malformed.
  */
-export class SharedVolumeStorage {
+export class SharedVolumeStorage implements VolumeObjectStorage {
   readonly client: Bun.S3Client;
   private readonly signer: AwsClient;
   private readonly root: string;
@@ -270,6 +315,8 @@ export class SharedVolumeStorage {
 
   key(path: string): string { return sharedVolumeObjectKey(this.cfg, this.orgId, this.volumeId, path); }
   file(path: string): Bun.S3File { return this.client.file(this.key(path)); }
+  /** Unchanged S3 behaviour: exactly what the download route already did. */
+  readableStream(path: string): ReadableStream<Uint8Array> { return this.file(path).stream(); }
 
   snapshotPrefix(snapshotId: string): string {
     if (!/^vsnap_[A-Za-z0-9]+$/.test(snapshotId)) throw new SharedVolumePathError('invalid snapshot identity');

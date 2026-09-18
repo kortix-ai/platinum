@@ -293,7 +293,7 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     description: 'Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.',
     properties: {
-      volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
+      volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs', 'lix'] },
       mount_path: { type: 'string' }, subpath: { type: 'string' }, mode: { type: 'string', enum: ['rw', 'ro'] },
       state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'], description: 'Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.' },
       error: { type: 'string', nullable: true, description: 'Why the attachment failed, when state is failed. Null otherwise.' },
@@ -332,7 +332,7 @@ export const COMPONENTS: Record<string, JSON> = {
   Volume: {
     type: 'object',
     properties: {
-      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
+      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs', 'lix'], description: 'Storage implementation. `lix` is an EXPERIMENTAL, separately gated Shared Volume backend.' },
       size_gb: { type: 'integer', minimum: 1, maximum: 500 }, state: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
       attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
@@ -408,7 +408,7 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.',
     properties: {
-      id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
+      id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs', 'lix'], description: 'For `lix`, the snapshot is a repository CHECKPOINT and `manifest_key` carries `lix:commit:<commit id>` rather than an object-store key.' },
       state: { type: 'string', enum: ['creating', 'ready', 'failed', 'restoring', 'restored', 'deleting', 'deleted'] },
       manifest_key: { type: ['string', 'null'] }, object_count: { type: 'integer', minimum: 0 }, size_bytes: { type: 'integer', minimum: 0 },
       logical_bytes: { type: 'integer', minimum: 0, description: 'Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count.' },
@@ -512,6 +512,98 @@ export const COMPONENTS: Record<string, JSON> = {
       size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, last_modified: { type: ['string', 'null'] },
     },
     required: ['path', 'name', 'type'],
+  },
+  // ── EXPERIMENTAL Lix volume backend (driver = 'lix') ──
+  // These endpoints exist only for that backend; every other driver answers
+  // 409 `driver_unsupported`.
+  LixSyncStatus: {
+    type: 'object',
+    description: 'Replication state of a Lix volume. IMPORTANT: applied_cursor and observed_cursor are INBOUND server-repository cursors. They are not an acknowledgement of this volume\'s own writes, and must never be read as durability. Only last_proven_remote_commit_id / last_proven_at mean a commit was observed on the server, and only the barrier endpoint produces them.',
+    properties: {
+      mode: { type: 'string', enum: ['partial_replica', 'remote', 'local_only'] },
+      state: { type: 'string', enum: ['inactive', 'running', 'stalled', 'failed', 'stopped'] },
+      applied_cursor: { type: 'integer', minimum: 0 },
+      observed_cursor: { type: 'integer', minimum: 0 },
+      failures: { type: 'object', additionalProperties: true },
+      terminal_error: { type: ['string', 'null'] },
+      local_head_commit_id: { type: ['string', 'null'] },
+      last_proven_remote_commit_id: { type: ['string', 'null'] },
+      last_proven_at: { type: ['string', 'null'] },
+      unproven_commits: { type: 'integer', minimum: 0 },
+    },
+    required: ['mode', 'state', 'applied_cursor', 'observed_cursor', 'local_head_commit_id', 'unproven_commits'],
+    additionalProperties: false,
+  },
+  LixDurabilityProof: {
+    type: 'object',
+    description: 'A commit PROVEN durable by an out-of-band read-back of that exact commit id on the Lix server. Never produced by a sleep, a timeout, or a sync-status field.',
+    properties: {
+      proven: { type: 'boolean', enum: [true] },
+      commit_id: { type: 'string' },
+      method: { type: 'string', description: 'For example remote_read_back.' },
+      elapsed_ms: { type: 'integer', minimum: 0 },
+      server_url: { type: ['string', 'null'] },
+      verified_files: { type: 'integer', minimum: 0 },
+    },
+    required: ['proven', 'commit_id', 'method', 'elapsed_ms'],
+    additionalProperties: false,
+  },
+  LixDurabilityUnproven: {
+    type: 'object',
+    description: 'Returned with HTTP 504 when the barrier could not observe the commit on the server within its timeout. The write may still land later; this response only states that durability was NOT proven.',
+    properties: {
+      error: { type: 'string' },
+      code: { type: 'string', enum: ['lix_durability_unproven'] },
+      proven: { type: 'boolean', enum: [false] },
+      commit_id: { type: ['string', 'null'] },
+      elapsed_ms: { type: 'integer', minimum: 0 },
+      method: { type: 'string' },
+      reason: { type: 'string' },
+    },
+    required: ['error', 'code', 'proven'],
+    additionalProperties: false,
+  },
+  LixUnsupportedOperation: {
+    type: 'object',
+    description: 'HTTP 409. The Lix backend has no honest implementation of the requested operation; `reason` is the verbatim limitation. The operation was NOT performed and nothing was changed.',
+    properties: {
+      error: { type: 'string' },
+      code: { type: 'string', enum: ['lix_unsupported_operation'] },
+      operation: { type: 'string' },
+      reason: { type: 'string' },
+    },
+    required: ['error', 'code', 'operation', 'reason'],
+    additionalProperties: false,
+  },
+  LixHistoryResponse: {
+    type: 'object',
+    properties: { volume_id: { type: 'string' }, entries: { type: 'array', items: { type: 'object', additionalProperties: true } } },
+    required: ['volume_id', 'entries'], additionalProperties: false,
+  },
+  LixBranchesResponse: {
+    type: 'object',
+    properties: { volume_id: { type: 'string' }, branches: { type: 'array', items: { type: 'object', additionalProperties: true } } },
+    required: ['volume_id', 'branches'], additionalProperties: false,
+  },
+  LixBranchCreateResponse: {
+    type: 'object',
+    properties: { volume_id: { type: 'string' }, branch_id: { type: 'string' } },
+    required: ['volume_id', 'branch_id'], additionalProperties: false,
+  },
+  LixBranchMergeResponse: {
+    type: 'object',
+    description: 'A merge receipt. `preview: true` echoes the request and means NOTHING was merged.',
+    properties: {
+      volume_id: { type: 'string' }, branch_id: { type: 'string' }, preview: { type: 'boolean' },
+      receipt: { type: 'object', additionalProperties: true },
+    },
+    required: ['volume_id', 'branch_id', 'preview', 'receipt'], additionalProperties: false,
+  },
+  LixRestoreResponse: {
+    type: 'object',
+    description: 'Restore writes a NEW commit whose content matches the named one. Lix history is append-only; nothing is discarded.',
+    properties: { volume_id: { type: 'string' }, commit_id: { type: 'string' }, restored_files: { type: 'integer', minimum: 0 } },
+    required: ['volume_id', 'commit_id', 'restored_files'], additionalProperties: false,
   },
   // Org secrets. NOTE what is absent and must stay absent: there is no `value`
   // field on any response schema here, and no `placeholder` on Binding. The
@@ -724,7 +816,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       name: { type: 'string', minLength: 1, maxLength: 128 },
       type: { type: 'string', enum: ['local', 'shared'], default: 'local' },
-      driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'], description: 'Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes.' },
+      driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs', 'lix'], description: 'Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes. `lix` is an EXPERIMENTAL Lix-backed Shared Volume driver behind its own default-off flag and per-organization grant.' },
       size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.' },
       inode_quota: { type: 'integer', minimum: 1, maximum: 100000000, description: 'Required for driver=juicefs; the logical inode hard quota.' },
       mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
@@ -743,6 +835,31 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/volumes/{id}/usage/reconcile': { type: 'object', properties: {}, additionalProperties: false },
   'POST /v1/volumes/{id}/snapshots': { type: 'object', properties: {}, additionalProperties: false },
+  // EXPERIMENTAL Lix backend only; other drivers answer 409 driver_unsupported.
+  'POST /v1/volumes/{id}/sync/barrier': {
+    type: 'object',
+    description: 'Ask for a PROOF that a commit reached the Lix server. Omit commit_id to prove the volume\'s current local head.',
+    properties: {
+      commit_id: { type: 'string', minLength: 1, maxLength: 200 },
+      timeout_ms: { type: 'integer', minimum: 1000, maximum: 120000, default: 30000 },
+    },
+    additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/branches': {
+    type: 'object',
+    properties: { name: { type: 'string', minLength: 1, maxLength: 200 }, from: { type: 'string', minLength: 1, maxLength: 200, description: 'Branch or commit to fork from; defaults to the active branch head.' } },
+    required: ['name'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/branches/{branchId}/merge': {
+    type: 'object',
+    properties: { source_branch_id: { type: 'string', minLength: 1, maxLength: 200 }, preview: { type: 'boolean', description: 'When true nothing is merged; the receipt describes what a merge would do.' } },
+    required: ['source_branch_id'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/restore': {
+    type: 'object',
+    properties: { commit_id: { type: 'string', minLength: 1, maxLength: 200 } },
+    required: ['commit_id'], additionalProperties: false,
+  },
   'POST /v1/volumes/{id}/attach': {
     type: 'object',
     properties: {
@@ -1003,6 +1120,15 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{id}/snapshots': { '201': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsCheckpointResponse')] } },
   'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsRestoreForkResponse')] } },
   'DELETE /v1/volumes/{id}/snapshots/{snapshotId}': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsVolumeOperation')] } },
+  // EXPERIMENTAL Lix backend only. 409 on every other driver
+  // (`driver_unsupported`), and 404 when the organization has no Lix grant.
+  'GET /v1/volumes/{id}/sync': { '200': ref('LixSyncStatus') },
+  'POST /v1/volumes/{id}/sync/barrier': { '200': ref('LixDurabilityProof'), '504': ref('LixDurabilityUnproven') },
+  'GET /v1/volumes/{id}/history': { '200': ref('LixHistoryResponse') },
+  'GET /v1/volumes/{id}/branches': { '200': ref('LixBranchesResponse') },
+  'POST /v1/volumes/{id}/branches': { '201': ref('LixBranchCreateResponse') },
+  'POST /v1/volumes/{id}/branches/{branchId}/merge': { '200': ref('LixBranchMergeResponse') },
+  'POST /v1/volumes/{id}/restore': { '200': ref('LixRestoreResponse') },
   'GET /v1/volume-operations/{id}': { '200': ref('JuicefsVolumeOperation') },
   'GET /v1/git-projects': { '200': { type: 'array', items: ref('JuicefsGitProject') } },
   'POST /v1/volumes/{id}/git/workspaces': { '200': ref('JuicefsGitWorkspaceCreateResponse'), '202': ref('JuicefsGitWorkspaceCreateResponse') },
@@ -1285,6 +1411,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{id}/files/download': [q('path', 'string', true)],
   'GET /v1/volumes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/volumes/{id}/files': [q('path'), q('cursor'), q('limit', 'integer')],
+  'GET /v1/volumes/{id}/history': [q('limit', 'integer', false, { minimum: 1, maximum: 1000 }), q('path')],
   'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],

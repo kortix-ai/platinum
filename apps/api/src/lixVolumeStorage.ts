@@ -1,0 +1,641 @@
+/**
+ * EXPERIMENTAL Lix volume backend (`driver = 'lix'`) — control-plane adapter.
+ *
+ * This is an EVALUATION backend. It does not replace, extend or share anything
+ * with the JuiceFS or object-FUSE data paths: no bucket, no prefix, no
+ * credential, no host command and no reconciler pass is shared with them. It is
+ * reachable only when `flags.lix_volumes_enabled` is on, the organization
+ * carries an explicit `lixVolumes` grant, and the PT_LIX_S3_* coordinates pass
+ * the isolation rules in `config.ts`.
+ *
+ * Every read and write goes to `lixvold`, which is the single owner of each Lix
+ * repository (its RocksDB storage lock is process-exclusive). The control plane
+ * never opens a Lix repository itself.
+ *
+ * THE HONESTY RULE for this file: Lix cannot do everything an object store can.
+ * Where it cannot, the method throws `LixUnsupportedOperationError` and the
+ * route layer answers HTTP 409 `lix_unsupported_operation` with the verbatim
+ * reason. Nothing here returns a fabricated success, and nothing silently
+ * degrades to a no-op.
+ */
+
+import {
+  lixBackendConfig,
+  lixBackendConfigResult,
+  type LixBackendCfg,
+} from './config';
+import {
+  SharedVolumeNotFoundError,
+  openSharedVolumeStorage,
+  validateRelativePath,
+  type SharedVolumeListPage,
+  type SharedVolumeMutationGuard,
+  type SharedVolumeUsage,
+  type VolumeObjectStat,
+  type VolumeObjectStorage,
+} from './sharedVolumeStorage';
+
+/** An operation Lix genuinely cannot perform. Never thrown for a transient
+ * failure: this means "the backend has no honest implementation", and the
+ * reason is the limitation itself, not a retry hint. */
+export class LixUnsupportedOperationError extends Error {
+  readonly code = 'lix_unsupported_operation';
+  constructor(readonly operation: string, readonly reason: string) {
+    super(`the Lix volume backend cannot perform ${operation}`);
+    this.name = 'LixUnsupportedOperationError';
+  }
+}
+
+/** The Lix backend is enabled but its coordinates are missing or violate the
+ * isolation rules. Fail closed; do not fall back to any other backend. */
+export class LixBackendUnavailableError extends Error {
+  readonly code = 'lix_backend_unavailable';
+  constructor(readonly reason: string) {
+    super('the Lix volume backend is unavailable');
+    this.name = 'LixBackendUnavailableError';
+  }
+}
+
+/** A non-2xx from lixvold that is not one of the modelled cases. The daemon's
+ * message is carried, never its configuration: lixvold is a local trusted
+ * component and returns no credential material in its error bodies. */
+export class LixDaemonError extends Error {
+  readonly code = 'lix_daemon_error';
+  constructor(readonly status: number, readonly daemonCode: string | null, message: string) {
+    super(message);
+    this.name = 'LixDaemonError';
+  }
+}
+
+/**
+ * The barrier could not prove the commit reached the server.
+ *
+ * This is the ONLY negative durability answer, and it is produced solely by a
+ * daemon read-back of that exact commit id on the Lix server. A sync cursor, a
+ * health field or an elapsed timeout can never be converted into `proven`.
+ */
+export class LixDurabilityUnprovenError extends Error {
+  readonly code = 'lix_durability_unproven';
+  constructor(
+    readonly commitId: string | null,
+    readonly elapsedMs: number,
+    readonly reason: string,
+    readonly method: string,
+  ) {
+    super('the Lix commit was not proven durable on the server');
+    this.name = 'LixDurabilityUnprovenError';
+  }
+}
+
+/** No Lix server is configured, so there is no remote to read back from. The
+ * barrier refuses rather than reporting a local-only write as durable. */
+export class LixNoRemoteConfiguredError extends Error {
+  readonly code = 'lix_no_remote_configured';
+  constructor() {
+    super('no Lix server is configured for this deployment; durability cannot be proven');
+    this.name = 'LixNoRemoteConfiguredError';
+  }
+}
+
+export type LixSyncStatus = {
+  mode: 'partial_replica' | 'remote' | 'local_only' | string;
+  state: string;
+  appliedCursor: number;
+  observedCursor: number;
+  failures: Record<string, unknown>;
+  terminalError: string | null;
+  localHeadCommitId: string | null;
+  lastProvenRemoteCommitId: string | null;
+  lastProvenAt: string | null;
+  unprovenCommits: number;
+};
+
+export type LixDurabilityProof = {
+  proven: true;
+  commitId: string;
+  method: string;
+  elapsedMs: number;
+  serverUrl: string | null;
+  verifiedFiles: number;
+};
+
+export type LixHistoryEntry = Record<string, unknown>;
+export type LixBranch = Record<string, unknown>;
+
+/** Reserved in-repo staging namespace. See `putStaged` for why it exists and
+ * exactly which guarantee it does and does not carry. */
+const LIX_STAGING_DIR = '.ptstaging';
+/** `.ptlixfs` is the POSIX sidecar ptlixfs owns; the control-plane file API
+ * must never hand it out or let a caller address it. */
+const LIX_RESERVED_DIRS = new Set([LIX_STAGING_DIR, '.ptlixfs']);
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+export const LIX_BARRIER_MIN_TIMEOUT_MS = 1_000;
+export const LIX_BARRIER_MAX_TIMEOUT_MS = 120_000;
+export const LIX_BARRIER_DEFAULT_TIMEOUT_MS = 30_000;
+
+type LixCallOptions = {
+  query?: Record<string, string | number | undefined>;
+  json?: unknown;
+  body?: RequestInit['body'];
+  contentType?: string;
+  allow404?: boolean;
+  signal?: AbortSignal;
+};
+
+function reservedPathError(path: string): SharedVolumeNotFoundError | null {
+  const head = path.split('/', 1)[0];
+  return head && LIX_RESERVED_DIRS.has(head) ? new SharedVolumeNotFoundError('lix volume object not found') : null;
+}
+
+/**
+ * A tenant-scoped Lix repository, addressed only through lixvold.
+ *
+ * Tenancy is enforced twice: this class can only build `/orgs/<orgId>/volumes/
+ * <volumeId>/...` paths from the identities it was constructed with, and
+ * lixvold independently refuses a volume whose registered org differs.
+ */
+export class LixVolumeStorage implements VolumeObjectStorage {
+  private readonly base: string;
+
+  constructor(readonly cfg: LixBackendCfg, readonly orgId: string, readonly volumeId: string) {
+    this.base = `${cfg.daemonUrl}/lixvol/v1/orgs/${encodeURIComponent(orgId)}/volumes/${encodeURIComponent(volumeId)}`;
+  }
+
+  /** Volume-scoped daemon URL. No caller may supply a raw daemon path. */
+  private url(suffix: string, query?: Record<string, string | number | undefined>): string {
+    const url = new URL(`${this.base}${suffix}`);
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value !== undefined) url.searchParams.set(key, String(value));
+    }
+    return url.toString();
+  }
+
+  /** The one place the daemon bearer token is attached. It is never logged,
+   * audited, echoed into an error, or returned to a caller. */
+  private headers(extra?: Record<string, string>): Headers {
+    return new Headers({ authorization: `Bearer ${this.cfg.daemonToken}`, ...(extra ?? {}) });
+  }
+
+  private async call(method: string, suffix: string, opts: LixCallOptions = {}): Promise<Response | null> {
+    const headers = this.headers(opts.json !== undefined ? { 'content-type': 'application/json' } : opts.contentType ? { 'content-type': opts.contentType } : undefined);
+    let response: Response;
+    try {
+      response = await fetch(this.url(suffix, opts.query), {
+        method,
+        headers,
+        body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body ?? undefined,
+        signal: opts.signal,
+        // Required by the fetch spec whenever the body is a stream; the upload
+        // route streams the request body straight through without buffering it.
+        duplex: 'half',
+      } as RequestInit);
+    } catch (error: any) {
+      // A transport failure is not an unsupported operation and must not be
+      // reported as one: the route layer maps it to 502, not 409.
+      throw new LixDaemonError(0, null, `lix daemon request failed: ${error?.message ?? 'unknown transport error'}`);
+    }
+    if (response.ok) return response;
+    if (response.status === 404 && opts.allow404) return null;
+    const payload = await response.json().catch(() => ({})) as Record<string, any>;
+    const daemonCode = typeof payload.code === 'string' ? payload.code : null;
+    if (response.status === 409 && daemonCode === 'lix_unsupported_operation') {
+      throw new LixUnsupportedOperationError(
+        typeof payload.operation === 'string' ? payload.operation : `${method} ${suffix}`,
+        typeof payload.reason === 'string' ? payload.reason : 'the Lix backend reported this operation as unsupported',
+      );
+    }
+    if (response.status === 409 && daemonCode === 'lix_no_remote_configured') throw new LixNoRemoteConfiguredError();
+    if (response.status === 404) throw new SharedVolumeNotFoundError('lix volume object not found');
+    throw new LixDaemonError(response.status, daemonCode, typeof payload.error === 'string' ? payload.error : `lix daemon returned ${response.status}`);
+  }
+
+  private async json<T>(method: string, suffix: string, opts: LixCallOptions = {}): Promise<T> {
+    const response = await this.call(method, suffix, opts);
+    return await response!.json() as T;
+  }
+
+  /** Validate exactly as the object backend does, then additionally refuse the
+   * reserved in-repo namespaces so a tenant cannot address staging or the
+   * ptlixfs POSIX sidecar through the public file API. */
+  private path(input: string, opts?: { allowEmpty?: boolean }): string {
+    const clean = validateRelativePath(input, opts);
+    const reserved = reservedPathError(clean);
+    if (reserved) throw reserved;
+    return clean;
+  }
+
+  // ── files ──────────────────────────────────────────────────────────────
+
+  async put(path: string, body: Response, contentType?: string): Promise<number> {
+    const clean = this.path(path);
+    const result = await this.json<{ sizeBytes?: number; commitId?: string }>('PUT', '/files', {
+      query: { path: clean }, body: body.body, contentType: contentType ?? 'application/octet-stream',
+    });
+    return Number(result.sizeBytes ?? 0);
+  }
+
+  async stat(path: string): Promise<VolumeObjectStat | null> {
+    const clean = this.path(path);
+    const response = await this.call('GET', '/files/stat', { query: { path: clean }, allow404: true });
+    if (!response) return null;
+    const stat = await response.json() as { type?: string; sizeBytes?: number; etag?: string; lastModified?: string };
+    return {
+      size: Number(stat.sizeBytes ?? 0),
+      etag: stat.etag ?? '',
+      type: stat.type === 'directory' ? 'directory' : stat.type ?? 'application/octet-stream',
+      lastModified: stat.lastModified ? new Date(stat.lastModified) : new Date(0),
+    };
+  }
+
+  async readableStream(path: string): Promise<ReadableStream<Uint8Array>> {
+    const clean = this.path(path);
+    const response = await this.call('GET', '/files', { query: { path: clean } });
+    const stream = response!.body;
+    if (!stream) throw new SharedVolumeNotFoundError('lix volume object not found');
+    return stream;
+  }
+
+  async list(path = '', cursor?: string, limit = 100): Promise<SharedVolumeListPage> {
+    const clean = this.path(path, { allowEmpty: true });
+    const page = await this.json<{ entries?: Array<{ path: string; type?: string; sizeBytes?: number; etag?: string; lastModified?: string }>; nextCursor?: string }>(
+      'GET', '/files/list', { query: { path: clean, cursor, limit } },
+    );
+    return {
+      entries: (page.entries ?? [])
+        // The reserved namespaces are invisible to the public file API, for the
+        // same reason the object backend never lists its directory markers.
+        .filter((entry) => !reservedPathError(entry.path))
+        .map((entry) => ({
+          path: entry.path,
+          size: Number(entry.sizeBytes ?? 0),
+          etag: entry.etag,
+          lastModified: entry.lastModified,
+          type: entry.type === 'directory' ? 'directory' as const : 'file' as const,
+        })),
+      nextCursor: page.nextCursor,
+    };
+  }
+
+  async mkdir(path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
+    const clean = this.path(path);
+    await guard();
+    await this.json('POST', '/files/mkdir', { json: { path: clean } });
+  }
+
+  async remove(path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<boolean> {
+    const clean = this.path(path);
+    const existing = await this.stat(clean);
+    if (!existing) return false;
+    await guard();
+    const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: false } });
+    return result.deleted === true || Number(result.deleted ?? 0) > 0;
+  }
+
+  /**
+   * Recursive delete.
+   *
+   * `maxObjects` is accepted for interface compatibility and is NOT enforced:
+   * lixvold deletes a subtree in one repository transaction and exposes no
+   * count-limited variant, and the control plane will not pre-walk a subtree
+   * just to invent a cap it cannot apply atomically. Callers that need the
+   * object backend's 10,000-object ceiling must not use a Lix volume.
+   */
+  async removeDirectory(path: string, maxObjects?: number, guard: SharedVolumeMutationGuard = async () => {}): Promise<number> {
+    void maxObjects;
+    const clean = this.path(path, { allowEmpty: true });
+    await guard();
+    const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: true } });
+    if (typeof result.deleted === 'number') return result.deleted;
+    return result.deleted ? 1 : 0;
+  }
+
+  async copy(sourcePath: string, destinationPath: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
+    const source = this.path(sourcePath);
+    const destination = this.path(destinationPath);
+    await guard();
+    await this.json('POST', '/files/copy', { json: { sourcePath: source, destinationPath: destination } });
+  }
+
+  /** Atomic: lixvold performs a single `UPDATE lix_file SET path`. */
+  async move(sourcePath: string, destinationPath: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
+    const source = this.path(sourcePath);
+    const destination = this.path(destinationPath);
+    await guard();
+    await this.json('POST', '/files/move', { json: { sourcePath: source, destinationPath: destination } });
+  }
+
+  // ── staged uploads ─────────────────────────────────────────────────────
+  //
+  // The guarantee the upload route actually depends on is: a truncated or
+  // oversized body can never overwrite the destination. That is preserved here
+  // by writing to a reserved path and committing with the daemon's ATOMIC move.
+  //
+  // The guarantee that is NOT preserved, stated plainly rather than hidden: Lix
+  // has no namespace outside the repository, so staged bytes live inside the
+  // repository and are therefore counted by `usage()` and recorded in Lix
+  // history until they are committed or discarded. That over-counts during an
+  // upload, which is the safe direction for quota, and it means an abandoned
+  // upload is visible in history rather than invisible in a side bucket.
+
+  private stagingPath(uploadId: string): string {
+    if (!/^vup_[A-Za-z0-9]+$/.test(uploadId)) throw new SharedVolumeNotFoundError('invalid upload identity');
+    return `${LIX_STAGING_DIR}/${uploadId}`;
+  }
+
+  async putStaged(uploadId: string, body: Response, contentType?: string): Promise<number> {
+    const staging = this.stagingPath(uploadId);
+    const result = await this.json<{ sizeBytes?: number }>('PUT', '/files', {
+      query: { path: staging }, body: body.body, contentType: contentType ?? 'application/octet-stream',
+    });
+    return Number(result.sizeBytes ?? 0);
+  }
+
+  async discardStaged(uploadId: string): Promise<void> {
+    await this.call('DELETE', '/files', { json: { path: this.stagingPath(uploadId), recursive: false }, allow404: true });
+  }
+
+  async commitStaged(uploadId: string, path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
+    const staging = this.stagingPath(uploadId);
+    const destination = this.path(path);
+    await guard();
+    await this.json('POST', '/files/move', { json: { sourcePath: staging, destinationPath: destination } });
+  }
+
+  /** Reap abandoned staged uploads for THIS volume. The object backend reaps a
+   * single global staging prefix; Lix staging is necessarily per-repository, so
+   * there is nothing global to sweep. Entries the daemon reports without a
+   * timestamp are left alone rather than deleted on a guess, and the count
+   * returned is the number actually deleted. */
+  async reapStaleUploads(cutoff: Date, maxPages = 10, pageSize = 1000): Promise<number> {
+    let cursor: string | undefined;
+    let removed = 0;
+    for (let page = 0; page < maxPages; page += 1) {
+      const listed = await this.json<{ entries?: Array<{ path: string; lastModified?: string }>; nextCursor?: string }>(
+        'GET', '/files/list', { query: { path: LIX_STAGING_DIR, cursor, limit: pageSize } },
+      );
+      for (const entry of listed.entries ?? []) {
+        if (!entry.lastModified) continue;
+        if (new Date(entry.lastModified).getTime() >= cutoff.getTime()) continue;
+        await this.call('DELETE', '/files', { json: { path: entry.path, recursive: false }, allow404: true });
+        removed += 1;
+      }
+      cursor = listed.nextCursor;
+      if (!cursor) break;
+    }
+    return removed;
+  }
+
+  // ── accounting ─────────────────────────────────────────────────────────
+
+  async usage(): Promise<SharedVolumeUsage> {
+    const info = await this.json<{ usageBytes?: number; objectCount?: number }>('GET', '');
+    return { sizeBytes: Number(info.usageBytes ?? 0), objectCount: Number(info.objectCount ?? 0) };
+  }
+
+  /**
+   * Lix stores file content as rows in a content-addressed repository whose
+   * physical footprint (history, deltas, RocksDB overhead) is not exposed by
+   * lixvold and is not derivable from the logical figures. Returning the
+   * logical usage here would be a false physical claim, so this refuses.
+   *
+   * Nothing on the lix path calls it: the drift reconciler that uses
+   * `physicalUsage()` is scoped to `driver = 'object_fuse'` in SQL.
+   */
+  async physicalUsage(): Promise<SharedVolumeUsage> {
+    throw new LixUnsupportedOperationError(
+      'physicalUsage',
+      'lixvold reports logical repository usage only; physical storage footprint is not observable through the Lix API',
+    );
+  }
+
+  // ── snapshots = Lix checkpoints ────────────────────────────────────────
+
+  /** A snapshot of a Lix volume is a CHECKPOINT: an immutable commit id in the
+   * repository's own history, not a copied object generation. It therefore adds
+   * no new physical bytes, which is why `physicalBytes` is 0 rather than a
+   * duplicate of the live size. */
+  async createSnapshotGeneration(snapshotId: string, guard: () => Promise<void> = async () => {}): Promise<{ manifestKey: string; usage: SharedVolumeUsage; physicalBytes: number }> {
+    if (!/^vsnap_[A-Za-z0-9]+$/.test(snapshotId)) throw new SharedVolumeNotFoundError('invalid snapshot identity');
+    await guard();
+    const created = await this.json<{ commitId?: string }>('POST', '/checkpoints', { json: {} });
+    if (!created.commitId) throw new LixDaemonError(502, null, 'lix daemon returned a checkpoint without a commit id');
+    const usage = await this.usage();
+    return { manifestKey: lixCheckpointManifestKey(created.commitId), usage, physicalBytes: 0 };
+  }
+
+  /** Restore writes the checkpoint's content back onto the active branch via
+   * `lix_as_of()`. History is append-only, so the pre-restore state remains
+   * reachable; this is a new commit, never a rewind that destroys commits. */
+  async restoreSnapshotGeneration(snapshotId: string, guard: () => Promise<void> = async () => {}): Promise<SharedVolumeUsage> {
+    void snapshotId;
+    throw new LixUnsupportedOperationError(
+      'restoreSnapshotGeneration',
+      'a Lix restore is addressed by commit id, not by a snapshot object generation; use POST /v1/volumes/{id}/restore with the checkpoint commit id',
+    );
+  }
+
+  /** Restore a specific checkpoint commit. Separate from the object backend's
+   * snapshot-id-addressed restore because Lix restores a COMMIT. */
+  async restoreCommit(commitId: string, guard: () => Promise<void> = async () => {}): Promise<{ restoredFiles: number; commitId: string; usage: SharedVolumeUsage }> {
+    await guard();
+    const result = await this.json<{ restoredFiles?: number; commitId?: string }>('POST', '/restore', { json: { commitId } });
+    const usage = await this.usage();
+    return { restoredFiles: Number(result.restoredFiles ?? 0), commitId: result.commitId ?? commitId, usage };
+  }
+
+  async removeSnapshotGeneration(snapshotId: string, guard: () => Promise<void> = async () => {}): Promise<void> {
+    void snapshotId; void guard;
+    throw new LixUnsupportedOperationError(
+      'removeSnapshotGeneration',
+      'Lix history is append-only: a checkpoint is a commit in the repository and cannot be deleted without rewriting history, which lixvold does not expose',
+    );
+  }
+
+  // ── object-store shaped operations Lix cannot honour ───────────────────
+
+  /**
+   * There is no object to pre-sign. A Lix file is rows in a repository owned
+   * exclusively by lixvold; it has no S3 key, no independent URL and no
+   * signature scheme, and no credential exists that would let a browser read it
+   * directly. Handing back any URL here would be a fabrication.
+   */
+  async presign(path: string, method: 'GET' | 'PUT', expiresIn: number, contentType?: string): Promise<string> {
+    void path; void method; void expiresIn; void contentType;
+    throw new LixUnsupportedOperationError(
+      'presign',
+      'Lix file content is stored as rows inside a repository owned by lixvold; there is no pre-signable object URL for it',
+    );
+  }
+
+  // ── deletion ───────────────────────────────────────────────────────────
+
+  /** Delete live data only. Used by an explicit data wipe; the repository and
+   * its history survive. */
+  async removeDataPage(limit = 100): Promise<{ deleted: number; remaining: boolean }> {
+    void limit;
+    const deleted = await this.removeDirectory('');
+    return { deleted, remaining: false };
+  }
+
+  /** Delete the whole repository. lixvold removes it in one operation, so there
+   * is never a second page: reporting `remaining: true` would invent work that
+   * does not exist. */
+  async removeVolumePage(limit = 100): Promise<{ deleted: number; remaining: boolean }> {
+    void limit;
+    await this.call('DELETE', '', { allow404: true });
+    return { deleted: 1, remaining: false };
+  }
+
+  // ── Lix-native surface (no object-store equivalent) ────────────────────
+
+  async createRepository(input: { sizeBytes: number; inodeQuota?: number | null }): Promise<{ volumeId: string; repoPath?: string; lixId?: string }> {
+    return await this.json('POST', '', {
+      json: { orgId: this.orgId, volumeId: this.volumeId, sizeBytes: input.sizeBytes, inodeQuota: input.inodeQuota ?? null },
+    });
+  }
+
+  async info(): Promise<{ usageBytes: number; objectCount: number; inodeCount: number; branchId: string | null; headCommitId: string | null }> {
+    const info = await this.json<Record<string, any>>('GET', '');
+    return {
+      usageBytes: Number(info.usageBytes ?? 0),
+      objectCount: Number(info.objectCount ?? 0),
+      inodeCount: Number(info.inodeCount ?? 0),
+      branchId: info.branchId ?? null,
+      headCommitId: info.headCommitId ?? null,
+    };
+  }
+
+  async syncStatus(): Promise<LixSyncStatus> {
+    const status = await this.json<Record<string, any>>('GET', '/sync');
+    return {
+      mode: status.mode ?? 'local_only',
+      state: status.state ?? 'inactive',
+      appliedCursor: Number(status.appliedCursor ?? 0),
+      observedCursor: Number(status.observedCursor ?? 0),
+      failures: status.failures ?? {},
+      terminalError: status.terminalError ?? null,
+      localHeadCommitId: status.localHeadCommitId ?? null,
+      lastProvenRemoteCommitId: status.lastProvenRemoteCommitId ?? null,
+      lastProvenAt: status.lastProvenAt ?? null,
+      unprovenCommits: Number(status.unprovenCommits ?? 0),
+    };
+  }
+
+  /**
+   * The durability barrier.
+   *
+   * The daemon's answer is the only input. `proven: true` is accepted ONLY when
+   * the daemon says so AND names the commit it proved; anything else — an
+   * absent `proven`, `proven: false`, a missing commit id, an HTTP 504 — raises
+   * `LixDurabilityUnprovenError`. This function contains no timer, no sleep and
+   * no reading of `syncStatus()`: there is no code path here that can turn the
+   * passage of time into a durability claim.
+   */
+  async syncBarrier(input: { commitId?: string; timeoutMs?: number } = {}): Promise<LixDurabilityProof> {
+    const timeoutMs = clampBarrierTimeout(input.timeoutMs);
+    const started = Date.now();
+    let payload: Record<string, any>;
+    try {
+      payload = await this.json<Record<string, any>>('POST', '/sync/barrier', {
+        json: { commitId: input.commitId, timeoutMs },
+      });
+    } catch (error) {
+      if (error instanceof LixDaemonError && error.status === 504) {
+        throw new LixDurabilityUnprovenError(input.commitId ?? null, Date.now() - started, error.message, 'remote_read_back');
+      }
+      throw error;
+    }
+    if (payload.proven !== true || typeof payload.commitId !== 'string' || !payload.commitId) {
+      throw new LixDurabilityUnprovenError(
+        typeof payload.commitId === 'string' ? payload.commitId : input.commitId ?? null,
+        Number(payload.elapsedMs ?? Date.now() - started),
+        typeof payload.reason === 'string' ? payload.reason : 'the commit was not observable on the server within the barrier timeout',
+        typeof payload.method === 'string' ? payload.method : 'remote_read_back',
+      );
+    }
+    return {
+      proven: true,
+      commitId: payload.commitId,
+      method: typeof payload.method === 'string' ? payload.method : 'remote_read_back',
+      elapsedMs: Number(payload.elapsedMs ?? Date.now() - started),
+      serverUrl: this.cfg.serverUrl,
+      verifiedFiles: Number(payload.verifiedFiles ?? 0),
+    };
+  }
+
+  async history(input: { limit?: number; path?: string } = {}): Promise<LixHistoryEntry[]> {
+    const result = await this.json<{ entries?: LixHistoryEntry[] }>('GET', '/history', {
+      query: { limit: input.limit, path: input.path === undefined ? undefined : this.path(input.path) },
+    });
+    return result.entries ?? [];
+  }
+
+  async checkpoints(): Promise<Array<Record<string, unknown>>> {
+    const result = await this.json<{ checkpoints?: Array<Record<string, unknown>> }>('GET', '/checkpoints');
+    return result.checkpoints ?? [];
+  }
+
+  async branches(): Promise<LixBranch[]> {
+    const result = await this.json<{ branches?: LixBranch[] }>('GET', '/branches');
+    return result.branches ?? [];
+  }
+
+  async createBranch(input: { name: string; from?: string }): Promise<{ branchId: string }> {
+    return await this.json('POST', '/branches', { json: { name: input.name, from: input.from } });
+  }
+
+  async mergeBranch(branchId: string, input: { sourceBranchId: string; preview?: boolean }): Promise<Record<string, unknown>> {
+    return await this.json('POST', `/branches/${encodeURIComponent(branchId)}/merge`, {
+      json: { sourceBranchId: input.sourceBranchId, preview: input.preview === true },
+    });
+  }
+}
+
+/** Snapshot rows carry a `manifest_key`; for Lix that slot holds the checkpoint
+ * commit id under an unambiguous scheme, never an object-store key. */
+export function lixCheckpointManifestKey(commitId: string): string {
+  return `lix:commit:${commitId}`;
+}
+
+export function lixCommitIdFromManifestKey(manifestKey: string | null | undefined): string | null {
+  if (!manifestKey || !manifestKey.startsWith('lix:commit:')) return null;
+  const commitId = manifestKey.slice('lix:commit:'.length);
+  return commitId || null;
+}
+
+export function clampBarrierTimeout(value: unknown): number {
+  const numeric = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : DEFAULT_TIMEOUT_MS;
+  return Math.min(LIX_BARRIER_MAX_TIMEOUT_MS, Math.max(LIX_BARRIER_MIN_TIMEOUT_MS, numeric));
+}
+
+/**
+ * Build a Lix storage handle, or null when the backend is not configured.
+ *
+ * Returning null (rather than throwing) matches `openSharedVolumeStorage`, so
+ * the route layer's existing "storage unavailable" 503 path is reused verbatim.
+ */
+export function openLixVolumeStorage(orgId: string, volumeId: string, env: Record<string, string | undefined> = process.env): LixVolumeStorage | null {
+  const cfg = lixBackendConfig(env);
+  return cfg ? new LixVolumeStorage(cfg, orgId, volumeId) : null;
+}
+
+/** Why the backend refused to come up. Safe to return to an operator: it names
+ * an environment variable and a rule, never a value or a credential. */
+export function lixBackendUnavailableReason(env: Record<string, string | undefined> = process.env): string | null {
+  const result = lixBackendConfigResult(env);
+  return result.ok ? null : result.reason;
+}
+
+/**
+ * Select the storage backend by the volume's driver.
+ *
+ * `local`, `object_fuse` and `juicefs` resolve to exactly the same
+ * `SharedVolumeStorage` `openSharedVolumeStorage()` has always returned — same
+ * configuration source, same namespace, same object keys, same behaviour. Only
+ * `lix` takes the experimental path.
+ */
+export function openVolumeStorage(orgId: string, volumeId: string, driver: string | null): VolumeObjectStorage | null {
+  if (driver === 'lix') return openLixVolumeStorage(orgId, volumeId);
+  return openSharedVolumeStorage(orgId, volumeId);
+}

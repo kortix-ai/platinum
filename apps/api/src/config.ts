@@ -888,6 +888,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.juicefs_snapshots_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY JuiceFS metadata-clone checkpoints. Requires the exact snapshot capability on the selected host.' },
   'flags.juicefs_git_workspaces_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY per-sandbox JuiceFS Git workspaces. Canonical bare repositories and worktrees remain host-only.' },
   'flags.juicefs_billing_evidence_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY observe-mode JuiceFS logical-usage evidence. Writes replay-safe quota/status/clone samples and a non-financial outbox; it never prices, bills, settles credits, or measures cache/object allocation.' },
+  // EXPERIMENTAL Lix-backed Shared Volumes. Deliberately a SEPARATE switch from
+  // every JuiceFS and object-FUSE gate: this backend is an evaluation, not a
+  // replacement, and no existing flag may reach it. Default OFF, and like the
+  // JuiceFS gate it is not admin-bypassable, so a background replay obeys the
+  // exact grant that admitted the original request.
+  'flags.lix_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL Lix Shared Volumes. Requires flags.volumes_enabled plus explicit limits.org_overrides[orgId].lixVolumes=true, and a valid isolated PT_LIX_* backend configuration.' },
   // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
   // purpose. Capture OFF means the settlement transaction runs exactly as it
   // does today -- no outbox row, no extra statement, no added failure mode.
@@ -1319,6 +1325,7 @@ export const K = {
   JUICEFS_SNAPSHOTS_ENABLED: 'flags.juicefs_snapshots_enabled',
   JUICEFS_GIT_WORKSPACES_ENABLED: 'flags.juicefs_git_workspaces_enabled',
   JUICEFS_BILLING_EVIDENCE_ENABLED: 'flags.juicefs_billing_evidence_enabled',
+  LIX_VOLUMES_ENABLED: 'flags.lix_volumes_enabled',
   JUICEFS_EMERGENCY_WRITE_LOCK: 'flags.juicefs_emergency_write_lock',
   USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
   USAGE_EXPORT_DELIVERY_ENABLED: 'flags.usage_export_delivery_enabled',
@@ -1904,6 +1911,113 @@ export function juicefsVolumeEnabledOrgIds(): string[] {
     const map = cfgJson<Record<string, { juicefsVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
     return Object.entries(map)
       .filter(([, override]) => override?.juicefsVolumes === true)
+      .map(([orgId]) => orgId);
+  } catch { return []; }
+}
+
+// ── EXPERIMENTAL Lix volume backend (driver = 'lix') ──────────────────────────
+//
+// Every coordinate this backend needs is read HERE and nowhere else, so the
+// isolation rules below cannot be bypassed by a second reader of process.env.
+
+/** The production CAS/template bucket. The Lix evaluation may never be pointed
+ * at it, under any prefix: a bug in an experimental backend must not be able to
+ * address, overwrite or sweep a single production object. */
+export const LIX_FORBIDDEN_S3_BUCKET = 'platinum-local-storage';
+/** Mandatory key namespace. Everything the Lix backend writes lives under this
+ * one prefix, so it is separable, auditable and deletable in one operation. */
+export const LIX_REQUIRED_S3_PREFIX = 'uvlix/';
+
+export type LixBackendCfg = {
+  daemonUrl: string;
+  serverUrl: string | null;
+  s3Bucket: string;
+  s3Prefix: string;
+  /** NEVER log, audit, return or serialize. `toJSON` below drops it so an
+   * accidental JSON.stringify of this object cannot leak it. */
+  daemonToken: string;
+};
+
+export type LixBackendCfgResult =
+  | { ok: true; cfg: LixBackendCfg }
+  | { ok: false; reason: string };
+
+/**
+ * Resolve the Lix backend coordinates, or refuse with a reason.
+ *
+ * The bucket/prefix rules are HARD isolation requirements, not hygiene: the
+ * backend refuses to come up rather than share a namespace with production
+ * storage. There is no override and no admin bypass.
+ */
+export function lixBackendConfigResult(env: Record<string, string | undefined> = process.env): LixBackendCfgResult {
+  const daemonUrl = (env.PT_LIX_DAEMON_URL ?? '').trim();
+  const daemonToken = (env.PT_LIX_DAEMON_TOKEN ?? '').trim();
+  const serverUrl = (env.PT_LIX_SERVER_URL ?? '').trim();
+  const s3Bucket = (env.PT_LIX_S3_BUCKET ?? '').trim();
+  const rawPrefix = (env.PT_LIX_S3_PREFIX ?? '').trim();
+  if (!daemonUrl) return { ok: false, reason: 'PT_LIX_DAEMON_URL is not configured' };
+  let parsed: URL;
+  try { parsed = new URL(daemonUrl); } catch { return { ok: false, reason: 'PT_LIX_DAEMON_URL is not a valid URL' }; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { ok: false, reason: 'PT_LIX_DAEMON_URL must be http or https' };
+  if (!daemonToken) return { ok: false, reason: 'PT_LIX_DAEMON_TOKEN is not configured' };
+  if (!s3Bucket) return { ok: false, reason: 'PT_LIX_S3_BUCKET is not configured' };
+  if (s3Bucket === LIX_FORBIDDEN_S3_BUCKET) {
+    return { ok: false, reason: `PT_LIX_S3_BUCKET must not be the production bucket ${LIX_FORBIDDEN_S3_BUCKET}` };
+  }
+  // Normalise a leading slash away but keep the trailing-slash requirement
+  // explicit: `uvlixsomethingelse` is NOT inside the reserved namespace.
+  const s3Prefix = rawPrefix.replace(/^\/+/, '');
+  if (!s3Prefix.startsWith(LIX_REQUIRED_S3_PREFIX)) {
+    return { ok: false, reason: `PT_LIX_S3_PREFIX must start with ${LIX_REQUIRED_S3_PREFIX}` };
+  }
+  if (serverUrl) {
+    try { new URL(serverUrl); } catch { return { ok: false, reason: 'PT_LIX_SERVER_URL is not a valid URL' }; }
+  }
+  const cfg: LixBackendCfg = {
+    daemonUrl: daemonUrl.replace(/\/+$/, ''),
+    serverUrl: serverUrl || null,
+    s3Bucket, s3Prefix, daemonToken,
+  };
+  // Redact on serialization. The token is a bearer credential for a daemon
+  // that owns every tenant repository on the host.
+  Object.defineProperty(cfg, 'toJSON', {
+    enumerable: false,
+    value: () => ({ daemonUrl: cfg.daemonUrl, serverUrl: cfg.serverUrl, s3Bucket: cfg.s3Bucket, s3Prefix: cfg.s3Prefix, daemonToken: '[redacted]' }),
+  });
+  return { ok: true, cfg };
+}
+
+export function lixBackendConfig(env: Record<string, string | undefined> = process.env): LixBackendCfg | null {
+  const result = lixBackendConfigResult(env);
+  return result.ok ? result.cfg : null;
+}
+
+/**
+ * EXPERIMENTAL Lix grant. Mirrors the JuiceFS gate exactly, including its
+ * deliberate refusal to honour an admin bypass: durable replay must obey the
+ * identical grant that admitted the original request.
+ *
+ * The valid-configuration term is part of the GATE, not a later 503, so a
+ * deployment whose PT_LIX_S3_* coordinates violate the isolation rules never
+ * admits a Lix volume at all.
+ */
+export function lixVolumesEnabled(orgId: string, isAdmin: boolean, env: Record<string, string | undefined> = process.env): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.LIX_VOLUMES_ENABLED)) return false;
+  if (!lixBackendConfigResult(env).ok) return false;
+  void isAdmin;
+  try {
+    const map = cfgJson<Record<string, { lixVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.lixVolumes === true;
+  } catch { return false; }
+}
+
+export function lixVolumeEnabledOrgIds(env: Record<string, string | undefined> = process.env): string[] {
+  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.LIX_VOLUMES_ENABLED)) return [];
+  if (!lixBackendConfigResult(env).ok) return [];
+  try {
+    const map = cfgJson<Record<string, { lixVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return Object.entries(map)
+      .filter(([, override]) => override?.lixVolumes === true)
       .map(([orgId]) => orgId);
   } catch { return []; }
 }

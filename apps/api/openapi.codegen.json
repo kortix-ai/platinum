@@ -873,7 +873,8 @@
             "enum": [
               "local",
               "object_fuse",
-              "juicefs"
+              "juicefs",
+              "lix"
             ]
           },
           "mount_path": {
@@ -1023,8 +1024,10 @@
             "enum": [
               "local",
               "object_fuse",
-              "juicefs"
-            ]
+              "juicefs",
+              "lix"
+            ],
+            "description": "Storage implementation. `lix` is an EXPERIMENTAL, separately gated Shared Volume backend."
           },
           "size_gb": {
             "type": "integer",
@@ -1386,8 +1389,10 @@
             "enum": [
               "local",
               "object_fuse",
-              "juicefs"
-            ]
+              "juicefs",
+              "lix"
+            ],
+            "description": "For `lix`, the snapshot is a repository CHECKPOINT and `manifest_key` carries `lix:commit:<commit id>` rather than an object-store key."
           },
           "state": {
             "type": "string",
@@ -2227,6 +2232,294 @@
           "name",
           "type"
         ]
+      },
+      "LixSyncStatus": {
+        "type": "object",
+        "description": "Replication state of a Lix volume. IMPORTANT: applied_cursor and observed_cursor are INBOUND server-repository cursors. They are not an acknowledgement of this volume's own writes, and must never be read as durability. Only last_proven_remote_commit_id / last_proven_at mean a commit was observed on the server, and only the barrier endpoint produces them.",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "partial_replica",
+              "remote",
+              "local_only"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "inactive",
+              "running",
+              "stalled",
+              "failed",
+              "stopped"
+            ]
+          },
+          "applied_cursor": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "observed_cursor": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failures": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "terminal_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local_head_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_proven_remote_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_proven_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unproven_commits": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "mode",
+          "state",
+          "applied_cursor",
+          "observed_cursor",
+          "local_head_commit_id",
+          "unproven_commits"
+        ],
+        "additionalProperties": false
+      },
+      "LixDurabilityProof": {
+        "type": "object",
+        "description": "A commit PROVEN durable by an out-of-band read-back of that exact commit id on the Lix server. Never produced by a sleep, a timeout, or a sync-status field.",
+        "properties": {
+          "proven": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "commit_id": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string",
+            "description": "For example remote_read_back."
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "server_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified_files": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "proven",
+          "commit_id",
+          "method",
+          "elapsed_ms"
+        ],
+        "additionalProperties": false
+      },
+      "LixDurabilityUnproven": {
+        "type": "object",
+        "description": "Returned with HTTP 504 when the barrier could not observe the commit on the server within its timeout. The write may still land later; this response only states that durability was NOT proven.",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "lix_durability_unproven"
+            ]
+          },
+          "proven": {
+            "type": "boolean",
+            "enum": [
+              false
+            ]
+          },
+          "commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "method": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "proven"
+        ],
+        "additionalProperties": false
+      },
+      "LixUnsupportedOperation": {
+        "type": "object",
+        "description": "HTTP 409. The Lix backend has no honest implementation of the requested operation; `reason` is the verbatim limitation. The operation was NOT performed and nothing was changed.",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "lix_unsupported_operation"
+            ]
+          },
+          "operation": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "operation",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "LixHistoryResponse": {
+        "type": "object",
+        "properties": {
+          "volume_id": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        },
+        "required": [
+          "volume_id",
+          "entries"
+        ],
+        "additionalProperties": false
+      },
+      "LixBranchesResponse": {
+        "type": "object",
+        "properties": {
+          "volume_id": {
+            "type": "string"
+          },
+          "branches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        },
+        "required": [
+          "volume_id",
+          "branches"
+        ],
+        "additionalProperties": false
+      },
+      "LixBranchCreateResponse": {
+        "type": "object",
+        "properties": {
+          "volume_id": {
+            "type": "string"
+          },
+          "branch_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "volume_id",
+          "branch_id"
+        ],
+        "additionalProperties": false
+      },
+      "LixBranchMergeResponse": {
+        "type": "object",
+        "description": "A merge receipt. `preview: true` echoes the request and means NOTHING was merged.",
+        "properties": {
+          "volume_id": {
+            "type": "string"
+          },
+          "branch_id": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "boolean"
+          },
+          "receipt": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "volume_id",
+          "branch_id",
+          "preview",
+          "receipt"
+        ],
+        "additionalProperties": false
+      },
+      "LixRestoreResponse": {
+        "type": "object",
+        "description": "Restore writes a NEW commit whose content matches the named one. Lix history is append-only; nothing is discarded.",
+        "properties": {
+          "volume_id": {
+            "type": "string"
+          },
+          "commit_id": {
+            "type": "string"
+          },
+          "restored_files": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "volume_id",
+          "commit_id",
+          "restored_files"
+        ],
+        "additionalProperties": false
       },
       "Secret": {
         "type": "object",
@@ -5586,9 +5879,10 @@
                     "enum": [
                       "local",
                       "object_fuse",
-                      "juicefs"
+                      "juicefs",
+                      "lix"
                     ],
-                    "description": "Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes."
+                    "description": "Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes. `lix` is an EXPERIMENTAL Lix-backed Shared Volume driver behind its own default-off flag and per-organization grant."
                   },
                   "size_gb": {
                     "type": "integer",
@@ -5786,6 +6080,100 @@
         }
       }
     },
+    "/v1/volumes/{id}/branches": {
+      "get": {
+        "operationId": "getV1VolumesIdBranches",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixBranchesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1VolumesIdBranches",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "from": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Branch or commit to fork from; defaults to the active branch head."
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixBranchCreateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{id}/files/download": {
       "get": {
         "operationId": "getV1VolumesIdFilesDownload",
@@ -5911,6 +6299,59 @@
         }
       }
     },
+    "/v1/volumes/{id}/history": {
+      "get": {
+        "operationId": "getV1VolumesIdHistory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixHistoryResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{id}/snapshots": {
       "get": {
         "operationId": "getV1VolumesIdSnapshots",
@@ -6010,6 +6451,41 @@
                       "$ref": "#/components/schemas/JuicefsCheckpointResponse"
                     }
                   ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{id}/sync": {
+      "get": {
+        "operationId": "getV1VolumesIdSync",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixSyncStatus"
                 }
               }
             }
@@ -7355,6 +7831,73 @@
         }
       }
     },
+    "/v1/volumes/{id}/branches/{branchId}/merge": {
+      "post": {
+        "operationId": "postV1VolumesIdBranchesBranchIdMerge",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source_branch_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "preview": {
+                    "type": "boolean",
+                    "description": "When true nothing is merged; the receipt describes what a merge would do."
+                  }
+                },
+                "required": [
+                  "source_branch_id"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixBranchMergeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{id}/detach": {
       "post": {
         "operationId": "postV1VolumesIdDetach",
@@ -7924,6 +8467,61 @@
         }
       }
     },
+    "/v1/volumes/{id}/restore": {
+      "post": {
+        "operationId": "postV1VolumesIdRestore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "commit_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  }
+                },
+                "required": [
+                  "commit_id"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixRestoreResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{id}/snapshots/{snapshotId}/restore": {
       "post": {
         "operationId": "postV1VolumesIdSnapshotsSnapshotIdRestore",
@@ -8008,6 +8606,75 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{id}/sync/barrier": {
+      "post": {
+        "operationId": "postV1VolumesIdSyncBarrier",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Ask for a PROOF that a commit reached the Lix server. Omit commit_id to prove the volume's current local head.",
+                "properties": {
+                  "commit_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 120000,
+                    "default": 30000
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixDurabilityProof"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "504": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LixDurabilityUnproven"
+                }
+              }
+            }
           }
         }
       }

@@ -971,7 +971,7 @@ export const volumes = pgTable('volumes', {
   // The database makes this non-null after its rolling-safe backfill. Keep
   // the Drizzle field nullable only so an older binary can rely on the DB
   // trigger during a mixed-version rollout; it can never default to JuiceFS.
-  driver: text('driver'), // local | object_fuse | juicefs
+  driver: text('driver'), // local | object_fuse | juicefs | lix
   // ON DELETE SET NULL: a soft-deleted volume still references its host
   // via FK; SET NULL keeps the audit row intact when the host is removed.
   // Live volumes block the host delete via the API handler's volume_count check.
@@ -1042,13 +1042,26 @@ export const volumes = pgTable('volumes', {
   juicefsQuotaRecoveryOperationId: text('juicefs_quota_recovery_operation_id'),
   juicefsQuotaRecoveryState: text('juicefs_quota_recovery_state'), // quiescing | repairing | reattaching | manual_required
   juicefsQuotaRecoveryStartedAt: timestamp('juicefs_quota_recovery_started_at', { withTimezone: true }),
+  /** EXPERIMENTAL `driver = 'lix'` coordinates. Every column is nullable and
+   * is written only for that driver; nothing else reads them. `lixRepoId` and
+   * `lixBranchId` are lixvold's identities for the repository and its active
+   * branch, and `lixHeadCommitId` is the last commit the daemon reported
+   * locally. The two `lastProven*` columns are the ONLY record of durability:
+   * they are stamped exclusively by a barrier that read the commit back off
+   * the Lix server, never by a local write, a sync cursor or a sleep. */
+  lixRepoId: text('lix_repo_id'),
+  lixBranchId: text('lix_branch_id'),
+  lixHeadCommitId: text('lix_head_commit_id'),
+  lixLastProvenCommitId: text('lix_last_proven_commit_id'),
+  lixLastProvenAt: timestamp('lix_last_proven_at', { withTimezone: true }),
+  lixServerUrl: text('lix_server_url'),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
   orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
     .on(t.orgId, sql`lower(${t.name})`)
     .where(sql`${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared')`),
-  driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs'))`),
+  driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs', 'lix'))`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
   usageInodesCk: check('volumes_usage_inodes_ck', sql`${t.usageInodes} >= 0 and ${t.generation} > 0`),
   snapshotOperationCk: check('volumes_snapshot_operation_ck', sql`
@@ -1280,7 +1293,7 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   type: text('type').notNull(), // local | shared
   // Migration enforcement is non-null; nullable TS accepts an old writer only
   // because the parent-derived trigger fills null during a mixed rollout.
-  driver: text('driver'), // local | object_fuse | juicefs
+  driver: text('driver'), // local | object_fuse | juicefs | lix
   state: text('state').notNull().default('creating'), // creating | ready | deleting | failed | deleted
   manifestKey: text('manifest_key'),
   objectCount: integer('object_count').notNull().default(0),
@@ -1311,7 +1324,7 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   volumeCreatedIdx: index('volume_snapshots_volume_created_idx').on(t.volumeId, t.createdAt.desc()),
   stateCk: check('volume_snapshots_state_ck', sql`${t.state} in ('creating', 'ready', 'deleting', 'failed', 'deleted')`),
   typeCk: check('volume_snapshots_type_ck', sql`${t.type} in ('local', 'shared')`),
-  driverCk: check('volume_snapshots_driver_ck', sql`${t.driver} is null or ${t.driver} in ('local', 'object_fuse', 'juicefs')`),
+  driverCk: check('volume_snapshots_driver_ck', sql`${t.driver} is null or ${t.driver} in ('local', 'object_fuse', 'juicefs', 'lix')`),
   juicefsLogicalCk: check('volume_snapshots_juicefs_logical_ck', sql`${t.logicalBytes} >= 0 and ${t.inodeCount} >= 0 and ${t.reservedBytes} >= 0 and ${t.reservedInodes} >= 0`),
 }));
 

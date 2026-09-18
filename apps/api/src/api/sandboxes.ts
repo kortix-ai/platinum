@@ -2983,6 +2983,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         for (const attachment of body.volumes) {
           const v = rowsById.get(attachment.volume_id);
           if (!v || v.orgId !== auth.orgId || v.deletedAt) { outcome = { kind: 'volume_not_found', volId: attachment.volume_id }; return; }
+          // EXPERIMENTAL driver=lix has no control-plane attachment path at
+          // all: guest mounting is delivered by ptlixfs on the host. Refuse it
+          // by name, BEFORE the object-FUSE fallback below can mis-type the row
+          // and send it down the S3 Shared Volume branch. (That branch already
+          // fails closed, because a Lix row carries no
+          // storage_config_fingerprint — but only by accident, and an accident
+          // is not a guarantee.) Nothing about any other driver changes here.
+          if (v.driver === 'lix') {
+            outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'driver=lix volumes have no sandbox attachment path' };
+            return;
+          }
           const driver = v.driver === 'juicefs' || v.driver === 'object_fuse' || v.driver === 'local'
             ? v.driver : (v.type === 'shared' ? 'object_fuse' : 'local');
           if (driver === 'local') {

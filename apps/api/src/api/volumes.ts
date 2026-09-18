@@ -13,8 +13,21 @@ import { eq, and, or, sql as sqlExpr, desc, inArray, isNull, getTableColumns } f
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
-import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath } from '../sharedVolumeStorage';
-import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
+import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath, type VolumeObjectStorage } from '../sharedVolumeStorage';
+import {
+  LixDaemonError,
+  LixDurabilityUnprovenError,
+  LixNoRemoteConfiguredError,
+  LixUnsupportedOperationError,
+  LixVolumeStorage,
+  clampBarrierTimeout,
+  lixBackendUnavailableReason,
+  lixCheckpointManifestKey,
+  lixCommitIdFromManifestKey,
+  openLixVolumeStorage,
+  openVolumeStorage,
+} from '../lixVolumeStorage';
+import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, juicefsVolumesEnabled, juicefsVolumeLimits, lixVolumesEnabled } from '../config';
 import {
   admitLocalVolumeCreate,
   assertLocalSnapshotAdmissionInTransaction,
@@ -242,12 +255,12 @@ export function resolveLocalMountPath(
   return path;
 }
 
-type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
+type VolumeDriver = 'local' | 'object_fuse' | 'juicefs' | 'lix';
 
 /** Legacy database rows predate the explicit column. Their fallback is their
- * already-established implementation, never JuiceFS. */
+ * already-established implementation, never JuiceFS and never Lix. */
 function volumeDriver(volume: Pick<typeof volumes.$inferSelect, 'type' | 'driver'>): VolumeDriver {
-  if (volume.driver === 'local' || volume.driver === 'object_fuse' || volume.driver === 'juicefs') return volume.driver;
+  if (volume.driver === 'local' || volume.driver === 'object_fuse' || volume.driver === 'juicefs' || volume.driver === 'lix') return volume.driver;
   return volume.type === 'shared' ? 'object_fuse' : 'local';
 }
 
@@ -264,6 +277,139 @@ function createVolumeDriver(body: { type?: 'local' | 'shared'; driver?: VolumeDr
     throw new Error('volume_type_driver_mismatch');
   }
   return { type, driver };
+}
+
+// ── EXPERIMENTAL Lix backend (driver = 'lix') ────────────────────────────────
+//
+// Everything below is additive. No branch here is reachable for a local,
+// object_fuse or juicefs volume: each one tests `volumeDriver(v) === 'lix'`
+// first, and the Lix grant is a separate config flag that defaults to off.
+
+/** The 409 a Lix-native route returns when it is pointed at another backend.
+ * These endpoints are documented as backend-specific; they never silently
+ * degrade into a generic answer. */
+function lixDriverUnsupported(c: any, driver: VolumeDriver): Response {
+  return c.json({
+    error: 'this endpoint is specific to the Lix volume backend',
+    code: 'driver_unsupported', driver,
+  }, 409);
+}
+
+/**
+ * Map a Lix backend failure onto HTTP.
+ *
+ * The two contractual codes are exact: an operation Lix cannot perform is 409
+ * `lix_unsupported_operation` carrying the verbatim limitation, and an unproven
+ * commit is 504 `lix_durability_unproven` carrying `proven: false`. Neither is
+ * ever collapsed into a generic 5xx, and no failure is ever answered with 200.
+ */
+function lixError(c: any, error: unknown): Response | null {
+  if (error instanceof LixUnsupportedOperationError) {
+    return c.json({ error: error.message, code: error.code, operation: error.operation, reason: error.reason }, 409);
+  }
+  if (error instanceof LixDurabilityUnprovenError) {
+    return c.json({
+      error: error.message, code: error.code, proven: false,
+      commit_id: error.commitId, elapsed_ms: error.elapsedMs,
+      method: error.method, reason: error.reason,
+    }, 504);
+  }
+  if (error instanceof LixNoRemoteConfiguredError) {
+    return c.json({ error: error.message, code: error.code }, 409);
+  }
+  if (error instanceof LixDaemonError) {
+    // Do not reflect the daemon's own message: it is an internal component and
+    // its errors are not part of any tenant contract.
+    return c.json({ error: 'lix volume backend operation failed', code: 'lix_daemon_error' }, 502);
+  }
+  return null;
+}
+
+/** Resolve exactly one authorised Lix volume plus its daemon handle. Shares the
+ * ordering of `sharedStorageFor`: existence, then driver, then grant. */
+async function lixStorageFor(c: any): Promise<Response | { volume: typeof volumes.$inferSelect; store: LixVolumeStorage }> {
+  const auth = c.get('auth') as AuthCtx;
+  const [volume] = await db.select().from(volumes).where(and(
+    eq(volumes.id, c.req.param('id')),
+    orgScope(auth, volumes),
+  )).limit(1);
+  if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
+  const driver = volumeDriver(volume);
+  if (driver !== 'lix') return lixDriverUnsupported(c, driver);
+  if (!lixVolumesEnabled(volume.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+  // An admin may operate on another org's row; the repository identity must
+  // remain the row owner's, never the administrator's org.
+  const store = openLixVolumeStorage(volume.orgId, volume.id);
+  if (!store) return lixBackendUnavailable(c);
+  return { volume, store };
+}
+
+/** Public projection of the daemon's SyncStatus. `applied_cursor` and
+ * `observed_cursor` are INBOUND server-repository cursors: they are not an
+ * acknowledgement of this tenant's own writes, and the field names and the
+ * OpenAPI description both say so. Only `last_proven_*` means durable. */
+function publicLixSyncStatus(status: {
+  mode: string; state: string; appliedCursor: number; observedCursor: number;
+  failures: Record<string, unknown>; terminalError: string | null;
+  localHeadCommitId: string | null; lastProvenRemoteCommitId: string | null;
+  lastProvenAt: string | null; unprovenCommits: number;
+}) {
+  return {
+    mode: status.mode,
+    state: status.state,
+    applied_cursor: status.appliedCursor,
+    observed_cursor: status.observedCursor,
+    failures: status.failures,
+    terminal_error: status.terminalError,
+    local_head_commit_id: status.localHeadCommitId,
+    last_proven_remote_commit_id: status.lastProvenRemoteCommitId,
+    last_proven_at: status.lastProvenAt,
+    unproven_commits: status.unprovenCommits,
+  };
+}
+
+function lixBackendUnavailable(c: any): Response {
+  return c.json({
+    error: 'the Lix volume backend is unavailable',
+    code: 'lix_backend_unavailable',
+    // A rule and a variable name, never a value and never a credential.
+    reason: lixBackendUnavailableReason() ?? 'the Lix backend configuration is incomplete',
+  }, 503);
+}
+
+/**
+ * Per-organization admission for a Lix volume.
+ *
+ * It reuses the Shared Volume per-org count/size limits but counts ONLY
+ * `driver = 'lix'` rows, so an experimental volume can neither consume nor be
+ * consumed by the object-FUSE product's budget. `createSharedVolumeWithLimits`
+ * is deliberately not reused: its count query and its INSERT are both pinned to
+ * `object_fuse`, and widening them would change that product's accounting.
+ */
+async function insertLixVolumeWithLimits(input: { id: string; orgId: string; name: string; sizeGiB: number }): Promise<void> {
+  const limits = sharedVolumeLimits(input.orgId);
+  if (input.sizeGiB > limits.sharedVolumeMaxSizeGiB) {
+    throw new SharedVolumeQuotaError(`volume size exceeds the ${limits.sharedVolumeMaxSizeGiB} GiB organization limit`);
+  }
+  await db.transaction(async (tx) => {
+    await lockSharedVolumeOrgInTransaction(tx, input.orgId);
+    const count = await tx.execute(sqlExpr`
+      SELECT count(*)::int AS count FROM ${volumes}
+       WHERE org_id = ${input.orgId} AND driver = 'lix'
+         AND deletion_completed_at IS NULL
+    `) as Array<{ count: number }>;
+    if (Number(count[0]?.count ?? 0) >= limits.sharedVolumeMaxCount) {
+      throw new SharedVolumeQuotaError(`organization has reached its ${limits.sharedVolumeMaxCount} volume limit`);
+    }
+    await tx.insert(volumes).values({
+      id: input.id, orgId: input.orgId, name: input.name, type: 'shared',
+      sizeGb: input.sizeGiB, state: 'pending', backingType: 'lix', mountPath: null,
+      driver: 'lix',
+      // storage_config_fingerprint stays NULL: it identifies an S3 Shared
+      // Volume namespace, and a Lix repository is not one. Every Shared Volume
+      // path that reads it also requires driver = 'object_fuse'.
+    });
+  });
 }
 
 function juicefsLifecycleError(c: any, error: unknown): Response | null {
@@ -405,6 +551,10 @@ function volumeReadableForOrg(row: Pick<typeof volumes.$inferSelect, 'orgId' | '
   // a tenant owns a JuiceFS row it must retain list/read/attachment visibility
   // so disablement cannot hide an in-flight operation or block cleanup.
   if (driver === 'juicefs') return true;
+  // The Lix backend is an EXPERIMENT behind an explicit per-org grant. Unlike
+  // JuiceFS it has no in-flight durable operation rows to keep observable, so
+  // an ungranted organization simply does not see the product at all.
+  if (driver === 'lix') return lixVolumesEnabled(row.orgId, isAdmin);
   return driver !== 'object_fuse' || sharedVolumesEnabled(row.orgId, isAdmin);
 }
 
@@ -415,7 +565,7 @@ const CreateBody = z.object({
   type: z.enum(['local', 'shared']).optional(),
   // `driver` is explicit for every new implementation. Existing rows keep a
   // null database driver and retain their original Local/object-FUSE behavior.
-  driver: z.enum(['local', 'object_fuse', 'juicefs']).optional(),
+  driver: z.enum(['local', 'object_fuse', 'juicefs', 'lix']).optional(),
   size_gb: z.number().int().min(1).max(8192).default(1),
   inode_quota: z.number().int().min(1).max(100_000_000).optional(),
   mount_path: z.string().max(255).default(DEFAULT_LOCAL_MOUNT_PATH),
@@ -481,7 +631,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = `vol_${ulid()}`;
     let requested: { type: 'local' | 'shared'; driver: VolumeDriver };
     try { requested = createVolumeDriver(body); }
-    catch { return c.json({ error: 'local volumes require driver=local and shared volumes require driver=object_fuse or driver=juicefs', code: 'volume_type_driver_mismatch' }, 400); }
+    catch { return c.json({ error: 'local volumes require driver=local and shared volumes require driver=object_fuse, driver=juicefs or driver=lix', code: 'volume_type_driver_mismatch' }, 400); }
     let name: string;
     try { name = resolveVolumeCreateName(id, requested.type, body.name); }
     catch { return c.json({ error: 'name is required for Shared Volumes', code: 'name_required' }, 400); }
@@ -580,6 +730,43 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await wakeHost(host.id);
       await audit(auth, 'juicefs_volume.create', id, c, { driver: 'juicefs', size_gib: body.size_gb, inode_quota: body.inode_quota, operation_id: operation.id });
       return c.json({ id, name, type: 'shared', driver: 'juicefs', size_gb: body.size_gb, inode_quota: body.inode_quota, state: 'pending', operation_id: operation.id }, 202);
+    }
+
+    if (requested.driver === 'lix') {
+      if (!lixVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      const store = openLixVolumeStorage(auth.orgId, id);
+      if (!store) return lixBackendUnavailable(c);
+      // Row first, as `pending`: a daemon repository that no row references is
+      // an orphan nobody can find or delete. The reverse order can only leave a
+      // row in `failed`, which the tenant can see and delete.
+      try {
+        await insertLixVolumeWithLimits({ id, orgId: auth.orgId, name, sizeGiB: body.size_gb });
+      } catch (error) {
+        if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+        if (error instanceof SharedVolumeQuotaError) return c.json({ error: error.message, code: 'lix_volume_limit' }, 409);
+        throw error;
+      }
+      try {
+        const created = await store.createRepository({ sizeBytes: body.size_gb * 1024 ** 3, inodeQuota: body.inode_quota ?? null });
+        const info = await store.info();
+        await db.update(volumes).set({
+          state: 'available',
+          lixRepoId: created.lixId ?? null,
+          lixBranchId: info.branchId,
+          lixHeadCommitId: info.headCommitId,
+          lixServerUrl: store.cfg.serverUrl,
+        }).where(eq(volumes.id, id));
+      } catch (error) {
+        // Observable failure, never a silent success and never a silent
+        // rollback: the row stays, in `failed`, so the tenant can delete it and
+        // the operator can see that the daemon refused.
+        await db.update(volumes).set({ state: 'failed', deletionError: 'lix repository creation failed' }).where(eq(volumes.id, id)).catch(() => undefined);
+        const mapped = lixError(c, error);
+        if (mapped) return mapped;
+        throw error;
+      }
+      await audit(auth, 'lix_volume.create', id, c, { driver: 'lix', size_gib: body.size_gb });
+      return c.json({ id, name, type: 'shared', driver: 'lix', size_gb: body.size_gb, state: 'available' }, 201);
     }
 
     if (requested.driver === 'object_fuse') {
@@ -1055,6 +1242,15 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ size_gb: z.number().int().min(1).max(8192) }).parse(await c.req.json().catch(() => ({})));
     const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'lix') {
+      if (!lixVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      // Refused, not faked: changing only the declared `size_gb` here would
+      // advertise a quota the backend does not hold.
+      return c.json({
+        error: 'the Lix volume backend cannot perform resize', code: 'lix_unsupported_operation', operation: 'resize',
+        reason: 'lixvold registers a repository size at creation and exposes no quota mutation endpoint; a Lix volume cannot be resized in place',
+      }, 409);
+    }
     if (v && volumeDriver(v) === 'juicefs') {
       let idempotencyKey: string; try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); } catch (error) { return juicefsLifecycleError(c, error)!; }
       const resizeRequest = { volumeId: v.id, sizeGb: body.size_gb };
@@ -1427,6 +1623,34 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id: snapshotId, volume_id: v.id, driver: 'juicefs', operation: publicJuicefsOperation(operation) }, 202);
     }
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'lix') {
+      if (!lixVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      const store = openLixVolumeStorage(v.orgId, v.id);
+      if (!store) return lixBackendUnavailable(c);
+      const snapshotId = `vsnap_${ulid()}`;
+      try {
+        // `createSnapshotGeneration` is a Lix checkpoint: one immutable commit
+        // in the repository's own history. It copies nothing, which is why
+        // `physicalBytes` is 0 rather than a duplicate of the live size.
+        const result = await store.createSnapshotGeneration(snapshotId);
+        const [row] = await db.insert(volumeSnapshots).values({
+          id: snapshotId, volumeId: v.id, orgId: v.orgId, type: 'shared', driver: 'lix',
+          state: 'ready', manifestKey: result.manifestKey,
+          objectCount: result.usage.objectCount, sizeBytes: result.usage.sizeBytes,
+          physicalBytes: result.physicalBytes, completedAt: new Date(),
+        }).returning();
+        await db.update(volumes).set({
+          usageBytes: result.usage.sizeBytes, objectCount: result.usage.objectCount, usageUpdatedAt: new Date(),
+          lixHeadCommitId: lixCommitIdFromManifestKey(result.manifestKey),
+        }).where(eq(volumes.id, v.id));
+        await audit(auth, 'lix_volume.checkpoint_create', v.id, c, { snapshot_id: snapshotId });
+        return c.json(publicVolumeSnapshot(row), 201);
+      } catch (error) {
+        const mapped = lixError(c, error);
+        if (mapped) return mapped;
+        throw error;
+      }
+    }
     if (v.type === 'local') {
       const snapshotId = `vsnap_${ulid()}`;
       // Only CREATE is admission-gated. Restore and delete stay open so a
@@ -1574,6 +1798,36 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ operation: publicJuicefsOperation(operation), target_volume_id: persistedTargetId, source_volume_id: v.id, snapshot_id: snapshotId }, 202);
     }
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'lix') {
+      if (!lixVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      const store = openLixVolumeStorage(v.orgId, v.id);
+      if (!store) return lixBackendUnavailable(c);
+      const snapshotId = c.req.param('snapshotId');
+      const [snapshot] = await db.select().from(volumeSnapshots).where(and(
+        eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id),
+        eq(volumeSnapshots.driver, 'lix'), eq(volumeSnapshots.state, 'ready'),
+        isNull(volumeSnapshots.deletedAt),
+      )).limit(1);
+      if (!snapshot) return c.json({ error: 'ready volume snapshot not found' }, 404);
+      const commitId = lixCommitIdFromManifestKey(snapshot.manifestKey);
+      if (!commitId) return c.json({ error: 'the snapshot does not record a Lix commit id', code: 'lix_snapshot_commit_missing' }, 409);
+      try {
+        // Restore is a WRITE-BACK of the checkpoint's content through
+        // `lix_as_of()`, so it appends a commit; it never rewinds history and
+        // never destroys the pre-restore state.
+        const restored = await store.restoreCommit(commitId);
+        await db.update(volumes).set({
+          usageBytes: restored.usage.sizeBytes, objectCount: restored.usage.objectCount,
+          usageUpdatedAt: new Date(), lixHeadCommitId: restored.commitId,
+        }).where(eq(volumes.id, v.id));
+        await audit(auth, 'lix_volume.checkpoint_restore', v.id, c, { snapshot_id: snapshotId });
+        return c.json({ id: snapshotId, volume_id: v.id, state: 'restored', object_count: restored.usage.objectCount, size_bytes: restored.usage.sizeBytes });
+      } catch (error) {
+        const mapped = lixError(c, error);
+        if (mapped) return mapped;
+        throw error;
+      }
+    }
     if (v.type === 'local') {
       const snapshotId = c.req.param('snapshotId');
       const admitted = await beginLocalSnapshot(v.id, 'restore', snapshotId);
@@ -1702,6 +1956,17 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     const snapshotId = c.req.param('snapshotId');
+    if (volumeDriver(v) === 'lix') {
+      if (!lixVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      // Refused rather than soft-deleted: marking the row `deleted` while the
+      // commit stays reachable in Lix history would report a deletion that did
+      // not happen.
+      return c.json({
+        error: 'the Lix volume backend cannot perform snapshot delete', code: 'lix_unsupported_operation',
+        operation: 'removeSnapshotGeneration',
+        reason: 'Lix history is append-only: a checkpoint is a commit in the repository and cannot be deleted without rewriting history, which lixvold does not expose',
+      }, 409);
+    }
     if (v.type === 'local') {
       const admitted = await beginLocalSnapshot(v.id, 'delete', snapshotId);
       if (admitted.kind !== 'ok') return localSnapshotAdmissionError(c, admitted.kind);
@@ -1823,7 +2088,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!stat) return c.json({ error: 'file not found' }, 404);
       // `stream()` leaves the bytes in the S3 client → response pipe; do not
       // buffer a dataset/model in control-plane memory.
-      return new Response(shared.store.file(path).stream(), { headers: sharedVolumeDownloadHeaders(path, stat) });
+      return new Response(await shared.store.readableStream(path), { headers: sharedVolumeDownloadHeaders(path, stat) });
     } catch (error) {
       return sharedFileError(c, error);
     }
@@ -2008,6 +2273,143 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // ── Lix-native routes ───────────────────────────────────────────────────
+  //
+  // These have no equivalent on any other backend and are documented as
+  // backend-specific: pointed at a local/object_fuse/juicefs volume they answer
+  // 409 `driver_unsupported` rather than inventing a generic response.
+
+  .get('/:id/sync', async (c) => {
+    const lix = await lixStorageFor(c);
+    if (lix instanceof Response) return lix;
+    try {
+      return c.json(publicLixSyncStatus(await lix.store.syncStatus()));
+    } catch (error) {
+      const mapped = lixError(c, error);
+      if (mapped) return mapped;
+      throw error;
+    }
+  })
+
+  /**
+   * The durability barrier — the ONLY endpoint that may say a commit is safe.
+   *
+   * A proof is a server-side read-back of that exact commit id. This handler
+   * contains no timer and never consults the sync status: an unproven commit is
+   * 504 `lix_durability_unproven` with `proven: false`, and a deployment with no
+   * Lix server configured is 409 `lix_no_remote_configured` — never a success.
+   */
+  .post('/:id/sync/barrier', async (c) => {
+    const lix = await lixStorageFor(c);
+    if (lix instanceof Response) return lix;
+    let body: { commit_id?: string; timeout_ms?: number };
+    try {
+      body = z.object({
+        commit_id: z.string().min(1).max(200).optional(),
+        timeout_ms: z.number().int().min(1000).max(120_000).default(30_000),
+      }).parse(await c.req.json().catch(() => ({})));
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+    try {
+      const proof = await lix.store.syncBarrier({ commitId: body.commit_id, timeoutMs: clampBarrierTimeout(body.timeout_ms) });
+      // Record the proof, and ONLY a proof. Nothing else in this file writes
+      // these two columns.
+      await db.update(volumes).set({ lixLastProvenCommitId: proof.commitId, lixLastProvenAt: new Date() })
+        .where(eq(volumes.id, lix.volume.id));
+      await audit(c.get('auth'), 'lix_volume.sync_barrier', lix.volume.id, c, { commit_id: proof.commitId }, lix.volume.orgId);
+      return c.json({
+        proven: true, commit_id: proof.commitId, method: proof.method,
+        elapsed_ms: proof.elapsedMs, server_url: proof.serverUrl, verified_files: proof.verifiedFiles,
+      });
+    } catch (error) {
+      const mapped = lixError(c, error);
+      if (mapped) return mapped;
+      throw error;
+    }
+  })
+
+  .get('/:id/history', async (c) => {
+    const lix = await lixStorageFor(c);
+    if (lix instanceof Response) return lix;
+    const rawLimit = c.req.query('limit');
+    const limit = rawLimit === undefined ? 100 : Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) return c.json({ error: 'limit must be an integer between 1 and 1000' }, 400);
+    try {
+      const entries = await lix.store.history({ limit, path: c.req.query('path') });
+      return c.json({ volume_id: lix.volume.id, entries });
+    } catch (error) {
+      const mapped = lixError(c, error);
+      if (mapped) return mapped;
+      return sharedFileError(c, error);
+    }
+  })
+
+  .get('/:id/branches', async (c) => {
+    const lix = await lixStorageFor(c);
+    if (lix instanceof Response) return lix;
+    try {
+      return c.json({ volume_id: lix.volume.id, branches: await lix.store.branches() });
+    } catch (error) {
+      const mapped = lixError(c, error);
+      if (mapped) return mapped;
+      throw error;
+    }
+  })
+
+  .post('/:id/branches', async (c) => {
+    const lix = await lixStorageFor(c);
+    if (lix instanceof Response) return lix;
+    try {
+      const body = z.object({ name: z.string().min(1).max(200), from: z.string().min(1).max(200).optional() }).parse(await c.req.json().catch(() => ({})));
+      const created = await lix.store.createBranch(body);
+      await audit(c.get('auth'), 'lix_volume.branch_create', lix.volume.id, c, { branch_id: created.branchId }, lix.volume.orgId);
+      return c.json({ volume_id: lix.volume.id, branch_id: created.branchId }, 201);
+    } catch (error) {
+      const mapped = lixError(c, error);
+      if (mapped) return mapped;
+      return sharedFileError(c, error);
+    }
+  })
+
+  .post('/:id/branches/:branchId/merge', async (c) => {
+    const lix = await lixStorageFor(c);
+    if (lix instanceof Response) return lix;
+    try {
+      const body = z.object({ source_branch_id: z.string().min(1).max(200), preview: z.boolean().optional() }).parse(await c.req.json().catch(() => ({})));
+      const receipt = await lix.store.mergeBranch(c.req.param('branchId'), { sourceBranchId: body.source_branch_id, preview: body.preview });
+      // A preview must never be mistaken for a merge: the flag the caller sent
+      // is echoed back on the receipt.
+      if (!body.preview) await audit(c.get('auth'), 'lix_volume.branch_merge', lix.volume.id, c, { branch_id: c.req.param('branchId'), source_branch_id: body.source_branch_id }, lix.volume.orgId);
+      return c.json({ volume_id: lix.volume.id, branch_id: c.req.param('branchId'), preview: body.preview === true, receipt });
+    } catch (error) {
+      const mapped = lixError(c, error);
+      if (mapped) return mapped;
+      return sharedFileError(c, error);
+    }
+  })
+
+  /** Restore the working tree to a specific commit. Append-only: this writes a
+   * NEW commit whose content matches the named one; no history is discarded. */
+  .post('/:id/restore', async (c) => {
+    const lix = await lixStorageFor(c);
+    if (lix instanceof Response) return lix;
+    try {
+      const body = z.object({ commit_id: z.string().min(1).max(200) }).parse(await c.req.json());
+      const restored = await lix.store.restoreCommit(body.commit_id);
+      await db.update(volumes).set({
+        usageBytes: restored.usage.sizeBytes, objectCount: restored.usage.objectCount,
+        usageUpdatedAt: new Date(), lixHeadCommitId: restored.commitId,
+      }).where(eq(volumes.id, lix.volume.id));
+      await audit(c.get('auth'), 'lix_volume.restore', lix.volume.id, c, { commit_id: body.commit_id }, lix.volume.orgId);
+      return c.json({ volume_id: lix.volume.id, commit_id: restored.commitId, restored_files: restored.restoredFiles });
+    } catch (error) {
+      const mapped = lixError(c, error);
+      if (mapped) return mapped;
+      return sharedFileError(c, error);
+    }
+  })
+
   // Hot-attach a volume to a running sandbox. Both must live on the same
   // host (the volume's backing file is host-local). CH adds a virtio-blk
   // device, guest mounts it, control plane bumps state→attached and stores
@@ -2026,6 +2428,17 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'lix') {
+      if (!lixVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      // Guest mounting for this backend is delivered by ptlixfs on the host,
+      // driven by the host agent. The control plane has no attach/detach path
+      // for driver=lix, and will not mint an attachment row that no component
+      // will ever act on.
+      return c.json({
+        error: 'the Lix volume backend cannot perform attach', code: 'lix_unsupported_operation', operation: 'attach',
+        reason: 'guest mounting for driver=lix is provided by the ptlixfs host component; the control plane exposes no attachment lifecycle for it yet',
+      }, 409);
+    }
     if (volumeDriver(v) === 'juicefs') {
       try { validateGuestMountPath(body.mount_path); if (body.subpath) validateRelativePath(body.subpath); }
       catch (error) { return sharedFileError(c, error); }
@@ -2399,6 +2812,17 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) === 'lix') {
+      if (!lixVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      // Guest mounting for this backend is delivered by ptlixfs on the host,
+      // driven by the host agent. The control plane has no attach/detach path
+      // for driver=lix, and will not mint an attachment row that no component
+      // will ever act on.
+      return c.json({
+        error: 'the Lix volume backend cannot perform detach', code: 'lix_unsupported_operation', operation: 'detach',
+        reason: 'guest mounting for driver=lix is provided by the ptlixfs host component; the control plane exposes no attachment lifecycle for it yet',
+      }, 409);
+    }
     if (volumeDriver(v) === 'juicefs') {
       const body = z.object({ sandbox_id: z.string().min(1), mount_path: z.string().min(2) }).parse(await c.req.json().catch(() => ({})));
       let idempotencyKey: string;
@@ -2589,6 +3013,35 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'not found' }, 404);
+    if (volumeDriver(v) === 'lix') {
+      if (!lixVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+      if (v.deletedAt) return c.json({ error: 'not found' }, 404);
+      const store = openLixVolumeStorage(v.orgId, v.id);
+      if (!store) return lixBackendUnavailable(c);
+      const live = await db.select({ id: volumeAttachments.id }).from(volumeAttachments)
+        .where(and(eq(volumeAttachments.volumeId, v.id), isNull(volumeAttachments.detachedAt))).limit(1);
+      if (live.length) return c.json({ error: 'volume is still attached', code: 'volume_attached' }, 409);
+      const startedAt = new Date();
+      await db.update(volumes).set({ state: 'deleting', deletedAt: startedAt, deletionStartedAt: v.deletionStartedAt ?? startedAt, deletionError: null })
+        .where(and(eq(volumes.id, v.id), isNull(volumes.deletedAt)));
+      try {
+        // lixvold removes the whole repository in one operation, so this is
+        // complete when it returns. There is no asynchronous reaper for the
+        // Lix backend and no tombstone left claiming work that nobody does.
+        await store.removeVolumePage();
+      } catch (error) {
+        await db.update(volumes).set({ deletionError: 'lix repository deletion failed' }).where(eq(volumes.id, v.id)).catch(() => undefined);
+        const mapped = lixError(c, error);
+        if (mapped) return mapped;
+        throw error;
+      }
+      const completedAt = new Date();
+      await db.update(volumes).set({ state: 'deleted', deletionCompletedAt: completedAt, deletionError: null }).where(eq(volumes.id, v.id));
+      await db.update(volumeSnapshots).set({ state: 'deleted', deletedAt: completedAt })
+        .where(and(eq(volumeSnapshots.volumeId, v.id), isNull(volumeSnapshots.deletedAt)));
+      await audit(auth, 'lix_volume.delete', v.id, c);
+      return c.json({ id: v.id, state: 'deleted' });
+    }
     if (volumeDriver(v) === 'juicefs') {
       let idempotencyKey: string;
       try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
@@ -3173,7 +3626,7 @@ async function withSharedWriteLease<T>(volumeId: string, fn: (guard: () => Promi
   }
 }
 
-async function recordSharedUsage(volumeId: string, store: NonNullable<ReturnType<typeof openSharedVolumeStorage>>): Promise<{ sizeBytes: number; objectCount: number }> {
+async function recordSharedUsage(volumeId: string, store: VolumeObjectStorage): Promise<{ sizeBytes: number; objectCount: number }> {
   const usage = await store.usage();
   await db.update(volumes).set({ usageBytes: usage.sizeBytes, objectCount: usage.objectCount, usageUpdatedAt: new Date() }).where(eq(volumes.id, volumeId));
   return usage;
@@ -3192,13 +3645,22 @@ async function sandboxVolumeCaptureInFlight(tx: any, sandboxId: string): Promise
 }
 
 /** Resolve exactly one authorised shared volume, never an arbitrary S3 key. */
-async function sharedStorageFor(c: any): Promise<Response | { volume: typeof volumes.$inferSelect; store: NonNullable<ReturnType<typeof openSharedVolumeStorage>> }> {
+async function sharedStorageFor(c: any): Promise<Response | { volume: typeof volumes.$inferSelect; store: VolumeObjectStorage }> {
   const auth = c.get('auth') as AuthCtx;
   const [volume] = await db.select().from(volumes).where(and(
     eq(volumes.id, c.req.param('id')),
     orgScope(auth, volumes),
   )).limit(1);
   if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
+  if (volumeDriver(volume) === 'lix') {
+    // Same external file contract, different backend. Everything below this
+    // block is S3-specific (fingerprint binding, object namespace) and does not
+    // apply to a Lix repository, so the Lix path returns here.
+    if (!lixVolumesEnabled(volume.orgId, auth.role === 'admin')) return c.json({ error: 'Lix volumes are not enabled for this organization' }, 404);
+    const lixStore = openVolumeStorage(volume.orgId, volume.id, 'lix');
+    if (!lixStore) return lixBackendUnavailable(c);
+    return { volume, store: lixStore };
+  }
   if (volumeDriver(volume) === 'juicefs') {
     // JuiceFS is intentionally attach-only: no direct object API may bypass
     // its per-volume mount confinement or translate a pathname to an S3 key.
@@ -3225,6 +3687,10 @@ export function validateGuestMountPath(path: string): void {
 }
 
 function sharedFileError(c: any, error: unknown): Response {
+  // Lix-specific error classes only. Every existing branch below is unchanged
+  // and unreachable from here for a local/object_fuse/juicefs volume.
+  const lix = lixError(c, error);
+  if (lix) return lix;
   const limited = sharedVolumeLimitResponse(error);
   if (limited) return c.json(limited.body, limited.status as any);
   if (error instanceof SharedVolumeNotFoundError) {
