@@ -18,7 +18,17 @@ required=(PT_JUICEFS_VOLUMES_ENABLED PT_JUICEFS_ENVIRONMENT PT_JUICEFS_BOOTSTRAP
 # here so that choosing a different retention, or asking for one to be applied
 # to an already-formatted filesystem, is a configuration change rather than a
 # code change. See hosts/host-agent/cmd/host-agent/juicefs_trash.go.
-allowed=("${required[@]}" PT_JUICEFS_FILESYSTEM_UUID PT_JUICEFS_GIT_WORKSPACES_ENABLED PT_JUICEFS_TRASH_DAYS PT_JUICEFS_TRASH_DAYS_APPLY)
+# The metadata-backup keys are OPTIONAL for the same reason: a carrier that
+# omits them leaves platinum-juicefs-meta-backup.sh inert (it exits 0 unless
+# PT_JUICEFS_META_BACKUP_ENABLED=1), and the destination defaults to a sibling
+# of the object-data prefix. They are allowed here so that enabling the backup,
+# nominating its owner host, or moving it to a separate bucket is configuration
+# rather than a code change.
+allowed=("${required[@]}" PT_JUICEFS_FILESYSTEM_UUID PT_JUICEFS_GIT_WORKSPACES_ENABLED PT_JUICEFS_TRASH_DAYS PT_JUICEFS_TRASH_DAYS_APPLY \
+  PT_JUICEFS_META_BACKUP_ENABLED PT_JUICEFS_META_BACKUP_OWNER PT_JUICEFS_META_BACKUP_BUCKET PT_JUICEFS_META_BACKUP_PREFIX \
+  PT_JUICEFS_META_BACKUP_RETENTION_DAYS PT_JUICEFS_META_BACKUP_RETENTION_MIN)
+meta_backup_keys=(PT_JUICEFS_META_BACKUP_ENABLED PT_JUICEFS_META_BACKUP_OWNER PT_JUICEFS_META_BACKUP_BUCKET PT_JUICEFS_META_BACKUP_PREFIX \
+  PT_JUICEFS_META_BACKUP_RETENTION_DAYS PT_JUICEFS_META_BACKUP_RETENTION_MIN)
 
 # `/etc/platinum/juicefs.env` is parsed by systemd EnvironmentFile, not a
 # shell. Keep every value written there in an unquoted provider-safe grammar so
@@ -59,6 +69,13 @@ validate_systemd_value() {
     # (write bandwidth x retention) and nothing else bounds it.
     PT_JUICEFS_TRASH_DAYS) [[ "$val" =~ ^(0|[1-9]|[12][0-9]|30)$ ]] ;;
     PT_JUICEFS_TRASH_DAYS_APPLY) [[ "$val" =~ ^[01]$ ]] ;;
+    PT_JUICEFS_META_BACKUP_ENABLED|PT_JUICEFS_META_BACKUP_OWNER) [[ "$val" =~ ^[01]$ ]] ;;
+    PT_JUICEFS_META_BACKUP_BUCKET) [[ "$val" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$ ]] ;;
+    PT_JUICEFS_META_BACKUP_PREFIX) [[ "$val" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$val" != /* ]] && [[ "$val" != */ ]] && [[ "$val" != *//* ]] ;;
+    # No leading zeros: `[ 010 -le 3650 ]` is an octal comparison, so a padded
+    # value would be validated as a different number than the script reads.
+    PT_JUICEFS_META_BACKUP_RETENTION_DAYS) [[ "$val" =~ ^(0|[1-9][0-9]{0,3})$ ]] && [ "$val" -le 3650 ] ;;
+    PT_JUICEFS_META_BACKUP_RETENTION_MIN) [[ "$val" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$val" -le 1000 ] ;;
     *) return 1 ;;
   esac
 }
@@ -149,6 +166,27 @@ elif [ "$enabled" = 1 ]; then
     # an endpoint comparison would read "different store" and skip the check.
     juicefs_bucket=$(value_of PT_JUICEFS_S3_BUCKET)
     juicefs_prefix=$(trim_namespace "$(value_of PT_JUICEFS_S3_PREFIX)")
+    # The metadata backup is only a separate blast radius if its namespace is
+    # separate. A backup written under the data prefix dies with the data.
+    if has_key PT_JUICEFS_META_BACKUP_PREFIX; then
+      meta_backup_bucket=$juicefs_bucket
+      has_key PT_JUICEFS_META_BACKUP_BUCKET && meta_backup_bucket=$(value_of PT_JUICEFS_META_BACKUP_BUCKET)
+      meta_backup_prefix=$(trim_namespace "$(value_of PT_JUICEFS_META_BACKUP_PREFIX)")
+      if [ "$meta_backup_bucket" = "$juicefs_bucket" ] && namespaces_overlap "$meta_backup_prefix" "$juicefs_prefix"; then
+        echo 'PT_JUICEFS_META_BACKUP_PREFIX must not overlap PT_JUICEFS_S3_PREFIX in the shared bucket' >&2
+        exit 2
+      fi
+      for existing_key in PT_S3 PT_VOLUME_S3; do
+        existing_bucket=$(host_value_of "${existing_key}_BUCKET")
+        [ -n "$existing_bucket" ] || continue
+        [ "$existing_bucket" = "$meta_backup_bucket" ] || continue
+        existing_prefix=$(trim_namespace "$(host_value_of "${existing_key}_PREFIX")")
+        if namespaces_overlap "$meta_backup_prefix" "$existing_prefix"; then
+          echo "PT_JUICEFS_META_BACKUP_PREFIX must not overlap ${existing_key}_PREFIX in the shared bucket" >&2
+          exit 2
+        fi
+      done
+    fi
     for existing_key in PT_S3 PT_VOLUME_S3; do
       existing_bucket=$(host_value_of "${existing_key}_BUCKET")
       [ -n "$existing_bucket" ] || continue
@@ -192,6 +230,12 @@ else
       case "$(value_of PT_JUICEFS_GIT_WORKSPACES_ENABLED)" in 0|1) ;; *) echo 'PT_JUICEFS_GIT_WORKSPACES_ENABLED must be 0 or 1' >&2; exit 2;; esac
       printf 'PT_JUICEFS_GIT_WORKSPACES_ENABLED=%s\n' "$(value_of PT_JUICEFS_GIT_WORKSPACES_ENABLED)"
     fi
+    # `if`, not `has_key ... && printf`: this is the LAST statement in the
+    # redirected group, and an AND-OR list whose final iteration finds no key
+    # would make the whole group exit non-zero under `set -e`.
+    for key in "${meta_backup_keys[@]}"; do
+      if has_key "$key"; then printf '%s=%s\n' "$key" "$(value_of "$key")"; fi
+    done
   } >"$dest.tmp"
 fi
 chmod 0600 "$dest.tmp"
