@@ -6352,12 +6352,22 @@ const DRAIN_MIGRATIONS_PER_CYCLE = 3;
  * for a manual "rebalance now", and an operator who pushes a button deserves to
  * be told why nothing happened rather than getting a silent no-op.
  */
+// Leader-side backoff for the case where the fullest host's movable sandboxes
+// are ALL guest-IP-blocked on every relief target (the shared-address-range
+// residual: once the movable-with-a-free-target rows have drained, what remains
+// collides everywhere). Without this, a moved==0 cycle writes no cooldown marker
+// and the reconciler re-scans and re-logs the same blocked rows every ~15 s
+// forever — measured 1,576 skip lines / 45 min on prod node-1 for zero moves.
+// In-memory on purpose: a swap or leader change simply re-scans once and backs
+// off again. Keyed by source host so a different host that needs relieving is
+// never suppressed. `force` (the manual button) bypasses it.
+let rebalanceAllBlocked: { hostId: string; until: number } | null = null;
 export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   moved: number; reason: string;
   source?: string; target?: string; spreadPct?: number | null;
 }> {
   const { migrateSandbox } = await import('./migration');
-  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { planRebalance, rebalanceBackoffDecision, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
   const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
@@ -6440,6 +6450,15 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
 
+  // Backing off from a source whose movable rows were ALL guest-IP-blocked last
+  // cycle — skip the expensive movable-fetch + per-candidate IP probes rather
+  // than repeat a scan that can only skip again until a holder frees an address.
+  if (!opts.force && rebalanceAllBlocked && rebalanceAllBlocked.hostId === plan.source.id
+      && Date.now() < rebalanceAllBlocked.until) {
+    return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
+      reason: `${plan.source.publicIp ?? plan.source.id}: every movable sandbox is guest-IP-blocked on all relief targets — backing off` };
+  }
+
   // The same population the drain pass moves, for the same reason: a stopped
   // sandbox with both S3 refs can be reconstituted anywhere in the region. Pool
   // and builder VMs are excluded — fleet infrastructure, cheap to recreate in
@@ -6500,6 +6519,8 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   const { recordHostEvent } = await import('./hostEvents');
   let moved = 0;
   let attempted = 0;
+  let blocked = 0;
+  let failed = 0;
   for (const s of movable) {
     if (attempted >= REBALANCE_MIGRATIONS_PER_CYCLE) break;
     try {
@@ -6516,6 +6537,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
         // one would only relocate the resume bounce, so leave it for a cycle
         // where a holder has freed the IP rather than moving it somewhere it
         // cannot later resume.
+        blocked++;
         console.log(`[reconciler] rebalance: ${s.id} skipped — guest IP ${s.internal_ip} is claimed on all ${plan.receivers.length} relief target(s)`);
         continue;
       }
@@ -6528,6 +6550,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       // Non-fatal and non-escalating: the gradient is still there next cycle, so a
       // transient S3 hiccup simply retries. Logged at warn and NOT captured as an
       // exception — a failed optional optimisation must never page anyone.
+      failed++;
       console.warn(`[reconciler] rebalance: ${s.id} failed (will retry): ${e.message}`);
     }
   }
@@ -6542,9 +6565,26 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       context: { targetHostId: plan.target.id, moved, srcDiskPct: plan.source.diskPct, tgtDiskPct: plan.target.diskPct, spreadPct: plan.spreadPct },
     });
   }
+
+  const decision = rebalanceBackoffDecision({ moved, blocked, failed });
+  if (decision === 'backoff') {
+    // Every movable row was guest-IP-blocked on all relief targets and nothing
+    // merely failed transiently — re-running immediately would only repeat the
+    // same scan. Back off for the cooldown window; when a holder frees an address
+    // (an archive, a delete, a resume elsewhere) the next scan moves the row.
+    rebalanceAllBlocked = { hostId: plan.source.id, until: Date.now() + REBALANCE_COOLDOWN_SEC * 1000 };
+    console.log(`[reconciler] rebalance: all ${blocked} movable candidate(s) on ${plan.source.publicIp ?? plan.source.id} `
+      + `are guest-IP-blocked on every relief target — backing off ${REBALANCE_COOLDOWN_SEC}s`);
+  } else {
+    // Progress, a transient failure to retry, or nothing blocked — never keep a
+    // stale backoff that would suppress the next genuine cycle.
+    rebalanceAllBlocked = null;
+  }
   return {
     moved, source: plan.source.id, target: plan.target.id, spreadPct: plan.spreadPct,
-    reason: moved ? `moved ${moved} ${plan.describe}` : 'all migrations failed (will retry)',
+    reason: moved ? `moved ${moved} ${plan.describe}`
+      : decision === 'backoff' ? `all ${blocked} movable candidate(s) guest-IP-blocked on every relief target — backing off`
+      : 'all migrations failed (will retry)',
   };
 }
 

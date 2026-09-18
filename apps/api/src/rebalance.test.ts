@@ -13,6 +13,7 @@
 import { test, expect, describe } from 'bun:test';
 import {
   planRebalance,
+  rebalanceBackoffDecision,
   REBALANCE_TRIGGER_SPREAD_PCT,
   REBALANCE_SETTLED_SPREAD_PCT,
   REBALANCE_MIN_SOURCE_PCT,
@@ -155,6 +156,25 @@ describe('force', () => {
     const p = planRebalance([h('a', 40), h('b', 30), h('c', 10)], { force: true });
     expect(p.move === true && p.source.id).toBe('a');
     expect(p.move === true && p.target.id).toBe('c');
+  });
+});
+
+describe('rebalanceBackoffDecision — what to do after a moved==0 cycle', () => {
+  test('progress clears any backoff', () => {
+    expect(rebalanceBackoffDecision({ moved: 2, blocked: 5, failed: 1 })).toBe('none');
+    expect(rebalanceBackoffDecision({ moved: 1, blocked: 0, failed: 0 })).toBe('none');
+  });
+  test('a transient move failure retries next cycle and outranks a block', () => {
+    // If anything merely failed, we must not back off — the gradient is still
+    // there and the failure is transient (S3 hiccup), so retry.
+    expect(rebalanceBackoffDecision({ moved: 0, blocked: 0, failed: 1 })).toBe('retry');
+    expect(rebalanceBackoffDecision({ moved: 0, blocked: 8, failed: 1 })).toBe('retry');
+  });
+  test('all-blocked (and nothing failed) backs off — the shared-IP residual', () => {
+    expect(rebalanceBackoffDecision({ moved: 0, blocked: 8, failed: 0 })).toBe('backoff');
+  });
+  test('nothing moved, blocked or failed is a normal decline, not a backoff', () => {
+    expect(rebalanceBackoffDecision({ moved: 0, blocked: 0, failed: 0 })).toBe('none');
   });
 });
 

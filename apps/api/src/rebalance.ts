@@ -195,3 +195,27 @@ export function planRebalance(
 
   return { move: true, source, target, receivers: reliefTargets, spreadPct, describe };
 }
+
+/**
+ * After a rebalance cycle, what should happen before the next one?
+ *
+ * - `retry`  — a move threw (transient S3/host hiccup); the gradient is still
+ *   there, so re-run next cycle. Never back off on a transient failure.
+ * - `backoff` — nothing moved and the ONLY reason was guest-IP collisions on
+ *   every relief target. Re-scanning immediately would repeat an identical
+ *   skip, so wait out the cooldown; a freed address (archive/delete/resume)
+ *   makes the row movable and the next scan takes it. This is the shared-IP
+ *   residual that surfaces once the movable-with-a-free-target rows have
+ *   drained (prod node-1 2026-09-18: 1,576 skip lines / 45 min, zero moves).
+ * - `none`   — progress was made (or nothing was blocked); clear any backoff.
+ *
+ * Pure so the precedence — a transient failure outranks a block — is asserted
+ * directly rather than inferred from the reconciler that drives it.
+ */
+export function rebalanceBackoffDecision(a: { moved: number; blocked: number; failed: number }):
+  'none' | 'retry' | 'backoff' {
+  if (a.moved > 0) return 'none';
+  if (a.failed > 0) return 'retry';
+  if (a.blocked > 0) return 'backoff';
+  return 'none';
+}
