@@ -6,7 +6,7 @@
 
 **Durability rule:** Scaleway S3 remains authoritative. Nothing changes about it.
 
-**Governing decision:** [ADR-002](../../reports/ADR-002-decision.md)
+**Governing decision:** ADR-002 (`reports/ADR-002-decision.md` on the unified-volumes branch)
 
 ## 1. What a storage node is
 
