@@ -32,7 +32,7 @@ const casGCConcurrency = 16
 // casGCManifestFetchTries is the per-manifest retry budget. We only give up on a
 // manifest (and thus abort the whole run, fail-closed) after this many failed
 // attempts, so a transient S3 blip doesn't needlessly skip a sweep.
-const casGCManifestFetchTries = 3
+const casGCManifestFetchTries = 8
 
 // casGCMu serializes casGC runs. Two concurrent runs would double the S3 fetch
 // load and race the same local walk/delete for no benefit (and could thrash a
@@ -431,8 +431,18 @@ func fetchManifestChunks(ctx context.Context, bucket, key string) ([]string, err
 }
 
 // getManifestChunksOnce performs a single get+read+decode of a manifest object.
+// casGCManifestFetchTimeout bounds ONE attempt. A manifest is ~1.4 MB and
+// reads in well under a second; what the attempt is really waiting out is a
+// stalled connection. 2026-09-17 00:13–00:30Z, node-6 at 94 % disk: every
+// sweep fetched ~500 manifests in 10 s and then hung on one GET for 60 s,
+// three times over, and aborted fail-closed — a different template each run
+// — so the host under the most pressure never completed a sweep (node-1 and
+// node-4 hit the same at 00:10). Short attempts and more of them turn a
+// stalled socket into a retry instead of an abort; fail-closed stays.
+const casGCManifestFetchTimeout = 15 * time.Second
+
 func getManifestChunksOnce(ctx context.Context, bucket, key string) ([]string, error) {
-	gctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	gctx, cancel := context.WithTimeout(ctx, casGCManifestFetchTimeout)
 	defer cancel()
 	obj, err := s3Client.Mc().GetObject(gctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {

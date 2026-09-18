@@ -141,6 +141,22 @@ export function meterBaseMs(args: MeterBaseArgs): number | null {
 }
 
 /**
+ * The earliest instant settlement may bill from for one sandbox: the later of
+ * the fleet-wide resume epoch (billing.resume_at) and the instant the sandbox
+ * last left a state the sampler does not bill (sandboxes.billable_since,
+ * stamped by trg_sandbox_billable_since). Either may be absent; null means no
+ * floor. Applied to the ARITHMETIC only: the compare-and-swap keeps the stored
+ * anchor text, so a floored settlement still claims the row it read.
+ */
+export function parkedFloorMs(resumeMs: number | null, billableSinceMs: number | null): number | null {
+  const r = resumeMs != null && Number.isFinite(resumeMs) ? resumeMs : null;
+  const b = billableSinceMs != null && Number.isFinite(billableSinceMs) ? billableSinceMs : null;
+  if (r == null) return b;
+  if (b == null) return r;
+  return Math.max(r, b);
+}
+
+/**
  * Apply the arrears bound to a base, returning the base to bill FROM.
  *
  * A sandbox further behind than `maxArrearsSecs` has its base moved forward and
