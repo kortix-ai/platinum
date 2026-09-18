@@ -130,3 +130,38 @@ export function mergeRows<T extends Record<string, any>>(
 export function fanoutPossible(): boolean {
   return myDatacenters() !== null && siblingRegions().length > 0;
 }
+
+// /v1/regions is small, caller-independent (region key, label, a GPU boolean —
+// deliberately no counts) and hit often, so the cross-region hop is cached for
+// a few seconds rather than paid per request. Only a SUCCESSFUL answer is
+// cached: one caller presenting a credential the sibling rejects must not blank
+// the picker for everyone else until the entry expires.
+export const SIBLING_REGIONS_TTL_MS = 10_000;
+let siblingRegionsCache: { at: number; rows: any[] } | null = null;
+
+export async function mergeSiblingRegions(c: any, mine: any[]): Promise<any[]> {
+  if (c.req.header(PROXY_HEADER) === '1') return mine;   // we ARE the fan-out target
+  if (!fanoutPossible()) return mine;
+  let theirs: any[] | null = null;
+  if (siblingRegionsCache && Date.now() - siblingRegionsCache.at < SIBLING_REGIONS_TTL_MS) {
+    theirs = siblingRegionsCache.rows;
+  } else {
+    const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : []));
+    if (replies.every((r) => r.ok)) {
+      theirs = replies.flatMap((r) => r.rows as any[]);
+      siblingRegionsCache = { at: Date.now(), rows: theirs };
+    } else {
+      theirs = replies.filter((r) => r.ok).flatMap((r) => r.rows as any[]);
+    }
+  }
+  const seen = new Set(mine.map((r) => r.region));
+  for (const row of theirs) {
+    if (!row || typeof row.region !== 'string' || seen.has(row.region)) continue;
+    seen.add(row.region);
+    mine.push(row);
+  }
+  return mine;
+}
+
+/** Tests only: forget the cached sibling answer. */
+export function __resetSiblingRegionsCacheForTests(): void { siblingRegionsCache = null; }

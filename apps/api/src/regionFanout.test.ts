@@ -12,7 +12,7 @@ mock.module('./config', () => ({
   ...realConfig,
   cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
 }));
-const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible } = await import('./regionFanout');
+const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible, mergeSiblingRegions, __resetSiblingRegionsCacheForTests } = await import('./regionFanout');
 const { PROXY_HEADER } = await import('./crossRegionProxy');
 
 const ctx = (url: string, headers: Record<string, string> = {}) => ({
@@ -109,5 +109,66 @@ describe('merging', () => {
     );
     expect(rows.map((r: any) => r.id)).toEqual(['a']);
     expect(unavailable).toEqual([{ region: 'us-east', error: 'no answer in 3000ms' }]);
+  });
+});
+
+// ── the region picker ──────────────────────────────────────────────────────
+// `hosts` is regional, so each control plane can only count its OWN capacity
+// and hides every other region as "nothing placeable". Left alone, GET
+// /v1/regions offers whichever region the client happened to reach.
+describe('the region picker shows the whole fleet', () => {
+  beforeEach(() => __resetSiblingRegionsCacheForTests());
+
+  const reply = (rows: any[], status = 200) => {
+    globalThis.fetch = (async () => ({
+      ok: status === 200, status, json: async () => rows,
+    })) as any;
+  };
+
+  test("a sibling's regions are added to this one's", async () => {
+    reply([{ region: 'us-east', label: 'US', gpuAvailable: true }]);
+    const out = await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'),
+      [{ region: 'eu-west', label: 'EU', gpuAvailable: false }]);
+    expect(out.map((r: any) => r.region)).toEqual(['eu-west', 'us-east']);
+  });
+
+  test('a region this one already reported is not duplicated', async () => {
+    reply([{ region: 'eu-west', label: 'EU', gpuAvailable: false }]);
+    const out = await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'),
+      [{ region: 'eu-west', label: 'EU', gpuAvailable: false }]);
+    expect(out.map((r: any) => r.region)).toEqual(['eu-west']);
+  });
+
+  test('a sibling that refuses the credential costs the caller nothing', async () => {
+    reply([], 401);
+    const out = await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'),
+      [{ region: 'eu-west', label: 'EU', gpuAvailable: false }]);
+    expect(out.map((r: any) => r.region)).toEqual(['eu-west']);
+  });
+
+  test('a rejected answer is NOT cached — the next caller asks again', async () => {
+    reply([], 401);
+    await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    reply([{ region: 'us-east', label: 'US', gpuAvailable: false }]);
+    const out = await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    expect(out.map((r: any) => r.region)).toEqual(['eu-west', 'us-east']);
+  });
+
+  test('a good answer IS cached — the hop is not paid per request', async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; return { ok: true, status: 200, json: async () => [{ region: 'us-east' }] }; }) as any;
+    await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    expect(calls).toBe(1);
+  });
+
+  test('the fan-out target answers for itself and never fans out again', async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; return { ok: true, status: 200, json: async () => [] }; }) as any;
+    const out = await mergeSiblingRegions(
+      ctx('https://api.example.dev/v1/regions', { [PROXY_HEADER]: '1' }),
+      [{ region: 'eu-west' }]);
+    expect(calls).toBe(0);
+    expect(out.map((r: any) => r.region)).toEqual(['eu-west']);
   });
 });
