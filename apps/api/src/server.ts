@@ -20,6 +20,7 @@ import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
+import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
 import { orgMutationCheck, orgMutationCounters } from './orgMutationLimit';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
@@ -294,6 +295,27 @@ app.use('*', async (c: any, next: any) => {
     await brakeShed();
     c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'server overloaded, retry shortly', code: 'overloaded' }, 503);
+  }
+  // Memory-admission valve — the OTHER dimension of admission control, and the
+  // one MAX_INFLIGHT (a COUNT gate) structurally cannot cover. The 2026-09-18
+  // heap snapshot proved the OOM-risk bytes are INCOMING request bodies buffered
+  // in Socket._readableState (Bun has no server-side body backpressure), and the
+  // 2026-08 data proved the growth is driven by allocation CHURN, not by the
+  // in-flight count — so a memory climb can outrun the armed handover with
+  // inFlight still in single digits. When the cgroup itself is over the engage
+  // fraction (memoryAdmission.ts), shed customer WRITES (the body flood) so the
+  // swap can land before the kill. Braked for the same reason as the gate above
+  // (a wire-speed refusal sets its own arrival rate and was itself the growth),
+  // and Connection: close so the flood's keep-alive sockets are torn down and
+  // their buffered bodies freed instead of reused for the next write. Reads,
+  // /health and /internal fleet control are never shed (isShedableWrite). AFTER
+  // MAX_INFLIGHT and BEFORE the counter, so a shed request occupies no slot.
+  if (memoryShedEngaged() && isShedableWrite(c.req.method, path)) {
+    countMemoryShed();
+    await brakeShed();
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
+    c.header('Connection', 'close');
+    return c.json({ error: 'server memory-saturated, retry shortly', code: 'overloaded' }, 503);
   }
   inFlight++;
   if (inFlight > inFlightPeak) inFlightPeak = inFlight;
@@ -3019,6 +3041,15 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_excursions_total Samples whose climb rate exceeded the excursion threshold.`,
     `# TYPE platinum_cp_memory_excursions_total counter`,
     `platinum_cp_memory_excursions_total ${memorySnapshot().excursions}`,
+    `# HELP platinum_cp_memory_admission_engaged 1 while the memory-admission valve is shedding customer writes to survive a cliff, 0 otherwise. Sustained 1 means the request flood exceeds what the handover can drain — shape it at the edge.`,
+    `# TYPE platinum_cp_memory_admission_engaged gauge`,
+    `platinum_cp_memory_admission_engaged ${memoryAdmissionCounters().engaged ? 1 : 0}`,
+    `# HELP platinum_cp_memory_admission_sheds_total Customer writes (POST/PUT/PATCH /v1/*) refused by the memory-admission valve since boot. /health and /internal are never counted here because they are never shed.`,
+    `# TYPE platinum_cp_memory_admission_sheds_total counter`,
+    `platinum_cp_memory_admission_sheds_total ${memoryAdmissionCounters().sheds}`,
+    `# HELP platinum_cp_memory_admission_episodes_total Distinct engage→release episodes of the valve since boot. Many short episodes = a flood the handover keeps only just losing to.`,
+    `# TYPE platinum_cp_memory_admission_episodes_total counter`,
+    `platinum_cp_memory_admission_episodes_total ${memoryAdmissionCounters().engagements}`,
     `# HELP platinum_cp_memory_sample_age_s Age of the newest memory sample; -1 = the self-watch has never sampled.`,
     `# TYPE platinum_cp_memory_sample_age_s gauge`,
     `platinum_cp_memory_sample_age_s ${memorySnapshot().ageMs < 0 ? -1 : (memorySnapshot().ageMs / 1000).toFixed(1)}`,
