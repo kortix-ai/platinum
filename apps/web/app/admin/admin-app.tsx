@@ -3431,6 +3431,172 @@ const SHARED_VOLUME_CLIENT_MAX = {
 // panel therefore shows live usage against every cap and warns when a lowered
 // limit has left an organization above it (existing data is never deleted; new
 // allocation simply stops).
+// ── volume capacity (customer-facing ceiling) ────────────────────────────
+// Two numbers the dashboard's create form reads back out of the config store:
+// how large a volume anyone may ask for, and what the form pre-fills. They
+// are ordinary audited config keys, written through the same
+// PUT /internal/admin/config/:key path as every other runtime setting — there
+// is no bespoke write route for them, so the audit log, the blast radius and
+// the rollback story are the ones operators already know.
+const VOLUME_CAPACITY_MAX_KEY = 'limits.volume_capacity_max_gib';
+const VOLUME_CAPACITY_DEFAULT_KEY = 'limits.volume_capacity_default_gib';
+// Client-side safety rail, mirrored from the Local Volume per-volume ceiling.
+// The server re-checks; this only stops a typo (5000 for 500) from reaching it.
+const VOLUME_CAPACITY_CLIENT_MAX_GIB = 500;
+
+const readCapacityNumber = (source, ...names) => {
+  for (const name of names) {
+    const value = source?.[name];
+    if (Number.isFinite(Number(value))) return Number(value);
+  }
+  return null;
+};
+
+const VolumeCapacityView = ({ token }) => {
+  const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
+  // Feature-detected. A control plane that does not publish the capacity
+  // report yet fails this fetch, and the panel still edits both keys — the
+  // report adds the usage picture, it is not what makes the editor work.
+  // Fetched once, not polled: on a control plane without the route this is a
+  // 404, and a timer would turn one absent feature into a steady 404 stream.
+  const { data: report, err: reportErr, reload: reloadReport } = useFetch('/internal/admin/volume-capacity.json', token, 0);
+  const [draft, setDraft] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+
+  const effective = report?.effective || null;
+  const usage = report?.usage || null;
+  const granted = report?.granted === true;
+  const hardCeiling = readCapacityNumber(report?.hard_ceilings || report?.hardCeilings, 'max_gib', 'maxGib')
+    ?? VOLUME_CAPACITY_CLIENT_MAX_GIB;
+
+  useEffect(() => {
+    if (draft !== null) return;
+    const cfg = cfgData?.config || null;
+    // The report is the server's own answer and wins; the raw config row is
+    // the fallback that keeps this panel editable without it.
+    if (!cfg && !effective) return;
+    const fromConfig = (key) => {
+      const raw = cfg?.find((item) => item.key === key)?.value;
+      return Number.isFinite(Number(raw)) ? Number(raw) : null;
+    };
+    setDraft({
+      max: readCapacityNumber(effective, 'max_gib', 'maxGib') ?? fromConfig(VOLUME_CAPACITY_MAX_KEY) ?? VOLUME_CAPACITY_CLIENT_MAX_GIB,
+      default: readCapacityNumber(effective, 'default_gib', 'defaultGib') ?? fromConfig(VOLUME_CAPACITY_DEFAULT_KEY) ?? 5,
+    });
+  }, [cfgData, effective, draft]);
+
+  const putKey = async (key, value, label) => {
+    const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(key), token, { method: 'PUT', body: JSON.stringify({ value }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    return label;
+  };
+
+  const validate = () => {
+    const max = Number(draft?.max);
+    const dflt = Number(draft?.default);
+    for (const [value, label] of [[max, 'maximum'], [dflt, 'default']]) {
+      if (!Number.isSafeInteger(value) || value < 1) return `${label} must be a whole number of GiB, at least 1`;
+    }
+    if (max > hardCeiling) return `maximum exceeds the hard safety ceiling ${hardCeiling} GiB`;
+    if (dflt > max) return 'default cannot exceed the maximum — the create form would pre-fill a refused value';
+    return null;
+  };
+
+  const save = async () => {
+    const invalid = validate();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const max = Number(draft.max);
+    const dflt = Number(draft.default);
+    const currentMax = readCapacityNumber(effective, 'max_gib', 'maxGib');
+    const lowering = currentMax != null && max < currentMax;
+    if (lowering && !(await uiConfirm({
+      title: 'Lower the maximum volume size?',
+      subtitle: `${currentMax} GiB → ${max} GiB`,
+      body: 'New volumes and resize-ups above the new maximum are refused from the next request. Volumes that already exist keep their size and stay readable and writable.',
+      confirmLabel: 'Lower maximum', tone: 'warn',
+    }))) return;
+    setBusy('capacity'); setMsg(null);
+    try {
+      // Write the two keys in the order that never leaves the pair in a state
+      // the create form would read as "default above maximum": raising moves
+      // the ceiling first, lowering moves the pre-fill first.
+      const writes = max >= (currentMax ?? max)
+        ? [[VOLUME_CAPACITY_MAX_KEY, max, 'maximum'], [VOLUME_CAPACITY_DEFAULT_KEY, dflt, 'default']]
+        : [[VOLUME_CAPACITY_DEFAULT_KEY, dflt, 'default'], [VOLUME_CAPACITY_MAX_KEY, max, 'maximum']];
+      for (const [key, value, label] of writes) await putKey(key, value, label);
+      setMsg({ ok: true, text: 'volume capacity saved · effective without redeploy' });
+      await reloadReport();
+    } catch (e) { setMsg({ ok: false, text: `volume capacity: ${e.message}` }); }
+    finally { setBusy(''); }
+  };
+
+  if ((loading && !cfgData) || draft === null) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err && !cfgData) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  const overLimit = readCapacityNumber(usage, 'over_limit_count', 'overLimitCount');
+  const pending = validate();
+
+  return html`<div class="space-y-6">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+
+    <div class="rounded border border-zinc-800 bg-zinc-950/40 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">customer volume capacity</div>
+      <div class="text-[10px] text-zinc-600 mb-3">
+        What a customer may ask for in the dashboard's create form, in GiB. <b class="text-zinc-400">Lowering the maximum applies to new volumes and resize-ups only.</b>
+        It never shrinks a volume that already exists, and never makes one unreadable.
+      </div>
+      <div class="grid sm:grid-cols-2 gap-2">
+        <div class="border border-zinc-800 rounded px-3 py-2">
+          <div class="text-[9px] uppercase text-zinc-600 mb-1">maximum GiB per volume</div>
+          <${Input} type="number" min="1" max=${String(hardCeiling)} step="1" value=${draft.max}
+            onInput=${(e) => setDraft((d) => ({ ...d, max: Number(e.target.value) }))} />
+          <div class="text-[10px] text-zinc-600 mt-1">hard safety ceiling ${hardCeiling} GiB</div>
+        </div>
+        <div class="border border-zinc-800 rounded px-3 py-2">
+          <div class="text-[9px] uppercase text-zinc-600 mb-1">default GiB in the create form</div>
+          <${Input} type="number" min="1" max=${String(draft.max || hardCeiling)} step="1" value=${draft.default}
+            onInput=${(e) => setDraft((d) => ({ ...d, default: Number(e.target.value) }))} />
+          <div class="text-[10px] text-zinc-600 mt-1">pre-fills the field; the customer can still type any allowed size</div>
+        </div>
+      </div>
+      ${pending && html`<div class="text-[10px] text-amber-400 mt-2">${pending}</div>`}
+      <div class="flex items-center gap-2 mt-3">
+        <button class="btn-primary" disabled=${busy === 'capacity' || !!pending} onClick=${save}>${busy === 'capacity' ? 'saving…' : 'save capacity'}</button>
+        <span class="text-[10px] text-zinc-600 font-mono">${VOLUME_CAPACITY_MAX_KEY} · ${VOLUME_CAPACITY_DEFAULT_KEY}</span>
+      </div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3 space-y-2">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400">existing volumes</div>
+      ${reportErr
+        ? html`<div class="text-[10px] text-zinc-600">Capacity usage is unavailable on this control plane. The limits above still apply; the count of volumes already larger than the maximum cannot be shown.</div>`
+        : !usage
+          ? html`<div class="text-[10px] text-zinc-600">loading usage…</div>`
+          : html`<div class="space-y-2">
+              <div class="grid sm:grid-cols-3 gap-2">
+                <div class="border border-zinc-900 rounded px-3 py-2">
+                  <div class="text-[9px] uppercase text-zinc-600">volumes</div>
+                  <div class="text-sm tabular-nums text-zinc-200">${readCapacityNumber(usage, 'volume_count', 'volumeCount') ?? '—'}</div>
+                </div>
+                <div class="border border-zinc-900 rounded px-3 py-2">
+                  <div class="text-[9px] uppercase text-zinc-600">largest GiB</div>
+                  <div class="text-sm tabular-nums text-zinc-200">${readCapacityNumber(usage, 'largest_gib', 'largestGib') ?? '—'}</div>
+                </div>
+                <div class="border border-zinc-900 rounded px-3 py-2">
+                  <div class="text-[9px] uppercase text-zinc-600">over the maximum</div>
+                  <div class=${'text-sm tabular-nums ' + (overLimit > 0 ? 'text-amber-400' : 'text-zinc-200')}>${overLimit ?? '—'}</div>
+                </div>
+              </div>
+              ${overLimit > 0 && html`<div class="text-xs px-3 py-2 rounded border border-amber-900 bg-amber-950/30 text-amber-300">
+                ${overLimit} existing volume${overLimit === 1 ? '' : 's'} ${overLimit === 1 ? 'is' : 'are'} already larger than this maximum. They keep their size and stay usable; only new volumes and resize-ups are held to it.
+              </div>`}
+            </div>`}
+      ${!granted && !reportErr && html`<div class="text-[10px] text-zinc-600">No organization grant is recorded for this ceiling; it applies as the platform default.</div>`}
+    </div>
+  </div>`;
+};
+
 const LOCAL_VOLUME_LIMIT_FIELDS = [
   ['localVolumeMaxCount', 'volumes'], ['localVolumeMaxTotalGiB', 'aggregate GiB'],
   ['localVolumeMaxSizeGiB', 'max GiB per volume'], ['localVolumeMaxSnapshotsPerVolume', 'snapshots per volume'],
@@ -6368,6 +6534,7 @@ const JuicefsAdminView = ({ token }) => {
 
 const SETTINGS_SUBS = [
   { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
+  { id: 'volume-capacity', label: 'volume capacity', hint: 'customer maximum · create default' },
   { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
   { id: 'local-volumes', label: 'local volumes', hint: 'host disk · hard limits' },
   { id: 'juicefs-volumes', label: 'JuiceFS · development', hint: 'distributed POSIX · default off' },
@@ -6403,6 +6570,7 @@ const NAV = [
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
     { id: 'runtime',        label: 'runtime config' },
+    { id: 'volume-capacity', label: 'volume capacity' },
     { id: 'shared-volumes', label: 'shared volumes' },
     { id: 'local-volumes',  label: 'local volumes' },
     { id: 'juicefs-volumes', label: 'JuiceFS · development' },
@@ -6561,6 +6729,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
                 ${s.label}
               </button>`)}
           </div>
+          ${current === 'volume-capacity' && html`<${Card} title="volume capacity · customer maximum"><${VolumeCapacityView} token=${token} /><//>`}
           ${current === 'shared-volumes' && html`<${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//>`}
           ${current === 'local-volumes'  && html`<${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//>`}
           ${current === 'juicefs-volumes' && html`<${Card} title="JuiceFS Shared Volumes · Development"><${JuicefsAdminView} token=${token} /><//>`}
