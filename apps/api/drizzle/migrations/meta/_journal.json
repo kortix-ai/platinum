@@ -649,36 +649,22 @@
     {
       "idx": 101,
       "version": "7",
-      "when": 1789648000000,
-      "tag": "0101_template_regions",
+      "when": 1789584138742,
+      "tag": "0101_snap_refs_capture_token",
       "breakpoints": true
     },
     {
       "idx": 102,
       "version": "7",
-      "when": 1789648001000,
-      "tag": "0102_billing_settlement_outbox",
+      "when": 1789663200589,
+      "tag": "0102_sandbox_billable_since",
       "breakpoints": true
     },
     {
       "idx": 103,
       "version": "7",
-      "when": 1789648002000,
-      "tag": "0103_settlement_outbox_targets",
-      "breakpoints": true
-    },
-    {
-      "idx": 104,
-      "version": "7",
-      "when": 1789648003000,
-      "tag": "0104_settlement_outbox_drop_flags",
-      "breakpoints": true
-    },
-    {
-      "idx": 105,
-      "version": "7",
-      "when": 1789677643517,
-      "tag": "0105_audit_outbox",
+      "when": 1789725264833,
+      "tag": "0103_multiregion_tables",
       "breakpoints": true
     }
   ]

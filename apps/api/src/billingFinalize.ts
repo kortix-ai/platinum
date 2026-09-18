@@ -49,7 +49,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 // Re-exported so existing importers keep working; the definition lives in
 // billingMeter.ts, which is now the only place the metering arithmetic exists.
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
-import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, anchorSubMs, num,
+import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
@@ -528,7 +528,7 @@ export async function finalizeInterval(args: {
          FOR UPDATE
       `) as Promise<any[]>,
       tx.execute(sql`
-        SELECT 1 AS ok FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
+        SELECT 1 AS ok, billable_since FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
     ]);
     if (!generation) return DEFERRED;
     // A lifecycle flush can replan from the authoritative mode because it has
@@ -686,8 +686,15 @@ export async function finalizeInterval(args: {
     const storageSubMs = anchorSubMs(wm.storage_txt ?? wm.billed_txt);
     // Floor arithmetic at the persisted epoch but preserve the original anchor
     // text in the claim below. An old endAt simply produces no post-resume bill.
-    const computeBaseMs = resumeMs == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, resumeMs);
-    const storageBaseMs = resumeMs == null ? rawStorageBaseMs : Math.max(rawStorageBaseMs, resumeMs);
+    //
+    // billable_since floors it the same way per sandbox: the span this sandbox
+    // spent in a state the sampler does not bill (failed-start, archived, ...)
+    // is not billed by a flush either. Without it a /resize of a failed-start
+    // box, or a stop after returning from one, bills the parked gap.
+    const lo = parkedFloorMs(resumeMs,
+      alive.billable_since == null ? null : new Date(alive.billable_since).getTime());
+    const computeBaseMs = lo == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, lo);
+    const storageBaseMs = lo == null ? rawStorageBaseMs : Math.max(rawStorageBaseMs, lo);
 
     const computeSecs = computeUntil ? boundedSecs(computeBaseMs, endMs) : 0;
     const storageSecs = billStorage ? boundedSecs(storageBaseMs, endMs) : 0;
@@ -711,7 +718,7 @@ export async function finalizeInterval(args: {
     // quietly dropped.
     const canDeferStorage = !terminal && billStorage;
     const newStorageMs = canDeferStorage
-      ? settledThroughMs(storageBaseMs, storageSecs, endMs, resumeMs == null ? storageSubMs : 0)
+      ? settledThroughMs(storageBaseMs, storageSecs, endMs, storageBaseMs === rawStorageBaseMs ? storageSubMs : 0)
       : endMs;
     const forgiven =
       (computeUntil ? Math.max(0, Math.floor((endMs - computeBaseMs) / 1000) - computeSecs) : 0)

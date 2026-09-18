@@ -57,6 +57,13 @@ export interface Config {
   billingCeilingCritPct: number;
   /** Seconds of unsettled watermark age at which to warn / page. */
   billingUnsettledWarnSec: number;
+  // Connections held by our processes at which db_conn_leak pages. Derived from
+  // the CP's pool size, because the number is an architecture fact, not a
+  // constant: 2026-09-17 PT_DB_POOL_MAX went 8 → 16 and a fixed 34 paged on the
+  // very next blue-green swap (35 held, all healthy). Healthy steady state is
+  // ~2×pool per colour, a swap doubles it, and one leaked colour on top of that
+  // is what a leak looks like — so 4×pool + 2 (8 → 34, the measured original).
+  dbConnLeakAt: number;
   billingUnsettledCritSec: number;
   /** Seconds since the spend-limit evaluator last swept, at which to page. */
   spendGateStaleSec: number;
@@ -142,6 +149,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // 3600 means it has been compounding for an hour and the drain rate (~15x
     // wall-clock) is no longer keeping up — or nothing is sampling at all.
     billingUnsettledWarnSec: num('PT_ALERT_BILLING_UNSETTLED_WARN_SEC', 900),
+    dbConnLeakAt: 4 * num('PT_DB_POOL_MAX', 8) + 2,
     billingUnsettledCritSec: num('PT_ALERT_BILLING_UNSETTLED_CRIT_SEC', 3600),
     // GATE_MAX_AGE_MS is 10 minutes: past it every cached verdict is discarded
     // and the gate answers "not over limit" for everyone. 15 minutes is one
@@ -1036,14 +1044,36 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // They must never disagree: a body that names 3 boxes under a headline of 2
     // is worse than no body, and drift between a count and its explanation is
     // its own bug class. The suite pins them together.
+    //
+    // AND WHY. Prod 2026-09-17: a sandbox on node-6 paged at 6.0h and 7.0h with
+    // only id/host/hours, while every backup of it had been refused by the
+    // frozen-capture integrity gate (guest ext4 damaged when the host disk hit
+    // 100%) — a condition no retry heals. The lateral appends the count of
+    // exhausted backup chains since the clock started and the last one's error.
+    // An aggregate lateral always yields exactly one row, so it cannot change
+    // the row set the shared predicate selects.
     ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
             id || ' (' || COALESCE(host_id, 'host?') || ', '
               || round((EXTRACT(EPOCH FROM (now() - GREATEST(COALESCE(last_backup_at, created_at),
                                                              COALESCE(started_at, created_at)))) / 3600)::numeric, 1)
               || 'h running since ' || CASE WHEN last_backup_at IS NULL THEN 'CREATE, never backed up' ELSE 'last backup' END
+              || CASE WHEN f.n > 0
+                      THEN '; ' || f.n || ' failed chain(s) since, last: '
+                           || left(regexp_replace(COALESCE(f.last_err, '?'), '\\s+', ' ', 'g'), 220)
+                      ELSE '' END
               || ')', ', '
             ORDER BY GREATEST(COALESCE(last_backup_at, created_at), COALESCE(started_at, created_at))), '')::text AS n
         FROM sandboxes
+        LEFT JOIN LATERAL (
+              SELECT count(*)::int AS n,
+                     (array_agg(c.error_message ORDER BY c.finished_at DESC))[1] AS last_err
+                FROM host_commands c
+               WHERE c.sandbox_id = sandboxes.id
+                 AND c.op = 'sandbox.backup'
+                 AND c.status = 'failed'
+                 AND c.attempts >= c.max_attempts
+                 AND c.finished_at > GREATEST(COALESCE(sandboxes.last_backup_at, sandboxes.created_at),
+                                              COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true
        WHERE state = 'running' AND deleted_at IS NULL
          AND backup_interval_min > 0
          AND (metadata->>'pool') IS DISTINCT FROM 'true'
@@ -1206,17 +1236,26 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           FROM app_config WHERE key = 'flags.bill_storage'
       )
       SELECT COALESCE(GREATEST(
-        (SELECT EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int
+        -- GREATEST with billable_since: settlement bills a sandbox that just
+        -- left a parked state from that instant, so its frozen watermark is not
+        -- a backlog and must not page.
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping')
+            -- Warm-pool VMs: the sampler's candidate query excludes them by this
+            -- exact predicate, so their watermark never moves and would page
+            -- with the pool VM's age on a fleet whose settlement is healthy.
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
-        (SELECT EXTRACT(EPOCH FROM (now() - MIN(COALESCE(w.storage_billed_through, w.billed_through))))::int
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
+                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id, f
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping', 'stopped')
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND COALESCE(s.disk_gb, 0) > 0)
       ), 0)::int AS n`],
     // The evaluator's own heartbeat. 0 when the key has never been written —
@@ -1424,9 +1463,9 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // healthy baseline ~84%. An alert that fires on the steady state is the noise
   // that trains people to ignore the channel — which is exactly what the stale
   // 16 became the moment the architecture moved beneath it.
-  if (m.ourDbConns >= 34)
+  if (m.ourDbConns >= cfg.dbConnLeakAt)
     alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
-      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~16, ~32 mid-deploy). `
+      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~${(cfg.dbConnLeakAt - 2) / 2}, ~${cfg.dbConnLeakAt - 2} mid-deploy). `
         + `A colour that leaked its pools exhausts the server, and exhaustion is silent: PgBouncer loses its `
         + `auth connection and serves the READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while `
         + `pg_is_in_recovery() still says primary and /health stays green. `
@@ -1520,7 +1559,8 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         // that SELECT filters state='running' AS IT IS NOW, so running it late
         // returns nothing and a TRUE page reads as a false one.
         + `Unprotected now: ${staleBackupDetail || 'detail unavailable'}.`
-        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.` });
+        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.`
+        + ` Where a reason is shown it is the host's last verdict on that sandbox: an integrity-gate refusal of a FROZEN capture is real guest filesystem damage no retry heals (stop and fsck, or delete, the sandbox); a headroom deferral means the host's data disk is at the floor.` });
   // ONE is the threshold, and it is not a judgement call: this counts sandboxes
   // whose data the platform destroyed while a restore would have worked. Six in
   // the twelve days the ledger has existed, none in the last 24 hours — this is

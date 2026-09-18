@@ -159,30 +159,28 @@ test('empty set answers false and reports size 0', () => {
 });
 
 test('the whole point: it costs a fraction of what the Set did', () => {
-  // The regression that killed the sweep was memory, so measure it. Measure
-  // BOTH structures with the same generator so the generator's own allocation
-  // cancels — an absolute ceiling would mostly be measuring the fixture, which
-  // is how the first version of this test misled me.
+  // The regression that killed the sweep was memory, so measure it — but
+  // measure the STRUCTURE, not the process. The first two versions of this test
+  // compared RSS deltas of a Set<string> against this, and RSS is whatever the
+  // allocator and the collector happened to be doing in that millisecond: CI
+  // 2026-09-17 read 15 MiB vs 42 MiB (a 2.8x win) and failed a 3x bar on a
+  // change that never touched this file. The backing array's length is the
+  // number the sweep's memory budget actually pays, and it is deterministic.
   const N = 300_000;
-  const rss = () => process.memoryUsage().rss;
-
-  const b0 = rss();
-  const ref = new Set<string>();
-  for (let i = 0; i < N; i++) ref.add(sha(i));
-  const setCost = rss() - b0;
-
-  const b1 = rss();
   const s = new ShaPrefixSet();
   for (let i = 0; i < N; i++) s.add(sha(i));
   s.seal();
-  const prefixCost = rss() - b1;
-
   expect(s.size).toBe(N);
-  expect(ref.size).toBe(N);
-  // 8 B/SHA vs ~140 B/SHA. Demand only a 3x win so this is not flaky under a
-  // GC that happens to run mid-measurement; a revert to per-SHA strings would
-  // land at ~1x and fail loudly.
-  if (prefixCost >= setCost / 3) {
-    throw new Error(`ShaPrefixSet used ${prefixCost >> 20} MiB vs Set ${setCost >> 20} MiB — the memory win is gone`);
+  // 8 B/SHA in a power-of-two backing array, so up to 4x slack right after a
+  // growth step (300 k lands in 2^20 slots = 28 B/SHA). Still a fraction of the
+  // ~140 B/SHA the Set cost, and a revert to per-SHA strings has no 8-byte slot
+  // to report at all.
+  const perSha = s.byteLength / N;
+  if (perSha > 32) {
+    throw new Error(`ShaPrefixSet holds ${perSha.toFixed(1)} B/SHA for ${N} SHAs — the memory win is gone`);
   }
+  // Order of magnitude vs the Set it replaced, stated as the ratio the sweep
+  // relies on: 5.46 M SHAs (prod's live set) at this cost fit in ~85 MiB.
+  // 5.46 M SHAs (prod's live set) → 2^23 slots = 64 MiB, versus ~760 MiB as strings.
+  expect(s.byteLength * (5_460_000 / N)).toBeLessThan(512 * 1024 * 1024);
 });

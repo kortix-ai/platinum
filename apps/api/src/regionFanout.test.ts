@@ -2,6 +2,14 @@
 // that did not answer.
 import { test, expect, describe, beforeEach, afterEach, mock } from 'bun:test';
 
+// RUN THIS FILE ON ITS OWN. The mock.module('./config') below is process-wide,
+// and another test file in the same process that imports the real config wins
+// the registry — `regionMap` is then never consulted, siblingRegions() answers
+// [], and seven tests here fail for a reason that has nothing to do with them
+// (try `bun test src/regionFanout.test.ts src/config.validate.test.ts`). CI is
+// safe: quality.yml runs `bun test` once PER FILE, so each gets a fresh
+// process. This note exists because the failure reads like a real regression.
+//
 // cpRegion reads PT_REGION at module load, and regions.ts reads cpRegion the
 // same way — so this has to be set before anything imports either.
 process.env.PT_REGION = 'eu-west';

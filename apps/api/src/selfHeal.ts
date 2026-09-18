@@ -199,8 +199,24 @@ export const MIN_INTERVAL_MS = 15 * 60_000;
  * in every cp.memory.handover alert is still the number that says so. The
  * change is only that we stop paying for that escalation in dropped customer
  * requests.
+ *
+ * ── 2026-09-16: 96 -> 288, because the interval is no longer the bound ──────
+ *
+ * 96 was "24 h / the 15-minute interval": the cap sat exactly where the
+ * mechanism already bounded itself. Today the interval learned to yield when
+ * the cgroup kill is imminent (OOM_IMMINENT_FRACTION, HANDOVER_LEAD_MS), and
+ * one tenant's file bursts made that the common case: 30 handovers in the
+ * 24 h to 15:30Z, two of them 2.5 minutes apart at 15:22 and 15:24 — each one
+ * a fresh process taken from 0.5 to 3.2 GB in 90 s. At that rate 96 is spent
+ * in ~10 h, and the day after this budget was first spent (2026-09-07) is on
+ * record above: hourly OOM kills. The backstop must sit above what the
+ * mechanism can now physically do. A handover takes ~40 s end to end; one per
+ * five minutes sustained for a day is 288, and a CP doing that is already the
+ * loudest signal this file can raise (handoverCountLast24h on every alert).
+ * The leak is still the bug; this number is still not the fix.
  */
-export const MAX_PER_DAY = 96;
+export const BUDGET_SUSTAINED_INTERVAL_MS = 5 * 60_000;
+export const MAX_PER_DAY = Math.floor((24 * 3_600_000) / BUDGET_SUSTAINED_INTERVAL_MS);
 
 /** The window MAX_PER_DAY is counted over. */
 export const BUDGET_WINDOW_MS = 24 * 3_600_000;
@@ -235,6 +251,30 @@ export const MIN_UPTIME_MS = 10 * 60_000;
  * not a new storm vector — it only reorders which of two restarts we get.
  */
 export const OOM_IMMINENT_FRACTION = 0.8;
+
+/**
+ * How much runway a handover needs. When the memory watcher's growth rate
+ * projects the cgroup cap closer than this, the second confirming sample is
+ * not worth its 30 seconds.
+ *
+ * Prod 2026-09-16 11:53-11:56: rss 0.88 -> 4.85 GB in two minutes (1.6-1.8
+ * GB/min). The line was crossed at 11:54:51, the confirming sample came at
+ * 11:55:21, green was serving at 11:55:24 — and blue, still draining its 19
+ * in-flight transfers, reached 5.87 GB and was OOM-killed at 11:55:59. Those
+ * 30 seconds were a quarter of the runway a drain at that rate has. A single
+ * sample over the line, with a projection this short, is already the signal.
+ */
+export const HANDOVER_LEAD_MS = 3 * 60_000;
+
+// Set once this instance's own handover client was terminated by the unit stop
+// (exit 143): the peer is serving and we are draining. A draining instance is
+// still sampled and still over the line, and — with the near-cap yields above —
+// it will re-launch a handover that systemd refuses ("already loaded"), which
+// raised a false cp.memory.handover_failed at 11:55:54 the same morning. Nothing
+// this instance decides after that point can help; it is on the way out.
+let tookUsDown = false;
+export function handoverTookUsDown(): boolean { return tookUsDown; }
+export function _resetHandoverTookUsDownForTests(): void { tookUsDown = false; }
 
 export interface HandoverState {
   /**
@@ -313,6 +353,8 @@ export function decideHandover(args: {
   state: HandoverState;
   /** True while a handover we launched is still running. */
   inProgress: boolean;
+  /** Memory growth from the watcher's window, bytes per minute; null when unknown. */
+  growthBytesPerMin?: number | null;
   /** True while a CAS sweep holds its lease in THIS process (casGC.sweepInProgress). */
   sweepRunning?: boolean;
 }): { handover: boolean; reason: string; triggerBytes: number } {
@@ -366,14 +408,29 @@ export function decideHandover(args: {
   if (usedBytes < t.triggerBytes) {
     return { handover: false, reason: 'below the handover line', triggerBytes: t.triggerBytes };
   }
-  if (consecutiveOver < SUSTAIN_SAMPLES) {
+  // "Imminent" is either measure: at or above OOM_IMMINENT_FRACTION of the
+  // limit, OR the watcher's growth rate projects the cap within
+  // HANDOVER_LEAD_MS. Prod 2026-09-16 11:58: a 182 s old process at 4.65 GB
+  // (77 %) climbing 1.78 GB/min was refused by the floor — below 80 % — and
+  // the cgroup killed it 28 s later. Both the floor and the interval yield to
+  // either signal; the sustain check below uses the projection alone.
+  const growth = args.growthBytesPerMin ?? null;
+  const etaToCapMs = growth !== null && growth > 0
+    ? ((limitBytes - usedBytes) / growth) * 60_000
+    : Number.POSITIVE_INFINITY;
+  const imminent = usedBytes >= OOM_IMMINENT_FRACTION * limitBytes || etaToCapMs < HANDOVER_LEAD_MS;
+  if (consecutiveOver < SUSTAIN_SAMPLES && etaToCapMs >= HANDOVER_LEAD_MS) {
     return {
       handover: false,
       reason: `over the line for ${consecutiveOver} of ${SUSTAIN_SAMPLES} required samples`,
       triggerBytes: t.triggerBytes,
     };
   }
-  if (uptimeMs < MIN_UPTIME_MS && usedBytes < OOM_IMMINENT_FRACTION * limitBytes) {
+  // A single sample over the line is enough when the projection says the cap is
+  // closer than HANDOVER_LEAD_MS (see the constant); the sustain requirement
+  // guards against a one-sample spike, and a spike does not come with a
+  // sustained multi-GB/min growth rate behind it.
+  if (uptimeMs < MIN_UPTIME_MS && !imminent) {
     return {
       handover: false,
       reason: `uptime ${Math.round(uptimeMs / 1000)}s is below the ${Math.round(MIN_UPTIME_MS / 1000)}s boot-loop floor`,
@@ -420,7 +477,7 @@ export function decideHandover(args: {
   // ago, under the 900s minimum interval", and the cgroup killed the process at
   // 08:00:01. The budget (MAX_PER_DAY) stays the hard bound above; the interval
   // only paces swaps that are not racing a kill.
-  if (last !== null && now - last < MIN_INTERVAL_MS && usedBytes < OOM_IMMINENT_FRACTION * limitBytes) {
+  if (last !== null && now - last < MIN_INTERVAL_MS && !imminent) {
     const waited = Math.round((now - last) / 1000);
     return {
       handover: false,
@@ -558,6 +615,7 @@ export async function launchHandover(reason: string): Promise<boolean> {
     const code = await p.exited;
     const outcome = classifyHandoverExit(code);
     if (outcome === 'took-us-down') {
+      tookUsDown = true;
       console.log(
         `[selfheal] handover is stopping this instance (the systemd-run client was terminated by our ` +
           `own unit stop, exit ${code}) — the peer passed its health gate and is serving; draining`,

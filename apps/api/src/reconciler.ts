@@ -5047,6 +5047,12 @@ async function cycle(): Promise<void> {
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
 
+  try {
+    await (await import('./snapRepush')).repushStaleStopSnaps();
+  } catch (e: any) {
+    console.warn(`[reconciler] snap re-push pass failed: ${e.message}`);
+  }
+
   // 1.6c) Fleet rebalance. Move stopped sandboxes DOWN the disk gradient so a
   // host never climbs alone into the 90% cordon, and so a newly added host
   // absorbs EXISTING load instead of only future placements. Declines on its own
@@ -6148,6 +6154,12 @@ async function cycle(): Promise<void> {
           FROM host_events e
          WHERE e.kind = 'phantom_reaped'
            AND e.ts > NOW() - INTERVAL '30 days'
+           -- An operator who has examined the host clears the cordon through
+           -- POST /v1/admin/hosts/:id/uncordon, which stamps the burst's events
+           -- acknowledged. Without this filter the metadata clear was undone by
+           -- the very next cycle (prod 2026-09-16 16:5x: cleared twice, re-derived
+           -- twice), and there was no other way out but editing rows by hand.
+           AND COALESCE((e.context->>'acknowledged')::boolean, false) = false
          GROUP BY 1, 2
         HAVING count(*) >= ${RESET_BURST_MIN_VMS}
       ), agg AS (
@@ -6379,7 +6391,8 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   source?: string; target?: string; spreadPct?: number | null;
 }> {
   const { migrateSandbox } = await import('./migration');
-  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { hostsHoldingGuestIp } = await import('./guestIpPlacement');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
   // the lowest-CPU host while this targets the emptiest-disk host. Running both
@@ -6402,7 +6415,19 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
             AND (s.metadata->>'pool') IS NULL AND s.org_id <> ${BUILDER_ORG_ID}
             AND s.snap_refs_rootfs_key IS NOT NULL AND s.snap_refs_mem_key IS NOT NULL)
      LIMIT 1`);
-  if ((draining as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
+  if ((draining as any[]).length) {
+    // Unless a host is cordoned for disk: it cannot receive, and it cannot wait
+    // for the drain to finish — node-5 drained for hours on 2026-09-16 while
+    // node-6 sat on the 90 % floor with the rebalancer standing down. Two moves
+    // per cycle behind a 120 s cooldown do not compete with a drain in any way
+    // that matters, and the drain ranks its targets by disk too (drainTargets.ts).
+    const cordonedSource = await db.execute(sql`
+      SELECT 1 FROM hosts h
+       WHERE h.state = 'ready' AND (h.metadata->>'cordoned') = 'true'
+         AND (h.metadata->>'cordonReason') = 'disk_pressure' AND ${regionScope(sql`h.region`)}
+       LIMIT 1`);
+    if (!(cordonedSource as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
+  }
 
   // One query answers both questions. Inside the cooldown we must not move at
   // all (disk metrics have not caught up); inside the wider episode window we
@@ -6423,23 +6448,28 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     inEpisode = ageSec !== null;
   }
 
-  // Viable participants: healthy, heartbeating, uncordoned, in our region, and
-  // actually reporting disk. A cordoned host is excluded from BOTH ends — it must
-  // not receive load (that is what cordon means), and pulling from it is the
-  // drain's job, not this one's.
+  // Viable participants: healthy, heartbeating, in our region, and actually
+  // reporting disk. A cordoned host is excluded from BOTH ends — it must not
+  // receive load (that is what cordon means), and pulling from it is the
+  // drain's job — with ONE exception: a host cordoned for disk_pressure is
+  // exactly the host that needs relieving, and the disk cordon self-heals at
+  // 82%, so it joins as a SOURCE ONLY (never a receiver). Without this the
+  // fullest host fell out of the plan the moment it crossed 90% and only an
+  // operator drain could move its stopped sandboxes (prod node-5, 2026-09-16).
   const rows = await db.execute(sql`
     SELECT h.id, h.public_ip, h.family, h.region,
            COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
-                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
+                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
+           ((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure') AS disk_cordoned
       FROM hosts h
      WHERE h.state = 'ready'
-       AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+       AND ((h.metadata->>'cordoned') IS DISTINCT FROM 'true' OR (h.metadata->>'cordonReason') = 'disk_pressure')
        AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
        AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
        AND ${regionScope(sql`h.region`)}`) as any[];
 
   const plan = planRebalance(
-    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct) })),
+    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct), sourceOnly: !!h.disk_cordoned })),
     { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
@@ -6482,8 +6512,11 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // sizes) stays in hasCompleteImmutableResumeRefs, which migration still
   // applies. Narrowing here can only skip rows that would have failed anyway;
   // it can never block a sandbox that was movable.
+  // Over-fetch: a candidate whose guest IP the target already claims is
+  // skipped this cycle (the target would refuse its resume) and the next
+  // candidate takes its slot, so one colliding address cannot stall a batch.
   const movable = await db.execute(sql`
-    SELECT id FROM ${sandboxes}
+    SELECT id, internal_ip FROM ${sandboxes}
      WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
        AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
        AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -6491,7 +6524,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
        AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
        AND COALESCE(snap_refs_generation, '') <> ''
      ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
-     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE}`) as any[];
+     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE * REBALANCE_GUEST_IP_OVERFETCH}`) as any[];
 
   if (!movable.length) {
     return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
@@ -6500,8 +6533,16 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
 
   const { recordHostEvent } = await import('./hostEvents');
   let moved = 0;
+  let attempted = 0;
   for (const s of movable) {
+    if (attempted >= REBALANCE_MIGRATIONS_PER_CYCLE) break;
     try {
+      const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
+      if (holders.includes(plan.target.id)) {
+        console.log(`[reconciler] rebalance: ${s.id} skipped — guest IP ${s.internal_ip} is claimed on ${plan.target.id}`);
+        continue;
+      }
+      attempted++;
       await migrateSandbox(s.id as string, { targetHostId: plan.target.id, keepStopped: true });
       moved++;
       console.log(`[reconciler] rebalance: ${s.id} ${plan.describe}`);
@@ -7126,6 +7167,9 @@ export async function reconcileDrainingHosts(): Promise<void> {
   const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)}`);
   if (!(draining as any[]).length) return;
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
+  const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
+  const { archiveSlots, openArchiveCommands, DRAIN_ARCHIVE_INFLIGHT_MAX } = await import('./drainArchiveBackpressure');
+  const { rankDrainTargets } = await import('./drainTargets');
   const { recordHostEvent } = await import('./hostEvents');
   const allHosts = await db.select().from(hosts);
   const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
@@ -7146,7 +7190,10 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // given no work, so it drains to the LOWEST cpu_used_pct in the fleet and
     // sorts FIRST — the drain would have preferred it over every healthy host.
     .filter((h) => String((h.metadata as any)?.cordoned ?? '') !== 'true')
-    .sort((a, b) => cpu(a) - cpu(b));
+    ;
+  // Disk before CPU: a disk-pressure drain moves stopped sandboxes, and the
+  // least-busy host was the one filling fastest (drainTargets.ts).
+  const readyRanked = rankDrainTargets(ready);
   const nowSec = Math.floor(Date.now() / 1000);
   for (const dh of (draining as any[])) {
     const src = allHosts.find((h) => h.id === dh.id);
@@ -7154,7 +7201,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Gate the WHOLE host on having a compatible target FIRST (FMEA G7b): with
     // no place to evacuate to, we must NOT force-stop anything — that would
     // disrupt without evacuating. A drain with no target just waits.
-    const targets = ready.filter((h) => migrationCompatReason(src, h) === null);
+    const targets = readyRanked.filter((h) => migrationCompatReason(src, h) === null);
     if (!targets.length) continue;
 
     // Deadline enforcement: a scheduled (postpone-with-notice) drain stamped
@@ -7206,13 +7253,21 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // rootfs goes to S3 and the sandbox starts on ANY host afterwards. Doing it
     // here just stops the box waiting out its retention window (up to
     // auto_archive_days, default 7) while sitting on hardware we have condemned.
+    // Back-pressure (drainArchiveBackpressure.ts): claim only what the host's
+    // open archive queue has room for, so a slow archiver does not pile up
+    // rows in 'archiving' that answer the tenant's /start with 409.
+    const openArchives = await openArchiveCommands(dh.id);
+    const archiveClaims = archiveSlots(openArchives, DRAIN_MIGRATIONS_PER_CYCLE);
+    if (archiveClaims === 0) {
+      console.log(`[reconciler] drain ${dh.id}: ${openArchives} archive(s) still open on the host (max ${DRAIN_ARCHIVE_INFLIGHT_MAX}) — not claiming more this cycle`);
+    }
     const unmovable = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND (snap_refs_rootfs_key IS NULL OR snap_refs_mem_key IS NULL)
          AND archive_s3_key IS NULL
-       LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
+       LIMIT ${archiveClaims}
     `);
     for (const s of (unmovable as any[])) {
       try {
@@ -7239,7 +7294,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
     // S3 (rootfs + mem refs) — the rest were just archived above.
     const stopped = await db.execute(sql`
-      SELECT id FROM ${sandboxes}
+      SELECT id, internal_ip FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -7247,11 +7302,19 @@ export async function reconcileDrainingHosts(): Promise<void> {
     `);
     for (const s of (stopped as any[])) {
       try {
-        await migrateSandbox(s.id as string, { targetHostId: targets[0].id, keepStopped: true });
+        // The stop-snap carries the guest IP: a target that already claims it
+        // refuses the resume and the user's start bounces (guestIpPlacement.ts).
+        // Prefer the least-loaded target that does not hold it.
+        const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
+        const pick = pickTargetAvoidingGuestIp(targets, holders)!;
+        if (pick.avoided) {
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${targets[0].id} — target ${pick.target.id} instead`);
+        }
+        await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
         // moved off the draining host → the maintenance notice is fulfilled.
         await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
           .where(eq(sandboxes.id, s.id as string)).catch(() => {});
-        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${targets[0].id}`);
+        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${pick.target.id}`);
       } catch (e: any) {
         console.warn(`[reconciler] drain ${dh.id}: ${s.id} cold-migrate failed (will retry): ${e.message}`);
       }
@@ -8034,7 +8097,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         console.log(`[reconciler] resuming w/ failed restore cmd (${row.cmd_status}) → stopped (data intact, no delete): ${id}`);
         continue;
       }
-      await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+      await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
       await releaseAndMaybeReap('failed start cmd');
       console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
       continue;
@@ -8099,7 +8162,9 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // it bills the whole stopped gap (bounded by MAX_SAMPLE_SECS, so ~15min
         // per occurrence), and a clone/fork whose stateUpdate was lost keeps a
         // NULL started_at and repeats that over-bill on every later cycle.
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+        // The guest ran: the stop epoch the snap refs were bound to is consumed
+        // (same 'ran:' marker as the host-reported running transition, hosts.ts).
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'
@@ -8115,7 +8180,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // are on that host. So the mark frees the capacity and the delete is
         // proof-gated (releaseAndMaybeReap).
         const msg = `reconcile: stuck ${row.state}, guest dead`;
-        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
         await releaseAndMaybeReap('stuck start, guest dead');
         console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
@@ -9360,7 +9425,7 @@ export async function restoreLostStopSnap(): Promise<void> {
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
            s.region, s.backup_s3_key, s.backup_volume_attachment_manifest,
-           s.last_backup_at, s.backup_interval_min
+           s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -9476,9 +9541,13 @@ export async function restoreLostStopSnap(): Promise<void> {
     recordHostEvent({
       hostId: sched.hostId, sandboxId: sbxId, kind: 'restore_retry', severity: 'warn',
       message: `stop snapshot was lost; restored from a ${Math.floor(ageMs / 60_000)}-min-old backup`,
-      context: { previousHost: row.host_id, backupAgeMin: Math.floor(ageMs / 60_000) },
+      context: {
+        previousHost: row.host_id,
+        backupAgeMin: Math.floor(ageMs / 60_000),
+        failedSnapshotGeneration: row.snap_refs_generation ?? null,
+      },
     });
-    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old)`);
+    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old, failed snapshot generation=${row.snap_refs_generation ?? 'unknown'})`);
   }
 }
 

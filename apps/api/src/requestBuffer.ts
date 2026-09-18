@@ -196,7 +196,12 @@ export class RequestBuffer {
     }
     this.sweep();
     const d = this.diagnostics();
-    if ((d.active || d.pending) && (attempted || this.clock() - this.lastDiagnostic >= 60_000)) {
+    // A gauge, once a minute. The periodic flush runs every 5 s and, under any
+    // steady traffic, both settles something AND leaves the sub-minute streams
+    // held, so a line per attempt is a line per flush: prod printed this 12
+    // times a minute, all of them healthy (pending 0, failing 0, rejected 0).
+    // Failures have their own sampled line below; refusals log in reserve().
+    if ((d.active || d.pending) && this.clock() - this.lastDiagnostic >= 60_000) {
       console.warn('[request-meter] backlog', d); this.lastDiagnostic = this.clock();
     }
     if (failures.length && this.clock() - this.lastFailureDiagnostic >= 60_000) {

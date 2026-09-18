@@ -1,6 +1,6 @@
 {
-  "id": "fe76ed73-294c-48bc-bcc0-0839f3562cc3",
-  "prevId": "d2968664-c723-4744-bb6c-b4baa4373390",
+  "id": "3f483656-d0f1-4c94-8287-e97fa31674f8",
+  "prevId": "b571e664-587f-4989-8e2d-d957e1eb86a9",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -644,6 +644,67 @@
           "onUpdate": "no action"
         }
       },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.audit_outbox": {
+      "name": "audit_outbox",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "payload": {
+          "name": "payload",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "last_error": {
+          "name": "last_error",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "audit_outbox_created_idx": {
+          "name": "audit_outbox_created_idx",
+          "columns": [
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -2158,18 +2219,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
-        },
-        "enforced": {
-          "name": "enforced",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "accrue": {
-          "name": "accrue",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
         },
         "metadata": {
           "name": "metadata",
@@ -11700,6 +11749,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "billable_since": {
+          "name": "billable_since",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "language": {
           "name": "language",
           "type": "text",
@@ -11862,6 +11917,12 @@
         },
         "snap_capture_token": {
           "name": "snap_capture_token",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "snap_refs_capture_token": {
+          "name": "snap_refs_capture_token",
           "type": "text",
           "primaryKey": false,
           "notNull": false

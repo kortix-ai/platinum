@@ -51,6 +51,8 @@
 import { capabilityLost } from './capabilityLoss';
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { sql } from './db/client';
 import { isLeader } from './leader';
 import { readOwnMemory } from './memoryWatch';
@@ -250,9 +252,8 @@ const QUARANTINE_BATCH = 500;
 // So half the limit (3.0 GiB) would sit ~15% above normal operation and stand
 // the sweep down on good nights. 0.75 — 4.5 GiB — is ~1.7x the measured healthy
 // peak, and still leaves 1.5 GiB of headroom below the 6 GiB the kernel kills
-// at. For scale, the growth this replaces ran at ~4.6 MB/s, so even an
-// unbounded regression takes minutes to cross that last 1.5 GiB and the check
-// below runs every ~23 s.
+// at. Manifest reads check this before every object: rapid allocation can
+// exhaust the remaining headroom within the old 100-manifest interval.
 const SWEEP_MEM_ABORT_FRACTION = 0.75;
 
 // The abort reason's stable prefix. reportAbort dispatches on it, so it is a
@@ -396,53 +397,202 @@ async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promi
   return { etag: normalizeEtag(body.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1]) };
 }
 
-/**
- * Read one manifest body WITHOUT letting Bun's S3 client materialize it.
- *
- * `S3File.text()` retains its response body for the lifetime of the PROCESS.
- * Not a JS-heap retention — the collector cannot see it and cannot free it.
- *
- * Isolated against a local S3 endpoint serving a 1.05 MB manifest, on Bun
- * 1.3.14 (the version prod runs), 5,390 sequential reads — the fleet's current
- * live-manifest count:
- *
- *   .text()               rss   23.8 MB -> 4942.0 MB   (+1.05 MB per read)
- *   this function         rss   23.8 MB ->  143.1 MB   (flat from ~1,500 on)
- *
- * heapUsed stayed under 53 MB in BOTH — which is exactly why this was invisible
- * for four days and read as "not a leak". It is the same signature prod showed
- * at 04:36 on 2026-08-10, heapUsed falling 0.40 GB while rss rose 0.64 GB.
- *
- * Ruled out as the mechanism, same harness, same body:
- *   - plain fetch() of the identical body: FLAT at 96.6 MB over 2,000 reads.
- *     So it is not HTTP, not the socket pool, and not the JS strings.
- *   - Bun.gc(true) every 250 reads:        still +1.05 MB per read.
- *   - a fresh S3Client every 250 reads:    still +1.05 MB per read.
- *     So it is neither collectable nor held by the client object — dropping the
- *     client does not drop it. That is why this streams instead of batching.
- *   - .arrayBuffer() (+1.12 MB) and .json() (+1.19 MB) retain the same way;
- *     .stat() (no body) does not. It is the body materialization, not the call.
- *
- * The stream path is byte-identical and fail-closed identically — verified on
- * 1.3.14 against the same endpoint: NoSuchKey and AccessDenied both throw the
- * same S3Error here as they do from .text(), and a good object returns the same
- * 1072012 characters. That matters more than the memory: an unreadable manifest
- * MUST keep aborting the sweep, because a short live set deletes live chunks.
- *
- * getReader() rather than `for await`: the reader protocol is stable across Bun
- * versions, and this runs on whatever the CP happens to be deployed with.
- */
-export async function readManifestText(client: any, key: string): Promise<string> {
-  const reader = client.file(key).stream().getReader();
-  const dec = new TextDecoder();
-  let out = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    // stream:true so a multi-byte character split across two chunks survives.
-    out += dec.decode(value as Uint8Array, { stream: true });
+const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
+const MAX_MANIFEST_ERROR_BYTES = 64 * 1024;
+const MANIFEST_READ_TIMEOUT_MS = 30_000;
+const MANIFEST_RANGE = `bytes=0-${MAX_MANIFEST_BYTES - 1}`;
+
+function header(response: IncomingMessage, name: string): string | undefined {
+  const value = response.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function destroyResponse(response: IncomingMessage, error?: Error): void {
+  if (!response.destroyed) response.destroy(error);
+}
+
+async function readNodeResponseText(response: IncomingMessage, timeoutMs: number): Promise<string> {
+  const timer = setTimeout(() => destroyResponse(response, new Error(`manifest response timed out after ${timeoutMs}ms`)), timeoutMs);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let complete = false;
+  try {
+    for await (const raw of response) {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      total += chunk.byteLength;
+      if (total > MAX_MANIFEST_ERROR_BYTES) {
+        throw new Error(`manifest error body exceeds ${MAX_MANIFEST_ERROR_BYTES} bytes`);
+      }
+      chunks.push(chunk);
+    }
+    complete = true;
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    clearTimeout(timer);
+    if (!complete) destroyResponse(response);
   }
-  return out + dec.decode();
+}
+
+function requestManifest(url: string, timeoutMs: number): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const request = target.protocol === 'https:' ? httpsRequest : target.protocol === 'http:' ? httpRequest : null;
+    if (!request) {
+      reject(new Error(`unsupported manifest URL protocol ${target.protocol}`));
+      return;
+    }
+    let settled = false;
+    const req = request(target, {
+      method: 'GET',
+      headers: { range: MANIFEST_RANGE },
+      // Keep the reader's requested high-water mark small; the copy below
+      // independently rejects any chunk that would exceed the fixed body cap.
+      highWaterMark: 64 * 1024,
+    } as any, (response) => {
+      clearTimeout(timer);
+      // A response that lands after the timer already rejected (a race, or a
+      // slow origin that answers just after we gave up): drop it rather than
+      // resolving a promise that has already settled and leaking the socket.
+      if (settled) { destroyResponse(response); return; }
+      settled = true;
+      resolve(response);
+    });
+    // Bun 1.3.14's node:http does NOT emit 'error' when a ClientRequest is
+    // destroyed with an error while still waiting on a response — only
+    // 'close'/'abort' fire (measured; Bun 1.4.2 is not known to differ, but
+    // this function must not depend on that event either way). Relying on
+    // req.once('error', ...) alone left a request to a stalled origin hung
+    // forever even though this timer fired and destroyed it. Settle the
+    // promise HERE, synchronously with the timer, and let destroy() below
+    // just be cleanup rather than the thing this depends on.
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`manifest request timed out after ${timeoutMs}ms`));
+      req.destroy();
+    }, timeoutMs);
+    req.once('error', (error) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    req.end();
+  });
+}
+
+function manifestLength(response: IncomingMessage): number {
+  if (response.statusCode !== 206) throw new Error(`manifest range response was ${response.statusCode ?? 0}, expected 206`);
+  if (header(response, 'transfer-encoding')) throw new Error('manifest range response must not use Transfer-Encoding');
+  const match = /^bytes 0-(\d+)\/(\d+)$/.exec(header(response, 'content-range') ?? '');
+  if (!match) throw new Error('manifest range response has invalid Content-Range');
+  const end = Number(match[1]);
+  const total = Number(match[2]);
+  if (!Number.isSafeInteger(end) || !Number.isSafeInteger(total) || total < 1 || end !== total - 1 || total > MAX_MANIFEST_BYTES) {
+    throw new Error(`manifest range response has invalid size ${match[2]}`);
+  }
+  const length = end + 1;
+  const contentLength = header(response, 'content-length');
+  if (!contentLength || !/^\d+$/.test(contentLength) || Number(contentLength) !== length) {
+    throw new Error('manifest range response requires matching Content-Length');
+  }
+  return length;
+}
+
+async function readManifestBytes(response: IncomingMessage, length: number, timeoutMs: number): Promise<Uint8Array> {
+  const timer = setTimeout(() => destroyResponse(response, new Error(`manifest response timed out after ${timeoutMs}ms`)), timeoutMs);
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  let complete = false;
+  try {
+    for await (const raw of response) {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      if (chunk.byteLength > length - offset) throw new Error(`manifest range response exceeds ${length} bytes`);
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    complete = true;
+    if (offset !== length) throw new Error(`manifest range response truncated at ${offset} bytes`);
+    return bytes;
+  } catch (error) {
+    if (error instanceof Error && (error.message.startsWith('manifest range response exceeds') || /timed out/i.test(error.message))) throw error;
+    throw new Error(`manifest range response truncated at ${offset} bytes`);
+  } finally {
+    clearTimeout(timer);
+    if (!complete) destroyResponse(response);
+  }
+}
+
+/**
+ * Read one complete manifest without retaining an unbounded native response.
+ * A strict S3 range response is copied into one capped buffer, then decoded for
+ * the live-set parser. Unexpected framing fails the sweep closed.
+ */
+export async function readManifestText(client: any, key: string, timeoutMs = MANIFEST_READ_TIMEOUT_MS): Promise<string> {
+  // Bounded and fail-closed: a fixed byte-range request, a strict check of
+  // the 206/Content-Range/Content-Length framing, and a copy into one capped
+  // buffer. Any response that does not fit that contract — wrong status,
+  // missing or mismatched framing, truncation, or overflow — throws instead
+  // of being materialized.
+  const url = client.file(key).presign({ method: 'GET', expiresIn: 60 });
+  const response = await requestManifest(url, timeoutMs);
+  if (response.statusCode !== 206) {
+    if ((response.statusCode ?? 0) >= 400) {
+      const detail = await readNodeResponseText(response, timeoutMs).catch((error) => error instanceof Error ? error.message : '');
+      // The status travels in the message: transientS3Err() decides retry-vs-
+      // abort from the text alone, and Scaleway's 500 body is the bare phrase
+      // "an unexpected error has occurred" with nothing in it to match.
+      throw new Error(`manifest GET ${response.statusCode ?? 0}${detail ? `: ${detail}` : ''}`);
+    }
+    destroyResponse(response);
+    throw new Error(`manifest range response was ${response.statusCode ?? 0}, expected 206`);
+  }
+  let length: number;
+  try {
+    length = manifestLength(response);
+  } catch (error) {
+    destroyResponse(response);
+    throw error;
+  }
+  return new TextDecoder().decode(await readManifestBytes(response, length, timeoutMs));
+}
+
+export const MANIFEST_READ_ATTEMPTS = 4;
+
+/**
+ * readManifestText, with the persistence a multi-hour job owes each request.
+ *
+ * PROD 2026-09-17 04:13Z: sweep number 31,7xx of the night's manifests, one
+ * GET answered 500 "an unexpected error has occurred", and the sweep aborted
+ * fail-closed with nothing deleted — correct for a manifest we truly cannot
+ * read, and the wrong answer for an object store that hiccupped once in 30k
+ * requests. Yesterday's run had already stood down on memory; the fleet had
+ * gone two nights without reclaiming a chunk, and the same odds apply to
+ * every night after. Fail-closed is the contract; it is not a reason to give
+ * up on the first try.
+ *
+ * Retries ONLY what transientS3Err() and the connection layer classify as
+ * transient (5xx, throttling, timeouts, resets). NoSuchKey and AccessDenied
+ * still throw on the first answer: a manifest that is gone or forbidden does
+ * not come back with patience, and the sweep must not spend 7 s learning that
+ * for each of them.
+ */
+export async function readManifestTextWithRetry(
+  client: any, key: string,
+  opts: { attempts?: number; timeoutMs?: number; sleep?: (ms: number) => Promise<unknown>; onRetry?: (attempt: number, msg: string) => void } = {},
+): Promise<string> {
+  const attempts = Math.max(1, opts.attempts ?? MANIFEST_READ_ATTEMPTS);
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readManifestText(client, key, opts.timeoutMs);
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (attempt >= attempts || !(transientS3Err(msg) || transientConnErr(msg))) throw e;
+      opts.onRetry?.(attempt, msg);
+      await sleep(1000 * 2 ** (attempt - 1)); // 1 s, 2 s, 4 s: 7 s worst case per manifest
+    }
+  }
 }
 
 // THE live-manifest set, shared by both sweeps. This used to exist twice —
@@ -515,6 +665,17 @@ export function localGcHostId(auth: {
   return hostId || null;
 }
 
+/**
+ * On a host cordoned for disk_pressure, a stopped sandbox that has been idle
+ * this long and whose CURRENT stop is fully in S3 no longer pins its snapshot
+ * chunks locally. The chunk store is a cache (every local chunk is written
+ * after its S3 PUT) and it is the disk: node-6 carried 4.5 TB of chunks for
+ * 1,500 stopped sandboxes on 2026-09-16 and crossed the 90 % floor while the
+ * evictor, the re-push and the rebalancer could only shuffle bytes. A resume
+ * of an unpinned box re-fetches through the regional cache — slower, correct.
+ */
+export const DISK_PRESSURE_UNPIN_IDLE_HOURS = 2;
+
 export async function liveManifestKeys(requestingHostId?: string | null): Promise<LiveManifest[]> {
   // Region-scoped. A template built in another region has its manifest in THAT
   // region's bucket, so this CP can neither read it nor is it responsible for
@@ -554,6 +715,15 @@ export async function liveManifestKeys(requestingHostId?: string | null): Promis
            CASE
              WHEN s.state = 'archived' THEN false
              WHEN ${hostId === null} THEN true
+             WHEN s.host_id = ${hostId} AND s.state = 'stopped'
+                  AND s.stopped_at IS NOT NULL AND s.snap_refs_uploaded_at >= s.stopped_at
+                  AND COALESCE(s.last_activity_at, s.stopped_at) < now() - make_interval(hours => ${DISK_PRESSURE_UNPIN_IDLE_HOURS})
+                  AND EXISTS (
+                    SELECT 1 FROM hosts h
+                     WHERE h.id = s.host_id
+                       AND (h.metadata->>'cordoned') = 'true'
+                       AND (h.metadata->>'cordonReason') = 'disk_pressure'
+                  ) THEN false
              WHEN s.host_id = ${hostId} THEN true
              WHEN EXISTS (
                SELECT 1 FROM sandbox_replicas r
@@ -616,6 +786,10 @@ export function isNewReference(
 
 const transientS3Err = (msg: string) =>
   /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
+// The connection failing under the request rather than S3 answering: same
+// remedy, a short wait and another try.
+const transientConnErr = (msg: string) =>
+  /ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|socket hang up|timed out|502|504/i.test(msg);
 
 /**
  * May this sweep move chunks into the quarantine namespace yet?
@@ -721,6 +895,12 @@ export class ShaPrefixSet {
   private sealedAt = -1;
   /** Non-hex or wrong-length SHAs — expected empty; keeps exact Set parity. */
   private readonly odd = new Set<string>();
+
+  /** Bytes this structure holds for its entries — the number the sweep's memory
+   *  budget actually pays. Deterministic (the backing array's length), unlike an
+   *  RSS delta, which is whatever the allocator and the collector were doing at
+   *  the moment of measurement. */
+  get byteLength(): number { return this.buf.byteLength; }
 
   private static prefix(sha: string): bigint | null {
     if (sha.length !== 64) return null;
@@ -1224,7 +1404,8 @@ export async function quarantineInBatches(args: {
       try {
         relive = await args.revalidate();
       } catch (e: any) {
-        const reason = `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`;
+        const detail = String(e?.message ?? e);
+        const reason = detail.startsWith(MEM_ABORT) ? detail : `live-set revalidation failed (abort, fail-closed): ${detail}`;
         console.warn(`[cas-gc-s3] stopping after ${moved} of ${args.keys.length}: ${reason}`);
         return { moved, skippedRelive, stoppedBy: reason };
       }
@@ -1259,11 +1440,12 @@ export function mergeQuarantineStop(
   return finalDeleteStop ?? stoppedBy;
 }
 
-export type QuarantineStopKind = 'duration' | 'lease' | 'gate' | undefined;
+export type QuarantineStopKind = 'duration' | 'lease' | 'memory' | 'gate' | undefined;
 export function quarantineStopKind(stop: string | undefined): QuarantineStopKind {
   if (!stop) return undefined;
   if (stop.startsWith(SWEEP_DURATION_ABORT)) return 'duration';
   if (stop.startsWith(SWEEP_LEASE_ABORT)) return 'lease';
+  if (stop.startsWith(MEM_ABORT)) return 'memory';
   return 'gate';
 }
 
@@ -1308,16 +1490,15 @@ async function runCasChunkGcInner(
         ms: Date.now() - t0 };
     }
     const m = manifests[i]!;
-    // Every 100 manifests: ~54 cgroup reads across the whole phase, against a
-    // phase that issues 5,390 network GETs. The cost is not measurable and the
-    // check is what keeps a bad day from becoming an outage.
-    if (i > 0 && i % 100 === 0) {
-      const stop = sweepMemoryAbort(await readOwnMemory());
-      if (stop) {
-        return { ...base, liveManifests: manifests.length,
-          reason: `${stop} — stopped after ${i} of ${manifests.length} manifests, nothing deleted; next run retries`,
-          ms: Date.now() - t0 };
-      }
+    // Check before EVERY manifest, including the first. Up to 100 bounded
+    // 64 MiB bodies plus their decoded/parsed copies can exceed the cgroup
+    // limit between the former checkpoints. A sweep must yield its headroom
+    // to serving requests before it starts another allocation.
+    const stop = sweepMemoryAbort(await readOwnMemory());
+    if (stop) {
+      return { ...base, liveManifests: manifests.length,
+        reason: `${stop} — stopped after ${i} of ${manifests.length} manifests, nothing deleted; next run retries`,
+        ms: Date.now() - t0 };
     }
     // A manifest in ANOTHER region's bucket is not ours to read, and not ours
     // to protect: with region-local storage its chunks live in that bucket too,
@@ -1328,7 +1509,9 @@ async function runCasChunkGcInner(
     if (m.bucket && m.bucket !== cfg.bucket) { otherBuckets.add(m.bucket); continue; }
     let text: string;
     try {
-      text = await readManifestText(clientFor(m.bucket), m.key);
+      text = await readManifestTextWithRetry(clientFor(m.bucket), m.key, {
+        onRetry: (attempt, msg) => console.warn(`[cas-gc-s3] manifest ${m.key} attempt ${attempt} of ${MANIFEST_READ_ATTEMPTS}: ${msg} — retrying`),
+      });
     } catch (e: any) {
       // A manifest in OUR OWN bucket that we cannot read still aborts: the live
       // set would be incomplete and we would delete chunks that are in use.
@@ -1483,6 +1666,8 @@ async function runCasChunkGcInner(
         // Not ours to read and not ours to protect — same reasoning as phase 2.
         if (m.bucket && m.bucket !== cfg.bucket) continue;
         if (!isNewReference(m, ingestedAt)) continue;
+        const memoryStop = sweepMemoryAbort(await readOwnMemory());
+        if (memoryStop) throw new Error(memoryStop);
         // Any failure here THROWS, which stops the run. A manifest we could not
         // read may reference any orphan in this list.
         const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
@@ -1535,7 +1720,7 @@ async function runCasChunkGcInner(
         ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
         orphans: orphanKeys.length, skippedFresh, skippedRelive, bytesOrphan,
         otherBuckets: [...otherBuckets],
-        reason: stopKind === 'duration' || stopKind === 'lease'
+        reason: stopKind === 'duration' || stopKind === 'lease' || stopKind === 'memory'
           ? gateStop : `quarantine gate closed: ${gateStop}`,
         ms: Date.now() - t0,
       };
@@ -1580,6 +1765,10 @@ async function runCasChunkGcInner(
         `the S3 chunk sweep stopped after losing its database lease (${freed} of ${orphanKeys.length} moved): `
         + `${gateStop}. The run fenced itself before any further source deletes; the next fresh sweep will `
         + 'rebuild its live set and retry the remaining backlog.',
+        { reason: gateStop, moved: freed, planned: orphanKeys.length });
+    } else if (quarantineStopKind(gateStop) === 'memory') {
+      capabilityLost('cas.gc.memory',
+        `the S3 chunk sweep stopped on memory pressure after moving ${freed} of ${orphanKeys.length} chunks: ${gateStop}`,
         { reason: gateStop, moved: freed, planned: orphanKeys.length });
     } else {
       capabilityLost('cas.gc.gated',

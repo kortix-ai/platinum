@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { readProxyReply } from './invmAgent';
+import { readProxyReply, openProxyReplyStream } from './invmAgent';
 
 // The proxy reply is [u32 len][json ack][body]. The ack must be parsed and
 // the body ADMITTED before the body is buffered - prod 2026-09-15 21:58 UTC
@@ -61,4 +61,46 @@ test('an over-cap body is refused before the budget is touched', async () => {
     reply({ ok: true, size: 10 }, new Uint8Array(10), 8), (a) => a.size, async () => { admits++; return () => {}; }, 5))
     .rejects.toThrow('file too large');
   expect(admits).toBe(0);
+});
+
+test('an oversized ack frame is refused before its declared body is buffered', async () => {
+  const oversized = { ok: true, size: 1, padding: 'x'.repeat(70_000) };
+  await expect(readProxyReply(reply(oversized, new Uint8Array(1), 100_000), (a: any) => a.size))
+    .rejects.toThrow('oversized streamed rpc ack');
+});
+
+test('a malformed payload size is refused before admission', async () => {
+  let admits = 0;
+  await expect(readProxyReply(reply({ ok: true, size: -1 }, new Uint8Array(0), 8), (a: any) => a.size,
+    async () => { admits++; return () => {}; })).rejects.toThrow('invalid rpc body size');
+  expect(admits).toBe(0);
+});
+
+test('the streamed reply exposes bounded payload reads after admitting the ack size', async () => {
+  const body = new Uint8Array(200_000).map((_, i) => i % 251);
+  const admitted: number[] = [];
+  const { stream, release } = await openProxyReplyStream<{ ok: boolean; size: number }>(
+    reply({ ok: true, size: body.length }, body, 100_000), (a) => a.size,
+    async (n) => { admitted.push(n); return () => {}; },
+  );
+  const reader = stream.getReader();
+  let largest = 0;
+  const received: Uint8Array[] = [];
+  for (;;) {
+    const item = await reader.read();
+    if (item.done) break;
+    largest = Math.max(largest, item.value.byteLength);
+    received.push(item.value);
+  }
+  const merged = new Uint8Array(body.length); let offset = 0;
+  for (const chunk of received) { merged.set(chunk, offset); offset += chunk.length; }
+  expect(admitted).toEqual([body.length]);
+  expect(largest).toBeLessThanOrEqual(64 * 1024);
+  expect(merged).toEqual(body);
+  release?.();
+});
+
+test('an empty file whose ack omits size (the guest uses omitempty) reads as zero bytes', async () => {
+  const { data } = await readProxyReply<{ ok: boolean; size?: number }>(reply({ ok: true }, new Uint8Array(0), 8), (a) => a.size as number);
+  expect(data.length).toBe(0);
 });
