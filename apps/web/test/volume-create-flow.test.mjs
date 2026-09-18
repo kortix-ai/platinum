@@ -79,6 +79,9 @@ test('choosing target sandboxes up front still creates and attaches in one flow'
 
 test('the table badges rows by kind and explains a pinned volume in plain language', () => {
   expect(dashboard).toContain("volumeKindBadge, volumePlacement } from '@/lib/storage-vocabulary'");
+  // The old two-word label is no longer read directly by the dashboard: the
+  // badge helper is the single place that decides what a row is called.
+  expect(dashboard).not.toContain('volumeKindLabel');
   expect(volumesTable).toContain('const kind = volumeKindBadge(v);');
   expect(volumesTable).toContain('const placement = volumePlacement(v);');
   expect(volumesTable).toContain('}, kind.label)');

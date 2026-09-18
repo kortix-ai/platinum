@@ -19,7 +19,7 @@ import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { isDurableJuicefsMutationRoute, isReplayableJuicefsRequest, juicefsIdentityScope, sameJuicefsIdentityScope } from '@/lib/juicefs-durable-request';
-import { userFacingStorageError, volumeKindLabel, volumeKindBadge, volumePlacement } from '@/lib/storage-vocabulary';
+import { userFacingStorageError, volumeKindBadge, volumePlacement } from '@/lib/storage-vocabulary';
 import { loadVolumeCapacityLimits, validateVolumeCapacity, volumeCapacityHint, FALLBACK_VOLUME_CAPACITY, MIN_VOLUME_CAPACITY_GIB } from '@/lib/volume-capacity';
 import { volumeMountPath, mountRootBlockedBy } from '@/lib/volume-mount-path';
 import { loadOccupiedVolumeMounts, automaticMountPlan, attachVolumeAutomatically, AutomaticMountError } from '@/lib/volume-mount-lookup';
