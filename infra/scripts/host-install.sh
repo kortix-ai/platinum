@@ -553,7 +553,7 @@ if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   # no-ops.
   install -m 0644 infra/systemd/platinum-juicefs-meta-backup.service infra/systemd/platinum-juicefs-meta-backup.timer infra/systemd/platinum-juicefs-meta-backup-alert.service /etc/systemd/system/
   install -m 0644 infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
-  install -m 0755 infra/scripts/juicefs-bootstrap.sh infra/scripts/juicefs-identity.sh infra/scripts/juicefs-mount.sh infra/scripts/juicefs-umount.sh infra/scripts/juicefs-health.sh infra/scripts/juicefs-safe-log.sh infra/scripts/juicefs-with-meta-password.sh infra/scripts/juicefs-meta-backup.sh /opt/platinum/infra/scripts/
+  install -m 0755 infra/scripts/juicefs-bootstrap.sh infra/scripts/juicefs-identity.sh infra/scripts/juicefs-mount.sh infra/scripts/juicefs-umount.sh infra/scripts/juicefs-health.sh infra/scripts/juicefs-safe-log.sh infra/scripts/juicefs-with-meta-password.sh infra/scripts/juicefs-meta-backup.sh infra/scripts/juicefs-restore-set-object-secret.sh /opt/platinum/infra/scripts/
 fi
 # OnFailure alert unit (oneshot). Referenced by platinum-host-agent.service's
 # OnFailure=; must be present or the failed-state alert silently does nothing.

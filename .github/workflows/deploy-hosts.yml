@@ -59,6 +59,7 @@ on:
       - 'infra/scripts/juicefs-identity.sh'
       - 'infra/scripts/juicefs-health.sh'
       - 'infra/scripts/juicefs-meta-backup.sh'
+      - 'infra/scripts/juicefs-restore-set-object-secret.sh'
       - 'infra/scripts/juicefs-mount.sh'
       - 'infra/scripts/juicefs-safe-log.sh'
       - 'infra/scripts/juicefs-umount.sh'
