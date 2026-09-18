@@ -112,7 +112,7 @@ export type RebalanceHost = {
 
 export type RebalancePlan =
   | { move: false; reason: string; spreadPct: number | null }
-  | { move: true; source: RebalanceHost; target: RebalanceHost; spreadPct: number; describe: string };
+  | { move: true; source: RebalanceHost; target: RebalanceHost; receivers: RebalanceHost[]; spreadPct: number; describe: string };
 
 /**
  * Decide whether to move sandboxes, and between which two hosts.
@@ -182,5 +182,16 @@ export function planRebalance(
     return { move: false, reason: `hosts are snapshot-incompatible: ${incompat}`, spreadPct };
   }
 
-  return { move: true, source, target, spreadPct, describe };
+  // Every disk-relief target, emptiest first, filtered to those a snapshot from
+  // `source` can actually resume on. The caller moves each sandbox to the
+  // emptiest of these that does NOT already claim its guest IP
+  // (pickTargetAvoidingGuestIp) — so an address the single emptiest host holds
+  // no longer skips the sandbox and stalls the whole rebalance, exactly as the
+  // drain pass already falls back. `target` (the emptiest) is always the head:
+  // it is non-sourceOnly, not the source, and just passed the compat guard.
+  const reliefTargets = ranked
+    .filter((h) => !h.sourceOnly && h.id !== source.id && !migrationCompatReason(source as any, h as any))
+    .sort((a, b) => a.diskPct - b.diskPct);
+
+  return { move: true, source, target, receivers: reliefTargets, spreadPct, describe };
 }

@@ -158,6 +158,40 @@ describe('force', () => {
   });
 });
 
+describe('receivers — the disk-relief fallback list', () => {
+  test('is every non-source, compatible host, emptiest first, with target at the head', () => {
+    const p = planRebalance([h('mid', 70), h('fullest', 88), h('emptiest', 30), h('mid2', 61)]);
+    expect(p.move).toBe(true);
+    if (p.move !== true) return;
+    // Emptiest first; the source ('fullest') is never a receiver.
+    expect(p.receivers.map((r) => r.id)).toEqual(['emptiest', 'mid2', 'mid']);
+    // The head is the same host as `target`, so the primary choice is unchanged.
+    expect(p.receivers[0].id).toBe(p.target.id);
+  });
+
+  test('excludes sourceOnly hosts — a disk_pressure host may give, never receive', () => {
+    const p = planRebalance([h('fullest', 88), h('draining', 80, { sourceOnly: true }), h('empty', 30)]);
+    expect(p.move === true && p.receivers.map((r) => r.id)).toEqual(['empty']);
+  });
+
+  test('excludes snapshot-incompatible hosts from the fallback list', () => {
+    // 'incompatMid' is a different family: a snapshot from the source cannot
+    // resume on it, so it must never appear as a relief target — even though it
+    // has more free disk than 'compatMid'. (When the EMPTIEST host is the
+    // incompatible one, the planner declines entirely; that is covered above.)
+    const p = planRebalance([
+      h('fullest', 88),
+      h('emptiest', 20),
+      h('incompatMid', 45, { family: 'intel-icelake-eu-west' }),
+      h('compatMid', 50),
+    ]);
+    expect(p.move).toBe(true);
+    if (p.move !== true) return;
+    expect(p.target.id).toBe('emptiest');
+    expect(p.receivers.map((r) => r.id)).toEqual(['emptiest', 'compatMid']);
+  });
+});
+
 describe('source and target selection', () => {
   test('always pulls from the fullest and pushes to the emptiest', () => {
     const p = planRebalance([h('mid', 70), h('fullest', 88), h('emptiest', 30), h('mid2', 61)]);

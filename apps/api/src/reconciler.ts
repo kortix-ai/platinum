@@ -6358,7 +6358,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
 }> {
   const { migrateSandbox } = await import('./migration');
   const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
-  const { hostsHoldingGuestIp } = await import('./guestIpPlacement');
+  const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
   // the lowest-CPU host while this targets the emptiest-disk host. Running both
@@ -6503,15 +6503,27 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   for (const s of movable) {
     if (attempted >= REBALANCE_MIGRATIONS_PER_CYCLE) break;
     try {
+      // Prefer the emptiest disk-relief target that does NOT already claim this
+      // sandbox's guest IP, instead of only trying the single emptiest and
+      // skipping on a collision — that left the rebalancer spinning on the same
+      // stopped rows while the source kept filling (prod 2026-09-18: node-1 at
+      // 67%, 1,608 skips of 8 rows in 45 min, all naming the one emptiest host,
+      // moved=0). The drain pass already falls back this way (guestIpPlacement.ts).
       const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
-      if (holders.includes(plan.target.id)) {
-        console.log(`[reconciler] rebalance: ${s.id} skipped — guest IP ${s.internal_ip} is claimed on ${plan.target.id}`);
+      const pick = pickTargetAvoidingGuestIp(plan.receivers, holders);
+      if (!pick || holders.includes(pick.target.id)) {
+        // Every relief target claims the address. Moving a STOPPED sandbox onto
+        // one would only relocate the resume bounce, so leave it for a cycle
+        // where a holder has freed the IP rather than moving it somewhere it
+        // cannot later resume.
+        console.log(`[reconciler] rebalance: ${s.id} skipped — guest IP ${s.internal_ip} is claimed on all ${plan.receivers.length} relief target(s)`);
         continue;
       }
       attempted++;
-      await migrateSandbox(s.id as string, { targetHostId: plan.target.id, keepStopped: true });
+      await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
       moved++;
-      console.log(`[reconciler] rebalance: ${s.id} ${plan.describe}`);
+      console.log(`[reconciler] rebalance: ${s.id} ${plan.source.publicIp ?? plan.source.id} → ${pick.target.publicIp ?? pick.target.id} (${plan.spreadPct.toFixed(0)}pp)`
+        + (pick.avoided ? ` [avoided IP-holder ${plan.target.publicIp ?? plan.target.id}]` : ''));
     } catch (e: any) {
       // Non-fatal and non-escalating: the gradient is still there next cycle, so a
       // transient S3 hiccup simply retries. Logged at warn and NOT captured as an
