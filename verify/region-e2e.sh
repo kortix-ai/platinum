@@ -117,10 +117,24 @@ import json,sys
 try: d=json.load(sys.stdin)
 except Exception: print(''); raise SystemExit
 print(','.join(x.get('region','') for x in ((d.get('regions') or {}).get('unavailable') or [])))")
+# The aggregator already says WHY each region did not answer. Reporting only
+# the region name sent a reader to the regions map for a credential problem:
+# a reachable region that rejects the forwarded token is a 401, not a missing
+# api_origin, and the two want opposite fixes.
+WHY=$(printf '%s' "$ALL" | python3 -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception: print(''); raise SystemExit
+print('; '.join('%s: %s' % (x.get('region',''), x.get('error','')) for x in ((d.get('regions') or {}).get('unavailable') or [])))")
+case "$WHY" in
+  *401*|*403*) HINT="the forwarded credential is not valid there — ADMIN_TOKEN is per-deployment; a session or API key (both global tables) authenticates in every region" ;;
+  *ENOTFOUND*|*EAI_AGAIN*|*ECONNREFUSED*|*timeout*) HINT="check each region's api_origin in the regions map" ;;
+  *) HINT="see the error above" ;;
+esac
 if [ -z "$ASKED" ]; then
   skip "fan-out listing" "single-region deployment: nothing to ask"
 elif [ -n "$UNAVAIL" ]; then
-  bad "fan-out listing" "asked $ASKED, and $UNAVAIL did not answer (check each region's api_origin in the regions map)"
+  bad "fan-out listing" "asked $ASKED — $WHY ($HINT)"
 else
   ok "asked $ASKED and merged every answer"
 fi
