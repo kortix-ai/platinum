@@ -1,16 +1,18 @@
 // Which storage nodes are actually usable right now, and the hysteresis that
 // decides it.
 //
-// Mirrors cacheTopology.ts, with one structural difference that matters. A
-// cache node's depool is cheap: hosts fall through to object storage and serve
-// the same bytes more slowly. A storage node's is not — depooling one removes
-// somewhere bytes can be written, and depooling several removes the fleet's
-// ability to accept anything at all. So the hysteresis is the same shape and
-// deliberately the same size (a fault has to persist to count, and a recovery
-// has to persist to be believed), and the eligibility predicate is a read of
-// the ONE decided flag rather than a re-derivation from the raw fault fields —
-// re-deriving is how a single transient error bypasses the window it exists
-// to impose.
+// Mirrors cacheTopology.ts, and the reason the hysteresis is there is the same.
+// Nothing is lost when a node leaves the pool — object storage is authoritative
+// for every byte a storage node serves (ADR-002), so a wrong depool costs
+// latency rather than data. But a wrong depool is not free either: when the
+// fault is regional (a slow mount, a kernel upgrade rolled fleet-wide) acting
+// on one beat darkens the whole region at once, and every reader in it
+// stampedes object storage together.
+//
+// So a fault has to persist to count and a recovery has to persist to be
+// believed, and the eligibility predicate is a read of the ONE decided flag
+// rather than a re-derivation from the raw fault fields — re-deriving is how a
+// single transient error bypasses the window this exists to impose.
 
 import { and, asc, eq, gt, sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -21,10 +23,10 @@ const TOPOLOGY_CACHE_MS = 5_000;
 /**
  * How recently a node must have beaten to count as present.
  *
- * Six heartbeat intervals at the agent's five seconds. Wider than the cache
- * fleet's thirty because the consequence of being wrong points the other way:
- * a cache node wrongly dropped costs latency, a storage node wrongly dropped
- * costs a placement that had somewhere to go and now does not.
+ * Six heartbeat intervals at the agent's five seconds — the same window the
+ * cache fleet uses, because the decision has the same shape: a node that has
+ * not spoken recently may or may not be there, and routing a read at it either
+ * way costs a timeout before the caller falls back.
  */
 export const STORAGE_NODE_FRESH_MS = 30_000;
 
@@ -52,7 +54,7 @@ export type StorageNodeEndpoint = {
   zone: string | null;
 };
 
-/** Eligible for NEW placement: ready, fresh, and not depooled. */
+/** Eligible to receive NEW reads: ready, fresh, and not depooled. */
 export function storageNodeEligibleForTopology(
   row: { state: string; lastHeartbeat: Date | null; metadata?: Record<string, unknown> | null },
   now = Date.now(),
@@ -99,7 +101,7 @@ export function storageNodeBeatIsBad(beat: StorageNodeBeatHealth): string | null
 
 /**
  * Fold one beat into the depool state. Pure, so the thing that can empty a
- * region's writable capacity is testable without a database.
+ * region's read tier is testable without a database.
  *
  * The flag only ever flips at the thresholds, so the stored value carries over
  * unchanged in between — a node two bad beats into a three-beat window is still
@@ -145,7 +147,7 @@ export function storageNodeDepoolDecision(
 /**
  * The state a node should be in after this beat, or null to leave it alone.
  *
- * Only the two transitions the machine itself is allowed to drive:
+ * Only the transitions the machine itself is allowed to drive:
  *   joining  -> ready      the node proved it can serve
  *   ready    -> degraded   the depool window closed on a fault
  *   degraded -> ready      the repool window closed clean
@@ -163,11 +165,14 @@ export function storageNodeStateAfterBeat(current: string, depooled: boolean): s
 }
 
 /**
- * Nodes in a region that may receive new bytes, newest decision first.
+ * Nodes in a region that may receive new reads.
  *
  * Bounded cache so a placement storm does not become a query storm; five
- * seconds is short enough that a depool takes effect inside one hysteresis
- * step and long enough to absorb a burst.
+ * seconds is short enough that a depool takes effect inside one hysteresis step
+ * and long enough to absorb a burst.
+ *
+ * Read only from the database. The control plane never dials a node to ask how
+ * it is — everything here came up on a heartbeat.
  */
 export async function storageNodesForRegion(region: string, now = new Date()): Promise<StorageNodeEndpoint[]> {
   const hit = cache.get(region);

@@ -1,18 +1,32 @@
 // Storage-node registry and machine enrollment.
 //
 // This is the node identity, enrollment and lifecycle layer for a fleet of
-// dedicated storage machines. It is a deliberate mirror of cacheNodes.ts —
-// discovery mint -> inventory -> admin plan approval -> install -> register ->
-// heartbeat — because that flow has already been argued through, attacked and
-// fixed once, and a second, subtly-different enrollment protocol in the same
-// control plane is how one of them ends up with the older set of guards.
+// dedicated read-accelerator machines. It is a deliberate mirror of
+// cacheNodes.ts — discovery mint -> inventory -> admin plan approval -> install
+// -> register -> heartbeat — because that flow has already been argued through,
+// attacked and fixed once, and a second, subtly-different enrollment protocol
+// in the same control plane is how one of them ends up with the older set of
+// guards.
 //
-// WHAT RUNS ON AN ENROLLED NODE IS NOT DECIDED HERE. The data service is a
-// separate decision that plugs in later, so it appears in this file only as an
-// opaque `service_kind` string: approved by an admin in the enrollment plan,
-// re-asserted by the box at register, stored on the row, and matched against
-// at placement time. Nothing in this file knows what any particular value of it
-// means, and nothing should have to.
+// A STORAGE NODE IS A DISPOSABLE READ ACCELERATOR (ADR-002). It holds no
+// authoritative state and no un-shipped writes. Object storage remains the
+// authority for every byte a node serves, so losing a node — all of them, at
+// once — is a latency event and never a data-loss one. That is a property of
+// the design, not of the operations around it, and it is what licenses
+// everything unusual in this file: DELETE is unconditional, drain has nothing
+// to flush, and no row here is anybody's only copy of anything.
+//
+// What that forbids, permanently: an unshipped-byte counter, a ship ledger, a
+// write watermark, a durability or acknowledgement field, or any route that
+// refuses to retire a node because of what it is holding. The first of those to
+// appear turns node loss into a data question, and there is a test
+// (storageNodes.disposable.test.ts) that fails if one does.
+//
+// WHICH read-accelerator service runs on an enrolled node is not decided here.
+// It appears only as an opaque `service_kind` string: approved by an admin in
+// the enrollment plan, re-asserted by the box at register, stored on the row,
+// and matched at placement time. Nothing in this file knows what any particular
+// value of it means, and nothing should have to.
 //
 // Security boundaries:
 //   - storage nodes are NOT compute hosts and can never be scheduler candidates;
@@ -21,6 +35,11 @@
 //     storageConfinement's register/enrollment/heartbeat allow-list;
 //   - topology (endpoint, capacity, zone, failure domain, service kind) is
 //     bound ONLY by an audited admin approval, never self-reported at register;
+//   - THE CONTROL PLANE NEVER DIALS A NODE. Every fact about a node arrives on
+//     its own heartbeat and every instruction leaves in that heartbeat's
+//     response. There is no outbound HTTP in this file and there must not be:
+//     a CP that polls its fleet has to be reachable to it, has to time out, and
+//     turns one unreachable box into a slow control plane for everyone;
 //   - no installer command containing a secret and no query-string secret is
 //     produced by these routes.
 
@@ -38,7 +57,7 @@ import { getAdminOrgId, type AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { authCacheKey, evict } from '../authCache';
 import { clientIpFromHeaders } from '../rateLimit';
-import { cfgBool, K } from '../config';
+import { cfgBool, cfgNumber, K } from '../config';
 import { storageNodeDepoolDecision, storageNodeStateAfterBeat, invalidateStorageTopology } from '../storageNodeTopology';
 import {
   STORAGE_NODE_ADMIN_SETTABLE_STATES,
@@ -457,9 +476,14 @@ const PlanCommon = {
   // to zero — a dedicated device has nothing to leave room for.
   reserved_bytes: z.number().int().nonnegative().max(STORAGE_NODE_MAX_CAPACITY_BYTES).default(0),
   weight: z.number().int().min(1).max(10_000).default(100),
-  // OPAQUE ON PURPOSE. See the file header: which data service runs on a
-  // storage node is decided separately, so this layer validates the shape of
-  // the string and nothing about its meaning.
+  // OPAQUE ON PURPOSE. See the file header: which read-accelerator service runs
+  // on a storage node is decided separately, so this layer validates the shape
+  // of the string and nothing about its meaning.
+  //
+  // Whatever it names is an ACCELERATOR, never an authority. A value here does
+  // not grant a node the right to be the only place some byte lives — nothing
+  // in this subsystem can grant that, because nothing in it records what a node
+  // holds beyond an occupancy total.
   service_kind: z.string().trim().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/,
     'service_kind must be a lowercase identifier (letters, digits, . _ -)'),
   zone: z.string().trim().min(1).max(64).optional(),
@@ -737,6 +761,12 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       },
     });
     const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+    // The fleet's listen port, from config rather than a constant — see
+    // storage.node_listen_port, which also records why 18048 can never be it.
+    // This is a SUGGESTION: the port that actually binds is the one in the
+    // endpoint an admin approves, and plan approval enforces the 1024 floor
+    // independently of whatever this is set to.
+    const listenPort = Math.trunc(cfgNumber(K.STORAGE_NODE_LISTEN_PORT));
     // Temp file, not process substitution: /dev/fd/N from `bash <(curl …)` does
     // not reliably survive `sudo`. The token travels only on stdin — never
     // argv, never an env file, never shell history.
@@ -744,7 +774,7 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       `curl -fsSLo /tmp/pt-storage-install.sh ${apiUrl}/install-storage-node.sh`,
       `read -rsp 'Paste enrollment token: ' PT_TOK; echo`,
       `printf '%s' "$PT_TOK" | sudo bash /tmp/pt-storage-install.sh \\`,
-      `  --control-plane ${apiUrl} --node ${nodeId} --enroll --token-stdin`,
+      `  --control-plane ${apiUrl} --node ${nodeId} --listen-port ${listenPort} --enroll --token-stdin`,
       `unset PT_TOK`,
     ].join('\n');
     return c.json({
@@ -754,6 +784,9 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       token_returned_once: plaintext,
       mode: discovery ? 'discovery' as const : 'preconfigured' as const,
       install_command: installCommand,
+      // Offered so the admin panel can pre-fill the endpoint it will ask an
+      // operator to approve, instead of every panel hardcoding a number.
+      suggested_listen_port: listenPort,
       enrollment: {
         method: 'POST',
         path: '/internal/storage-nodes/register',
@@ -1179,7 +1212,23 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
     return c.json(view);
   })
 
-  // Drain: stop placing new bytes here, keep serving what is already here.
+  // Drain: stop sending new reads here and let placements move elsewhere.
+  //
+  // THERE IS NOTHING TO FLUSH. A storage node is a read accelerator (ADR-002),
+  // so draining is not the "get the data off before it is lost" operation the
+  // word usually names — the bytes are already in object storage and the node
+  // is only a faster copy of them. Draining takes the node out of topology so
+  // no NEW read is routed to it, and leaves it answering the requests already
+  // in flight, which is the only thing a hard stop would actually break.
+  //
+  // So a drain is complete the moment it is recorded. It does not wait for
+  // used_bytes to reach zero, there is no "drained" terminal state to wait for,
+  // and an operator may disable or delete the node at any point during it
+  // without losing anything. The used_bytes in the audit row is what the node
+  // will simply drop — it is recorded because "how warm was this box when we
+  // pulled it" is a real capacity-planning question, not because anything has
+  // to be moved.
+  //
   // Reversible by PATCH back to ready, which is the whole difference between
   // this and /disable.
   .post('/storage-nodes/:id/drain', async (c) => {
@@ -1196,7 +1245,9 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
     if (!row) return c.json({ error: 'storage node not found' }, 404);
     await audit(c, 'storage_node.drained', {
       sync: true, resourceType: 'storage_node', resourceId: id,
-      metadata: { from_state: current.state, used_bytes: row.usedBytes },
+      // `dropped_bytes`, not `pending_bytes`: this is warm cache the node will
+      // discard, not work owed to anybody.
+      metadata: { from_state: current.state, dropped_bytes: row.usedBytes },
     });
     return c.json(nodeView(row));
   })
@@ -1220,11 +1271,19 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
     for (const prefix of outcome.prefixes) evict(authCacheKey.apiKey(prefix));
     await audit(c, 'storage_node.disabled', {
       sync: true, resourceType: 'storage_node', resourceId: id,
-      metadata: { revoked_api_keys: outcome.prefixes.length, used_bytes: outcome.usedBytes },
+      metadata: { revoked_api_keys: outcome.prefixes.length, dropped_bytes: outcome.usedBytes },
     });
     return c.json({ ok: true, id, state: 'disabled', revoked_api_keys: outcome.prefixes.length });
   })
 
+  // Retirement, and it is UNCONDITIONAL on purpose.
+  //
+  // Nothing here consults used_bytes, asks whether the node has been drained,
+  // or refuses because of what the box is holding — because under ADR-002 there
+  // is no answer to "what would we lose". Object storage has every byte the
+  // node was serving. A route that could refuse a delete would be the first
+  // place the control plane started treating a node as an authority, and would
+  // leave an operator unable to retire a box that had already burned down.
   .delete('/storage-nodes/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
@@ -1242,7 +1301,7 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
     for (const prefix of outcome.prefixes) evict(authCacheKey.apiKey(prefix));
     await audit(c, 'storage_node.deleted', {
       sync: true, resourceType: 'storage_node', resourceId: id,
-      metadata: { revoked_api_keys: outcome.prefixes.length, used_bytes: outcome.usedBytes },
+      metadata: { revoked_api_keys: outcome.prefixes.length, dropped_bytes: outcome.usedBytes },
     });
     return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length });
   });
@@ -1359,7 +1418,27 @@ async function agentBinarySha256(binPath: string, mtimeMs: number): Promise<stri
   return sha256;
 }
 
+// DELIBERATELY NOT .strict(), and every field but one is optional.
+//
+// A strict heartbeat schema is a deployment ordering trap, and it has already
+// been one here: the control plane must be safe to deploy BEFORE the agents
+// that talk to it, and agents roll for days afterwards. A strict schema means
+// the newer side's extra field 400s against the older side, and a heartbeat
+// that 400s is a node that goes dark — which is the same observable as a node
+// that died, on every node at once, on the deploy that added the field.
+//
+// So: an unknown field is ignored, a missing optional field means "this agent
+// does not report that", never "the answer is zero/false", and only used_bytes
+// is required. The fault fields are read the same way in
+// storageNodeBeatIsBad — an absent field is never a fault.
+//
+// What is NOT here, and must not be added: any notion of un-shipped bytes, a
+// ship ledger, a durability watermark, or a write acknowledgement. A storage
+// node is a read accelerator (ADR-002); it has no writes owed to anybody, and a
+// field implying otherwise would make node loss a data question.
 const HeartbeatBody = z.object({
+  // The node's cache occupancy — how warm it is, not what it owes. Losing the
+  // node loses this number and nothing else.
   used_bytes: z.number().int().nonnegative().max(STORAGE_NODE_MAX_CAPACITY_BYTES),
   object_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   error_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -1829,8 +1908,11 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
       ok: true,
       node: nodeView(row),
       serve_data: storageNodeShouldServeData(row.state) && !depool.topology_depooled,
-      // The directive. `draining` is the one the node acts on; the rest is
-      // reported so an agent can log why it stopped receiving work.
+      // The directive. `drain` means "you are out of topology, no new read will
+      // be routed to you, and you may be retired at any moment" — it is NOT an
+      // instruction to flush anything, because there is nothing to flush. An
+      // agent's correct response is to keep answering what it already has and
+      // to stop admitting new entries.
       drain: row.state === 'draining',
       state: row.state,
       // The node's budget propagation channel. An agent that predates it ignores

@@ -68,16 +68,20 @@ describe('storage node state machine', () => {
   });
 
   test('every state an admin may PATCH into is a real state, and none is terminal', () => {
-    for (const s of STORAGE_NODE_ADMIN_SETTABLE_STATES) {
+    const settable: readonly string[] = STORAGE_NODE_ADMIN_SETTABLE_STATES;
+    for (const s of settable) {
       expect(isStorageNodeState(s)).toBe(true);
+      // Retirement has its own routes and its own audit actions; a PATCH that
+      // could reach it would make the trail ambiguous about how a node went.
       expect(s === 'disabled' || s === 'removed').toBe(false);
     }
   });
 
   test('serving and placement are different questions', () => {
-    // Draining exists precisely so data can be read OFF a node that is no
-    // longer receiving any. Degraded serving is what keeps one fault from
-    // becoming unavailability.
+    // Nothing is at risk either way — object storage holds every byte (ADR-002)
+    // — so this is about not failing requests already in flight. A draining or
+    // degraded node that hung up mid-response would turn an orderly withdrawal
+    // into errors for callers who could simply have been served.
     expect(storageNodeShouldServeData('ready')).toBe(true);
     expect(storageNodeShouldServeData('degraded')).toBe(true);
     expect(storageNodeShouldServeData('draining')).toBe(true);

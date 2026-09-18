@@ -1,13 +1,16 @@
 // A storage node that stops heartbeating tells nobody.
 //
-// The freshness window in storageNodeTopology already removes it from
-// placement after thirty seconds, so nothing visibly breaks: new bytes go
-// somewhere else. That is exactly the problem, and it is worse here than for
-// the cache fleet. A cache node that disappears costs latency on data that is
-// still authoritative in object storage. A storage node that disappears takes
-// the bytes it holds with it, and the only symptom is placement quietly
-// concentrating on whatever is left — until the day the remaining nodes are
-// the ones that are full.
+// The freshness window in storageNodeTopology already removes it from topology
+// after thirty seconds, so nothing breaks: reads fall through to object
+// storage, which is authoritative for every byte the node was serving (ADR-002)
+// and simply slower. THAT IS EXACTLY THE PROBLEM. Nothing is lost and nothing
+// errors, so a node can be down for days — failed to come back from a reboot,
+// an array that did not reassemble, an agent that will not start — and the only
+// trace is a hit rate lower than it used to be, which nobody watches per-node.
+//
+// The larger a node is, the longer that silence costs: a node holding a third
+// of a region's working set disappearing is a third of the region's reads going
+// to object storage, indefinitely, until somebody happens to open the panel.
 //
 // So: five minutes of silence from a node that is supposed to be serving
 // escalates once, through the same path every other control-plane alert takes

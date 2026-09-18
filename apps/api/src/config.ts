@@ -819,6 +819,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   // derived files have a lifecycle-safe byte ledger and automatic eviction.
   // S3 remains authoritative. The registry hard-fences this at zero until the
   // missing byte ledger, reservations and automatic reclamation are shipped.
+  // The port a storage node's own service listens on, suggested to the
+  // installer at enrollment and offered to the admin as the default when they
+  // approve a plan. Configurable rather than constant because it is a fleet
+  // deployment choice, not a protocol constant.
+  //
+  // THE FLOOR IS NOT COSMETIC: the agent runs as an unprivileged service
+  // account under a unit with an empty CapabilityBoundingSet, so a port below
+  // 1024 is not one it binds slowly — it cannot bind it at all, and crashloops
+  // after enrollment has already consumed the one-time token.
+  //
+  // 18048 IS RESERVED and must never be chosen here: it is the vsock-RPC
+  // surface (hostHealth.ts / the in-VM agent), firewalled on every compute host
+  // to the control plane's own address. A storage node answering on it would
+  // collide with a port the fleet's firewall rules already have opinions about.
+  'storage.node_listen_port': { type: 'number', default: 18450, min: 1024, max: 65_535, category: 'storage', description: 'Default TCP port a storage node\'s service listens on. Suggested to the installer at enrollment; the approved plan endpoint is what actually binds. Must stay above 1024 (the agent is unprivileged) and must never be 18048 (the vsock-RPC port).' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
@@ -916,7 +931,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // actually exists, minting an enrollment token and placing anything on a
   // node are both refused. Lifecycle (list, drain, disable, delete) stays
   // available while it is off, so an operator can always wind a fleet DOWN.
-  'flags.storage_nodes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Storage-node enrollment and placement. OFF = no new enrollment token can be minted and no volume is placed on a storage node; list, drain, disable and delete remain available so a fleet can always be wound down.' },
+  'flags.storage_nodes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Storage-node enrollment and placement. OFF = no new enrollment token can be minted and nothing is placed on a storage node; list, drain, disable and delete remain available so a fleet can always be wound down.' },
   // Storage budget for the shadow outbox. This is a real trade-off, not a
   // formality: the outbox INSERT lives inside the native settlement transaction,
   // so a table that cannot accept a row would fail the billing write with it.
@@ -1359,6 +1374,7 @@ export const K = {
   LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
   LOCAL_VOLUME_HOST_MIN_FREE_PCT: 'limits.local_volume_host_min_free_pct',
   STORAGE_NODES_ENABLED: 'flags.storage_nodes_enabled',
+  STORAGE_NODE_LISTEN_PORT: 'storage.node_listen_port',
   STORAGE_NODE_MIN_FREE_GIB: 'limits.storage_node_min_free_gib',
   STORAGE_NODE_MIN_FREE_PCT: 'limits.storage_node_min_free_pct',
   STORAGE_NODE_TELEMETRY_MAX_AGE_SECONDS: 'limits.storage_node_telemetry_max_age_seconds',

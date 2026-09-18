@@ -5,10 +5,17 @@
 // there because a cache node is disposable — the worst a wrong transition
 // costs is a region falling through to object storage.
 //
-// A storage node holds bytes somebody expects back, so the transitions are
-// written down once, here, and every route asks this file rather than
-// assigning a string. The CHECK constraint on storage_nodes.state admits the
-// alphabet; this is the grammar.
+// A storage node has more lifecycle than that — a join phase, a fault phase, an
+// operator-asserted absence — so the transitions are written down once, here,
+// and every route asks this file rather than assigning a string. The CHECK
+// constraint on storage_nodes.state admits the alphabet; this is the grammar.
+//
+// NONE OF THESE STATES IS ABOUT DATA SAFETY. A storage node is a disposable
+// read accelerator (ADR-002): object storage holds every byte it serves, so no
+// transition here can lose anything and none of them needs to wait for
+// anything. That is why `draining` is not a slow state with a completion
+// condition, and why `disabled` and `removed` are reachable from it at any
+// moment rather than only once it has emptied.
 //
 //   registering  the column default. A row only ever exists after /register,
 //                so nothing should observe it — it is retained so the table
@@ -20,18 +27,22 @@
 //                a null heartbeat and is kept out only by a freshness filter.
 //   ready        serving, beating, eligible for placement.
 //   degraded     serving, beating, but reporting a fault (see
-//                storageNodeTopology's hysteresis). Still reachable for reads
-//                of what it already holds; never a candidate for new bytes.
-//   draining     being emptied deliberately. No new placement; existing data
-//                is expected to be read and moved off.
+//                storageNodeTopology's hysteresis). Still answering reads it
+//                can serve; never a candidate for new ones.
+//   draining     out of topology deliberately: no new read is routed here and
+//                placements move elsewhere. NOT "flush before we lose it" —
+//                there is nothing to flush, and nothing to wait for. The node
+//                keeps answering requests already in flight, which is the only
+//                thing a hard stop would break, and may be disabled or deleted
+//                at any point during it.
 //   offline      an operator asserting the box is gone. Distinct from a stale
 //                heartbeat, which is an observation — this is a decision, and
 //                it stops the stale watch paging about a node somebody already
 //                knows about.
 //   disabled     credential revocation. Terminal for the credential; the only
 //                way back is a fresh enrollment token.
-//   removed      retired. Retained so an id that appears in an audit row or a
-//                placement record still resolves to something.
+//   removed      retired. Retained so an id that appears in an audit row still
+//                resolves to something.
 
 export const STORAGE_NODE_STATES = [
   'registering', 'joining', 'ready', 'degraded', 'draining', 'offline', 'disabled', 'removed',
@@ -93,17 +104,23 @@ export function storageNodeNextStates(from: StorageNodeState): readonly StorageN
 export const STORAGE_NODE_ADMIN_SETTABLE_STATES = ['ready', 'degraded', 'draining', 'offline'] as const;
 
 /**
- * Can this node serve reads of data it already holds?
+ * Can this node still answer a read that reaches it?
  *
- * Deliberately wider than placement eligibility. Draining and degraded nodes
- * must keep answering — draining is how data gets moved OFF a node, and a
- * degraded node that stops serving turns "one fault" into "data unavailable".
+ * Deliberately wider than placement eligibility, and for a narrower reason than
+ * it looks. Nothing is at risk either way — object storage holds every byte
+ * (ADR-002) — so this is not about availability of data, it is about not
+ * failing requests that are already in flight. A draining or degraded node
+ * that hung up mid-response would turn an orderly withdrawal into errors for
+ * callers who could simply have been served.
  */
 export function storageNodeShouldServeData(state: string): boolean {
   return state === 'ready' || state === 'degraded' || state === 'draining';
 }
 
-/** Can new bytes be placed here? Strictly `ready`; freshness is checked separately. */
+/**
+ * Should new reads be routed here? Strictly `ready`; freshness is checked
+ * separately, in storageNodeTopology.
+ */
 export function storageNodeAcceptsPlacement(state: string): boolean {
   return state === 'ready';
 }

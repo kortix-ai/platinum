@@ -11,7 +11,10 @@
 //     approved plan, and leaves the token unconsumed when it does;
 //   - the api_keys three-way machine binding is enforced by the database, not
 //     only by authenticate();
-//   - the state machine holds across the real routes, not just in isolation.
+//   - the state machine holds across the real routes, not just in isolation;
+//   - a heartbeat carrying a field this CP has never heard of is ACCEPTED, and
+//     a node that is warm can still be drained and deleted without ceremony —
+//     the two ADR-002 properties that are only observable end to end.
 //
 // The suite owns a unique org/node/endpoint and removes every row it creates.
 // Run:
@@ -109,7 +112,7 @@ const DEVICE_PLAN = {
   device_size_bytes: DEVICE.size_bytes, device_model: DEVICE.model,
   capacity_bytes: 8_000_000_000_000,
   reserved_bytes: 100_000_000_000,
-  service_kind: 'blockstore',
+  service_kind: 'readcache',
   failure_domain: 'rack-int-1',
   zone: 'z1',
 };
@@ -163,7 +166,7 @@ async function register(token: string, endpoint: string, over: Record<string, un
     body: JSON.stringify({
       agent_version: 'storage-agent/int', endpoint,
       capacity_bytes: DEVICE_PLAN.capacity_bytes, service_kind: DEVICE_PLAN.service_kind,
-      service_version: 'blockstore/1.0', storage_mode: 'device',
+      service_version: 'readcache/1.0', storage_mode: 'device',
       ...over,
     }),
   });
@@ -209,6 +212,11 @@ describe('storage-node enrollment tokens', () => {
     expect(body.install_command).toContain(nodeId);
     expect(body.install_command).toContain('--token-stdin');
     expect(body.install_command).not.toContain(body.token_returned_once);
+    // The listen port comes from config, is unprivileged, and is never the
+    // vsock-RPC port — see storage.node_listen_port.
+    expect(body.suggested_listen_port).toBeGreaterThanOrEqual(1024);
+    expect(body.suggested_listen_port).not.toBe(18048);
+    expect(body.install_command).toContain(`--listen-port ${body.suggested_listen_port}`);
 
     const [row] = await pg!`SELECT token_hash, endpoint, capacity_bytes, plan
                               FROM storage_node_bootstrap_tokens WHERE id = ${body.id}`;
@@ -462,10 +470,10 @@ describe('register', () => {
 
     // A different service kind is refused exactly, not approximately.
     const wrongKind = await register(body.token_returned_once, 'https://10.42.1.11:9443', {
-      service_kind: 'objectstore',
+      service_kind: 'prefetcher',
     });
     expect(wrongKind.status).toBe(409);
-    expect((await json(wrongKind)).expected_service_kind).toBe('blockstore');
+    expect((await json(wrongKind)).expected_service_kind).toBe('readcache');
 
     // None of those consumed the token.
     const [row] = await pg!`SELECT used_at FROM storage_node_bootstrap_tokens WHERE id = ${body.id}`;
@@ -512,7 +520,7 @@ describe('register', () => {
     expect(registered.node.state).toBe('joining');
     expect(registered.node.last_heartbeat).toBeNull();
     // Placement inputs come from the APPROVED PLAN, not the register body.
-    expect(registered.node.service_kind).toBe('blockstore');
+    expect(registered.node.service_kind).toBe('readcache');
     expect(registered.node.failure_domain).toBe('rack-int-1');
     expect(registered.node.reserved_bytes).toBe(DEVICE_PLAN.reserved_bytes);
     expect(registered.node.usable_bytes).toBe(DEVICE_PLAN.capacity_bytes - DEVICE_PLAN.reserved_bytes);
@@ -543,7 +551,7 @@ describe('register', () => {
     expect(rows.every((r: any) => r.resource_type === 'storage_node')).toBe(true);
     // The machine channels attribute to 'system', not to a user.
     const inv = rows.find((r: any) => r.action === 'storage_node.enrollment_inventory_reported');
-    expect(inv.actor_type).toBe('system');
+    expect(inv!.actor_type).toBe('system');
   });
 });
 
@@ -801,6 +809,84 @@ describe('heartbeat and lifecycle', () => {
     expect(await pg!`SELECT id FROM storage_nodes WHERE id = ${nodeId}`).toHaveLength(0);
     expect(await pg!`SELECT id FROM storage_node_bootstrap_tokens WHERE node_id = ${nodeId}`).toHaveLength(0);
     expect((await admin.request(`/v1/admin/storage-nodes/${nodeId}`, { method: 'DELETE' })).status).toBe(404);
+  });
+});
+
+describe('a node is disposable, end to end', () => {
+  dbTest('a heartbeat from a newer agent is accepted, not 400ed', async () => {
+    // The deployment-ordering property. The control plane ships before the
+    // agents do, and agents roll for days after; a strict schema would turn the
+    // newer side's extra field into a 400, and a heartbeat that 400s is a node
+    // that goes dark. On every node at once, on the deploy that added it.
+    const nodeId = `snode_${uniq('tolerant')}`;
+    const { registered } = await enrollNode(nodeId, `region-${uniq('tolerant')}`, '10.42.4.10');
+    const node = internalApp(await authFor(registered.control_plane_api_key_returned_once));
+    const beat = (body: Record<string, unknown>) => node.request(`/internal/storage-nodes/${nodeId}/heartbeat`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    // A field from a future agent.
+    const future = await beat({
+      used_bytes: 5, disk_healthy: true,
+      prefetch_queue_depth: 12, tier_hit_ratio: 0.93, some_future_field: { nested: true },
+    });
+    expect(future.status).toBe(200);
+    expect((await json(future)).node.state).toBe('ready');
+    // And the minimum an agent can possibly send: used_bytes and nothing else.
+    // A missing optional field means "this agent does not report that", never
+    // "the answer is zero/false" — so it must not read as a fault.
+    const minimal = await beat({ used_bytes: 6 });
+    expect(minimal.status).toBe(200);
+    const body = await json(minimal);
+    expect(body.node.state).toBe('ready');
+    expect(body.serve_data).toBe(true);
+    expect(body.node.used_bytes).toBe(6);
+  });
+
+  dbTest('a warm node drains and is deleted with nothing owed and nothing waited for', async () => {
+    // ADR-002 in one test. Object storage is authoritative for every byte the
+    // node was serving, so a drain has nothing to flush and a delete has nothing
+    // to refuse over. Neither route consults used_bytes, and used_bytes stays
+    // exactly where it was through the drain — there is no emptying phase.
+    const nodeId = `snode_${uniq('warm')}`;
+    const { admin, registered } = await enrollNode(nodeId, `region-${uniq('warm')}`, '10.42.4.11');
+    const node = internalApp(await authFor(registered.control_plane_api_key_returned_once));
+    const warmBytes = 4_000_000_000_000;
+    await node.request(`/internal/storage-nodes/${nodeId}/heartbeat`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ used_bytes: warmBytes, disk_healthy: true }),
+    });
+
+    const drained = await json(await admin.request(`/v1/admin/storage-nodes/${nodeId}/drain`, { method: 'POST' }));
+    expect(drained.state).toBe('draining');
+    // Complete the moment it is recorded: still full, and that is fine.
+    expect(drained.used_bytes).toBe(warmBytes);
+    const [audited] = await pg!`SELECT metadata FROM audit_events
+                                 WHERE resource_id = ${nodeId} AND action = 'storage_node.drained'`;
+    // `dropped_bytes`, not `pending_bytes`: warm cache the node will discard,
+    // not work it owes anybody.
+    expect(audited.metadata.dropped_bytes).toBe(warmBytes);
+    expect(audited.metadata.pending_bytes).toBeUndefined();
+
+    // Deleting a node that is still holding four terabytes is unconditional.
+    const del = await admin.request(`/v1/admin/storage-nodes/${nodeId}`, { method: 'DELETE' });
+    expect(del.status).toBe(200);
+    expect((await json(del)).revoked_api_keys).toBe(1);
+    expect(await pg!`SELECT id FROM storage_nodes WHERE id = ${nodeId}`).toHaveLength(0);
+  });
+
+  dbTest('retiring a node orphans nothing, because nothing referenced it', async () => {
+    // The database-level proof: after a delete, no row anywhere mentions the id.
+    // If that ever stops being true, this node was somebody's only copy.
+    const nodeId = `snode_${uniq('orphan')}`;
+    const { admin } = await enrollNode(nodeId, `region-${uniq('orphan')}`, '10.42.4.12');
+    expect((await admin.request(`/v1/admin/storage-nodes/${nodeId}`, { method: 'DELETE' })).status).toBe(200);
+    expect(await pg!`SELECT id FROM storage_nodes WHERE id = ${nodeId}`).toHaveLength(0);
+    expect(await pg!`SELECT id FROM storage_node_bootstrap_tokens WHERE node_id = ${nodeId}`).toHaveLength(0);
+    // The node's credential survives as a REVOKED row on purpose — an audit
+    // trail has to still resolve the key that acted — and it is the only trace.
+    const keys = await pg!`SELECT revoked_at FROM api_keys WHERE storage_node_id = ${nodeId}`;
+    expect(keys).toHaveLength(1);
+    expect(keys[0]!.revoked_at).not.toBeNull();
   });
 });
 

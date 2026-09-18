@@ -28,7 +28,7 @@ function node(over: Partial<PlaceableNode> = {}): PlaceableNode {
     reservedBytes: 0,
     usedBytes: 0,
     weight: 100,
-    serviceKind: 'blockstore',
+    serviceKind: 'readcache',
     failureDomain: null,
     lastHeartbeat: new Date(NOW - 5_000),
     metadata: {},
@@ -113,7 +113,7 @@ describe('admission fails closed', () => {
   });
 
   test('a node running a different service kind is refused when one is asked for', () => {
-    const r = storageNodeAdmissionRefusal(node(), 1 * TB, NO_FLOOR, { now: NOW, serviceKind: 'objectstore' });
+    const r = storageNodeAdmissionRefusal(node(), 1 * TB, NO_FLOOR, { now: NOW, serviceKind: 'prefetcher' });
     expect(r?.code).toBe('storage_node_service_kind');
     // ...and not refused when the caller does not care which service it is.
     expect(storageNodeAdmissionRefusal(node(), 1 * TB, NO_FLOOR, { now: NOW })).toBeNull();

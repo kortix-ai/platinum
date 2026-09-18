@@ -1,4 +1,4 @@
-// Where does this thing go?
+// Which storage node should serve this?
 //
 // One question, answered from usable bytes rather than from capacity. Capacity
 // is what a node was enrolled with; usable is what is left after the headroom
@@ -21,10 +21,17 @@
 //
 // FAILURE DOMAINS ARE A SPREAD, NOT A FILTER. `avoidFailureDomains` demotes the
 // domains a caller is already using rather than excluding them, so a fleet with
-// one domain still places (the alternative is refusing to store anything on a
-// single-rack fleet, which is not a safety property, it is an outage). A caller
-// that genuinely requires distinct domains asks for it with `requireDistinct`
+// one domain still places. Spread here is an AVAILABILITY property and never a
+// durability one: a storage node is a disposable read accelerator (ADR-002) and
+// object storage holds every byte it serves, so keeping copies off one rack
+// buys warm reads through a rack failure, not the survival of any data. That is
+// exactly why demotion beats exclusion — refusing to accelerate anything on a
+// single-rack fleet would trade a real benefit for a guarantee nothing needs.
+// A caller that genuinely wants distinct domains asks with `requireDistinct`
 // and gets a refusal it can act on instead of a silent co-location.
+//
+// NOTHING PLACED HERE IS AUTHORITATIVE. This function chooses where a copy goes;
+// it never chooses where the only copy goes, and no caller may treat it that way.
 
 import { and, eq, gt, sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -76,7 +83,7 @@ export type PlaceableNode = {
 };
 
 /**
- * Bytes this node can still be asked to hold, before the fleet floor.
+ * Bytes this node can still be asked to cache, before the fleet floor.
  *
  * Clamped at zero: a node whose reservation and usage together exceed its
  * capacity is over-committed (an agent over-reporting, a capacity lowered under

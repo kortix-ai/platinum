@@ -193,22 +193,31 @@ export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
 
 // ── Storage nodes ────────────────────────────────────────────────────────
 //
-// Dedicated storage machines, registered and operated exactly like the L2
-// cache fleet and for the same structural reason: they are NOT compute hosts,
-// they can never be scheduler candidates, and nothing that queries `hosts` for
-// placement may accidentally land a sandbox on one.
+// Dedicated read-accelerator machines, registered and operated exactly like the
+// L2 cache fleet and for the same structural reason: they are NOT compute
+// hosts, they can never be scheduler candidates, and nothing that queries
+// `hosts` for placement may accidentally land a sandbox on one.
 //
-// What separates these from cache_nodes is durability. A cache node is
-// disposable — object storage remains authoritative and losing a node costs
-// latency. A storage node holds bytes somebody expects back, so the row
-// carries the two things that decision needs: a `reserved_bytes` headroom the
-// placer will not spend, and a `failure_domain` so replicas of one thing can
-// be kept off one rack/PSU/switch.
+// EVERY ROW HERE IS DISPOSABLE (ADR-002). Object storage stays authoritative
+// for every byte a storage node serves, so this table holds node IDENTITY and
+// node CAPACITY and never a record of content. Deliberately absent, and to stay
+// absent: any count of un-shipped bytes, any ship ledger, any write watermark
+// or acknowledgement column. Losing a node — or every node — must remain a
+// latency event, and nothing in this schema may make it a data question.
 //
-// `service_kind` is deliberately an opaque string. WHICH data service runs on
-// a storage node is a separate decision that plugs in later; this subsystem
-// owns node identity, enrollment and lifecycle, and must not encode the
-// daemon. Everything here works the same whether that string ends up naming
+// Nothing in the database references a storage_nodes row either: no other table
+// carries a storage_node_id foreign key, so no row anywhere depends on one
+// existing. That is what makes DELETE unconditional and a drain instantaneous,
+// and storageNodes.disposable.test.ts asserts it against the live catalogue.
+//
+// `reserved_bytes` is per-node headroom the placer will not spend, and
+// `failure_domain` keeps copies of one thing off one rack/PSU/switch — an
+// availability property (warm reads survive a rack), never a durability one.
+//
+// `service_kind` is deliberately an opaque string. WHICH read-accelerator
+// service runs on a node is a separate decision that plugs in later; this
+// subsystem owns node identity, enrollment and lifecycle, and must not encode
+// the daemon. Everything here works the same whether that string ends up naming
 // one service or five.
 export const storageNodes = pgTable('storage_nodes', {
   id:             text('id').primaryKey(),
@@ -225,6 +234,8 @@ export const storageNodes = pgTable('storage_nodes', {
   // policy: this is per-node and is approved with the plan, for the box whose
   // filesystem also holds something else.
   reservedBytes:  bigint('reserved_bytes', { mode: 'number' }).notNull().default(0),
+  // Cache occupancy — how warm the node is, not what it owes anyone. Losing the
+  // node loses this number and nothing else.
   usedBytes:      bigint('used_bytes', { mode: 'number' }).notNull().default(0),
   weight:         integer('weight').notNull().default(100),
   // The data service this node was enrolled to run, and the version of it the
