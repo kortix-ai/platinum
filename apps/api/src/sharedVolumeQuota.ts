@@ -9,6 +9,7 @@ import {
   volumes,
 } from './db/schema';
 import { sharedVolumeLimits, type SharedVolumeLimits } from './config';
+import { assertVolumeCapacityWithinMax } from './volumeCapacity';
 
 export const GIB = 1024 ** 3;
 
@@ -107,6 +108,9 @@ export async function createSharedVolumeWithLimits(input: {
 }): Promise<void> {
   await db.transaction(async (tx) => {
     await lockOrg(tx, input.orgId);
+    // Engine-independent capacity ceiling, under the org lock this transaction
+    // already holds. See volumeCapacity.ts for why it is asserted twice.
+    assertVolumeCapacityWithinMax(input.orgId, input.sizeGiB);
     await cleanExpired(tx, input.orgId);
     const limits = sharedVolumeLimits(input.orgId);
     assertWriteEnabled(limits, 'Shared Volume creation');
@@ -122,14 +126,21 @@ export async function createSharedVolumeWithLimits(input: {
     await tx.insert(volumes).values({
       id: input.id, orgId: input.orgId, name: input.name, type: 'shared',
       sizeGb: input.sizeGiB, state: 'available', backingType: 'shared_s3', mountPath: null,
-      driver: 'object_fuse', storageConfigFingerprint: input.storageConfigFingerprint,
+      // One product word for a row written today, whichever engine backs it.
+      // Rows written before this column existed keep a NULL and are the only
+      // ones badged as legacy.
+      driver: 'object_fuse', kind: 'volume', storageConfigFingerprint: input.storageConfigFingerprint,
     });
   });
 }
 
-export async function resizeSharedVolumeWithLimits(input: { orgId: string; volumeId: string; sizeGiB: number }): Promise<void> {
+export async function resizeSharedVolumeWithLimits(input: { orgId: string; volumeId: string; sizeGiB: number; currentGiB?: number }): Promise<void> {
   await db.transaction(async (tx) => {
     await lockOrg(tx, input.orgId);
+    // Resize-UP only. Passing the volume's current declared capacity is what
+    // keeps a lowered maximum from reaching backwards: shrinking an existing
+    // over-maximum volume stays legal, growing it past the ceiling does not.
+    assertVolumeCapacityWithinMax(input.orgId, input.sizeGiB, { currentGib: input.currentGiB });
     const limits = sharedVolumeLimits(input.orgId);
     assertWriteEnabled(limits, 'Shared Volume resize');
     if (input.sizeGiB > limits.sharedVolumeMaxSizeGiB) throw new SharedVolumeLimitError('shared_volume_max_size', `volume size exceeds the ${limits.sharedVolumeMaxSizeGiB} GiB organization limit`, 413);

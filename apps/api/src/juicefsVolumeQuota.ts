@@ -10,6 +10,7 @@ import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { juicefsVolumeRateEvents, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
 import { juicefsVolumeLimits, type JuicefsVolumeLimits } from './config';
+import { assertVolumeCapacityWithinMax } from './volumeCapacity';
 import {
   incomingJuicefsRwAttachmentsByVolume,
   juicefsEffectiveRwAttachmentCap,
@@ -85,7 +86,14 @@ export async function admitJuicefsVolumeCreate(input: {
   }
   return db.transaction(async (tx) => {
     await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
+    // A replay must return the operation already accepted, so the capacity
+    // ceiling is asserted only for a genuinely NEW create. Refusing a replay
+    // because policy tightened afterwards would turn a lost response into a
+    // permanent failure for a volume that already exists.
     if (await input.replay?.(tx)) return { replayed: true };
+    // Engine-independent capacity ceiling, under the org admission lock this
+    // transaction already holds. See volumeCapacity.ts.
+    assertVolumeCapacityWithinMax(input.orgId, input.sizeGiB);
     await cleanRateEvents(tx, input.orgId);
     const limits = juicefsVolumeLimits(input.orgId);
     assertWritable(limits, 'JuiceFS volume creation');
