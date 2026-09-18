@@ -665,6 +665,23 @@ app.get('/install-cache-node.sh', async (c) => {
   return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
 });
 
+// Storage-node installer, served UNAUTHENTICATED and byte-verbatim, for exactly
+// the same reason as the cache-node one above: it embeds no secret, the
+// enrollment stok travels only over stdin, and gating the download would force
+// that token into curl argv. Same rule applies to edits — ZERO template
+// interpolation and ZERO process.env reads, or the handler stops being provably
+// secret-free.
+app.get('/install-storage-node.sh', async (c) => {
+  const path = await import('node:path');
+  const repoRoot = path.resolve(process.cwd(), '..', '..');
+  const scriptPath = path.join(repoRoot, 'infra', 'scripts', 'install-storage-node.sh');
+  const file = Bun.file(scriptPath);
+  if (!(await file.exists())) {
+    return c.text('storage-node installer not available on this control plane', 503);
+  }
+  return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
+});
+
 // Detect the CP's own public IP once (cached) — the host firewalls :18048 to it
 // so only the CP can reach the vsock-rpc surface. Prefer the externally-visible
 // address (ipify = the source IP the host sees the CP dial from); fall back to the
