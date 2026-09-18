@@ -8352,16 +8352,23 @@ function VolumeFilesPanel({ api, volume }) {
         h('tbody', { className: 'divide-y divide-zinc-900' },
           cwd ? h('tr', { key: '..' },
             h('td', { colSpan: 4 }, h('button', { className: 'btn-ghost text-[11px]', onClick: () => setCwd(parent || '') }, 'up one level'))) : null,
-          entries.length === 0 && !cwd
-            ? h('tr', null, h('td', { colSpan: 4, className: 'py-6 text-center text-zinc-500' }, 'This volume is empty.'))
-            : entries.map(entry => h('tr', { key: entry.path },
+          entries.length === 0
+            ? h('tr', null, h('td', { colSpan: 4, className: 'py-6 text-center text-zinc-500' },
+                cwd ? 'This folder is empty.' : 'This volume is empty.'))
+            : entries.map(entry => {
+              // A directory's path ends in a separator, which leaves the
+              // server-computed `name` empty — never render a nameless row.
+              const trimmed = String(entry.path || '').replace(/\/$/, '');
+              const label = entry.name || trimmed.split('/').pop() || trimmed;
+              return h('tr', { key: entry.path },
                 h('td', { className: 'text-zinc-300 truncate max-w-[280px]' },
                   entry.type === 'directory'
-                    ? h('button', { className: 'btn-ghost text-[11px]', onClick: () => setCwd(entry.path.replace(/\/$/, '')) }, entry.name)
-                    : entry.name),
+                    ? h('button', { className: 'btn-ghost text-[11px]', onClick: () => setCwd(trimmed) }, label)
+                    : label),
                 h('td', { className: 'tabular-nums text-zinc-500' }, entry.type === 'directory' ? '—' : fmtBytes(entry.size_bytes ?? 0)),
                 h('td', { className: 'text-zinc-500' }, entry.last_modified ? fmtDate(entry.last_modified) : '—'),
-                h('td', { className: 'text-right' }, entry.type !== 'directory' && h('button', { className: 'btn-ghost text-[11px]', disabled: busy, onClick: () => download(entry) }, 'download')))),
+                h('td', { className: 'text-right' }, entry.type !== 'directory' && h('button', { className: 'btn-ghost text-[11px]', disabled: busy, onClick: () => download({ ...entry, name: label }) }, 'download')));
+            }),
         ))),
   );
 }
