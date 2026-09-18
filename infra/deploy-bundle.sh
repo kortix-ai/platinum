@@ -363,6 +363,41 @@ if [ -z "\$PT_DBURL" ]; then
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
 
+# THE FILE AND THE PROCESS MUST NAME THE SAME DATABASE.
+#
+# The resolution above is file-first on purpose — the file is the source of
+# truth for THIS release and may intentionally change roles or endpoints. But
+# "intentionally different credentials for the same database" and "a different
+# database entirely" look identical here, and only the first is intended.
+#
+# On us-cp the file named the local netem rig (127.0.0.1/platinum) while the
+# control plane served from us-east-2.pg.psdb.cloud. Every deploy migrated the
+# rig and reported success; the database the region actually uses never saw a
+# migration, and it drifted two columns behind its own code until a deploy shipped
+# a SELECT for one of them and every create started failing.
+#
+# Compare host+database only, never the role — a deliberate role change must
+# still deploy. PT_ALLOW_DB_MISMATCH=1 overrides, for a genuine endpoint move.
+PT_LIVE_PID=\$(pgrep -f 'src/server.ts' | head -1 || true)
+if [ -n "\$PT_LIVE_PID" ] && [ "\${PT_ALLOW_DB_MISMATCH:-}" != "1" ]; then
+  PT_LIVEURL=\$(tr '\0' '\n' < /proc/\$PT_LIVE_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2- || true)
+  if [ -n "\$PT_LIVEURL" ]; then
+    pt_dbid() { DATABASE_URL="\$1" /root/.bun/bin/bun -e \
+      'const u=new URL(process.env.DATABASE_URL); console.log(u.hostname+"|"+decodeURIComponent(u.pathname.slice(1)))'; }
+    PT_FILE_ID=\$(pt_dbid "\$PT_DBURL"); PT_LIVE_ID=\$(pt_dbid "\$PT_LIVEURL")
+    if [ "\$PT_FILE_ID" != "\$PT_LIVE_ID" ]; then
+      echo "FATAL: /etc/platinum.env names a DIFFERENT database than the running control plane." >&2
+      echo "         env file: \$PT_FILE_ID" >&2
+      echo "         process:  \$PT_LIVE_ID" >&2
+      echo "       Migrating the first while the second serves traffic leaves the live database" >&2
+      echo "       behind its own code, silently. Fix /etc/platinum.env, or set" >&2
+      echo "       PT_ALLOW_DB_MISMATCH=1 if this deploy really is moving the endpoint." >&2
+      exit 1
+    fi
+    echo "▶ migrate target confirmed: \$PT_FILE_ID (matches the running control plane)"
+  fi
+fi
+
 # The original single-box installs use PostgreSQL on loopback. Some historical
 # tables on those boxes were created by the postgres OS role before
 # platinum_admin became the application role, so replaying otherwise-idempotent
@@ -399,7 +434,11 @@ esac
 # aborting the deploy (before the swap, with the batch rolled back). Raise it for
 # a known-heavy migration without editing this script:
 #   PT_MIGRATE_LOCK_TIMEOUT=60s bash infra/deploy-bundle.sh …
-( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" /root/.bun/bin/bun src/db/migrate.ts )
+# PT_MIGRATE_ALLOW_SKIPPED is forwarded so the migrator's silent-skip gate has a
+# reachable override. It blocks the deploy without one, which is the point: a
+# deploy that swaps onto a schema the tree does not describe is how us-east came
+# to answer every create with `column "billable_since" ... does not exist`.
+( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" PT_MIGRATE_ALLOW_SKIPPED="${PT_MIGRATE_ALLOW_SKIPPED:-}" /root/.bun/bin/bun src/db/migrate.ts )
 
 echo "▶ applying operational DB migrations (idempotent, non-transactional)"
 for migration in /opt/platinum/apps/api/migrations/*.sql; do
