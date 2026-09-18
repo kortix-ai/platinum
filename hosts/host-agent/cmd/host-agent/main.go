@@ -1078,6 +1078,9 @@ func main() {
 	// A host roll can interrupt the two-path rootfs + stop-snap publication.
 	// Recover or roll it back before command polling can expose a mixed generation.
 	sweepInterruptedSnapshotRestores()
+	// 1.57. Deletes reaped jaildirs off the heartbeat goroutine (see jail_trash.go).
+	// vms-trash is the queue; the loop's boot kick clears what a crash left behind.
+	go func() { defer guard("jailTrash"); jailTrashLoop(ctx) }()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
@@ -2110,16 +2113,18 @@ func heartbeatLoop(ctx context.Context) {
 					log.Printf("[host-agent] heartbeat: NOT reaping %s — a command is in flight on it", sid)
 					continue
 				}
-				dir := filepath.Join(dataRoot, "vms", sid)
-				if err := os.RemoveAll(dir); err != nil {
+				moved, err := trashJailDir(sid)
+				if err != nil {
 					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
 					continue
 				}
-				releaseStoppedIPHold(sid) // no jaildir, no resume, no claim on the address
-				reaped++
+				releaseStoppedIPHold(sid) // the jaildir has left vms/ (or was already gone): no resume, no claim on the address
+				if moved {
+					reaped++
+				}
 			}
 			if reaped > 0 {
-				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", reaped)
+				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs (moved to vms-trash, deleting in background)", reaped)
 			}
 			for _, name := range resp.ReapTemplates {
 				if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
