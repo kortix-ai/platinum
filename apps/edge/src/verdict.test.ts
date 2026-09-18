@@ -18,6 +18,16 @@ test('every response server.ts generates itself is a verdict — a bare `new Res
   expect(bare, bare.join('\n')).toEqual([]);
 });
 
+test('every response the raw guest forward generates itself is a verdict; only the guest\'s own responses are bare', () => {
+  const src = readFileSync(new URL('./rawHttpForward.ts', import.meta.url), 'utf8');
+  const all = src.split('\n').filter((l) => /new Response\(/.test(l));
+  // Exactly the two guest responses: bodyless and streamed, both stamped first.
+  expect(all.map((l) => l.trim())).toEqual([
+    'resolve(new Response(null, { status, headers }));',
+    'resolve(new Response(stream, { status, headers }));',
+  ]);
+});
+
 test('reserved edge headers are stripped from guest responses before the edge stamps its own positive proof', () => {
   expect(isEdgeOnlyResponseHeader(EDGE_VERDICT_HEADER)).toBe(true);
   expect(isEdgeOnlyResponseHeader(EDGE_SERVED_HEADER)).toBe(true);
@@ -30,9 +40,9 @@ test('reserved edge headers are stripped from guest responses before the edge st
   expect(headers.get('content-type')).toBe('text/plain');
   expect(headers.get(EDGE_VERDICT_HEADER)).toBeNull();
   expect(headers.get(EDGE_SERVED_HEADER)).toBe('1');
-  const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./rawHttpForward.ts', import.meta.url), 'utf8');
   // Guest copying must precede the edge-owned proof stamp in the HTTP path.
-  const i = src.indexOf('appendGuestResponseHeader(respHeaders, k, v)'); const j = src.indexOf('stampGuestResponse(respHeaders)');
+  const i = src.indexOf('appendGuestResponseHeader(headers, key, value)'); const j = src.indexOf('stampGuestResponse(headers)');
   expect(i).toBeGreaterThan(0);
   expect(i).toBeLessThan(j);
 });

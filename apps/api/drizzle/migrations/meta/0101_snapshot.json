@@ -1,5 +1,5 @@
 {
-  "id": "11ba54e0-01ea-433b-a979-ed2ada9cef04",
+  "id": "97acbf58-45f6-454a-910e-91b362b671f9",
   "prevId": "20fc8c30-7f91-425d-8530-a7a61ceca11a",
   "version": "7",
   "dialect": "postgresql",
@@ -11660,6 +11660,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "snap_refs_capture_token": {
+          "name": "snap_refs_capture_token",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "snap_refs_uploaded_at": {
           "name": "snap_refs_uploaded_at",
           "type": "timestamp with time zone",
@@ -13257,131 +13263,6 @@
       "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.template_regions": {
-      "name": "template_regions",
-      "schema": "",
-      "columns": {
-        "template_id": {
-          "name": "template_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "region": {
-          "name": "region",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "bucket": {
-          "name": "bucket",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "manifest_key": {
-          "name": "manifest_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "chunks_total": {
-          "name": "chunks_total",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "chunks_copied": {
-          "name": "chunks_copied",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "bytes_copied": {
-          "name": "bytes_copied",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "error": {
-          "name": "error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "started_at": {
-          "name": "started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "template_regions_region_state_idx": {
-          "name": "template_regions_region_state_idx",
-          "columns": [
-            {
-              "expression": "region",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "state",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "template_regions_template_id_templates_id_fk": {
-          "name": "template_regions_template_id_templates_id_fk",
-          "tableFrom": "template_regions",
-          "tableTo": "templates",
-          "columnsFrom": [
-            "template_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "template_regions_template_id_region_pk": {
-          "name": "template_regions_template_id_region_pk",
-          "columns": [
-            "template_id",
-            "region"
-          ]
-        }
-      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

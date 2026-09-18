@@ -95,6 +95,48 @@ describe('pinLocal: only archived sandboxes stop pinning host chunks', () => {
     expect(mine.every((m) => m.pinLocal === true)).toBe(true);
   });
 
+  // The disk IS the chunk cache: on a host cordoned for disk_pressure, a stopped
+  // box whose current stop is fully in S3 and that has sat idle for
+  // DISK_PRESSURE_UNPIN_IDLE_HOURS no longer pins — the sweep frees its chunks
+  // and a resume re-fetches them. Anything short of all four conditions pins.
+  async function idleStopped(id: string, o: { idleH: number; pushed: boolean }) {
+    await pg!`UPDATE sandboxes
+                 SET stopped_at = now() - make_interval(hours => ${o.idleH}),
+                     last_activity_at = now() - make_interval(hours => ${o.idleH}),
+                     snap_refs_uploaded_at = now() - make_interval(hours => ${o.idleH}) + (CASE WHEN ${o.pushed} THEN interval '1 minute' ELSE interval '-1 minute' END)
+               WHERE id = ${id}`;
+  }
+  const cordon = (on: boolean) => pg!`UPDATE hosts SET metadata = ${on
+    ? pg!.json({ cordoned: true, cordonReason: 'disk_pressure' })
+    : pg!.json({})} WHERE id = ${hostId}`;
+
+  dbTest('disk_pressure cordon + idle + fully pushed → the chunks are S3-backed cache, no longer pinned', async () => {
+    const id = await snapped('stopped');
+    await idleStopped(id, { idleH: 3, pushed: true });
+    await cordon(true);
+    try {
+      expect(forSbx(await liveManifestKeys(hostId), id).every((m) => m.pinLocal === false)).toBe(true);
+      // still LISTED so the S3 sweep keeps the objects
+      expect(forSbx(await liveManifestKeys(hostId), id)).toHaveLength(2);
+    } finally { await cordon(false); }
+  });
+
+  dbTest('the same box keeps pinning when any condition is missing', async () => {
+    const id = await snapped('stopped');
+    await idleStopped(id, { idleH: 3, pushed: true });
+    expect(forSbx(await liveManifestKeys(hostId), id).every((m) => m.pinLocal === true)).toBe(true); // no cordon
+    await cordon(true);
+    try {
+      await idleStopped(id, { idleH: 1, pushed: true });
+      expect(forSbx(await liveManifestKeys(hostId), id).every((m) => m.pinLocal === true)).toBe(true); // not idle long enough
+      await idleStopped(id, { idleH: 3, pushed: false });
+      expect(forSbx(await liveManifestKeys(hostId), id).every((m) => m.pinLocal === true)).toBe(true); // latest stop not in S3
+      await pg!`UPDATE hosts SET metadata = ${pg!.json({ cordoned: true, cordonReason: 'slow_boot' })} WHERE id = ${hostId}`;
+      await idleStopped(id, { idleH: 3, pushed: true });
+      expect(forSbx(await liveManifestKeys(hostId), id).every((m) => m.pinLocal === true)).toBe(true); // a different cordon
+    } finally { await cordon(false); }
+  });
+
   dbTest('a running sandbox still pins', async () => {
     const id = await snapped('running');
     expect(forSbx(await liveManifestKeys(), id).every((m) => m.pinLocal === true)).toBe(true);

@@ -649,8 +649,22 @@
     {
       "idx": 101,
       "version": "7",
-      "when": 1789550827228,
-      "tag": "0101_template_regions",
+      "when": 1789584138742,
+      "tag": "0101_snap_refs_capture_token",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1789663200589,
+      "tag": "0102_sandbox_billable_since",
+      "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1789691957673,
+      "tag": "0103_template_regions",
       "breakpoints": true
     }
   ]
