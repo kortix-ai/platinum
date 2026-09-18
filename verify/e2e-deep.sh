@@ -48,8 +48,8 @@ declare -a SBX_TO_DEL=()
 declare -a VOL_TO_DEL=()
 cleanup() {
   hr "cleanup"
-  for s in "${SBX_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
-  for v in "${VOL_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
+  for s in "${SBX_TO_DEL[@]:-}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
+  for v in "${VOL_TO_DEL[@]:-}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
 }
 trap cleanup EXIT
 
@@ -72,12 +72,29 @@ http_body_code() {
   local code; code=$(curl -sSL -o "$f" -w '%{http_code}' "$@")
   cat "$f"; echo "|||CODE=$code"; rm -f "$f"
 }
-PGPW="${PT_DB_PW:-}"
+# ASK THE DATABASE THE CONTROL PLANE IS ACTUALLY USING.
+#
+# This used to assume a local Postgres on the CP box (-h 127.0.0.1 -d platinum).
+# In a region whose database is managed and remote, that address still answers —
+# it is whatever else happens to run there — so every check below would have been
+# reading the wrong database and passing. Read the CP's own DATABASE_URL instead,
+# from the per-node file first (a regional control plane keeps it there), and
+# fall back to the legacy local shape only if no URL is configured at all.
+PT_DB_URL="${PT_DB_URL:-}"
 psql_q() {
-  if [ -z "$PGPW" ]; then
-    PGPW=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
+  if [ -z "$PT_DB_URL" ]; then
+    PT_DB_URL=$(ssh "$CP_SSH" "sudo grep -h -m1 '^DATABASE_URL=' /etc/platinum/node.env /etc/platinum.env 2>/dev/null | head -1 | cut -d= -f2-")
   fi
-  ssh "$CP_SSH" "PGPASSWORD=$PGPW psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
+  if [ -n "$PT_DB_URL" ]; then
+    # A managed endpoint needs the system trust store, and the URL usually
+    # already carries a query string.
+    local url="$PT_DB_URL"
+    case "$url" in *sslrootcert=*) : ;; *\?*) url="$url&sslrootcert=system" ;; *) url="$url?sslrootcert=system" ;; esac
+    ssh "$CP_SSH" "PGSSLMODE=require psql '$url' -A -t -F '|' -c \"$1\""
+  else
+    local pw; pw=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
+    ssh "$CP_SSH" "PGPASSWORD=$pw psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
+  fi
 }
 
 # ════════════════════════════════════════════════════════════════════
