@@ -70,6 +70,20 @@ const EXEMPT: Record<string, string> = {
   // actor. One audit row per tick would bury the log for a stage list that's
   // already fully retained on cache_node_bootstrap_tokens.install_stage.
   'cacheNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on cache_node_bootstrap_tokens.install_stage',
+  // The storage fleet's two machine channels, exempt on exactly the reasoning
+  // the cache fleet's are. The heartbeat is the control channel — every node
+  // beats continuously and the full state, counters and depool decision are
+  // retained on storage_nodes, so a row per beat would bury every human action
+  // in the log while adding nothing the row does not already hold.
+  'storageNodes.ts:POST:/:id/heartbeat': 'machine channel — continuous per storage node; state and counters are retained on storage_nodes',
+  // Install-progress breadcrumbs, ticked once per stage as the box's oneshot
+  // works through the install (inventory -> disk prep -> register). A machine
+  // channel bearing the one-time stok, not a user actor, and the whole stage
+  // list is already retained on storage_node_bootstrap_tokens.install_stage.
+  // Every OTHER mutating route in that file audits, enrollment/inventory and
+  // plan approval included — those are the ones an operator has to be able to
+  // answer for.
+  'storageNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on storage_node_bootstrap_tokens.install_stage',
   // POST only because it carries a batch of ids in the body. It reads the
   // canonical egress policy for sandboxes the calling host already runs and
   // mutates nothing; a row per recovery batch would bury the log for a

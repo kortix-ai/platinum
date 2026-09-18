@@ -819,6 +819,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   // derived files have a lifecycle-safe byte ledger and automatic eviction.
   // S3 remains authoritative. The registry hard-fences this at zero until the
   // missing byte ledger, reservations and automatic reclamation are shipped.
+  // The port a storage node's own service listens on, suggested to the
+  // installer at enrollment and offered to the admin as the default when they
+  // approve a plan. Configurable rather than constant because it is a fleet
+  // deployment choice, not a protocol constant.
+  //
+  // THE FLOOR IS NOT COSMETIC: the agent runs as an unprivileged service
+  // account under a unit with an empty CapabilityBoundingSet, so a port below
+  // 1024 is not one it binds slowly — it cannot bind it at all, and crashloops
+  // after enrollment has already consumed the one-time token.
+  //
+  // 18048 IS RESERVED and must never be chosen here: it is the vsock-RPC
+  // surface (hostHealth.ts / the in-VM agent), firewalled on every compute host
+  // to the control plane's own address. A storage node answering on it would
+  // collide with a port the fleet's firewall rules already have opinions about.
+  'storage.node_listen_port': { type: 'number', default: 18450, min: 1024, max: 65_535, category: 'storage', description: 'Default TCP port a storage node\'s service listens on. Suggested to the installer at enrollment; the approved plan endpoint is what actually binds. Must stay above 1024 (the agent is unprivileged) and must never be 18048 (the vsock-RPC port).' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
@@ -910,6 +925,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // opt-out, so turning the master switch on grants nobody anything by itself.
   'flags.local_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Local Volume creation and new attachments. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].localVolumes=true grant. OFF still allows list, detach, snapshot read, download and delete so no data is stranded.' },
   'flags.local_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Local Volume creation/snapshot switch. Reads, detaches and deletes remain available while disabled.' },
+  // Master switch for the storage-node fleet. OFF is the shipped default: the
+  // subsystem is node identity, enrollment and lifecycle, and the data service
+  // that runs on an enrolled node is a separate decision — so until a fleet
+  // actually exists, minting an enrollment token and placing anything on a
+  // node are both refused. Lifecycle (list, drain, disable, delete) stays
+  // available while it is off, so an operator can always wind a fleet DOWN.
+  'flags.storage_nodes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Storage-node enrollment and placement. OFF = no new enrollment token can be minted and nothing is placed on a storage node; list, drain, disable and delete remain available so a fleet can always be wound down.' },
   // Storage budget for the shadow outbox. This is a real trade-off, not a
   // formality: the outbox INSERT lives inside the native settlement transaction,
   // so a table that cannot accept a row would fail the billing write with it.
@@ -957,6 +979,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.usage_export_reconcile_max_orgs': { type: 'number', default: 200, min: 1, max: 5000, category: 'limits', description: 'Organizations compared per period in one reconciliation sweep. A sweep that hits this ceiling reports reduced coverage rather than silently checking a subset.' },
   'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
   'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
+  // Storage-node placement floors, the same pair and the same fail-closed
+  // posture as the Local Volume host floors directly above: an absolute floor
+  // and a proportional one, both applied, the stricter winning. They sit on
+  // top of a node's own reserved_bytes headroom rather than replacing it —
+  // that column is per-node and approved with its enrollment plan, these two
+  // are fleet policy an operator can move without re-enrolling anything.
+  'limits.storage_node_min_free_gib': { type: 'number', default: 50, min: 0, max: 1_048_576, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a storage node AFTER a placement. Admission fails closed when the node\'s telemetry is missing or stale.' },
+  'limits.storage_node_min_free_pct': { type: 'number', default: 10, min: 0, max: 90, category: 'limits', description: 'Percentage of a storage node\'s capacity that must remain free AFTER a placement. Applied together with the absolute floor; the stricter of the two wins.' },
+  'limits.storage_node_telemetry_max_age_seconds': { type: 'number', default: 120, min: 5, max: 86_400, category: 'limits', description: 'How old a storage node\'s last heartbeat may be and still support a placement decision. Past it the node is not a candidate at all — usage numbers older than this describe the box as it was, not as it is, and admitting on them is how a node is filled past its floor.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -1342,6 +1373,11 @@ export const K = {
   LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
   LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
   LOCAL_VOLUME_HOST_MIN_FREE_PCT: 'limits.local_volume_host_min_free_pct',
+  STORAGE_NODES_ENABLED: 'flags.storage_nodes_enabled',
+  STORAGE_NODE_LISTEN_PORT: 'storage.node_listen_port',
+  STORAGE_NODE_MIN_FREE_GIB: 'limits.storage_node_min_free_gib',
+  STORAGE_NODE_MIN_FREE_PCT: 'limits.storage_node_min_free_pct',
+  STORAGE_NODE_TELEMETRY_MAX_AGE_SECONDS: 'limits.storage_node_telemetry_max_age_seconds',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
