@@ -704,10 +704,13 @@ fi
 
 # 41. exposed port — the URL minted should ACTUALLY 200/3xx (most other test
 #     suites just check that a URL string is returned; this hits it).
-#     Use a simple HTTP server inside the guest if /kortix/health isn't up.
+#     The server is whatever the guest has: busybox on the minimal images,
+#     python3 on the fuller ones. Hardcoding busybox made this check report a
+#     broken preview on any template without it — the URL was fine and nothing
+#     was listening behind it.
 sleep 1
 ex=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d '{"cmd":["sh","-c","pkill -f e2e-http; (busybox httpd -p 9991 -f -h /tmp &) >/dev/null 2>&1; echo READY"],"timeout_ms":5000}' \
+  -d '{"cmd":["sh","-c","pkill -f e2e-http >/dev/null 2>&1; mkdir -p /tmp/e2e-http; if command -v busybox >/dev/null 2>&1; then (setsid busybox httpd -p 9991 -f -h /tmp &) >/dev/null 2>&1; elif command -v python3 >/dev/null 2>&1; then (setsid python3 -m http.server 9991 --directory /tmp &) >/dev/null 2>&1; else echo NO_SERVER; exit 0; fi; sleep 1; echo READY"],"timeout_ms":15000}' \
   "$API/v1/sandboxes/$SBX/exec")
 sleep 1
 exp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"port":9991}' "$API/v1/sandboxes/$SBX/expose")
