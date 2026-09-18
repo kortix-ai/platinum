@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import {
   observeSample, memorySnapshot, __resetMemoryWatch,
   SAMPLE_INTERVAL_MS, REPORT_INTERVAL_MS, EXCURSION_BYTES_PER_S,
-  growthRateMbPerMin,
+  growthRateMbPerMin, memoryExcursionMessage, memoryExcursionSeverity,
 } from './memoryWatch';
 import { SUSTAIN_SAMPLES } from './selfHeal';
 
@@ -154,4 +154,43 @@ test('the sample loop sleeps for less than the measured excursion', () => {
   }
   // And the interval must come from the tunable, not be re-hardcoded.
   expect(loop).toContain('Bun.sleep(SAMPLE_INTERVAL_MS())');
+});
+
+
+test('a delayed sample reports the actual interval used to compute its rate', () => {
+  observeSample(1 * GB, 1_000_000);
+  const sample = observeSample(2 * GB, 1_002_500);
+  expect(sample.sampleIntervalMs).toBe(2500);
+  expect(sample.bytesPerS).toBe(GB / 2.5);
+  const message = memoryExcursionMessage({ usedBytes: 2 * GB, limitBytes: 7 * GB,
+    peakBytes: 3.28 * GB, bytesPerSecond: sample.bytesPerS!, sampleIntervalMs: sample.sampleIntervalMs! });
+  expect(message).toContain('410 MB/s');
+  expect(message).toContain('measured 2500 ms');
+  expect(message).toContain('cause is not established');
+  expect(message).not.toContain('Expect the cgroup kill');
+  expect(message).not.toContain('request churn, not object lifetime');
+});
+
+test('the first sample has no measured interval or growth rate', () => {
+  expect(observeSample(GB, 1_000_000)).toEqual({bytesPerS: null, excursion: false, sampleIntervalMs: null});
+});
+
+
+test('the recovered morning excursions are warnings with headroom, not outage pages', () => {
+  // Incident-time cgroup readings from one PID; each next report was lower.
+  const recoveredGiB = [1.72, 0.95, 0.93, 1.43, 1.59, 1.75, 1.92, 2.08, 1.65,
+    2.47, 2.40, 1.46, 1.80, 2.16, 2.55, 2.99, 2.50, 3.28, 2.02, 2.73, 3.44];
+  for (const used of recoveredGiB) {
+    expect(memoryExcursionSeverity({ usedBytes: used * GB, limitBytes: 7 * GB })).toBe('warning');
+  }
+});
+
+test('rapid growth escalates at the handover line and still pages on the historic OOM trace', () => {
+  expect(memoryExcursionSeverity({ usedBytes: 3.5 * GB, limitBytes: 7 * GB })).toBe('error');
+  // No extra 30-second wait for the sustained-pressure handover gate.
+  const severities = EXCURSION_GB.map((used) => memoryExcursionSeverity({ usedBytes: used * GB, limitBytes: 6 * GB }));
+  expect(severities).toEqual(['warning', 'warning', 'warning', 'error', 'error']);
+  for (const limitBytes of [0, Infinity, NaN]) {
+    expect(memoryExcursionSeverity({ usedBytes: 2 * GB, limitBytes })).toBe('error');
+  }
 });

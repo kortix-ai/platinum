@@ -63,6 +63,7 @@
 // a leak from freed-but-unreturned pages — see readHeap().
 
 import { capabilityLost } from './capabilityLoss';
+import { shedBrakeCounters } from './sheddingBrake';
 import { responseStreamDiagnostics } from './responseStream';
 import {
   announceHandover,
@@ -75,6 +76,7 @@ import {
   recordAttempt,
   saveState,
   MAX_PER_DAY,
+  HANDOVER_FRACTION,
   type HandoverState, handoverTookUsDown } from './selfHeal';
 
 /** Set by server.ts so the memory sample can report queue depth beside it. */
@@ -261,9 +263,11 @@ const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 // full collection does in milliseconds on a 100 MB object heap.
 //
 // So the sample loop now asks for that collection itself, once `external` has
-// reached FORCE_GC_EXTERNAL_BYTES, at most once a minute, and never while a
-// CAS sweep holds its 1.6 GiB live set (a full mark over that every minute is
-// a real pause for nothing — the sweep's memory is live). Bun.gc(true) is
+// reached FORCE_GC_EXTERNAL_BYTES, at most once a minute, including during a
+// CAS sweep. The sweep holds a compact SHA-prefix array, but its response
+// buffers and parsed manifests are temporary. A running sweep does not prove
+// that all external memory is live, and must not disable collection for hours.
+// Bun.gc(true) is
 // synchronous; the line it logs carries external and rss before and after and
 // the pause in ms, so whether this works is on the [mem] lines within an hour
 // of deploying it and not a matter of opinion. If external does NOT fall, the
@@ -272,13 +276,10 @@ const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 export const FORCE_GC_EXTERNAL_BYTES = 1 * 1024 ** 3;
 export const FORCE_GC_MIN_INTERVAL_MS = 60_000;
 export function shouldForceCollection(a: {
-  externalBytes: number; now: number; lastAt: number; sweepRunning: boolean;
+  externalBytes: number; now: number; lastAt: number;
 }): { force: boolean; reason: string } {
   if (a.externalBytes < FORCE_GC_EXTERNAL_BYTES) {
     return { force: false, reason: `external ${gb(a.externalBytes)} is under the ${gb(FORCE_GC_EXTERNAL_BYTES)} line` };
-  }
-  if (a.sweepRunning) {
-    return { force: false, reason: 'a CAS sweep is running — its live set is real memory, not garbage' };
   }
   if (a.now - a.lastAt < FORCE_GC_MIN_INTERVAL_MS) {
     return { force: false, reason: `last forced collection was ${Math.round((a.now - a.lastAt) / 1000)}s ago` };
@@ -425,9 +426,8 @@ export const SAMPLES_FOR_RATE = 10;
 // takes roughly two minutes: start the peer, health-gate it, drain this one. It
 // cannot outrun 1.3 GB/s and no sampling rate makes it able to. What one-second
 // sampling buys is that the excursion is SEEN, recorded, and alerted on instead
-// of being absent from every number an operator can read afterwards — and the
-// thing that actually bounds the growth is the shed brake (sheddingBrake.ts),
-// not this file.
+// of being absent from every number an operator can read afterwards. The
+// shed brake reduces refusal churn; it does not bound every source of growth.
 export const SAMPLE_INTERVAL_MS = (): number => {
   const raw = process.env.PT_MEM_SAMPLE_MS;
   const n = raw === undefined || raw === '' ? NaN : parseInt(raw, 10);
@@ -699,13 +699,15 @@ export const __peakStateForTest = {
  * event like the measured 0.23 -> 5.45 GB in four seconds is seen at all.
  */
 export function observeSample(usedBytes: number, atMs: number): {
-  bytesPerS: number | null; excursion: boolean;
+  bytesPerS: number | null; excursion: boolean; sampleIntervalMs: number | null;
 } {
   let bytesPerS: number | null = null;
+  let sampleIntervalMs: number | null = null;
   let excursion = false;
   if (lastSampleAtMs) {
     const dt = (atMs - lastSampleAtMs) / 1000;
     if (dt > 0) {
+      sampleIntervalMs = atMs - lastSampleAtMs;
       bytesPerS = (usedBytes - lastSampleBytes) / dt;
       if (bytesPerS > fastestBytesPerS) { fastestBytesPerS = bytesPerS; fastestAtMs = atMs; }
       if (bytesPerS >= EXCURSION_BYTES_PER_S) { excursion = true; excursions++; }
@@ -714,7 +716,37 @@ export function observeSample(usedBytes: number, atMs: number): {
   if (usedBytes > peakBytes) { peakBytes = usedBytes; peakAtMs = atMs; }
   lastSampleAtMs = atMs;
   lastSampleBytes = usedBytes;
-  return { bytesPerS, excursion };
+  return { bytesPerS, excursion, sampleIntervalMs };
+}
+
+/**
+ * Fast growth with ample headroom is a diagnostic, not a proven capability
+ * loss. On 2026-09-18 all 21 morning alerts recovered within the next report,
+ * in the same process, below half of its 7 GiB limit. Use the existing
+ * handover fraction as the escalation line; retain errors for an unknown
+ * limit, where there is no evidence that the process has safe headroom.
+ */
+export function memoryExcursionSeverity(a: { usedBytes: number; limitBytes: number }): 'warning' | 'error' {
+  return Number.isFinite(a.limitBytes) && a.limitBytes > 0 &&
+    Number.isFinite(a.usedBytes) && a.usedBytes >= 0 &&
+    a.usedBytes < a.limitBytes * HANDOVER_FRACTION ? 'warning' : 'error';
+}
+
+/** A rate sample establishes growth, not its cause or whether it will persist. */
+export function memoryExcursionMessage(a: {
+  usedBytes: number; limitBytes: number; peakBytes: number;
+  bytesPerSecond: number; sampleIntervalMs: number;
+}): string {
+  return `control plane memory rose at ${(a.bytesPerSecond / 1024 ** 2).toFixed(0)} MB/s over ` +
+    `a measured ${a.sampleIntervalMs} ms interval — ${gb(a.usedBytes)} of a ${gb(a.limitBytes)} ` +
+    `cgroup limit, process-lifetime cgroup peak ${gb(a.peakBytes)}. ` +
+    `If this growth persists, the cgroup limit can be reached before a blue-green handover completes. ` +
+    `The cause is not established by this sample. Compare heap/external bytes, CAS sweep activity, ` +
+    `and the braked/unbraked refusal counts for this interval in the event context. ` +
+    `A historical refusal storm caused rapid growth, but this event alone does not prove request churn ` +
+    `or an imminent OOM. Detection is not mitigation. ` +
+    `After a restart, systemctl MemoryPeak describes the successor; this process's sampled peak is ` +
+    `persisted at ${peakStatePath()} and reported by the successor at boot.`;
 }
 
 export function startMemoryWatch(): void {
@@ -787,12 +819,19 @@ export function startMemoryWatch(): void {
     const recent: { t: number; used: number }[] = [];
     let lastReportAt = 0;
     let lastExcursionAlertAt = 0;
+    let previousShed = shedBrakeCounters();
     while (true) {
       await Bun.sleep(SAMPLE_INTERVAL_MS());
       const m = await readOwnMemory();
       if (!m) continue;
       const now = Date.now();
-      const { bytesPerS, excursion } = observeSample(m.usedBytes, now);
+      const { bytesPerS, excursion, sampleIntervalMs } = observeSample(m.usedBytes, now);
+      const heap = readHeap();
+      const shed = shedBrakeCounters();
+      const shedBrakedInSample = Math.max(0, shed.braked - previousShed.braked);
+      const shedUnbrakedInSample = Math.max(0, shed.unbraked - previousShed.unbraked);
+      previousShed = shed;
+      const sweepRunning = await sweepInProgressSafe();
       // On the FAST loop, so an excursion's own samples reach disk. Awaited
       // rather than fired and forgotten: an unawaited write per sample is
       // another unbounded set of live objects, which is the failure mode this
@@ -811,35 +850,18 @@ export function startMemoryWatch(): void {
           `rss=${gb(m.usedBytes)} peak=${gb(peakBytes)} inFlight=${q0.now}`);
         capabilityLost(
           'cp.memory.excursion',
-          `control plane memory is climbing at ${(bytesPerS! / 1024 ** 2).toFixed(0)} MB/s — ` +
-            `${gb(m.usedBytes)} of a ${gb(m.limitBytes)} cgroup limit, peak so far ${gb(peakBytes)}. ` +
-            `MEASURED over a ${SAMPLE_INTERVAL_MS()} ms sample, not extrapolated. ` +
-            `AT THIS RATE THE SELF-HEAL CANNOT HELP: a handover takes about two minutes (start the ` +
-            `peer, health-gate it, drain this one) and a climb like this reaches the cap in seconds — ` +
-            `the recorded worst case went 0.23 -> 5.45 GB in four seconds and was OOM-killed. Expect ` +
-            `the cgroup kill and a ~2 s restart, with in-flight requests dropped. ` +
-            `WHAT TO LOOK AT: request churn, not object lifetime. A saturated shed answering 503s as ` +
-            `fast as it can accept them is the shape that produced this (see sheddingBrake.ts and the ` +
-            `platinum_shed_* counters); a wedge with no throughput is not. ` +
-            `WHAT NOT TO BELIEVE: any instantaneous rss from before this event, and systemd's ` +
-            `"memory peak" for this unit. \`systemctl show -p MemoryPeak\` reads the CURRENT ` +
-            `invocation's cgroup, so after a restart it describes the SUCCESSOR — that is how a ` +
-            `process the kernel killed at 2 GB was triaged from a reported MemoryPeak of 245.3M. ` +
-            `The peak reported here is this process's own high-water mark and is the number to use; ` +
-            `it is also written to ${peakStatePath()} on every new high, so it survives the kill and ` +
-            `the successor logs it at boot. ` +
-            `AND DETECTION IS NOT MITIGATION: at this rate this alert and the OOM kill land in the ` +
-            `same second. Nothing downstream of here can act in time.`,
+          memoryExcursionMessage({ ...m, peakBytes, bytesPerSecond: bytesPerS!, sampleIntervalMs: sampleIntervalMs! }),
           { usedBytes: m.usedBytes, limitBytes: m.limitBytes, peakBytes,
-            bytesPerSecond: Math.round(bytesPerS!), sampleIntervalMs: SAMPLE_INTERVAL_MS(),
-            excursions, inFlight: q0.now, inFlightPeak: q0.peak },
+            bytesPerSecond: Math.round(bytesPerS!), sampleIntervalMs,
+            excursions, inFlight: q0.now, inFlightPeak: q0.peak,
+            ...heap, sweepRunning, shedBrakedInSample, shedUnbrakedInSample,
+            shedDelayed: shed.delayed, shedMaxDelayed: shed.maxDelayed },
+          memoryExcursionSeverity(m),
         );
       }
 
       const { level, announce } = decideMemoryLevel({ ...m, prevLevel });
-      const heap = readHeap();
-      const sweepRunning = await sweepInProgressSafe();
-      const fc = shouldForceCollection({ externalBytes: heap.external, now, lastAt: lastForcedGcAt, sweepRunning });
+      const fc = shouldForceCollection({ externalBytes: heap.external, now, lastAt: lastForcedGcAt });
       if (fc.force) {
         lastForcedGcAt = now;
         await forceCollection(fc.reason, { external: heap.external, rss: m.usedBytes });

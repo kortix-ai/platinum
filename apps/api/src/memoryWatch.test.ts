@@ -194,27 +194,27 @@ const GIB = 1024 ** 3;
 const T = 1_800_000_000_000;
 
 test('external under the line is left to the collector', () => {
-  const r = shouldForceCollection({ externalBytes: 0.9 * GIB, now: T, lastAt: 0, sweepRunning: false });
+  const r = shouldForceCollection({ externalBytes: 0.9 * GIB, now: T, lastAt: 0 });
   expect(r.force).toBe(false);
   expect(r.reason).toContain('under');
 });
 
 test('external at the line forces a collection — this is the 18:17 climb, caught at 1 GB instead of 3.74', () => {
-  expect(shouldForceCollection({ externalBytes: FORCE_GC_EXTERNAL_BYTES, now: T, lastAt: 0, sweepRunning: false }).force).toBe(true);
-  expect(shouldForceCollection({ externalBytes: 4.25 * GIB, now: T, lastAt: 0, sweepRunning: false }).force).toBe(true);
+  expect(shouldForceCollection({ externalBytes: FORCE_GC_EXTERNAL_BYTES, now: T, lastAt: 0 }).force).toBe(true);
+  expect(shouldForceCollection({ externalBytes: 4.25 * GIB, now: T, lastAt: 0 }).force).toBe(true);
 });
 
 test('at most one forced collection a minute — a sample loop at 1 s must not become a GC loop', () => {
-  const just = shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS + 1, sweepRunning: false });
+  const just = shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS + 1 });
   expect(just.force).toBe(false);
   expect(just.reason).toContain('ago');
-  expect(shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS, sweepRunning: false }).force).toBe(true);
+  expect(shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS }).force).toBe(true);
 });
 
-test('never during a CAS sweep — its live set is not garbage and a full mark over it every minute is a pause for nothing', () => {
-  const r = shouldForceCollection({ externalBytes: 3 * GIB, now: T, lastAt: 0, sweepRunning: true });
-  expect(r.force).toBe(false);
-  expect(r.reason).toContain('CAS sweep');
+test('sweep-sized external allocations still trigger collection', () => {
+  const r = shouldForceCollection({ externalBytes: 3 * GIB, now: T, lastAt: 0 });
+  expect(r.force).toBe(true);
+  expect(r.reason).toContain('external');
 });
 
 test('the line sits well under the handover line, or it could never pre-empt it', () => {
