@@ -34,6 +34,7 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
+import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute, JuicefsHeartbeatMetrics } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
@@ -2073,7 +2074,18 @@ app.get('/v1/regions', async (c) => {
     if (available <= 0) return []; // no placeable host right now → hide the region
     return [{ region: reg.key, label: reg.label, gpuAvailable: gpuTotal > 0 }];
   });
-  return c.json(out);
+  // `hosts` is a REGIONAL table, so the loop above can only see THIS region's
+  // capacity and hides every other region as "no placeable host". A caller on
+  // us-east was offered us-east and nothing else, and a caller on EU the
+  // reverse — the picker showed whichever control plane the client happened to
+  // reach, which is precisely the abstraction a caller should never see. Ask
+  // the siblings for their own answer and merge.
+  //
+  // Unlike the list endpoints this is NOT opt-in: a region picker that is
+  // silently half the fleet is wrong by default, not on request. A sibling that
+  // does not answer is simply absent — the same thing the caller saw before,
+  // never an error on a cheap endpoint.
+  return c.json(await mergeSiblingRegions(c, out));
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
