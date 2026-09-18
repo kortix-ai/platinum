@@ -19,6 +19,7 @@ import { db } from './db/client';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE, globalDbBreaker } from './db/global';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
+import { unappliedMigrations } from './schemaDrift';
 
 export type RegionHealth = {
   region: string;
@@ -154,6 +155,15 @@ export async function regionHealthLines(): Promise<string[]> {
     `# TYPE platinum_settlement_outbox_failing gauge`,
     `platinum_settlement_outbox_failing ${h.outboxFailing}`,
   ];
+  // Serving on a schema this tree does not describe. 0 is the only healthy
+  // value; -1 means the check itself could not run. us-east served two
+  // migrations behind its code for hours and nothing reported it.
+  const drift = await unappliedMigrations();
+  lines.push(
+    `# HELP platinum_migrations_unapplied Migrations this build declares that the database has never applied. 0 = the schema matches the code. -1 = could not check.`,
+    `# TYPE platinum_migrations_unapplied gauge`,
+    `platinum_migrations_unapplied ${drift.count}`,
+  );
   if (h.globalDbSeparate) {
     lines.push(
       `# HELP platinum_audit_outbox_pending Audit rows committed in this region and not yet in the global audit_events.`,

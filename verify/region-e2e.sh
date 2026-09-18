@@ -145,6 +145,21 @@ M=$(api "$PT_API/metrics")
 for g in platinum_region_info platinum_settlement_outbox_pending; do
   printf '%s' "$M" | grep -q "^$g" && ok "$g is exported" || bad "$g" "missing from /metrics"
 done
+
+# The region can only serve what its database actually has. us-east ran two
+# migrations behind its own code for hours and nothing reported it: the deploy
+# said it had migrated, against a different database. 0 is the only healthy
+# value; -1 means the control plane could not check its own ledger.
+DRIFT=$(printf '%s' "$M" | awk '/^platinum_migrations_unapplied /{print $2; exit}')
+if [ -z "$DRIFT" ]; then
+  skip "the schema matches the code" "platinum_migrations_unapplied not exported (older build)"
+elif [ "$DRIFT" = "0" ]; then
+  ok "the schema matches the code (0 unapplied migrations)"
+elif [ "$DRIFT" = "-1" ]; then
+  bad "the schema matches the code" "the control plane could not check its own ledger"
+else
+  bad "the schema matches the code" "$DRIFT migration(s) this build declares are NOT applied — it is serving a schema it does not describe"
+fi
 if printf '%s' "$M" | grep -q '^platinum_region_info.*global_db="separate"'; then
   for g in platinum_global_replication_lag_bytes platinum_audit_outbox_pending platinum_global_db_circuit_open; do
     printf '%s' "$M" | grep -q "^$g" && ok "$g is exported" || bad "$g" "missing while the global database is separate"
