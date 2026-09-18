@@ -1,0 +1,502 @@
+package main
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
+)
+
+// Every verb that is not a read must reach the provider unchanged and leave
+// nothing behind. This is the ADR-002 invariant in test form: the node is not
+// allowed to become a write path, not even a buffering one.
+func TestNonReadVerbsPassThroughVerbatimAndWriteNothingLocally(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(7)
+	before := r.localFileCount()
+
+	for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodDelete, http.MethodPatch, "OPTIONS"} {
+		payload := []byte("payload for " + method)
+		resp := r.do(method, "/bucket/object-"+strings.ToLower(method), payload)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s: status %d, want the upstream's 201", method, resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Upstream-Answered"); got != method {
+			t.Fatalf("%s: X-Upstream-Answered=%q, want the upstream's own header verbatim", method, got)
+		}
+		if got := resp.Header.Get("ETag"); got != `"upstream-mutation"` {
+			t.Fatalf("%s: ETag=%q, want the upstream's verbatim", method, got)
+		}
+		if string(body) != "upstream says "+method {
+			t.Fatalf("%s: body %q is not the upstream's verbatim", method, body)
+		}
+		if after := r.localFileCount(); after != before {
+			t.Fatalf("%s wrote %d local files; a write must never touch this node's disk", method, after-before)
+		}
+	}
+
+	// And the provider saw every one of them, with its body intact.
+	r.upstream.mu.Lock()
+	defer r.upstream.mu.Unlock()
+	if len(r.upstream.bodies) != 5 {
+		t.Fatalf("upstream saw %d requests, want 5", len(r.upstream.bodies))
+	}
+	for i, method := range []string{"PUT", "POST", "DELETE", "PATCH", "OPTIONS"} {
+		if r.upstream.bodies[i] != "payload for "+method {
+			t.Fatalf("upstream received %q for %s, want the caller's bytes unchanged", r.upstream.bodies[i], method)
+		}
+	}
+}
+
+// The acknowledgement test. Nothing in this process may answer a write before
+// the provider has. The upstream is held open; if any status line reaches the
+// client while it is held, the node has acknowledged something the provider has
+// not accepted.
+func TestNoWriteIsAcknowledgedBeforeUpstreamAnswers(t *testing.T) {
+	r := newRig(t)
+	release := make(chan struct{})
+	arrived := make(chan struct{})
+	r.upstream.mu.Lock()
+	r.upstream.handler = func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != http.MethodPut {
+			return false
+		}
+		close(arrived)
+		<-release
+		w.Header().Set("X-Upstream-Answered", "PUT")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "durable")
+		return true
+	}
+	r.upstream.mu.Unlock()
+
+	type result struct {
+		status int
+		body   string
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp := r.do(http.MethodPut, "/bucket/slow-object", []byte("bytes that must reach s3"))
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		done <- result{resp.StatusCode, string(body)}
+	}()
+
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never saw the write")
+	}
+	select {
+	case got := <-done:
+		t.Fatalf("the node answered %d %q while the provider was still holding the write", got.status, got.body)
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(release)
+	got := <-done
+	if got.status != http.StatusOK || got.body != "durable" {
+		t.Fatalf("after the provider answered the client got %d %q, want 200 \"durable\"", got.status, got.body)
+	}
+}
+
+func TestGetMissThenHitServesFromCache(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	want := bytes.Repeat([]byte("chunk"), 200)
+	r.upstream.put("/juicefs/chunks/0/1_0_1024", want)
+
+	status, body, header := r.get("/juicefs/chunks/0/1_0_1024")
+	if status != http.StatusOK || !bytes.Equal(body, want) {
+		t.Fatalf("miss returned %d and %d bytes, want 200 and %d", status, len(body), len(want))
+	}
+	if header.Get("X-Platinum-Storage-Cache") == "hit" {
+		t.Fatal("the first read was reported as a cache hit")
+	}
+	if got := r.upstream.gets.Load(); got != 1 {
+		t.Fatalf("upstream saw %d reads for the miss, want 1", got)
+	}
+
+	status, body, header = r.get("/juicefs/chunks/0/1_0_1024")
+	if status != http.StatusOK || !bytes.Equal(body, want) {
+		t.Fatalf("hit returned %d and %d bytes, want 200 and %d", status, len(body), len(want))
+	}
+	if header.Get("X-Platinum-Storage-Cache") != "hit" {
+		t.Fatal("the second read was not served from cache")
+	}
+	if got := r.upstream.gets.Load(); got != 1 {
+		t.Fatalf("upstream saw %d reads after the hit, want it untouched at 1", got)
+	}
+	if r.proxy.metrics.hits.Load() != 1 || r.proxy.metrics.misses.Load() != 1 {
+		t.Fatalf("hits=%d misses=%d, want 1 and 1", r.proxy.metrics.hits.Load(), r.proxy.metrics.misses.Load())
+	}
+}
+
+func TestHeadIsServedFromCacheWithoutABody(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	want := []byte("headable")
+	etag := r.upstream.put("/bucket/head-me", want)
+	r.get("/bucket/head-me")
+
+	resp := r.do(http.MethodHead, "/bucket/head-me", nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD status %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("ETag") != `"`+etag+`"` {
+		t.Fatalf("HEAD ETag %q, want %q", resp.Header.Get("ETag"), etag)
+	}
+	if resp.ContentLength != int64(len(want)) {
+		t.Fatalf("HEAD Content-Length %d, want %d", resp.ContentLength, len(want))
+	}
+}
+
+// An entry is only ever served for the ETag it was confirmed at. When the
+// object changes under the same key, the revalidation that follows a stale
+// confirmation must return the NEW bytes — the old body may never be produced.
+func TestStaleEntryWithAChangedETagIsNeverServed(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	old := []byte("the body before the change")
+	r.upstream.put("/bucket/mutable", old)
+	if _, body, _ := r.get("/bucket/mutable"); !bytes.Equal(body, old) {
+		t.Fatalf("seed read returned %q", body)
+	}
+
+	updated := []byte("the body after the change")
+	r.upstream.put("/bucket/mutable", updated)
+	// Push the confirmation past the revalidation window.
+	r.cfg.revalidateTTL = 1
+	r.advance(2 * time.Hour)
+
+	status, body, header := r.get("/bucket/mutable")
+	if status != http.StatusOK {
+		t.Fatalf("status %d, want 200", status)
+	}
+	if bytes.Equal(body, old) {
+		t.Fatal("the node served the pre-change body after the object changed")
+	}
+	if !bytes.Equal(body, updated) {
+		t.Fatalf("body %q, want the post-change bytes", body)
+	}
+	if header.Get("X-Platinum-Storage-Cache") == "hit" {
+		t.Fatal("a body whose ETag was never confirmed was reported as a hit")
+	}
+	if r.proxy.metrics.revalidations.Load() != 1 {
+		t.Fatalf("revalidations=%d, want 1", r.proxy.metrics.revalidations.Load())
+	}
+}
+
+// A 304 restarts the clock without moving a byte.
+func TestRevalidationConfirmsWithoutRefetchingTheBody(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	want := []byte("unchanged bytes")
+	r.upstream.put("/bucket/steady", want)
+	r.get("/bucket/steady")
+
+	r.cfg.revalidateTTL = 1
+	r.advance(time.Hour)
+	status, body, header := r.get("/bucket/steady")
+	if status != http.StatusOK || !bytes.Equal(body, want) {
+		t.Fatalf("revalidated read returned %d %q", status, body)
+	}
+	if header.Get("X-Platinum-Storage-Cache") != "hit" {
+		t.Fatal("a 304 revalidation did not serve the confirmed local body")
+	}
+}
+
+// THE restore test. A metadata restore regresses the slice counter, so the same
+// key can come back holding different bytes UNDER THE SAME ETag. A cache keyed
+// by (key, ETag) alone would serve the pre-restore body forever. The generation
+// is what makes that impossible.
+func TestGenerationBumpPreventsAStaleBodyFromEverBeingServed(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	before := []byte("pre-restore bytes")
+	r.upstream.putWithETag("/bucket/restored", before, "identical-etag")
+	if _, body, _ := r.get("/bucket/restored"); !bytes.Equal(body, before) {
+		t.Fatalf("seed read returned %q", body)
+	}
+	if r.store.Stats().Entries != 1 {
+		t.Fatal("the seed read was not cached, so this test would prove nothing")
+	}
+	generationOneDir := filepath.Join(r.cfg.root, "g1")
+	if _, err := os.Stat(generationOneDir); err != nil {
+		t.Fatalf("generation 1 directory is missing: %v", err)
+	}
+
+	// The restore: same key, same ETag, different bytes.
+	after := []byte("post-restore bytes!")
+	r.upstream.putWithETag("/bucket/restored", after, "identical-etag")
+
+	// Without the bump the node would still be inside its TTL and would serve
+	// `before`. Prove that first, so the bump is doing the work.
+	if _, body, _ := r.get("/bucket/restored"); !bytes.Equal(body, before) {
+		t.Fatalf("expected the pre-bump read to still be the cached body, got %q", body)
+	}
+
+	r.store.SetGeneration(2)
+
+	status, body, header := r.get("/bucket/restored")
+	if status != http.StatusOK {
+		t.Fatalf("status %d, want 200", status)
+	}
+	if bytes.Equal(body, before) {
+		t.Fatal("a generation bump did not stop the pre-restore body from being served")
+	}
+	if !bytes.Equal(body, after) {
+		t.Fatalf("body %q, want the post-restore bytes", body)
+	}
+	if header.Get("X-Platinum-Storage-Cache") == "hit" {
+		t.Fatal("the first read of a new generation was reported as a hit")
+	}
+	if _, err := os.Stat(generationOneDir); !os.IsNotExist(err) {
+		t.Fatalf("the retired generation's bytes are still on disk: %v", err)
+	}
+}
+
+// Fail-open, case 1: the cached body is gone or corrupt underneath us.
+func TestCacheCorruptionDegradesToPassThrough(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(3)
+	want := []byte("intact upstream bytes")
+	r.upstream.put("/bucket/corruptible", want)
+	r.get("/bucket/corruptible")
+
+	// Truncate every cached body to simulate a half-written or damaged file.
+	corrupted := 0
+	_ = filepath.WalkDir(filepath.Join(r.cfg.root, "g3"), func(path string, d os.DirEntry, err error) error {
+		if err == nil && d != nil && !d.IsDir() && strings.HasSuffix(path, ".bin") {
+			_ = os.WriteFile(path, []byte("x"), 0o600)
+			corrupted++
+		}
+		return nil
+	})
+	if corrupted == 0 {
+		t.Fatal("nothing was cached, so this test would prove nothing")
+	}
+
+	status, body, _ := r.get("/bucket/corruptible")
+	if status != http.StatusOK {
+		t.Fatalf("a corrupt cache produced status %d; it must degrade to the provider, never to an error", status)
+	}
+	if !bytes.Equal(body, want) {
+		t.Fatalf("body %q, want the provider's bytes", body)
+	}
+}
+
+// Fail-open, case 2: the disk is full. Caching stops; reading does not.
+func TestDiskFullDisablesCachingButNotServing(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(4)
+	want := []byte("still readable with a full disk")
+	r.upstream.put("/bucket/full-disk", want)
+
+	r.free.Store(1024) // far below cfg.minFreeBytes
+	r.store.refreshFilesystem()
+	if r.store.AdmissionDisabledReason() == "" {
+		t.Fatal("crossing the free-space floor did not disable admission")
+	}
+
+	for i := 0; i < 2; i++ {
+		status, body, _ := r.get("/bucket/full-disk")
+		if status != http.StatusOK || !bytes.Equal(body, want) {
+			t.Fatalf("read %d returned %d %q with a full disk", i, status, body)
+		}
+	}
+	if r.store.Stats().Entries != 0 {
+		t.Fatal("the node admitted an entry while below the free-space floor")
+	}
+	if r.proxy.metrics.admitRefused.Load() == 0 {
+		t.Fatal("the refused admission was not counted")
+	}
+
+	// And it recovers by itself once there is room again.
+	r.free.Store(1 << 30)
+	r.store.refreshFilesystem()
+	if reason := r.store.AdmissionDisabledReason(); reason != "" {
+		t.Fatalf("admission stayed off after the floor cleared: %s", reason)
+	}
+	r.get("/bucket/full-disk")
+	if r.store.Stats().Entries != 1 {
+		t.Fatal("the node did not resume caching after the floor cleared")
+	}
+}
+
+// Fail-open, case 3: the cache root is unwritable (EROFS, a lost mount, a
+// permissions change). Reads keep working and nothing is indexed.
+func TestUnwritableCacheRootDegradesToPassThrough(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(5)
+	want := []byte("readable from a read-only cache root")
+	r.upstream.put("/bucket/readonly", want)
+
+	generationDir := filepath.Join(r.cfg.root, "g5")
+	if err := os.MkdirAll(generationDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(generationDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(generationDir, 0o700) })
+
+	status, body, _ := r.get("/bucket/readonly")
+	if status != http.StatusOK || !bytes.Equal(body, want) {
+		t.Fatalf("an unwritable cache root produced %d %q", status, body)
+	}
+	if r.store.Stats().Entries != 0 {
+		t.Fatal("an entry was indexed although it could not be written")
+	}
+}
+
+// Fail-open, case 4: nobody has told this node which generation it serves.
+func TestUnknownGenerationBypassesTheCacheEntirely(t *testing.T) {
+	r := newRig(t)
+	want := []byte("proxied without a generation")
+	r.upstream.put("/bucket/no-generation", want)
+
+	for i := 0; i < 3; i++ {
+		status, body, header := r.get("/bucket/no-generation")
+		if status != http.StatusOK || !bytes.Equal(body, want) {
+			t.Fatalf("read %d returned %d %q", i, status, body)
+		}
+		if header.Get("X-Platinum-Storage-Cache") == "hit" {
+			t.Fatal("a body was served from cache while the generation was unknown")
+		}
+	}
+	if got := r.upstream.gets.Load(); got != 3 {
+		t.Fatalf("upstream saw %d reads, want all 3 proxied", got)
+	}
+	if r.store.Stats().Entries != 0 || r.localFileCount() != 0 {
+		t.Fatal("something was cached while the generation was unknown")
+	}
+	if r.proxy.metrics.bypass.Load() != 3 {
+		t.Fatalf("bypass=%d, want 3", r.proxy.metrics.bypass.Load())
+	}
+}
+
+// A bucket-level or multipart request carries a query string and is never an
+// object read. It is forwarded untouched.
+func TestQueryRequestsAreForwardedNotCached(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(6)
+	status, _, _ := r.get("/bucket?list-type=2&prefix=juicefs%2F")
+	if status != http.StatusNotFound && status != http.StatusOK {
+		t.Fatalf("unexpected status %d", status)
+	}
+	if r.store.Stats().Entries != 0 {
+		t.Fatal("a listing was cached")
+	}
+	if r.proxy.metrics.bypass.Load() == 0 {
+		t.Fatal("a listing was not counted as a bypass")
+	}
+}
+
+// Authentication is the one thing that fails closed. Fail-open is about this
+// node's storage, not about who may reach the provider through it.
+func TestUnsignedRequestIsRefusedAndNeverReachesUpstream(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	r.upstream.put("/bucket/private", []byte("secret"))
+
+	resp, err := http.Get(r.server.URL + "/bucket/private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status %d, want 403", resp.StatusCode)
+	}
+	if r.upstream.gets.Load() != 0 {
+		t.Fatal("an unsigned request reached the provider")
+	}
+}
+
+// A signature made with the PROVIDER credential must not authenticate here.
+// The caller's identity and the provider's identity are different keys on
+// purpose: a caller that somehow learned the provider secret still has no
+// standing at this socket, and a caller that has the local one cannot present
+// it to Scaleway.
+func TestUpstreamCredentialIsNotAcceptedFromACaller(t *testing.T) {
+	r := newRig(t)
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+"/bucket/anything", nil)
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.upstream.AccessKey, r.cfg.upstream.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status %d, want 403 for a request signed with the provider credential", resp.StatusCode)
+	}
+	if r.upstream.gets.Load() != 0 {
+		t.Fatal("a request signed with the provider credential reached the provider")
+	}
+}
+
+func TestRangeReadIsServedFromAFullCachedObject(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	want := []byte("0123456789abcdef")
+	r.upstream.put("/bucket/ranged", want)
+	r.get("/bucket/ranged")
+
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+"/bucket/ranged", nil)
+	req.Header.Set("Range", "bytes=4-7")
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status %d, want 206", resp.StatusCode)
+	}
+	if string(body) != "4567" {
+		t.Fatalf("range body %q, want \"4567\"", body)
+	}
+	if got := resp.Header.Get("Content-Range"); got != "bytes 4-7/16" {
+		t.Fatalf("Content-Range %q", got)
+	}
+}
+
+func TestDrainStopsAdmissionAndReportsUnready(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	r.upstream.put("/bucket/draining", []byte("still served while draining"))
+	r.proxy.SetDraining(true)
+	r.store.DisableAdmission("node is draining")
+
+	status, body, _ := r.get("/bucket/draining")
+	if status != http.StatusOK || string(body) != "still served while draining" {
+		t.Fatalf("a draining node stopped answering: %d %q", status, body)
+	}
+	if r.store.Stats().Entries != 0 {
+		t.Fatal("a draining node admitted a new entry")
+	}
+	admin := adminHandler(r.proxy, r.store)
+	rec := httptest.NewRecorder()
+	admin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz returned %d while draining, want 503", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	admin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/healthz returned %d while draining, want 200", rec.Code)
+	}
+}

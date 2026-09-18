@@ -1,0 +1,215 @@
+package main
+
+import (
+	"bytes"
+	"crypto/md5"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
+)
+
+type fakeObject struct {
+	body []byte
+	etag string
+}
+
+// fakeUpstream stands in for Scaleway S3. It records every request it is
+// handed, which is how the tests prove both that a pass-through reached the
+// provider and that a cache hit did not.
+type fakeUpstream struct {
+	*httptest.Server
+	mu       sync.Mutex
+	objects  map[string]fakeObject
+	requests []*http.Request
+	bodies   []string
+	gets     atomic.Int64
+	// handler, when set, answers instead of the object table.
+	handler func(http.ResponseWriter, *http.Request) bool
+}
+
+func newFakeUpstream(t *testing.T) *fakeUpstream {
+	t.Helper()
+	u := &fakeUpstream{objects: map[string]fakeObject{}}
+	u.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		u.requests = append(u.requests, r.Clone(r.Context()))
+		u.bodies = append(u.bodies, string(body))
+		handler := u.handler
+		object, known := u.objects[r.URL.Path]
+		u.mu.Unlock()
+		if handler != nil && handler(w, r) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			u.gets.Add(1)
+			if !known {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if match := r.Header.Get("If-None-Match"); match != "" && normalizeETag(match) == object.etag {
+				w.Header().Set("ETag", `"`+object.etag+`"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"`+object.etag+`"`)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(object.body)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(object.body)
+			}
+		default:
+			w.Header().Set("X-Upstream-Answered", r.Method)
+			w.Header().Set("ETag", `"upstream-mutation"`)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, "upstream says "+r.Method)
+		}
+	}))
+	t.Cleanup(u.Close)
+	return u
+}
+
+func (u *fakeUpstream) put(path string, body []byte) string {
+	sum := md5.Sum(body)
+	etag := hex.EncodeToString(sum[:])
+	u.mu.Lock()
+	u.objects[path] = fakeObject{body: body, etag: etag}
+	u.mu.Unlock()
+	return etag
+}
+
+// putWithETag installs bytes under an ETag the caller chooses. This is the
+// metadata-restore scenario in a single call: the same key, the same ETag,
+// different bytes.
+func (u *fakeUpstream) putWithETag(path string, body []byte, etag string) {
+	u.mu.Lock()
+	u.objects[path] = fakeObject{body: body, etag: etag}
+	u.mu.Unlock()
+}
+
+func (u *fakeUpstream) methods() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := make([]string, 0, len(u.requests))
+	for _, r := range u.requests {
+		out = append(out, r.Method)
+	}
+	return out
+}
+
+type rig struct {
+	t        *testing.T
+	proxy    *proxy
+	store    *store
+	upstream *fakeUpstream
+	cfg      *config
+	server   *httptest.Server
+	free     atomic.Int64
+	total    atomic.Int64
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	upstream := newFakeUpstream(t)
+	cfg := &config{
+		root:             t.TempDir(),
+		capacityBytes:    1 << 20,
+		minFreeBytes:     1 << 20,
+		maxObjectBytes:   1 << 18,
+		highWatermark:    0.85,
+		lowWatermark:     0.75,
+		revalidateTTL:    300,
+		upstreamEndpoint: upstream.URL,
+		upstreamRegion:   "fr-par",
+		upstream:         credential{AccessKey: "UPSTREAMKEY", SecretKey: "upstream-secret-value"},
+		local:            credential{AccessKey: "LOCALKEY", SecretKey: "local-secret-value"},
+		nodeID:           "stor_testnode01",
+	}
+	s, err := newStore(cfg)
+	if err != nil {
+		t.Fatalf("newStore: %v", err)
+	}
+	r := &rig{t: t, store: s, upstream: upstream, cfg: cfg}
+	r.free.Store(1 << 30)
+	r.total.Store(4 << 30)
+	s.statfs = func(string) (fsStats, error) {
+		return fsStats{TotalBytes: r.total.Load(), FreeBytes: r.free.Load(), TotalInodes: 1 << 20, FreeInodes: 1 << 19}, nil
+	}
+	// Purge synchronously so a test can assert on the filesystem straight
+	// after a generation bump.
+	s.purgeDir = func(dir string) { _ = os.RemoveAll(dir) }
+	s.refreshFilesystem()
+
+	p, err := newProxy(cfg, s)
+	if err != nil {
+		t.Fatalf("newProxy: %v", err)
+	}
+	r.proxy = p
+	r.server = httptest.NewServer(p.Handler())
+	t.Cleanup(r.server.Close)
+	return r
+}
+
+// do signs a request with the LOCAL caller identity and sends it to the node.
+func (r *rig) do(method, path string, body []byte) *http.Response {
+	r.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, r.server.URL+path, reader)
+	if err != nil {
+		r.t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.ContentLength = int64(len(body))
+	}
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		r.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	return resp
+}
+
+func (r *rig) get(path string) (int, []byte, http.Header) {
+	r.t.Helper()
+	resp := r.do(http.MethodGet, path, nil)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		r.t.Fatalf("read body: %v", err)
+	}
+	return resp.StatusCode, body, resp.Header
+}
+
+// localFileCount counts every regular file under the cache root. A
+// pass-through test asserts this never moves.
+func (r *rig) localFileCount() int {
+	count := 0
+	_ = filepath.WalkDir(r.cfg.root, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && d != nil && !d.IsDir() {
+			count++
+		}
+		return nil
+	})
+	return count
+}
+
+func (r *rig) advance(d time.Duration) {
+	base := time.Now().Add(d)
+	r.store.now = func() time.Time { return base }
+}
