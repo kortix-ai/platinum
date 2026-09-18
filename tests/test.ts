@@ -114,6 +114,29 @@ const flows: Flow[] = [
     edgeCases: ["concurrent identical image builds", "failed build retry", "client disconnect", "build timeout", "unsupported image"],
   },
   {
+    id: "region-serves-itself",
+    journey: "A second region serves its own traffic, with one endpoint over the whole fleet",
+    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "region-live"],
+    edgeCases: [
+      "an image the region has never seen must build there",
+      "a template whose chunks live elsewhere is refused with the reason, or booted because it was replicated — never placed and then failed at materialize",
+      "?regions=all merges every region and NAMES any that did not answer",
+      "a sandbox in another region is still actionable from this endpoint (WebSocket upgrades are not)",
+    ],
+    gap: "Fan-out needs each region's api_origin in the regions map; until it is set, the listing check reports the region it could not reach.",
+  },
+  {
+    id: "region-survives-home-outage",
+    journey: "A region keeps serving while the home region's database is unreachable",
+    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "region-outage"],
+    edgeCases: [
+      "the sandbox path keeps its own latency — audit commits locally and ships later",
+      "a call that must reach the home region fails fast and is kept, not lost",
+      "/metrics still answers, so monitoring does not go blind during the outage",
+      "both outboxes drain and the breaker closes when the link returns",
+    ],
+  },
+  {
     id: "sandbox-lifecycle",
     journey: "Inspect, rename, stop, start, pause, resume, resize, and delete a sandbox",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live"],
