@@ -368,6 +368,12 @@ for H in "${HOSTS[@]}"; do
         sudo systemctl stop platinum-juicefs-health.timer
         sudo systemctl disable platinum-juicefs-health.timer
       fi
+      # The metadata backup timer holds the same credentials and must stop
+      # before they are retracted, for the same reason.
+      if sudo systemctl list-unit-files --no-legend platinum-juicefs-meta-backup.timer 2>/dev/null | grep -q '^platinum-juicefs-meta-backup.timer'; then
+        sudo systemctl stop platinum-juicefs-meta-backup.timer
+        sudo systemctl disable platinum-juicefs-meta-backup.timer
+      fi
       if sudo systemctl list-unit-files --no-legend platinum-juicefs-mount.service 2>/dev/null | grep -q '^platinum-juicefs-mount.service'; then
         sudo systemctl stop platinum-juicefs-mount.service || { echo \"    GATE FAIL: JuiceFS flush/unmount did not complete; credentials retained\"; exit 28; }
         sudo systemctl is-active --quiet platinum-juicefs-mount.service && { echo \"    GATE FAIL: JuiceFS mount is still active after bounded stop\"; exit 28; }
@@ -464,7 +470,10 @@ for H in "${HOSTS[@]}"; do
         /opt/platinum/infra/systemd/platinum-juicefs-bootstrap.service \
         /opt/platinum/infra/systemd/platinum-juicefs-mount.service \
         /opt/platinum/infra/systemd/platinum-juicefs-health.service \
-        /opt/platinum/infra/systemd/platinum-juicefs-health.timer /etc/systemd/system/
+        /opt/platinum/infra/systemd/platinum-juicefs-health.timer \
+        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup.service \
+        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup.timer \
+        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup-alert.service /etc/systemd/system/
       sudo install -m 0644 /opt/platinum/infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
       # The units ExecStart these helpers straight out of the synced tree, and
       # rsync reproduces their non-executable repository mode and the deploy
@@ -478,6 +487,7 @@ for H in "${HOSTS[@]}"; do
     if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
       sudo systemctl enable platinum-juicefs-mount >/dev/null
       sudo systemctl enable --now platinum-juicefs-health.timer >/dev/null
+      sudo systemctl enable --now platinum-juicefs-meta-backup.timer >/dev/null
     fi
     if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ] && sudo test -s /var/lib/platinum/juicefs/bootstrap.json; then
       # Never restart the shared root FUSE client from a host roll. A live

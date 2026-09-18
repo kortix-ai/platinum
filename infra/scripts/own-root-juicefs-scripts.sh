@@ -22,6 +22,7 @@ PT_ROOT_EXECUTED_JUICEFS_SCRIPTS=(
   juicefs-health.sh
   juicefs-safe-log.sh
   juicefs-with-meta-password.sh
+  juicefs-meta-backup.sh
   configure-fusermount-apparmor.sh
 )
 
