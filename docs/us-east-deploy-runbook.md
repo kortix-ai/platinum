@@ -88,6 +88,45 @@ Every statement in it is `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT
 EXISTS` or a guarded `DO` block, so it re-applies as a no-op where the tables
 already exist.
 
+## The deploy migrates whichever database the env FILE names — check it first
+
+`deploy-bundle.sh` resolves the migration URL like this:
+
+```
+PT_DBURL=$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2-)
+[ -z "$PT_DBURL" ] && PT_DBURL=<from the running process's environ>
+```
+
+The **file wins**. The process is only a fallback for a host whose env file has
+no `DATABASE_URL`. On `us-cp` the file says
+`postgres://platinum_admin@127.0.0.1:5432/platinum` — the local two-database
+netem rig — while the control plane itself runs against the us-east PlanetScale
+database. So every deploy to that host has been migrating **the rig**, and the
+database the region actually serves from never saw the new migrations. Nothing
+reported it: the migrate step succeeded, against the wrong database.
+
+That is how us-east ended up serving on a schema two columns behind its own
+code. Deploying a tree whose `billingFinalize` selects `billable_since` onto it
+made every create fail with
+
+```
+{"error":"column \"billable_since\" of relation \"sandboxes\" does not exist"}
+```
+
+**Before any deploy, on every control-plane host:**
+
+```
+grep -m1 '^DATABASE_URL=' /etc/platinum.env | sed 's#://[^@]*@#://***@#'
+sudo tr '\0' '\n' < /proc/$(pgrep -f 'bun.*server' | head -1)/environ \
+  | grep -m1 '^DATABASE_URL=' | sed 's#://[^@]*@#://***@#'
+```
+
+If those two name different databases, stop: fix the file before deploying, or
+the migration lands somewhere nobody is looking. The file's URL must also be
+migration-capable — the CP's own runtime role is a PlanetScale `pscale_api_*`
+credential with no DDL rights, so it cannot repair a ledger even if it is the
+one the process uses.
+
 ## The stages
 
 ### 1. Land on main → Development deploys itself
