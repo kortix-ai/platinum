@@ -21,7 +21,7 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, volumesEnabled, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, VOLUME_CAPACITY_HARD_CEILINGS, K } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -2676,6 +2676,46 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         remaining_count: usage.remainingCount,
         remaining_gb: usage.remainingGb,
         over_limit: usage.overLimit,
+      },
+    });
+  })
+
+  // The engine-independent capacity policy for one organization, resolved by
+  // the SAME function admission calls, plus what that organization is holding.
+  //
+  // The panel exists so an operator can see the consequence of lowering the
+  // maximum BEFORE a customer does. `over_limit_count` is that consequence:
+  // volumes already larger than the new ceiling. They are untouched — they keep
+  // working, stay attachable, and can still be resized down — but no new volume
+  // may be created at their size, and an operator who cannot see the number
+  // finds that out from a support ticket.
+  //
+  // Read-only, and deliberately no write path of its own: changes go through
+  // the audited generic PUT /internal/admin/config/:key, which records old and
+  // new, so this surface can never become a second, unaudited way to move the
+  // same number.
+  .get('/volume-capacity.json', async (c) => {
+    const orgId = c.req.query('org_id')?.trim();
+    if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
+    const { volumeCapacityUsage } = await import('../volumeCapacity');
+    const usage = await volumeCapacityUsage(orgId);
+    return c.json({
+      org_id: orgId,
+      granted: volumesEnabled(orgId, false),
+      effective: {
+        default_gib: usage.limits.defaultGib,
+        max_gib: usage.limits.maxGib,
+        unit: 'GiB',
+        // Operator-only: which layer supplied max_gib. Never published to a
+        // tenant, who has no action to take on the answer.
+        source: usage.limits.source,
+      },
+      hard_ceilings: VOLUME_CAPACITY_HARD_CEILINGS,
+      usage: {
+        volume_count: usage.volumeCount,
+        total_declared_gib: usage.totalDeclaredGib,
+        largest_gib: usage.largestGib,
+        over_limit_count: usage.overLimitCount,
       },
     });
   })
