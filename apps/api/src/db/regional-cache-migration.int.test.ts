@@ -533,13 +533,15 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // CAS chunk-source rollup): 1789812743498.
   //
   // Moved for 0108 (volume_billing_intervals / _config_epochs / _usage, the
-  // Volume meter): 1789825084011, the current tail. Its first draft was
+  // Volume meter): 1789825084011. Its first draft was
   // hand-numbered 0101, which now sits far below this watermark and would have
   // been skipped with exit 0 — the exact silence this pin exists to catch.
   //
+  // Moved for 0109 (JuiceFS deployment namespace constraints): 1789843756955.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789825084011);
+  expect(finalMigration.folderMillis).toBe(1789843756955);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

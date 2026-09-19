@@ -129,7 +129,8 @@ test('host provisioning delegates the narrowly scoped FUSE AppArmor boundary to 
   expect(fusermountAppArmor).toContain('mount fstype=@{fuse_types} options=(nosuid,nodev)');
   expect(fusermountAppArmor).toContain('umount ${DATA_ROOT}/shared-volumes/attachments/**/mount/');
   expect(fusermountAppArmor).toContain('"$APPARMOR_PARSER" -r "$APPARMOR_ROOT/fusermount3"');
-  expect(fusermountAppArmor).toContain('if [ "$JUICEFS_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]');});
+  expect(fusermountAppArmor).toContain('if [ "$JUICEFS_ENABLED" = 1 ] && ! [[ "${PT_JUICEFS_ENVIRONMENT:-}" =~ ^(development|staging|production)$ ]]; then');
+});
 
 test('snapshot generations carry durable operation identity and crash recovery', () => {
   expect(migration56).toContain('snapshot_operation_id');
