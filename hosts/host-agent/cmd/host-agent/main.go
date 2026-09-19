@@ -6116,8 +6116,23 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// holds the volume `attached` for ever — no other sandbox can have it and
 	// the only way out is deleting the sandbox. The rootfs deliberately keeps
 	// no id: nothing ever detaches it.
+	// And its path is the DERIVED one, checked against what the control plane
+	// supplied, exactly as the hot-attach path does (localVolumeBackingFile in
+	// volumes.go). Cold boot used to plug `v.BackingPath` in verbatim, so a
+	// volume booted with the sandbox was the one case where the file Cloud
+	// Hypervisor wrote through and the file detach fsyncs could differ. A
+	// mismatch refuses the boot rather than handing the guest an unvalidated
+	// path whose pages nothing would ever flush.
+	validatedBacking := make(map[string]string, len(vols))
+	for _, v := range vols {
+		backing, err := localVolumeBackingPath(v.ID, v.BackingPath)
+		if err != nil {
+			return "", fmt.Errorf("volume %s: %w", v.ID, err)
+		}
+		validatedBacking[v.ID] = backing
+	}
 	volumeDiskSpec := func(v volumeAttach) string {
-		return diskSpec(v.BackingPath) + ",id=" + chVolumeDeviceID(v.ID)
+		return diskSpec(validatedBacking[v.ID]) + ",id=" + chVolumeDeviceID(v.ID)
 	}
 	diskArgs := []string{diskSpec(overlayPath)}
 	for _, v := range vols {
