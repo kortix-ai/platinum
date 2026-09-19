@@ -55,6 +55,12 @@ const (
 	// silence every fill for 30 s, turning a modest refusal rate into a far
 	// larger share of writes that were never even attempted.
 	defaultFillRefusalOpenFor = 1 * time.Second
+	// A node that runs past our write budget is the same "busy" condition as a
+	// 503, detected one hop earlier, so it earns the same short stand-down. It
+	// still has to happen defaultOpenAfter times in a row to earn one at all:
+	// an isolated slow chunk says nothing about the endpoint, and opening a
+	// window on it would cost every chunk behind it in the same burst.
+	defaultFillSlowOpenFor = 1 * time.Second
 	// Every suppression window above is a fixed duration, and a fleet of hosts
 	// that all back off for exactly the same interval comes back at exactly the
 	// same instant. The node refuses the resulting wall, every host opens an
@@ -81,6 +87,11 @@ const (
 	fillFailureTransport fillFailureClass = iota
 	// fillFailureAdmission is a refusal to start work now (HTTP 503/429).
 	fillFailureAdmission
+	// fillFailureSlow is a write the endpoint did not complete inside our own
+	// budget. Like transport it accumulates toward the consecutive threshold,
+	// because one slow chunk is noise; unlike transport it then opens only the
+	// short busy window, because "slow" and "refusing" are the same condition.
+	fillFailureSlow
 	// fillFailureCapacity is HTTP 507: the node is full. Other chunks will not
 	// fare better, so back off for the full window immediately.
 	fillFailureCapacity
@@ -88,6 +99,37 @@ const (
 	// is healthy and the next chunk may well be accepted, so open no window.
 	fillFailureChunk
 )
+
+// classifyFillRequestErr maps a failed fill *request* to its suppression class,
+// and says whether the endpoint should be blamed for it at all.
+//
+// The distinction that matters is between an endpoint we could not reach and an
+// endpoint that simply did not finish inside our own write budget. A node that
+// runs past FillTimeout is busy, which is the same condition it reports
+// explicitly as 503 + Retry-After: 1 — the difference is only whether we or it
+// noticed first. Charging that to the transport class stood the whole endpoint
+// down for defaultFillOpenFor after defaultOpenAfter of them, so three slow
+// writes silenced every fill for the next 30 s. A producer publishing a memory
+// snapshot emits thousands of chunks over tens of seconds, so one such window
+// swallowed a contiguous slice of a single sandbox's dump and left those chunks
+// out of the region for good.
+//
+// Treating the timeout as its own short-window class is safe because a node that is reachable
+// but genuinely wedged fails its *reads* too, and availableForFill already
+// honours the read circuit — so the long stand-down still happens, just on the
+// evidence that actually implies it.
+//
+// A caller that walked away teaches us nothing about the endpoint, so it is not
+// blamed at all.
+func classifyFillRequestErr(parent context.Context, err error) (fillFailureClass, bool) {
+	if parent.Err() != nil {
+		return 0, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fillFailureSlow, true
+	}
+	return fillFailureTransport, true
+}
 
 // classifyFillStatus maps a cache-node response to its suppression class.
 // 401/403 are deliberately not fillFailureChunk: an expired or wrong grant is
@@ -196,10 +238,13 @@ type endpointState struct {
 	// cache node must not poison its healthy read circuit, but producers also
 	// must not pay one timeout for every chunk after a node stops accepting PUTs.
 	fillOpenUntil time.Time
-	// fillFailures counts *consecutive transport-class* fill failures only, so
-	// a healthy node is not stood down by one unlucky reset — the same rule the
-	// foreground read circuit has always used. Admission and capacity refusals
-	// carry their own explicit windows and do not accumulate here.
+	// fillFailures counts consecutive transport- and slow-class fill failures,
+	// so a healthy node is not stood down by one unlucky reset or one slow
+	// chunk — the same rule the foreground read circuit has always used. The
+	// two classes share the counter because both are endpoint health; they
+	// differ only in how long the window they eventually open lasts. Admission
+	// and capacity refusals carry their own explicit windows and never
+	// accumulate here.
 	fillFailures int
 }
 
@@ -276,6 +321,11 @@ func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openA
 		e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
 	case fillFailureAdmission:
 		e.fillOpenUntil = now.Add(window(defaultFillRefusalOpenFor))
+	case fillFailureSlow:
+		e.fillFailures++
+		if e.fillFailures >= openAfter {
+			e.fillOpenUntil = now.Add(window(defaultFillSlowOpenFor))
+		}
 	default:
 		e.fillFailures++
 		if e.fillFailures >= openAfter {
@@ -352,6 +402,11 @@ type Metrics struct {
 	FillsStored    uint64
 	FillsDropped   uint64
 	FillErrors     uint64
+	// FillTimeouts counts fills the endpoint did not complete inside the write
+	// budget. They are a subset of FillErrors, broken out because a rising
+	// timeout rate is the leading indicator of a node under write pressure and
+	// is otherwise indistinguishable from a node that is refusing or unreachable.
+	FillTimeouts uint64
 	// FillsSuppressed counts fills that were never put on the wire because the
 	// endpoint's write window (or its read circuit) was open. Kept apart from
 	// FillErrors so an operator can tell "the node refused our writes" from
@@ -367,6 +422,7 @@ type counters struct {
 	fillsQueued, fillsCoalesced      atomic.Uint64
 	fillsStored                      atomic.Uint64
 	fillsDropped, fillErrs           atomic.Uint64
+	fillTimeouts                     atomic.Uint64
 	fillsSuppressed                  atomic.Uint64
 	corruptions, slowResponses       atomic.Uint64
 }
@@ -554,6 +610,7 @@ func (c *Client) Snapshot() Metrics {
 		FillsCoalesced: c.metrics.fillsCoalesced.Load(),
 		FillsStored:    c.metrics.fillsStored.Load(), FillsDropped: c.metrics.fillsDropped.Load(),
 		FillErrors:      c.metrics.fillErrs.Load(),
+		FillTimeouts:    c.metrics.fillTimeouts.Load(),
 		FillsSuppressed: c.metrics.fillsSuppressed.Load(),
 		Corruptions:     c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
 	}
@@ -784,6 +841,12 @@ func (c *Client) recordFillOutcome(err error) {
 		c.metrics.fillsSuppressed.Add(1)
 	default:
 		c.metrics.fillErrs.Add(1)
+		// A timeout is still a fill error; it is additionally counted on its own
+		// so "the node is slow" is separable from "the node is unreachable or
+		// refusing", which FillErrors alone can never distinguish.
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.metrics.fillTimeouts.Add(1)
+		}
 	}
 }
 
@@ -870,7 +933,9 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	req.ContentLength = int64(len(fill.blob))
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
-		ep.fillFailure(time.Now(), fillFailureTransport, c.openAfter, c.window)
+		if class, blame := classifyFillRequestErr(parent, err); blame {
+			ep.fillFailure(time.Now(), class, c.openAfter, c.window)
+		}
 		return err
 	}
 	defer resp.Body.Close()
