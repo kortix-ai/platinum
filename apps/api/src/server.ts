@@ -45,6 +45,8 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { juicefsRecoveryAdminRoute } from './api/juicefsRecoveryAdmin';
+import { juicefsRecoveryResolveRoute } from './api/juicefsRecoveryResolve';
+import { startJuicefsParkedVolumeNotices } from './juicefsParkedRecovery';
 import { providersRoute } from './api/providers';
 import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
 import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
@@ -1973,6 +1975,8 @@ app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + 
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
 app.route('/v1/admin', juicefsRecoveryAdminRoute);
+// super-admin only — discharge a Shared Volume delete parked for manual recovery.
+app.route('/v1/admin', juicefsRecoveryResolveRoute);
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // SDK compatibility endpoints carry their own header-aware authentication and
@@ -3394,6 +3398,9 @@ regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
   startHostReachabilityProbe();
+  // Keeps `deletion_error` truthful about deletes parked for manual recovery.
+  // Leader-only: it is a fleet-wide sweep over one table, not per-process work.
+  startJuicefsParkedVolumeNotices();
 });
 // Memory self-watch. Deliberately NOT a leader singleton: every colour has its
 // own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08
