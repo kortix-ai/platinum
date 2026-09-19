@@ -16,7 +16,7 @@ juicefs_metadata_identity() {
   case "$authority_path" in */*) ;; *) return 1;; esac
   authority=${authority_path%%/*}
   database=${authority_path#*/}
-  [ "$database" = juicefs_dev ] || return 1
+  case "$database" in juicefs_dev|juicefs_staging|juicefs_prod) ;; *) return 1;; esac
   case "$authority" in *@*) ;; *) return 1;; esac
   userinfo=${authority%@*}
   hostport=${authority##*@}
@@ -59,7 +59,7 @@ juicefs_metadata_identity() {
   # small metadata-role connection budget. Keep one client at four open / one
   # idle connection; larger pools can starve another healthy host.
   [ "$max_open" -le 4 ] && [ "$max_idle" -le "$max_open" ] && [ "$max_life" -le 86400 ] || return 1
-  printf '%s://%s@%s%s/juicefs_dev?sslmode=%s&sslrootcert=%s&max_open_conns=%s&max_idle_conns=%s&max_life_time=%s' "$scheme" "$role" "$host" "${port:+:$port}" "$sslmode" "$sslrootcert" "$max_open" "$max_idle" "$max_life"
+  printf '%s://%s@%s%s/%s?sslmode=%s&sslrootcert=%s&max_open_conns=%s&max_idle_conns=%s&max_life_time=%s' "$scheme" "$role" "$host" "${port:+:$port}" "$database" "$sslmode" "$sslrootcert" "$max_open" "$max_idle" "$max_life"
 }
 
 juicefs_canonical_endpoint() {

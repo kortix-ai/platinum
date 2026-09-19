@@ -99,15 +99,20 @@ if [ "$VOLUME_ENV_MODE" != configure ] && [ -n "$JUICEFS_ENV_FILE" ]; then
   echo "PT_HOST_JUICEFS_ENV_FILE is valid only in configure mode"; exit 2
 fi
 if [ -n "$JUICEFS_ENV_FILE" ]; then
-  [ "${PT_HOST_DEPLOY_ENVIRONMENT:-}" = Development ] && [ "${PT_HOST_DEPLOY_BRANCH:-}" = main ] \
-    || { echo "PT_HOST_JUICEFS_ENV_FILE is permitted only for a Development/main host roll"; exit 2; }
+  case "${PT_HOST_DEPLOY_ENVIRONMENT:-}:${PT_HOST_DEPLOY_BRANCH:-}" in
+    Development:main) juicefs_expected_environment=development ;;
+    Staging:staging) juicefs_expected_environment=staging ;;
+    Production:prod) juicefs_expected_environment=production ;;
+    *) echo "JuiceFS carrier environment/release branch mismatch"; exit 2 ;;
+  esac
   [ -f "$JUICEFS_ENV_FILE" ] && [ ! -L "$JUICEFS_ENV_FILE" ] \
     || { echo "PT_HOST_JUICEFS_ENV_FILE must be a regular, non-symlink file"; exit 2; }
+  grep -qx "PT_JUICEFS_ENVIRONMENT=$juicefs_expected_environment" "$JUICEFS_ENV_FILE" || { echo "JuiceFS carrier lane mismatch"; exit 2; }
   "$REPO_ROOT/infra/scripts/apply-host-juicefs-env.sh" --validate "$JUICEFS_ENV_FILE" >/dev/null
   if [ "$(sed -n 's/^PT_JUICEFS_VOLUMES_ENABLED=//p' "$JUICEFS_ENV_FILE" | tail -1)" != 1 ]; then
     echo "a configure carrier must enable JuiceFS; retraction belongs to disable mode"; exit 2
   fi
-  log "Development JuiceFS host config carrier present (values redacted)"
+  log "JuiceFS host config carrier present (values redacted)"
 	[ -x dist/juicefs ] && [ -f dist/juicefs.sha256 ] && [ ! -L dist/juicefs.sha256 ] \
 	  || { echo "dist/juicefs and its digest are required for a JuiceFS configure roll"; exit 2; }
 	grep -Eq '^[0-9a-f]{64}[[:space:]]+' dist/juicefs.sha256 \
@@ -242,9 +247,9 @@ for H in "${HOSTS[@]}"; do
     juicefs_carrier='$remote_juicefs_env'
     # Interpolate the caller-selected lane once, outside the remote shell's
     # environment. Every JuiceFS mutation below is then explicitly confined to
-    # the Development roll; Staging/Production leave existing units and
-    # credentials untouched.
-    juicefs_development_roll='${PT_HOST_DEPLOY_ENVIRONMENT:-}'
+    # its explicitly configured deployment lane. Preserve rolls leave units
+    # and credentials untouched.
+    juicefs_deployment_roll='${PT_HOST_DEPLOY_ENVIRONMENT:-}'
     expected_agent='${want:-}'
     expected_shared_fingerprint='${PT_EXPECT_SHARED_VOLUME_FINGERPRINT:-}'
     expected_shared_gateway_v='${PT_EXPECT_SHARED_VOLUME_GATEWAY_V:-0}'
@@ -323,7 +328,7 @@ for H in "${HOSTS[@]}"; do
         /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
       echo \"    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready\"
     fi
-    # JuiceFS is an optional Development capability and obeys the same
+    # JuiceFS is an optional capability and obeys the same
     # preserve/configure/disable contract as the Shared Volume config above.
     # An ordinary binary roll carries no carrier, changes no unit and no
     # credential: it lands here only to say so.
@@ -339,12 +344,12 @@ for H in "${HOSTS[@]}"; do
       juicefs_carrier=''
       mode=\$(sudo stat -c '%a' /etc/platinum/juicefs.env)
       [ \"\$mode\" = 600 ] || { echo \"    GATE FAIL: JuiceFS env is not mode 0600\"; exit 28; }
-      echo \"    Development JuiceFS config gate: root-only carrier installed\"
+      echo \"    JuiceFS config gate: root-only carrier installed\"
       # Read the gate back from the file that was just written, on the host.
       # The deploy runner's copy is already gone by here, and a host that
       # refused part of the carrier must not be converged as if it had not.
       juicefs_enabled=\$(sudo sed -n 's/^PT_JUICEFS_VOLUMES_ENABLED=//p' /etc/platinum/juicefs.env 2>/dev/null | tail -1)
-      if [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
+      if [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
         # Prerequisites converge BEFORE either agent binary is replaced, so a
         # first-enable failure leaves the running process and its on-disk
         # executable on the old known-good version.
@@ -356,7 +361,7 @@ for H in "${HOSTS[@]}"; do
         # Existing Ubuntu 24.04 hosts did not run the fresh installer after the
         # JuiceFS feature was introduced. Reconcile and prove the narrow
         # fusermount3 local include before any mount unit is enabled.
-        sudo env PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=development DATA_ROOT=/var/platinum/data \
+        sudo env PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=${juicefs_expected_environment:-} DATA_ROOT=/var/platinum/data \
           /opt/platinum/infra/scripts/configure-fusermount-apparmor.sh
       fi
     elif [ \"\$volume_mode\" = disable ] && sudo test -f /etc/platinum/juicefs.env; then
@@ -405,7 +410,7 @@ for H in "${HOSTS[@]}"; do
       residual=\$(sudo grep -c '^PT_JUICEFS_' /etc/platinum/juicefs.env)
       [ \"\$residual\" -eq 1 ] || { echo \"    GATE FAIL: JuiceFS config still present after explicit disable\"; exit 28; }
       sudo rm -f /etc/platinum/juicefs-meta-password
-      echo \"    Development JuiceFS disabled: mount/timer stopped and host credentials removed\"
+      echo \"    JuiceFS disabled: mount/timer stopped and host credentials removed\"
     else
       echo \"    JuiceFS config: preserved (optional capability is outside this roll)\"
     fi
@@ -477,7 +482,7 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /etc/systemd/system/
-    if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
+    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
       sudo install -m 0644 \
         /opt/platinum/infra/systemd/platinum-juicefs-bootstrap.service \
         /opt/platinum/infra/systemd/platinum-juicefs-mount.service \
@@ -496,23 +501,23 @@ for H in "${HOSTS[@]}"; do
       sudo PT_REPO=/opt/platinum /opt/platinum/infra/scripts/own-root-juicefs-scripts.sh
     fi
     sudo systemctl daemon-reload
-    if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
+    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
       sudo systemctl enable platinum-juicefs-mount >/dev/null
       sudo systemctl enable --now platinum-juicefs-health.timer >/dev/null
       sudo systemctl enable --now platinum-juicefs-meta-backup.timer >/dev/null
     fi
-    if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ] && sudo test -s /var/lib/platinum/juicefs/bootstrap.json; then
+    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ] && sudo test -s /var/lib/platinum/juicefs/bootstrap.json; then
       # Never restart the shared root FUSE client from a host roll. A live
       # bind export and virtiofs transport are pinned to the exact mount
       # generation; only the host-agent's fenced CP recovery protocol may
       # quiesce, repair and rebuild it.
       if sudo systemctl is-active --quiet platinum-juicefs-mount; then
-        echo \"    Development JuiceFS mount gate: existing root client retained without restart\"
+        echo \"    JuiceFS mount gate: existing root client retained without restart\"
       else
-        echo \"    Development JuiceFS root mount is inactive: host remains v0 pending CP-owned guarded recovery\"
+        echo \"    JuiceFS root mount is inactive: host remains v0 pending CP-owned guarded recovery\"
       fi
-    elif [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
-      echo \"    Development JuiceFS bootstrap pending: host remains v0 until the CP-owned bootstrap command succeeds\"
+    elif [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
+      echo \"    JuiceFS bootstrap pending: host remains v0 until the CP-owned bootstrap command succeeds\"
     fi
 
     # The same rsync above updates apps/edge source. Keep its lockfile-pinned

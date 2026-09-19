@@ -1660,7 +1660,7 @@ export const juicefsVolumeRateEvents = pgTable('juicefs_volume_rate_events', {
  * This durable record becomes ready only after the owner records the
  * discovered UUID; host capabilities remain v0/null before that point. */
 export const juicefsFilesystemBootstraps = pgTable('juicefs_filesystem_bootstraps', {
-  namespace: text('namespace').primaryKey(), // fixed: development
+  namespace: text('namespace').primaryKey(), // deployment-owned lane
   bootstrapConfigFingerprint: text('bootstrap_config_fingerprint').notNull(),
   // Full, host-computed mount identity. This is a SHA-256 hash only; raw
   // metadata/object-store/mount configuration remains outside the CP process.
@@ -1679,7 +1679,7 @@ export const juicefsFilesystemBootstraps = pgTable('juicefs_filesystem_bootstrap
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
 }, (t) => ({
-  namespaceCk: check('juicefs_filesystem_bootstraps_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_filesystem_bootstraps_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   fingerprintCk: check('juicefs_filesystem_bootstraps_fingerprint_ck', sql`${t.bootstrapConfigFingerprint} ~ '^[0-9a-f]{64}$'`),
   readyFingerprintCk: check('juicefs_filesystem_bootstraps_ready_config_fingerprint_ck', sql`${t.state} <> 'ready' or ${t.configFingerprint} ~ '^[0-9a-f]{64}$'`),
   stateCk: check('juicefs_filesystem_bootstraps_state_ck', sql`${t.state} in ('uninitialized', 'formatting', 'ready', 'failed')`),
@@ -1702,7 +1702,7 @@ export const juicefsHostEnrollments = pgTable('juicefs_host_enrollments', {
   completedAt: timestamp('completed_at', { withTimezone: true }),
 }, (t) => ({
   namespaceHostPk: primaryKey({ columns: [t.namespace, t.hostId] }),
-  namespaceCk: check('juicefs_host_enrollments_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_host_enrollments_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   stateCk: check('juicefs_host_enrollments_state_ck', sql`${t.state} in ('pending', 'dispatched', 'succeeded', 'failed', 'uncertain')`),
   attemptCk: check('juicefs_host_enrollments_attempt_ck', sql`${t.attempt} >= 0`),
   reconcileIdx: index('juicefs_host_enrollments_reconcile_idx').on(t.state, t.updatedAt)
@@ -1805,7 +1805,7 @@ export const juicefsFilesystemRecoveryEpochs = pgTable('juicefs_filesystem_recov
   rootsFencedAt: timestamp('roots_fenced_at', { withTimezone: true }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-  namespaceCk: check('juicefs_filesystem_recovery_epochs_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_filesystem_recovery_epochs_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   stateCk: check('juicefs_filesystem_recovery_epochs_state_ck', sql`${t.state} in ('quiescing', 'repairing', 'reattaching', 'manual_required', 'completed')`),
   manualCk: check('juicefs_filesystem_recovery_epochs_manual_ck', sql`(${t.state} = 'manual_required' and ${t.manualRequiredAt} is not null) or ${t.state} <> 'manual_required'`),
 }));
@@ -1843,7 +1843,7 @@ export const juicefsTransportClosures = pgTable('juicefs_transport_closures', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
 }, (t) => ({
-  namespaceCk: check('juicefs_transport_closures_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_transport_closures_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   digestCk: check('juicefs_transport_closures_digest_ck', sql`${t.fleetDigest} ~ '^[0-9a-f]{64}$' and ${t.namespaceFingerprint} ~ '^[0-9a-f]{64}$'`),
   stateCk: check('juicefs_transport_closures_state_ck', sql`${t.state} in ('proving','freezing','superseding','reproving','acknowledged','releasing','released','manual_required')`),
   incidentUq: uniqueIndex('juicefs_transport_closures_incident_uq').on(t.namespace, t.incidentId, t.sourceHostId, t.leaseId),
@@ -1880,7 +1880,7 @@ export const juicefsFilesystemRecoveryParticipants = pgTable('juicefs_filesystem
   receiptRefs: jsonb('receipt_refs').notNull().default({}).$type<Record<string, string>>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-  namespaceCk: check('juicefs_filesystem_recovery_participants_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_filesystem_recovery_participants_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   manifestCk: check('juicefs_filesystem_recovery_participants_manifest_ck', sql`${t.quotaRecoveryCount} >= 0 and ${t.rootTransportRecoveryCount} >= 0 and ${t.gitQuotaRecoveryCount} >= 0 and ${t.quotaRecoveryDigest} ~ '^[0-9a-f]{64}$' and ${t.rootTransportRecoveryDigest} ~ '^[0-9a-f]{64}$' and ${t.gitQuotaRecoveryDigest} ~ '^[0-9a-f]{64}$'`),
   refsCk: check('juicefs_filesystem_recovery_participants_refs_ck', sql`jsonb_typeof(${t.commandRefs}) = 'object' and jsonb_typeof(${t.receiptRefs}) = 'object'`),
   observationUq: uniqueIndex('juicefs_filesystem_recovery_participants_observation_uq').on(t.namespace, t.globalIncidentId, t.recoveryLeaseId, t.hostId, t.localIncidentId),
@@ -1908,7 +1908,7 @@ export const juicefsFilesystemRecoveryResourceObligations = pgTable('juicefs_fil
   receiptRefs: jsonb('receipt_refs').notNull().default({}).$type<Record<string, string>>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-  namespaceCk: check('juicefs_filesystem_recovery_resource_obligations_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_filesystem_recovery_resource_obligations_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   kindCk: check('juicefs_filesystem_recovery_resource_obligations_kind_ck', sql`${t.resourceKind} in ('volume_quota','root_transport','git_project_quota')`),
   payloadCk: check('juicefs_filesystem_recovery_resource_obligations_payload_ck', sql`jsonb_typeof(${t.canonicalDeclaration}) = 'object' and jsonb_typeof(${t.localTuple}) = 'object' and jsonb_typeof(${t.commandRefs}) = 'object' and jsonb_typeof(${t.receiptRefs}) = 'object'`),
   obligationUq: uniqueIndex('juicefs_filesystem_recovery_resource_obligations_uq').on(t.namespace, t.globalIncidentId, t.recoveryLeaseId, t.participantHostId, t.participantLocalIncidentId, t.resourceKind, t.resourceId),
@@ -1934,7 +1934,7 @@ export const juicefsFilesystemRecoveryRounds = pgTable('juicefs_filesystem_recov
   invalidatedAt: timestamp('invalidated_at', { withTimezone: true }),
   invalidationReason: text('invalidation_reason'), // late_observation | immutable_set_changed | fleet_changed
 }, (t) => ({
-  namespaceCk: check('juicefs_filesystem_recovery_rounds_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_filesystem_recovery_rounds_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   stateCk: check('juicefs_filesystem_recovery_rounds_state_ck', sql`(${t.state} = 'sealed' and ${t.invalidatedAt} is null and ${t.invalidationReason} is null) or (${t.state} = 'invalidated' and ${t.invalidatedAt} is not null and ${t.invalidationReason} in ('late_observation','immutable_set_changed','fleet_changed'))`),
   digestCk: check('juicefs_filesystem_recovery_rounds_digest_ck', sql`${t.enrolledFleetDigest} ~ '^[0-9a-f]{64}$' and ${t.participantSetDigest} ~ '^[0-9a-f]{64}$' and ${t.obligationSetDigest} ~ '^[0-9a-f]{64}$'`),
   roundUq: uniqueIndex('juicefs_filesystem_recovery_rounds_uq').on(t.namespace, t.globalIncidentId, t.recoveryLeaseId, t.roundNumber),
@@ -2008,7 +2008,7 @@ export const juicefsFilesystemRecoveryEvidenceAttempts = pgTable('juicefs_filesy
   completedAt: timestamp('completed_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-  namespaceCk: check('juicefs_recovery_evidence_attempts_namespace_ck', sql`${t.namespace} = 'development'`),
+  namespaceCk: check('juicefs_recovery_evidence_attempts_namespace_ck', sql`${t.namespace} IN ('development', 'staging', 'production')`),
   requestHashCk: check('juicefs_recovery_evidence_attempts_request_hash_ck', sql`${t.requestHash} ~ '^[0-9a-f]{64}$' and ${t.obligationSnapshotHash} ~ '^[0-9a-f]{64}$'`),
   shapeCk: check('juicefs_recovery_evidence_attempts_shape_ck', sql`jsonb_typeof(${t.expectedRequest}) = 'object' and jsonb_typeof(${t.obligationSnapshot}) = 'object' and octet_length(${t.expectedRequest}::text) <= 16384 and octet_length(${t.obligationSnapshot}::text) <= 2097152`),
   commandCk: check('juicefs_recovery_evidence_attempts_command_ck', sql`${t.commandOp} = 'volume.juicefs_recovery_absence' and ${t.action} = 'prove'`),

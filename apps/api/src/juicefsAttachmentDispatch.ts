@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Desired-state replay for JuiceFS attachments, separate from object-FUSE.
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -238,7 +239,7 @@ export async function dispatchPendingJuicefsAttachments(limit = 50, onlyAttachme
       // inverse edge. A committed root incident is still revalidated through
       // every exact incident/lease/generation field below.
       const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
       const rootEpochActive = !!epoch && epoch.state === 'reattaching' && !!epoch.rootsFencedAt
         && !!epoch.sourceHostId && !!epoch.previousRootGeneration && !!epoch.rootGeneration && !!epoch.agentGeneration;
       const sourceRecoveryHost = rootEpochActive && epoch!.sourceHostId === row.host.id;

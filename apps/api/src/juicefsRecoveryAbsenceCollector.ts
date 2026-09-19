@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 import { createHash } from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -83,7 +84,7 @@ export async function collectJuicefsRecoveryAbsenceCompletion(input: { authentic
   const [located] = await db.select({ id: juicefsFilesystemRecoveryEvidenceAttempts.id, roundId: juicefsFilesystemRecoveryEvidenceAttempts.roundId, hostId: juicefsFilesystemRecoveryEvidenceAttempts.hostId, maintenanceMemberId: juicefsFilesystemRecoveryEvidenceAttempts.maintenanceMemberId }).from(juicefsFilesystemRecoveryEvidenceAttempts).where(eq(juicefsFilesystemRecoveryEvidenceAttempts.commandId, input.commandId)).limit(1);
   if (!located || located.hostId !== input.authenticatedHostId) return { handled: false, acknowledgement: 'unregistered_attempt' };
   return db.transaction(async (tx) => {
-    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     const [round] = await tx.select().from(juicefsFilesystemRecoveryRounds).where(eq(juicefsFilesystemRecoveryRounds.id, located.roundId)).limit(1).for('update');
     const [observation] = await tx.select().from(juicefsFilesystemRecoveryRoundObservations).where(and(eq(juicefsFilesystemRecoveryRoundObservations.roundId, located.roundId), eq(juicefsFilesystemRecoveryRoundObservations.hostId, input.authenticatedHostId))).limit(1).for('update');
     const [member] = await tx.select().from(juicefsFilesystemRecoveryMaintenanceMembers).where(and(eq(juicefsFilesystemRecoveryMaintenanceMembers.id, located.maintenanceMemberId), eq(juicefsFilesystemRecoveryMaintenanceMembers.roundId, located.roundId), eq(juicefsFilesystemRecoveryMaintenanceMembers.hostId, input.authenticatedHostId))).limit(1).for('update');

@@ -702,7 +702,7 @@ func juicefsMetadataIdentity(value string) (string, error) {
 		return "", errors.New("invalid JuiceFS metadata role identity")
 	}
 	database := strings.Trim(u.EscapedPath(), "/")
-	if database != "juicefs_dev" || strings.ContainsAny(database, "\r\n\x00") {
+	if (database != "juicefs_dev" && database != "juicefs_staging" && database != "juicefs_prod") || strings.ContainsAny(database, "\r\n\x00") {
 		return "", errors.New("invalid dedicated JuiceFS metadata database")
 	}
 	query := u.Query()
@@ -763,9 +763,23 @@ func juicefsMetadataIdentity(value string) (string, error) {
 	return strings.ToLower(u.Scheme) + "://" + username + "@" + host + "/" + database + "?sslmode=" + sslmode + "&sslrootcert=" + rootCert + "&max_open_conns=" + strconv.FormatInt(maxOpen, 10) + "&max_idle_conns=" + strconv.FormatInt(maxIdle, 10) + "&max_life_time=" + strconv.FormatInt(maxLife, 10), nil
 }
 
+func juicefsDeploymentLane() string {
+	switch os.Getenv("PT_JUICEFS_ENVIRONMENT") {
+	case "development":
+		return "dev"
+	case "staging":
+		return "staging"
+	case "production":
+		return "prod"
+	default:
+		return ""
+	}
+}
+
 func juicefsConfigFromEnv() (juicefsConfig, error) {
-	if os.Getenv("PT_JUICEFS_ENVIRONMENT") != "development" {
-		return juicefsConfig{}, errors.New("JuiceFS host backend is Development-only")
+	lane := juicefsDeploymentLane()
+	if lane == "" {
+		return juicefsConfig{}, errors.New("JuiceFS host backend requires an explicit deployment environment")
 	}
 	c := juicefsConfig{
 		MetaURL: strings.TrimSpace(os.Getenv("PT_JUICEFS_META_URL")), MetaPasswordFile: strings.TrimSpace(os.Getenv("PT_JUICEFS_META_PASSWORD_FILE")), MetaTLSCAHash: strings.TrimSpace(os.Getenv("PT_JUICEFS_META_TLS_CA_SHA256")),
@@ -808,7 +822,7 @@ func juicefsConfigFromEnv() (juicefsConfig, error) {
 	if !filepath.IsAbs(c.MountRoot) || !filepath.IsAbs(c.CacheDir) || !filepath.IsAbs(c.LogDir) || !filepath.IsAbs(c.MetaPasswordFile) || c.MountRoot == "/" {
 		return juicefsConfig{}, errors.New("JuiceFS paths must be absolute and mount root must not be /")
 	}
-	if c.MountRoot != "/var/lib/platinum/juicefs/dev" || !juicefsPathBelowRoot(c.CacheDir) || !juicefsPathBelowRoot(c.LogDir) || juicefsPathsOverlap(c.MountRoot, c.CacheDir) || juicefsPathsOverlap(c.MountRoot, c.LogDir) || juicefsPathsOverlap(c.CacheDir, c.LogDir) {
+	if c.MountRoot != "/var/lib/platinum/juicefs/"+lane || !juicefsPathBelowRoot(c.CacheDir) || !juicefsPathBelowRoot(c.LogDir) || juicefsPathsOverlap(c.MountRoot, c.CacheDir) || juicefsPathsOverlap(c.MountRoot, c.LogDir) || juicefsPathsOverlap(c.CacheDir, c.LogDir) {
 		return juicefsConfig{}, errors.New("JuiceFS root, cache, and logs must stay under the dedicated Platinum root")
 	}
 	for _, path := range []string{c.MountRoot, c.CacheDir, c.LogDir, c.MetaPasswordFile} {
@@ -820,8 +834,8 @@ func juicefsConfigFromEnv() (juicefsConfig, error) {
 	if err != nil || (metaURL.Scheme != "postgres" && metaURL.Scheme != "postgresql") || metaURL.Host == "" {
 		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must be a PostgreSQL URL")
 	}
-	if strings.Trim(metaURL.Path, "/") != "juicefs_dev" {
-		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must target the dedicated juicefs_dev logical database")
+	if strings.Trim(metaURL.Path, "/") != "juicefs_"+lane {
+		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must target the dedicated deployment-lane logical database")
 	}
 	if metaURL.User == nil || metaURL.User.Username() == "" {
 		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must name the dedicated least-privilege JuiceFS role")

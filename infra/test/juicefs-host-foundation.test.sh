@@ -7,7 +7,7 @@ grep -q 'apply-host-juicefs-env.sh' "$repo/infra/scripts/host-install.sh"
 grep -Eq 'install -m 0755 .*juicefs-with-meta-password\.sh .*/opt/platinum/infra/scripts/' "$repo/infra/scripts/host-install.sh"
 ! grep -q 'source /etc/platinum/juicefs.env' "$repo/infra/scripts/install-juicefs.sh"
 ! grep -q '> /etc/platinum/juicefs.env' "$repo/infra/scripts/host-install.sh"
-grep -q 'installer is Development-only' "$repo/infra/scripts/install-juicefs.sh"
+grep -q 'installer requires a deployment environment' "$repo/infra/scripts/install-juicefs.sh"
 grep -q 'install-juicefs-runtime.sh' "$repo/infra/scripts/install-juicefs.sh"
 grep -q 'UPSTREAM_COMMIT=0b90c7db5a929ae6adc5faad948d108efd2c99f9' "$repo/infra/juicefs-runtime/runtime.lock"
 grep -q 'PATCH_SHA256=' "$repo/infra/juicefs-runtime/runtime.lock"
@@ -311,6 +311,14 @@ if grep -Fq '/var/lib/platinum/juicefs/dev/' "$apparmor_root/local/fusermount3";
   echo 'disabled/non-Development AppArmor output retained a JuiceFS rule' >&2
   exit 1
 fi
+for spec in 'staging staging' 'production prod'; do
+  read -r environment lane <<< "$spec"
+  PT_TEST_APPARMOR_LOG="$parser_log" PT_JUICEFS_APPARMOR_ROOT="$apparmor_root" PT_JUICEFS_APPARMOR_PARSER="$parser" \
+    PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT="$environment" DATA_ROOT=/var/platinum/data \
+    bash "$repo/infra/scripts/configure-fusermount-apparmor.sh"
+  grep -Fq "/var/lib/platinum/juicefs/$lane/" "$apparmor_root/local/fusermount3"
+  ! grep -Fq '/var/lib/platinum/juicefs/dev/' "$apparmor_root/local/fusermount3"
+done
 rm -rf -- "$apparmor_root"
 rm -f -- "$parser_log"
 

@@ -4,6 +4,14 @@ import { advanceJuicefsQuotaRecoveryHandoffs, requestJuicefsQuotaRecoveryHandoff
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 
+// Recovery fixtures below belong to Development; never rely on an ambient lane.
+const priorDeploymentEnvironment = process.env.PT_JUICEFS_ENVIRONMENT;
+beforeAll(() => { process.env.PT_JUICEFS_ENVIRONMENT = 'development'; });
+afterAll(() => {
+  if (priorDeploymentEnvironment === undefined) delete process.env.PT_JUICEFS_ENVIRONMENT;
+  else process.env.PT_JUICEFS_ENVIRONMENT = priorDeploymentEnvironment;
+});
+
 let pg: ReturnType<typeof postgres>, orgId: string, hostId: string, sandboxId: string, templateId: string;
 let bootstrapCreated = false;
 let n = 0; const id = (kind: string) => `jfhand_${kind}_${process.pid}_${n++}`;

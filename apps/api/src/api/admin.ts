@@ -1,3 +1,4 @@
+import { juicefsNamespace, juicefsEnvironmentEnabled } from '../juicefsEnvironment';
 // Admin endpoints under /internal/admin/. All routes return JSON — the React
 // dashboard in apps/web/index.html consumes the .json variants exclusively.
 // The earlier htmx-style HTML fragment endpoints (/hosts, /sandboxes, /billing,
@@ -367,13 +368,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
-  // Development-only JuiceFS operator projection. This endpoint intentionally
+  // Lane-specific JuiceFS operator projection. This endpoint intentionally
   // has no metadata URL, database role/credentials, object storage coordinate,
   // host filesystem root, cache directory or tenant file/path. The browser
   // receives only admission state and bounded aggregate health.
   .get('/juicefs.json', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) {
-      return c.json({ development_only: true, state: 'unavailable', reason: 'development_environment_required' });
+    if (!juicefsEnvironmentEnabled()) {
+      return c.json({ environment: null, state: 'unavailable', reason: 'juicefs_environment_required' });
     }
     const [bootstrap] = await db.select({
       state: juicefsFilesystemBootstraps.state,
@@ -386,7 +387,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       updatedAt: juicefsFilesystemBootstraps.updatedAt,
       completedAt: juicefsFilesystemBootstraps.completedAt,
     }).from(juicefsFilesystemBootstraps)
-      .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+      .where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
     const expectedFingerprint = await readyJuicefsConfigFingerprint();
     const expectedBootstrapFingerprint = juicefsBootstrapConfigFingerprint();
     const expectedStorageIdentityHash = bootstrap?.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap.storageIdentityHash)
@@ -684,7 +685,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ORDER BY updated_at DESC
        LIMIT 50`);
     return c.json({
-      development_only: true,
+      environment: juicefsNamespace(),
       flags: {
         juicefs_volumes_enabled: cfgBool(K.JUICEFS_VOLUMES_ENABLED),
         juicefs_multi_rw_enabled: cfgBool(K.JUICEFS_MULTI_RW_ENABLED),
@@ -755,7 +756,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/flags', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     let body: z.infer<typeof JuicefsFlagsBody>;
     try { body = JuicefsFlagsBody.parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
     const auth = c.get('auth'); const actor = auth?.apiKeyId ?? auth?.role ?? 'admin';
@@ -775,7 +776,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/emergency-write-lock', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     let body: { enabled: boolean };
     try { body = z.object({ enabled: z.boolean() }).strict().parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
     const auth = c.get('auth');
@@ -787,7 +788,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/tiers/:tier', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     const tier = c.req.param('tier');
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(tier)) return c.json({ error: 'invalid tier' }, 400);
     let patch: JuicefsLimitPatch;
@@ -801,7 +802,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/orgs/:orgId', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     const orgId = c.req.param('orgId');
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid organization id' }, 400);
     let body: z.infer<typeof JuicefsOrgBody>;

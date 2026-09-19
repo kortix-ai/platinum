@@ -7473,7 +7473,7 @@ const JUICEFS_ADMIN_FLAG_DEFS = [
   ['juicefsBillingEvidenceEnabled', 'juicefs_billing_evidence_enabled', 'billing evidence'],
 ];
 
-// Development-only operator rail. It does not reuse the generic config editor:
+// Deployment-specific operator rail. It does not reuse the generic config editor:
 // its server endpoints row-lock and merge only JuiceFS fields, preserving every
 // Local/object-FUSE/tier attribute even when two panels edit concurrently.
 const JuicefsAdminView = ({ token }) => {
@@ -7526,14 +7526,14 @@ const JuicefsAdminView = ({ token }) => {
   };
   if (loading && !data) return html`<div class="p-4"><${Spinner} /></div>`;
   if (err && !data) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
-  if (data?.state === 'unavailable') return html`<div class="p-4"><div class="rounded border border-amber-900/60 bg-amber-950/15 p-3 text-xs text-amber-200"><div class="font-medium">JuiceFS is unavailable</div><div class="mt-1 text-amber-200/70">This operator surface only activates on the Development control plane. No gates or limits can be changed here.</div></div></div>`;
+  if (data?.state === 'unavailable') return html`<div class="p-4"><div class="rounded border border-amber-900/60 bg-amber-950/15 p-3 text-xs text-amber-200"><div class="font-medium">JuiceFS is unavailable</div><div class="mt-1 text-amber-200/70">This control plane has no JuiceFS deployment environment configured. No gates or limits can be changed here.</div></div></div>`;
   const flags = data?.flags || {};
   const hosts = data?.hosts || [];
   const summary = data?.summary || {};
   return html`<div class="space-y-5">
     ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
     <div class="rounded border border-violet-900/50 bg-violet-950/10 p-3">
-      <div class="flex items-start gap-3"><div><div class="text-[11px] uppercase tracking-wider text-violet-300">JuiceFS Shared Volumes · Development</div><div class="text-[10px] text-zinc-500 mt-1">Every gate defaults off. Zero limits disable the matching operation; grants are explicit per organization.</div></div>
+      <div class="flex items-start gap-3"><div><div class="text-[11px] uppercase tracking-wider text-violet-300">JuiceFS Shared Volumes</div><div class="text-[10px] text-zinc-500 mt-1">Every gate defaults off. Zero limits disable the matching operation; grants are explicit per organization.</div></div>
       <button class=${'btn-secondary ml-auto text-[11px] ' + (flags.emergency_write_lock ? '!border-red-800 !text-red-300' : '')} disabled=${busy === 'write lock'} onClick=${() => call('/internal/admin/juicefs/emergency-write-lock', { enabled: !flags.emergency_write_lock }, 'write lock')}>${flags.emergency_write_lock ? 'unlock writes' : 'emergency read-only lock'}</button></div>
       <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2 mt-3">${JUICEFS_ADMIN_FLAG_DEFS.map(([bodyKey, flagKey, label]) => { const enabled = flags[flagKey] === true; return html`<button key=${flagKey} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-violet-800 bg-violet-950/30' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === label} onClick=${() => call('/internal/admin/juicefs/flags', { [bodyKey]: !enabled }, label)}><div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-violet-300' : 'text-zinc-600')}>${enabled ? 'enabled' : 'disabled'}</div></button>`; })}</div>
     </div>
@@ -7571,7 +7571,7 @@ const SETTINGS_SUBS = [
   { id: 'volume-capacity', label: 'volume capacity', hint: 'customer maximum · create default' },
   { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
   { id: 'local-volumes', label: 'local volumes', hint: 'host disk · hard limits' },
-  { id: 'juicefs-volumes', label: 'JuiceFS · development', hint: 'distributed POSIX · default off' },
+  { id: 'juicefs-volumes', label: 'JuiceFS', hint: 'distributed POSIX · default off' },
 ];
 
 const NAV = [
@@ -7608,7 +7608,7 @@ const NAV = [
     { id: 'volume-capacity', label: 'volume capacity' },
     { id: 'shared-volumes', label: 'shared volumes' },
     { id: 'local-volumes',  label: 'local volumes' },
-    { id: 'juicefs-volumes', label: 'JuiceFS · development' },
+    { id: 'juicefs-volumes', label: 'JuiceFS' },
   ] },
 ];
 
@@ -7769,7 +7769,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           ${current === 'volume-capacity' && html`<${Card} title="volume capacity · customer maximum"><${VolumeCapacityView} token=${token} /><//>`}
           ${current === 'shared-volumes' && html`<${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//>`}
           ${current === 'local-volumes'  && html`<${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//>`}
-          ${current === 'juicefs-volumes' && html`<${Card} title="JuiceFS Shared Volumes · Development"><${JuicefsAdminView} token=${token} /><//>`}
+          ${current === 'juicefs-volumes' && html`<${Card} title="JuiceFS Shared Volumes"><${JuicefsAdminView} token=${token} /><//>`}
           ${current === 'runtime'        && html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
         </div>`;
       }
