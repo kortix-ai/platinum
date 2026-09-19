@@ -1,0 +1,39 @@
+{
+  "schema": "uvbench/config/v1",
+  "id": "local-xfs",
+  "label": "Local Volume on host XFS (kalam)",
+  "hosts": [
+    "kalam"
+  ],
+  "volume_type": "local",
+  "close_implies": "D1",
+  "failure_domain": "kalam-chassis",
+  "failure_domain_verified": true,
+  "rungs": {
+    "D0": {
+      "state": "measurable",
+      "observer": "fsload"
+    },
+    "D1": {
+      "state": "measurable",
+      "observer": "fsload"
+    },
+    "D2": {
+      "state": "unavailable",
+      "reason": "single node, no replica; nothing to place on a second failure domain"
+    },
+    "D3": {
+      "state": "unavailable",
+      "reason": "Local Volumes have no object-store tier"
+    },
+    "V1": {
+      "state": "unavailable",
+      "reason": "Local Volumes attach to one sandbox on one host; no cross-host reader exists"
+    },
+    "V2": {
+      "state": "measurable",
+      "observer": "k6"
+    }
+  },
+  "volume_driver": "local"
+}

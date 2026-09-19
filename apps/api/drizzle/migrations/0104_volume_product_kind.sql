@@ -1,0 +1,14 @@
+-- ONE CUSTOMER-FACING KIND.
+--
+-- `driver` names the storage engine and stays exactly as it is: it is the
+-- operational truth the admin panel and the host fleet need. `kind` is the
+-- product word a tenant reads. Every row written from here on is a plain
+-- 'volume'; NULL is the durable evidence that a row predates the unification,
+-- and only those rows are badged 'local-legacy' / 'shared-object-legacy',
+-- derived from their driver at read time.
+--
+-- Deliberately nullable, with no default and no backfill. A default would
+-- rewrite history and erase the only signal that separates a legacy row from a
+-- new one, and the whole point of the column is to stop deriving that answer
+-- from the engine name.
+ALTER TABLE "volumes" ADD COLUMN "kind" text;

@@ -1,0 +1,5 @@
+1	PASS	stopped→running; /mnt/data remounted; sha256 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 unchanged
+2	PASS	volume returned to 'available' 2 s after the sandbox delete; re-mounted in sbx_01M2VV1HWT0KG7T559NWQRNR1Q, sha256 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 unchanged
+3	FAIL	state=available count=0 sha_before=420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 sha_after=sha256sum:
+3b	FAIL	detach left the volume 'attached' after 150 s while the guest already shows NOT-MOUNTED; attachment row: attached | ch remove-device: exit status 1: [2026-09-19T03:23:53Z ERROR cloud_hypervisor] Fatal error: HttpApiClient(ServerResponse(InternalServerError, Some("[\"Error from API\",\"The device could not be removed from the VM\",\"Error from device manager\",\"Failed to find device corresponding to the given identifier\"]"))); a fresh sandbox asking for it got HTTP 409
+4	SKIPPED	harness: the in-guest writer was not demonstrably running at detach time (1 -> 1 lines); a detach against an idle mount would not test this case

@@ -44,6 +44,8 @@ __all__ = [
     "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
     "ALL_TRAFFIC",
     "serialize_network",
+    # volume capacity — GiB (2**30 bytes) everywhere
+    "VOLUME_GIB_BYTES", "volume_gib_to_bytes", "volume_size_gib",
 ]
 
 # Default per-request timeout (seconds). Share/file bulk I/O overrides per call.
@@ -51,6 +53,46 @@ _DEFAULT_TIMEOUT = 60.0
 _SHARE_TIMEOUT = 5 * 60.0
 
 _Bytes = Union[bytes, bytearray, str]
+
+
+#: 2**30 bytes. The wire field is ``size_gb`` and the ``gb`` is a frozen legacy
+#: spelling: it has always meant gibibytes, never 10**9 bytes.
+VOLUME_GIB_BYTES = 1024 ** 3
+
+
+def volume_gib_to_bytes(gib: int) -> int:
+    """GiB (2**30 bytes) -> bytes, so no caller reaches for 10**9 by accident."""
+    return gib * VOLUME_GIB_BYTES
+
+
+def volume_size_gib(volume: dict[str, Any]) -> Optional[int]:
+    """Declared capacity in GiB (2**30 bytes), under a name that says the unit.
+
+    Prefers ``capacity.gib`` and falls back to the frozen ``size_gb`` field,
+    which means the same thing and is what an older control plane sends.
+    """
+    capacity = volume.get("capacity")
+    if isinstance(capacity, dict) and isinstance(capacity.get("gib"), int):
+        return cast(int, capacity["gib"])
+    size = volume.get("size_gb")
+    return size if isinstance(size, int) else None
+
+
+def _volume_create_size_gib(size_gb: Optional[int], size_gib: Optional[int]) -> Optional[int]:
+    """``size_gib`` and ``size_gb`` name the same number (GiB, 2**30 bytes).
+
+    Refuse rather than pick a winner when both arrive with different values: a
+    silent choice there is a volume of the wrong size.
+    """
+    if size_gib is None:
+        return size_gb
+    if size_gb is not None and size_gb != size_gib:
+        raise PlatinumError(
+            0, None,
+            "volume create received both size_gib and size_gb with different values; "
+            "they are the same field (GiB, 2**30 bytes)",
+            "invalid_volume_size")
+    return size_gib
 
 
 def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
@@ -588,20 +630,37 @@ class _Volumes:
         self.git = _GitWorkspaces(client)
 
     def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-               size_gb: Optional[int] = None, inode_quota: Optional[int] = None,
+               size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
                mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
                host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Create a named Local or Shared Volume.
+
+        ``size_gib`` and ``size_gb`` are the same field: capacity in GiB
+        (2**30 bytes). ``size_gib`` is the spelling to reach for in new code;
+        the wire name keeps its frozen ``gb``.
 
         ``mount_path``/host selection apply to Local Volumes. Attach Shared
         Volumes with :meth:`attach` or pass explicit ``volumes`` descriptors
         to ``sandboxes.create``.
         """
         return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
-                               json=_compact({"name": name, "type": type, "driver": driver, "size_gb": size_gb,
+                               json=_compact({"name": name, "type": type, "driver": driver,
+                                              "size_gb": _volume_create_size_gib(size_gb, size_gib),
                                               "inode_quota": inode_quota, "mount_path": mount_path,
                                               "sandbox_id": sandbox_id, "host_id": host_id}),
                                headers=_volume_idempotency_headers(idempotency_key)))
+
+    def limits(self) -> dict[str, Any]:
+        """The effective capacity policy for this organization.
+
+        Read this instead of hardcoding a maximum: a client-side constant
+        drifts the moment an operator moves the server-side limit, and the
+        customer then meets the ceiling as a failed request rather than as a
+        disabled control. Capacity is in GiB (2**30 bytes); exceeding
+        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max`` with the
+        requested and permitted sizes on the error body.
+        """
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/limits"))
 
     def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
@@ -674,6 +733,57 @@ class _Volumes:
         """Queue a read-only JuiceFS logical-byte/inode reconciliation."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
                                headers=_volume_idempotency_headers(idempotency_key)))
+
+    # ── Durability: what is safe, and how you would know ──────────────────
+    #
+    # A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
+    # is already accepted by the durable store, so there is nothing to drain:
+    # the receipt names exactly what it covers and records whether that
+    # coverage could be confirmed. It takes no lock and blocks no writer.
+
+    def sync_status(self, volume_id: str) -> dict[str, Any]:
+        """Durability status: per-attachment write state and the last receipt.
+
+        ``state`` is ``verified`` if and ONLY if a SETTLED barrier receipt of
+        the volume's CURRENT generation proves it. A healthy attachment is not
+        proof, and a receipt taken before a restore replaced the contents is
+        reported as superseded (``last_settled_barrier.current`` false) rather
+        than as proof. ``unverifiable`` means this volume has no remote durable
+        store to verify against.
+
+        Every write state uses the same three words: ``buffered``
+        (``not-observable`` — nothing in the API can see a sandbox's page
+        cache), ``durable``, and ``replicated`` (``unavailable``: one region,
+        one bucket, one copy, reported as a state rather than as 0 or by
+        omission).
+        """
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
+
+    def barrier(self, volume_id: str, *, idempotency_key: str) -> dict[str, Any]:
+        """Take a durability barrier and return its receipt.
+
+        The key is REQUIRED and is never invented for you: a receipt is
+        something you keep and quote later, so a lost response has to recover
+        the SAME receipt instead of taking a second one covering a different
+        instant.
+
+        A ``pending`` receipt is not a failure — poll it with
+        :meth:`get_barrier`. An ``uncertain`` one means the check could not be
+        completed; it is neither success nor failure, and taking another
+        barrier will not turn it into either.
+        """
+        if not idempotency_key or not idempotency_key.strip():
+            raise ValueError("idempotency_key is required for a durability barrier; keep it and resend it to recover the same receipt")
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+                               json={}, headers=_volume_idempotency_headers(idempotency_key)))
+
+    def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
+        """Read one barrier receipt; the server-side wait is capped at 5 s."""
+        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
+            raise ValueError("wait_ms must be an integer from 0 through 5000")
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
+            query={"wait_ms": wait_ms}))
 
     def get_operation(self, operation_id: str, *, wait_ms: int = 0,
                       timeout: Optional[float] = None) -> dict[str, Any]:

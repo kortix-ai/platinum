@@ -1,0 +1,3 @@
+# Run outputs are artifacts, not source.
+*
+!.gitignore

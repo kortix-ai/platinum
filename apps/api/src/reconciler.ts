@@ -45,6 +45,7 @@ import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
 import { findVolumeMountPathCollision } from './volumeMountPaths';
+import { reconcileVolumeBarriers } from './volumeDurability';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
@@ -4881,6 +4882,272 @@ export async function reconcileTerminalLocalVolumeLeases(client: any = db): Prom
   return rows.map((row) => row.id);
 }
 
+/**
+ * How long an inconsistency must have STOOD STILL before this pass acts on it.
+ *
+ * Deliberately layered on top of evidence that is already slow to produce: the
+ * phantom reaper will not write `failed-start` until a sandbox has been absent
+ * from 60 s of heartbeats (PHANTOM_ABSENCE_MS), and the synthetic CH-death path
+ * only writes it when the agent itself reports the process gone. Two more
+ * minutes on top of that is not a liveness test — it is a margin against the
+ * ONE case this pass could get wrong, which is a row observed mid-write by
+ * another writer whose transaction had not committed yet.
+ */
+export const ORPHAN_VOLUME_ATTACHMENT_GRACE_SECONDS = 120;
+
+/** A live attachment this pass has settled, with the evidence it acted on. */
+export type SettledOrphanVolumeAttachment = {
+  attachmentId: string;
+  volumeId: string;
+  sandboxId: string;
+  sandboxState: string;
+  reason: 'sandbox_deleted' | 'lease_already_released';
+};
+
+/**
+ * Settle a live volume attachment that no live sandbox can still be holding.
+ *
+ * THE DEFECT. A host-level SIGKILL of `cloud-hypervisor` is reported to the CP
+ * as a synthetic CH-death (api/hosts.ts). That path flips the sandbox to
+ * `failed-start` and releases the Local Volume PROJECTION — `volumes.state`
+ * becomes `available`, `attached_to` becomes NULL — but it never touches
+ * `volume_attachments`. The row stays live (`detached_at IS NULL`, state
+ * `attached`), so `GET /v1/volumes/:id` answers `state: available` together
+ * with `attachment_count: 1`: the volume advertises itself as free while still
+ * carrying an attachment. The next attach then collides with
+ * `volume_attachments_one_live_rw_per_legacy_volume_uq` and is refused, and
+ * nothing clears it short of deleting the sandbox.
+ *
+ * WHAT COUNTS AS EVIDENCE. This repository has already reaped four live
+ * customer VMs (prod, 2026-09-16, node-5) because one control-plane pass
+ * concluded a sandbox was gone from a single partial view. So absence is never
+ * the input here. Two DURABLE facts qualify a row, both read from the
+ * `sandboxes` table, and each one is independently sufficient:
+ *
+ *   (A) `sandbox_deleted` — `deleted_at IS NOT NULL OR state = 'deleted'`.
+ *       Terminal and irreversible: nothing un-deletes a sandbox. The delete
+ *       handler already settles these rows inline; this is the safety net for
+ *       a CP that died between its two writes.
+ *
+ *   (B) `lease_already_released` — the sandbox is in `failed-start` AND the
+ *       control plane has ALREADY published the volume as free to every other
+ *       caller (`volumes.attached_to` no longer names this sandbox, or
+ *       `volumes.state` is no longer `attached`).
+ *
+ * WHY (B) IS NOT A REAP. `failed-start` is a recoverable state in this API —
+ * `/start` retries it when `started_at` is set and `/resize` cold-boots it from
+ * its own overlay — and `reconcileTerminalLocalVolumeLeases` above is explicit
+ * that such a sandbox KEEPS its ext4 image. Branch (B) does not contradict
+ * that, because it never takes a lease away: it only fires where the lease is
+ * already gone. Once the volume reads `available`, a competing attach can be
+ * admitted at any moment; the surviving attachment row protects nothing and
+ * does nothing except refuse that attach with an index violation. Settling it
+ * is therefore strictly safer than leaving it. Where the lease is INTACT
+ * (`attached_to = sandbox_id AND state = 'attached'`) — an ordinary stop, or a
+ * failed-start that kept its volume — this pass matches nothing at all, which
+ * is what keeps a stop/start cycle's mount (matrix case 1) untouched.
+ *
+ * Branch (B) is further restricted to `driver = 'local'`, because that is the
+ * only driver for which the legacy projection IS the lease. A shared volume is
+ * multi-attach by design and its projection says nothing about who holds it.
+ *
+ * DRIVER SCOPE. `local` and `object_fuse` — exactly the set the colliding
+ * partial unique index covers, and exactly the set the sandbox-delete path
+ * settles. `juicefs` is deliberately excluded: the host keeps the attachment
+ * state file, the virtiofsd export and the cross-host RW marker alive on the
+ * shared filesystem, so tombstoning the CP row would make the CP believe a
+ * volume is free while the host still holds it. Those rows already have an
+ * owner in `dispatchDeletedSandboxJuicefsDetaches`, which drives a real host
+ * detach instead of a bookkeeping write.
+ *
+ * NO HOST WORK. The VM is gone; there is nothing to unmount and no process to
+ * tell. This pass enqueues no `volume.detach` and touches no guest. It also
+ * skips any attachment whose `operation_command_id` is still live, so a detach
+ * that IS in flight keeps its own completion path.
+ *
+ * Failing to reconcile is always safer than reconciling something alive: every
+ * predicate above is re-proved inside the transaction, under the same row locks
+ * the attach path takes and in the same order, and a row that moved is skipped
+ * rather than forced.
+ */
+export async function reconcileOrphanedVolumeAttachments(
+  client: any = db,
+  limit = 200,
+): Promise<SettledOrphanVolumeAttachment[]> {
+  const grace = sql.raw(String(Number(ORPHAN_VOLUME_ATTACHMENT_GRACE_SECONDS)));
+  const candidates = await client.execute(sql`
+    SELECT a.id            AS attachment_id,
+           a.volume_id     AS volume_id,
+           a.sandbox_id    AS sandbox_id,
+           a.state         AS attachment_state,
+           a.attach_epoch  AS attach_epoch,
+           a.driver        AS driver,
+           a.mount_path    AS mount_path,
+           v.org_id        AS org_id,
+           v.state         AS volume_state,
+           v.attached_to   AS volume_attached_to,
+           s.state         AS sandbox_state,
+           -- Written as IN rather than an equality, so this READ of a terminal
+           -- state cannot be mistaken for a write of one by the
+           -- destructive-path guard (destructivePaths.guard.test.ts).
+           CASE WHEN (s.deleted_at IS NOT NULL OR s.state IN ('deleted'))
+                THEN 'sandbox_deleted' ELSE 'lease_already_released' END AS reason
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v    ON v.id = a.volume_id
+      JOIN ${sandboxes} s  ON s.id = a.sandbox_id
+     WHERE a.detached_at IS NULL
+       AND a.state IN ('pending', 'attached', 'detaching')
+       AND a.driver IN ('local', 'object_fuse')
+       -- A checkpoint lease is a deliberate, still-owned re-export of a live
+       -- attachment. It is never an orphan.
+       AND a.checkpoint_lease_id IS NULL
+       AND a.updated_at < NOW() - make_interval(secs => ${grace})
+       AND NOT EXISTS (
+             SELECT 1 FROM ${hostCommands} c
+              WHERE c.id = a.operation_command_id
+                AND c.status IN ('pending', 'in_progress'))
+       AND (
+             (s.deleted_at IS NOT NULL OR s.state IN ('deleted'))
+             OR (
+                  a.driver = 'local'
+              AND s.state = 'failed-start'
+              AND s.stopped_at IS NOT NULL
+              AND s.stopped_at < NOW() - make_interval(secs => ${grace})
+              AND (v.attached_to IS DISTINCT FROM a.sandbox_id OR v.state <> 'attached')
+                )
+           )
+     ORDER BY a.updated_at ASC
+     LIMIT ${Math.max(0, Math.min(limit, 500))}
+  `) as Array<{
+    attachment_id: string;
+    volume_id: string;
+    sandbox_id: string;
+    attachment_state: string;
+    attach_epoch: number;
+    driver: string;
+    mount_path: string;
+    org_id: string;
+    volume_state: string;
+    volume_attached_to: string | null;
+    sandbox_state: string;
+    reason: 'sandbox_deleted' | 'lease_already_released';
+  }>;
+
+  const settled: SettledOrphanVolumeAttachment[] = [];
+  for (const row of candidates) {
+    const applied = await client.transaction(async (tx: any) => {
+      // Lock order is the attach path's order — sandbox, then volume, then the
+      // attachment (api/volumes.ts). Taking these in any other order would
+      // deadlock against a concurrent attach instead of serialising with it.
+      const [sbx] = await tx.execute(sql`
+        SELECT id, state, deleted_at, stopped_at
+          FROM ${sandboxes} WHERE id = ${row.sandbox_id} FOR UPDATE
+      `) as Array<{ id: string; state: string; deleted_at: Date | null; stopped_at: Date | null }>;
+      if (!sbx) return null;
+      const deleted = sbx.deleted_at !== null || sbx.state === 'deleted';
+      // Re-prove the qualification against the LOCKED row. A sandbox that was
+      // restarted between the scan and this transaction leaves here untouched.
+      if (!deleted) {
+        if (row.reason !== 'lease_already_released') return null;
+        if (row.driver !== 'local' || sbx.state !== 'failed-start') return null;
+        if (!sbx.stopped_at
+          || Date.now() - new Date(sbx.stopped_at).getTime() < ORPHAN_VOLUME_ATTACHMENT_GRACE_SECONDS * 1000) return null;
+      }
+
+      const [vol] = await tx.execute(sql`
+        SELECT id, state, attached_to, deleted_at
+          FROM ${volumes} WHERE id = ${row.volume_id} FOR UPDATE
+      `) as Array<{ id: string; state: string; attached_to: string | null; deleted_at: Date | null }>;
+      if (!vol) return null;
+      // Branch (B) only ever settles a row whose lease the control plane has
+      // already given up. If the lease came back under the lock, stop.
+      if (!deleted && vol.attached_to === row.sandbox_id && vol.state === 'attached') return null;
+
+      const [att] = await tx.execute(sql`
+        SELECT id, state, detached_at, attach_epoch, driver, checkpoint_lease_id, operation_command_id
+          FROM ${volumeAttachments} WHERE id = ${row.attachment_id} FOR UPDATE
+      `) as Array<{
+        id: string; state: string; detached_at: Date | null; attach_epoch: number;
+        driver: string; checkpoint_lease_id: string | null; operation_command_id: string | null;
+      }>;
+      if (!att || att.detached_at !== null || att.checkpoint_lease_id !== null) return null;
+      if (att.driver !== row.driver || att.attach_epoch !== row.attach_epoch) return null;
+      if (!['pending', 'attached', 'detaching'].includes(att.state)) return null;
+      if (att.operation_command_id) {
+        const [cmd] = await tx.execute(sql`
+          SELECT status FROM ${hostCommands} WHERE id = ${att.operation_command_id}
+        `) as Array<{ status: string }>;
+        if (cmd && ['pending', 'in_progress'].includes(cmd.status)) return null;
+      }
+
+      // The VM is gone, so the terminal state is a statement about the record,
+      // not a request to the host: `detached` when the sandbox itself is gone,
+      // `failed` when the attachment outlived a VM that died under it.
+      const terminalState = deleted ? 'detached' : 'failed';
+      const attachmentError = deleted
+        ? null
+        : `sandbox ${row.sandbox_id} is ${sbx.state} and the volume lease was already released; attachment settled by the control plane`;
+      await tx.execute(sql`
+        UPDATE ${volumeAttachments}
+           SET state = ${terminalState},
+               detached_at = NOW(),
+               updated_at = NOW(),
+               error = ${attachmentError}
+         WHERE id = ${row.attachment_id}
+           AND detached_at IS NULL
+      `);
+      // Converge the legacy projection in the SAME transaction, and only while
+      // it still names this sandbox — so a volume that has since been deleted,
+      // or re-attached elsewhere, is never resurrected to `available` here.
+      await tx.execute(sql`
+        UPDATE ${volumes}
+           SET attached_to = NULL,
+               state = 'available',
+               attached_device_path = NULL,
+               attached_at = NULL
+         WHERE id = ${row.volume_id}
+           AND attached_to = ${row.sandbox_id}
+           AND state IN ('attaching', 'attached', 'detaching')
+           AND deleted_at IS NULL
+      `);
+      return {
+        attachmentId: row.attachment_id,
+        volumeId: row.volume_id,
+        sandboxId: row.sandbox_id,
+        sandboxState: sbx.state,
+        reason: (deleted ? 'sandbox_deleted' : 'lease_already_released') as SettledOrphanVolumeAttachment['reason'],
+      };
+    });
+    if (!applied) continue;
+    settled.push(applied);
+    console.warn(
+      `[reconciler] settled orphan volume attachment ${applied.attachmentId} `
+      + `volume=${applied.volumeId} sandbox=${applied.sandboxId} `
+      + `(sandbox_state=${applied.sandboxState}, driver=${row.driver}, reason=${applied.reason}) `
+      + '— the VM is gone, so this is control-plane bookkeeping only: no host command was enqueued',
+    );
+    void auditRaw({
+      orgId: row.org_id,
+      action: 'volume.attachment_reconciled',
+      actorType: 'system',
+      status: 'ok',
+      resourceType: 'volume',
+      resourceId: applied.volumeId,
+      metadata: {
+        attachment_id: applied.attachmentId,
+        sandbox_id: applied.sandboxId,
+        sandbox_state: applied.sandboxState,
+        reason: applied.reason,
+        driver: row.driver,
+        mount_path: row.mount_path,
+        attachment_state_before: row.attachment_state,
+        volume_state_before: row.volume_state,
+      },
+    });
+  }
+  return settled;
+}
+
 async function cycle(): Promise<void> {
   // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
   // hide them and the scheduler skip them. We capture the transition as a
@@ -5421,6 +5688,11 @@ async function cycle(): Promise<void> {
   // so command completion—not request timing—is the authority for attachment
   // state. This also releases a retry lease only after a definitive failure.
   await reconcileSharedVolumeAttachments();
+  // A durability barrier is committed before its response is written, so a
+  // control plane that died between the two left a `pending` receipt with no
+  // verdict. Re-drive it here rather than leaving a caller polling a row
+  // nothing will ever advance.
+  await reconcileVolumeBarriers();
   await reconcileJuicefsVolumeOperations();
   await replayUncertainJuicefsOperations();
   // Runs after the replayer, never before: an operation that is about to be
@@ -5477,6 +5749,18 @@ async function cycle(): Promise<void> {
   const strandedVols = await reconcileTerminalLocalVolumeLeases(db);
   if (strandedVols.length) {
     console.log(`[reconciler] freed ${strandedVols.length} terminal Local Volume lease(s)`);
+  }
+
+  // 3.4a) The other half of the same pair. Step 3.4 converges the volume's
+  // projection; nothing converged the ATTACHMENT row, so an abrupt VM death
+  // left a volume reading `available` with a live attachment still on it —
+  // free to every caller and attachable by none. Settles that row (and the
+  // projection with it, in one transaction) only on durable evidence that no
+  // live sandbox can still be holding it. See the function's own comment for
+  // why `failed-start` qualifies for exactly one of the two branches.
+  const orphanAttachments = await reconcileOrphanedVolumeAttachments(db);
+  if (orphanAttachments.length) {
+    console.log(`[reconciler] settled ${orphanAttachments.length} orphaned volume attachment(s)`);
   }
 
   // 3.4b) Detach volumes whose attached sandbox MOVED to a different host. v1

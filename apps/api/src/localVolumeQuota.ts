@@ -32,6 +32,7 @@ import {
   volumes,
 } from './db/schema';
 import { localVolumeLimits, localVolumesEnabled, type LocalVolumeLimits } from './config';
+import { assertVolumeCapacityWithinMax } from './volumeCapacity';
 import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 
 /** Host telemetry older than this is not evidence of anything. Fail closed. */
@@ -345,6 +346,11 @@ export async function admitLocalVolumeCreate(input: {
   }
   return db.transaction(async (tx) => {
     await lockOrg(tx, input.orgId);
+    // The engine-independent capacity ceiling, re-checked under the org lock
+    // this transaction already holds. The route checks it first so the caller
+    // gets the structured refusal; this call is the fence that a non-HTTP
+    // caller, or a policy change landing mid-request, still has to pass.
+    assertVolumeCapacityWithinMax(input.orgId, input.sizeGb);
     await cleanExpired(tx, input.orgId);
     const limits = localVolumeLimits(input.orgId);
     if (!limits.allowCreate || limits.localVolumeMaxCount <= 0 || limits.localVolumeMaxTotalGiB <= 0 || limits.localVolumeMaxSizeGiB <= 0) {

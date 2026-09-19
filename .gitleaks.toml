@@ -40,8 +40,11 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Shared-volume configuration key name, not a credential value"
-regexes = ['''^PT_VOLUME_S3_SECRET_KEY$''']
+description = "Configuration key NAMES, not credential values: these appear as string literals in source-level guard tests that assert the named variable never reaches argv"
+regexes = [
+  '''^PT_VOLUME_S3_SECRET_KEY$''',
+  '''^PT_JUICEFS_S3_SECRET_KEY$''',
+]
 
 [[allowlists]]
 description = "Multiline over-match: KEY= with an empty/<placeholder> value makes generic-api-key grab the NEXT env line (.env.example, docs/prod-bringup-runbook.md) as the 'secret'"

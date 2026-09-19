@@ -159,6 +159,9 @@ const TIER_NUMERIC_FIELDS = new Set([
   'localVolumeMaxSnapshotsPerVolume', 'localVolumeMaxMountedPerSandbox',
   'localVolumeCreatePerMinute', 'localVolumeCreatePerHour',
   'localVolumeSnapshotPerTenMinutes', 'localVolumeSnapshotPerDay',
+  // Engine-independent customer-facing capacity policy. Both carry GiB (2^30
+  // bytes), which is what the `Gib` suffix means everywhere in this file.
+  'volumeCapacityMaxGib', 'volumeCapacityDefaultGib',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -201,6 +204,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'localVolumeAllowCreate', 'localVolumeCreatePerMinute',
   'localVolumeCreatePerHour', 'localVolumeSnapshotPerTenMinutes',
   'localVolumeSnapshotPerDay',
+  // Engine-independent capacity policy. A per-org entry may RAISE or LOWER the
+  // effective maximum; the global key is only the default.
+  'volumeCapacityMaxGib', 'volumeCapacityDefaultGib',
   // JuiceFS. Every field below was missing, so this endpoint answered
   // `field "juicefsVolumeMaxRwAttachments" is not patchable` for all of them
   // while the whole-map PUT is 409-refused by design — leaving direct SQL as
@@ -253,6 +259,30 @@ export const LOCAL_VOLUME_HARD_CEILINGS = {
   localVolumeSnapshotPerTenMinutes: 10,
   localVolumeSnapshotPerDay: 100,
 } as const;
+
+/**
+ * Outer bound on the customer-facing capacity policy, in GiB (2^30 bytes).
+ *
+ * 8192 is not a round number picked for looks: it is exactly what the public
+ * `size_gb` request schema accepts (`z.number().int().min(1).max(8192)`), so a
+ * configured maximum above it would be a limit no request could ever reach —
+ * an admin control that silently does nothing. Keeping the two equal means the
+ * Admin panel can never express a capacity the API would reject anyway.
+ */
+export const VOLUME_CAPACITY_HARD_CEILINGS = {
+  volumeCapacityMaxGib: 8_192,
+  volumeCapacityDefaultGib: 8_192,
+} as const;
+
+/** A pre-filled default larger than the maximum is a form that cannot submit. */
+function volumeCapacityBundleError(at: string, bundle: Record<string, unknown>): string | null {
+  const maximum = bundle.volumeCapacityMaxGib;
+  const preset = bundle.volumeCapacityDefaultGib;
+  if (typeof maximum === 'number' && typeof preset === 'number' && preset > maximum) {
+    return `${at}.volumeCapacityDefaultGib cannot exceed volumeCapacityMaxGib`;
+  }
+  return null;
+}
 
 function localVolumeBundleError(at: string, bundle: Record<string, unknown>): string | null {
   const num = (f: string) => (typeof bundle[f] === 'number' ? bundle[f] as number : undefined);
@@ -332,6 +362,11 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
       juicefsGitProjectMaxSizeGiB: 8_192,
       juicefsGitProjectMaxTotalGiB: 65_536,
       juicefsGitProjectMaxInodes: 100_000_000,
+      // Same outer bound as the `size_gb` wire field accepts. A per-org
+      // override may raise the effective maximum above the global default,
+      // but never past what the request schema can carry.
+      volumeCapacityMaxGib: VOLUME_CAPACITY_HARD_CEILINGS.volumeCapacityMaxGib,
+      volumeCapacityDefaultGib: VOLUME_CAPACITY_HARD_CEILINGS.volumeCapacityDefaultGib,
     };
     if (maximums[field] !== undefined && raw > maximums[field]!) {
       return `${at}.${field} exceeds the hard safety maximum ${maximums[field]}`;
@@ -557,7 +592,8 @@ export function validateTiers(v: unknown): string | null {
     }
     const contradictory = sharedVolumeBundleError(at, bundle as Record<string, unknown>)
       ?? juicefsVolumeBundleError(at, bundle as Record<string, unknown>)
-      ?? localVolumeBundleError(at, bundle as Record<string, unknown>);
+      ?? localVolumeBundleError(at, bundle as Record<string, unknown>)
+      ?? volumeCapacityBundleError(at, bundle as Record<string, unknown>);
     if (contradictory) return contradictory;
   }
   return null;
@@ -594,7 +630,8 @@ export function validateOrgOverrides(v: unknown): string | null {
     }
     const contradictory = sharedVolumeBundleError(at, entry as Record<string, unknown>)
       ?? juicefsVolumeBundleError(at, entry as Record<string, unknown>)
-      ?? localVolumeBundleError(at, entry as Record<string, unknown>);
+      ?? localVolumeBundleError(at, entry as Record<string, unknown>)
+      ?? volumeCapacityBundleError(at, entry as Record<string, unknown>);
     if (contradictory) return contradictory;
   }
   return null;
@@ -823,6 +860,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   // derived files have a lifecycle-safe byte ledger and automatic eviction.
   // S3 remains authoritative. The registry hard-fences this at zero until the
   // missing byte ledger, reservations and automatic reclamation are shipped.
+  // The port a storage node's own service listens on, suggested to the
+  // installer at enrollment and offered to the admin as the default when they
+  // approve a plan. Configurable rather than constant because it is a fleet
+  // deployment choice, not a protocol constant.
+  //
+  // THE FLOOR IS NOT COSMETIC: the agent runs as an unprivileged service
+  // account under a unit with an empty CapabilityBoundingSet, so a port below
+  // 1024 is not one it binds slowly — it cannot bind it at all, and crashloops
+  // after enrollment has already consumed the one-time token.
+  //
+  // 18048 IS RESERVED and must never be chosen here: it is the vsock-RPC
+  // surface (hostHealth.ts / the in-VM agent), firewalled on every compute host
+  // to the control plane's own address. A storage node answering on it would
+  // collide with a port the fleet's firewall rules already have opinions about.
+  'storage.node_listen_port': { type: 'number', default: 18450, min: 1024, max: 65_535, category: 'storage', description: 'Default TCP port a storage node\'s service listens on. Suggested to the installer at enrollment; the approved plan endpoint is what actually binds. Must stay above 1024 (the agent is unprivileged) and must never be 18048 (the vsock-RPC port).' },
   'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
@@ -914,6 +966,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // opt-out, so turning the master switch on grants nobody anything by itself.
   'flags.local_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Local Volume creation and new attachments. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].localVolumes=true grant. OFF still allows list, detach, snapshot read, download and delete so no data is stranded.' },
   'flags.local_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Local Volume creation/snapshot switch. Reads, detaches and deletes remain available while disabled.' },
+  // Master switch for the storage-node fleet. OFF is the shipped default: the
+  // subsystem is node identity, enrollment and lifecycle, and the data service
+  // that runs on an enrolled node is a separate decision — so until a fleet
+  // actually exists, minting an enrollment token and placing anything on a
+  // node are both refused. Lifecycle (list, drain, disable, delete) stays
+  // available while it is off, so an operator can always wind a fleet DOWN.
+  'flags.storage_nodes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Storage-node enrollment and placement. OFF = no new enrollment token can be minted and nothing is placed on a storage node; list, drain, disable and delete remain available so a fleet can always be wound down.' },
   // Storage budget for the shadow outbox. This is a real trade-off, not a
   // formality: the outbox INSERT lives inside the native settlement transaction,
   // so a table that cannot accept a row would fail the billing write with it.
@@ -959,8 +1018,47 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.usage_export_reconcile_lookback_hours': { type: 'number', default: 6, min: 1, max: 168, category: 'limits', description: 'How many recent settled UTC hours one reconciliation sweep re-checks. A period is re-checked until it reports match or mismatch, so this is also how long a pending period has to settle before it stops being watched.' },
   'limits.usage_export_reconcile_settlement_delay_minutes': { type: 'number', default: 10, min: 0, max: 1440, category: 'limits', description: 'How far behind the current UTC hour reconciliation starts comparing. Ingest acceptance and query visibility are not the same event; comparing a window that is still filling reports lag as loss.' },
   'limits.usage_export_reconcile_max_orgs': { type: 'number', default: 200, min: 1, max: 5000, category: 'limits', description: 'Organizations compared per period in one reconciliation sweep. A sweep that hits this ceiling reports reduced coverage rather than silently checking a subset.' },
+  // JuiceFS metadata backup freshness. The object bucket holds file content
+  // addressed only by integer slice id; the metadata engine holds everything
+  // that turns those integers back into a filesystem. A metadata backup older
+  // than this ceiling means the recovery point has silently slipped, and a
+  // filesystem with NO dump at all is object data that is present but not
+  // recoverable. Paired with infra/systemd/platinum-juicefs-meta-backup.timer,
+  // which runs every 6h: keep this comfortably above the timer interval so one
+  // skipped run does not page and two consecutive misses do. 0 reports the
+  // newest backup's age without ever calling it stale.
+  'limits.juicefs_meta_backup_max_age_hours': { type: 'number', default: 26, min: 0, max: 8_760, category: 'limits', description: 'How old the newest JuiceFS metadata dump may be before the filesystem is reported as having no usable recovery point. The dump is what turns the object bucket back into a filesystem, so past this age the stated RPO is no longer being met. Evaluated against the backup prefix live on every read, never against a recorded verdict. 0 disables the judgement without hiding the age.' },
   'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
   'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
+  // Storage-node placement floors live below, next to the installer-parity note.
+  'limits.storage_node_telemetry_max_age_seconds': { type: 'number', default: 120, min: 5, max: 86_400, category: 'limits', description: 'How old a storage node\'s last heartbeat may be and still support a placement decision. Past it the node is not a candidate at all — usage numbers older than this describe the box as it was, not as it is, and admitting on them is how a node is filled past its floor.' },
+  // ── Volume capacity, in GiB, for every storage engine ──────────────────────
+  //
+  // UNITS. The wire field is `size_gb` and it has always meant GiB (2^30
+  // bytes) — JUICEFS_GIB and sharedVolumeQuota.GIB both multiply by 1024^3.
+  // The wire name is frozen for compatibility; every NEW field spells the unit
+  // it carries, so `*_gib` is 2^30 bytes and `*_bytes` is bytes. There is no
+  // decimal gigabyte anywhere in this product.
+  //
+  // These two are the CUSTOMER-FACING capacity policy, deliberately separate
+  // from the per-engine tier caps (localVolumeMaxSizeGiB and friends). Those
+  // ration an engine; this one answers "how big may a Volume be", which is the
+  // question the dashboard's create form and the SDKs ask. Both gates apply:
+  // whichever refuses first refuses.
+  'limits.volume_capacity_max_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Largest capacity (GiB, 2^30 bytes) a Volume may be CREATED at, or grown to by resize, for any storage engine. Lowering it never shrinks or breaks an existing volume: it is enforced only at create and at resize-up, so a larger volume keeps working, stays attachable, and may still be resized DOWN. Per-org raise or lower via limits.org_overrides[org].volumeCapacityMaxGib (or its tier bundle).' },
+  'limits.volume_capacity_default_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Capacity (GiB, 2^30 bytes) a create form should pre-fill when the caller expresses no preference. ADVISORY ONLY: it is never substituted for a size the caller actually sent, and it does NOT change what POST /v1/volumes does when size_gb is omitted — that request-schema default is unchanged. It is clamped to the effective maximum on read, so a form can never open pre-filled with a value the next call would refuse. Per-org via limits.org_overrides[org].volumeCapacityDefaultGib (or its tier bundle).' },
+  // A directory-mode storage node is a GUEST on a filesystem the OS owns, so
+  // these two are the only thing standing between a cache filling up and a box
+  // whose root disk is full. Both apply: the pool is the filesystem's free
+  // space minus BOTH, so once the node is full at its approved capacity the
+  // filesystem still has (floor + margin) bytes free. The defaults are
+  // duplicated as STORAGE_NODE_MIN_FREE_GIB/PCT in
+  // infra/scripts/install-storage-node.sh, which is served byte-verbatim and
+  // unauthenticated and so cannot read this config;
+  // apps/api/src/installStorageNodeSh.guards.test.ts asserts the two copies
+  // still agree, so changing one fails the build until the other follows.
+  'limits.storage_node_min_free_gib': { type: 'number', default: 64, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) held back from a directory-mode storage node, on a filesystem it shares with the OS. Protects the fixed-size needs that do not scale with the disk: the journal, a package upgrade unpacking a kernel, a core dump.' },
+  'limits.storage_node_min_free_pct': { type: 'number', default: 10, min: 0, max: 90, category: 'limits', description: 'Percentage of a shared filesystem held back from a directory-mode storage node, on top of the absolute floor. Protects against what the fixed floor cannot see: allocation quality collapses in the last few percent, and on a 4 TB filesystem a fixed 64 GiB is only 1.6% of it.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -1344,8 +1442,16 @@ export const K = {
   METERING_SOURCE:               'billing.metering_source',
   LOCAL_VOLUMES_ENABLED: 'flags.local_volumes_enabled',
   LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
+  JUICEFS_META_BACKUP_MAX_AGE_HOURS: 'limits.juicefs_meta_backup_max_age_hours',
   LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
   LOCAL_VOLUME_HOST_MIN_FREE_PCT: 'limits.local_volume_host_min_free_pct',
+  STORAGE_NODES_ENABLED: 'flags.storage_nodes_enabled',
+  STORAGE_NODE_LISTEN_PORT: 'storage.node_listen_port',
+  STORAGE_NODE_MIN_FREE_GIB: 'limits.storage_node_min_free_gib',
+  STORAGE_NODE_MIN_FREE_PCT: 'limits.storage_node_min_free_pct',
+  STORAGE_NODE_TELEMETRY_MAX_AGE_SECONDS: 'limits.storage_node_telemetry_max_age_seconds',
+  VOLUME_CAPACITY_MAX_GIB:     'limits.volume_capacity_max_gib',
+  VOLUME_CAPACITY_DEFAULT_GIB: 'limits.volume_capacity_default_gib',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -2180,6 +2286,73 @@ export function localVolumeLimits(orgId: string): LocalVolumeLimits {
     hostMinFreeGiB: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_GIB),
     hostMinFreePct: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_PCT),
   };
+}
+
+
+/**
+ * THE VOLUME CAPACITY POLICY, resolved once for every caller.
+ *
+ * UNITS: GiB everywhere, meaning 2^30 bytes. The wire field stays `size_gb`
+ * because renaming a published field would break every existing client, but it
+ * has always carried GiB (JUICEFS_GIB and sharedVolumeQuota.GIB are both
+ * 1024**3). Every field this function returns spells its unit.
+ *
+ * PRECEDENCE, highest first:
+ *   1. an explicit number on the org's limits.org_overrides entry, which may
+ *      RAISE the maximum above the global default as well as lower it;
+ *   2. the same field on the tier bundle that entry names;
+ *   3. the global limits.volume_capacity_max_gib / _default_gib key.
+ * Each is clamped to VOLUME_CAPACITY_HARD_CEILINGS, and the pre-fill default is
+ * additionally clamped to the resolved maximum so a stale bundle can never hand
+ * a create form a value the same policy would then refuse.
+ *
+ * FAILS CLOSED, in the spirit of localVolumeQuota's stale-telemetry rule: if
+ * the configuration cannot be read at all, this returns the registry defaults
+ * (the strictest thing we know to be true) rather than an open limit. A
+ * capacity gate that answers "unlimited" when it cannot see its policy is not
+ * a gate.
+ */
+export type VolumeCapacityLimits = {
+  /** Pre-fill for a create form. Advisory: never substituted for a real size. */
+  defaultGib: number;
+  /** Largest capacity a create or a resize-UP may ask for. */
+  maxGib: number;
+  /** Where maxGib came from. Operator-facing; not exposed to tenants. */
+  source: 'org_override' | 'tier' | 'global' | 'fallback';
+};
+
+export function effectiveVolumeCapacityLimits(orgId: string): VolumeCapacityLimits {
+  const ceiling = VOLUME_CAPACITY_HARD_CEILINGS;
+  const clamp = (value: number, hard: number) => Math.min(Math.max(1, Math.floor(value)), hard);
+  try {
+    const globalMax = cfgNumber(K.VOLUME_CAPACITY_MAX_GIB);
+    const globalDefault = cfgNumber(K.VOLUME_CAPACITY_DEFAULT_GIB);
+    const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
+    const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
+    const bundle = (entry.tier && tiers[entry.tier] && typeof tiers[entry.tier] === 'object')
+      ? tiers[entry.tier] as Record<string, unknown>
+      : {};
+    const positive = (raw: unknown): number | undefined =>
+      (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) ? raw : undefined;
+
+    const overrideMax = positive(entry.volumeCapacityMaxGib);
+    const tierMax = positive(bundle.volumeCapacityMaxGib);
+    const source: VolumeCapacityLimits['source'] =
+      overrideMax !== undefined ? 'org_override' : tierMax !== undefined ? 'tier' : 'global';
+    const maxGib = clamp(overrideMax ?? tierMax ?? globalMax, ceiling.volumeCapacityMaxGib);
+
+    const preset = positive(entry.volumeCapacityDefaultGib)
+      ?? positive(bundle.volumeCapacityDefaultGib)
+      ?? globalDefault;
+    // A default above the maximum is a form whose pre-filled value the very
+    // next call would refuse, so clamp rather than surface the contradiction.
+    const defaultGib = Math.min(clamp(preset, ceiling.volumeCapacityDefaultGib), maxGib);
+    return { defaultGib, maxGib, source };
+  } catch {
+    const fallback = clamp(Number(REGISTRY[K.VOLUME_CAPACITY_MAX_GIB]?.default ?? 5), ceiling.volumeCapacityMaxGib);
+    const preset = clamp(Number(REGISTRY[K.VOLUME_CAPACITY_DEFAULT_GIB]?.default ?? 5), ceiling.volumeCapacityDefaultGib);
+    return { defaultGib: Math.min(preset, fallback), maxGib: fallback, source: 'fallback' };
+  }
 }
 
 

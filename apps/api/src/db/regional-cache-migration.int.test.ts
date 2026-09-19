@@ -513,10 +513,25 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved again for 0101 (sandboxes.snap_refs_capture_token): 1789584138742.
   // Moved again for 0102 (sandboxes.billable_since + its state trigger):
   // 1789663200589.
+  // Moved for 0103 (storage_nodes, storage_node_bootstrap_tokens, and the
+  // api_keys machine binding widened to three columns): 1789749600589.
+  //
+  // Moved again for 0104 (volumes.kind, the customer-facing product word):
+  // 1789772291873. 0103 and 0104 were authored on separate branches from the
+  // same base; the numbers are cosmetic, but the one that lands SECOND must
+  // carry the higher `when`, or drizzle reads it as below the watermark and
+  // skips it in silence.
+  //
+  // Moved for 0105 (volume_barriers, the durability barrier receipt):
+  // 1789787193267, which sits above 0104's.
+  //
+  // Moved for 0106 (cache_generation on storage_nodes, and the same column on
+  // cache_nodes, which schema.ts has declared since the regional cache landed
+  // and no migration ever created): 1789800007221, the current tail.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789663200589);
+  expect(finalMigration.folderMillis).toBe(1789800007221);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
