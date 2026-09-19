@@ -1,0 +1,12 @@
+started
+detach-during-write response:
+202
+{"id":"vol_01M2VT1QJFW8FJG4X2KCDYXREJ","attachment_id":"vatt_01M2VT20XN12RN6MQF2VE7T5K9","state":"detaching"}
+volume state after: attached
+guest view:
+NOT-MOUNTED
+total 8
+drwxr-xr-x 2 root root 4096 Sep 19 03:06 .
+drwxr-xr-x 4 root root 4096 Sep 19 03:06 ..
+post-detach fsck:
+
