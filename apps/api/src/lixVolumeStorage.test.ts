@@ -8,6 +8,7 @@ import {
 import {
   LixCommitOutcomeUnknownError,
   LixDaemonError,
+  LixInvalidRequestError,
   LixDurabilityUnprovenError,
   LixNoRemoteConfiguredError,
   LixPartialReplicaWriteLimitError,
@@ -388,5 +389,144 @@ describe('terminal and ambiguous write outcomes are named, never retried away', 
     const error = await store().put('a.txt', new Response('x')).then(() => null, (e) => e);
     expect(error).toBeInstanceOf(LixCommitOutcomeUnknownError);
     expect(error.code).toBe('lix_commit_outcome_unknown');
+  });
+});
+
+// ── the relative <-> absolute path boundary ──────────────────────────────────
+// The PUBLIC contract is relative in both directions (identical to the
+// object-FUSE backend, and `?path=/x` is still rejected up front). lixvold
+// requires absolute. Every one of these 502'd on the live rig because the CP
+// forwarded the tenant's relative path verbatim.
+
+describe('outbound paths are absolute, inbound paths are relative', () => {
+  test('the root listing is sent as "/" — not "" and not omitted', async () => {
+    stubDaemon(() => json({ entries: [] }));
+    await store().list('');
+    // lixvold defaults to "/" only when the parameter is ABSENT; an empty
+    // string is "path is required", which is the 400 that became a 502.
+    expect(seen[0]!.path).toBe('/lixvol/v1/orgs/org_alice/volumes/vol_01LIX/files/list?path=%2F&limit=100');
+  });
+
+  test('a nested path is sent with a leading slash', async () => {
+    stubDaemon(() => json({ entries: [] }));
+    await store().list('docs/notes');
+    expect(new URL(`http://x${seen[0]!.path}`).searchParams.get('path')).toBe('/docs/notes');
+  });
+
+  test('every path-carrying call converts, none is left relative', async () => {
+    stubDaemon((url) => url.pathname.endsWith('/files/stat')
+      ? json({ path: '/a.txt', type: 'file', sizeBytes: 1 })
+      : json({ entries: [], sizeBytes: 1, deleted: 1, commitId: 'c1' }));
+    const subject = store();
+    await subject.put('a.txt', new Response('x'));
+    await subject.stat('a.txt');
+    await subject.readableStream('a.txt').catch(() => undefined);
+    await subject.mkdir('docs');
+    await subject.remove('a.txt');
+    await subject.removeDirectory('docs');
+    await subject.copy('a.txt', 'b.txt');
+    await subject.move('a.txt', 'b.txt');
+    await subject.history({ limit: 10, path: 'a.txt' });
+
+    const sent: string[] = [];
+    for (const call of seen) {
+      const url = new URL(`http://x${call.path}`);
+      const query = url.searchParams.get('path');
+      if (query !== null) sent.push(query);
+      if (call.body) {
+        const parsed = JSON.parse(call.body) as Record<string, string>;
+        for (const key of ['path', 'sourcePath', 'destinationPath']) {
+          if (typeof parsed[key] === 'string') sent.push(parsed[key]);
+        }
+      }
+    }
+    expect(sent.length).toBeGreaterThan(8);
+    for (const path of sent) expect(path.startsWith('/')).toBe(true);
+  });
+
+  test('a listing comes back relative, and still hides the reserved namespaces', async () => {
+    // The daemon answers absolute. Converting AFTER the reserved-name filter
+    // would silently disable it, because the first segment of "/.ptstaging/x"
+    // is the empty string.
+    stubDaemon(() => json({ entries: [
+      { path: '/readme.md', type: 'file', sizeBytes: 10 },
+      { path: '/docs/notes.md', type: 'file', sizeBytes: 20 },
+      { path: '/.ptstaging/vup_01', type: 'file', sizeBytes: 99 },
+      { path: '/.ptlixfs/meta.json', type: 'file', sizeBytes: 5 },
+    ] }));
+    const page = await store().list('');
+    expect(page.entries.map((entry) => entry.path)).toEqual(['readme.md', 'docs/notes.md']);
+  });
+
+  test('history paths come back relative in both path fields', async () => {
+    stubDaemon(() => json({ entries: [
+      { changeType: 'rename', path: '/b.txt', previousPath: '/a.txt', commitId: 'c1', isCheckpoint: false },
+    ] }));
+    const entries = await store().history({ limit: 10 });
+    expect(entries[0]).toMatchObject({ path: 'b.txt', previousPath: 'a.txt' });
+  });
+
+  test('staged uploads address the reserved namespace absolutely', async () => {
+    stubDaemon(() => json({ sizeBytes: 3, commitId: 'c1' }));
+    const subject = store();
+    await subject.putStaged('vup_01ABC', new Response('abc'));
+    await subject.commitStaged('vup_01ABC', 'docs/a.txt');
+    expect(new URL(`http://x${seen[0]!.path}`).searchParams.get('path')).toBe('/.ptstaging/vup_01ABC');
+    expect(JSON.parse(seen[1]!.body!)).toMatchObject({ sourcePath: '/.ptstaging/vup_01ABC', destinationPath: '/docs/a.txt' });
+  });
+
+  test('the public contract still refuses an absolute path from a tenant', async () => {
+    stubDaemon(() => json({ entries: [] }));
+    const error = await store().stat('/hello.txt').then(() => null, (e) => e);
+    expect(error).toBeTruthy();
+    expect(seen).toHaveLength(0);
+  });
+});
+
+describe("a malformed request is the caller's, not the daemon's", () => {
+  test('a daemon 400 raises the typed invalid-request error, not a daemon error', async () => {
+    stubDaemon(() => json({ error: "path '/.lix' is inside the reserved Lix namespace /.lix", code: 'lix_invalid_request' }, 400));
+    const error = await store().stat('deep/name').then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixInvalidRequestError);
+    expect(error.code).toBe('lix_invalid_request');
+    expect(error.reason).toContain('reserved Lix namespace');
+    expect(error).not.toBeInstanceOf(LixDaemonError);
+  });
+});
+
+// ── the reserved namespaces are invisible on EVERY path-bearing projection ───
+// `list()` was fixed first; history is a second way to enumerate paths and had
+// the same hole. Files written straight into the repository at `/.ptstaging/`
+// or `/.ptlixfs/` were filtered from listings and 404'd on stat, but history
+// named them back to the tenant.
+
+describe('history hides the reserved namespaces', () => {
+  test('reserved entries are dropped, real ones survive', async () => {
+    stubDaemon(() => json({ entries: [
+      { changeType: 'insert', path: '/hello.txt', previousPath: null, commitId: 'c1', isCheckpoint: false },
+      { changeType: 'insert', path: '/.ptstaging/leak.txt', previousPath: null, commitId: 'c2', isCheckpoint: false },
+      { changeType: 'insert', path: '/.ptlixfs/leak.txt', previousPath: null, commitId: 'c3', isCheckpoint: false },
+      { changeType: 'insert', path: '/notes/todo.md', previousPath: null, commitId: 'c4', isCheckpoint: false },
+    ] }));
+    const entries = await store().history({ limit: 100 });
+    expect(entries.map((entry) => entry.path)).toEqual(['hello.txt', 'notes/todo.md']);
+  });
+
+  test('a rename OUT of a reserved directory does not disclose the old name', async () => {
+    // `path` is innocent here; only `previousPath` is reserved. Checking one
+    // field would leak the other.
+    stubDaemon(() => json({ entries: [
+      { changeType: 'rename', path: '/escaped.txt', previousPath: '/.ptstaging/vup_01', commitId: 'c1', isCheckpoint: false },
+      { changeType: 'rename', path: '/.ptlixfs/hidden.txt', previousPath: '/was-visible.txt', commitId: 'c2', isCheckpoint: false },
+    ] }));
+    expect(await store().history({ limit: 100 })).toEqual([]);
+  });
+
+  test('a removal row keeps its previous path, which is what names the file', async () => {
+    stubDaemon(() => json({ entries: [
+      { changeType: 'removed', path: null, previousPath: '/gone.txt', sizeBytes: null, commitId: 'c5', isCheckpoint: false },
+    ] }));
+    const entries = await store().history({ limit: 100 });
+    expect(entries[0]).toMatchObject({ path: null, previousPath: 'gone.txt' });
   });
 });

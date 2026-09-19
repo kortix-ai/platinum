@@ -11,6 +11,7 @@
  */
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { Hono } from 'hono';
+import { readFileSync } from 'node:fs';
 
 const LIX_ENV = {
   PT_LIX_DAEMON_URL: 'http://127.0.0.1:18081',
@@ -42,20 +43,62 @@ mock.module('../config', () => ({
   sharedVolumeLimits: (orgId: string) => ({ ...realConfig.sharedVolumeLimits(orgId), ...lixVolumeCap }),
 }));
 
+// The byte-reservation SQL needs a real Postgres, so the ROUTE tests assert
+// which pool the route selects, and a source guard below asserts the SQL that
+// pool selection feeds into. Everything else in the quota module stays real.
+const reservations: Array<{ volumeId?: string; driver?: string; kind: string }> = [];
+const realQuota = { ...(await import('../sharedVolumeQuota')) };
+mock.module('../sharedVolumeQuota', () => ({
+  ...realQuota,
+  reserveSharedVolumeBytes: async (input: any) => { reservations.push(input); return `svres_fake_${reservations.length}`; },
+  releaseSharedVolumeReservation: async () => undefined,
+  refreshSharedVolumeReservation: async () => true,
+}));
+
 const realDbClient = { ...(await import('../db/client')) };
 const audited: Array<Record<string, any>> = [];
 const inserted: Array<Record<string, any>> = [];
+
+/** Recover the literal SQL text from a drizzle template so the fake can answer
+ * each probe the way a healthy, idle volume would. Without this every raw
+ * `tx.execute` returns the same rows, and the write-lease admission reads its
+ * "is another writer active?" probe as a hit and refuses every write. */
+function sqlTextOf(query: any): string {
+  const chunks = query?.queryChunks ?? [];
+  return chunks.map((chunk: any) => (Array.isArray(chunk?.value) ? chunk.value.join('') : '')).join(' ');
+}
+
+/** A volume that exists, is not deleted, is not snapshotting, has no mounted
+ * writer and holds no live write lease. */
+async function fakeExecute(query: any): Promise<any[]> {
+  const text = sqlTextOf(query);
+  if (text.includes('shared_volume_rw_capabilities')) return [];
+  if (text.includes('volume_write_leases')) return [];
+  if (text.includes('FOR UPDATE') && text.includes('snapshotting_at')) {
+    return [{ id: row?.id ?? 'vol_01LIX', deleted_at: null, snapshotting_at: null }];
+  }
+  if (text.includes('count(*)')) return [{ count: 0 }];
+  return [];
+}
+
 const tx: any = {
-  execute: async () => [{ count: 0 }],
+  execute: fakeExecute,
   insert: () => ({ values: async (values: Record<string, any>) => { inserted.push(values); return []; } }),
+  update: () => ({ set: () => ({ where: () => ({ returning: async () => [{ id: 'vwlease_fake' }] }) }) }),
+  delete: () => ({ where: async () => [] }),
   select: () => ({ from: () => ({ where: () => ({ limit: async () => (row ? [row] : []) }) }) }),
 };
 const fakeDb: any = {
   select: () => ({ from: () => ({ where: () => ({ limit: async () => (row ? [row] : []) }) }) }),
-  update: () => ({ set: (values: Record<string, any>) => ({ where: async () => { updated.push(values); return []; } }) }),
+  update: () => ({ set: (values: Record<string, any>) => {
+    const chain: any = { where: async () => { updated.push(values); return []; } };
+    chain.where = (..._args: any[]) => { updated.push(values); const p: any = Promise.resolve([]); p.returning = async () => [{ id: 'vwlease_fake' }]; return p; };
+    return chain;
+  } }),
   // The audit writer is the only other table these routes touch.
   insert: () => ({ values: async (values: Record<string, any>) => { audited.push(values); return []; } }),
-  execute: async () => [{ count: 0 }],
+  delete: () => ({ where: async () => [] }),
+  execute: fakeExecute,
   transaction: async (fn: (t: any) => Promise<unknown>) => await fn(tx),
 };
 mock.module('../db/client', () => ({ ...realDbClient, db: fakeDb }));
@@ -96,6 +139,7 @@ afterEach(() => {
   updated.length = 0;
   audited.length = 0;
   inserted.length = 0;
+  reservations.length = 0;
   lixVolumeCap = { sharedVolumeMaxSizeGiB: 100, sharedVolumeMaxCount: 10 };
 });
 
@@ -390,5 +434,216 @@ describe('Lix admission uses its own budget', () => {
     expect(await response.json()).toMatchObject({ code: 'lix_volume_limit' });
     // Refused before anything was written or any daemon call was made.
     expect(inserted).toHaveLength(0);
+  });
+});
+
+// ── the snake_case contract ──────────────────────────────────────────────────
+// /sync was already snake_case; /history and /branches leaked the daemon's
+// camelCase. The rest of the public API is snake_case everywhere.
+
+describe('history and branches are snake_case, like the rest of the API', () => {
+  test('GET /history projects every camelCase field and returns relative paths', async () => {
+    row = lixRow();
+    stubDaemon(() => json({ entries: [{
+      changeType: 'rename', path: '/docs/b.txt', previousPath: '/docs/a.txt',
+      sizeBytes: 28, commitId: 'c2', previousCommitId: 'c1',
+      createdAt: '2026-09-19T00:00:00Z', isCheckpoint: true,
+    }] }));
+    const body = await (await app.request('/v1/volumes/vol_01LIX/history?limit=10')).json() as any;
+    expect(body.entries[0]).toEqual({
+      change_type: 'rename', path: 'docs/b.txt', previous_path: 'docs/a.txt',
+      size_bytes: 28, commit_id: 'c2', previous_commit_id: 'c1',
+      created_at: '2026-09-19T00:00:00Z', is_checkpoint: true,
+      affected_path: 'docs/b.txt',
+    });
+    // Not one camelCase key survives.
+    for (const key of Object.keys(body.entries[0])) expect(key).not.toMatch(/[A-Z]/);
+  });
+
+  test('the history filter reaches the daemon as an absolute path', async () => {
+    row = lixRow();
+    const paths: (string | null)[] = [];
+    globalThis.fetch = (async (input: any) => {
+      paths.push(new URL(typeof input === 'string' ? input : input.url).searchParams.get('path'));
+      return json({ entries: [] });
+    }) as typeof fetch;
+    await app.request('/v1/volumes/vol_01LIX/history?path=hello.txt');
+    expect(paths[0]).toBe('/hello.txt');
+  });
+
+  test('GET /branches is snake_case and carries the active branch', async () => {
+    row = lixRow();
+    stubDaemon(() => json({ branches: [
+      { branchId: 'b1', name: 'main', hidden: false, commitId: 'c9', workingBaseCommitId: 'c8', active: true },
+    ] }));
+    const body = await (await app.request('/v1/volumes/vol_01LIX/branches')).json() as any;
+    expect(body.branches[0]).toEqual({
+      branch_id: 'b1', name: 'main', hidden: false, commit_id: 'c9', working_base_commit_id: 'c8', active: true,
+    });
+  });
+
+  test('POST /branches returns the created branch, snake_cased', async () => {
+    row = lixRow();
+    stubDaemon(() => json({ branchId: 'b2', name: 'feature', hidden: false, commitId: 'c9', workingBaseCommitId: null, active: false }));
+    const response = await app.request('/v1/volumes/vol_01LIX/branches', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'feature' }),
+    });
+    expect(response.status).toBe(201);
+    const body = await response.json() as any;
+    expect(body.branch_id).toBe('b2');
+    expect(body.branch).toEqual({ branch_id: 'b2', name: 'feature', hidden: false, commit_id: 'c9', working_base_commit_id: null, active: false });
+  });
+
+  test('the merge receipt is snake_cased all the way down', async () => {
+    row = lixRow();
+    stubDaemon(() => json({ mergedFiles: 2, changeStats: { addedRows: 3, removedRows: 1 }, commitId: 'c10' }));
+    const body = await (await app.request('/v1/volumes/vol_01LIX/branches/b1/merge', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source_branch_id: 'b2', preview: true }),
+    })).json() as any;
+    expect(body.preview).toBe(true);
+    expect(body.receipt).toEqual({ merged_files: 2, change_stats: { added_rows: 3, removed_rows: 1 }, commit_id: 'c10' });
+  });
+
+  test('history and branch entries satisfy their registered schemas', async () => {
+    row = lixRow();
+    stubDaemon((url) => url.pathname.endsWith('/history')
+      ? json({ entries: [{ changeType: 'insert', path: '/a.txt', previousPath: null, sizeBytes: 1, commitId: 'c1', previousCommitId: null, createdAt: null, isCheckpoint: false }] })
+      : json({ branches: [{ branchId: 'b1', name: 'main', hidden: false, commitId: 'c1', workingBaseCommitId: null, active: true }] }));
+    const history = await (await app.request('/v1/volumes/vol_01LIX/history')).json() as any;
+    const branches = await (await app.request('/v1/volumes/vol_01LIX/branches')).json() as any;
+    const entrySchema = COMPONENTS.LixHistoryEntry as any;
+    const branchSchema = COMPONENTS.LixBranch as any;
+    for (const key of Object.keys(history.entries[0])) expect(Object.keys(entrySchema.properties)).toContain(key);
+    for (const key of Object.keys(branches.branches[0])) expect(Object.keys(branchSchema.properties)).toContain(key);
+  });
+});
+
+describe('a malformed path blames the caller, not the backend', () => {
+  test("a daemon 400 becomes a tenant 400, not a 502", async () => {
+    row = lixRow();
+    stubDaemon(() => json({ error: 'path exceeds 4096 bytes', code: 'lix_invalid_request' }, 400));
+    const response = await app.request('/v1/volumes/vol_01LIX/files/stat?path=deep/name');
+    expect(response.status).toBe(400);
+    const body = await response.json() as any;
+    expect(body.code).toBe('lix_invalid_request');
+    expect(body.reason).toContain('4096');
+  });
+
+  test('an absolute path from a tenant is still refused by the public validator', async () => {
+    row = lixRow();
+    let reachedDaemon = false;
+    globalThis.fetch = (async () => { reachedDaemon = true; return json({}); }) as unknown as typeof fetch;
+    const response = await app.request('/v1/volumes/vol_01LIX/files/stat?path=/hello.txt');
+    expect(response.status).toBe(400);
+    expect(reachedDaemon).toBe(false);
+  });
+});
+
+// ── writes on a lix volume must actually be admitted ─────────────────────────
+// The byte reservation was pinned to driver='object_fuse', so a lix volume that
+// exists and is available answered 409 shared_volume_not_found on every write.
+
+describe('the byte reservation admits a lix volume', () => {
+  test('mkdir reserves against the lix pool and succeeds', async () => {
+    row = lixRow();
+    stubDaemon((url) => url.pathname.endsWith('/files/stat')
+      ? json({ error: 'not found', code: 'lix_not_found' }, 404)
+      : json({ usageBytes: 0, objectCount: 0, path: '/sub', type: 'directory' }));
+    const response = await app.request('/v1/volumes/vol_01LIX/files/mkdir', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: 'sub' }),
+    });
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ path: 'sub', type: 'directory' });
+    // The reservation must be charged to the lix pool, never to object_fuse.
+    expect(reservations.every((r) => r.driver === 'lix')).toBe(true);
+    expect(reservations.some((r) => r.volumeId === 'vol_01LIX')).toBe(true);
+  });
+
+  test('an object_fuse volume still reserves against the object_fuse pool', async () => {
+    row = { ...lixRow(), driver: 'object_fuse' };
+    // It stops at the shared-storage fingerprint check, but the point is the
+    // pool selection helper, which must not have changed for this driver.
+    await app.request('/v1/volumes/vol_01LIX/files/mkdir', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: 'sub' }),
+    });
+    expect(reservations.every((r) => r.driver !== 'lix')).toBe(true);
+  });
+});
+
+describe('history never names a reserved path, and a removal names its file', () => {
+  test('reserved entries are absent from the route response', async () => {
+    row = lixRow();
+    stubDaemon(() => json({ entries: [
+      { changeType: 'insert', path: '/hello.txt', previousPath: null, commitId: 'c1', isCheckpoint: false },
+      { changeType: 'insert', path: '/.ptstaging/leak.txt', previousPath: null, commitId: 'c2', isCheckpoint: false },
+      { changeType: 'insert', path: '/.ptlixfs/leak.txt', previousPath: null, commitId: 'c3', isCheckpoint: false },
+    ] }));
+    const body = await (await app.request('/v1/volumes/vol_01LIX/history')).json() as any;
+    expect(body.entries.map((entry: any) => entry.path)).toEqual(['hello.txt']);
+    expect(JSON.stringify(body)).not.toContain('ptstaging');
+    expect(JSON.stringify(body)).not.toContain('ptlixfs');
+  });
+
+  test('a removal row names its file through affected_path', async () => {
+    row = lixRow();
+    stubDaemon(() => json({ entries: [
+      { changeType: 'removed', path: null, previousPath: '/gone.txt', sizeBytes: null, commitId: 'c5', isCheckpoint: false },
+    ] }));
+    const body = await (await app.request('/v1/volumes/vol_01LIX/history')).json() as any;
+    expect(body.entries[0]).toMatchObject({ change_type: 'removed', path: null, previous_path: 'gone.txt', affected_path: 'gone.txt' });
+  });
+
+  test('affected_path stays null when the backend supplies neither path', async () => {
+    // Honest by construction: a backend that reports no path at all shows up as
+    // a missing path, never as a guess.
+    row = lixRow();
+    stubDaemon(() => json({ entries: [
+      { changeType: 'removed', path: null, previousPath: null, sizeBytes: null, commitId: 'c6', isCheckpoint: false },
+    ] }));
+    const body = await (await app.request('/v1/volumes/vol_01LIX/history')).json() as any;
+    expect(body.entries[0].affected_path).toBeNull();
+  });
+});
+
+// ── source guards on the quota SQL ───────────────────────────────────────────
+// The predicates below decide whether a write is admitted at all, and whether
+// one storage product can consume another's budget. Wiring a real Postgres for
+// them costs more than it proves; that they say what they must is the point.
+
+describe('quota predicates: per-volume widened, pooled accounting untouched', () => {
+  const quota = readFileSync(new URL('../sharedVolumeQuota.ts', import.meta.url), 'utf8');
+
+  test('the PER-VOLUME reservation lookup admits the requested driver', () => {
+    // This one was pinned to object_fuse and 409'd every lix write.
+    expect(quota).toMatch(/SELECT usage_bytes, size_gb, deleted_at FROM volumes\s*\n\s*WHERE id = \$\{input\.volumeId\} AND org_id = \$\{input\.orgId\} AND driver = \$\{driver\}/);
+  });
+
+  test('the two POOLED sums stay per-driver, so the pools never merge', () => {
+    // An experiment must not be able to exhaust the budget that admits
+    // object-FUSE writes, and vice versa.
+    expect(quota).toMatch(/SELECT SUM\(usage_bytes\) FROM volumes\s*\n\s*WHERE org_id = \$\{orgId\} AND driver = \$\{driver\}/);
+    expect(quota).toMatch(/SELECT SUM\(physical_bytes\) FROM volume_snapshots\s*\n\s*WHERE org_id = \$\{orgId\} AND driver = \$\{driver\}/);
+  });
+
+  test('the reservation sum is joined to the volume driver, not summed across all of them', () => {
+    // Without this join, enabling lix writes would have silently tightened
+    // object-FUSE admission by charging lix reservations to its pool.
+    expect(quota).toMatch(/LEFT JOIN volumes v ON v\.id = r\.volume_id/);
+    expect(quota).toMatch(/COALESCE\(v\.driver, 'object_fuse'\) = \$\{driver\}/);
+  });
+
+  test("the driver defaults to object_fuse, so no existing call site moved pools", () => {
+    expect(quota).toMatch(/const driver = input\.driver \?\? 'object_fuse';/);
+    expect(quota).toMatch(/driver: SharedVolumeQuotaDriver = 'object_fuse'/);
+  });
+
+  test('org-pooled COUNT queries remain pinned to object_fuse', () => {
+    // Volume count, resize and snapshot count are the object-FUSE product's own
+    // accounting. Lix has its own admission; widening these would change how an
+    // object_fuse volume is admitted, which is out of bounds.
+    expect(quota).toMatch(/SELECT count\(\*\)::int AS count FROM volumes\s*\n\s*WHERE org_id = \$\{input\.orgId\} AND driver = 'object_fuse'/);
+    expect(quota).toMatch(/SELECT usage_bytes, deleted_at FROM volumes\s*\n\s*WHERE id = \$\{input\.volumeId\} AND org_id = \$\{input\.orgId\} AND driver = 'object_fuse'/);
+    expect(quota).toMatch(/FROM volume_snapshots\s*\n\s*WHERE volume_id = \$\{input\.volumeId\} AND driver = 'object_fuse'/);
   });
 });

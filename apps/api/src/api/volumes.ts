@@ -18,6 +18,7 @@ import {
   LixCommitOutcomeUnknownError,
   LixDaemonError,
   LixDurabilityUnprovenError,
+  LixInvalidRequestError,
   LixNoRemoteConfiguredError,
   LixPartialReplicaWriteLimitError,
   LixUnsupportedOperationError,
@@ -319,6 +320,13 @@ function lixError(c: any, error: unknown): Response | null {
   if (error instanceof LixNoRemoteConfiguredError) {
     return c.json({ error: error.message, code: error.code }, 409);
   }
+  if (error instanceof LixInvalidRequestError) {
+    // The caller's request, not the backend's fault: 400, never a 502. lixvold
+    // enforces path limits the CP's relative-path validator does not (4096-byte
+    // paths, 255-byte segments, the reserved /.lix namespace), and the caller
+    // needs to see which rule they hit.
+    return c.json({ error: error.message, code: error.code, reason: error.reason }, 400);
+  }
   if (error instanceof LixPartialReplicaWriteLimitError) {
     // TERMINAL. 409, not a 5xx, precisely so no client retry loop treats an
     // exhausted read-interest budget as a transient blip: on the live rig every
@@ -383,6 +391,60 @@ function publicLixSyncStatus(status: {
     last_proven_at: status.lastProvenAt,
     unproven_commits: status.unprovenCommits,
   };
+}
+
+/**
+ * camelCase -> snake_case, keys only, recursively.
+ *
+ * lixvold and the Lix SDK speak camelCase; this API is snake_case everywhere
+ * (and `/sync` already was). A key rename is the whole transformation: no value
+ * is touched, no key is dropped, and a field the daemon adds later arrives
+ * already converted instead of re-opening the split.
+ */
+function snakeCaseKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(snakeCaseKeysDeep);
+  // Dates and other class instances are values, not records: never walk them.
+  if (value === null || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    out[key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()] = snakeCaseKeysDeep(nested);
+  }
+  return out;
+}
+
+/**
+ * A history row: `change_type`, `path`, `previous_path`, `size_bytes`,
+ * `commit_id`, `previous_commit_id`, `created_at`, `is_checkpoint`. Paths are
+ * already tenant-relative and reserved-namespace filtered by the time they
+ * arrive here.
+ *
+ * `affected_path` is added because `path` is "the path AFTER the change" and is
+ * therefore legitimately null on a removal — which left a deletion row naming
+ * no file at all. It is DERIVED, never invented: `path` when there is one, else
+ * `previous_path`, else null. It stays null if the backend supplied neither, so
+ * a missing previous path shows up as missing rather than being papered over.
+ * `path` itself keeps its exact meaning; overwriting it would make a deletion
+ * indistinguishable from a live file and would corrupt a rename, where `path`
+ * and `previous_path` are both set and different.
+ */
+function publicLixHistoryEntry(entry: Record<string, unknown>) {
+  const projected = snakeCaseKeysDeep(entry) as Record<string, unknown>;
+  const path = typeof projected.path === 'string' ? projected.path : null;
+  const previousPath = typeof projected.previous_path === 'string' ? projected.previous_path : null;
+  return { ...projected, affected_path: path ?? previousPath };
+}
+
+/** A branch: `branch_id`, `name`, `hidden`, `commit_id`,
+ * `working_base_commit_id`, `active`. */
+function publicLixBranch(branch: Record<string, unknown>) {
+  return snakeCaseKeysDeep(branch);
+}
+
+/** Which quota pool a direct file mutation is charged to. Per-volume limits
+ * are measured against the row itself either way; the pools are separate so an
+ * experiment can never consume the object-FUSE product's aggregate budget. */
+function reservationDriver(volume: Pick<typeof volumes.$inferSelect, 'type' | 'driver'>): 'object_fuse' | 'lix' {
+  return volumeDriver(volume) === 'lix' ? 'lix' : 'object_fuse';
 }
 
 function lixBackendUnavailable(c: any): Response {
@@ -2090,7 +2152,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (!old && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`direct upload exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object rollout limit`);
         await recordSharedUsage(shared.volume.id, shared.store);
         const finalGrowth = Math.max(0, contentLength - (old?.size ?? 0));
-        reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'upload', bytes: contentLength + finalGrowth, volumeBytes: finalGrowth, objectCount: old ? 0 : 1, ttlSeconds: 24 * 3600 });
+        reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'upload', bytes: contentLength + finalGrowth, volumeBytes: finalGrowth, objectCount: old ? 0 : 1, ttlSeconds: 24 * 3600, driver: reservationDriver(shared.volume) });
         const uploadId = `vup_${ulid()}`;
         let commitAttempted = false;
         try {
@@ -2170,7 +2232,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (shared instanceof Response) return shared;
     try {
       const { path } = z.object({ path: z.string() }).parse(await c.req.json());
-      const reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'upload', bytes: 0, objectCount: 1 });
+      const reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'upload', bytes: 0, objectCount: 1, driver: reservationDriver(shared.volume) });
       try {
         await withSharedWriteLease(shared.volume.id, async (guard) => {
           const [usage, existing] = await Promise.all([shared.store.usage(), shared.store.stat(path)]);
@@ -2225,7 +2287,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`copy exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object rollout limit`);
         const growth = Math.max(0, source.size - (destination?.size ?? 0));
         await recordSharedUsage(shared.volume.id, shared.store);
-        reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: growth, volumeBytes: growth, objectCount: destination ? 0 : 1, ttlSeconds: 24 * 3600 });
+        reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: growth, volumeBytes: growth, objectCount: destination ? 0 : 1, ttlSeconds: 24 * 3600, driver: reservationDriver(shared.volume) });
         try { await withReservationHeartbeat(reservationId, () => shared.store.copy(body.source_path, body.destination_path, guard)); }
         catch (error) {
           // CopyObject is atomic, but a transport failure can make its outcome
@@ -2266,7 +2328,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           throw new SharedVolumeQuotaError(`move exceeds configured ${shared.volume.sizeGb} GiB volume size during its non-atomic copy phase`);
         }
         if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`move exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object rollout limit during its non-atomic copy phase`);
-        reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: source.size, objectCount: destination ? 0 : 1 });
+        reservationId = await reserveSharedVolumeBytes({ orgId: shared.volume.orgId, volumeId: shared.volume.id, kind: 'copy', bytes: source.size, objectCount: destination ? 0 : 1, driver: reservationDriver(shared.volume) });
         try { await withReservationHeartbeat(reservationId, () => shared.store.move(body.source_path, body.destination_path, guard)); }
         catch (error) {
           // Move is copy+delete, so an interrupted source deletion can leave
@@ -2378,7 +2440,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) return c.json({ error: 'limit must be an integer between 1 and 1000' }, 400);
     try {
       const entries = await lix.store.history({ limit, path: c.req.query('path') });
-      return c.json({ volume_id: lix.volume.id, entries });
+      return c.json({ volume_id: lix.volume.id, entries: entries.map(publicLixHistoryEntry) });
     } catch (error) {
       const mapped = lixError(c, error);
       if (mapped) return mapped;
@@ -2390,7 +2452,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const lix = await lixStorageFor(c);
     if (lix instanceof Response) return lix;
     try {
-      return c.json({ volume_id: lix.volume.id, branches: await lix.store.branches() });
+      return c.json({ volume_id: lix.volume.id, branches: (await lix.store.branches()).map(publicLixBranch) });
     } catch (error) {
       const mapped = lixError(c, error);
       if (mapped) return mapped;
@@ -2403,9 +2465,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (lix instanceof Response) return lix;
     try {
       const body = z.object({ name: z.string().min(1).max(200), from: z.string().min(1).max(200).optional() }).parse(await c.req.json().catch(() => ({})));
+      // The daemon answers with the whole branch record, so return it rather
+      // than throwing it away and making the caller list branches to see it.
       const created = await lix.store.createBranch(body);
       await audit(c.get('auth'), 'lix_volume.branch_create', lix.volume.id, c, { branch_id: created.branchId }, lix.volume.orgId);
-      return c.json({ volume_id: lix.volume.id, branch_id: created.branchId }, 201);
+      return c.json({ volume_id: lix.volume.id, branch_id: created.branchId, branch: publicLixBranch(created as Record<string, unknown>) }, 201);
     } catch (error) {
       const mapped = lixError(c, error);
       if (mapped) return mapped;
@@ -2422,7 +2486,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A preview must never be mistaken for a merge: the flag the caller sent
       // is echoed back on the receipt.
       if (!body.preview) await audit(c.get('auth'), 'lix_volume.branch_merge', lix.volume.id, c, { branch_id: c.req.param('branchId'), source_branch_id: body.source_branch_id }, lix.volume.orgId);
-      return c.json({ volume_id: lix.volume.id, branch_id: c.req.param('branchId'), preview: body.preview === true, receipt });
+      // The receipt is an SDK-shaped object the CP does not model field by
+      // field; it is snake_cased whole so no camelCase survives anywhere on
+      // this surface.
+      return c.json({ volume_id: lix.volume.id, branch_id: c.req.param('branchId'), preview: body.preview === true, receipt: snakeCaseKeysDeep(receipt) });
     } catch (error) {
       const mapped = lixError(c, error);
       if (mapped) return mapped;

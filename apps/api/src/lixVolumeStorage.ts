@@ -136,6 +136,22 @@ export class LixCommitOutcomeUnknownError extends Error {
   }
 }
 
+/**
+ * The daemon refused the request as malformed.
+ *
+ * Almost always the TENANT's fault, not the daemon's: lixvold enforces limits
+ * the CP's own relative-path validator does not (4096-byte paths, 255-byte
+ * segments, and the reserved `/.lix` repository namespace). Those must reach
+ * the caller as a 400 they can act on, never as a 502 that blames the backend.
+ */
+export class LixInvalidRequestError extends Error {
+  readonly code = 'lix_invalid_request';
+  constructor(readonly reason: string) {
+    super('the Lix volume backend rejected the request as invalid');
+    this.name = 'LixInvalidRequestError';
+  }
+}
+
 export type LixSyncStatus = {
   mode: 'partial_replica' | 'remote' | 'local_only' | string;
   state: string;
@@ -211,6 +227,24 @@ function classifyLixWriteFailure(payload: Record<string, any>): Error | null {
   return null;
 }
 
+/**
+ * Relative (the public contract) -> absolute (what lixvold requires).
+ *
+ * The volume root is `/`, never the empty string: lixvold's `files/list`
+ * defaults to `/` only when the query parameter is ABSENT, and treats an empty
+ * one as "path is required".
+ */
+export function toLixDaemonPath(relative: string): string {
+  return relative === '' ? '/' : `/${relative}`;
+}
+
+/** Absolute (what lixvold answers with) -> relative (what a tenant sees). The
+ * public file contract is relative in BOTH directions, identical to the
+ * object-FUSE backend's. */
+export function toTenantVolumePath<T extends string | null | undefined>(daemonPath: T): T {
+  return (typeof daemonPath === 'string' ? daemonPath.replace(/^\/+/, '') : daemonPath) as T;
+}
+
 function reservedPathError(path: string): SharedVolumeNotFoundError | null {
   const head = path.split('/', 1)[0];
   return head && LIX_RESERVED_DIRS.has(head) ? new SharedVolumeNotFoundError('lix volume object not found') : null;
@@ -282,6 +316,11 @@ export class LixVolumeStorage implements VolumeObjectStorage {
       );
     }
     if (response.status === 409 && daemonCode === 'lix_no_remote_configured') throw new LixNoRemoteConfiguredError();
+    // A malformed request is the caller's to fix. Carry the daemon's reason:
+    // it names the rule and the caller's own path, and nothing else.
+    if (response.status === 400 && daemonCode === 'lix_invalid_request') {
+      throw new LixInvalidRequestError(typeof payload.error === 'string' ? payload.error : 'the request was rejected as invalid');
+    }
     // A terminal or ambiguous write outcome is named before any generic
     // mapping, so it never degrades into "lix daemon returned 500".
     const writeFailure = classifyLixWriteFailure(payload);
@@ -304,7 +343,8 @@ export class LixVolumeStorage implements VolumeObjectStorage {
 
   /** Validate exactly as the object backend does, then additionally refuse the
    * reserved in-repo namespaces so a tenant cannot address staging or the
-   * ptlixfs POSIX sidecar through the public file API. */
+   * ptlixfs POSIX sidecar through the public file API. Returns the RELATIVE
+   * path — the public contract's form. */
   private path(input: string, opts?: { allowEmpty?: boolean }): string {
     const clean = validateRelativePath(input, opts);
     const reserved = reservedPathError(clean);
@@ -312,10 +352,25 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     return clean;
   }
 
+  /**
+   * THE path boundary. Validate as relative (the public contract, identical to
+   * the object-FUSE backend, which is why `?path=/x` is still rejected up
+   * front), then hand the daemon the ABSOLUTE form it requires.
+   *
+   * lixvold's `normalizePath` refuses anything without a leading `/` with 400
+   * `lix_invalid_request`, and it defaults to `/` only when the parameter is
+   * ABSENT — an empty string is "path is required". So the volume root must be
+   * sent as `/`, not as `''`. Every outbound path in this class goes through
+   * here; nothing else builds one.
+   */
+  private daemonPath(input: string, opts?: { allowEmpty?: boolean }): string {
+    return toLixDaemonPath(this.path(input, opts));
+  }
+
   // ── files ──────────────────────────────────────────────────────────────
 
   async put(path: string, body: Response, contentType?: string): Promise<number> {
-    const clean = this.path(path);
+    const clean = this.daemonPath(path);
     const result = await this.json<{ sizeBytes?: number; commitId?: string }>('PUT', '/files', {
       query: { path: clean }, body: body.body, contentType: contentType ?? 'application/octet-stream', fileScoped: true,
     });
@@ -323,7 +378,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   }
 
   async stat(path: string): Promise<VolumeObjectStat | null> {
-    const clean = this.path(path);
+    const clean = this.daemonPath(path);
     const response = await this.call('GET', '/files/stat', { query: { path: clean }, allow404: true, fileScoped: true });
     if (!response) return null;
     const stat = await response.json() as { type?: string; sizeBytes?: number; etag?: string; lastModified?: string };
@@ -336,7 +391,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   }
 
   async readableStream(path: string): Promise<ReadableStream<Uint8Array>> {
-    const clean = this.path(path);
+    const clean = this.daemonPath(path);
     const response = await this.call('GET', '/files', { query: { path: clean }, fileScoped: true });
     const stream = response!.body;
     if (!stream) throw new SharedVolumeNotFoundError('lix volume object not found');
@@ -344,14 +399,17 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   }
 
   async list(path = '', cursor?: string, limit = 100): Promise<SharedVolumeListPage> {
-    const clean = this.path(path, { allowEmpty: true });
+    const clean = this.daemonPath(path, { allowEmpty: true });
     const page = await this.json<{ entries?: Array<{ path: string; type?: string; sizeBytes?: number; etag?: string; lastModified?: string }>; nextCursor?: string }>(
       'GET', '/files/list', { query: { path: clean, cursor, limit }, fileScoped: true },
     );
     return {
       entries: (page.entries ?? [])
-        // The reserved namespaces are invisible to the public file API, for the
-        // same reason the object backend never lists its directory markers.
+        // Back to the tenant's relative form FIRST. `reservedPathError` keys on
+        // the leading segment, so on an absolute path its first segment is ''
+        // and the filter would match nothing — the staging and sidecar
+        // namespaces would leak. Order matters here.
+        .map((entry) => ({ ...entry, path: toTenantVolumePath(entry.path) }))
         .filter((entry) => !reservedPathError(entry.path))
         .map((entry) => ({
           path: entry.path,
@@ -365,14 +423,17 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   }
 
   async mkdir(path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
-    const clean = this.path(path);
+    const clean = this.daemonPath(path);
     await guard();
     await this.json('POST', '/files/mkdir', { json: { path: clean }, fileScoped: true });
   }
 
   async remove(path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<boolean> {
-    const clean = this.path(path);
-    const existing = await this.stat(clean);
+    // `stat` takes the RELATIVE form and converts it itself; only the delete
+    // below addresses the daemon directly.
+    const relative = this.path(path);
+    const clean = toLixDaemonPath(relative);
+    const existing = await this.stat(relative);
     if (!existing) return false;
     await guard();
     const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: false }, fileScoped: true });
@@ -390,7 +451,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
    */
   async removeDirectory(path: string, maxObjects?: number, guard: SharedVolumeMutationGuard = async () => {}): Promise<number> {
     void maxObjects;
-    const clean = this.path(path, { allowEmpty: true });
+    const clean = this.daemonPath(path, { allowEmpty: true });
     await guard();
     const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: true }, fileScoped: true });
     if (typeof result.deleted === 'number') return result.deleted;
@@ -398,16 +459,16 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   }
 
   async copy(sourcePath: string, destinationPath: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
-    const source = this.path(sourcePath);
-    const destination = this.path(destinationPath);
+    const source = this.daemonPath(sourcePath);
+    const destination = this.daemonPath(destinationPath);
     await guard();
     await this.json('POST', '/files/copy', { json: { sourcePath: source, destinationPath: destination }, fileScoped: true });
   }
 
   /** Atomic: lixvold performs a single `UPDATE lix_file SET path`. */
   async move(sourcePath: string, destinationPath: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
-    const source = this.path(sourcePath);
-    const destination = this.path(destinationPath);
+    const source = this.daemonPath(sourcePath);
+    const destination = this.daemonPath(destinationPath);
     await guard();
     await this.json('POST', '/files/move', { json: { sourcePath: source, destinationPath: destination }, fileScoped: true });
   }
@@ -427,7 +488,9 @@ export class LixVolumeStorage implements VolumeObjectStorage {
 
   private stagingPath(uploadId: string): string {
     if (!/^vup_[A-Za-z0-9]+$/.test(uploadId)) throw new SharedVolumeNotFoundError('invalid upload identity');
-    return `${LIX_STAGING_DIR}/${uploadId}`;
+    // Already in the daemon's absolute form: staging never passes through the
+    // public relative-path validator, which refuses the reserved prefix.
+    return toLixDaemonPath(`${LIX_STAGING_DIR}/${uploadId}`);
   }
 
   async putStaged(uploadId: string, body: Response, contentType?: string): Promise<number> {
@@ -444,7 +507,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
 
   async commitStaged(uploadId: string, path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
     const staging = this.stagingPath(uploadId);
-    const destination = this.path(path);
+    const destination = this.daemonPath(path);
     await guard();
     await this.json('POST', '/files/move', { json: { sourcePath: staging, destinationPath: destination }, fileScoped: true });
   }
@@ -459,7 +522,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     let removed = 0;
     for (let page = 0; page < maxPages; page += 1) {
       const listed = await this.json<{ entries?: Array<{ path: string; lastModified?: string }>; nextCursor?: string }>(
-        'GET', '/files/list', { query: { path: LIX_STAGING_DIR, cursor, limit: pageSize }, fileScoped: true },
+        'GET', '/files/list', { query: { path: toLixDaemonPath(LIX_STAGING_DIR), cursor, limit: pageSize }, fileScoped: true },
       );
       for (const entry of listed.entries ?? []) {
         if (!entry.lastModified) continue;
@@ -683,9 +746,23 @@ export class LixVolumeStorage implements VolumeObjectStorage {
 
   async history(input: { limit?: number; path?: string } = {}): Promise<LixHistoryEntry[]> {
     const result = await this.json<{ entries?: LixHistoryEntry[] }>('GET', '/history', {
-      query: { limit: input.limit, path: input.path === undefined ? undefined : this.path(input.path) },
+      query: { limit: input.limit, path: input.path === undefined ? undefined : this.daemonPath(input.path) },
     });
-    return result.entries ?? [];
+    // The daemon answers in its own absolute form. Nothing absolute may reach a
+    // tenant: the public contract is relative on the way in AND on the way out.
+    return (result.entries ?? [])
+      .map((entry) => ({
+        ...entry,
+        path: toTenantVolumePath(entry.path as string | null | undefined),
+        previousPath: toTenantVolumePath(entry.previousPath as string | null | undefined),
+      }))
+      // ...and the reserved namespaces are invisible here for exactly the same
+      // reason they are invisible to `list()` and `stat()`. History is a second
+      // way to enumerate paths, so it needs the same filter or a file written
+      // straight into the repository at `.ptstaging/` or `.ptlixfs/` is named
+      // back to the tenant. BOTH path fields are checked: a rename OUT of a
+      // reserved directory would otherwise disclose the old name.
+      .filter((entry) => !reservedPathError(entry.path ?? '') && !reservedPathError(entry.previousPath ?? ''));
   }
 
   async checkpoints(): Promise<Array<Record<string, unknown>>> {

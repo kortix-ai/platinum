@@ -41,19 +41,47 @@ export async function lockSharedVolumeOrgInTransaction(tx: Tx, orgId: string): P
   await lockOrg(tx, orgId);
 }
 
-async function accountedBytes(tx: Tx, orgId: string): Promise<number> {
+/**
+ * Drivers that hold a byte reservation in `shared_volume_quota_reservations`.
+ *
+ * `object_fuse` is the original and the default everywhere, so every existing
+ * call site behaves exactly as it always has. `lix` is the EXPERIMENTAL backend
+ * and is accounted in its OWN aggregate, never pooled with object-FUSE.
+ */
+export type SharedVolumeQuotaDriver = 'object_fuse' | 'lix';
+
+/**
+ * Org-wide accounted bytes for ONE driver. This is POOLED accounting: an
+ * organization's whole aggregate ceiling.
+ *
+ * The drivers are kept in separate pools deliberately. Summing them would mean
+ * a Lix evaluation volume could exhaust the budget that admits object-FUSE
+ * writes — a live, billed product throttled by an experiment — and a growing
+ * object-FUSE estate could equally starve the experiment.
+ *
+ * The reservation term is scoped by JOINING to the reserved volume's driver.
+ * `COALESCE(v.driver, 'object_fuse')` keeps an org-level reservation (no
+ * `volume_id`) in the object-FUSE pool, which is where every such row lives
+ * today, so this is byte-identical for object_fuse: before this change no Lix
+ * reservation could exist, and after it no Lix reservation is counted here.
+ * Without that join, enabling Lix writes would have silently tightened
+ * object-FUSE admission.
+ */
+async function accountedBytes(tx: Tx, orgId: string, driver: SharedVolumeQuotaDriver = 'object_fuse'): Promise<number> {
   const rows = await tx.execute(sql`
     SELECT
       COALESCE((SELECT SUM(usage_bytes) FROM volumes
-                 WHERE org_id = ${orgId} AND driver = 'object_fuse'
+                 WHERE org_id = ${orgId} AND driver = ${driver}
                    AND deletion_completed_at IS NULL), 0)::bigint
       + COALESCE((SELECT SUM(physical_bytes) FROM volume_snapshots
-                   WHERE org_id = ${orgId} AND driver = 'object_fuse'
+                   WHERE org_id = ${orgId} AND driver = ${driver}
                      AND deleted_at IS NULL), 0)::bigint
-      + COALESCE((SELECT SUM(bytes) FROM shared_volume_quota_reservations
-                   WHERE org_id = ${orgId}
-                     AND ((durable AND state IN ('active', 'ambiguous'))
-                       OR (NOT durable AND state = 'active' AND expires_at > NOW()))), 0)::bigint
+      + COALESCE((SELECT SUM(r.bytes) FROM shared_volume_quota_reservations r
+                   LEFT JOIN volumes v ON v.id = r.volume_id
+                   WHERE r.org_id = ${orgId}
+                     AND COALESCE(v.driver, 'object_fuse') = ${driver}
+                     AND ((r.durable AND r.state IN ('active', 'ambiguous'))
+                       OR (NOT r.durable AND r.state = 'active' AND r.expires_at > NOW()))), 0)::bigint
       AS total
   `) as Array<{ total: string | number }>;
   return Number(rows[0]?.total ?? 0);
@@ -154,12 +182,18 @@ export async function resizeSharedVolumeWithLimits(input: { orgId: string; volum
   });
 }
 
-/** Reserve physical bytes before any S3 mutation. Reservations count staged
- * data and close aggregate quota races across CP replicas. */
+/** Reserve physical bytes before any backend mutation. Reservations count
+ * staged data and close aggregate quota races across CP replicas.
+ *
+ * `driver` selects WHICH volume the reservation is taken against and WHICH
+ * aggregate pool it is charged to. It defaults to `object_fuse`, so every
+ * pre-existing call site is unchanged. */
 export async function reserveSharedVolumeBytes(input: {
   orgId: string; volumeId?: string; kind: ReservationKind; bytes: number;
   volumeBytes?: number; objectCount?: number; ttlSeconds?: number;
+  driver?: SharedVolumeQuotaDriver;
 }): Promise<string> {
+  const driver = input.driver ?? 'object_fuse';
   if (!Number.isSafeInteger(input.bytes) || input.bytes < 0) throw new SharedVolumeLimitError('shared_volume_invalid_reservation', 'invalid Shared Volume byte reservation', 413);
   if (!Number.isSafeInteger(input.volumeBytes ?? 0) || (input.volumeBytes ?? 0) < 0) throw new SharedVolumeLimitError('shared_volume_invalid_reservation', 'invalid Shared Volume final-byte reservation', 413);
   return db.transaction(async (tx) => {
@@ -170,15 +204,21 @@ export async function reserveSharedVolumeBytes(input: {
     if (limits.sharedVolumeMaxCount <= 0 || limits.sharedVolumeMaxTotalGiB <= 0 || limits.sharedVolumeMaxSizeGiB <= 0) {
       throw new SharedVolumeLimitError('shared_volume_writes_disabled', 'Shared Volume writes are disabled for this organization');
     }
-    const used = await accountedBytes(tx, input.orgId);
+    const used = await accountedBytes(tx, input.orgId, driver);
     const maximum = limits.sharedVolumeMaxTotalGiB * GIB;
     if (used + input.bytes > maximum) {
       throw new SharedVolumeLimitError('shared_volume_aggregate_quota', `organization aggregate Shared Volume storage would exceed ${limits.sharedVolumeMaxTotalGiB} GiB`, 413);
     }
     if (input.volumeId) {
+      // PER-VOLUME, not pooled: this reads the volume's OWN usage_bytes and
+      // size_gb and compares them to its own declared size. Admitting `lix`
+      // here therefore changes nothing about how an object_fuse volume is
+      // admitted — each row is still measured only against itself. Pinning it
+      // to object_fuse made every Lix write 409 `shared_volume_not_found`
+      // against a volume that exists and is available.
       const volumeRows = await tx.execute(sql`
         SELECT usage_bytes, size_gb, deleted_at FROM volumes
-         WHERE id = ${input.volumeId} AND org_id = ${input.orgId} AND driver = 'object_fuse'
+         WHERE id = ${input.volumeId} AND org_id = ${input.orgId} AND driver = ${driver}
          FOR UPDATE
       `) as Array<{ usage_bytes: string | number; size_gb: number; deleted_at: Date | null }>;
       const volume = volumeRows[0];
