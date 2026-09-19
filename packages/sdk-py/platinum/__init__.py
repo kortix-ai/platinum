@@ -75,7 +75,7 @@ def volume_size_gib(volume: dict[str, Any]) -> Optional[int]:
     if isinstance(capacity, dict) and isinstance(capacity.get("gib"), int):
         return cast(int, capacity["gib"])
     size = volume.get("size_gb")
-    return cast(Optional[int], size if isinstance(size, int) else None)
+    return size if isinstance(size, int) else None
 
 
 def _volume_create_size_gib(size_gb: Optional[int], size_gib: Optional[int]) -> Optional[int]:

@@ -198,6 +198,27 @@ func (r *rig) get(path string) (int, []byte, http.Header) {
 
 // localFileCount counts every regular file under the cache root. A
 // pass-through test asserts this never moves.
+// waitAdmitted blocks until the proxy has published `n` cache entries.
+//
+// A GET commits its spool AFTER the client already holds the whole body
+// (proxy.go writes the response, then calls spool.Commit), which is deliberate:
+// a commit must never be mistaken for a response the client did not receive.
+// The consequence is that `r.get()` can return before the entry is visible, so
+// a test that reads again immediately races the commit and sees a miss. That
+// race is in the test's assumption, not in the server: production simply misses
+// a cache hit it could have had, which costs latency and nothing else.
+func (r *rig) waitAdmitted(n uint64) {
+	r.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.proxy.metrics.admitted.Load() >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r.t.Fatalf("cache never admitted %d entries (admitted=%d)", n, r.proxy.metrics.admitted.Load())
+}
+
 func (r *rig) localFileCount() int {
 	count := 0
 	_ = filepath.WalkDir(r.cfg.root, func(_ string, d os.DirEntry, err error) error {

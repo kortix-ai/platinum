@@ -7416,13 +7416,16 @@ function Volumes({ api, me, authedAt }) {
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
-            h('th', null, 'name'), h('th', null, 'kind'), h('th', null, 'state'), h('th', null, 'usage / capacity (GiB)'),
-            h('th', null, 'attachments'), h('th', null, 'placement'),
-            h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'),
+            h('th', { className: 'text-left' }, 'name'),
+            h('th', { className: 'text-left' }, 'state'),
+            h('th', { className: 'text-left' }, 'usage / capacity (GiB)'),
+            h('th', { className: 'text-left' }, 'attachments'),
+            h('th', { className: 'text-left' }, 'created'),
+            h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          visibleRows == null ? SkelRows([{ w: 180 }, { type: 'badge' }, { type: 'badge' }, { w: 80, num: true }, { w: 70, num: true }, { w: 140 }, { w: 80 }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
-          : visibleRows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+          visibleRows == null ? SkelRows([{ w: 180 }, { type: 'badge' }, { w: 80, num: true }, { w: 70, num: true }, { w: 80 }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
+          : visibleRows.length === 0 ? h('tr', null, h('td', { colSpan: 6, className: 'py-10 text-center' },
               h(EmptyState, {
                 art: EaArt.db(), delay: -0.6,
                 title: 'No volumes yet.',
@@ -7431,8 +7434,6 @@ function Volumes({ api, me, authedAt }) {
           : visibleRows.map(v => {
             const driver = volumeDriver(v);
             const juicefs = driver === 'juicefs';
-            const kind = volumeKindBadge(v);
-            const placement = volumePlacement(v);
             const deletionError = userFacingStorageError(v.deletionError ?? v.deletion_error);
             const deletionStarted = v.deletionStartedAt ?? v.deletion_started_at;
             const displayState = deletionError ? 'delete failed' : deletionStarted ? 'deleting' : v.state;
@@ -7449,10 +7450,6 @@ function Volumes({ api, me, authedAt }) {
               h('td', { className: 'text-[13px] max-w-[240px]' },
                 h('div', { className: 'text-zinc-200 truncate', title: v.name || v.id }, v.name || v.id),
                 h('div', { className: 'text-zinc-600 font-mono text-[10px] truncate', title: v.id }, v.id)),
-              h('td', null, h('span', {
-                className: 'badge ' + (kind.legacy ? 'border-zinc-700 text-zinc-400' : 'border-violet-800 text-violet-300'),
-                title: kind.detail,
-              }, kind.label)),
               h('td', null,
                 h('span', { title: deletionError || undefined, className: 'badge ' + (displayState === 'attached' ? 'border-emerald-700 text-emerald-400' : displayState === 'available' ? 'border-zinc-700 text-zinc-400' : deletionError ? 'border-red-800 text-red-300' : 'border-amber-700 text-amber-300') }, displayState),
                 deletionError && h('div', { className: 'text-red-400 text-[10px] mt-1 max-w-[180px] truncate', title: deletionError }, deletionError)),
@@ -7469,9 +7466,6 @@ function Volumes({ api, me, authedAt }) {
               // land, in those words. It used to print the backing storage —
               // an operational detail a tenant cannot act on, and the one
               // column where the engine reached a customer verbatim.
-              h('td', { className: 'text-zinc-500 text-[12px] max-w-[200px]' },
-                h('div', { className: 'text-zinc-400' }, placement.label),
-                h('div', { className: 'text-[10px] text-zinc-600 mt-1 leading-snug' }, placement.detail)),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(v.createdAt ?? v.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
                 !deletionStarted && (v.type !== 'shared' ? v.state === 'available' : !['deleting', 'deleted'].includes(v.state)) && h('button', {

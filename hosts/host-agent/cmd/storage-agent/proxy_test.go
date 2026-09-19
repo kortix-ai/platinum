@@ -125,6 +125,9 @@ func TestGetMissThenHitServesFromCache(t *testing.T) {
 	if got := r.upstream.gets.Load(); got != 1 {
 		t.Fatalf("upstream saw %d reads for the miss, want 1", got)
 	}
+	// The body reached this client before the handler published the entry;
+	// read again only once it is actually there.
+	r.waitAdmitted(1)
 
 	status, body, header = r.get("/juicefs/chunks/0/1_0_1024")
 	if status != http.StatusOK || !bytes.Equal(body, want) {
@@ -204,6 +207,7 @@ func TestRevalidationConfirmsWithoutRefetchingTheBody(t *testing.T) {
 	want := []byte("unchanged bytes")
 	r.upstream.put("/bucket/steady", want)
 	r.get("/bucket/steady")
+	r.waitAdmitted(1)
 
 	r.cfg.revalidateTTL = 1
 	r.advance(time.Hour)
@@ -337,6 +341,15 @@ func TestDiskFullDisablesCachingButNotServing(t *testing.T) {
 // Fail-open, case 3: the cache root is unwritable (EROFS, a lost mount, a
 // permissions change). Reads keep working and nothing is indexed.
 func TestUnwritableCacheRootDegradesToPassThrough(t *testing.T) {
+	// Root bypasses the permission bits entirely, so a 0500 directory is still
+	// writable for it and this test would assert the opposite of what it means.
+	// The agent never runs as root (the unit sets User=platinum-storage with an
+	// empty CapabilityBoundingSet), so skipping here loses no coverage of the
+	// real deployment — it only stops a containerised run from reporting a
+	// failure the product does not have.
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root; the agent never runs as root")
+	}
 	r := newRig(t)
 	r.store.SetGeneration(5)
 	want := []byte("readable from a read-only cache root")

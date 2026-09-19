@@ -77,20 +77,23 @@ test('choosing target sandboxes up front still creates and attaches in one flow'
   expect(createDrawer).toContain('Volume created and attached');
 });
 
-test('the table badges rows by kind and explains a pinned volume in plain language', () => {
+test('the table carries no kind or placement column', () => {
+  // There is only one kind now, so a column that prints it on every row is
+  // noise. Placement still matters, but it belongs in the detail view next to
+  // the attachments it constrains, not as a column repeated down the table.
+  expect(volumesTable).not.toContain("h('th', null, 'kind')");
+  expect(volumesTable).not.toContain("h('th', null, 'placement')");
+  expect(volumesTable).not.toContain('const kind = volumeKindBadge(v);');
+  expect(volumesTable).not.toContain('const placement = volumePlacement(v);');
+  // The helpers survive — the detail drawer and the per-sandbox panel still
+  // explain a pinned volume in plain language.
   expect(dashboard).toContain("volumeKindBadge, volumePlacement } from '@/lib/storage-vocabulary'");
-  // The old two-word label is no longer read directly by the dashboard: the
-  // badge helper is the single place that decides what a row is called.
+  expect(dashboard).toContain('volumePlacement(volume)');
+  // The old two-word label is still never read directly by the dashboard.
   expect(dashboard).not.toContain('volumeKindLabel');
-  expect(volumesTable).toContain('const kind = volumeKindBadge(v);');
-  expect(volumesTable).toContain('const placement = volumePlacement(v);');
-  expect(volumesTable).toContain('}, kind.label)');
-  expect(volumesTable).toContain('title: kind.detail');
-  expect(volumesTable).toContain('placement.detail');
-  // The column that used to print the backing storage now prints placement.
+  // And the backing storage is still never printed anywhere in the table.
   expect(volumesTable).not.toContain('object storage · S3');
   expect(volumesTable).not.toContain('distributed · compatible hosts');
-  expect(volumesTable).toContain("h('th', null, 'placement')");
 });
 
 test('capacity and usage are labelled with their unit', () => {
