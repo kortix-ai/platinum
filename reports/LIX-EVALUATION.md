@@ -25,9 +25,14 @@ Date: 2026-09-19. Branch `codex/unified-volumes-lix`. Pinned: `@lix-js/sdk@0.17.
 > client was told which — both saw only an error whose own message says the commit outcome
 > is unknown. Concurrent writers are the core promise of a shared volume.
 >
-> **4. A partial replica stopped accepting writes after 383 small files**, with a
-> non-retryable error, and an immediate retry failed identically. That is not a scale
-> ceiling in the distance; it is inside a single ordinary workload.
+> **4. A server-backed volume is destroyed for good at about 350 files.** Writing 16-byte
+> files through the mount onto a partial replica, the first failure came at file #350 with
+> `LIX_PARTIAL_READ_INTEREST_LIMIT` — at **87 KB of content**, so it is a retained-read
+> *count* limit with nothing to do with bytes. After it fires, **writes, deletes and reads
+> all fail permanently**, at the mount and at the daemon alike, and deleting files does not
+> recover it. Sync still reports `running` with no failures. A volume that crosses that
+> line must be recreated. This is the blocker for replicated mode, and it is worse than
+> the capacity cliff, which is at least recoverable.
 >
 > **5. `syncHealth()` reported `state:"running"` with zero failures while the server was
 > completely down.** The only health signal the SDK offers is not one.
@@ -178,7 +183,7 @@ an `npm install`, or a build tree is thousands of small files.
 | **Total volume content ceiling** | **~60 MiB of cumulative content, after which every write fails — including a 4-byte one.** Measured on a filesystem with 879 GB free, across four shapes that all hit the same cumulative wall: 63 x 1 MiB; 511 x 128 KiB (63.9 MiB); 16 x 4 MiB (first failure at the write that would take the volume to 64 MiB, last good total 60 MiB); 4 x 16 MiB (fails on the 4th). Always `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"*. **Deleting content restores writability**, verified both at the daemon and through the FUSE mount, so it is a capacity cliff, not a brick. The configured quota is therefore fiction: `ptlixfs` now clamps `statfs` to the real capacity and reports **ENOSPC** rather than promising the configured size. **This is a property of `FilesystemStorage`, the only durable storage backend the JS SDK can use**; an in-memory repository accepted a single 140 MiB value without complaint. |
 | **A single oversize object destroys the repository permanently** | Writing one object above ~48 MiB commits the row and then fails its sync, after which the repository **cannot be opened again at all** — `failed to open Lix repository: buffered read result exceeds its byte or row budget` — and it survives a daemon restart. One acceptance run destroyed a volume exactly this way. `ptlixfs` now refuses any single file above 48 MiB with **EFBIG before a byte is sent**, so a guest cannot reach it; that guard is ours, not Lix's. |
 | **Maximum single file size** | 48 MiB succeeds (93 ms write+read); one 48 MiB object followed by a dozen 16-byte writes is fine. **64 MiB, 96 MiB and 128 MiB all fail** with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"* — carrying `retryable: false` and the hint *"Do not automatically retry this request; a mutation may still have completed."* |
-| **Partial-replica write ceiling** | After **383** consecutive 512 B inserts, every subsequent write failed with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_PARTIAL_READ_INTEREST_LIMIT` — *"retained logical read interests exceed configured count or byte budget"*. An immediate retry failed identically. The same 5,000-file workload against a **local-only** repository completed without error, so this ceiling belongs to the replicated mode specifically. |
+| **Partial-replica volume destruction** | A server-backed volume is **permanently destroyed at roughly 350 files**. At the SDK layer, 383 consecutive 512 B inserts; through the FUSE mount, 16-byte files failed first at file **#350**, at `objectCount: 351` and **87,550 bytes** — a retained-read *count* limit, unrelated to bytes. Always `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_PARTIAL_READ_INTEREST_LIMIT`. Afterwards **writes, deletes and reads all fail**, at the mount and directly at the daemon (`DELETE` 500, `GET` 500), and **deleting files does not recover it**. `GET /sync` still reports `state: running` with no failures. The same 5,000-file workload against a **local-only** repository completed without error, so this belongs to replicated mode specifically. `ptlixfs` latches such a volume as wedged and returns `EIO` rather than `ENOSPC`, because `ENOSPC` would tell the caller to free space, which is precisely what cannot be done. |
 | **lix-server open-repository cap** | The server logs `max_open_lixes=32` at boot, with a 60 s idle eviction and one SlateDB runtime per open repository. Not exceeded in testing; **NOT MEASURED** under load. |
 
 Both failures arrive as *"the storage commit outcome is unknown"*, i.e. the client is told
@@ -234,6 +239,8 @@ Measured against the **real** `lixvold` daemon and a real Lix repository on the 
 |---|---|---|---|
 | 512 B create + write + close | 23.0 ms | 32.5 ms | 35.0 ms |
 | 4 KiB create + write + close | 30.4 ms | 38.9 ms | 46.5 ms |
+| 512 B create + write + close, **partial replica** | **228.8 ms** | **320.1 ms** | |
+| 4 KiB create + write + close, **partial replica** | **242.3 ms** | **987.2 ms** | **1064 ms** |
 | open + read of a recently written file | 0.6 ms | | |
 | the same 512 B PUT straight at the daemon, no FUSE | 11.4 ms | | |
 | bulk: 800 files | 31 s total (~39 ms/file) | | |
@@ -242,7 +249,15 @@ The mount costs roughly 2x the raw daemon operation because a create-write-close
 whole-file PUTs, one at `create(2)` and one at `close(2)`. Collapsing them would make a
 freshly created file invisible to another process until close, so the round trip was kept.
 
-The full POSIX acceptance suite against the real daemon: **PASS 44, FAIL 0, NOTE 13.**
+Attaching the volume to a real lix-server costs **~10x at p50 and ~25x at p95**, and the
+tail is far less predictable — a p99 of 1.06 s for a 4 KiB file.
+
+The full POSIX acceptance suite against the real daemon: **PASS 44, FAIL 0, NOTE 13** in
+local-only mode, and **PASS 42, FAIL 0, NOTE 13** on a real partial replica (the two
+missing assertions are the volume-fill section, which destroys a replica-backed volume
+rather than filling it). **Every POSIX behaviour was identical in both modes; only cost and
+capacity differ.** A barrier through the mounted stack proved in 112 ms on a near-empty
+repository.
 
 Four assumptions the stand-in could not settle, now answered against the real daemon:
 `list` entries are `{name, path, type, sizeBytes, lastModified}` with null size and mtime
@@ -302,6 +317,7 @@ Printed literally, as required:
 | Disk exhaustion behaviour, distinguished from the content ceiling | **NOT MEASURED** — an ext4 loopback with 156 MiB free was filled to 63 MiB of content and failed, but the identical failure occurred with 879 GB free, so the observed failure was the content ceiling and not ENOSPC. True ENOSPC behaviour below the 64 MiB ceiling is untested. |
 | lix-server behaviour at its 32-open-repository cap | **NOT MEASURED** |
 | Behaviour against a real remote bucket rather than a local object store | **NOT MEASURED** |
+| The `lixvold` crash seen once under Bun 1.4.2 | **NOT MEASURED** — a Bun panic during load on a second volume in a process that already held a wedged one (`workers_spawned(3) workers_terminated(3)`). Observed once, not reduced to a minimal case. |
 
 ---
 
