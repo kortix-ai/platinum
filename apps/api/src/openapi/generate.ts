@@ -91,6 +91,10 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/{id}/files/replace': 'Find-and-replace across files (sed -E)',
   'GET /v1/sandboxes/{id}/files/watch':    'Watch a directory for changes (SSE)',
   'GET /v1/audit':                         'Org audit log (owner/admin; filters + pagination)',
+  'GET /v1/volumes/limits':                'Volume capacity policy for this org (GiB)',
+  'POST /v1/volumes/{id}/barriers':        'Take a durability barrier (verifies, never flushes; blocks no writer)',
+  'GET /v1/volumes/{id}/barriers/{barrierId}': 'Read one barrier receipt (?wait_ms= up to 5000)',
+  'GET /v1/volumes/{id}/sync':             'Durability class, per-attachment write state, last proven receipt',
 };
 
 function operationId(method: string, path: string): string {

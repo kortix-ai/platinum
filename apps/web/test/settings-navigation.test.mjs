@@ -8,13 +8,13 @@ const source = readFileSync(new URL('../app/admin/admin-app.tsx', import.meta.ur
 // Settings navigable did not quietly drop a section or a config key on the way.
 
 test('Settings still renders all storage sections plus runtime config', () => {
-  for (const view of ['SharedVolumeLimitsView', 'LocalVolumeLimitsView', 'JuicefsAdminView', 'ConfigView']) {
+  for (const view of ['SharedVolumeLimitsView', 'LocalVolumeLimitsView', 'JuicefsAdminView', 'ConfigView', 'VolumeCapacityView']) {
     assert.match(source, new RegExp(`\\$\\{${view}\\}`), `${view} is no longer rendered by the settings page`);
   }
 });
 
 test('every Settings sub-tab has a branch that renders something', () => {
-  const subs = ['shared-volumes', 'local-volumes', 'juicefs-volumes', 'runtime'];
+  const subs = ['shared-volumes', 'local-volumes', 'juicefs-volumes', 'runtime', 'volume-capacity'];
   for (const id of subs) {
     assert.match(source, new RegExp(`id: '${id}'`), `sub-tab ${id} is missing from SETTINGS_SUBS`);
     assert.match(source, new RegExp(`current === '${id}'`), `sub-tab ${id} renders nothing`);
@@ -23,7 +23,7 @@ test('every Settings sub-tab has a branch that renders something', () => {
 
 test('Settings sub-tabs are registered in NAV so the hash deep-links them', () => {
   const nav = source.slice(source.indexOf("id: 'settings'"), source.indexOf("id: 'settings'") + 400);
-  for (const id of ['shared-volumes', 'local-volumes', 'runtime']) {
+  for (const id of ['shared-volumes', 'local-volumes', 'runtime', 'volume-capacity']) {
     assert.match(nav, new RegExp(`id: '${id}'`), `${id} is not in NAV.settings.subs`);
   }
 });
@@ -36,7 +36,7 @@ test('runtime config is the first tab, and the default matches it', () => {
   const end = source.indexOf('\n];', start) + 3;
   const subs = source.slice(start, end);
   const order = [...subs.matchAll(/id: '([a-z-]+)'/g)].map((m) => m[1]);
-  assert.deepEqual(order, ['runtime', 'shared-volumes', 'local-volumes', 'juicefs-volumes']);
+  assert.deepEqual(order, ['runtime', 'volume-capacity', 'shared-volumes', 'local-volumes', 'juicefs-volumes']);
   // Landing on #settings must open the tab the strip marks active.
   assert.match(source, /\?\? SETTINGS_SUBS\[0\]\.id/);
   const nav = source.slice(source.indexOf("id: 'settings'"), source.indexOf("id: 'settings'") + 400);

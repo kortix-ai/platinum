@@ -451,6 +451,12 @@ select.input {
 .search-wrap input { padding-left: 2rem; }
 
 .data-table th, .data-table td { padding: .55rem .85rem; }
+/* A `th` defaults to `text-align: center` while a `td` defaults to left, so
+ * every header in the app sat centred over left-aligned content. Align them.
+ * The `:not()` guard matters: `.data-table th` (0,1,1) outranks the `.text-right`
+ * utility (0,1,0), so a blanket rule here would silently un-right-align the
+ * actions column it is applied to. */
+.data-table th:not([class*="text-right"]):not([class*="text-center"]) { text-align: left; }
 /* ONE row font size for every table, everywhere — this is unlayered so it wins
  * over per-cell text-[12px]/[13px]/inherited-15px utilities, which is why the
  * tables looked mismatched from screen to screen. Headers keep the small

@@ -66,10 +66,12 @@ func runBoundedLocalVolumeCommand(name string, args ...string) ([]byte, error) {
 }
 
 func localVolumeBackingPath(volumeID, supplied string) (string, error) {
-	if err := validateSharedID("volume_id", volumeID); err != nil {
+	// One derivation, shared with attach, detach and create — see
+	// localVolumeBackingFile in volumes.go for why it is only one.
+	expected, err := localVolumeBackingFile(volumeID)
+	if err != nil {
 		return "", err
 	}
-	expected := filepath.Join(dataRoot, "volumes", volumeID+".ext4")
 	if supplied == "" || filepath.Clean(supplied) != expected {
 		return "", fmt.Errorf("local volume backing path does not match stable volume identity")
 	}
@@ -87,10 +89,10 @@ func localVolumeBackingPath(volumeID, supplied string) (string, error) {
 // the volume id. A missing file is idempotent; every other file type fails
 // closed before os.Remove is reached.
 func localVolumeDeletePath(volumeID, supplied string) (string, error) {
-	if err := validateSharedID("volume_id", volumeID); err != nil {
+	expected, err := localVolumeBackingFile(volumeID)
+	if err != nil {
 		return "", err
 	}
-	expected := filepath.Join(dataRoot, "volumes", volumeID+".ext4")
 	if supplied == "" || filepath.Clean(supplied) != expected {
 		return "", fmt.Errorf("local volume backing path does not match stable volume identity")
 	}

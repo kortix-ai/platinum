@@ -15,6 +15,15 @@ import {
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
+// Every `insert(volumeAttachments)` below is wrapped in the classifier, not
+// only the ones whose route catch maps a 409. A live-attachment index name is
+// an internal identifier, and classifying it at the INSERT is what makes it
+// structurally unable to reach a response body: even a catch that nobody
+// updated rethrows a clean sentence instead of the driver's `duplicate key
+// value violates unique constraint "volume_attachments_…"`. The route catches
+// then turn that into the 409 it always was. Pinned by
+// volumeAttachmentConflicts.guard.test.ts.
+import { volumeAttachmentConflictError, volumeAttachmentConflictResponse } from './volumeAttachmentConflicts';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
@@ -1637,17 +1646,19 @@ async function preAdmitSharedRestoreAttachments(
     })),
   });
   for (const { entry, driver } of missing) {
-    await tx.insert(volumeAttachments).values({
-      id: `vatt_${ulid()}`,
-      volumeId: entry.volumeId,
-      sandboxId,
-      hostId,
-      mountPath: entry.mountPath,
-      subpath: entry.subpath,
-      mode: entry.mode,
-      driver,
-      state: 'pending',
-    });
+    try {
+      await tx.insert(volumeAttachments).values({
+        id: `vatt_${ulid()}`,
+        volumeId: entry.volumeId,
+        sandboxId,
+        hostId,
+        mountPath: entry.mountPath,
+        subpath: entry.subpath,
+        mode: entry.mode,
+        driver,
+        state: 'pending',
+      });
+    } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
   }
   return supersededAttachmentIds;
 }
@@ -3274,7 +3285,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .where(inArray(volumes.id, localVolumeIds));
         for (const attachment of vols) {
           await assertMountedVolumeCountInTransaction(tx, auth.orgId, sbxId);
-          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.id, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: '', mode: 'rw', driver: 'local', state: 'pending' });
+          try {
+            await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.id, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: '', mode: 'rw', driver: 'local', state: 'pending' });
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
       }
       if (sharedVolumePlans.length > 0) {
@@ -3284,7 +3297,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           } else {
             await assertSharedAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
           }
-          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.volumeId, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: attachment.subpath, mode: attachment.mode, driver: attachment.driver, state: 'pending' });
+          try {
+            await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.volumeId, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: attachment.subpath, mode: attachment.mode, driver: attachment.driver, state: 'pending' });
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
       }
 
@@ -3520,6 +3535,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (isVsockCidCollision(e)) {
         return c.json({ error: 'host saturated — could not allocate a vsock cid', code: 'capacity' }, 503);
       }
+      // A live volume-attachment fence is a CONFLICT, and the create path races
+      // it exactly like /v1/volumes/:id/attach does: the `volumes[]` pre-check
+      // at the top of this handler reads a volume the reconciler has already
+      // put back to `available` after an abrupt guest death, while the old
+      // attachment row is still live, and the INSERT above then collides. This
+      // branch is last because it is the narrowest — it matches only the
+      // volume_attachments live indexes, so it can neither shadow nor be
+      // shadowed by the idempotency/name/vsock branches above, and every other
+      // 23505 still reaches `throw e` unchanged. Without it the raw driver text
+      // (index name included) was rendered into a 500 body by app.onError.
+      const attachmentConflict = volumeAttachmentConflictResponse(e);
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       throw e;
     }
 
@@ -5399,6 +5426,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           code: 'name_taken', name: sbx.name,
         }, 409);
       }
+      // Same live-attachment fence as the in-place restore: this path also
+      // pre-admits a fresh attachment generation, and the volume it replays may
+      // have been re-attached elsewhere while the backup was being scheduled.
+      const attachmentConflict = volumeAttachmentConflictResponse(e);
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       throw e;
     }
 
@@ -6472,6 +6504,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (error) {
       if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, 409);
       if (error instanceof JuicefsVolumeLimitError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, error.status);
+      // preAdmitSharedRestoreAttachments inserts a fresh attachment generation,
+      // so this path races the same live-attachment fences as create and
+      // clone/fork. Its checked conflicts are already 409 VolumePolicyErrors;
+      // the one the index wins is the same refusal, and must read like it
+      // instead of as a 500 carrying the index name.
+      const attachmentConflict = volumeAttachmentConflictResponse(error, { snapshot_id: snapId });
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       throw error;
     }
     invalidateSbx(id);
@@ -6591,17 +6630,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
         if (admittedReattach.length) {
-          await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
-            id: `vatt_${ulid()}`,
-            volumeId: attachment.volumeId,
-            sandboxId: newId,
-            hostId: sbx.hostId,
-            mountPath: attachment.mountPath,
-            subpath: attachment.subpath,
-            mode: attachment.mode,
-            driver: manifestStorageDriver(attachment),
-            state: 'pending',
-          })));
+          try {
+            await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
+              id: `vatt_${ulid()}`,
+              volumeId: attachment.volumeId,
+              sandboxId: newId,
+              hostId: sbx.hostId,
+              mountPath: attachment.mountPath,
+              subpath: attachment.subpath,
+              mode: attachment.mode,
+              driver: manifestStorageDriver(attachment),
+              state: 'pending',
+            })));
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
         await enqueueHostCommand({
           hostId: sbx.hostId!,
@@ -6624,6 +6665,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (error instanceof JuicefsVolumeLimitError) {
         return c.json({ error: error.message, code: error.code }, error.status);
       }
+      // The reattach INSERT above races the same live-attachment fences the
+      // attach routes do — the source sandbox may still hold a live row for a
+      // volume this clone is asking to mount. That is a conflict the caller can
+      // act on, not a 500, and the `detail` below would otherwise have carried
+      // the Postgres index name into the response body.
+      const attachmentConflict = volumeAttachmentConflictResponse(error);
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       return c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -6805,17 +6853,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
         if (admittedReattach.length) {
-          await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
-            id: `vatt_${ulid()}`,
-            volumeId: attachment.volumeId,
-            sandboxId: newId,
-            hostId: sbx.hostId,
-            mountPath: attachment.mountPath,
-            subpath: attachment.subpath,
-            mode: attachment.mode,
-            driver: manifestStorageDriver(attachment),
-            state: 'pending',
-          })));
+          try {
+            await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
+              id: `vatt_${ulid()}`,
+              volumeId: attachment.volumeId,
+              sandboxId: newId,
+              hostId: sbx.hostId,
+              mountPath: attachment.mountPath,
+              subpath: attachment.subpath,
+              mode: attachment.mode,
+              driver: manifestStorageDriver(attachment),
+              state: 'pending',
+            })));
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
         await enqueueHostCommand({
           hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
@@ -6831,6 +6881,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (error instanceof JuicefsVolumeLimitError) {
         return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, error.status);
       }
+      // Same live-attachment fence as the clone route above. The snapshot is
+      // already taken and still usable, so it is reported alongside the
+      // conflict exactly as the capacity refusal does.
+      const attachmentConflict = volumeAttachmentConflictResponse(error, { snapshot_id: snapId });
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
     }
     wakeHost(sbx.hostId!);

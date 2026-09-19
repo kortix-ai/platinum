@@ -37,6 +37,10 @@ export function volumeKindLabel(volume: VolumeLike): VolumeKind {
 // spaced still says "host command failed", which is engine trivia to a tenant
 // and tells them nothing about what to do next.
 const STORAGE_ERROR_COPY: Record<string, string> = {
+  // Engine-independent: the size asked for is above what this organization may
+  // create. The exact numbers travel on the error body (requested_gib/max_gib),
+  // so the sentence stays general rather than baking in a limit that moves.
+  volume_capacity_above_max: 'That size is larger than this organization can create. Choose a smaller size.',
   juicefs_attachment_not_attached: 'That mount is no longer attached. Refresh and try again.',
   juicefs_bootstrap_busy: 'Shared storage is still starting up. Try again shortly.',
   juicefs_bootstrap_configuration_unavailable: 'Shared storage is not configured. Contact your operator.',
@@ -67,9 +71,24 @@ const STORAGE_ERROR_COPY: Record<string, string> = {
   juicefs_usage_reconcile_in_progress: 'Usage is being recounted. Try again shortly.',
   juicefs_usage_volume_busy: 'This volume is busy. Wait for its current operation to finish.',
   juicefs_volume_lifecycle_busy: 'This volume is busy. Wait for its current operation to finish.',
+  juicefs_volume_max_count: 'You have reached your Shared Volume limit. Delete a volume you no longer need, or ask us to raise the limit.',
+  // Same cap, different advice. Deleting another volume is the obvious move and
+  // the one that cannot help here: the slots are held by deletes that are
+  // already waiting on us, so the honest instruction is to wait or escalate.
+  juicefs_volume_max_count_manual_recovery: 'You have reached your Shared Volume limit, and some of those volumes are held by a delete that needs our attention. We have been alerted; contact support if it persists.',
   juicefs_volume_not_empty: 'This volume still has data. Empty it before deleting.',
   juicefs_volume_not_found: 'That volume no longer exists. Refresh the list.',
   juicefs_write_locked: 'This volume is read-only right now. Your data is preserved.',
+  // Product-level codes, not engine codes: these two arrive on a volume's
+  // `deletion_error` and describe a state a tenant has to act on, so they are
+  // named for the product and mapped here rather than collapsing to the
+  // generic line the way an unmapped engine code does.
+  //
+  // Before this existed, a delete parked for manual recovery read as
+  // `{"state":"deleting","deletion_error":null}` for ever — a spinner with no
+  // error, which says "nothing is wrong" about a volume that needs a human.
+  volume_delete_awaiting_recovery: 'This delete needs our attention before it can finish. Your data is preserved, and our team has been alerted.',
+  volume_delete_abandoned: 'We could not complete this delete and have returned the volume to service. Your data is intact — delete it again when you are ready.',
 };
 
 const GENERIC_STORAGE_FAILURE = 'Shared storage could not complete that operation. Try again shortly.';
@@ -106,4 +125,118 @@ export function userFacingStorageError(raw: unknown): string {
   return ENGINE_WORD_TEST.test(text.slice(0, 7))
     ? rewritten.charAt(0).toUpperCase() + rewritten.slice(1)
     : rewritten;
+}
+
+// ── one product, one word ──────────────────────────────────────────────────
+// The product now offers a single thing called a volume. Rows created before
+// that unification still exist and still behave the way they were built, so
+// they carry a `kind` the API assigns:
+//
+//   'volume'               — a volume created through the unified flow;
+//   'local-legacy'         — created when the flow still asked for a type;
+//   'shared-object-legacy' — likewise, on the other side of that old choice.
+//
+// A legacy row is badged as legacy and explained in terms of what it DOES
+// ("runs on one machine"), never in terms of what is under it. The engine
+// names stay in the admin panel, which is where an operator debugging a host
+// needs the real one.
+export type VolumeKindCode = 'volume' | 'local-legacy' | 'shared-object-legacy';
+
+export type VolumeBadge = {
+  /** The badge text. Two words at most — it sits in a table cell. */
+  label: string;
+  /** Whether this row predates the unified volume. */
+  legacy: boolean;
+  /** Hover/aria detail. Plain language, no engine, no driver. */
+  detail: string;
+};
+
+const KIND_BADGES: Record<VolumeKindCode, VolumeBadge> = {
+  volume: { label: 'volume', legacy: false, detail: 'A volume. Attach it to any sandbox that needs its files.' },
+  'local-legacy': {
+    label: 'legacy', legacy: true,
+    detail: 'Created before volumes were unified. It keeps working as it is, and runs on one machine.',
+  },
+  'shared-object-legacy': {
+    label: 'legacy', legacy: true,
+    detail: 'Created before volumes were unified. It keeps working as it is.',
+  },
+};
+
+const KIND_CODES = new Set<string>(Object.keys(KIND_BADGES));
+
+/** The API's classification, or null when the row carries none. */
+export function volumeKindCode(volume: VolumeLike): VolumeKindCode | null {
+  const kind = volume && typeof volume === 'object' ? (volume as { kind?: unknown }).kind : undefined;
+  return typeof kind === 'string' && KIND_CODES.has(kind) ? (kind as VolumeKindCode) : null;
+}
+
+// Rows from a control plane that does not classify volumes yet: the product
+// words this table has always shown, and NOT badged legacy. Calling every
+// row legacy because the server has not shipped `kind` would mark the whole
+// list as historical the day before the API lands.
+const UNCLASSIFIED_BADGES: Record<'shared' | 'local', VolumeBadge> = {
+  shared: { label: 'shared', legacy: false, detail: 'Attach it to as many sandboxes as you need.' },
+  local: { label: 'local', legacy: false, detail: 'Runs on one machine — sandboxes using it are placed there.' },
+};
+
+/**
+ * The row badge. Reads the API's `kind` when the row carries one, and falls
+ * back to {@link volumeKindLabel} when it does not — an older control plane
+ * (or a cached list from one) must still render a badge rather than a blank
+ * cell, and the two product words it returns are the ones this table has
+ * always shown.
+ */
+export function volumeKindBadge(volume: VolumeLike): VolumeBadge {
+  const code = volumeKindCode(volume);
+  return code ? KIND_BADGES[code] : UNCLASSIFIED_BADGES[volumeKindLabel(volume)];
+}
+
+export type VolumePlacement = {
+  /** True when every sandbox using this volume must land on one machine. */
+  pinned: boolean;
+  /** Short cell text. */
+  label: string;
+  /** One sentence a customer can act on. */
+  detail: string;
+};
+
+const PINNED_PLACEMENT: VolumePlacement = {
+  pinned: true, label: 'One machine',
+  detail: 'Runs on one machine — sandboxes using it are placed there.',
+};
+const FREE_PLACEMENT: VolumePlacement = {
+  pinned: false, label: 'Any machine',
+  detail: 'Runs anywhere — a sandbox using it can be placed on any machine.',
+};
+
+// `placement.reason` is a machine code chosen by the control plane, so it is
+// rendered only when this file has a sentence for it. An unmapped reason is
+// dropped rather than humanised: de-prefixing and spacing a code is exactly
+// how an engine name reached a customer the last time, and a slightly vaguer
+// explanation is always the safer failure.
+const PLACEMENT_REASON_COPY: Record<string, string> = {
+  legacy_local: 'It was created before volumes could move between machines.',
+  host_pinned: 'Its files live on that machine.',
+  attached: 'A sandbox is using it right now.',
+};
+
+/**
+ * Where a volume can run, in plain language. Prefers the API's `placement`
+ * and otherwise infers it from the legacy kind, so the column says something
+ * true before the new field ships: the rows that were host-pinned before this
+ * change are precisely the legacy local ones.
+ */
+export function volumePlacement(volume: VolumeLike): VolumePlacement {
+  const placement = volume && typeof volume === 'object'
+    ? (volume as { placement?: { pinned?: unknown; reason?: unknown } }).placement
+    : undefined;
+  if (placement && typeof placement === 'object' && typeof placement.pinned === 'boolean') {
+    if (!placement.pinned) return FREE_PLACEMENT;
+    const reason = typeof placement.reason === 'string' ? PLACEMENT_REASON_COPY[placement.reason] : undefined;
+    return reason ? { ...PINNED_PLACEMENT, detail: `${PINNED_PLACEMENT.detail} ${reason}` } : PINNED_PLACEMENT;
+  }
+  const code = volumeKindCode(volume);
+  if (code) return code === 'local-legacy' ? PINNED_PLACEMENT : FREE_PLACEMENT;
+  return volumeKindLabel(volume) === 'local' ? PINNED_PLACEMENT : FREE_PLACEMENT;
 }

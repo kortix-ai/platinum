@@ -88,6 +88,7 @@ export async function renderVolumeLifecycle(ctx: any, result: any, wait: boolean
 const COLS: Column[] = [
   { key: 'id' },
   { key: 'name', get: (r) => r.name || '-' },
+  { key: 'kind', get: (r) => r.kind || 'local-legacy' },
   { key: 'type', get: (r) => r.type || 'local' },
   { key: 'driver', get: (r) => r.driver || (r.type === 'shared' ? 'object_fuse' : 'local') },
   { key: 'size_gb', header: 'size(gb)', get: (r) => r.size_gb ?? r.sizeGb ?? '-' },
@@ -111,6 +112,34 @@ const getByName = defineCommand({
   args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get('/v1/volumes/by-name', { name: args.name }), ctx.output)),
 });
+/**
+ * The effective, organization-scoped capacity policy.
+ *
+ * Printed by `pt volume limits`, and read by `pt volume create` before it
+ * sends anything so an oversized `--size` fails immediately with the real
+ * number instead of after a round trip. The SERVER still enforces it — this is
+ * a courtesy, never the gate, and it is deliberately best-effort: an older
+ * control plane that does not serve the endpoint must not stop a create that
+ * would have succeeded.
+ */
+const limits = defineCommand({
+  meta: { name: 'limits', description: 'Show the capacity policy this organization may create within.' },
+  args: { ...GLOBAL_ARGS },
+  run: handler(async (ctx) => render(await ctx.client.get('/v1/volumes/limits'), ctx.output)),
+});
+
+async function serverCapacityMaxGib(ctx: any): Promise<number | undefined> {
+  try {
+    const policy = await ctx.client.get('/v1/volumes/limits');
+    const maximum = policy?.capacity?.max_gib;
+    return Number.isSafeInteger(maximum) && maximum > 0 ? maximum as number : undefined;
+  } catch {
+    // An older control plane, a network blip, or a permission the token lacks.
+    // None of those are a reason to refuse locally: the server decides.
+    return undefined;
+  }
+}
+
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a Local, object-FUSE Shared, or separately-gated JuiceFS Shared Volume.' },
   args: {
@@ -118,7 +147,7 @@ const create = defineCommand({
     name: { type: 'string', description: 'Required for Shared Volumes; Local defaults to a deterministic legacy name' },
     type: { type: 'string', default: 'local', description: 'local or shared' },
     driver: { type: 'string', description: 'local, object_fuse, or juicefs (never inferred from shared)' },
-    size: { type: 'string', required: true, description: 'Size in GB' },
+    size: { type: 'string', required: true, description: 'Capacity in GiB (2^30 bytes); the wire field keeps its legacy size_gb name' },
     'inode-quota': { type: 'string', description: 'Required logical inode hard quota for --driver juicefs' },
     'idempotency-key': { type: 'string', description: 'Reuse only to recover this same create request' },
     wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' },
@@ -128,7 +157,17 @@ const create = defineCommand({
     host: { type: 'string', description: 'Pin to this host id instead' },
   },
   run: handler(async (ctx, args) => {
-    const body: Record<string, unknown> = { type: args.type, size_gb: Number(args.size) };
+    const sizeGib = Number(args.size);
+    if (!Number.isSafeInteger(sizeGib) || sizeGib < 1) {
+      throw new Error('--size must be a positive whole number of GiB (2^30 bytes)');
+    }
+    // Fail fast with the real ceiling. The server enforces it regardless; this
+    // only turns a 413 into a message the caller can act on before sending.
+    const maxGib = await serverCapacityMaxGib(ctx);
+    if (maxGib !== undefined && sizeGib > maxGib) {
+      throw new Error(`--size ${sizeGib} GiB exceeds the ${maxGib} GiB maximum for this organization (see: pt volume limits)`);
+    }
+    const body: Record<string, unknown> = { type: args.type, size_gb: sizeGib };
     if (args.name) body.name = args.name;
     if (args.driver) body.driver = args.driver;
     if (args['inode-quota']) body.inode_quota = Number(args['inode-quota']);
@@ -181,6 +220,15 @@ const resize = defineCommand({
   run: handler(async (ctx, args) => {
     const size = Number(args.size);
     if (!Number.isSafeInteger(size) || size < 1) throw new Error('size must be a positive integer GiB value');
+    // Only a GROWTH can exceed the maximum. Shrinking an already-larger volume
+    // stays legal, so the local check never stands in the way of one.
+    const current = Number((await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}`).catch(() => null))?.size_gb);
+    if (!(Number.isSafeInteger(current) && size <= current)) {
+      const maxGib = await serverCapacityMaxGib(ctx);
+      if (maxGib !== undefined && size > maxGib) {
+        throw new Error(`size ${size} GiB exceeds the ${maxGib} GiB maximum for this organization (see: pt volume limits)`);
+      }
+    }
     await renderVolumeLifecycle(ctx, await ctx.client.request('POST', `/v1/volumes/${args.id}/resize`, { body: { size_gb: size }, headers: lifecycleHeaders(args['idempotency-key']) }), args.wait === true, args['timeout-ms']);
   }),
 });
@@ -245,6 +293,69 @@ const usageReconcile = defineCommand({
   }),
 });
 const usage = defineCommand({ meta: { name: 'usage', description: 'Inspect or reconcile JuiceFS logical usage.' }, subCommands: { reconcile: usageReconcile } });
+
+// Durability. A barrier VERIFIES, it does not flush: an acknowledged
+// close()/fsync() is already accepted by the durable store, so the receipt
+// names exactly what it covers and says whether that coverage could be
+// confirmed. It blocks no writer.
+const syncStatus = defineCommand({
+  meta: { name: 'status', description: 'Durability class, per-attachment write state, and the last receipt that proved anything.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/sync`), ctx.output)),
+});
+const syncBarrier = defineCommand({
+  meta: { name: 'barrier', description: 'Take a durability barrier and print its receipt. Requires --idempotency-key; reuse it to recover the same receipt.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    'idempotency-key': { type: 'string', description: 'Required. Keep it: a retry must recover THIS receipt, not take a second one' },
+    wait: { type: 'boolean', description: 'Poll until the receipt settles or the local timeout elapses' },
+    'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
+  },
+  run: handler(async (ctx, args) => {
+    if (!args['idempotency-key']?.trim()) {
+      throw new Error('--idempotency-key is required for a durability barrier; keep it and resend it to recover the same receipt');
+    }
+    const receipt = await ctx.client.request('POST', `/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers`, {
+      body: {}, headers: lifecycleHeaders(args['idempotency-key'], true),
+    }) as Record<string, unknown>;
+    if (args.wait !== true || receipt.state !== 'pending') return render(receipt, ctx.output);
+    render(await waitForVolumeBarrier(ctx, args.id, String(receipt.barrier_id), args['timeout-ms'] ? Number(args['timeout-ms']) : 60_000), ctx.output);
+  }),
+});
+const syncReceipt = defineCommand({
+  meta: { name: 'receipt', description: 'Read one barrier receipt; --wait-ms blocks server-side for at most 5000 ms.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, barrier: { type: 'positional', required: true }, 'wait-ms': { type: 'string', description: '0 through 5000' } },
+  run: handler(async (ctx, args) => {
+    const waitMs = args['wait-ms'] === undefined ? 0 : Number(args['wait-ms']);
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000) throw new Error('--wait-ms must be an integer from 0 through 5000');
+    render(await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers/${resourceIdSegment(args.barrier, 'barrier id')}`, { wait_ms: waitMs }), ctx.output);
+  }),
+});
+const sync = defineCommand({
+  meta: { name: 'sync', description: 'Read durability status and take verifiable barriers.' },
+  subCommands: { status: syncStatus, barrier: syncBarrier, receipt: syncReceipt },
+});
+
+/** Poll one receipt until it settles. A `pending` receipt is not a failure and
+ *  an `uncertain` one is not a retry signal: both are returned as they are,
+ *  because taking a second barrier answers a different question. */
+async function waitForVolumeBarrier(ctx: any, volumeId: string, barrierId: string, timeoutMs: number): Promise<Record<string, unknown>> {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
+    throw new Error('--timeout-ms must be an integer from 1 through 3600000');
+  }
+  const deadline = Date.now() + timeoutMs;
+  let receipt: Record<string, unknown> = {};
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    receipt = await ctx.client.get(`/v1/volumes/${resourceIdSegment(volumeId, 'volume id')}/barriers/${resourceIdSegment(barrierId, 'barrier id')}`,
+      { wait_ms: Math.min(5_000, Math.max(0, remaining)) }) as Record<string, unknown>;
+    if (receipt.state !== 'pending') return receipt;
+  }
+  // The local wait ran out. Say so, and hand back the receipt as it stands —
+  // never a state it has not reached.
+  throw new Error(`barrier ${barrierId} was still pending after ${timeoutMs}ms; poll it with \`pt volume sync receipt ${volumeId} ${barrierId}\``);
+}
 
 const operationsGet = defineCommand({
   meta: { name: 'get', description: 'Get one durable JuiceFS operation; --wait-ms blocks server-side for at most 5000 ms.' },
@@ -393,5 +504,5 @@ const files = defineCommand({
 
 export const volumeCommand = defineCommand({
   meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, 'get-by-name': getByName, create, rename, resize, attach, detach, attachments, snapshots, checkpoints: snapshots, usage, operations, git, files, rm, delete: rm },
+  subCommands: { list, ls: list, get, 'get-by-name': getByName, limits, create, rename, resize, attach, detach, attachments, snapshots, checkpoints: snapshots, sync, usage, operations, git, files, rm, delete: rm },
 });
