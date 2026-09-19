@@ -37,7 +37,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { InventoryBody, RegisterBody, normalizeStorageEndpoint } from './api/storageNodes';
+import { InventoryBody, RegisterBody, directoryPlanIssue, normalizeStorageEndpoint } from './api/storageNodes';
 import { MIDDAY_HOT_STORAGE_PROBE, type StorageNodeProbeFixture } from './storageNodeInventoryContract.fixture';
 
 const REPO_ROOT = resolve(import.meta.dir, '..', '..', '..');
@@ -347,4 +347,45 @@ test('a register body that still speaks the old vocabulary is refused', () => {
   const issues = JSON.stringify(parsed.success ? [] : parsed.error.issues);
   expect(issues).toContain('node_name');
   expect(issues).toContain('agent_version');
+});
+
+// ── The number the approval is checked against ──────────────────────────────
+//
+// The last place the two sides can disagree without either of them being
+// malformed: the box says how many bytes it will accept on a mount, and the
+// control plane decides whether an approval fits. These run the real
+// directoryPlanIssue() against the real box's real numbers.
+
+const ROOT_FS = ((inventory as any).filesystems as any[]).find((f) => f.is_root);
+
+test('a directory plan is approved against the ceiling the box reported', () => {
+  const at = (capacity_bytes: number) =>
+    directoryPlanIssue({ mount: '/', data_root: '/var/platinum/storage-node', capacity_bytes }, inventory);
+  expect(at(ROOT_FS.usable_bytes)).toBe(null);
+  expect(at(ROOT_FS.usable_bytes + 1)).toBe('capacity_exceeds_available');
+  // The old rule — 70% of available — is a DIFFERENT number on this hardware,
+  // and the stricter one: an operator approving what the box offered used to be
+  // refused for ~155 GiB that the box would have handed over.
+  const oldCeiling = Math.floor(ROOT_FS.avail_bytes * 0.7);
+  expect(oldCeiling).toBeLessThan(ROOT_FS.usable_bytes);
+  expect(at(oldCeiling)).toBe(null);
+});
+
+test('a box too old to report usable_bytes keeps the conservative rule', () => {
+  const legacy = {
+    filesystems: [{ mount: '/', fstype: 'ext4', is_root: true, read_only: false,
+      size_bytes: ROOT_FS.size_bytes, avail_bytes: ROOT_FS.avail_bytes }],
+  };
+  const at = (capacity_bytes: number) =>
+    directoryPlanIssue({ mount: '/', data_root: '/var/platinum/storage-node', capacity_bytes }, legacy);
+  expect(at(Math.floor(ROOT_FS.avail_bytes * 0.7))).toBe(null);
+  expect(at(Math.floor(ROOT_FS.avail_bytes * 0.7) + 1)).toBe('capacity_exceeds_available');
+});
+
+test('a mount the box never reported is still refused, whatever the number', () => {
+  expect(directoryPlanIssue({ mount: '/srv', data_root: '/srv/x', capacity_bytes: 1 }, inventory))
+    .toBe('mount_not_reported');
+  // And a data_root that is itself a mount point: /boot is in this box's list.
+  expect(directoryPlanIssue({ mount: '/', data_root: '/boot', capacity_bytes: 1 }, inventory))
+    .toBe('data_root_is_mount_point');
 });

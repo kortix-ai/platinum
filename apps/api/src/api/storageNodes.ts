@@ -253,7 +253,7 @@ function deviceCarriesForeignSignature(device: any, expectedFilesystemLabel: str
  * some in between. What it buys is that an approval at the stated ceiling is
  * not stranded by arithmetic alone.
  */
-function directoryPlanIssue(
+export function directoryPlanIssue(
   body: { mount: string; data_root: string; capacity_bytes: number },
   inventory: unknown,
 ): 'mount_not_reported' | 'read_only_mount' | 'capacity_exceeds_available' | 'data_root_is_mount_point' | null {
