@@ -3,80 +3,101 @@
 -- ONE PRODUCT, ONE RATE. A tenant asks for a Volume with a name and a capacity;
 -- the engine behind it (local | object_fuse | juicefs) is an operational choice
 -- they never made and cannot change, so it must not reach their invoice. Every
--- volume therefore meters as resource_kind 'volume', legacy rows included. See
+-- volume meters as resource_kind 'volume', legacy rows included. See
 -- 0104_volume_product_kind.sql for the same argument about the product word.
 --
 -- QUANTITY IS PROVISIONED CAPACITY, not bytes written. That is what the customer
 -- chose, what the capacity ceiling enforces, and what makes a bill predictable:
 -- an idle 5 GiB volume costs the same as a full one. It also needs no guest
 -- telemetry, so no measurement can go stale and no time has to be forgiven.
--- A snapshot has no provisioned number, so it meters the bytes it actually
--- stores, taken from the engine-appropriate column.
+-- A snapshot has no provisioned number, so it meters the bytes it stores.
 --
 -- Transitions create intervals; sample ticks do not. Daily receipts and integer
 -- debits commit together with the interval watermark, so a crash cannot bill
 -- twice and cannot silently skip a day.
-CREATE TABLE volume_billing_intervals (
- id bigserial PRIMARY KEY,
- org_id text NOT NULL REFERENCES bauth_organization(id),
- resource_id text NOT NULL,
- resource_kind text NOT NULL CHECK (resource_kind IN ('volume','volume_snapshot')),
- source_kind text NOT NULL CHECK (source_kind IN ('volumes','volume_snapshots')),
- billable_bytes bigint NOT NULL CHECK (billable_bytes >= 0),
- started_at timestamptz NOT NULL,
- ended_at timestamptz,
- settled_through timestamptz NOT NULL,
- last_attempt_at timestamptz NOT NULL DEFAULT 'epoch',
- CHECK (ended_at IS NULL OR ended_at >= started_at)
+--
+-- The table DDL above this line is drizzle-generated from schema.ts. Everything
+-- below is the part drizzle cannot express: constraints, defaults, and the
+-- trigger machinery that makes a transition impossible to miss.
+
+CREATE TABLE IF NOT EXISTS "volume_billing_config_epochs" (
+	"id" bigserial PRIMARY KEY NOT NULL,
+	"effective_at" timestamp with time zone NOT NULL,
+	"settings" jsonb NOT NULL
 );
 --> statement-breakpoint
--- One open interval per resource. The partial unique index is what makes the
--- transition trigger idempotent under concurrent writers.
-CREATE UNIQUE INDEX volume_billing_intervals_open_uq
- ON volume_billing_intervals(source_kind,resource_id) WHERE ended_at IS NULL;
---> statement-breakpoint
-CREATE INDEX volume_billing_intervals_pending_idx
- ON volume_billing_intervals(last_attempt_at,settled_through,id);
---> statement-breakpoint
--- A price change must never reprice history. Each epoch freezes the settings
--- that were authorized at a moment, and settlement reads the epoch that covers
--- the slice rather than today's value.
-CREATE TABLE volume_billing_config_epochs (
- id bigserial PRIMARY KEY,
- effective_at timestamptz NOT NULL,
- settings jsonb NOT NULL
+CREATE TABLE IF NOT EXISTS "volume_billing_intervals" (
+	"id" bigserial PRIMARY KEY NOT NULL,
+	"org_id" text NOT NULL,
+	"resource_id" text NOT NULL,
+	"resource_kind" text NOT NULL,
+	"source_kind" text NOT NULL,
+	"billable_bytes" bigint NOT NULL,
+	"started_at" timestamp with time zone NOT NULL,
+	"ended_at" timestamp with time zone,
+	"settled_through" timestamp with time zone NOT NULL,
+	"last_attempt_at" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
-CREATE INDEX volume_billing_config_epochs_time_idx ON volume_billing_config_epochs(effective_at,id);
---> statement-breakpoint
--- One receipt per resource per UTC day. cost_numerator keeps byte-milliseconds
--- as an exact integer so repeated partial settlement of the same day cannot
--- drift; amount_micros is the floor of it and is the only number ever debited.
-CREATE TABLE volume_billing_usage (
- org_id text NOT NULL REFERENCES bauth_organization(id),
- resource_id text NOT NULL,
- resource_kind text NOT NULL,
- usage_day text NOT NULL,
- cost_numerator numeric(78,0) NOT NULL DEFAULT 0,
- chargeable_numerator numeric(78,0) NOT NULL DEFAULT 0,
- gib_hours numeric(38,18) NOT NULL DEFAULT 0,
- exact_micros numeric(38,12) NOT NULL DEFAULT 0,
- chargeable_micros numeric(38,12) NOT NULL DEFAULT 0,
- amount_micros bigint NOT NULL DEFAULT 0,
- debited_micros bigint NOT NULL DEFAULT 0,
- -- False once a day was settled from anything other than one contiguous run at
- -- one size and one price. It is the flag an invoice dispute starts from.
- uniform boolean NOT NULL DEFAULT true,
- last_bytes bigint NOT NULL DEFAULT 0,
- last_rate numeric NOT NULL DEFAULT 0,
- started_at timestamptz NOT NULL,
- settled_through timestamptz NOT NULL,
- PRIMARY KEY(org_id,resource_kind,resource_id,usage_day)
+CREATE TABLE IF NOT EXISTS "volume_billing_usage" (
+	"org_id" text NOT NULL,
+	"resource_id" text NOT NULL,
+	"resource_kind" text NOT NULL,
+	"usage_day" text NOT NULL,
+	"cost_numerator" numeric NOT NULL,
+	"chargeable_numerator" numeric NOT NULL,
+	"gib_hours" numeric NOT NULL,
+	"exact_micros" numeric NOT NULL,
+	"chargeable_micros" numeric NOT NULL,
+	"amount_micros" bigint NOT NULL,
+	"debited_micros" bigint NOT NULL,
+	"uniform" boolean NOT NULL,
+	"last_bytes" bigint NOT NULL,
+	"last_rate" numeric NOT NULL,
+	"started_at" timestamp with time zone NOT NULL,
+	"settled_through" timestamp with time zone NOT NULL,
+	CONSTRAINT "volume_billing_usage_org_id_resource_kind_resource_id_usage_day_pk" PRIMARY KEY("org_id","resource_kind","resource_id","usage_day")
 );
 --> statement-breakpoint
-CREATE INDEX volume_billing_usage_org_day_idx ON volume_billing_usage(org_id,usage_day);
+DO $$ BEGIN
+ ALTER TABLE "volume_billing_intervals" ADD CONSTRAINT "volume_billing_intervals_org_id_bauth_organization_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."bauth_organization"("id") ON DELETE no action ON UPDATE no action;
+EXCEPTION
+ WHEN duplicate_object THEN null;
+END $$;
 --> statement-breakpoint
-CREATE INDEX volume_billing_usage_day_idx ON volume_billing_usage(usage_day);
+DO $$ BEGIN
+ ALTER TABLE "volume_billing_usage" ADD CONSTRAINT "volume_billing_usage_org_id_bauth_organization_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."bauth_organization"("id") ON DELETE no action ON UPDATE no action;
+EXCEPTION
+ WHEN duplicate_object THEN null;
+END $$;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "volume_billing_config_epochs_time_idx" ON "volume_billing_config_epochs" USING btree ("effective_at","id");--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS "volume_billing_intervals_open_uq" ON "volume_billing_intervals" USING btree ("source_kind","resource_id") WHERE "volume_billing_intervals"."ended_at" is null;--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "volume_billing_intervals_pending_idx" ON "volume_billing_intervals" USING btree ("last_attempt_at","settled_through","id");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "volume_billing_usage_org_day_idx" ON "volume_billing_usage" USING btree ("org_id","usage_day");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "volume_billing_usage_day_idx" ON "volume_billing_usage" USING btree ("usage_day");
+
+--> statement-breakpoint
+-- Constraints and defaults drizzle does not generate. Written as ALTERs so the
+-- generated DDL above stays byte-identical to what `db:gen` would re-emit.
+ALTER TABLE volume_billing_intervals
+ ADD CONSTRAINT volume_billing_intervals_kind_ck CHECK (resource_kind IN ('volume','volume_snapshot')),
+ ADD CONSTRAINT volume_billing_intervals_source_ck CHECK (source_kind IN ('volumes','volume_snapshots')),
+ ADD CONSTRAINT volume_billing_intervals_bytes_ck CHECK (billable_bytes >= 0),
+ ADD CONSTRAINT volume_billing_intervals_span_ck CHECK (ended_at IS NULL OR ended_at >= started_at),
+ ALTER COLUMN last_attempt_at SET DEFAULT 'epoch';
+--> statement-breakpoint
+ALTER TABLE volume_billing_usage
+ ALTER COLUMN cost_numerator TYPE numeric(78,0), ALTER COLUMN cost_numerator SET DEFAULT 0,
+ ALTER COLUMN chargeable_numerator TYPE numeric(78,0), ALTER COLUMN chargeable_numerator SET DEFAULT 0,
+ ALTER COLUMN gib_hours TYPE numeric(38,18), ALTER COLUMN gib_hours SET DEFAULT 0,
+ ALTER COLUMN exact_micros TYPE numeric(38,12), ALTER COLUMN exact_micros SET DEFAULT 0,
+ ALTER COLUMN chargeable_micros TYPE numeric(38,12), ALTER COLUMN chargeable_micros SET DEFAULT 0,
+ ALTER COLUMN amount_micros SET DEFAULT 0,
+ ALTER COLUMN debited_micros SET DEFAULT 0,
+ ALTER COLUMN uniform SET DEFAULT true,
+ ALTER COLUMN last_bytes SET DEFAULT 0,
+ ALTER COLUMN last_rate SET DEFAULT 0;
 --> statement-breakpoint
 CREATE FUNCTION volume_billing_capture_config() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE k text; settings jsonb;
