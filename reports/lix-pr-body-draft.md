@@ -30,7 +30,9 @@ every other driver are unchanged.
 - **`syncHealth()` reported `running` with no failures while the server was completely
   down.** The only health signal the SDK offers is not one.
 - **Small files cost 66 ms each at the daemon and 23 ms through the mount, with 122x
-  on-disk amplification.** A build tree or a `git clone` is the shape this is worst at.
+  on-disk amplification**, and sustained writes run at **0.11 MiB/s while saturating a
+  core**, with RSS climbing to 370 MB over 2,000 files and still rising. A build tree or a
+  `git clone` is the shape this is worst at.
 
 Two things the evidence does *not* support, and which earlier drafts got wrong: a replica
 held open across a server outage does reconnect and converge (proven 9 ms after the server

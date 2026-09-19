@@ -273,7 +273,24 @@ never driven by a real Lix repository):
 - Mode bits, ownership, times, symlinks, hard-link groups, xattrs and empty directories
   survived an unmount/remount — all via the sidecar, none of it visible to Lix itself.
 
-### 3.10 Not measured
+### 3.10 CPU, memory and throughput under sustained writes
+
+2,000 x 4 KiB inserts into a local-only repository on the Linux host (16 vCPU, 60 GB RAM),
+measuring the client process that owns the Lix engine:
+
+| | |
+|---|---|
+| Throughput | **28.9 files/s = 0.11 MiB/s** (69.2 s for 2,000 files) |
+| RSS at open | 160 MB |
+| RSS after 2,000 files | **370 MB, still climbing** — memory grows with repository size, it does not plateau |
+| CPU | **104 % — one core saturated**, from 22 % at open through 85 % at 800 files |
+| On-disk | **110 MiB for 7.8 MiB logical = 14.1x** |
+
+0.11 MiB/s is the number to compare against any filesystem. Note also that this is a
+*single* volume saturating a core: the daemon owns one engine per volume, so a host running
+many volumes multiplies both figures.
+
+### 3.11 Not measured
 
 Printed literally, as required:
 
@@ -283,9 +300,7 @@ Printed literally, as required:
 | Sandboxes on `allen-metal` and `pt-jfs-b` | **NOT MEASURED** — blocked, see §6 |
 | Cross-host visibility with two live *mounts* (two replicas were proven; two FUSE mounts were not) | **NOT MEASURED** |
 | Disk exhaustion behaviour, distinguished from the content ceiling | **NOT MEASURED** — an ext4 loopback with 156 MiB free was filled to 63 MiB of content and failed, but the identical failure occurred with 879 GB free, so the observed failure was the content ceiling and not ENOSPC. True ENOSPC behaviour below the 64 MiB ceiling is untested. |
-| Compute-host CPU and RAM under sustained load | **NOT MEASURED** |
 | lix-server behaviour at its 32-open-repository cap | **NOT MEASURED** |
-| Throughput in MB/s at any size | **NOT MEASURED** |
 | Behaviour against a real remote bucket rather than a local object store | **NOT MEASURED** |
 
 ---
