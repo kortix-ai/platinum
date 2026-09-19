@@ -7813,8 +7813,6 @@ function VolumeCreateModal({ api, sbxs, volumes, juicefsEnabled, availability, j
       h('div', { className: 'flex flex-col gap-1.5' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
           multiSandbox ? 'Attach to sandboxes' : 'Attach to sandbox'),
-        !multiSandbox && h('p', { className: 'text-zinc-500 text-[11px] leading-snug' },
-          'One sandbox at a time, on the same host.'),
         tooManyForLocal && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },
           'This volume attaches to one sandbox — remove the extras.'),
         mountConflicts.length > 0 && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-300 text-[11px] px-3 py-2' },

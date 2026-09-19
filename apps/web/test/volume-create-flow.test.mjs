@@ -37,7 +37,7 @@ test('the storage-type choice is gone from the creation flow', () => {
   expect(createDrawer).not.toContain('Shared Volume');
   expect(createDrawer).not.toContain('VolumeTopologyIcon');
   expect(createDrawer).not.toContain('vol-card');
-  expect(createDrawer).toContain('One sandbox at a time, on the same host.');
+  expect(createDrawer).not.toContain('One sandbox at a time, on the same host.');
 });
 
 test('no advanced or branching control appears in the basic creation flow', () => {
