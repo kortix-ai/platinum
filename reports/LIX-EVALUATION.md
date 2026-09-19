@@ -371,10 +371,20 @@ stand-in — is now closed, and closing it overturned four of the adapter's assu
 found a limit (the replica wedge) that no earlier layer had seen.
 
 **Verified through the control plane on the demo rig**: volume create, the whole external
-file surface, sync status, the barrier's honest refusal with no server configured, history,
-branches, branch create, merge with preview, checkpoint, and restore-to-a-commit
-demonstrably bringing back an older file version — plus the dashboard rendering an
-unproven barrier as a failure rather than a success.
+file surface (upload, list, stat, download, mkdir, copy, move, delete — each byte-compared
+against its fixture), sync status, the barrier's honest refusal with no server configured,
+history, branches, branch create, merge with preview, checkpoint, and restore-to-a-commit
+demonstrably bringing back an older file version — plus the dashboard rendering an unproven
+barrier as a red failure rather than a success. The rig's own seed script downloads every
+file it uploads and compares the bytes, so a partial seed cannot be reported as a good one.
+
+Six defects were found only because the rig ran against the real daemon rather than a mock,
+and each is fixed: the control plane addressed the daemon at the wrong path; it forwarded
+relative paths to an API that requires absolute ones, and returned absolute ones back to the
+tenant; the byte reservation was pinned to the other driver, so every write was refused for a
+volume that existed; the history projection first leaked internal paths and then, once
+filtered, ate the tenant's own uploads because every upload stages and renames; and a failed
+merge into an internal branch left the volume's data invisible with no public way back.
 
 **Not verified at all:** anything involving a sandbox, a compute host, two live mounts at
 once, a real remote bucket, or sustained multi-volume load.
