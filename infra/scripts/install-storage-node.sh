@@ -935,9 +935,9 @@ validate_directory_target() {
     [ "$data_root" = "$forbidden" ] \
       && die "plan data_root $data_root is a system path this installer will never claim"
   done
-  # The parent directory has to exist for the data root to be creatable, and a
-  # data root whose parent is the filesystem root means a top-level directory,
-  # which is the same "is this disposable" ambiguity by another name.
+  # A data root hanging directly off the root filesystem is a new top-level
+  # directory on /, which is the same "is this disposable" ambiguity the
+  # forbidden list above exists to refuse, by another name.
   [ "$(dirname "$data_root")" != / ] || [ "$mount" != / ] \
     || die "plan data_root $data_root would be a top-level directory on the root filesystem"
 
