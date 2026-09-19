@@ -1026,14 +1026,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.juicefs_meta_backup_max_age_hours': { type: 'number', default: 26, min: 0, max: 8_760, category: 'limits', description: 'How old the newest JuiceFS metadata dump may be before the filesystem is reported as having no usable recovery point. The dump is what turns the object bucket back into a filesystem, so past this age the stated RPO is no longer being met. Evaluated against the backup prefix live on every read, never against a recorded verdict. 0 disables the judgement without hiding the age.' },
   'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
   'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
-  // Storage-node placement floors, the same pair and the same fail-closed
-  // posture as the Local Volume host floors directly above: an absolute floor
-  // and a proportional one, both applied, the stricter winning. They sit on
-  // top of a node's own reserved_bytes headroom rather than replacing it —
-  // that column is per-node and approved with its enrollment plan, these two
-  // are fleet policy an operator can move without re-enrolling anything.
-  'limits.storage_node_min_free_gib': { type: 'number', default: 50, min: 0, max: 1_048_576, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a storage node AFTER a placement. Admission fails closed when the node\'s telemetry is missing or stale.' },
-  'limits.storage_node_min_free_pct': { type: 'number', default: 10, min: 0, max: 90, category: 'limits', description: 'Percentage of a storage node\'s capacity that must remain free AFTER a placement. Applied together with the absolute floor; the stricter of the two wins.' },
+  // Storage-node placement floors live below, next to the installer-parity note.
   'limits.storage_node_telemetry_max_age_seconds': { type: 'number', default: 120, min: 5, max: 86_400, category: 'limits', description: 'How old a storage node\'s last heartbeat may be and still support a placement decision. Past it the node is not a candidate at all — usage numbers older than this describe the box as it was, not as it is, and admitting on them is how a node is filled past its floor.' },
   // ── Volume capacity, in GiB, for every storage engine ──────────────────────
   //
@@ -1050,6 +1043,18 @@ export const REGISTRY: Record<string, CfgDef> = {
   // whichever refuses first refuses.
   'limits.volume_capacity_max_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Largest capacity (GiB, 2^30 bytes) a Volume may be CREATED at, or grown to by resize, for any storage engine. Lowering it never shrinks or breaks an existing volume: it is enforced only at create and at resize-up, so a larger volume keeps working, stays attachable, and may still be resized DOWN. Per-org raise or lower via limits.org_overrides[org].volumeCapacityMaxGib (or its tier bundle).' },
   'limits.volume_capacity_default_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Capacity (GiB, 2^30 bytes) a create form should pre-fill when the caller expresses no preference. ADVISORY ONLY: it is never substituted for a size the caller actually sent, and it does NOT change what POST /v1/volumes does when size_gb is omitted — that request-schema default is unchanged. It is clamped to the effective maximum on read, so a form can never open pre-filled with a value the next call would refuse. Per-org via limits.org_overrides[org].volumeCapacityDefaultGib (or its tier bundle).' },
+  // A directory-mode storage node is a GUEST on a filesystem the OS owns, so
+  // these two are the only thing standing between a cache filling up and a box
+  // whose root disk is full. Both apply: the pool is the filesystem's free
+  // space minus BOTH, so once the node is full at its approved capacity the
+  // filesystem still has (floor + margin) bytes free. The defaults are
+  // duplicated as STORAGE_NODE_MIN_FREE_GIB/PCT in
+  // infra/scripts/install-storage-node.sh, which is served byte-verbatim and
+  // unauthenticated and so cannot read this config;
+  // apps/api/src/installStorageNodeSh.guards.test.ts asserts the two copies
+  // still agree, so changing one fails the build until the other follows.
+  'limits.storage_node_min_free_gib': { type: 'number', default: 64, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) held back from a directory-mode storage node, on a filesystem it shares with the OS. Protects the fixed-size needs that do not scale with the disk: the journal, a package upgrade unpacking a kernel, a core dump.' },
+  'limits.storage_node_min_free_pct': { type: 'number', default: 10, min: 0, max: 90, category: 'limits', description: 'Percentage of a shared filesystem held back from a directory-mode storage node, on top of the absolute floor. Protects against what the fixed floor cannot see: allocation quality collapses in the last few percent, and on a 4 TB filesystem a fixed 64 GiB is only 1.6% of it.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.

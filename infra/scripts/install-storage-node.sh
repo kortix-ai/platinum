@@ -28,18 +28,37 @@
 #                           beyond /etc/platinum and /etc/systemd/system.
 #   Phase 2 (--apply-plan)  runs as a systemd oneshot. Polls for an
 #                           admin-approved plan, re-verifies every claim the plan
-#                           makes about the chosen disk on the box itself,
-#                           formats and mounts it, fetches the sha256-verified
+#                           makes about the chosen target on the box itself,
+#                           prepares that target, fetches the sha256-verified
 #                           binary, installs the unit, registers, and deletes the
 #                           token.
 #
-# The safety assertions in phase 2 are a subset of install-cache-node.sh's
+# TWO TARGET KINDS
+#
+#   device      the plan names a whole blank disk. Phase 2 formats it ext4,
+#               adds an fstab entry and mounts it. The node owns that
+#               filesystem outright and the agent's boot-drift guard is armed
+#               against it.
+#   directory   the plan names a subdirectory of a filesystem that is ALREADY
+#               mounted — in practice the OS root. Phase 2 formats nothing,
+#               mounts nothing and writes no fstab line; it creates one
+#               directory and sizes the node against the space that filesystem
+#               can spare. This is the only mode available on a box whose
+#               disks are all already RAID1 members backing `/`, and breaking
+#               that array for capacity is never the right trade.
+#
+# The safety assertions for a device plan are a subset of install-cache-node.sh's
 # device forensics: by-id addressing, OS-disk exclusion, mount/holder/PV/md-member
 # exclusion, an exclusive open, and a signature gate. The cache installer's
 # deeper closure walks (loop members, md parents, non-NVMe parents) are not
 # reproduced here; a storage node is expected to be enrolled onto a disk that is
 # already blank, and the signature gate refuses anything else unless an operator
 # re-types the serial at this terminal.
+#
+# A directory plan has no disk to forensically clear, so its equivalent gate is
+# arithmetic: see usable_directory_capacity_bytes. The node shares its
+# filesystem with the OS, and the one failure mode that matters is filling the
+# root disk out from under everything else on the box.
 set -euo pipefail
 
 BINARY_DEST=/usr/local/bin/platinum-storage-agent
@@ -56,6 +75,11 @@ UPSTREAM_CREDS_DEST=/etc/platinum/storage-upstream-credentials
 LOCAL_CREDS_DEST=/etc/platinum/storage-local-credentials
 SERVICE_USER=platinum-storage
 STORAGE_MARKER_BASENAME=.platinum-storage-node
+# Always /etc/fstab. A variable, and deliberately NOT read from the environment,
+# only so infra/test/storage-node-loop-rig.sh — which sources this file — can
+# exercise the real device-mode path against a loopback file without appending
+# to the mount table of the machine running the test.
+FSTAB_PATH=/etc/fstab
 DEFAULT_MOUNT=/var/lib/platinum-storage
 DEFAULT_DATA_ROOT=/var/lib/platinum-storage/objects
 DEFAULT_FS_LABEL=pt-storage
@@ -77,10 +101,93 @@ POLL_TIMEOUT_SECONDS=3600
 POLL_INTERVAL_SECONDS=10
 POLL_LOG_INTERVAL_SECONDS=60
 
+# Set from the approved plan in phase 2. 'device' is the default everywhere a
+# target kind is absent: every plan written before directory mode existed is a
+# device plan, and defaulting the other way would format a disk nobody chose.
+TARGET_KIND=device
+# Where the agent actually writes. Device mode: the data root itself, which is
+# a 0700 directory on the filesystem this node owns. Directory mode: a
+# subdirectory of the data root, because the data root has to stay root-owned
+# to carry a marker the unprivileged agent cannot forge.
+STORAGE_ROOT=''
+# The root-owned 0755 directory the enrollment marker lives in.
+MARKER_DIR=''
+# PT_STORAGE_GUARD_MOUNT. Empty disarms the agent's boot-drift guard, which is
+# correct and required for directory mode: the guard re-proves that the node's
+# filesystem is NOT an OS filesystem, and a directory-mode node's filesystem
+# always is one. See storageguard.go's armed().
+GUARD_MOUNT=''
+
 # Paths the OS keeps for itself. Mirrors storageGuardOSRolePaths in
 # hosts/host-agent/cmd/storage-agent/storageguard.go; this is the half that runs
 # once, at install time, against the mount table as it is now.
 OS_ROLE_PATHS=(/ /boot /boot/efi /var /var/log /var/lib /usr /etc /home /opt /srv /tmp /root)
+
+# ── Directory mode: what the node may never take ─────────────────────────────
+#
+# A directory-mode data root must be a DEDICATED subdirectory: never one of the
+# paths the OS is built out of, and never a mount point in its own right
+# (pointing the node at a mount masks whatever else lands there and makes "is
+# this disposable" unanswerable). This is the union of the control plane's
+# DATA_ROOT_FORBIDDEN_EXACT and OS_ROLE_PATHS above, so an approval the panel
+# would refuse is also refused here, on the box, where the plan is actually
+# applied.
+DATA_ROOT_FORBIDDEN_EXACT=(
+  / /boot /boot/efi /dev /etc /home /media /mnt /opt /proc /root /run /srv /sys
+  /tmp /usr /var /var/lib /var/log /var/platinum /var/platinum/data
+)
+
+# Filesystem types that back no persistable bytes on this box. A plan naming a
+# mount of one of these is a plan to cache into RAM or into the kernel's own
+# bookkeeping. Mirrors PSEUDO_FSTYPES in install-cache-node.sh; 'cgroup' is a
+# prefix match there and here, everything else is exact.
+PSEUDO_FSTYPES=(
+  tmpfs devtmpfs overlay squashfs efivarfs proc sysfs devpts mqueue pstore bpf
+  autofs securityfs debugfs tracefs configfs fusectl binfmt_misc rpc_pipefs
+  nsfs hugetlbfs ramfs selinuxfs resctrl
+)
+
+# ── Directory mode: headroom, and what each number protects ──────────────────
+#
+# The whole point of directory mode is that the node is a GUEST on a filesystem
+# something else owns. Two independent reserves come off the top, and the node
+# is never sized to more than what is left:
+#
+#   STORAGE_NODE_MIN_FREE_GIB  an ABSOLUTE floor, in GiB. Protects the things
+#                              that need a fixed amount of room regardless of
+#                              how big the disk is: the journal, an apt/dnf
+#                              upgrade unpacking a kernel, a core dump, the
+#                              working set of whatever else runs on this box.
+#                              64 GiB is deliberately generous — this node
+#                              holds nothing authoritative (ADR-002), so every
+#                              byte of doubt is spent on the OS, not the cache.
+#   STORAGE_NODE_MIN_FREE_PCT  a PROPORTIONAL margin, as a percentage of the
+#                              filesystem's total size. Protects against the
+#                              failure the absolute floor cannot see: ext4
+#                              fragments badly and allocates poorly in the last
+#                              few percent, and on a 4 TB filesystem a fixed
+#                              64 GiB is only 1.6% of it.
+#
+# Both apply — the pool is size minus BOTH, not the stricter of the two. The
+# property that buys: once the node is completely full at its approved
+# capacity, the filesystem still has (floor + margin) bytes free.
+#
+# These two numbers are the control plane's `limits.storage_node_min_free_gib`
+# and `limits.storage_node_min_free_pct` (apps/api/src/config.ts). They are
+# duplicated here because this script is served byte-verbatim and unauthenticated
+# and therefore cannot read the CP's config; apps/api/src/installStorageNodeSh.guards.test.ts
+# asserts the two copies still agree, so a change to one fails the build until
+# the other follows.
+STORAGE_NODE_MIN_FREE_GIB=64
+STORAGE_NODE_MIN_FREE_PCT=10
+
+# How much of an approved capacity a clamp to reality may silently cost before
+# the install refuses instead. A plan approved against an inventory minutes old
+# can legitimately land a little under (a third party consumed some space in
+# between); a plan approved against 3.8 TB landing on a pool of 400 GB is not
+# an estimate that drifted, it is the wrong box, and handing the operator a
+# tenth of what they approved without saying so is worse than failing.
+STORAGE_CLAMP_MAX_LOSS_PCT=10
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 log() { printf '==> %s\n' "$*"; }
@@ -102,6 +209,11 @@ Options:
   -h, --help                 this text
 
 A token is NEVER accepted on the command line. `ps` is world-readable.
+
+Phase 2 applies whichever target the admin approved. A `device` plan formats a
+blank disk; a `directory` plan creates one subdirectory on a filesystem that is
+already mounted and formats nothing. There is no flag for this: the plan says
+which, and a box with no spare disk can only ever be given the latter.
 USAGE
 }
 
@@ -210,8 +322,15 @@ curl_config_with_token() {
 
 build_inventory_json() {
   local out_file="$1" lsblk_file="$INSTALL_TEMP_DIR/lsblk.json"
+  local findmnt_file="$INSTALL_TEMP_DIR/findmnt.json"
   lsblk -J -b -o NAME,PATH,TYPE,SIZE,ROTA,RM,MODEL,SERIAL,WWN,FSTYPE,LABEL,PTTYPE,MOUNTPOINT \
     > "$lsblk_file" 2>/dev/null || die 'lsblk failed to enumerate block devices'
+  # The mounted filesystems half of the inventory. Without it an admin can only
+  # ever approve a device plan: the control plane refuses a directory plan whose
+  # mount the box never reported, so a box with no spare disk would report a
+  # devices list that is entirely blocked and offer no approvable target at all.
+  findmnt -J -b -o TARGET,SOURCE,FSTYPE,SIZE,AVAIL,OPTIONS > "$findmnt_file" 2>/dev/null \
+    || printf '{}' > "$findmnt_file"
   local os_sources=''
   for path in "${OS_ROLE_PATHS[@]}"; do
     [ -e "$path" ] || continue
@@ -222,9 +341,11 @@ build_inventory_json() {
   printf '%s' "$os_sources" > "$INSTALL_TEMP_DIR/os-sources.txt"
   ls -l /dev/disk/by-id 2>/dev/null > "$INSTALL_TEMP_DIR/by-id.txt" || : > "$INSTALL_TEMP_DIR/by-id.txt"
   python3 - "$out_file" "$lsblk_file" "$INSTALL_TEMP_DIR/os-sources.txt" "$INSTALL_TEMP_DIR/by-id.txt" \
-      "$NODE_ID_ARG" "$LISTEN_ADDR" <<'PY'
+      "$NODE_ID_ARG" "$LISTEN_ADDR" "$findmnt_file" \
+      "$STORAGE_NODE_MIN_FREE_GIB" "$STORAGE_NODE_MIN_FREE_PCT" <<'PY'
 import json, os, subprocess, sys
-out, lsblk_path, os_sources_path, by_id_path, node_name, listen = sys.argv[1:]
+(out, lsblk_path, os_sources_path, by_id_path, node_name, listen, findmnt_path,
+ min_free_gib, min_free_pct) = sys.argv[1:]
 with open(lsblk_path, encoding='utf-8') as f:
     tree = json.load(f)
 os_sources = {line.strip() for line in open(os_sources_path, encoding='utf-8') if line.strip()}
@@ -272,6 +393,71 @@ def read(path):
     except OSError:
         return ''
 
+# ── Mounted filesystems: the candidates for a directory plan ─────────────────
+#
+# Pseudo/virtual filesystems back no persistable bytes, so they are never
+# candidates. Kept identical to PSEUDO_FSTYPES in the shell above and in
+# install-cache-node.sh.
+PSEUDO_FSTYPES = {
+    'tmpfs', 'devtmpfs', 'overlay', 'squashfs', 'efivarfs', 'proc', 'sysfs',
+    'devpts', 'mqueue', 'pstore', 'bpf', 'autofs', 'securityfs', 'debugfs',
+    'tracefs', 'configfs', 'fusectl', 'binfmt_misc', 'rpc_pipefs', 'nsfs',
+    'hugetlbfs', 'ramfs', 'selinuxfs', 'resctrl',
+}
+
+def is_pseudo(fstype):
+    return fstype in PSEUDO_FSTYPES or fstype.startswith('cgroup')
+
+try:
+    with open(findmnt_path, encoding='utf-8') as f:
+        fs_tree = json.load(f)
+except (OSError, ValueError):
+    fs_tree = {}
+
+reserve = int(min_free_gib) * 1024 ** 3
+margin_pct = int(min_free_pct)
+filesystems = []
+
+def as_int(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+# findmnt -J emits a TREE: every mount but the root one hangs off some other
+# entry's 'children'. Walking only the top level reports exactly one mount on a
+# real box, which would hide /boot, /home and every data mount from the admin.
+# A skipped parent is still descended into — dropping /run (tmpfs) must not also
+# drop a real filesystem mounted underneath it.
+def walk(nodes):
+    for fs in nodes or []:
+        if len(filesystems) >= 32:
+            return
+        target = fs.get('target') or ''
+        fstype = fs.get('fstype') or ''
+        if target and not is_pseudo(fstype) and target != '/snap' and not target.startswith('/snap/'):
+            options = fs.get('options') or ''
+            size_bytes = as_int(fs.get('size'))
+            avail_bytes = as_int(fs.get('avail'))
+            # The same arithmetic the box will run again in phase 2 (see
+            # usable_directory_capacity_bytes). Reported so the admin panel can
+            # show, and approve against, the number this box will actually
+            # accept — rather than the raw free space, which it never will.
+            usable = avail_bytes - reserve - (size_bytes * margin_pct) // 100
+            filesystems.append({
+                'mount': target[:256],
+                'source': (fs.get('source') or '')[:256],
+                'fstype': fstype[:32],
+                'size_bytes': size_bytes,
+                'avail_bytes': avail_bytes,
+                'usable_bytes': usable if usable > 0 else 0,
+                'is_root': target == '/',
+                'read_only': ',ro,' in ',%s,' % options,
+            })
+        walk(fs.get('children'))
+
+walk(fs_tree.get('filesystems'))
+
 inventory = {
     'node_name': node_name,
     'listen': listen,
@@ -279,6 +465,10 @@ inventory = {
     'kernel': os.uname().release,
     'os_release': read('/etc/os-release')[:2000],
     'devices': devices,
+    'filesystems': filesystems,
+    # The headroom rule these usable_bytes were computed under, so the control
+    # plane can prove the box and the panel agree rather than assume it.
+    'headroom': {'min_free_gib': int(min_free_gib), 'min_free_pct': margin_pct},
 }
 try:
     inventory['tailscale_status'] = subprocess.run(
@@ -520,12 +710,41 @@ def need(value, pattern, name):
         raise SystemExit('plan field %s is not acceptable' % name)
     return value
 
+# Absent target_kind means device. Every plan written before directory mode
+# existed is a device plan, and the admin panel's "format a whole disk" path
+# still writes one with no target_kind at all.
+target_kind = need(d.get('target_kind') or 'device', r'device|directory', 'target_kind')
+
+# The device fingerprint belongs to a device plan and to nothing else. A
+# directory plan carries none of it, so the fields are emitted empty rather
+# than charset-checked: requiring a by-id path of a plan that names no disk
+# would make directory mode unreachable, and accepting a stray one would leave
+# a device path in a shell that is about to do no formatting.
+if target_kind == 'directory':
+    device_fields = {'DEVICE': '', 'DEVICE_SERIAL': '', 'FS_LABEL': ''}
+    # 'mount' and 'data_root' are the whole plan here, so neither may fall back
+    # to this installer's device-mode defaults: a directory plan that forgot to
+    # name its target would silently become a plan to cache into
+    # /var/lib/platinum-storage on whatever filesystem happens to hold it.
+    path_fields = {
+        'MOUNT': need(d.get('mount'), r'/|/[A-Za-z0-9_./-]{1,120}', 'mount'),
+        'DATA_ROOT': need(d.get('data_root'), r'/[A-Za-z0-9_./-]{1,160}', 'data_root'),
+    }
+else:
+    device_fields = {
+        'DEVICE': need(d.get('device_path'), r'/dev/disk/by-id/[A-Za-z0-9_.:+-]{1,180}', 'device_path'),
+        'DEVICE_SERIAL': need(d.get('device_serial', ''), r'[A-Za-z0-9_.:+-]{0,64}', 'device_serial'),
+        'FS_LABEL': need(d.get('fs_label') or default_label, r'[A-Za-z0-9_-]{1,12}', 'fs_label'),
+    }
+    path_fields = {
+        'MOUNT': need(d.get('mount') or default_mount, r'/[A-Za-z0-9_./-]{1,120}', 'mount'),
+        'DATA_ROOT': need(d.get('data_root') or default_root, r'/[A-Za-z0-9_./-]{1,160}', 'data_root'),
+    }
+
 fields = {
-    'DEVICE': need(d.get('device_path'), r'/dev/disk/by-id/[A-Za-z0-9_.:+-]{1,180}', 'device_path'),
-    'DEVICE_SERIAL': need(d.get('device_serial', ''), r'[A-Za-z0-9_.:+-]{0,64}', 'device_serial'),
-    'FS_LABEL': need(d.get('fs_label') or default_label, r'[A-Za-z0-9_-]{1,12}', 'fs_label'),
-    'MOUNT': need(d.get('mount') or default_mount, r'/[A-Za-z0-9_./-]{1,120}', 'mount'),
-    'DATA_ROOT': need(d.get('data_root') or default_root, r'/[A-Za-z0-9_./-]{1,160}', 'data_root'),
+    'TARGET_KIND': target_kind,
+    **device_fields,
+    **path_fields,
     'CAPACITY_BYTES': need(d.get('capacity_bytes'), r'[1-9][0-9]{6,15}', 'capacity_bytes'),
     'MIN_FREE_BYTES': need(d.get('min_free_bytes', 8589934592), r'[1-9][0-9]{5,15}', 'min_free_bytes'),
     'MAX_OBJECT_BYTES': need(d.get('max_object_bytes', 67108864), r'[1-9][0-9]{3,12}', 'max_object_bytes'),
@@ -540,6 +759,29 @@ if fields['LISTEN'].rsplit(':', 1)[1] == '18048':
     raise SystemExit('plan asks for port 18048, which is the vsock-RPC port')
 if urlsplit(fields['BINARY_URL']).scheme != 'https':
     raise SystemExit('binary_url must be https')
+
+# The charset patterns above accept a '..' segment — '/var/lib/../../etc' is
+# nothing but permitted characters. Traversal is therefore checked structurally,
+# for both target kinds, before either path reaches a root shell.
+for name in ('MOUNT', 'DATA_ROOT'):
+    value = fields[name]
+    if not value.startswith('/'):
+        raise SystemExit('plan field %s is not an absolute path' % name)
+    if any(seg in ('.', '..') for seg in value.split('/')):
+        raise SystemExit('plan field %s is not a canonical path (it has a . or .. component)' % name)
+
+if target_kind == 'directory':
+    mount, data_root = fields['MOUNT'], fields['DATA_ROOT'].rstrip('/') or '/'
+    fields['DATA_ROOT'] = data_root
+    # Mirrors dataRootUnderMount() in the control plane. Root is deliberately
+    # permissive — every absolute path is under '/' — because the meaningful
+    # refusal for root-adjacent paths is the forbidden-path list the shell
+    # applies next, not prefix matching.
+    prefix = '/' if mount == '/' else mount + '/'
+    if not (data_root == mount or data_root.startswith(prefix)):
+        raise SystemExit('plan data_root %s is not under the approved mount %s' % (data_root, mount))
+    if data_root == mount:
+        raise SystemExit('plan data_root %s is the mount itself, not a dedicated subdirectory' % data_root)
 for key, value in fields.items():
     if '\x00' in value or '\n' in value:
         raise SystemExit('plan field %s contains a control character' % key)
@@ -598,6 +840,20 @@ assert_device_is_safe_to_format() {
   fi
 }
 
+# The enrollment marker. Root-owned 0644 on purpose: the agent runs with an
+# empty CapabilityBoundingSet and must be able to READ it, while the directory
+# holding it stays root-owned 0755 so the unprivileged agent cannot WRITE it.
+# "unenrolled" is what a half-finished install leaves behind, and the agent's
+# guard treats that as a refusal. Identical in both target kinds; only the
+# directory it is anchored in differs, because a directory-mode node has no
+# filesystem root of its own to put it at.
+write_enrollment_marker() {
+  local dir="$1" content="$2"
+  printf '%s\n' "$content" > "$dir/$STORAGE_MARKER_BASENAME"
+  chown root:root "$dir/$STORAGE_MARKER_BASENAME"
+  chmod 0644 "$dir/$STORAGE_MARKER_BASENAME"
+}
+
 prepare_filesystem() {
   local device="$1" label="$2" mount="$3" data_root="$4"
   log "formatting $device as ext4 (label $label)"
@@ -606,17 +862,197 @@ prepare_filesystem() {
   install -d -m 0755 "$mount"
   local uuid; uuid="$(blkid -s UUID -o value "$(readlink -f "$device")")"
   [ -n "$uuid" ] || die 'the new filesystem reports no UUID'
-  grep -q "^UUID=$uuid " /etc/fstab 2>/dev/null \
-    || printf 'UUID=%s %s ext4 defaults,noatime,nofail 0 2\n' "$uuid" "$mount" >> /etc/fstab
+  grep -q "^UUID=$uuid " "$FSTAB_PATH" 2>/dev/null \
+    || printf 'UUID=%s %s ext4 defaults,noatime,nofail 0 2\n' "$uuid" "$mount" >> "$FSTAB_PATH"
   mount "$mount" 2>/dev/null || mount -o defaults,noatime "UUID=$uuid" "$mount"
   mountpoint -q "$mount" || die "$mount did not come up"
-  # The boot-drift marker. Root-owned 0644 on purpose: the agent runs with an
-  # empty CapabilityBoundingSet and must be able to read it, and it holds a node
-  # id, not a secret. "unenrolled" is what a half-finished install leaves behind.
-  printf '%s\n' unenrolled > "$mount/$STORAGE_MARKER_BASENAME"
-  chown root:root "$mount/$STORAGE_MARKER_BASENAME"
-  chmod 0644 "$mount/$STORAGE_MARKER_BASENAME"
+  write_enrollment_marker "$mount" unenrolled
   install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$data_root"
+  # This node owns the whole filesystem, so the marker sits at its root and the
+  # agent's boot-drift guard is armed against that mount.
+  MARKER_DIR="$mount"
+  STORAGE_ROOT="$data_root"
+  GUARD_MOUNT="$mount"
+}
+
+# ── Directory mode: validate, size, create ───────────────────────────────────
+
+# Pure. The pool a directory-mode node may claim, in bytes.
+#
+#   basis   free bytes on the filesystem, plus whatever this node's own data
+#           root already holds. Crediting its own bytes back is what makes a
+#           re-run idempotent instead of ratcheting the capacity down by
+#           whatever the node had cached by the time it ran again.
+#   reserve STORAGE_NODE_MIN_FREE_GIB, absolute.
+#   margin  STORAGE_NODE_MIN_FREE_PCT of the filesystem's TOTAL size — total,
+#           not free, so the margin does not shrink as the node fills.
+#
+# Prints the pool, or fails when there is nothing left to give. The margin is
+# computed as q*pct + floor(r*pct/100) over size = 100q + r, which is exactly
+# floor(size*pct/100) with no double truncation and no overflow — the two
+# halves of the same rule (this and the control plane's) have to land on the
+# same integer or a plan approved at the stated ceiling strands the install.
+usable_directory_capacity_bytes() {
+  local fs_size="$1" fs_avail="$2" ours="${3:-0}"
+  [[ "$fs_size" =~ ^[0-9]+$ ]] && [[ "$fs_avail" =~ ^[0-9]+$ ]] && [[ "$ours" =~ ^[0-9]+$ ]] || return 1
+  local reserve=$((STORAGE_NODE_MIN_FREE_GIB * 1024 * 1024 * 1024))
+  local margin=$((fs_size / 100 * STORAGE_NODE_MIN_FREE_PCT + fs_size % 100 * STORAGE_NODE_MIN_FREE_PCT / 100))
+  local usable=$((fs_avail + ours - reserve - margin))
+  [ "$usable" -gt 0 ] || return 1
+  printf '%s' "$usable"
+}
+
+# Pure. The capacity this node may actually claim, given what the plan asked
+# for and what the box can actually spare.
+#
+# Prints the clamped value, or fails when the clamp would cost more than
+# STORAGE_CLAMP_MAX_LOSS_PCT of the plan. Clamping at all is the honest
+# outcome for the small drift that is expected — the inventory the admin
+# approved against is minutes old and a third party may legitimately have
+# consumed space since — but a large clamp is not drift, and an operator who
+# approved 3.8 TB must never be silently handed 400 GB.
+clamped_capacity_bytes() {
+  local requested="$1" ceiling="$2"
+  [[ "$requested" =~ ^[0-9]+$ ]] && [[ "$ceiling" =~ ^[0-9]+$ ]] || return 1
+  if [ "$requested" -le "$ceiling" ]; then
+    printf '%s' "$requested"
+    return 0
+  fi
+  local keep=$((100 - STORAGE_CLAMP_MAX_LOSS_PCT))
+  local floor=$((requested / 100 * keep + requested % 100 * keep / 100))
+  [ "$ceiling" -ge "$floor" ] || return 1
+  printf '%s' "$ceiling"
+}
+
+# Everything a directory plan asserts about this box, re-checked on the box.
+# Refuses before anything is created; sets CAPACITY_BYTES to the clamped value
+# on success. The structural path checks (absolute, canonical, under the mount)
+# already ran in extract_plan_fields, before any of this reached a root shell.
+validate_directory_target() {
+  local mount="$MOUNT" data_root="$DATA_ROOT" forbidden fstype options source
+
+  for forbidden in "${DATA_ROOT_FORBIDDEN_EXACT[@]}"; do
+    [ "$data_root" = "$forbidden" ] \
+      && die "plan data_root $data_root is a system path this installer will never claim"
+  done
+  # A data root hanging directly off the root filesystem is a new top-level
+  # directory on /, which is the same "is this disposable" ambiguity the
+  # forbidden list above exists to refuse, by another name.
+  [ "$(dirname "$data_root")" != / ] || [ "$mount" != / ] \
+    || die "plan data_root $data_root would be a top-level directory on the root filesystem"
+
+  [ -e "$mount" ] || die "plan mount $mount does not exist on this box"
+  [ -d "$mount" ] || die "plan mount $mount is not a directory"
+  mountpoint -q "$mount" || die "plan mount $mount is not a mount point on this box"
+  [ -w "$mount" ] || die "plan mount $mount is not writable"
+
+  read -r source fstype options < <(findmnt -n -T "$mount" -o SOURCE,FSTYPE,OPTIONS) \
+    || die "could not inspect the filesystem mounted at $mount"
+  [ -n "${source:-}" ] && [ -n "${fstype:-}" ] || die "could not inspect the filesystem mounted at $mount"
+  case ",${options:-}," in
+    *,rw,*) ;;
+    *) die "plan mount $mount is mounted read-only; refusing" ;;
+  esac
+  local pseudo
+  for pseudo in "${PSEUDO_FSTYPES[@]}"; do
+    [ "$fstype" = "$pseudo" ] && die "plan mount $mount is a $fstype filesystem, which backs no persistable bytes"
+  done
+  case "$fstype" in
+    cgroup*) die "plan mount $mount is a $fstype filesystem, which backs no persistable bytes" ;;
+  esac
+
+  # A data root that is itself a mount point masks whatever else is mounted
+  # there. Mirrors the control plane's data_root_is_mount_point refusal.
+  if [ -d "$data_root" ] && mountpoint -q "$data_root"; then
+    die "plan data_root $data_root is a mount point in its own right, not a dedicated subdirectory"
+  fi
+  [ ! -L "$data_root" ] || die "plan data_root $data_root is a symbolic link"
+
+  local fs_size fs_avail ours=0
+  read -r fs_size fs_avail < <(df -B1 --output=size,avail "$mount" | tail -n 1) \
+    || die "could not read the capacity of $mount"
+  [[ "${fs_size:-}" =~ ^[0-9]+$ ]] && [[ "${fs_avail:-}" =~ ^[0-9]+$ ]] \
+    || die "could not read the capacity of $mount"
+  if [ -d "$data_root" ]; then
+    ours="$(du -sB1 --one-file-system "$data_root" 2>/dev/null | awk 'NR==1 { print $1 }' || true)"
+    [[ "${ours:-}" =~ ^[0-9]+$ ]] || ours=0
+  fi
+
+  local usable
+  usable="$(usable_directory_capacity_bytes "$fs_size" "$fs_avail" "$ours")" \
+    || die "$mount has no space left once the OS reserve (${STORAGE_NODE_MIN_FREE_GIB} GiB) and the ${STORAGE_NODE_MIN_FREE_PCT}% safety margin are held back; this box cannot host a storage node"
+
+  # The arithmetic, in the install log, in the order it was applied. An
+  # operator who is handed less than they approved can see exactly which
+  # reserve took it.
+  log "directory target $data_root on $mount ($fstype, $source)"
+  log "  filesystem size     $fs_size bytes"
+  log "  filesystem free     $fs_avail bytes (+ $ours already ours)"
+  log "  OS reserve          -$((STORAGE_NODE_MIN_FREE_GIB * 1024 * 1024 * 1024)) bytes (${STORAGE_NODE_MIN_FREE_GIB} GiB absolute floor)"
+  log "  safety margin       -$((fs_size / 100 * STORAGE_NODE_MIN_FREE_PCT + fs_size % 100 * STORAGE_NODE_MIN_FREE_PCT / 100)) bytes (${STORAGE_NODE_MIN_FREE_PCT}% of the filesystem)"
+  log "  usable pool         $usable bytes"
+  log "  plan asked for      $CAPACITY_BYTES bytes"
+
+  local clamped
+  clamped="$(clamped_capacity_bytes "$CAPACITY_BYTES" "$usable")" \
+    || die "the approved capacity $CAPACITY_BYTES exceeds the $usable bytes this filesystem can spare by more than ${STORAGE_CLAMP_MAX_LOSS_PCT}%; this is the wrong box or the wrong mount, not an overhead estimate — re-approve against the reported usable_bytes"
+  if [ "$clamped" != "$CAPACITY_BYTES" ]; then
+    log "  clamped to          $clamped bytes (the filesystem cannot spare the full plan)"
+    # The panel copy of the line above. Guarded on the token file rather than
+    # left to post_stage's own check: post_stage validates the token by reading
+    # it and dies on an unreadable one, which is right for a stage tick inside a
+    # managed apply and wrong for a capacity calculation that must stand on its
+    # own. The log line is the copy the operator always gets.
+    if [ -s "$ENROLL_TOKEN_DEST" ]; then
+      post_stage "$ENROLL_TOKEN_DEST" "capacity clamped to $clamped bytes of usable space"
+    fi
+  fi
+  CAPACITY_BYTES="$clamped"
+}
+
+# The non-destructive counterpart to prepare_filesystem: no mkfs, no mount, no
+# fstab entry, no wipefs. The filesystem already exists and belongs to the OS;
+# this creates one directory on it and nothing else.
+prepare_directory() {
+  local mount="$1" data_root="$2"
+  log "preparing $data_root on the existing filesystem at $mount (nothing is formatted)"
+  ensure_traversable_ancestors "$data_root"
+  # Root-owned 0755: the marker inside it must not be forgeable by the agent,
+  # which is why the bytes go one level down in a directory the agent does own.
+  install -d -m 0755 -o root -g root "$data_root"
+  local canonical; canonical="$(cd "$data_root" && pwd -P)" || die "cannot enter $data_root"
+  [ "$canonical" = "$data_root" ] \
+    || die "$data_root or one of its path components is a symbolic link (it resolves to $canonical)"
+  write_enrollment_marker "$data_root" unenrolled
+  install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$data_root/objects"
+  runuser -u "$SERVICE_USER" -- test -w "$data_root/objects" \
+    || die "$SERVICE_USER cannot write $data_root/objects; grant traversal on its ancestors or approve a data root that is not underneath another component's private directory"
+  MARKER_DIR="$data_root"
+  STORAGE_ROOT="$data_root/objects"
+  # Deliberately empty. The guard proves a node's filesystem is NOT an OS
+  # filesystem; a directory-mode node's filesystem always is one, so arming it
+  # here would refuse on every single heartbeat. See storageguard.go's armed().
+  GUARD_MOUNT=''
+}
+
+# Create every missing ancestor of a path we are about to create, explicitly
+# 0755, rather than leaving those modes to `install -d`'s implicit behaviour:
+# the service user has to walk the whole chain to reach its objects directory.
+# An ancestor that ALREADY exists is deliberately not touched — /var/platinum
+# on any box that has run the compute host-agent is drwxr-x--- platinum:platinum,
+# and silently widening another component's private directory is not this
+# installer's call to make. Paths are charset- and traversal-checked by
+# extract_plan_fields before anything reaches here.
+ensure_traversable_ancestors() {
+  local path="$1" parent ancestors=''
+  parent="$(dirname "$path")"
+  while [ "$parent" != / ] && [ "$parent" != . ]; do
+    ancestors="$parent${ancestors:+ }$ancestors"
+    parent="$(dirname "$parent")"
+  done
+  for parent in $ancestors; do
+    [ -d "$parent" ] || install -d -m 0755 "$parent"
+  done
 }
 
 fetch_agent_binary() {
@@ -642,14 +1078,23 @@ register_node() {
   local token_file="$1" out_file="$2" body_file="$INSTALL_TEMP_DIR/register.json"
   local curl_config="$INSTALL_TEMP_DIR/register-curl.conf"
   curl_config_with_token "$token_file" "$curl_config"
-  python3 - "$body_file" "$NODE_ID_ARG" "$LISTEN" "$CAPACITY_BYTES" "$MOUNT" "$DATA_ROOT" <<'PY'
+  python3 - "$body_file" "$NODE_ID_ARG" "$LISTEN" "$CAPACITY_BYTES" "$MOUNT" "$DATA_ROOT" \
+      "$TARGET_KIND" "$STORAGE_ROOT" <<'PY'
 import json, os, sys
-path, name, listen, capacity, mount, data_root = sys.argv[1:]
+path, name, listen, capacity, mount, data_root, target_kind, storage_root = sys.argv[1:]
 with open(path, 'w', encoding='utf-8') as f:
     json.dump({
         'node_name': name, 'listen': listen, 'capacity_bytes': int(capacity),
         'storage_mount': mount, 'data_root': data_root,
-        'hostname': os.uname().nodename, 'storage_mode': 'dedicated-filesystem',
+        'hostname': os.uname().nodename,
+        # The capacity is reported AFTER any clamp, so the control plane's view
+        # of this node's size is what the box actually enforces, not what was
+        # approved. 'shared-directory' says the node is a guest on a filesystem
+        # it does not own — the boot-drift guard is disarmed for it, and that
+        # has to be visible from the registry rather than inferred.
+        'storage_mode': 'shared-directory' if target_kind == 'directory' else 'dedicated-filesystem',
+        'target_kind': target_kind,
+        'storage_root': storage_root,
     }, f)
 PY
   umask 077
@@ -715,7 +1160,7 @@ write_env_file() {
 PT_STORAGE_NODE_ENABLED=1
 PT_STORAGE_LISTEN=$LISTEN
 PT_STORAGE_METRICS_LISTEN=127.0.0.1:19093
-PT_STORAGE_ROOT=$DATA_ROOT
+PT_STORAGE_ROOT=$STORAGE_ROOT
 PT_STORAGE_CAPACITY_BYTES=$CAPACITY_BYTES
 PT_STORAGE_MIN_FREE_BYTES=$MIN_FREE_BYTES
 PT_STORAGE_MAX_OBJECT_BYTES=$MAX_OBJECT_BYTES
@@ -727,7 +1172,11 @@ PT_STORAGE_LOCAL_CREDENTIAL_FILE=$LOCAL_CREDS_DEST
 PT_STORAGE_CONTROL_PLANE_URL=$CONTROL_PLANE_URL
 PT_STORAGE_CONTROL_PLANE_API_KEY_FILE=$NODE_KEY_DEST
 PT_STORAGE_NODE_ID=$NODE_ID
-PT_STORAGE_GUARD_MOUNT=$MOUNT
+# Empty on a shared-directory node, which disarms the boot-drift guard. That is
+# not a weakening: the guard's job is to prove this node's filesystem came back
+# and is not an OS filesystem, and a shared-directory node has never claimed a
+# filesystem to re-prove.
+PT_STORAGE_GUARD_MOUNT=$GUARD_MOUNT
 EOF
   install -m 0640 -o root -g "$SERVICE_USER" "$INSTALL_TEMP_DIR/storage-agent.env" "$ENV_DEST"
 }
@@ -738,14 +1187,23 @@ install_units() {
   write_alert_unit_file "$INSTALL_TEMP_DIR/alert.service"
   install -m 0644 -o root -g root "$INSTALL_TEMP_DIR/alert.service" "$ALERT_UNIT_DEST"
   install -d -m 0755 "$DROPIN_DIR"
-  # The base unit is ProtectSystem=strict. This is the one mount it may write.
+  # The base unit is ProtectSystem=strict. This is the one path it may write.
   cat > "$INSTALL_TEMP_DIR/20-storage.conf" <<EOF
 [Unit]
 RequiresMountsFor=$MOUNT
-ConditionPathIsMountPoint=$MOUNT
+EOF
+  # ConditionPathIsMountPoint belongs to a device-mode node only. A
+  # directory-mode data root is a plain subdirectory and never a mount point,
+  # so the condition would be unsatisfied on every boot and systemd would skip
+  # the unit — silently, because a skipped unit counts as a successful no-op
+  # and OnFailure= never fires for one.
+  if [ "$TARGET_KIND" = device ]; then
+    printf 'ConditionPathIsMountPoint=%s\n' "$MOUNT" >> "$INSTALL_TEMP_DIR/20-storage.conf"
+  fi
+  cat >> "$INSTALL_TEMP_DIR/20-storage.conf" <<EOF
 
 [Service]
-ReadWritePaths=$DATA_ROOT
+ReadWritePaths=$STORAGE_ROOT
 EOF
   install -m 0644 -o root -g root "$INSTALL_TEMP_DIR/20-storage.conf" "$DROPIN_DIR/20-storage.conf"
   systemctl daemon-reload
@@ -753,7 +1211,11 @@ EOF
 }
 
 enroll_apply_plan() {
-  require_command curl python3 lsblk findmnt blkid wipefs mkfs.ext4 sha256sum flock install systemctl useradd
+  # Tools every plan needs. The formatting toolchain (blkid/wipefs/mkfs.ext4/
+  # flock) is required per target kind below instead: demanding mkfs.ext4 of a
+  # plan that formats nothing would refuse a perfectly good directory install
+  # on a box that simply has no e2fsprogs.
+  require_command curl python3 lsblk findmnt sha256sum install systemctl useradd
   [ "$(id -u)" -eq 0 ] || die 'phase 2 must run as root'
   CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-${PT_STORAGE_ENROLL_CONTROL_PLANE_URL:-}}"
   NODE_ID_ARG="${NODE_ID_ARG:-${PT_STORAGE_ENROLL_NODE_NAME:-}}"
@@ -773,12 +1235,31 @@ enroll_apply_plan() {
     printf -v "$key" '%s' "$value"
   done <<< "$fields"
 
-  post_stage "$token_file" 'verifying the approved disk on the box'
-  assert_device_is_safe_to_format "$DEVICE" "$DEVICE_SERIAL"
-  ensure_service_user
+  # The two target kinds diverge for exactly these two steps — verify the
+  # target, then prepare it. Everything after this point (the sha256-verified
+  # binary, registration, the credentials, the units, the token deletion) is
+  # one shared path, because none of it depends on what the bytes land on.
+  case "$TARGET_KIND" in
+    device)
+      post_stage "$token_file" 'verifying the approved disk on the box'
+      assert_device_is_safe_to_format "$DEVICE" "$DEVICE_SERIAL"
+      require_command blkid wipefs mkfs.ext4 flock mountpoint
+      ensure_service_user
 
-  post_stage "$token_file" 'formatting and mounting the storage filesystem'
-  prepare_filesystem "$DEVICE" "$FS_LABEL" "$MOUNT" "$DATA_ROOT"
+      post_stage "$token_file" 'formatting and mounting the storage filesystem'
+      prepare_filesystem "$DEVICE" "$FS_LABEL" "$MOUNT" "$DATA_ROOT"
+      ;;
+    directory)
+      post_stage "$token_file" 'verifying the approved directory target on the box'
+      require_command df du mountpoint runuser
+      validate_directory_target
+      ensure_service_user
+
+      post_stage "$token_file" 'preparing the storage directory (nothing is formatted)'
+      prepare_directory "$MOUNT" "$DATA_ROOT"
+      ;;
+    *) die "plan names an unknown target kind: $TARGET_KIND" ;;
+  esac
 
   post_stage "$token_file" 'fetching the verified storage-agent binary'
   fetch_agent_binary "$BINARY_URL" "$BINARY_SHA256"
@@ -787,12 +1268,10 @@ enroll_apply_plan() {
   local response="$INSTALL_TEMP_DIR/register-response.json"
   register_node "$token_file" "$response"
   install_credentials_from_register "$response"
-  # The marker now names the node this filesystem belongs to. Until this line
-  # the agent's guard would refuse, which is exactly the state a half-finished
-  # install should leave behind.
-  printf '%s\n' "$NODE_ID" > "$MOUNT/$STORAGE_MARKER_BASENAME"
-  chown root:root "$MOUNT/$STORAGE_MARKER_BASENAME"
-  chmod 0644 "$MOUNT/$STORAGE_MARKER_BASENAME"
+  # The marker now names the node this storage belongs to. Until this line it
+  # still reads "unenrolled", which is exactly the state a half-finished install
+  # should leave behind: on a device-mode node the agent's guard refuses on it.
+  write_enrollment_marker "$MARKER_DIR" "$NODE_ID"
 
   write_env_file
   install_units
@@ -803,7 +1282,7 @@ enroll_apply_plan() {
   # thing the apply does: a failure before this point is retryable, and a
   # failure after it would leave a node that is already registered.
   rm -f "$ENROLL_TOKEN_DEST"
-  log "storage node $NODE_ID is live on $LISTEN"
+  log "storage node $NODE_ID is live on $LISTEN ($TARGET_KIND target, $CAPACITY_BYTES bytes at $STORAGE_ROOT)"
   log "verify with: curl -sS localhost:19093/statusz; systemctl status platinum-storage-agent"
 }
 
@@ -816,4 +1295,9 @@ main() {
   fi
 }
 
-main "$@"
+# Guarded so the test suite can source this file and exercise its functions
+# directly. Phase 1 still installs THIS file verbatim as the phase-2 oneshot, so
+# there is exactly one artefact an operator has to trust.
+if [[ "${BASH_SOURCE[0]}" = "$0" ]]; then
+  main "$@"
+fi

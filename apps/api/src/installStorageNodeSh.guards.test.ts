@@ -95,3 +95,85 @@ test('the installer embeds no secret material', () => {
   expect(script).toContain('--token-stdin');
   expect(script).toContain('refused: pipe the token to --token-stdin');
 });
+
+// ── Directory mode ──────────────────────────────────────────────────────────
+//
+// Directory mode is the only mode a box whose disks are all already RAID1
+// members backing `/` can ever be given, so it is the mode this installer is
+// actually deployed in — and it is the mode where the script and the control
+// plane have to agree on one number or an approval at the stated ceiling
+// strands the install with a burned one-time token.
+
+const installerSource = () =>
+  readFileSync(resolve(import.meta.dir, '..', '..', '..', 'infra', 'scripts', 'install-storage-node.sh'), 'utf8');
+
+function shellConstant(name: string): number {
+  const m = installerSource().match(new RegExp(`^${name}=(\\d+)$`, 'm'));
+  expect(m, `installer does not define ${name}`).not.toBeNull();
+  return Number(m![1]);
+}
+
+function configDefault(key: string): number {
+  // Read as SOURCE, not by importing config.ts: this file is deliberately
+  // import-free (importing the registry boots a database pool) and the claim
+  // being pinned is about the literal default a fresh control plane starts on.
+  const src = readFileSync(join(import.meta.dir, 'config.ts'), 'utf8');
+  const m = src.match(new RegExp(`'${key}':\\s*\\{[^}]*?\\bdefault:\\s*(\\d[\\d_]*)`));
+  expect(m, `config.ts does not define ${key}`).not.toBeNull();
+  return Number(m![1].replace(/_/g, ''));
+}
+
+test('the installer and the control plane hold back the same headroom', () => {
+  expect(shellConstant('STORAGE_NODE_MIN_FREE_GIB')).toBe(configDefault('limits.storage_node_min_free_gib'));
+  expect(shellConstant('STORAGE_NODE_MIN_FREE_PCT')).toBe(configDefault('limits.storage_node_min_free_pct'));
+});
+
+test('directory mode adds no secret, no env interpolation and no new argv token', () => {
+  const script = installerSource();
+  // The credentials still arrive only in the register response, over TLS.
+  expect(script).toContain('/internal/storage-nodes/enrollment/register');
+  // Nothing the script embeds may be read out of this control plane's own
+  // environment: the file is served byte-verbatim to anyone who asks for it.
+  expect(/\$\{?PT_S3_|\$\{?AWS_|\$\{?SCW_/.test(script)).toBe(false);
+  // The only env this script reads is what phase 1 wrote to the non-secret
+  // enroll env file, which carries a URL, a node name and a listen address.
+  const envReads = [...script.matchAll(/PT_STORAGE_ENROLL_[A-Z_]+/g)].map((m) => m[0]);
+  expect(new Set(envReads)).toEqual(new Set([
+    'PT_STORAGE_ENROLL_CONTROL_PLANE_URL',
+    'PT_STORAGE_ENROLL_NODE_NAME',
+    'PT_STORAGE_ENROLL_LISTEN',
+  ]));
+});
+
+test('the directory path contains no formatting call at all', () => {
+  const script = installerSource();
+  // The executable half of this claim — stubbing mkfs/mount/wipefs and
+  // asserting they are never invoked — is
+  // infra/test/install-storage-node-directory.test.sh. This is the structural
+  // half: the functions the directory branch runs must not even mention the
+  // destructive toolchain, so a future edit cannot quietly add a call site.
+  const fn = (name: string, end: string) =>
+    script.slice(script.indexOf(`\n${name}() {`), script.indexOf(end));
+  const directoryPath = [
+    fn('validate_directory_target', '\n# The non-destructive counterpart'),
+    fn('prepare_directory', '\n# Create every missing ancestor'),
+    script.slice(script.indexOf('    directory)'), script.indexOf('    *) die "plan names an unknown target kind')),
+  ].join('\n');
+  expect(directoryPath.length).toBeGreaterThan(500);
+  for (const destructive of ['mkfs', 'wipefs', 'fstab', 'blkid', 'mount -o', 'mount "']) {
+    expect(directoryPath.includes(destructive), `the directory path mentions ${destructive}`).toBe(false);
+  }
+  // And it does create exactly the things it is supposed to.
+  expect(directoryPath).toContain('install -d -m 0755 -o root -g root "$data_root"');
+  expect(directoryPath).toContain('write_enrollment_marker "$data_root" unenrolled');
+});
+
+test('directory mode disarms the boot-drift guard rather than pointing it at an OS filesystem', () => {
+  const script = installerSource();
+  // storageguard.go treats an empty PT_STORAGE_GUARD_MOUNT as "this node never
+  // claimed a filesystem" and passes. Pointing it at the OS root instead would
+  // fail its own os-role-path check on every heartbeat, forever.
+  expect(script).toContain('PT_STORAGE_GUARD_MOUNT=$GUARD_MOUNT');
+  const prepareDirectory = script.slice(script.indexOf('\nprepare_directory() {'), script.indexOf('\n# Create every missing ancestor'));
+  expect(prepareDirectory).toContain("GUARD_MOUNT=''");
+});
