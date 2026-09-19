@@ -19,6 +19,7 @@ import { sha256Hex, b32 } from '../crypto';
 import { canonicalJson, sha256hex } from '../idempotency';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
+import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats';
 import { volumeAttachmentConflictError } from './volumeAttachmentConflicts';
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
@@ -801,6 +802,10 @@ const HeartbeatBody = z.object({
   // same answer every host gives today. There is no path from a bad heartbeat to
   // a host that stops receiving work.
   runnerKinds: z.array(z.enum(RUNNER_KINDS)).min(1).max(8).optional(),
+  // Cumulative CAS chunk-source totals (L1/L2/S3/trash + L2 request outcomes)
+  // since the agent started, on the 30 s branch. Absent = an agent that
+  // predates it or has S3 off: no data, never zero. See hostCasTierStats.ts.
+  casTierTotals: CasTierTotalsBody.optional(),
 });
 
 // The one block whose absence already means "unavailable".
@@ -814,7 +819,9 @@ const HeartbeatBody = z.object({
 // juicefsMetrics is the other way round; its own comment above says absent is
 // handled "as unavailable, never a stale last-known-good metric", so dropping
 // it loses nothing that was not already lost.
-const HEARTBEAT_TELEMETRY_KEYS = ['juicefsMetrics'] as const;
+// casTierTotals is pure telemetry too: a malformed block skips that beat's
+// sample, and the next well-formed cumulative beat carries everything it had.
+const HEARTBEAT_TELEMETRY_KEYS = ['juicefsMetrics', 'casTierTotals'] as const;
 
 /** One warning per key per host per interval — a 5s beat would otherwise log
  * 720 identical lines an hour, and the point is to be noticed, not buried. */
@@ -2382,6 +2389,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       || ${JSON.stringify({ juicefsRootRecoveryObservation: rootObservation, juicefsQuotaHandoffV: body.juicefsQuotaHandoffV ?? 0,
         juicefsRecoveryIntake: { token: juicefsFilesystemRecoveryHeartbeatIntakeToken(recoveryIntake), completedToken: null } })}::jsonb`;
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+    // Telemetry only: a failed tier-stats write must never fail the beat.
+    if (body.casTierTotals && body.agentInstanceId) {
+      await ingestHostCasTierTotals(id, body.agentInstanceId, body.casTierTotals)
+        .catch((error: unknown) => console.warn(`[hosts] cas tier stats ingest failed for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
+    }
     // Persist only the strict per-volume incident tuple. This runs after the
     // heartbeat itself commits its v0 capability, so the CP can never schedule
     // a newly-fenced host between signal receipt and writer admission lock.

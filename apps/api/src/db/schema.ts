@@ -1388,6 +1388,60 @@ export const hostEvents = pgTable('host_events', {
   kindTimeIdx:    index('host_events_kind_time_idx').on(t.kind, t.ts),
 }));
 
+// Where each host's CAS chunks were served from (L1 local disk, L2 regional
+// cache, S3 origin, trash) plus L2 request outcomes, from the host-agent's
+// cumulative `casTierTotals` heartbeat block. The cursor keeps the last
+// cumulative values per host so each beat adds only its increase to the
+// hourly row; a new agentInstanceId or a counter going backwards is a restart
+// and the reported value is taken as the increase. Chunk-source columns count
+// chunk slots; l2_*/s3_* attempt columns count real requests (L2 hits =
+// attempts - misses - timeouts - errors). Hourly rows are purged by the
+// reconciler after PT_CAS_TIER_STATS_RETENTION_DAYS (default 30).
+export const hostCasTierCursor = pgTable('host_cas_tier_cursor', {
+  hostId: text('host_id').primaryKey().references(() => hosts.id, { onDelete: 'cascade' }),
+  agentInstanceId: text('agent_instance_id').notNull(),
+  materializes: bigint('materializes', { mode: 'number' }).notNull().default(0),
+  l1: bigint('l1', { mode: 'number' }).notNull().default(0),
+  l2: bigint('l2', { mode: 'number' }).notNull().default(0),
+  s3: bigint('s3', { mode: 'number' }).notNull().default(0),
+  trash: bigint('trash', { mode: 'number' }).notNull().default(0),
+  zeroed: bigint('zeroed', { mode: 'number' }).notNull().default(0),
+  l2Attempts: bigint('l2_attempts', { mode: 'number' }).notNull().default(0),
+  l2Misses: bigint('l2_misses', { mode: 'number' }).notNull().default(0),
+  l2Timeouts: bigint('l2_timeouts', { mode: 'number' }).notNull().default(0),
+  l2Errors: bigint('l2_errors', { mode: 'number' }).notNull().default(0),
+  s3Attempts: bigint('s3_attempts', { mode: 'number' }).notNull().default(0),
+  s3Errors: bigint('s3_errors', { mode: 'number' }).notNull().default(0),
+  bytesL2: bigint('bytes_l2', { mode: 'number' }).notNull().default(0),
+  bytesS3: bigint('bytes_s3', { mode: 'number' }).notNull().default(0),
+  bytesTrash: bigint('bytes_trash', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const hostCasTierHourly = pgTable('host_cas_tier_hourly', {
+  hostId: text('host_id').notNull().references(() => hosts.id, { onDelete: 'cascade' }),
+  hour: timestamp('hour', { withTimezone: true }).notNull(),
+  materializes: bigint('materializes', { mode: 'number' }).notNull().default(0),
+  l1: bigint('l1', { mode: 'number' }).notNull().default(0),
+  l2: bigint('l2', { mode: 'number' }).notNull().default(0),
+  s3: bigint('s3', { mode: 'number' }).notNull().default(0),
+  trash: bigint('trash', { mode: 'number' }).notNull().default(0),
+  zeroed: bigint('zeroed', { mode: 'number' }).notNull().default(0),
+  l2Attempts: bigint('l2_attempts', { mode: 'number' }).notNull().default(0),
+  l2Misses: bigint('l2_misses', { mode: 'number' }).notNull().default(0),
+  l2Timeouts: bigint('l2_timeouts', { mode: 'number' }).notNull().default(0),
+  l2Errors: bigint('l2_errors', { mode: 'number' }).notNull().default(0),
+  s3Attempts: bigint('s3_attempts', { mode: 'number' }).notNull().default(0),
+  s3Errors: bigint('s3_errors', { mode: 'number' }).notNull().default(0),
+  bytesL2: bigint('bytes_l2', { mode: 'number' }).notNull().default(0),
+  bytesS3: bigint('bytes_s3', { mode: 'number' }).notNull().default(0),
+  bytesTrash: bigint('bytes_trash', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.hostId, t.hour] }),
+  hourIdx: index('host_cas_tier_hourly_hour_idx').on(t.hour),
+}));
+
 export const billingRequestWatermarks = pgTable('billing_request_watermarks', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull(),

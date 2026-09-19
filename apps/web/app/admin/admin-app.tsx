@@ -13,7 +13,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
-import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
@@ -28,6 +28,7 @@ import {
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
+import './cache-statistics.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
 import {
@@ -41,6 +42,7 @@ import {
   cacheDeviceMembers,
   cacheDeviceSignatureLabel,
 } from '@/lib/cache-device';
+import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
 import {
   STORAGE_CAPACITY_TELEMETRY_MAX_AGE_S,
   storageDataRoot,
@@ -2445,11 +2447,164 @@ const SkelCacheNodeCard = () => html`
     </div>
   </div>`;
 
+// Where compute hosts' CAS chunks were served from over a window, from the
+// host-agents' own per-chunk attribution (GET /v1/admin/cache-nodes/tier-stats).
+// This is the only place L2 timeouts show up: the cache node never sees a read
+// the client abandoned or the circuit breaker skipped, so its error counter
+// stays at 0 while those chunks quietly come from S3 instead.
+const CAS_TIER_BAR = { l1: 'cas-source-l1', l2: 'cas-source-l2', s3: 'cas-source-s3', trash: 'cas-source-trash' };
+const CAS_TIER_SHORT_LABEL = { l1: 'L1', l2: 'L2', s3: 'S3', trash: 'Trash' };
+const CAS_TIER_TONE_TEXT = { ok: 'text-zinc-300', warn: 'text-amber-400', bad: 'text-red-400' };
+const CasTierBar = ({ shares, compact = false }) => html`
+  <div role="img" aria-label=${shares.tiers.map((t) => `${t.label}: ${formatCasTierPct(t.pct)}`).join(', ')}
+    class=${`cas-tier-bar flex w-full overflow-hidden bg-zinc-900 ${compact ? 'h-2' : 'h-8'}`}>
+    ${shares.tiers.filter((t) => t.count > 0).map((t) => html`
+      <div key=${t.key} class=${`cas-tier-segment ${CAS_TIER_BAR[t.key]}`}
+           style=${{ width: `${t.pct}%` }}
+           title=${`${t.label}: ${t.count.toLocaleString()} chunks (${formatCasTierPct(t.pct)})`}>
+        ${!compact && html`<span class="cas-tier-label" aria-hidden="true">${CAS_TIER_SHORT_LABEL[t.key]}</span>`}
+      </div>`)}
+  </div>`;
+
+const CasTierPanel = ({ token }) => {
+  const [win, setWin] = useState('24h');
+  const { data, err, loading } = useFetch(`/v1/admin/cache-nodes/tier-stats?window=${win}`, token, 30000);
+  const shares = data ? casTierShares(data.totals) : null;
+  const hostRows = data?.hosts || [];
+  const reporting = hostRows.filter((h) => h.reporting);
+  const l2 = shares?.l2;
+  const outcome = (label, o, tone = 'text-zinc-300') => html`
+    <div class="py-5 px-5 sm:px-6">
+      <div class="text-xs text-zinc-400">${label}</div>
+      <div class=${`text-2xl tabular-nums mt-3 ${tone}`}>${formatCasTierPct(o.pct)}</div>
+      <div class="text-xs text-zinc-500 tabular-nums mt-2">${o.count.toLocaleString()}</div>
+    </div>`;
+
+  return html`
+    <div class="cas-statistics p-5 sm:p-8">
+      <div class="flex flex-wrap items-start justify-between gap-5 mb-8">
+        <div>
+          <h3 class="text-sm text-zinc-200">Chunk sources</h3>
+          <p class="text-xs leading-relaxed text-zinc-500 mt-2 max-w-md">Where compute hosts fetched chunks, including reads that fell back to S3.</p>
+        </div>
+        <div class="inline-flex frame overflow-hidden shrink-0" role="group" aria-label="Statistics window">
+          ${[['24h', '24h'], ['7d', '7d']].map(([k, l], i) => html`
+            <button key=${k} onClick=${() => setWin(k)} aria-pressed=${win === k} class=${'px-4 py-2 text-xs leading-5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+        </div>
+      </div>
+      ${err ? html`<div class="py-6 text-red-400 text-sm">${err}</div>` :
+        loading && !data ? html`<div class="py-6"><${SkelLine} w=${100} /></div>` :
+        reporting.length === 0 ? html`<div class="py-12 text-center text-zinc-500 text-sm">no host reports chunk sources yet. hosts start reporting once their agent is rolled.</div>` :
+        shares.served === 0 ? html`<div class="py-12 text-center text-zinc-500 text-sm">no chunks served in the last ${win}.</div>` : html`
+        <div class="space-y-8">
+          <div>
+            <div class="flex flex-wrap items-baseline gap-x-3 gap-y-2 mb-5 text-sm">
+              <span class="text-zinc-400">Chunks served</span>
+              <span class="text-zinc-100 tabular-nums">${shares.served.toLocaleString()}</span>
+              <span class="text-xs text-zinc-500 sm:ml-auto">${reporting.length} of ${hostRows.length} hosts reporting</span>
+            </div>
+            <${CasTierBar} shares=${shares} />
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-5 mt-5">
+              ${shares.tiers.map((t) => html`
+                <div key=${t.key}>
+                  <div class="flex items-center gap-2 text-xs text-zinc-300">
+                    <span class=${`inline-block w-3 h-3 shrink-0 ${CAS_TIER_BAR[t.key]}`}></span>${t.label}
+                  </div>
+                  <div class="text-lg text-zinc-200 tabular-nums mt-2">${formatCasTierPct(t.pct)}</div>
+                  <div class="text-xs text-zinc-500 tabular-nums mt-1">${t.count.toLocaleString()} chunks</div>
+                </div>`)}
+            </div>
+            <div class="flex flex-wrap gap-x-6 gap-y-2 mt-6 text-xs text-zinc-500 tabular-nums leading-relaxed">
+              <span>L2 fetched <span class="text-zinc-300">${fmtBytes(Number(data.totals.bytes_l2 || 0))}</span></span>
+              <span>S3 fetched <span class="text-zinc-300">${fmtBytes(Number(data.totals.bytes_s3 || 0))}</span></span>
+              <span>${shares.zeroed.toLocaleString()} zero chunks skipped</span>
+            </div>
+          </div>
+
+          <div class="border-t border-zinc-800 pt-7">
+            <div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+              <h3 class="text-sm text-zinc-200">L2 reads</h3>
+              <span class="text-xs text-zinc-500 tabular-nums">${l2.attempts.toLocaleString()} requests</span>
+            </div>
+            ${l2.attempts === 0 ? html`<div class="text-[11px] text-zinc-600">no L2 requests in this window</div>` : html`
+            <div class="cas-statistics-outcomes grid grid-cols-2 sm:grid-cols-4 border border-zinc-800 divide-zinc-800">
+              ${outcome('hit', l2.hits, 'text-emerald-400')}
+              ${outcome('miss', l2.misses)}
+              ${outcome('timeout → S3', l2.timeouts, CAS_TIER_TONE_TEXT[l2.fallthroughTone])}
+              ${outcome('error / breaker → S3', l2.errors, CAS_TIER_TONE_TEXT[l2.fallthroughTone])}
+            </div>`}
+          </div>
+
+          <div class="border-t border-zinc-800 pt-7">
+            <h3 class="text-sm text-zinc-200 mb-4">By host</h3>
+            <div class="table-scroll"><table class="w-full text-xs data-table cas-statistics-table">
+            <thead class="text-zinc-500"><tr class="text-left">
+              <th>host</th><th class="w-40">sources</th><th>L1</th><th>L2</th><th>S3</th>
+              <th>L2 requests</th><th>L2 → S3</th><th>last sample</th>
+            </tr></thead>
+            <tbody class="divide-y divide-zinc-900">${hostRows.map((h) => {
+              const hs = casTierShares(h);
+              const pct = (k) => formatCasTierPct(hs.tiers.find((t) => t.key === k).pct);
+              const hostCell = html`
+                <td class="text-zinc-300">
+                  ${h.id.slice(0, 24)}
+                  <div class="text-[11px] text-zinc-500 mt-1.5">${h.region}/${h.zone}</div>
+                </td>`;
+              if (!h.reporting) return html`
+              <tr key=${h.id} class="opacity-60">
+                ${hostCell}
+                <td colSpan=${7} class="text-zinc-600">No chunk-source data reported</td>
+              </tr>`;
+              return html`
+              <tr key=${h.id}>
+                ${hostCell}
+                <td>${hs.served > 0 ? html`<${CasTierBar} shares=${hs} compact=${true} />` : html`<span class="text-zinc-600">idle</span>`}</td>
+                <td class="tabular-nums">${pct('l1')}</td>
+                <td class="tabular-nums">${pct('l2')}</td>
+                <td class="tabular-nums">${pct('s3')}</td>
+                <td class="tabular-nums text-zinc-400">${hs.l2.attempts.toLocaleString()}</td>
+                <td class=${`tabular-nums ${CAS_TIER_TONE_TEXT[hs.l2.fallthroughTone]}`}>${formatCasTierPct(hs.l2.fallthroughPct)}</td>
+                <td class="text-zinc-500">${h.last_sample_at ? `${ageStr(h.last_sample_at)} ago` : 'none in window'}</td>
+              </tr>`;
+            })}</tbody>
+          </table></div></div>
+        </div>`}
+    </div>`;
+};
+
+// Native dialog supplies focus containment, Escape dismissal, and focus return.
+const CacheStatisticsModal = ({ token, onClose }) => {
+  const dialogRef = useRef(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  return html`
+    <dialog ref=${dialogRef} aria-labelledby="cache-statistics-title"
+      class="cache-statistics-modal m-auto p-0 border-0 bg-transparent text-inherit backdrop:bg-black/80"
+      style=${{ width: 'calc(100% - 2rem)', maxWidth: '1120px', maxHeight: 'calc(100dvh - 2rem)' }}
+      onCancel=${(e) => { e.preventDefault(); onClose(); }}
+      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="modal-shell" style=${{ maxWidth: 'none', maxHeight: 'calc(100dvh - 2rem)' }}>
+        <div class="modal-head" style=${{ padding: '1.25rem 2rem' }}>
+          <h2 id="cache-statistics-title" class="text-sm text-zinc-200">Cache statistics</h2>
+          <button type="button" onClick=${onClose} class="icon-btn" aria-label="Close cache statistics">
+            <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+          </button>
+        </div>
+        <div class="overflow-y-auto min-h-0"><${CasTierPanel} token=${token} /></div>
+      </div>
+    </dialog>`;
+};
+
 const CacheNodesTab = ({ token, onAdd, hosts }) => {
   const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
   const rows = data?.nodes || [];
   const [editing, setEditing] = useState(null);
   const [planning, setPlanning] = useState(null);
+  const [showStatistics, setShowStatistics] = useState(false);
   const isPending = (row) => CACHE_PENDING_STATES.has(row.state);
   const registered = rows.filter((r) => !isPending(r));
 
@@ -2481,6 +2636,7 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
           <div class="text-[9px] text-zinc-600 mt-0.5">endpoint and capacity are bound when you choose a disk, not typed on the box</div>
         </div>
         <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
+        <${Btn} className="cache-statistics-trigger" onClick=${() => setShowStatistics(true)} aria-haspopup="dialog" aria-expanded=${showStatistics}><${TrendingUp} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />cache statistics<//>
         <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add cache node<//>
       </div>
       ${darkRegions.map((rg) => html`
@@ -2499,6 +2655,7 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
             ? html`<${PendingCacheNodeCard} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`
             : html`<${CacheNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} />`)}
         </div>`}
+      ${showStatistics && html`<${CacheStatisticsModal} token=${token} onClose=${() => setShowStatistics(false)} />`}
       ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
       ${planning && html`<${DiskPickerModal} token=${token} tokenId=${planning.token_id} nodeId=${planning.node_id ?? planning.id} inventory=${planning.inventory} inventorySourceIp=${planning.inventory_source_ip} inventoryReportedAt=${planning.inventory_reported_at} onClose=${() => setPlanning(null)} onPlanned=${() => { setPlanning(null); reload(); }} />`}
     </div>`;

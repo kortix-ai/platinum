@@ -94,6 +94,7 @@ import { lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 import { advanceJuicefsFilesystemRecoveryReattach, advanceJuicefsFilesystemRecoveryRootFencing, dispatchPendingJuicefsFilesystemRecoveryIncidentAcks, dispatchPendingJuicefsGitProjectQuotaRecovery, dispatchPendingJuicefsQuotaRecovery, dispatchPendingJuicefsRootRecoveryAcks, finalizeJuicefsFilesystemRecoveryEpoch, releaseQuotaRecoveryAttachmentLeases } from './juicefsQuotaRecovery';
 import { advanceJuicefsQuotaRecoveryHandoffs } from './juicefsQuotaRecoveryHandoff';
 import { dispatchJuicefsTransportClosure, reconcileJuicefsTransportClosure } from './juicefsTransportClosure';
+import { purgeCasTierStats } from './hostCasTierStats';
 
 /**
  * Settle the interval a reconciler transition just ended.
@@ -604,6 +605,8 @@ const hostAllDeadStreak = new Map<string, number>();
 let started = false;
 // Last run of the 24h idempotency-key sweep (see the TTL block in cycle()).
 let lastIdemPurgeAt = 0;
+// Last run of the hourly host_cas_tier_hourly retention purge.
+let lastCasTierPurgeAt = 0;
 
 // Fire-and-forget S3 object delete via Bun's built-in S3 client. Called from
 // the 30 d soft-deleted-sandbox purge step to reap orphan archive/backup
@@ -6232,6 +6235,17 @@ async function cycle(): Promise<void> {
     await db.execute(sql`
       DELETE FROM host_events WHERE ts < NOW() - (${retentionDays} || ' days')::interval
     `);
+  }
+
+  // 3.7b) host_cas_tier_hourly retention, at most hourly (the rows ARE
+  // hourly). ~hosts × 720 rows at the 30-day default.
+  if (Date.now() - lastCasTierPurgeAt > 3_600_000) {
+    lastCasTierPurgeAt = Date.now();
+    const casTierDays = parseInt(process.env.PT_CAS_TIER_STATS_RETENTION_DAYS ?? '30');
+    if (casTierDays > 0) {
+      await purgeCasTierStats(casTierDays)
+        .catch((e: any) => console.warn(`[reconciler] cas tier stats purge err: ${e?.message ?? e}`));
+    }
   }
 
   // 3.8) Health-based auto-drain. When a host has had more than

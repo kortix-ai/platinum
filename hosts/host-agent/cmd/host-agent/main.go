@@ -1865,6 +1865,16 @@ func heartbeatLoop(ctx context.Context) {
 				// any candidate, causing failed-start when the snapshot
 				// isn't there. Cheap: stat + readdir of one shallow dir.
 				body["snapshotTemplates"] = scanSnapshotTemplates()
+				// Where this host's CAS chunks came from (L1 / L2 / S3 / trash)
+				// plus L2 request outcomes, cumulative since the agent started.
+				// The CP diffs consecutive beats into hourly rows, using
+				// agentInstanceId to spot a restart, so a dropped beat loses
+				// nothing. Separate from `regionalCache` above: that is the L2
+				// client's own view (no L1/S3 split, no timeout split).
+				// Absent when S3 is off — no data, never zero.
+				if casMat != nil {
+					body["casTierTotals"] = cas.TierTotalsSnapshot()
+				}
 			}
 			// Per-host storage breakdown (macOS-style storage panel).
 			// Decoupled from the 30 s tick above because the recursive
