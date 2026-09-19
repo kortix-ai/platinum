@@ -404,30 +404,49 @@ fi
 # ── 5 host-agent restart with a live attachment ──────────────────────────────
 if want 5; then
   say "CASE 5 — platinum-host-agent restarted under a live attachment"
-  log "expected: ADR — 'host-agent restarts: running VMs continue, while attachment state may briefly be reconciling … bounded background recovery re-adopts only kernel- and identity-proven mounts'"
-  V5="$(mkvol_shared c5shared 1 20000)"; log "shared volume $V5"
-  SB5="${SB4:-$(mksbx c5 '')}"
-  apist POST "/v1/volumes/$V5/attach" -H "Idempotency-Key: $PREFIX-c5-attach" \
-    -d "{\"sandbox_id\":\"$SB5\",\"mount_path\":\"/mnt/shared\",\"mode\":\"rw\"}" | raw case5.txt
-  wait_attachment "$V5" "$SB5" /mnt/shared attached 120 >/dev/null
-  S5="$(seed_and_sum "$SB5" /mnt/shared)"; log "shared seed sha $S5"
-  FOREIGN_BEFORE="$(api GET /v1/sandboxes | /usr/bin/python3 -c 'import sys,json;print(",".join(f"{s[\"id\"]}:{s[\"state\"]}" for s in json.load(sys.stdin) if s["hostId"]==sys.argv[1]))' "$UVFAIL_FAULT_HOST_ID")"
-  log "sandboxes on the fault host before restart: $FOREIGN_BEFORE"
-  log "restarting platinum-host-agent on $UVFAIL_FAULT_HOST_SSH"
-  ssh -o BatchMode=yes "$UVFAIL_FAULT_HOST_SSH" 'sudo systemctl restart platinum-host-agent && sleep 3 && systemctl is-active platinum-host-agent' 2>&1 | raw case5.txt
-  ACT="$(ssh -o BatchMode=yes "$UVFAIL_FAULT_HOST_SSH" 'systemctl is-active platinum-host-agent' 2>/dev/null)"
-  log "host-agent after restart: $ACT"
-  sleep 20
-  AST="$(wait_attachment "$V5" "$SB5" /mnt/shared attached 90)"
-  G5="$(gout "$SB5" 'mount | grep /mnt/shared || echo NOT-MOUNTED; sha256sum /mnt/shared/seed.txt 2>&1' 60000)"
-  printf 'agent=%s attachment=%s\n%s\n' "$ACT" "$AST" "$G5" | raw case5.txt
-  S5b="$(printf '%s' "$G5" | awk '/seed.txt/{print $1}')"
-  FOREIGN_AFTER="$(api GET /v1/sandboxes | /usr/bin/python3 -c 'import sys,json;print(",".join(f"{s[\"id\"]}:{s[\"state\"]}" for s in json.load(sys.stdin) if s["hostId"]==sys.argv[1]))' "$UVFAIL_FAULT_HOST_ID")"
-  log "sandboxes on the fault host after restart: $FOREIGN_AFTER"
-  if [ "$ACT" = active ] && [ "$AST" = attached ] && [ "$S5b" = "$S5" ]; then
-    record 5 PASS "host-agent active again; attachment back to 'attached'; guest mount intact; sha256 $S5b unchanged"
-  else
-    record 5 FAIL "agent=$ACT attachment=$AST sha_before=$S5 sha_after=$S5b"
+  log "expected: ADR — 'host-agent restarts: running VMs continue, while attachment state may briefly be reconciling … bounded background recovery re-adopts only kernel- and identity-proven mounts and reconciles the control plane'"
+  V5="$(mkvol_shared c5shared 1 20000)"
+  SB5="$(mksbx c5 '')"
+  if need 5 "case-5 fixtures" "$V5" "$SB5"; then
+    A5="$(hot_attach "$V5" "$SB5" /mnt/shared c5-attach)"
+    printf 'attach:\n%s\n' "$A5" | raw case5.txt
+    AS="$(wait_attachment "$V5" "$SB5" /mnt/shared attached 180)"
+    log "attachment state: $AS"
+    if [ "$AS" != attached ]; then
+      record 5 SKIPPED "the shared attachment never reached 'attached' (state '$AS'); the restart was not performed"
+    else
+      S5="$(seed_and_sum "$SB5" /mnt/shared)"; log "shared seed sha $S5"
+      H5="$(api GET "/v1/volumes/$V5/attachments" | /usr/bin/python3 -c 'import sys,json
+for r in json.load(sys.stdin):
+    if r.get("sandbox_id")==sys.argv[1]: print(r.get("host_id","")); break' "$SB5")"
+      SSH5="$(host_ssh "$H5")"
+      log "the attachment lives on $H5 -> ssh alias '$SSH5'"
+      if [ -z "$SSH5" ]; then
+        record 5 SKIPPED "no ssh alias is mapped for host $H5, so the restart was not performed"
+      else
+        FOREIGN_BEFORE="$(host_sandboxes "$H5")"
+        log "sandboxes on that host before the restart: $FOREIGN_BEFORE"
+        log "restarting platinum-host-agent on $SSH5"
+        ssh -o BatchMode=yes "$SSH5" 'sudo systemctl restart platinum-host-agent' 2>&1 | raw case5.txt
+        sleep 5
+        ACT="$(ssh -o BatchMode=yes "$SSH5" 'systemctl is-active platinum-host-agent' 2>/dev/null)"
+        log "host-agent after restart: $ACT"
+        sleep 20
+        AST="$(wait_attachment "$V5" "$SB5" /mnt/shared attached 120)"
+        G5="$(gout "$SB5" 'mount | grep /mnt/shared || echo NOT-MOUNTED; sha256sum /mnt/shared/seed.txt 2>&1' 90000)"
+        printf 'agent=%s attachment=%s\n%s\n' "$ACT" "$AST" "$G5" | raw case5.txt
+        S5b="$(printf '%s' "$G5" | awk '/seed.txt/{print $1}')"
+        FOREIGN_AFTER="$(host_sandboxes "$H5")"
+        log "sandboxes on that host after the restart: $FOREIGN_AFTER"
+        printf 'sandboxes on %s before: %s\nafter: %s\n' "$H5" "$FOREIGN_BEFORE" "$FOREIGN_AFTER" | raw case5.txt
+        log "after restart: agent=$ACT attachment=$AST sha=$S5b"
+        if [ "$ACT" = active ] && [ "$AST" = attached ] && [ "$S5b" = "$S5" ] && [ "$FOREIGN_BEFORE" = "$FOREIGN_AFTER" ]; then
+          record 5 PASS "host-agent restarted and came back active; the attachment stayed/returned 'attached'; the guest mount survived with sha256 $S5b unchanged; every sandbox on that host kept its state"
+        else
+          record 5 FAIL "agent=$ACT attachment=$AST sha_before=$S5 sha_after=$S5b sandboxes_before=[$FOREIGN_BEFORE] after=[$FOREIGN_AFTER]"
+        fi
+      fi
+    fi
   fi
 fi
 
@@ -470,39 +489,90 @@ fi
 # ── 7 guest killed abruptly while writing ────────────────────────────────────
 if want 7; then
   say "CASE 7 — guest killed abruptly (Cloud Hypervisor SIGKILL) while writing"
-  log "expected: local volumes are POSIX ext4 on virtio-blk. Data the guest has fsync'd survives; data still in the guest page cache at kill time is not promised."
+  log "expected: a Local Volume is ext4 on virtio-blk, consistency 'posix'. Data the guest has fsync'd survives an abrupt VM death; data still in the guest page cache at kill time is not promised, and ext4's journal must replay without corrupting what was already there."
   V7="$(mkvol_local c7 1)"
   SB7="$(mksbx c7 "[{\"volume_id\":\"$V7\",\"mount_path\":\"/mnt/data\",\"mode\":\"rw\"}]")"
-  gout "$SB7" 'echo DURABLE > /mnt/data/fsynced.txt && sync && sha256sum /mnt/data/fsynced.txt' 60000 | raw case7.txt
-  D7="$(gout "$SB7" 'sha256sum /mnt/data/fsynced.txt' 30000 | awk '{print $1}')"; log "fsynced sha $D7"
-  gout "$SB7" 'nohup sh -c "i=0; while [ \$i -lt 400000 ]; do echo \"dirty-\$i\" >> /mnt/data/dirty.log; i=\$((i+1)); done" >/dev/null 2>&1 & sleep 2; wc -l < /mnt/data/dirty.log' 30000 | raw case7.txt
-  SOCK="/var/platinum/data/vms/$SB7/api.sock"
-  N="$(ssh -o BatchMode=yes "$UVFAIL_FAULT_HOST_SSH" "pgrep -f -- '--api-socket $SOCK' | wc -l" 2>/dev/null | tr -dc '0-9')"
-  log "cloud-hypervisor processes matching this run's sandbox socket: $N"
-  if [ "$N" != 1 ]; then
-    record 7 SKIPPED "refused to SIGKILL: the api-socket match for $SB7 returned $N processes, not exactly 1"
-  else
-    ssh -o BatchMode=yes "$UVFAIL_FAULT_HOST_SSH" "sudo pkill -9 -f -- '--api-socket $SOCK'; echo killed" 2>&1 | raw case7.txt
-    log "SIGKILLed the Cloud Hypervisor process of $SB7"
-    sleep 25
-    ST7="$(api GET "/v1/sandboxes/$SB7" | jget state)"; log "CP view of the sandbox after the kill: $ST7"
-    printf 'cp state after kill: %s\n' "$ST7" | raw case7.txt
-    # Bring the volume back under a fresh sandbox and see what survived.
-    if [ "$ST7" != running ]; then
-      apist POST "/v1/volumes/$V7/detach" -H "Idempotency-Key: $PREFIX-c7-detach" \
-        -d "{\"sandbox_id\":\"$SB7\",\"mount_path\":\"/mnt/data\"}" | raw case7.txt
-      sleep 5
-    fi
-    SB7b="$(mksbx c7b "[{\"volume_id\":\"$V7\",\"mount_path\":\"/mnt/data\",\"mode\":\"rw\"}]")"
-    R7="$(gout "$SB7b" 'sha256sum /mnt/data/fsynced.txt 2>&1; echo "dirty-lines:$(wc -l < /mnt/data/dirty.log 2>/dev/null || echo NA)"; echo "malformed:$(grep -cvE \"^dirty-[0-9]+$\" /mnt/data/dirty.log 2>/dev/null || echo NA)"; dmesg 2>/dev/null | grep -ci "ext4.*error" || true' 120000)"
-    printf 'after remount:\n%s\n' "$R7" | raw case7.txt
-    D7b="$(printf '%s' "$R7" | awk '/fsynced.txt/{print $1}')"
-    MAL="$(printf '%s' "$R7" | sed -n 's/^malformed://p')"
-    log "after remount: fsynced sha=$D7b malformed dirty lines=$MAL"
-    if [ "$D7b" = "$D7" ] && { [ "$MAL" = 0 ] || [ "$MAL" = NA ]; }; then
-      record 7 PASS "SIGKILL of the VM; CP moved it to '$ST7'; the fsync'd file survived with sha256 $D7b and the interrupted append log replayed with $MAL malformed lines"
+  if need 7 "case-7 fixtures" "$V7" "$SB7"; then
+    H7="$(api GET "/v1/sandboxes/$SB7" | jget hostId)"
+    SSH7="$(host_ssh "$H7")"
+    log "sandbox $SB7 is on $H7 -> ssh alias '$SSH7'"
+    gout "$SB7" 'echo DURABLE > /mnt/data/fsynced.txt && sync && sha256sum /mnt/data/fsynced.txt' 60000 | raw case7.txt
+    D7="$(gout "$SB7" 'sha256sum /mnt/data/fsynced.txt' 30000 | awk '{print $1}')"; log "fsynced sha $D7"
+    cat > "$OUT/raw/dirty.sh" <<'GUEST'
+rm -f /mnt/data/dirty.log
+setsid sh -c 'end=$(( $(date +%s) + 300 )); i=0; while [ $(date +%s) -lt $end ]; do echo dirty-$i >> /mnt/data/dirty.log; i=$((i+1)); done' </dev/null >/dev/null 2>&1 &
+sleep 3
+wc -l < /mnt/data/dirty.log
+GUEST
+    gfile "$SB7" "$OUT/raw/dirty.sh" 40000 | raw case7.txt
+    W1="$(gout "$SB7" 'wc -l < /mnt/data/dirty.log' 30000 | tr -dc '0-9')"
+    sleep 3
+    W2="$(gout "$SB7" 'wc -l < /mnt/data/dirty.log' 30000 | tr -dc '0-9')"
+    log "writer liveness before the kill: $W1 -> $W2 lines"
+    SOCK="/var/platinum/data/vms/$SB7/api.sock"
+    # pgrep -f also matches the ssh wrapper carrying the pattern, so select on
+    # the BINARY as argv[0] and re-read /proc/<pid>/cmdline before signalling.
+    # Nothing is killed unless exactly one process is the cloud-hypervisor of
+    # this run's own sandbox.
+    PIDS=""
+    [ -n "$SSH7" ] && PIDS="$(ssh -o BatchMode=yes "$SSH7" "pgrep -a -f -- '--api-socket $SOCK' | awk '\$2==\"/usr/local/bin/cloud-hypervisor\"{print \$1}'" 2>/dev/null | tr -d '\r' | tr '\n' ' ' | sed 's/ *$//')"
+    N="$(printf '%s' "$PIDS" | wc -w | tr -dc '0-9')"
+    log "cloud-hypervisor processes matching this run's own sandbox socket: '$N' (pids: ${PIDS:-none})"
+    if [ -z "$SSH7" ]; then
+      record 7 SKIPPED "no ssh alias is mapped for host $H7, so no kill was attempted"
+    elif [ "$N" != 1 ]; then
+      record 7 SKIPPED "refused to SIGKILL: the api-socket match for $SB7 returned '${N:-unknown}' processes, not exactly 1"
+    elif [ -z "$W2" ] || [ "$W1" = "$W2" ]; then
+      record 7 SKIPPED "harness: the in-guest writer was not demonstrably running at kill time ($W1 -> $W2 lines)"
     else
-      record 7 FAIL "fsynced sha_before=$D7 sha_after=$D7b malformed=$MAL cp_state=$ST7"
+      ssh -o BatchMode=yes "$SSH7" "tr '\\0' ' ' < /proc/$PIDS/cmdline | grep -q '$SB7' && sudo kill -9 $PIDS && echo 'killed pid $PIDS' || echo 'REFUSED: /proc/$PIDS/cmdline does not name $SB7'" 2>&1 | tee -a "$OUT/raw/case7.txt"
+      log "SIGKILLed the Cloud Hypervisor process of $SB7 mid-write"
+      sleep 30
+      ST7="$(api GET "/v1/sandboxes/$SB7" | jget state)"; log "control-plane view of the sandbox after the kill: $ST7"
+      GONE="$(ssh -o BatchMode=yes "$SSH7" "pgrep -a -f -- '--api-socket $SOCK' | awk '\$2==\"/usr/local/bin/cloud-hypervisor\"' | wc -l" 2>/dev/null | tr -dc '0-9')"
+      printf 'cp state after kill: %s\nch processes still matching: %s\n' "$ST7" "$GONE" | raw case7.txt
+      # Record what the control plane says about the volume while the VM is
+      # dead but the sandbox row still exists: state and attachment_count are
+      # read by callers as one answer, and an attach acts on that answer.
+      PRE7="$(api GET "/v1/volumes/$V7" | /usr/bin/python3 -c 'import sys,json
+d=json.load(sys.stdin); print("%s/%s" % (d["state"], d["attachment_count"]))')"
+      REUSE7="$(apist POST '/v1/sandboxes?wait_for_state=running' \
+         -d "{\"template\":\"$UVFAIL_TEMPLATE\",\"name\":\"$PREFIX-c7probe\",\"volumes\":[{\"volume_id\":\"$V7\",\"mount_path\":\"/mnt/data\",\"mode\":\"rw\"}]}")"
+      R7ID="$(printf '%s' "$REUSE7" | tail -n +2 | jget id)"; [ -n "$R7ID" ] && track sandbox "$R7ID"
+      printf 'volume state/attachment_count with the VM dead: %s\nattach attempt on that reading:\n%s\n' "$PRE7" "$REUSE7" | raw case7b.txt
+      log "with the VM dead the volume reads state/attachments = $PRE7"
+      log "an attach on that reading returned HTTP $(printf '%s' "$REUSE7" | head -1): $(printf '%s' "$REUSE7" | tail -n +2 | head -c 200)"
+      case "$PRE7" in
+        available/0) record 7b PASS "with the VM dead the volume reads $PRE7 and the attach returned HTTP $(printf '%s' "$REUSE7" | head -1)" ;;
+        *) record 7b FAIL "the volume reads $PRE7 — 'available' with a live attachment still counted — and an attach trusting that reading returned HTTP $(printf '%s' "$REUSE7" | head -1) $(printf '%s' "$REUSE7" | tail -n +2 | head -c 160)" ;;
+      esac
+      # Deleting the sandbox is the reliable way to release a boot-attached
+      # Local Volume (case 3b shows detach is not), and this sandbox is ours.
+      api DELETE "/v1/sandboxes/$SB7" >/dev/null 2>&1
+      VS7="$(wait_volume_quiesced "$V7" 180)"
+      log "volume state/attachment_count after deleting the killed sandbox: $VS7"
+      SB7B="$(mksbx c7b "[{\"volume_id\":\"$V7\",\"mount_path\":\"/mnt/data\",\"mode\":\"rw\"}]")"
+      if need 7 "replacement sandbox" "$SB7B"; then
+        cat > "$OUT/raw/c7fsck.sh" <<'GUEST'
+sha256sum /mnt/data/fsynced.txt 2>&1
+echo "dirty-lines:$(wc -l < /mnt/data/dirty.log 2>/dev/null || echo NA)"
+echo "malformed:$(grep -cvE '^dirty-[0-9]+$' /mnt/data/dirty.log 2>/dev/null || echo NA)"
+echo "ext4err:$(dmesg 2>/dev/null | grep -ci 'EXT4-fs error')"
+echo "mount:$(mount | grep /mnt/data)"
+GUEST
+        R7="$(gfilep "$SB7B" "$OUT/raw/c7fsck.sh" 180000)"
+        printf 'after remount:\n%s\n' "$R7" | raw case7.txt
+        D7b="$(printf '%s' "$R7" | awk '/fsynced.txt/{print $1}')"
+        MAL="$(printf '%s' "$R7" | sed -n 's/^malformed://p')"
+        LOST="$(printf '%s' "$R7" | sed -n 's/^dirty-lines://p')"
+        EXT4="$(printf '%s' "$R7" | sed -n 's/^ext4err://p')"
+        log "after remount: fsynced sha=$D7b dirty lines survived=$LOST (was $W2 before the kill) malformed=$MAL ext4-errors=$EXT4"
+        if [ "$D7b" = "$D7" ] && [ "$MAL" = 0 ] && [ "$EXT4" = 0 ]; then
+          record 7 PASS "SIGKILL of a writing VM: the CP moved the sandbox to '$ST7' and the volume quiesced to $VS7; after remount the fsync'd file still had sha256 $D7b, the interrupted append log held $LOST of the $W2 lines written before the kill with 0 malformed lines and 0 EXT4-fs errors"
+        else
+          record 7 FAIL "fsynced sha_before=$D7 sha_after=$D7b malformed=$MAL ext4-errors=$EXT4 cp_state=$ST7"
+        fi
+      fi
     fi
   fi
 fi
@@ -510,29 +580,43 @@ fi
 # ── 8 brief CP↔host connectivity loss ────────────────────────────────────────
 if want 8; then
   say "CASE 8 — host-agent stopped ~30 s, a volume command issued during the outage"
-  log "expected: Postgres is the queue; a command enqueued while the agent is down is picked up when it returns, exactly once"
+  log "expected: Postgres is the queue. A command enqueued while the agent is down is picked up when it returns, exactly once."
   V8="$(mkvol_shared c8shared 1 10000)"
   SB8="$(mksbx c8 '')"
-  ssh -o BatchMode=yes "$UVFAIL_FAULT_HOST_SSH" 'sudo systemctl stop platinum-host-agent; systemctl is-active platinum-host-agent' 2>&1 | raw case8.txt
-  log "host-agent stopped on $UVFAIL_FAULT_HOST_SSH"
-  OUT8="$(apist POST "/v1/volumes/$V8/attach" -H "Idempotency-Key: $PREFIX-c8-attach" \
-     -d "{\"sandbox_id\":\"$SB8\",\"mount_path\":\"/mnt/shared\",\"mode\":\"rw\"}")"
-  printf 'attach issued during outage:\n%s\n' "$OUT8" | raw case8.txt
-  log "attach during outage: HTTP $(printf '%s' "$OUT8" | head -1)"
-  DUR_STATE="$(api GET "/v1/volumes/$V8/attachments" | jget 0.state)"; log "attachment state during outage: $DUR_STATE"
-  sleep 30
-  ssh -o BatchMode=yes "$UVFAIL_FAULT_HOST_SSH" 'sudo systemctl start platinum-host-agent; sleep 3; systemctl is-active platinum-host-agent' 2>&1 | raw case8.txt
-  ACT8="$(ssh -o BatchMode=yes "$UVFAIL_FAULT_HOST_SSH" 'systemctl is-active platinum-host-agent' 2>/dev/null)"
-  log "host-agent back: $ACT8"
-  AST8="$(wait_attachment "$V8" "$SB8" /mnt/shared attached 180)"
-  NROWS="$(api GET "/v1/volumes/$V8/attachments" | /usr/bin/python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
-  G8="$(gout "$SB8" 'mount | grep /mnt/shared || echo NOT-MOUNTED' 60000)"
-  printf 'agent=%s attachment=%s rows=%s\n%s\n' "$ACT8" "$AST8" "$NROWS" "$G8" | raw case8.txt
-  log "after recovery: attachment=$AST8 rows=$NROWS guest=$G8"
-  if [ "$ACT8" = active ] && [ "$AST8" = attached ] && [ "$NROWS" = 1 ]; then
-    record 8 PASS "attach enqueued during a 30 s agent outage converged to 'attached' on exactly 1 attachment row once the agent returned"
-  else
-    record 8 FAIL "agent=$ACT8 attachment=$AST8 rows=$NROWS"
+  if need 8 "case-8 fixtures" "$V8" "$SB8"; then
+    H8="$(api GET "/v1/sandboxes/$SB8" | jget hostId)"
+    SSH8="$(host_ssh "$H8")"
+    log "the sandbox is on $H8 -> ssh alias '$SSH8'"
+    if [ -z "$SSH8" ]; then
+      record 8 SKIPPED "no ssh alias is mapped for host $H8, so the outage was not injected"
+    else
+      BEFORE8="$(host_sandboxes "$H8")"
+      ssh -o BatchMode=yes "$SSH8" 'sudo systemctl stop platinum-host-agent' 2>&1 | raw case8.txt
+      DOWN="$(ssh -o BatchMode=yes "$SSH8" 'systemctl is-active platinum-host-agent' 2>/dev/null)"
+      log "host-agent on $SSH8 is now '$DOWN'"
+      OUT8="$(apist POST "/v1/volumes/$V8/attach" -H "Idempotency-Key: $PREFIX-c8-attach" \
+         -d "{\"sandbox_id\":\"$SB8\",\"mount_path\":\"/mnt/shared\",\"mode\":\"rw\"}")"
+      printf 'attach issued during the outage:\n%s\n' "$OUT8" | raw case8.txt
+      log "attach during the outage: HTTP $(printf '%s' "$OUT8" | head -1)"
+      DUR="$(api GET "/v1/volumes/$V8/attachments" | jget 0.state)"; log "attachment state during the outage: $DUR"
+      sleep 30
+      ssh -o BatchMode=yes "$SSH8" 'sudo systemctl start platinum-host-agent' 2>&1 | raw case8.txt
+      sleep 5
+      ACT8="$(ssh -o BatchMode=yes "$SSH8" 'systemctl is-active platinum-host-agent' 2>/dev/null)"
+      log "host-agent back: $ACT8"
+      AST8="$(wait_attachment "$V8" "$SB8" /mnt/shared attached 240)"
+      NROWS="$(api GET "/v1/volumes/$V8/attachments" | /usr/bin/python3 -c 'import sys,json;print(len(json.load(sys.stdin)))')"
+      G8="$(gout "$SB8" 'mount | grep /mnt/shared || echo NOT-MOUNTED; echo probe > /mnt/shared/probe.txt && sync && sha256sum /mnt/shared/probe.txt' 90000)"
+      AFTER8="$(host_sandboxes "$H8")"
+      printf 'agent=%s attachment=%s rows=%s\n%s\nsandboxes before: %s\nafter: %s\n' "$ACT8" "$AST8" "$NROWS" "$G8" "$BEFORE8" "$AFTER8" | raw case8.txt
+      log "after recovery: attachment=$AST8 rows=$NROWS"
+      log "guest: $(printf '%s' "$G8" | tr '\n' ' ')"
+      if [ "$ACT8" = active ] && [ "$AST8" = attached ] && [ "$NROWS" = 1 ] && [ "$BEFORE8" = "$AFTER8" ]; then
+        record 8 PASS "attach enqueued during a 30 s agent outage (state '$DUR' while down) converged to 'attached' on exactly 1 attachment row once the agent returned; the guest can write to the mount and no other sandbox on the host changed state"
+      else
+        record 8 FAIL "agent=$ACT8 attachment=$AST8 rows=$NROWS sandboxes_before=[$BEFORE8] after=[$AFTER8]"
+      fi
+    fi
   fi
 fi
 

@@ -129,6 +129,21 @@ wait_sandbox_state() {
   printf '%s' "$st"; return 1
 }
 
+# wait_volume_quiesced <vol> <secs> -> "<state>/<attachment_count>"
+# `state` alone is not enough: an abruptly killed VM leaves a volume reading
+# available with a live attachment still counted, and an attach issued on that
+# reading fails. Wait for both to agree.
+wait_volume_quiesced() {
+  local vol="$1" secs="${2:-120}" i row st ac
+  for i in $(seq 1 "$secs"); do
+    row="$(api GET "/v1/volumes/$vol")"
+    st="$(printf '%s' "$row" | jget state)"; ac="$(printf '%s' "$row" | jget attachment_count)"
+    [ "$st" = available ] && [ "$ac" = 0 ] && { printf '%s/%s' "$st" "$ac"; return 0; }
+    sleep 1
+  done
+  printf '%s/%s' "$st" "$ac"; return 1
+}
+
 # wait_attachment <vol> <sandbox> <mount_path> <state> <secs>
 wait_attachment() {
   local vol="$1" sb="$2" mp="$3" want="$4" secs="${5:-120}" i st
@@ -143,6 +158,29 @@ else: print("")' "$sb" "$mp")"
     sleep 1
   done
   printf '%s' "$st"; return 1
+}
+
+# host_ssh <host_id> -> the ssh alias for that host, or empty.
+# Restarting a service on a host that is NOT the one under test would be a
+# blast-radius mistake, so a case that cannot resolve its host skips instead.
+UVFAIL_HOST_MAP="${UVFAIL_HOST_MAP:-host_01M29CPNJSJM87TW9XWARFRX18=allen-metal,host_01M29CNQSN8H17FSG8H0S2857Q=pt-jfs-b}"
+host_ssh() {
+  local want="${1:-}"
+  [ -n "$want" ] || return 0
+  printf '%s\n' "$UVFAIL_HOST_MAP" | tr ',' '\n' | while IFS='=' read -r hid alias; do
+    [ "$hid" = "$want" ] && { printf '%s' "$alias"; break; }
+  done
+}
+
+# host_sandboxes <host_id> -> "id:state,id:state" for every sandbox the control
+# plane places on that host. Compared before and after a fault so a restart that
+# disturbed someone else's sandbox cannot pass unnoticed.
+host_sandboxes() {
+  api GET /v1/sandboxes | /usr/bin/python3 -c '
+import sys, json
+rows = [s for s in json.load(sys.stdin) if s.get("hostId") == sys.argv[1]]
+rows.sort(key=lambda r: r["id"])
+print(",".join("%s:%s" % (s["id"], s["state"]) for s in rows))' "$1"
 }
 
 cp_healthy() { curl -fsS -m 5 "$UVFAIL_API/health" >/dev/null 2>&1; }
