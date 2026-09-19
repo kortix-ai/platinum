@@ -38,15 +38,28 @@ func main() {
 		allowOther = flag.Bool("allow-other", false, "allow users other than the mounter to access the mount (needs user_allow_other in /etc/fuse.conf)")
 		debug      = flag.Bool("debug", false, "log every FUSE operation")
 
-		cacheBytes  = flag.Int64("read-cache-bytes", 256<<20, "byte cap for the whole-file read cache of closed files; 0 disables")
-		quotaBytes  = flag.Int64("quota-bytes", 0, "statfs total size to report when the daemon reports no quota; 0 means report used==total")
-		quotaInodes = flag.Int64("quota-inodes", 0, "statfs inode total to report when the daemon reports no quota")
-		uid         = flag.Int("uid", os.Getuid(), "default owner uid for objects with no sidecar record")
-		gid         = flag.Int("gid", os.Getgid(), "default owner gid for objects with no sidecar record")
-		opTimeout   = flag.Duration("op-timeout", 2*time.Minute, "timeout for one lixvold call (a whole-file PUT of a large file is legitimately slow)")
-		metaDeb     = flag.Duration("meta-debounce", 250*time.Millisecond, "quiet period before the sidecar is written back")
-		metaMax     = flag.Duration("meta-max-delay", 2*time.Second, "hard deadline for a pending sidecar write-back")
-		attempts    = flag.Int("retry-attempts", 4, "total attempts for a retryable lixvold failure")
+		cacheBytes   = flag.Int64("read-cache-bytes", 256<<20, "byte cap for the whole-file read cache of closed files; 0 disables")
+		quotaBytes   = flag.Int64("quota-bytes", 0, "statfs total size to report when the daemon reports no quota; 0 means report used==total")
+		quotaInodes  = flag.Int64("quota-inodes", 0, "statfs inode total to report when the daemon reports no quota")
+		uid          = flag.Int("uid", os.Getuid(), "default owner uid for objects with no sidecar record")
+		gid          = flag.Int("gid", os.Getgid(), "default owner gid for objects with no sidecar record")
+		maxFileBytes = flag.Int64("max-file-bytes", ptfs.DefaultMaxFileBytes,
+			"hard ceiling on a single file, enforced before any byte is sent. A file larger "+
+				"than the volume can hold cannot be written at all, so it is refused with "+
+				"EFBIG early rather than after a wasted whole-file transfer. -1 disables it.")
+		maxVolumeBytes = flag.Int64("max-volume-bytes", ptfs.DefaultMaxVolumeBytes,
+			"capacity reported by statfs, clamping the daemon's configured quota. The Lix "+
+				"engine refuses every commit once a volume holds ~64 MiB, so reporting the "+
+				"quota would promise space that does not exist. -1 reports the quota as-is.")
+		opTimeout = flag.Duration("op-timeout", 2*time.Minute, "timeout for one lixvold call (a whole-file PUT of a large file is legitimately slow)")
+		metaDeb   = flag.Duration("meta-debounce", 250*time.Millisecond, "quiet period before the sidecar is written back")
+		metaMax   = flag.Duration("meta-max-delay", 2*time.Second, "hard deadline for a pending sidecar write-back")
+		attempts  = flag.Int("retry-attempts", 4, "total attempts for a retryable lixvold failure")
+
+		strictRename = flag.Bool("strict-rename", false,
+			"refuse a directory rename with EOPNOTSUPP instead of emulating it as N "+
+				"single-file moves. Lix cannot express an atomic directory rename; without "+
+				"this flag ptlixfs provides the capability and logs that it is not atomic.")
 
 		nodeLocalLocks = flag.Bool("node-local-locks", false,
 			"UNSAFE ACROSS HOSTS: let this kernel service flock/fcntl locally. "+
@@ -104,6 +117,7 @@ func main() {
 		Debug:           *debug,
 		ReadCacheBytes:  *cacheBytes,
 		NodeLocalLocks:  *nodeLocalLocks,
+		StrictRename:    *strictRename,
 		DefaultUID:      uint32(*uid),
 		DefaultGID:      uint32(*gid),
 		DefaultFileMode: 0o644,
@@ -112,6 +126,8 @@ func main() {
 		MetaMaxDelay:    *metaMax,
 		QuotaBytes:      *quotaBytes,
 		QuotaInodes:     *quotaInodes,
+		MaxFileBytes:    *maxFileBytes,
+		MaxVolumeBytes:  *maxVolumeBytes,
 		OpTimeout:       *opTimeout,
 		Logger:          logger,
 	})

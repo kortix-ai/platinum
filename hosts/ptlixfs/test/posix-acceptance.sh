@@ -28,7 +28,7 @@ if [[ -z "$MNT" || ! -d "$MNT" ]]; then
     exit 2
 fi
 
-BIG_MIB="${BIG_MIB:-64}"
+BIG_MIB="${BIG_MIB:-32}"
 MANY_FILES="${MANY_FILES:-2000}"
 
 ROOT="$MNT/ptlixfs-acceptance-$$"
@@ -266,7 +266,7 @@ else
     info "no setfattr/getfattr and no python3; xattr round trip not exercised"
 fi
 
-hdr "10. large file (${BIG_MIB} MiB)"
+hdr "10. large file (${BIG_MIB} MiB), the per-file ceiling and the VOLUME ceiling"
 t0=$(date +%s)
 dd if=/dev/zero of="$ROOT/large.bin" bs=1M count="$BIG_MIB" status=none 2>/dev/null
 rc=$?
@@ -284,6 +284,55 @@ else
     ok "read back ${BIG_MIB} MiB (cksum $sum, $((t1-t0))s)"
     info "that file occupied ${BIG_MIB} MiB of ptlixfs RSS for as long as it was open, \
 and a single changed byte in it would cost another ${BIG_MIB} MiB on the wire"
+fi
+
+# Per-file ceiling: refused before any byte is sent, so nothing is wasted and
+# nothing lands in the repository.
+echo x > "$ROOT/ceiling.bin"
+err=$(truncate -s $((96 * 1024 * 1024)) "$ROOT/ceiling.bin" 2>&1)
+if [[ $? -eq 0 ]]; then
+    bad "a 96 MiB ftruncate was accepted; no single file that large can be stored"
+else
+    case "$err" in
+        *"File too large"*|*EFBIG*) ok "a file above the per-file ceiling is refused with EFBIG before it is sent" ;;
+        *) bad "an oversize ftruncate failed with an unclear error: $err" ;;
+    esac
+fi
+rm -f "$ROOT/ceiling.bin" "$ROOT/large.bin"
+
+# THE headline limit of this backend. Measured on @lix-js/sdk 0.17.1: once a
+# volume's TOTAL content reaches ~64 MiB the engine refuses every commit,
+# including a four-byte one, and deleting content makes it writable again.
+# ptlixfs reports that as ENOSPC, which is what it is.
+hdr "10b. volume capacity cliff (fill until writes fail)"
+mkdir -p "$ROOT/fill"
+filled=0
+fill_err=""
+for i in $(seq 1 24); do
+    if ! err=$(dd if=/dev/zero of="$ROOT/fill/f$i" bs=1M count=8 status=none 2>&1); then
+        fill_err="$err"; break
+    fi
+    filled=$((filled + 8))
+done
+if [[ -z "$fill_err" ]]; then
+    info "filled ${filled} MiB without hitting a write failure (this backend may have been fixed)"
+else
+    case "$fill_err" in
+        *"No space left"*|*ENOSPC*|*"not enough space"*|*"Disk quota"*)
+            ok "the volume capacity cliff is reported as ENOSPC after ~${filled} MiB of content" ;;
+        *"Input/output error"*|*EIO*)
+            bad "the capacity cliff surfaced as EIO after ~${filled} MiB; it is a full volume, not corruption" ;;
+        *)  bad "the capacity cliff surfaced as an unclear error after ~${filled} MiB: $fill_err" ;;
+    esac
+    df -h "$MNT" 2>/dev/null | tail -1
+    info "df above is what a caller sees BEFORE writing; it must not promise more than the cliff"
+fi
+rm -rf "$ROOT/fill" 2>/dev/null
+if echo probe > "$ROOT/after-fill.txt" 2>/dev/null && \
+   [[ "$(cat "$ROOT/after-fill.txt" 2>/dev/null)" == "probe" ]]; then
+    ok "deleting content makes the volume writable again (the cliff is a full volume, not a brick)"
+else
+    bad "the volume is STILL unwritable after deleting the fill files"
 fi
 
 hdr "11. many small files (${MANY_FILES})"

@@ -182,12 +182,16 @@ func (s *Stat) ModTime() time.Time {
 }
 
 // DirEntry is one row of GET /files/list.
+//
+// Verified shape against lixvold on a live repository:
+// {name, path, type, sizeBytes, lastModified}. `sizeBytes` and `lastModified`
+// are null for a directory, and there is NO per-entry etag -- readdir cannot
+// be used to validate cached content.
 type DirEntry struct {
 	Name         string   `json:"name"`
 	Path         string   `json:"path"`
 	Type         FileType `json:"type"`
 	SizeBytes    int64    `json:"sizeBytes"`
-	ETag         string   `json:"etag"`
 	LastModified string   `json:"lastModified"`
 }
 
@@ -206,29 +210,46 @@ type PutResult struct {
 }
 
 // CommitResult is the shape returned by delete/copy/move.
+//
+// `deleted` is a COUNT of rows, not a boolean: a recursive delete of a subtree
+// reports how many lix_file + lix_directory rows went. Verified against
+// lixvold on a live repository.
 type CommitResult struct {
 	Path      string `json:"path"`
-	Deleted   bool   `json:"deleted"`
+	Deleted   int64  `json:"deleted"`
 	Recursive bool   `json:"recursive"`
 	CommitID  string `json:"commitId"`
 }
 
 // VolumeInfo is GET /volumes/:id.
 //
-// SizeBytes and InodeQuota are NOT in the protocol table's documented result;
-// they are read opportunistically so Statfs can report a real quota when the
-// daemon supplies one. When they are absent, ptlixfs says so rather than
-// inventing a number (see fs.Statfs).
+// The byte quota comes back as `limitBytes` (verified against lixvold on a
+// live repository); `sizeBytes` is accepted as well because that is the name
+// the create request uses for the same number, and a future daemon may echo
+// it. Quota returns 0 for "no quota recorded", which Statfs reports honestly
+// instead of inventing free space.
 type VolumeInfo struct {
 	VolumeID     string `json:"volumeId"`
+	OrgID        string `json:"orgId"`
 	UsageBytes   int64  `json:"usageBytes"`
 	ObjectCount  int64  `json:"objectCount"`
 	InodeCount   int64  `json:"inodeCount"`
 	BranchID     string `json:"branchId"`
 	HeadCommitID string `json:"headCommitId"`
+	LixID        string `json:"lixId"`
+	Mode         string `json:"mode"`
 
+	LimitBytes int64 `json:"limitBytes"`
 	SizeBytes  int64 `json:"sizeBytes"`
 	InodeQuota int64 `json:"inodeQuota"`
+}
+
+// QuotaBytes is the volume's byte ceiling, or 0 when the daemon records none.
+func (v *VolumeInfo) QuotaBytes() int64 {
+	if v.LimitBytes > 0 {
+		return v.LimitBytes
+	}
+	return v.SizeBytes
 }
 
 // SyncStatus is GET /sync.
@@ -266,7 +287,12 @@ func (c *Client) volumePath(suffix string) string {
 }
 
 // Get fetches the whole content of a file. Lix stores content as one row, so
-// there is no ranged read: this is always the entire file.
+// there is no ranged read: this is always the entire file. (lixvold refuses a
+// Range header outright rather than implying a partial read.)
+//
+// The returned etag is empty against lixvold 0.0.1: GET /files sends only
+// content-type and content-length. The content validator has to come from
+// Stat, which does compute one (sha256 of the bytes). See fs.loadWhole.
 func (c *Client) Get(ctx context.Context, path string) ([]byte, string, error) {
 	q := url.Values{"path": {path}}
 	var body []byte

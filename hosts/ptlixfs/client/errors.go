@@ -21,6 +21,17 @@ var (
 	ErrQuota = errors.New("lixvold: quota exceeded")
 	// ErrNotEmpty is a non-recursive delete of a non-empty directory.
 	ErrNotEmpty = errors.New("lixvold: directory not empty")
+	// ErrNotDir is an operation on a path that turned out to be a file.
+	ErrNotDir = errors.New("lixvold: not a directory")
+	// ErrIsDir is a file operation on a directory.
+	ErrIsDir = errors.New("lixvold: is a directory")
+	// ErrTooLarge is a body over PT_LIX_MAX_FILE_BYTES.
+	ErrTooLarge = errors.New("lixvold: object too large")
+	// ErrInvalid is a malformed request (400 lix_invalid_request).
+	ErrInvalid = errors.New("lixvold: invalid request")
+	// ErrEngine is a raw @lix-js/sdk failure surfaced as lix_engine_error. The
+	// engine's own code is in APIError.LixCode.
+	ErrEngine = errors.New("lixvold: lix engine error")
 	// ErrUnauthorized is a 401/403.
 	ErrUnauthorized = errors.New("lixvold: unauthorized")
 	// ErrDurabilityUnproven is the barrier's honest failure (HTTP 504).
@@ -40,6 +51,11 @@ type APIError struct {
 	Operation  string `json:"operation"`
 	Reason     string `json:"reason"`
 
+	// LixCode is the @lix-js/sdk error code the daemon passes through on a
+	// lix_engine_error, e.g. LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN. It is the
+	// only signal we get about what the engine actually refused.
+	LixCode string `json:"lix_code"`
+
 	// Method and Path describe the request that failed. They never contain
 	// the bearer token (the client redacts credentials before building this).
 	Method string `json:"-"`
@@ -57,6 +73,9 @@ func (e *APIError) Error() string {
 	if e.Message != "" {
 		s += ": " + e.Message
 	}
+	if e.LixCode != "" {
+		s += " lix_code=" + e.LixCode
+	}
 	if e.Reason != "" {
 		s += " (" + e.Reason + ")"
 	}
@@ -72,9 +91,19 @@ func (e *APIError) Unwrap() error {
 		return ErrUnsupported
 	case "lix_quota_exceeded":
 		return ErrQuota
-	case "lix_not_empty":
+	case "lix_not_empty", "lix_directory_not_empty":
 		return ErrNotEmpty
-	case "lix_already_exists":
+	case "lix_not_a_directory":
+		return ErrNotDir
+	case "lix_is_a_directory":
+		return ErrIsDir
+	case "lix_object_too_large":
+		return ErrTooLarge
+	case "lix_invalid_request":
+		return ErrInvalid
+	case "lix_engine_error":
+		return ErrEngine
+	case "lix_already_exists", "lix_destination_exists":
 		return ErrExists
 	case "lix_durability_unproven":
 		return ErrDurabilityUnproven
@@ -99,8 +128,27 @@ func (e *APIError) Unwrap() error {
 // Retryable reports whether the request may be retried. 5xx (except 501 Not
 // Implemented and 504 durability-unproven, which are verdicts, not blips) and
 // 429 are retryable; every 4xx is a verdict.
+// terminalLixCodes are @lix-js/sdk failures that are a verdict about the
+// request, not a transient condition. Retrying them wastes the whole body --
+// which on this backend can be tens of megabytes -- and cannot succeed.
+// Confirmed against @lix-js/sdk 0.17.1 on a live repository.
+var terminalLixCodes = map[string]bool{
+	"LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN": true,
+	"LIX_READ_RESOURCE_EXHAUSTED":        true,
+	"LIX_PARTIAL_READ_INTEREST_LIMIT":    true,
+}
+
+// TerminalEngineError reports whether this is a lix_engine_error the engine
+// will refuse again however many times we ask.
+func (e *APIError) TerminalEngineError() bool {
+	return e.Code == "lix_engine_error" && terminalLixCodes[e.LixCode]
+}
+
 func (e *APIError) Retryable() bool {
 	if e.Code == "lix_unsupported_operation" || e.Code == "lix_durability_unproven" {
+		return false
+	}
+	if e.TerminalEngineError() {
 		return false
 	}
 	switch e.StatusCode {

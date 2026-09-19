@@ -307,6 +307,9 @@ func (n *node) Setattr(ctx context.Context, f gofs.FileHandle, in *fuse.SetAttrI
 // file to 60 MiB, ptlixfs must GET 64 MiB and PUT 60 MiB. Truncating to zero
 // is the one cheap case (a PUT of no bytes).
 func (n *node) truncate(path string, size int64) syscall.Errno {
+	if max := n.v.opts.MaxFileBytes; max > 0 && size > max {
+		return syscall.EFBIG
+	}
 	n.mu.Lock()
 	if n.buf != nil && n.buf.loaded {
 		n.buf.data = truncateBuf(n.buf.data, size)
@@ -530,6 +533,19 @@ func (n *node) Rename(ctx context.Context, name string, newParent gofs.InodeEmbe
 	}
 
 	if err := n.v.cl.Move(cctx, oldPath, newPath); err != nil {
+		if errors.Is(err, client.ErrUnsupported) && n.isDirectoryAt(cctx, oldPath) {
+			// lixvold refuses to move a directory: Lix 0.17.1 cannot express a
+			// multi-row path rewrite as one statement, so there is no atomic
+			// directory rename to call. See renameDirTree for what we do
+			// instead and exactly which guarantee is lost.
+			if e := n.renameDirTree(cctx, oldPath, newPath); e != 0 {
+				return e
+			}
+			n.v.meta.Rename(oldPath, newPath)
+			n.v.cache.invalidate(oldPath)
+			n.v.cache.invalidatePrefix(oldPath)
+			return 0
+		}
 		if errors.Is(err, client.ErrExists) {
 			// The daemon refuses to clobber. POSIX rename replaces; do it in
 			// two steps and say so in the log, because the window between them
@@ -856,7 +872,14 @@ func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	}
 
 	const bsize = 4096
-	total := info.SizeBytes
+	total := info.QuotaBytes()
+	// The configured quota is not the capacity. The engine stops accepting
+	// commits at ~64 MiB of total content whatever the quota says, so `df`
+	// reports the smaller of the two: a caller that checks free space before
+	// writing deserves the number that will actually be honoured.
+	if cap := n.v.opts.MaxVolumeBytes; cap > 0 && (total <= 0 || total > cap) {
+		total = cap
+	}
 	if total <= 0 {
 		total = n.v.opts.QuotaBytes
 	}
@@ -942,4 +965,114 @@ func (n *node) flushMetaNow() {
 	if err := n.v.meta.Flush(ctx); err != nil {
 		n.v.logf("sidecar flush failed: %v", err)
 	}
+}
+
+func (n *node) isDirectoryAt(ctx context.Context, path string) bool {
+	st, err := n.v.cl.Stat(ctx, path)
+	if err == nil {
+		return st.IsDir()
+	}
+	me, ok := n.v.meta.Get(path)
+	return ok && me.Mode&syscall.S_IFMT == syscall.S_IFDIR
+}
+
+// renameDirTree moves a directory by moving every file under it, one at a time.
+//
+// THIS IS NOT AN ATOMIC RENAME AND CANNOT BE MADE ONE.
+//
+// POSIX rename(2) promises that the directory is at exactly one of the two
+// names at every instant. lixvold cannot offer that for a directory: Lix 0.17.1
+// rejects a multi-row DML predicate on lix_file, so the subtree cannot be
+// repathed in a single statement, and the daemon honestly refuses rather than
+// pretending. ptlixfs then walks the tree and issues one atomic single-file
+// move per file.
+//
+// What that costs, precisely:
+//   - another process (or another host) looking during the walk sees PART of
+//     the tree at the old name and part at the new one;
+//   - a crash or an error partway through leaves it permanently split, and
+//     ptlixfs does not roll back -- it reports the failure and stops, because
+//     an automatic rollback would be a second non-atomic walk with the same
+//     exposure;
+//   - it is O(files in the subtree) daemon round trips, not O(1).
+//
+// The alternative was to return EOPNOTSUPP for every `mv` of a directory. That
+// is more honest about atomicity and useless in practice, so the capability is
+// provided and the missing guarantee is stated here, in the log line below,
+// and in the README. Use -strict-rename to get the refusal instead.
+func (n *node) renameDirTree(ctx context.Context, oldPath, newPath string) syscall.Errno {
+	if n.v.opts.StrictRename {
+		n.v.logf("rename %s -> %s refused: a directory rename cannot be atomic on "+
+			"Lix and -strict-rename is set", oldPath, newPath)
+		return syscall.EOPNOTSUPP
+	}
+	if HasPrefixDir(oldPath, newPath) {
+		return syscall.EINVAL // moving a directory into itself
+	}
+
+	files, dirs, errno := n.walkTree(ctx, oldPath)
+	if errno != 0 {
+		return errno
+	}
+	n.v.logf("rename %s -> %s: directory rename is NOT atomic on this backend "+
+		"(%d files, %d subdirectories moved one at a time); a concurrent reader can "+
+		"observe the tree split across both names", oldPath, newPath, len(files), len(dirs))
+
+	// Destination first, deepest last, so every file has a parent to land in.
+	if err := n.v.cl.Mkdir(ctx, newPath); err != nil && !errors.Is(err, client.ErrExists) {
+		return n.v.errno("rename/mkdir", newPath, err)
+	}
+	for _, d := range dirs {
+		target := newPath + d[len(oldPath):]
+		if err := n.v.cl.Mkdir(ctx, target); err != nil && !errors.Is(err, client.ErrExists) {
+			return n.v.errno("rename/mkdir", target, err)
+		}
+	}
+	for i, f := range files {
+		target := newPath + f[len(oldPath):]
+		if err := n.v.cl.Move(ctx, f, target); err != nil {
+			n.v.logf("rename %s -> %s FAILED after %d/%d files: the tree is now SPLIT "+
+				"across both names and ptlixfs will not roll back: %v",
+				oldPath, newPath, i, len(files), err)
+			return n.v.errno("rename/move", f, err)
+		}
+		n.v.cache.invalidate(f)
+	}
+	// The source subtree now holds only directory rows.
+	if err := n.v.cl.Delete(ctx, oldPath, true); err != nil && !errors.Is(err, client.ErrNotFound) {
+		n.v.logf("rename %s -> %s: files moved but the old directory rows could not "+
+			"be removed: %v", oldPath, newPath, err)
+		return n.v.errno("rename/cleanup", oldPath, err)
+	}
+	return 0
+}
+
+// walkTree returns every file and every subdirectory under root, subdirectories
+// shallowest first.
+func (n *node) walkTree(ctx context.Context, root string) (files, dirs []string, errno syscall.Errno) {
+	queue := []string{root}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		entries, err := n.v.cl.ListAll(ctx, dir, n.v.opts.ReaddirPageSize)
+		if err != nil {
+			if errors.Is(err, client.ErrNotFound) {
+				continue
+			}
+			return nil, nil, n.v.errno("rename/list", dir, err)
+		}
+		for _, e := range entries {
+			child, jerr := Join(dir, e.Name)
+			if jerr != nil {
+				continue
+			}
+			if e.Type == client.TypeDir {
+				dirs = append(dirs, child)
+				queue = append(queue, child)
+			} else {
+				files = append(files, child)
+			}
+		}
+	}
+	return files, dirs, 0
 }

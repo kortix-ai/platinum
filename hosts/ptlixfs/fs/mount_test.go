@@ -585,7 +585,11 @@ func TestMountConcurrentWritersSameFile(t *testing.T) {
 	}
 }
 
-func TestMountStatfsReportsQuota(t *testing.T) {
+// TestMountStatfsClampsQuotaToRealCapacity: the daemon's configured quota is a
+// gigabyte, but the Lix engine stops committing at ~64 MiB of total content, so
+// `df` must report the smaller number. Promising a gigabyte that turns into
+// ENOSPC at 60 MiB is exactly the kind of lie this filesystem does not tell.
+func TestMountStatfsClampsQuotaToRealCapacity(t *testing.T) {
 	dir, srv, _ := mountForTest(t)
 	srv.SetQuota(1<<30, 100000)
 	var st syscall.Statfs_t
@@ -593,11 +597,27 @@ func TestMountStatfsReportsQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	total := int64(st.Blocks) * int64(st.Bsize)
-	if total != 1<<30 {
-		t.Errorf("statfs total = %d, want %d", total, int64(1)<<30)
+	if total != DefaultMaxVolumeBytes {
+		t.Errorf("statfs total = %d, want the %d byte engine capacity, not the quota",
+			total, int64(DefaultMaxVolumeBytes))
 	}
 	if st.Files != 100000 {
 		t.Errorf("statfs files = %d, want 100000", st.Files)
+	}
+}
+
+// With the clamp disabled the raw quota is reported, for a future Lix that can
+// actually hold it.
+func TestMountStatfsUnclampedReportsQuota(t *testing.T) {
+	dir, srv, vol := mountForTest(t)
+	vol.opts.MaxVolumeBytes = 0
+	srv.SetQuota(1<<30, 100000)
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	if total := int64(st.Blocks) * int64(st.Bsize); total != 1<<30 {
+		t.Errorf("statfs total = %d, want %d", total, int64(1)<<30)
 	}
 }
 
@@ -630,7 +650,10 @@ func TestMountLargeFile(t *testing.T) {
 	dir, _, _ := mountForTest(t)
 	p := filepath.Join(dir, "large.bin")
 
-	const size = 64 << 20
+	// 32 MiB: comfortably under both the per-file ceiling and the ~60 MiB the
+	// engine can actually hold. The ceiling itself is covered by
+	// TestMountOversizeWriteRefusedBeforeSending.
+	const size = 32 << 20
 	block := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
 	f, err := os.Create(p)
 	if err != nil {
@@ -685,5 +708,57 @@ func TestMountUnlinkedOpenFileKeepsWorking(t *testing.T) {
 	}
 	if _, ok := srv.Content("/ghost"); ok {
 		t.Error("the unlinked file was resurrected by the flush")
+	}
+}
+
+// TestMountOversizeWriteRefusedBeforeSending is the guard that stops a guest
+// destroying its own volume. Measured against @lix-js/sdk 0.17.1: a single
+// whole-file write of 64 MiB commits the row and then fails its storage sync
+// with LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN / LIX_READ_RESOURCE_EXHAUSTED, after
+// which every write to that volume fails, the file cannot be read back, and the
+// repository cannot be reopened at all. So the write must never leave ptlixfs.
+func TestMountOversizeWriteRefusedBeforeSending(t *testing.T) {
+	dir, srv, _ := mountForTest(t)
+
+	p := filepath.Join(dir, "over.bin")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// The default ceiling is 48 MiB; write past it in 8 MiB blocks.
+	block := make([]byte, 8<<20)
+	var werr error
+	for written := 0; written < (56 << 20); written += len(block) {
+		if _, werr = f.Write(block); werr != nil {
+			break
+		}
+	}
+	if werr == nil {
+		t.Fatal("a write past MaxFileBytes must fail; it was accepted")
+	}
+	if !errors.Is(werr, syscall.EFBIG) {
+		t.Errorf("err = %v, want EFBIG", werr)
+	}
+	// Nothing oversized may have reached the daemon.
+	if stored, ok := srv.Content("/over.bin"); ok && len(stored) > (48<<20) {
+		t.Errorf("%d bytes reached the daemon; the guard is not pre-flight", len(stored))
+	}
+	// And the mount must still be usable.
+	if err := os.WriteFile(filepath.Join(dir, "after.txt"), []byte("ok"), 0o644); err != nil {
+		t.Errorf("the mount is unusable after a refused oversize write: %v", err)
+	}
+}
+
+func TestMountTruncateBeyondCeilingRefused(t *testing.T) {
+	dir, _, _ := mountForTest(t)
+	p := filepath.Join(dir, "t.bin")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := os.Truncate(p, 64<<20)
+	if !errors.Is(err, syscall.EFBIG) {
+		t.Errorf("ftruncate past the ceiling = %v, want EFBIG", err)
 	}
 }

@@ -21,6 +21,29 @@ import (
 	"github.com/kortix-ai/platinum/hosts/ptlixfs/client"
 )
 
+// Measured capacity limits of @lix-js/sdk 0.17.1, on a live repository through
+// lixvold. These are not tuning knobs; they are where the engine stops working.
+//
+//	total content 60 MiB -> writes succeed
+//	total content 64 MiB -> every write fails with
+//	                        LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN wrapping
+//	                        LIX_READ_RESOURCE_EXHAUSTED
+//	                        ("buffered read result exceeds its byte or row budget")
+//
+// The cliff is on the VOLUME's total content, not on any one file: sixteen
+// 4 MiB objects fail at the sixteenth exactly as one 64 MiB object does.
+// Deleting content restores writability, so it behaves as a full filesystem.
+const (
+	// DefaultMaxFileBytes refuses a single file that could not fit under the
+	// volume ceiling even in an otherwise empty volume.
+	DefaultMaxFileBytes = 48 << 20
+
+	// DefaultMaxVolumeBytes is the usable capacity of one Lix volume. Statfs
+	// reports this rather than the configured quota, so `df` does not promise
+	// gigabytes the engine will refuse at 64 MiB.
+	DefaultMaxVolumeBytes = 60 << 20
+)
+
 // Options configures a mount.
 type Options struct {
 	Mountpoint string
@@ -61,6 +84,34 @@ type Options struct {
 	// ReaddirPageSize is the `limit` passed to the daemon's list endpoint.
 	ReaddirPageSize int
 
+	// StrictRename refuses a directory rename with EOPNOTSUPP instead of
+	// emulating it as N single-file moves. Lix cannot express an atomic
+	// directory rename, so the emulation is the only way to provide the
+	// capability at all -- set this when a caller would rather have the
+	// refusal than a rename that is not atomic. See node.renameDirTree.
+	StrictRename bool
+
+	// MaxFileBytes is a HARD ceiling on a single file, enforced before any
+	// byte is sent to the daemon.
+	//
+	// This is not tuning. A file larger than the volume's whole capacity can
+	// never be stored, so sending it is pure waste -- and worse: measured
+	// against @lix-js/sdk 0.17.1, a 64 MiB object written straight at the
+	// daemon commits the row, fails its storage sync, and leaves a repository
+	// that cannot be reopened at all, surviving a daemon restart. The volume is
+	// destroyed permanently by that one write.
+	//
+	// Refusing above this ceiling before a byte leaves ptlixfs makes that
+	// unreachable from inside the mount. Raise it only if a newer Lix has
+	// raised MaxVolumeBytes with it. 0 disables the guard; do not.
+	MaxFileBytes int64
+
+	// MaxVolumeBytes caps what Statfs reports as the filesystem size, because
+	// the configured volume quota (gigabytes) is not the capacity the engine
+	// actually has (tens of megabytes). 0 disables the clamp and reports the
+	// daemon's quota as-is.
+	MaxVolumeBytes int64
+
 	// OpTimeout bounds one daemon call. Zero uses 2 minutes (a whole-file PUT
 	// of a large file is legitimately slow).
 	OpTimeout time.Duration
@@ -77,6 +128,18 @@ func (o *Options) applyDefaults() {
 	}
 	if o.ReaddirPageSize <= 0 {
 		o.ReaddirPageSize = 1000
+	}
+	if o.MaxFileBytes == 0 {
+		o.MaxFileBytes = DefaultMaxFileBytes
+	}
+	if o.MaxVolumeBytes == 0 {
+		o.MaxVolumeBytes = DefaultMaxVolumeBytes
+	}
+	if o.MaxVolumeBytes < 0 {
+		o.MaxVolumeBytes = 0
+	}
+	if o.MaxFileBytes < 0 {
+		o.MaxFileBytes = 0 // explicitly disabled
 	}
 	if o.OpTimeout <= 0 {
 		o.OpTimeout = 2 * time.Minute
@@ -98,6 +161,8 @@ type Volume struct {
 	server *fuse.Server
 
 	quotaOnce sync.Once
+	limitOnce sync.Once
+	spaceOnce sync.Once
 }
 
 // NewVolume builds the filesystem (it does not mount).
@@ -237,6 +302,12 @@ func (v *Volume) errno(op, path string, err error) syscall.Errno {
 		return syscall.EEXIST
 	case errors.Is(err, client.ErrNotEmpty):
 		return syscall.ENOTEMPTY
+	case errors.Is(err, client.ErrNotDir):
+		return syscall.ENOTDIR
+	case errors.Is(err, client.ErrIsDir):
+		return syscall.EISDIR
+	case errors.Is(err, client.ErrInvalid):
+		return syscall.EINVAL
 	case errors.Is(err, client.ErrQuota):
 		return syscall.ENOSPC
 	case errors.Is(err, client.ErrUnauthorized):
@@ -249,6 +320,35 @@ func (v *Volume) errno(op, path string, err error) syscall.Errno {
 			v.logf("%s %s refused by Lix: %v", op, path, err)
 		}
 		return syscall.EOPNOTSUPP
+	case errors.Is(err, client.ErrTooLarge):
+		return syscall.EFBIG
+	case errors.Is(err, client.ErrEngine):
+		// A raw @lix-js/sdk failure. We surface the engine's own code, because
+		// it is the only thing that says what Lix actually refused, and we do
+		// not dress it up as a POSIX condition we cannot justify.
+		var ae *client.APIError
+		if errors.As(err, &ae) {
+			v.logf("%s %s: lix engine error lix_code=%s terminal=%v: %s",
+				op, path, ae.LixCode, ae.TerminalEngineError(), ae.Message)
+			// ENOSPC, and deliberately so. Measured on a live repository: once
+			// a volume's total content reaches ~64 MiB, every write -- a
+			// four-byte one included -- fails with these codes, and deleting
+			// content makes them succeed again. That is a full filesystem, and
+			// ENOSPC is the errno a caller can actually act on. EIO would
+			// suggest corruption, and EFBIG would blame a file that is not the
+			// problem.
+			if ae.LixCode == "LIX_READ_RESOURCE_EXHAUSTED" ||
+				ae.LixCode == "LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN" {
+				v.spaceOnce.Do(func() {
+					v.logf("%s %s: the Lix engine is refusing commits because this "+
+						"volume's total content has reached its byte/row budget "+
+						"(~64 MiB on @lix-js/sdk 0.17.1). Reporting ENOSPC. Delete "+
+						"files to make the volume writable again.", op, path)
+				})
+				return syscall.ENOSPC
+			}
+		}
+		return syscall.EIO
 	case errors.Is(err, context.DeadlineExceeded):
 		v.logf("%s %s timed out after %s", op, path, v.opts.OpTimeout)
 		return syscall.ETIMEDOUT

@@ -77,12 +77,19 @@ func (n *node) loadWhole(path string) ([]byte, string, error) {
 	ctx, cancel := n.v.ctx()
 	defer cancel()
 
+	// lixvold's GET /files carries no etag header (verified against the live
+	// daemon), so the validator has to come from Stat, which computes a
+	// sha256 of the content. One stat per open buys both the cache lookup and
+	// the key the bytes are cached under; with no validator we do not cache at
+	// all, because a cache without one is a correctness bug.
+	validator := ""
 	if n.v.cache != nil {
 		if st, err := n.v.cl.Stat(ctx, path); err == nil && st.ETag != "" {
-			if cached, ok := n.v.cache.get(path, st.ETag); ok {
+			validator = st.ETag
+			if cached, ok := n.v.cache.get(path, validator); ok {
 				cp := make([]byte, len(cached))
 				copy(cp, cached)
-				return cp, st.ETag, nil
+				return cp, validator, nil
 			}
 		}
 	}
@@ -96,6 +103,9 @@ func (n *node) loadWhole(path string) ([]byte, string, error) {
 			}
 		}
 		return nil, "", err
+	}
+	if etag == "" {
+		etag = validator
 	}
 	n.v.cache.put(path, etag, data)
 	return data, etag, nil
@@ -123,6 +133,22 @@ func (n *node) Write(ctx context.Context, f gofs.FileHandle, data []byte, off in
 	defer n.mu.Unlock()
 	if n.buf == nil || !n.buf.loaded {
 		return 0, syscall.EBADF
+	}
+	// Refuse BEFORE buffering anything that could not be written back.
+	//
+	// A whole-file write above the backend's ceiling does not merely fail: it
+	// destroys the volume (see Options.MaxFileBytes). POSIX's answer to a
+	// process exceeding a file size limit is EFBIG on write(2), so that is what
+	// the guest gets, at the write that crosses the line rather than at close.
+	if max := n.v.opts.MaxFileBytes; max > 0 {
+		if end := off + int64(len(data)); end > max {
+			n.v.limitOnce.Do(func() {
+				n.v.logf("write refused with EFBIG at %d bytes: the Lix engine stops "+
+					"committing once a volume holds ~64 MiB of content, so a single file "+
+					"above %d bytes could never be stored (-max-file-bytes)", end, max)
+			})
+			return 0, syscall.EFBIG
+		}
 	}
 	n.buf.data = writeAt(n.buf.data, data, off)
 	n.buf.dirty = true
@@ -218,6 +244,12 @@ func (n *node) flushLocked(ctx context.Context, path string) syscall.Errno {
 	data := make([]byte, len(n.buf.data))
 	copy(data, n.buf.data)
 	n.mu.Unlock()
+
+	if max := n.v.opts.MaxFileBytes; max > 0 && int64(len(data)) > max {
+		n.v.logf("flush %s refused: %d bytes exceeds the %d byte backend ceiling; "+
+			"sending it would destroy the volume", path, len(data), max)
+		return syscall.EFBIG
+	}
 
 	targets := n.v.meta.LinkMembers(path)
 	var firstErrno syscall.Errno

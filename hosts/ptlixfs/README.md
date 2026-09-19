@@ -14,6 +14,28 @@ ptlixfs -mountpoint /mnt/data \
         -org org_123 -volume vol_456
 ```
 
+## Measured limits of the real backend
+
+Everything in this section was measured through `lixvold` on a real Lix
+repository (`@lix-js/sdk` 0.17.1), not inferred and not measured against a fake.
+
+| Limit | Measured | What the guest sees |
+|---|---|---|
+| **Usable capacity of a volume** | **~60 MiB of total content.** 60 MiB of objects: writes fine. The write that takes the total to 64 MiB fails, and so does every write after it, including a four-byte one. Reproduced identically with one 64 MiB object and with sixteen 4 MiB objects, so the cliff is on the volume's total content, not on any one file. | `ENOSPC`. Deleting files makes the volume writable again, so it behaves as a full filesystem — which is why ptlixfs reports it as one, and why `statfs` reports 60 MiB rather than the configured quota. |
+| Engine error at the cliff | `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED`, "buffered read result exceeds its byte or row budget" | mapped to `ENOSPC`, logged once with the real cause |
+| **A single file bigger than the volume** | cannot be stored at any time | `EFBIG`, refused by ptlixfs **before a byte is sent** (`-max-file-bytes`, default 48 MiB) |
+| **Committing an oversized object is unrecoverable** | a 64 MiB object written directly at the daemon commits the row, fails its storage sync, and then the repository **cannot be reopened at all** — `failed to open Lix repository: buffered read result exceeds its byte or row budget`, surviving a daemon restart. The volume is destroyed. | ptlixfs's pre-flight refusal exists to make this unreachable from inside the mount. Do not disable it. |
+| Latency, 512 B create+write+close | p50 **23.0 ms**, p95 32.5 ms (n=120) | — |
+| Latency, 4 KiB create+write+close | p50 **30.4 ms**, p95 38.9 ms (n=120) | — |
+| Same 512 B write straight at the daemon, no FUSE | p50 11.4 ms | ptlixfs costs ~2x because a create-write-close is **two** whole-file PUTs: one to create the file at `create(2)` and one to write the content at `close(2)`. Collapsing them would make a freshly created file invisible to another process until close, so the round trip is kept. |
+| Open+read of a recently written file | p50 0.6 ms | served from the buffer or the etag-validated cache |
+| Bulk create | 800 files in 31 s (~39 ms/file) | |
+
+**What this backend is therefore good for:** a volume holding tens of megabytes
+of whole files that are written once and read often, where the Lix history is
+the point. **What it is not usable for:** anything that needs more than ~60 MiB,
+a database, a build tree, or a log.
+
 ## The one fact everything else follows from
 
 Lix is not a filesystem. It models a file as a **row**:
@@ -46,16 +68,17 @@ Nothing in this filesystem quietly succeeds where the backing store cannot deliv
 | `append` / `O_APPEND` | emulated | read-modify-write of the whole file | **not atomic.** Two appenders are a lost-update race. N appends to an F-byte file move O(N·F) bytes |
 | `ftruncate` | yes | `GET`, resize in memory, whole-file `PUT` (truncate-to-0 skips the `GET`) | O(filesize) except for truncate-to-zero |
 | `fsync` | partial | flushes the buffer and the sidecar; returns when lixvold acknowledges | proves only that the **local** Lix repository committed. It does **not** prove the commit reached the lix-server. Only the daemon's `/sync/barrier` proves that, and no `fsync` flag can ask for it |
-| `mkdir`/`rmdir` | yes | daemon `mkdir` + a sidecar record | an empty directory has no `lix_file` row; it exists here only because the sidecar remembers it. A different Lix client will not see it |
+| `mkdir`/`rmdir` | yes | daemon `mkdir`, which inserts a real `lix_directory` row | Lix 0.17.1 **does** model directories in their own table, so an empty directory is a real, listable row and is visible to any other Lix client (verified on a live repository). ptlixfs additionally records it in the sidecar, which is belt-and-braces, not load-bearing |
 | `readdir` | yes | daemon `list` (paged), merged with sidecar-only children | not a snapshot: a concurrent remote write can appear or vanish mid-listing |
-| `rename` | yes | the daemon's **atomic** move (one `UPDATE lix_file SET path`) | the sidecar move that carries the mode bits is a **second, separate** write. A crash between them leaves correct data with stale metadata. If the destination exists and the daemon refuses to clobber, ptlixfs deletes then moves — a visible non-atomic window. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` return `EINVAL` |
+| `rename`, a **file** | yes | the daemon's **atomic** move (one `UPDATE lix_file SET path`) | the sidecar move that carries the mode bits is a **second, separate** write. A crash between them leaves correct data with stale metadata. If the destination exists the daemon refuses to clobber (`lix_destination_exists`), so ptlixfs deletes then moves — a visible non-atomic window. `RENAME_EXCHANGE`/`RENAME_WHITEOUT` → `EINVAL` (verified: `renameat2` returns EINVAL for EXCHANGE and EEXIST for NOREPLACE) |
+| `rename`, a **directory** | emulated, **not atomic** | lixvold refuses it outright — Lix 0.17.1 cannot repath a subtree in one statement — so ptlixfs walks the tree and issues one atomic single-file move per file | **the directory is not at exactly one name throughout.** A concurrent reader can see the tree split across both names; a failure partway leaves it permanently split and ptlixfs does not roll back. It is O(files) round trips. Every such rename logs the fact. `-strict-rename` returns `EOPNOTSUPP` instead |
 | `unlink` | yes | daemon delete | an unlinked-but-open fd keeps working and its writes are discarded at close (as POSIX requires) |
 | `stat` size/mtime | yes | size from the daemon (or the dirty buffer); mtime from the sidecar, falling back to the commit time | mtime is only as fresh as the last sidecar flush (debounced, default 250 ms / 2 s hard deadline) |
 | `chmod`/`chown`/`utimes` | emulated | stored in the sidecar `/.ptlixfs/meta.json` | Lix has no mode, owner or time column. These exist **only** while the sidecar exists. Losing or hand-editing it loses every mode in the volume |
 | `symlink`/`readlink` | emulated | target stored in the sidecar **and** as the row's content | `S_IFLNK` lives only in the sidecar. Any other reader of the Lix repository sees a regular file containing the target text |
 | `link` (hard link) | emulated | sidecar link group: shared inode number and `st_nlink`; content fanned out to every member on flush | **not one inode.** Two names are two rows with two copies. A write is visible at the other names only **after flush**, not on the next read. Concurrent writes through different names are last-flusher-wins. A crash mid-fan-out leaves the names disagreeing |
 | xattr get/set/list/remove | emulated | stored in the sidecar (binary-safe, base64 in JSON) | same fate as the sidecar. Not visible to any other Lix client |
-| `statfs` | yes | the daemon's volume usage and quota | when the daemon reports no quota and `-quota-bytes` is unset, ptlixfs reports **used == total** rather than inventing free space |
+| `statfs` | yes | the daemon's usage, with the total clamped to the engine's real capacity | the configured quota (`limitBytes`, which may be gigabytes) is **not** the capacity: the engine stops committing at ~64 MiB. `df` therefore reports the smaller of the two, so a caller that checks free space gets a number that will be honoured. `-max-volume-bytes -1` reports the raw quota instead |
 | `flock(2)` | **refused** | `ENOSYS` | see *Locking* below |
 | `fcntl(F_SETLK/F_SETLKW)` | **refused** | `ENOSYS` | see *Locking* below |
 | `mmap(MAP_SHARED)` write coherence | **not provided** | mapping works; write-back reaches this mount's buffer at `msync`/`munmap` | the page cache is per-kernel. Another host sees nothing until the flush, and its own mapping is a different cache. There is no coherence protocol |
@@ -108,8 +131,14 @@ artifact once, reading it many times, and keeping the Lix history of it.
 
 - Kernel entry/attr caches are set to **1 second**. Negative lookups are never cached,
   because another host can create a path at any moment.
-- The read cache for closed files is etag-validated against the daemon on every open;
-  content with no etag is never cached. It is capped by `-read-cache-bytes`.
+- The read cache for closed files is etag-validated on every open. **`GET /files`
+  returns no etag** (verified: only `content-type` and `content-length`), so the
+  validator comes from `GET /files/stat`, which does compute one — a sha256 of the
+  content. Content with no validator is never cached.  Capped by `-read-cache-bytes`.
+- `GET /files/list` entries are `{name, path, type, sizeBytes, lastModified}` with
+  `sizeBytes`/`lastModified` null for a directory and **no per-entry etag**, so a
+  readdir cannot be used to validate cached content either. `nextCursor` is `null`
+  when the listing is complete, and is an opaque base64url cursor otherwise.
 - There is **no invalidation channel** from lixvold. A remote change is noticed at the
   next stat, which is at worst one attr-timeout late.
 
@@ -140,9 +169,29 @@ numbers.
 
 lixvold's `lix_unsupported_operation` envelope (HTTP 409) is surfaced as
 **`EOPNOTSUPP`** and logged with the daemon's verbatim `reason`. It is never retried
-and never swallowed. Other mappings: 404 → `ENOENT`, 409 exists → `EEXIST`,
-`lix_not_empty` → `ENOTEMPTY`, 507 / `lix_quota_exceeded` → `ENOSPC`, 401/403 →
-`EACCES`, timeout → `ETIMEDOUT`, anything else → `EIO`.
+and never swallowed.
+
+Mappings, all taken from codes the live daemon actually emits:
+
+| daemon code | errno |
+|---|---|
+| `lix_not_found` (404) | `ENOENT` |
+| `lix_already_exists`, `lix_destination_exists` | `EEXIST` |
+| `lix_directory_not_empty` | `ENOTEMPTY` |
+| `lix_not_a_directory` | `ENOTDIR` |
+| `lix_is_a_directory` | `EISDIR` |
+| `lix_quota_exceeded` | `ENOSPC` |
+| `lix_object_too_large` | `EFBIG` |
+| `lix_invalid_request` (400) | `EINVAL` |
+| `lix_unauthorized` (401/403) | `EACCES` |
+| `lix_unsupported_operation` (409) | `EOPNOTSUPP`, never retried |
+| `lix_engine_error` + `LIX_READ_RESOURCE_EXHAUSTED` / `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` | `ENOSPC` — the volume is at its capacity cliff, not corrupt |
+| any other `lix_engine_error` | `EIO` |
+| timeout | `ETIMEDOUT` |
+
+5xx and 429 are retried with exponential backoff and full jitter, **except** the
+terminal engine codes above: retrying those cannot succeed and would re-send the
+whole body.
 
 5xx and 429 are retried with exponential backoff and full jitter. `move` is the one
 non-idempotent call: if a retry finds the source gone, the client checks whether the
@@ -182,8 +231,31 @@ go test ./...            # mount tests need Linux + /dev/fuse; they skip elsewhe
 ```
 
 The FUSE mount tests (`fs/mount_test.go`, `//go:build linux`) run against
-`fakelixvold`, **not** against Lix. They prove what ptlixfs does with a daemon that
-behaves as the protocol describes; they prove nothing about Lix itself.
+`fakelixvold`, **not** against Lix, so they are fast and need no Node/Bun. They
+prove what ptlixfs does with a daemon that behaves as the protocol describes.
+
+### Against the real daemon and a real Lix repository
+
+This has been done, and the numbers in *Measured limits* come from it. Run
+`lixvold` (Bun, `PT_LIX_DATA_DIR` pointing somewhere scratch), create a volume,
+point ptlixfs at it and run the same acceptance script. Latest result on
+Ubuntu 24.04 / kernel 6.8, `@lix-js/sdk` 0.17.1, local-only mode:
+
+```
+PASS 44   FAIL 0   NOTE 13
+```
+
+**Partial-replica mode is currently untestable end to end.** `lixvold` creates a
+server-backed volume with `createLix({ server })`, and under Bun 1.2.21 that call
+throws `DataCloneError: The object can not be cloned.` from inside
+`@lix-js/sdk/dist/worker/entry.node.js`'s `postMessage`. The identical call
+succeeds under Node 22.14, so it is a Bun/SDK worker incompatibility rather than
+anything in lixvold's own logic — but it means no volume can be created against a
+lix-server, and therefore ptlixfs has never been mounted on a partial replica. The
+`LIX_PARTIAL_READ_INTEREST_LIMIT` that is reported to stop small-file writes after
+a few hundred files on a partial replica is consequently **unverified through the
+mount**: ptlixfs would surface it as `EIO` today, and it is an open question
+whether `ENOSPC` would be the more honest answer.
 
 ### End-to-end acceptance against a real mount
 
@@ -219,6 +291,9 @@ exits non-zero only on a `FAIL`.
 | `-debug` | false | log every FUSE operation |
 | `-read-cache-bytes` | 256 MiB | cap for the closed-file read cache; 0 disables |
 | `-quota-bytes`, `-quota-inodes` | 0 | statfs fallback when the daemon reports no quota |
+| `-max-file-bytes` | 48 MiB | per-file ceiling, refused with EFBIG before anything is sent. `-1` disables |
+| `-max-volume-bytes` | 60 MiB | capacity statfs reports, clamping the daemon's quota to what the engine will honour. `-1` reports the quota as-is |
+| `-strict-rename` | false | refuse a directory rename with EOPNOTSUPP instead of emulating it non-atomically |
 | `-uid`, `-gid` | caller's | owner for objects with no sidecar record |
 | `-op-timeout` | 2m | timeout for one daemon call |
 | `-meta-debounce`, `-meta-max-delay` | 250ms, 2s | sidecar write-back pacing |
