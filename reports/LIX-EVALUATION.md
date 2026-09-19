@@ -360,17 +360,24 @@ cross-continent) where JuiceFS pays nothing extra because its `close()` already 
 **Verified by execution against a real lix-server and the pinned SDK:** the repository and
 file model; the exclusive storage lock; checkpoints, history, `lix_as_of`, undo, branches;
 partial-replica attach; the barrier proving a named commit end to end; every latency,
-amplification and limit number in §3; every crash and outage result in §3.6 and §3.7.
+amplification and limit number in §3; every crash, outage and conflict result in §3.6–§3.8.
 
-**Verified only against a stand-in:** the FUSE layer. `ptlixfs`'s mount tests and its
-41-case POSIX acceptance run used an in-memory fake daemon that reproduces the protocol
-shape and the model's limits but is not Lix. **The guest-facing filesystem has never been
-driven by a real Lix repository.** That integration is the single largest untested seam.
+**Verified through a real FUSE mount over the real daemon**, in both local-only and
+partial-replica mode: the full POSIX acceptance suite, the capacity cliff and its recovery,
+the permanent wedge and its non-recovery, per-operation latency in both modes, and a
+durability barrier through the whole mounted stack. The seam that was untested in the first
+draft of this report — the filesystem driven by a real Lix repository rather than a
+stand-in — is now closed, and closing it overturned four of the adapter's assumptions and
+found a limit (the replica wedge) that no earlier layer had seen.
 
-**Not verified at all:** anything involving two hosts, a sandbox, a real remote bucket, or
-sustained load.
+**Verified through the control plane on the demo rig**: volume create, the whole external
+file surface, sync status, the barrier's honest refusal with no server configured, history,
+branches, branch create, merge with preview, checkpoint, and restore-to-a-commit
+demonstrably bringing back an older file version — plus the dashboard rendering an
+unproven barrier as a failure rather than a success.
 
----
+**Not verified at all:** anything involving a sandbox, a compute host, two live mounts at
+once, a real remote bucket, or sustained multi-volume load.
 
 ## 6. Blocked
 
