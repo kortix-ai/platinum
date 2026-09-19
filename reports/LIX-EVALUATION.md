@@ -312,7 +312,7 @@ Printed literally, as required:
 | Item | Status |
 |---|---|
 | Head-to-head latency table against the JuiceFS backend | **NOT MEASURED** — see §4 |
-| Sandboxes on `allen-metal` and `pt-jfs-b` | **NOT MEASURED** — blocked, see §6 |
+| Sandboxes on `allen-metal` and `pt-jfs-b` | **NOT MEASURED** — blocked, see §7 |
 | Cross-host visibility with two live *mounts* (two replicas were proven; two FUSE mounts were not) | **NOT MEASURED** |
 | Disk exhaustion behaviour, distinguished from the content ceiling | **NOT MEASURED** — an ext4 loopback with 156 MiB free was filled to 63 MiB of content and failed, but the identical failure occurred with 879 GB free, so the observed failure was the content ceiling and not ENOSPC. True ENOSPC behaviour below the 64 MiB ceiling is untested. |
 | lix-server behaviour at its 32-open-repository cap | **NOT MEASURED** |
@@ -389,7 +389,24 @@ merge into an internal branch left the volume's data invisible with no public wa
 **Not verified at all:** anything involving a sandbox, a compute host, two live mounts at
 once, a real remote bucket, or sustained multi-volume load.
 
-## 6. Blocked
+## 6. Running it
+
+```bash
+cd infra/lix-demo
+./reset.sh    # (re)create pt_uv_lix and apply BOTH migration lanes
+./start.sh    # lixvold :3094, control plane :3092, dashboard :3093
+./seed.sh     # org, API key, a lix volume, fixtures uploaded and byte-verified
+./check.sh    # 12 checks, including exactly-one-listener per port
+./stop.sh     # signals only the pids it started
+```
+
+`start.sh` refuses to run if 3092/3093/3094 are already bound and never adopts or kills a
+process it did not start; `reset.sh` refuses any database name but `pt_uv_lix*`. Secrets are
+generated on first start into an untracked `.run/cp.env`. The rig needs no object storage
+and no Lix server: with none configured, the durability barrier correctly answers
+**409 `lix_no_remote_configured`** rather than pretending.
+
+## 7. Blocked
 
 Step 3 asked for sandbox tests on `allen-metal` and `pt-jfs-b`. Both compute hosts
 currently poll another control plane, and the instruction was explicit: do not repoint
@@ -400,7 +417,7 @@ was done.
 
 ---
 
-## 7. What would have to change for a production verdict
+## 8. What would have to change for a production verdict
 
 Not a wish list; the specific blockers, in order.
 
