@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -54,6 +57,19 @@ type config struct {
 	controlPlaneURL string
 	nodeID          string
 	nodeKey         string
+
+	// Data-plane TLS. Empty paths mean "no certificate was configured", which
+	// is only ever legal on a loopback listener — see the refusal in
+	// loadConfig. When they are set, the keypair is parsed HERE, at startup,
+	// so an unreadable or malformed certificate is a process that never binds
+	// rather than one that quietly serves the S3 protocol in the clear.
+	tlsCertFile string
+	tlsKeyFile  string
+	tlsCert     *tls.Certificate
+	// SHA-256 over the leaf certificate's DER bytes, hex. Reported to the
+	// control plane at register so the CP records the exact certificate it
+	// approved an endpoint for.
+	tlsCertSHA256 string
 
 	guardMount string
 }
@@ -134,7 +150,66 @@ func loadConfig() (*config, error) {
 	if !isLoopbackListen(c.metricsListen) {
 		return nil, errors.New("PT_STORAGE_METRICS_LISTEN must use a concrete loopback address")
 	}
+	if err := c.loadDataPlaneTLS(); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// loadDataPlaneTLS resolves the data listener's certificate, and is the one
+// place this process decides whether it speaks TLS.
+//
+// Three rules, and the reason for each:
+//
+//  1. The two paths are set together or not at all. A key with no certificate
+//     is a typo, and serving plaintext because of a typo is the exact failure
+//     this function exists to prevent.
+//  2. A configured keypair that cannot be read or parsed is FATAL. Falling
+//     back to plaintext would publish an S3 endpoint — one that terminates a
+//     SigV4 identity and forwards a provider credential — in the clear, on a
+//     box whose operator believes it is encrypted, with nothing in the logs a
+//     caller would ever see. A process that refuses to start is loud; a
+//     process that silently downgrades is not.
+//  3. A non-loopback listener REQUIRES a keypair. The control plane refuses to
+//     approve a plain-http endpoint anywhere but a literal loopback IP and the
+//     installer advertises https, so an agent that would bind a tailnet
+//     address in the clear disagrees with both of the other two components.
+//     It is refused here rather than discovered by the first caller.
+//
+// The admin listener is deliberately NOT covered: it is bound to a concrete
+// loopback address (enforced above) and carries no credential.
+func (c *config) loadDataPlaneTLS() error {
+	c.tlsCertFile = strings.TrimSpace(os.Getenv("PT_STORAGE_TLS_CERT_FILE"))
+	c.tlsKeyFile = strings.TrimSpace(os.Getenv("PT_STORAGE_TLS_KEY_FILE"))
+	if (c.tlsCertFile == "") != (c.tlsKeyFile == "") {
+		return errors.New("PT_STORAGE_TLS_CERT_FILE and PT_STORAGE_TLS_KEY_FILE must be set together")
+	}
+	if c.tlsCertFile == "" {
+		if !isLoopbackListen(c.listen) {
+			return fmt.Errorf("PT_STORAGE_LISTEN %s is not loopback and no data-plane certificate is configured: set PT_STORAGE_TLS_CERT_FILE and PT_STORAGE_TLS_KEY_FILE", c.listen)
+		}
+		return nil
+	}
+	// Same private-file discipline as every credential this process reads: the
+	// private key must not be group- or world-readable, and must not be a
+	// symlink pointing somewhere an unprivileged writer controls.
+	if err := validateSecretFile(c.tlsKeyFile, 64<<10, true); err != nil {
+		return fmt.Errorf("data-plane TLS key %s: %w", c.tlsKeyFile, err)
+	}
+	if err := validateSecretFile(c.tlsCertFile, 256<<10, false); err != nil {
+		return fmt.Errorf("data-plane TLS certificate %s: %w", c.tlsCertFile, err)
+	}
+	cert, err := tls.LoadX509KeyPair(c.tlsCertFile, c.tlsKeyFile)
+	if err != nil {
+		return fmt.Errorf("data-plane TLS keypair (%s, %s): %w", c.tlsCertFile, c.tlsKeyFile, err)
+	}
+	if len(cert.Certificate) == 0 {
+		return fmt.Errorf("data-plane TLS certificate %s contains no certificate", c.tlsCertFile)
+	}
+	sum := sha256.Sum256(cert.Certificate[0])
+	c.tlsCert = &cert
+	c.tlsCertSHA256 = hex.EncodeToString(sum[:])
+	return nil
 }
 
 // listenAddressRefusal names the reason this address must not be bound, or ""

@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,7 +100,24 @@ func run() error {
 		errCh <- adminServer.Serve(adminListener)
 	}()
 	go func() {
-		log.Printf("storage-agent listening addr=%s root=%s capacity_bytes=%d upstream=%s",
+		// TLS or not was already decided, and already refused where it had to
+		// be: loadDataPlaneTLS parses the keypair at startup and will not let a
+		// non-loopback listener reach this line without one. So there is no
+		// fallback here — a nil certificate means the listener is loopback.
+		if cfg.tlsCert != nil {
+			dataServer.TLSConfig = &tls.Config{
+				Certificates: []tls.Certificate{*cfg.tlsCert},
+				MinVersion:   tls.VersionTLS12,
+			}
+			log.Printf("storage-agent listening scheme=https addr=%s root=%s capacity_bytes=%d upstream=%s cert_sha256=%s",
+				cfg.listen, cfg.root, cfg.capacityBytes, cfg.upstreamEndpoint, cfg.tlsCertSHA256)
+			// Both arguments empty: the certificate is already in TLSConfig,
+			// re-reading the files here would re-open a key this process has
+			// deliberately finished with.
+			errCh <- dataServer.ServeTLS(dataListener, "", "")
+			return
+		}
+		log.Printf("storage-agent listening scheme=http addr=%s root=%s capacity_bytes=%d upstream=%s",
 			cfg.listen, cfg.root, cfg.capacityBytes, cfg.upstreamEndpoint)
 		errCh <- dataServer.Serve(dataListener)
 	}()
@@ -191,6 +209,9 @@ platinum_storage_node_admitted_total %d
 platinum_storage_node_admission_refused_total %d
 platinum_storage_node_unauthorized_total %d
 platinum_storage_node_upstream_failures_total %d
+platinum_storage_node_not_immutable_total %d
+platinum_storage_node_invalidations_total %d
+platinum_storage_node_integrity_failures_total %d
 platinum_storage_node_evictions_total %d
 platinum_storage_node_generation %d
 platinum_storage_node_capacity_bytes %d
@@ -200,7 +221,8 @@ platinum_storage_node_objects %d
 platinum_storage_node_draining %d
 `, m.hits.Load(), m.misses.Load(), m.bypass.Load(), m.passThrough.Load(),
 			m.revalidations.Load(), m.admitted.Load(), m.admitRefused.Load(),
-			m.unauthorized.Load(), m.upstreamFail.Load(), st.Evictions,
+			m.unauthorized.Load(), m.upstreamFail.Load(),
+			m.notImmutable.Load(), m.invalidations.Load(), st.IntegrityFailures, st.Evictions,
 			st.Generation, st.CapacityBytes, st.UsedBytes, st.FreeBytes, st.Entries,
 			boolToInt(p.Draining()))
 	})
