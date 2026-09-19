@@ -14,28 +14,33 @@ every other driver are unchanged.
 
 ## Why experimental, in six measured results
 
-- **A repository is unusable past ~64 MiB of total file content, and is then permanently
-  unopenable.** Measured twice with different file shapes on a disk with 879 GB free
-  (63 x 1 MiB; 511 x 128 KiB). The write past the wall reports an unknown outcome and the
-  repository cannot be opened again. This alone ends the discussion for a volume product.
-- A locally acknowledged write was **absent from the server in 5 of 5 runs** when the
-  process was killed immediately afterwards. A JuiceFS acknowledged write is synchronously
-  S3-durable; this one is not, and the acknowledgement does not say so.
-- A partial replica **stopped accepting writes after 383 small files**, permanently, with a
-  non-retryable error. The same workload against a local-only repository completed.
-- **A 64 MiB single file cannot be written** either, with the same unknown-outcome error.
-  48 MiB works.
+- **A volume holds about 60 MiB of total content.** Past that every write fails, including
+  a four-byte one. Measured on a disk with 879 GB free, across four file shapes that all
+  hit the same cumulative wall. Deleting content restores writability, so it is a capacity
+  cliff rather than a brick — but the configured quota is fiction. **And one object above
+  ~48 MiB destroys the repository permanently**: it can never be opened again, surviving a
+  daemon restart. One acceptance run destroyed a volume exactly that way.
+- **A locally acknowledged write was absent from the server in 5 of 5 SIGKILL runs.** A
+  JuiceFS acknowledged write is synchronously S3-durable; this one is not, and the
+  acknowledgement does not say so.
+- **Two replicas writing the same file: one side's bytes were discarded**, and neither
+  client was told which. Concurrent writers are the core promise of a shared volume.
+- **A partial replica stopped accepting writes after 383 small files**, with a
+  non-retryable error; an immediate retry failed identically.
 - **`syncHealth()` reported `running` with no failures while the server was completely
   down.** The only health signal the SDK offers is not one.
-- Two replicas writing the same file concurrently: **one side's bytes were discarded** and
-  neither client was told which. That is the core promise of a shared volume.
+- **Small files cost 66 ms each at the daemon and 23 ms through the mount, with 122x
+  on-disk amplification.** A build tree or a `git clone` is the shape this is worst at.
 
-Plus: a replica is permanently bound to the server origin it was created against, so
-putting the server behind a VIP or a new hostname invalidates every existing replica.
-And: 66 ms median to write a 512-byte file, 122× on-disk amplification for a tree of small
-files, an 8 MiB file costing 32 MiB of disk for eight one-byte edits, and no release tag for
-the server at all — `ghcr.io/opral/lix-server:latest` is a 404, so it cannot be pinned
-against the SDK version we pinned.
+Two things the evidence does *not* support, and which earlier drafts got wrong: a replica
+held open across a server outage does reconnect and converge (proven 9 ms after the server
+returned), and the capacity cliff is recoverable by deleting content.
+
+Operationally: the server publishes **no release tag** — `ghcr.io/opral/lix-server:latest`
+is a 404 — so it cannot be pinned against the SDK version we pinned; a replica is
+permanently bound to the server origin it was created against, so putting the server behind
+a VIP invalidates every existing replica; and creating a server-backed volume fails with a
+`DataCloneError` from inside the SDK's own worker on Bun 1.2.21 while succeeding on 1.4.2.
 
 ## What is genuinely good
 
