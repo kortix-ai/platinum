@@ -527,11 +527,14 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   //
   // Moved for 0106 (cache_generation on storage_nodes, and the same column on
   // cache_nodes, which schema.ts has declared since the regional cache landed
-  // and no migration ever created): 1789800007221, the current tail.
+  // and no migration ever created): 1789800007221.
+  //
+  // Moved for 0107 (host_cas_tier_hourly + host_cas_tier_cursor, the per-host
+  // CAS chunk-source rollup): 1789812743498, the current tail.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789800007221);
+  expect(finalMigration.folderMillis).toBe(1789812743498);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
