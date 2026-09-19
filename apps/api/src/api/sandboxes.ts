@@ -4045,6 +4045,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             code: 'exec_timeout',
           }, 504);
         }
+        // Transport failed, so the queue is about to be tried. Re-run the two
+        // front-door guards on an UNCACHED row first. The fallback is for a VM
+        // that is still alive (invm-agent's listener rebinding after a
+        // pause/resume, a host-agent restart); it must not fire for one that is
+        // gone because the sandbox's own lifecycle moved underneath this call.
+        // Prod 2026-09-19, sbx_01M2XADCCGB1EZAH73G4Y4M7F8: DELETE enqueues
+        // sandbox.delete before its transaction commits deleted_at, an exec
+        // landed in that window on a legitimately fresh 'running' row (NOT the
+        // 2026-07-30 stale-cache case), the host answered "guest vsock …
+        // unreachable after 5s: no such file or directory" because the jaildir
+        // was already torn down — and this route then queued a SECOND exec
+        // against a row that had carried deleted_at for 4s. Another 5s dial of
+        // the same missing socket, a host_commands row doomed by construction,
+        // and a cmd_failed page for a sandbox that was deleted on request. The
+        // caller waited 10s for an answer we had at 5s. loadSbx, not
+        // loadSbxCached: a cached hit here would be the very row that let us in.
+        const { sbx: fresh } = await loadSbx(c);
+        if (!fresh || fresh.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+        if (fresh.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: fresh.state }, 409);
       }
     }
 
