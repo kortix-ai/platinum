@@ -622,50 +622,6 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .icon-btn.danger { color: #dc2626; }
 .pt-light .icon-btn.danger:hover:not(:disabled) { color: #b91c1c; background: rgba(220,38,38,0.08); }
 
-/* Volume diagrams keep the sidebar's storage and sandbox shapes. Neutral
- * shaded faces supply depth; only the connection gets the selection accent. */
-.vol-card {
-  --vol-line: #71717a;
-  --vol-top: #33333b;
-  --vol-body: #24242b;
-  --vol-side: #19191f;
-  --vol-link: #52525b;
-  border-radius: 3px;
-}
-.vol-card-on {
-  --vol-link: #a78bfa;
-  background: rgba(139,115,255,.035);
-}
-.vol-topology {
-  display: block;
-  width: 100%;
-  height: 98px;
-  flex-shrink: 0;
-  stroke: var(--vol-line);
-}
-.vol-topology-top { fill: var(--vol-top); }
-.vol-topology-body { fill: var(--vol-body); }
-.vol-topology-side { fill: var(--vol-side); }
-.vol-topology-link {
-  stroke: var(--vol-link);
-  transition: stroke 160ms ease;
-}
-.vol-card-on .vol-topology-storage { stroke: var(--vol-link); }
-.pt-light .vol-card, html.pt-boot-light .vol-card {
-  --vol-line: #71717a;
-  --vol-top: #fafafa;
-  --vol-body: #ededf0;
-  --vol-side: #dedee4;
-  --vol-link: #a1a1aa;
-}
-.pt-light .vol-card-on, html.pt-boot-light .vol-card-on {
-  --vol-link: #8b5cc7;
-  background: rgba(109,40,217,.025);
-}
-@media (prefers-reduced-motion: reduce) {
-  .vol-topology-link { transition: none; }
-}
-
 /* modal shell — light surface, flat (no drop shadow anywhere in the chrome) */
 .pt-light .modal-shell, html.pt-boot-light .modal-shell { background: #ffffff; border-color: #e4e4e7; }
 .pt-light .modal-head, html.pt-boot-light .modal-head { border-color: #ececef; }

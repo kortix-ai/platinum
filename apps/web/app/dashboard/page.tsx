@@ -936,46 +936,6 @@ const Ico = {
   ]),
 };
 
-// ── volume topology illustration ───────────────────────────────────
-// Storage follows the sidebar's Database glyph; the small isometric boxes
-// follow its sandbox glyph. One cylinder always means one volume. It is an
-// illustration of what a volume does, never a control: the create flow shows
-// exactly one of these and asks nothing about it.
-const VolumeTopologyIcon = ({ shared = false }) => {
-  const top = shared ? 16 : 38;
-  return h('svg', {
-    viewBox: '0 0 160 108', className: 'vol-topology',
-    'aria-hidden': 'true', focusable: 'false',
-    fill: 'none', strokeWidth: 1.25, strokeLinejoin: 'round',
-  },
-    shared && h('path', {
-      className: 'vol-topology-link', strokeDasharray: '3 3',
-      d: 'M60 44 42.6 56.6M80 51.6 77 75M100 43 117.4 61.6',
-    }),
-    h('g', {
-      className: 'vol-topology-storage',
-      transform: shared
-        ? 'translate(80 30) scale(1.2) translate(-80 -28)'
-        : 'translate(80 53) scale(1.7) translate(-80 -53)',
-      strokeWidth: shared ? 1.25 : 0.9,
-    },
-      h('path', {
-        className: 'vol-topology-body',
-        d: `M62 ${top}v24a18 6 0 0 0 36 0v-24`,
-      }),
-      h('ellipse', { className: 'vol-topology-top', cx: 80, cy: top, rx: 18, ry: 6 }),
-      h('path', { d: `M62 ${top + 12}a18 6 0 0 0 36 0` }),
-    ),
-    shared && [[36, 65], [77, 87], [124, 70]].map(([x, y]) => h('g', {
-      key: x, className: 'vol-topology-compute', transform: `translate(${x} ${y}) scale(1.2)`,
-    },
-      h('path', { className: 'vol-topology-top', d: 'M0-10 11-4 0 2-11-4Z' }),
-      h('path', { className: 'vol-topology-body', d: 'M-11-4 0 2v12l-11-6Z' }),
-      h('path', { className: 'vol-topology-side', d: 'M0 2 11-4V8L0 14Z' }),
-    )),
-  );
-};
-
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
     onClick, disabled,
@@ -7847,21 +7807,6 @@ function VolumeCreateModal({ api, sbxs, volumes, juicefsEnabled, availability, j
           className: 'text-[10px] leading-snug ' + (capacityError ? 'text-amber-300' : 'text-zinc-600'),
           role: capacityError ? 'alert' : undefined,
         }, capacityError || volumeCapacityHint(capacityLimits)),
-      ),
-      // One illustration, no choice: it states what this volume will do, which
-      // is a fact about the fleet, not a question for the customer.
-      // `vol-card` is what carries the --vol-* palette the topology SVG fills
-      // from; without it every face resolves to the initial colour.
-      h('div', { className: 'vol-card frame border-zinc-800 px-3 py-2.5 flex items-center gap-3' },
-        h('div', { className: 'w-[96px] shrink-0' }, h(VolumeTopologyIcon, { shared: multiSandbox })),
-        h('div', { className: 'flex flex-col gap-1 min-w-0' },
-          h('div', { className: 'text-zinc-200 text-[12px]' },
-            multiSandbox ? 'Attaches to as many sandboxes as you need.' : 'Attaches to one sandbox at a time.'),
-          h('div', { className: 'text-zinc-500 text-[11px] leading-snug' },
-            multiSandbox
-              ? 'Its files follow your sandboxes, wherever they are placed.'
-              : 'It runs on one machine — sandboxes using it are placed there.'),
-        ),
       ),
       h('div', { className: 'flex flex-col gap-1.5' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },

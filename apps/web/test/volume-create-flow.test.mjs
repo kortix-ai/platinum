@@ -35,9 +35,9 @@ test('the storage-type choice is gone from the creation flow', () => {
   expect(createDrawer).not.toContain('setDriver');
   expect(createDrawer).not.toContain('Local Volume');
   expect(createDrawer).not.toContain('Shared Volume');
-  // One illustration remains, as an illustration: it states what the volume
-  // will do and has no click handler.
-  expect(createDrawer).toContain('h(VolumeTopologyIcon, { shared: multiSandbox })');
+  expect(createDrawer).not.toContain('VolumeTopologyIcon');
+  expect(createDrawer).not.toContain('vol-card');
+  expect(createDrawer).not.toContain('One sandbox at a time, on the same host.');
 });
 
 test('no advanced or branching control appears in the basic creation flow', () => {
