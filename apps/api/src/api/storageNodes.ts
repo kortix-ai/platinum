@@ -237,12 +237,21 @@ function deviceCarriesForeignSignature(device: any, expectedFilesystemLabel: str
  * structural ones (absolute path, no `..`, under the chosen mount) already ran
  * in PlanBody's superRefine and do not need it.
  *
- * The 70%-of-available rule is the same one the installer applies locally, so
- * the two sides compute it from the same facts. That is not a guarantee the box
- * will accept whatever is approved — it re-reads live free space, and on a
- * shared filesystem a third party can legitimately consume some in between —
- * what it buys is that an approval at the stated ceiling is not stranded by
- * arithmetic alone.
+ * The capacity ceiling is the box's own `usable_bytes` for the chosen mount,
+ * not a rule restated here. The box computes it as
+ * `avail - min_free_gib - min_free_pct% of size` and will clamp to it in phase
+ * 2 no matter what was approved; a second rule on this side — the 70% of
+ * available this used to apply — is a different number computed from the same
+ * facts, so it refused approvals the box would have accepted (on the fleet's
+ * own hardware it is ~155 GiB stricter) and approved some it would have
+ * clamped. Whichever direction it is wrong in, the operator is told a ceiling
+ * that is not the ceiling. Only a box that predates the field falls back to the
+ * old rule, which stays deliberately conservative for exactly that case.
+ *
+ * None of this guarantees the box accepts what is approved: it re-reads live
+ * free space, and on a shared filesystem a third party can legitimately consume
+ * some in between. What it buys is that an approval at the stated ceiling is
+ * not stranded by arithmetic alone.
  */
 function directoryPlanIssue(
   body: { mount: string; data_root: string; capacity_bytes: number },
@@ -253,7 +262,11 @@ function directoryPlanIssue(
   const fs = list.find((f: any) => f?.mount === body.mount);
   if (!fs) return 'mount_not_reported';
   if (fs.read_only) return 'read_only_mount';
-  if (body.capacity_bytes > Math.floor(fs.avail_bytes * 0.7)) return 'capacity_exceeds_available';
+  const reported = fs.usable_bytes;
+  const ceiling = typeof reported === 'number' && Number.isFinite(reported) && reported >= 0
+    ? Math.floor(reported)
+    : Math.floor(Number(fs.avail_bytes) * 0.7);
+  if (body.capacity_bytes > ceiling) return 'capacity_exceeds_available';
   const isMountPoint = DATA_ROOT_FORBIDDEN_EXACT.has(body.data_root) || list.some((f: any) => f?.mount === body.data_root);
   if (isMountPoint) return 'data_root_is_mount_point';
   return null;
@@ -1370,6 +1383,15 @@ const InventoryDeviceSchema = z.object({
     size_bytes: z.number().int().nonnegative().max(STORAGE_NODE_MAX_CAPACITY_BYTES).optional(),
     id: z.string().trim().max(256).optional(),
   }).strict()).max(64).optional(),
+  // Why this is accepted rather than dropped: it is the box's own sentence for
+  // why a device cannot be used, and the panel renders it verbatim next to the
+  // device. Nothing here is parsed — inventoryDeviceBlockedReason() answers the
+  // same question from the STRUCTURED fields above (is_os_disk, mounted_at,
+  // holders, foreign_homehost, fstype, fs_label), and that is the answer an
+  // approval is refused on. Two independent statements of the same fact is the
+  // point: the operator reads one, the guard enforces the other, and a
+  // disagreement between them is visible in the panel.
+  blocked_reasons: z.array(z.string().trim().max(256)).max(16).optional(),
 }).strict();
 
 const InventoryAddressSchema = z.object({
@@ -1381,11 +1403,40 @@ const InventoryAddressSchema = z.object({
 
 const InventoryFilesystemSchema = z.object({
   mount: z.string().trim().min(1).max(256),
+  // The device backing the mount, as the box's mount table names it. Not used
+  // for any decision here — an operator choosing between two same-sized mounts
+  // needs to see which one is the array and which one is a single disk, and
+  // that fact is free at probe time and unobtainable afterwards.
+  source: z.string().trim().max(256).optional(),
   fstype: z.string().trim().max(256),
   size_bytes: z.number().int().nonnegative().max(STORAGE_NODE_MAX_CAPACITY_BYTES),
   avail_bytes: z.number().int().nonnegative().max(STORAGE_NODE_MAX_CAPACITY_BYTES),
+  // LOAD-BEARING, and the reason this field was added rather than dropped: it
+  // is how many bytes the BOX will let a directory-mode node take on this
+  // filesystem, after both headroom reserves (see `headroom` below). The
+  // approval used to be checked against a second, differently-shaped rule
+  // invented on this side — 70% of avail_bytes — which is not the arithmetic
+  // the box then runs, so an approval could be refused for being too big while
+  // the box would have accepted it, or accepted and then clamped. See
+  // directoryPlanIssue(). Optional because an installer that predates it
+  // reports nothing, and that case keeps the old rule.
+  usable_bytes: z.number().int().nonnegative().max(STORAGE_NODE_MAX_CAPACITY_BYTES).optional(),
   is_root: z.boolean(),
   read_only: z.boolean(),
+}).strict();
+
+/**
+ * The headroom rule the box applied when it computed every
+ * `filesystems[].usable_bytes`. Reported so an approval can be checked against
+ * the box's arithmetic AND the operator can see which arithmetic that was —
+ * these two numbers are the control plane's own
+ * `limits.storage_node_min_free_gib` / `_pct`, duplicated into the installer
+ * because that script is served unauthenticated and cannot read config, so the
+ * one thing worth knowing is whether the copy on the box still agrees.
+ */
+const InventoryHeadroomSchema = z.object({
+  min_free_gib: z.number().int().nonnegative().max(1_048_576),
+  min_free_pct: z.number().int().min(0).max(100),
 }).strict();
 
 const InventoryBody = z.object({
@@ -1396,6 +1447,24 @@ const InventoryBody = z.object({
   devices: z.array(InventoryDeviceSchema).max(128),
   addresses: z.array(InventoryAddressSchema).max(32),
   filesystems: z.array(InventoryFilesystemSchema).max(64).optional(),
+  // ── Box-asserted context ──────────────────────────────────────────────────
+  //
+  // Accepted, stored, shown — and trusted for nothing. Every one of these is a
+  // string the box chose, so none of them may decide anything: the node id
+  // comes from the token, the endpoint comes from an admin's approval, and the
+  // one unforgeable fact about where this POST came from is
+  // inventory_source_ip, which the route stamps from the TCP peer.
+  //
+  // They are here instead of dropped because the panel is where an operator
+  // decides whether the box in front of them is the box that just enrolled,
+  // and "it calls itself midday-hot-storage and intends to listen on
+  // 100.110.106.21:18055" is exactly what answers that. `listen` in particular
+  // is what the box WILL bind: an endpoint approved that disagrees with it is a
+  // node that installs and then cannot be reached.
+  node_name: z.string().trim().max(120).optional(),
+  hostname: z.string().trim().max(120).optional(),
+  listen: z.string().trim().max(120).optional(),
+  headroom: InventoryHeadroomSchema.optional(),
 }).strict();
 
 const StageBody = z.object({

@@ -75,6 +75,22 @@ UPSTREAM_CREDS_DEST=/etc/platinum/storage-upstream-credentials
 LOCAL_CREDS_DEST=/etc/platinum/storage-local-credentials
 SERVICE_USER=platinum-storage
 STORAGE_MARKER_BASENAME=.platinum-storage-node
+# The three kernel-owned trees build_inventory_json reads to answer "what is
+# this device, and is the OS built out of it". Variables rather than literals,
+# and never read from the environment: a test that sources this file reassigns
+# them to a recorded copy of a real box's /sys and /dev/disk/by-id and gets the
+# same answer this script would have got on that box, while nothing an operator
+# can set in the environment of a root install can move them. Same reason and
+# same shape as install-cache-node.sh's copies.
+SYSFS_ROOT=/sys
+DEV_DISK_BY_ID_DIR=/dev/disk/by-id
+DEV_MD_DIR=/dev/md
+# Same reasoning, for the three files the probe reads about the box itself.
+# /proc/swaps is not cosmetic: swap is an OS role the mount table does not show,
+# and a disk carrying it must come back is_os_disk.
+OS_RELEASE_PATH=/etc/os-release
+PROC_MEMINFO_PATH=/proc/meminfo
+PROC_SWAPS_PATH=/proc/swaps
 # Always /etc/fstab. A variable, and deliberately NOT read from the environment,
 # only so infra/test/storage-node-loop-rig.sh — which sources this file — can
 # exercise the real device-mode path against a loopback file without appending
@@ -97,6 +113,7 @@ ALLOW_WIPE_SIGNATURES=0
 TOKEN_MODE=''
 INSTALL_TEMP_DIR=''
 LISTEN_ADDR=''
+LISTEN_PORT=''
 POLL_TIMEOUT_SECONDS=3600
 POLL_INTERVAL_SECONDS=10
 POLL_LOG_INTERVAL_SECONDS=60
@@ -225,6 +242,10 @@ parse_args() {
       --control-plane) CONTROL_PLANE_URL="${2:-}"; shift ;;
       --node) NODE_ID_ARG="${2:-}"; shift ;;
       --listen) LISTEN_ADDR="${2:-}"; shift ;;
+      # The control plane knows the port it allocated but not which private
+      # address this box will publish on — that is discovered here. So the
+      # generated install command carries the port alone.
+      --listen-port) LISTEN_PORT="${2:-}"; shift ;;
       --token-stdin) TOKEN_MODE=stdin ;;
       --token|--token-file) die '--token and --token-file are refused: pipe the token to --token-stdin' ;;
       --allow-wipe-signatures) ALLOW_WIPE_SIGNATURES=1 ;;
@@ -250,10 +271,23 @@ u = urlsplit(sys.argv[1].rstrip('/'))
 if u.scheme not in ('http', 'https') or not u.netloc or u.path not in ('', '/') or u.query or u.fragment or u.username or u.password:
     raise SystemExit(1)
 if u.scheme == 'http':
+    # Plaintext is allowed only where the enrollment token cannot leave a
+    # private path: loopback, RFC1918, or the 100.64.0.0/10 range the tailnet
+    # uses — the same private-address rule this script applies to the listen
+    # address below. Anything routable on the public internet must be https,
+    # because the token is posted to this origin.
+    #
+    # PRODUCTION GAP: http over a tailnet is encrypted in transit by WireGuard
+    # but does not authenticate the control plane to the node. A production
+    # deployment should serve the control plane over https and drop this branch.
     try:
-        if not ipaddress.ip_address(u.hostname).is_loopback:
-            raise SystemExit(1)
+        ip = ipaddress.ip_address(u.hostname)
     except ValueError:
+        raise SystemExit(1)
+    # 100.64.0.0/10 is the shared/CGNAT range the tailnet uses. Python does not
+    # report it as private, so name it explicitly rather than widening the test.
+    tailnet = ip in ipaddress.ip_network('100.64.0.0/10')
+    if not (ip.is_loopback or ip.is_private or tailnet):
         raise SystemExit(1)
 PY
   CONTROL_PLANE_URL="${CONTROL_PLANE_URL%/}"
@@ -270,7 +304,12 @@ resolve_listen_addr() {
     local tailnet_ip
     tailnet_ip="$(ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -E '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.' | head -1 || true)"
     [ -n "$tailnet_ip" ] || die 'no tailnet (100.64.0.0/10) address found; pass --listen HOST:PORT explicitly'
-    LISTEN_ADDR="$tailnet_ip:$DEFAULT_PORT"
+    local port="${LISTEN_PORT:-$DEFAULT_PORT}"
+    case "$port" in
+      ''|*[!0-9]*) die "--listen-port $port is not a number" ;;
+    esac
+    [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || die "--listen-port $port is outside 1024-65535"
+    LISTEN_ADDR="$tailnet_ip:$port"
   fi
   python3 - "$LISTEN_ADDR" <<'PY' || die "--listen $LISTEN_ADDR is not a private address this node may publish on"
 import ipaddress, sys
@@ -284,7 +323,11 @@ if port == '18048':
 ip = ipaddress.ip_address(host)
 if ip.is_unspecified:
     raise SystemExit(1)
-if not (ip.is_loopback or ip.is_private or ip.is_link_local):
+# 100.64.0.0/10 is the shared/CGNAT range the tailnet uses and is where this
+# fleet's private path actually lives. Python does not report it as private,
+# so name it explicitly rather than widening is_private.
+tailnet = ip in ipaddress.ip_network('100.64.0.0/10')
+if not (ip.is_loopback or ip.is_private or ip.is_link_local or tailnet):
     raise SystemExit(1)
 PY
 }
@@ -300,7 +343,10 @@ make_temp() {
 read_stdin_token_to() {
   local dest="$1" token
   [ "$TOKEN_MODE" = stdin ] || die 'pass --token-stdin and pipe the token in'
-  IFS= read -r token || die 'no token on stdin'
+  # `read` reports failure at EOF even when it read a full final line that had
+  # no trailing newline — which is exactly what the control plane's generated
+  # command sends (`printf '%s'`). Fail only when nothing actually arrived.
+  IFS= read -r token || [ -n "$token" ] || die 'no token on stdin'
   [[ "$token" =~ ^stok_[a-z0-9]+$ ]] || { token=''; die 'enrollment token is not a storage stok_'; }
   umask 077
   printf '%s\n' "$token" > "$dest"
@@ -323,6 +369,13 @@ curl_config_with_token() {
 build_inventory_json() {
   local out_file="$1" lsblk_file="$INSTALL_TEMP_DIR/lsblk.json"
   local findmnt_file="$INSTALL_TEMP_DIR/findmnt.json"
+  local addr_json="$INSTALL_TEMP_DIR/addrs.json"
+  local addr_lines="$INSTALL_TEMP_DIR/addrs.txt"
+  local swap_file="$INSTALL_TEMP_DIR/swaps"
+  # LABEL rides along with FSTYPE for one reason: it is the only fact that
+  # separates "this device carries somebody's filesystem" from "this device
+  # carries the filesystem a crashed apply of OURS left behind" — the
+  # distinction deviceCarriesForeignSignature() makes in the control plane.
   lsblk -J -b -o NAME,PATH,TYPE,SIZE,ROTA,RM,MODEL,SERIAL,WWN,FSTYPE,LABEL,PTTYPE,MOUNTPOINT \
     > "$lsblk_file" 2>/dev/null || die 'lsblk failed to enumerate block devices'
   # The mounted filesystems half of the inventory. Without it an admin can only
@@ -331,67 +384,459 @@ build_inventory_json() {
   # devices list that is entirely blocked and offer no approvable target at all.
   findmnt -J -b -o TARGET,SOURCE,FSTYPE,SIZE,AVAIL,OPTIONS > "$findmnt_file" 2>/dev/null \
     || printf '{}' > "$findmnt_file"
+
+  # ── addresses ─────────────────────────────────────────────────────────────
+  #
+  # NOT optional, and the reason it is not is a control-plane rule rather than a
+  # nicety: endpointReportedByBox() refuses to bind any endpoint that is not
+  # either a NIC this box reported or the (unspoofable) source IP the inventory
+  # POST arrived from. A box that reports no addresses at all can therefore only
+  # ever be approved on the one address its own POST happened to come from, and
+  # the panel's endpoint picker renders an empty list.
+  #
+  # `ip -j` is the machine-readable form and is what gets parsed when it works.
+  # The one-line form is the fallback for an iproute2 too old for -j (and for
+  # `ip` missing entirely, which is how this runs under the shell test suite on
+  # a machine with no iproute2 at all): it is IPv4-only, which is a smaller
+  # answer than -j gives, not a wrong one.
+  if ip -j addr show > "$addr_json" 2>/dev/null && [ -s "$addr_json" ]; then
+    : > "$addr_lines"
+  else
+    printf '[]' > "$addr_json"
+    ip -4 -o addr show > "$addr_lines" 2>/dev/null || : > "$addr_lines"
+  fi
+
+  # is_os_disk is computed from the live mount table, never from device names.
+  # OS_ROLE_PATHS is deliberately broader than root+boot+efi: a box with /var on
+  # its own array must not have that array offered as blank.
   local os_sources=''
   for path in "${OS_ROLE_PATHS[@]}"; do
-    [ -e "$path" ] || continue
+    # No `[ -e "$path" ]` pre-check. findmnt already answers "nothing" (rc 1,
+    # empty output) for a path that does not exist, and the mount table is the
+    # only authority this question has: a test that stubs findmnt to describe a
+    # different box must get that box's answer, not the answer for whichever of
+    # these directories happen to exist on the machine running the test.
     local source
     source="$(findmnt -n -o SOURCE --target "$path" 2>/dev/null || true)"
     [ -n "$source" ] && os_sources="$os_sources$source"$'\n'
   done
   printf '%s' "$os_sources" > "$INSTALL_TEMP_DIR/os-sources.txt"
-  ls -l /dev/disk/by-id 2>/dev/null > "$INSTALL_TEMP_DIR/by-id.txt" || : > "$INSTALL_TEMP_DIR/by-id.txt"
-  python3 - "$out_file" "$lsblk_file" "$INSTALL_TEMP_DIR/os-sources.txt" "$INSTALL_TEMP_DIR/by-id.txt" \
-      "$NODE_ID_ARG" "$LISTEN_ADDR" "$findmnt_file" \
+  # Swap is an OS role too, and it is the one the mount table does not show.
+  cat "$PROC_SWAPS_PATH" 2>/dev/null > "$swap_file" || : > "$swap_file"
+
+  local uname_r os_pretty mem_kib
+  uname_r="$(uname -r 2>/dev/null || true)"
+  os_pretty="$( (. "$OS_RELEASE_PATH" 2>/dev/null && printf '%s' "${PRETTY_NAME:-}") || true)"
+  mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' "$PROC_MEMINFO_PATH" 2>/dev/null || true)"
+
+  python3 - "$out_file" "$lsblk_file" "$INSTALL_TEMP_DIR/os-sources.txt" "$swap_file" \
+      "$addr_json" "$addr_lines" "$findmnt_file" \
+      "$SYSFS_ROOT" "$DEV_DISK_BY_ID_DIR" "$DEV_MD_DIR" \
+      "$NODE_ID_ARG" "$LISTEN_ADDR" "$uname_r" "$os_pretty" "$mem_kib" \
       "$STORAGE_NODE_MIN_FREE_GIB" "$STORAGE_NODE_MIN_FREE_PCT" <<'PY'
-import json, os, subprocess, sys
-(out, lsblk_path, os_sources_path, by_id_path, node_name, listen, findmnt_path,
- min_free_gib, min_free_pct) = sys.argv[1:]
+import ipaddress, json, os, re, sys
+
+# ── Why these names and not the ones this script used to emit ────────────────
+#
+# Every field below is spelled the way apps/api/src/api/storageNodes.ts spells
+# it, because that schema is .strict() and BOTH of its consumers already read
+# those spellings: inventoryDeviceBlockedReason() (the approval-time refusal)
+# and the admin panel's disk picker. This half of the enrollment was written
+# against a different vocabulary and every POST it made was a 400. The renames
+# are therefore all in this direction:
+#
+#   path         -> dropped        derivable; the CP renders /dev/<name>
+#   label        -> fs_label
+#   pttype       -> partition_table
+#   by_id_paths  -> by_id          ONE id, chosen by the preference order in
+#                                  by_id_for(); a plan pins a device by this
+#                                  exact string, so a list has no meaning here
+#   os_release   -> os             PRETTY_NAME only: the CP caps `os` at 256
+#                                  and the rest of the file is boilerplate
+#
+# and these are new, because the control plane's own guards read them and got
+# `undefined` for every device this box reported — meaning every approval-time
+# block check silently answered "not blocked", including for the OS disk:
+#
+#   is_os_disk, mounted_at, holders, foreign_homehost, kind, members, removable
+#
+# plus agent_version / os / kernel / ram_bytes / addresses, which InventoryBody
+# requires outright.
+#
+# DROPPED deliberately: tailscale_status. It was 20 KB of unvalidated blob
+# headed for a jsonb column that renders in a @ts-nocheck admin app, and the
+# only load-bearing fact in it — this box's tailnet address — is now reported
+# as a first-class entry in addresses[] and can be cross-checked against
+# inventory_source_ip, which the box cannot forge.
+#
+# KEPT even though the CP did not have them (the schema was widened to accept
+# them, and stayed strict): node_name, listen, hostname, headroom,
+# filesystems[].usable_bytes, filesystems[].source, devices[].blocked_reasons.
+# usable_bytes and headroom are load-bearing — directoryPlanIssue() now approves
+# a directory plan against the number THIS box computed rather than a second,
+# differently-shaped rule on the CP side.
+
+(out, lsblk_path, os_sources_path, swaps_path, addr_json_path, addr_lines_path,
+ findmnt_path, sysfs_root, by_id_dir, dev_md_dir, node_name, listen, kernel,
+ os_pretty, mem_kib, min_free_gib, min_free_pct) = sys.argv[1:]
+
+
+def cap(value, n=256):
+    return ('' if value is None else str(value))[:n]
+
+
+def as_bool(value):
+    # lsblk -J emits ROTA/RM as native JSON booleans on modern util-linux and as
+    # quoted "0"/"1" strings on older builds. bool("0") is True, which would
+    # mark every device on such a build rotational and removable.
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes')
+    return bool(value)
+
+
+def as_int(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 with open(lsblk_path, encoding='utf-8') as f:
     tree = json.load(f)
-os_sources = {line.strip() for line in open(os_sources_path, encoding='utf-8') if line.strip()}
-by_id = {}
-for line in open(by_id_path, encoding='utf-8'):
-    parts = line.split()
-    if len(parts) >= 11 and parts[-2] == '->':
-        by_id.setdefault(os.path.basename(parts[-1]), []).append('/dev/disk/by-id/' + parts[-3])
 
-def blocked(dev, children):
-    reasons = []
-    if dev.get('mountpoint'):
-        reasons.append('mounted at ' + dev['mountpoint'])
-    if dev.get('path') in os_sources:
-        reasons.append('carries an OS filesystem')
-    if dev.get('fstype'):
-        reasons.append('carries a %s signature' % dev['fstype'])
-    if dev.get('pttype'):
-        reasons.append('carries a %s partition table' % dev['pttype'])
-    for child in children:
-        if child.get('mountpoint') or child.get('path') in os_sources:
-            reasons.append('a partition of it is in use')
-            break
-    if dev.get('rm'):
-        reasons.append('is removable')
-    return reasons
+# ── sysfs walks: which block nodes the OS is actually built out of ───────────
 
-devices = []
-for dev in tree.get('blockdevices', []):
-    if dev.get('type') != 'disk':
-        continue
-    children = dev.get('children', []) or []
-    devices.append({
-        'name': dev.get('name'), 'path': dev.get('path'), 'size_bytes': dev.get('size'),
-        'model': dev.get('model'), 'serial': dev.get('serial'), 'wwn': dev.get('wwn'),
-        'rotational': bool(dev.get('rota')), 'fstype': dev.get('fstype'),
-        'label': dev.get('label'), 'pttype': dev.get('pttype'),
-        'by_id_paths': sorted(by_id.get(dev.get('name'), [])),
-        'blocked_reasons': blocked(dev, children),
-    })
+def block_base(kname):
+    return os.path.join(sysfs_root, 'class/block', kname)
 
-def read(path):
+
+def slaves_of(kname):
     try:
-        return open(path, encoding='utf-8').read().strip()
+        return sorted(os.listdir(os.path.join(block_base(kname), 'slaves')))
+    except OSError:
+        return []
+
+
+def parent_disk_of(kname):
+    base = block_base(kname)
+    if not os.path.exists(os.path.join(base, 'partition')):
+        return ''
+    return os.path.basename(os.path.realpath(os.path.join(base, '..')))
+
+
+def is_whole_disk(kname):
+    if os.path.exists(os.path.join(block_base(kname), 'partition')):
+        return False
+    return not slaves_of(kname)
+
+
+def resolve_source_disk(source):
+    # A mount source (a partition, or an md/LVM logical device) walked up to the
+    # whole disk(s) it sits on. An OS on md gets every underlying member flagged
+    # — the conservative direction to be wrong in for an erase decision.
+    if not source or not source.startswith('/dev/'):
+        return set()
+    kname = os.path.basename(source)
+    found = set()
+    for slave in slaves_of(kname):
+        found |= resolve_source_disk('/dev/' + slave)
+    if os.path.exists(os.path.join(block_base(kname), 'partition')):
+        found.add(os.path.basename(os.path.realpath(os.path.join(block_base(kname), '..'))))
+    elif os.path.isdir(block_base(kname)):
+        found.add(kname)
+    return found
+
+
+def member_closure(kname, depth=0, seen=None):
+    # Every block node under a device EXCLUDING whole-disk parents. Disk
+    # granularity is the wrong granularity for an md target: on this fleet / is
+    # a mirror on nvme0n1p4+nvme1n1p4 and a cache array would be a stripe on
+    # other partitions of the same two physical disks. A disk-granularity answer
+    # refuses that array; a member-granularity one lets it through and still
+    # refuses the OS array.
+    seen = set() if seen is None else seen
+    out_set = set()
+    if not kname or kname in seen or depth > 16:
+        return out_set
+    seen.add(kname)
+    if not os.path.isdir(block_base(kname)):
+        return out_set
+    if not is_whole_disk(kname):
+        out_set.add(kname)
+    for slave in slaves_of(kname):
+        out_set |= member_closure(slave, depth + 1, seen)
+    return out_set
+
+
+os_sources = [line.strip() for line in open(os_sources_path, encoding='utf-8') if line.strip()]
+with open(swaps_path, encoding='utf-8') as f:
+    for line in f.read().splitlines()[1:]:
+        parts = line.split()
+        if parts and parts[0].startswith('/dev/'):
+            os_sources.append(parts[0])
+
+os_source_paths = set(os_sources)
+os_disk_names = set()
+os_member_closure = set()
+for src in os_sources:
+    os_disk_names |= resolve_source_disk(src)
+    os_member_closure |= member_closure(os.path.basename(src))
+
+
+def by_id_for(devpath, prefer, require=False):
+    # ONE stable id per device. Preference order, not sort order: a
+    # serial/WWN-derived link survives a controller move, a pci-/topology one
+    # does not, and for an md array only the array UUID is an identity at all
+    # (md-name-* carries the hostname, and md0/md127 renumbering is exactly what
+    # by-id exists to survive).
+    if not os.path.isdir(by_id_dir):
+        return ''
+    try:
+        real = os.path.realpath(devpath)
     except OSError:
         return ''
+    candidates = []
+    for name in os.listdir(by_id_dir):
+        try:
+            if os.path.realpath(os.path.join(by_id_dir, name)) == real:
+                candidates.append(name)
+        except OSError:
+            continue
+    if not candidates:
+        return ''
+    candidates.sort(key=lambda n: (0 if n.startswith(prefer) else 1, n))
+    # For an array, reporting nothing is what makes the control plane refuse the
+    # row rather than pin it by something that will move.
+    if require and not candidates[0].startswith(prefer):
+        return ''
+    # Reported as the CANONICAL udev path, never as the directory the links were
+    # read out of. by_id_dir is a test seam — it lets the contract test point the
+    # probe at a recorded copy of a real box's by-id tree — and a plan pins a
+    # device by this exact string, which must match DEVICE_BY_ID_RE on the
+    # control plane and must resolve on the box in phase 2.
+    return '/dev/disk/by-id/' + candidates[0]
+
+
+def holders_for(kname):
+    try:
+        return sorted(os.listdir(os.path.join(sysfs_root, 'block', kname, 'holders')))
+    except OSError:
+        return []
+
+
+def foreign_homehost(devpath):
+    # mdadm records a homehost in the array metadata. udev names the array
+    # /dev/md/<name> when that homehost is this box and /dev/md/<host>:<name>
+    # when it is another one — the colon form IS the report. A hostname-pinned
+    # array does not auto-assemble after a rename or a reimage. Read only.
+    if not os.path.isdir(dev_md_dir):
+        return False
+    try:
+        real = os.path.realpath(devpath)
+    except OSError:
+        return False
+    for name in os.listdir(dev_md_dir):
+        try:
+            if os.path.realpath(os.path.join(dev_md_dir, name)) != real:
+                continue
+        except OSError:
+            continue
+        if ':' in name:
+            return True
+    return False
+
+
+# lsblk -J emits a TREE, and an md device hangs off EVERY member partition, so a
+# two-disk array is listed once under each member. Flatten, then keep the first
+# sighting of each kernel name.
+MD_TYPE_RE = re.compile(r'raid[0-9]+$')
+flat = []
+flat_seen = set()
+
+
+def flatten(nodes, depth=0):
+    if depth > 8:
+        return
+    for node in nodes or []:
+        kname = node.get('name') or ''
+        if kname and kname not in flat_seen:
+            flat_seen.add(kname)
+            flat.append(node)
+        flatten(node.get('children'), depth + 1)
+
+
+flatten(tree.get('blockdevices'))
+serial_by_kname = {(n.get('name') or ''): cap(n.get('serial'), 128) for n in flat}
+model_by_kname = {(n.get('name') or ''): cap(n.get('model'), 128) for n in flat}
+size_by_kname = {(n.get('name') or ''): as_int(n.get('size')) for n in flat}
+
+
+def members_of(kname):
+    out_list = []
+    for slave in slaves_of(kname):
+        parent = parent_disk_of(slave)
+        out_list.append({
+            'name': cap(slave, 64),
+            'parent_disk': cap(parent, 64),
+            'parent_serial': cap(serial_by_kname.get(parent, ''), 128),
+            # Model and size are for the human approving the erase: an admin
+            # told only "nvme0n1p4" cannot check that against the disks in front
+            # of them. Model + serial + size is what a drive label says.
+            'parent_model': cap(model_by_kname.get(parent) or model_by_kname.get(slave, ''), 128),
+            'size_bytes': size_by_kname.get(slave, 0),
+            # The one string that identifies a member on both sides: the
+            # physical disk's serial where there is one, the kernel name where
+            # there is not (a whole-device member, or a loop device).
+            'id': cap(serial_by_kname.get(parent, '') or slave, 128),
+        })
+        if len(out_list) >= 32:
+            break
+    return out_list
+
+
+def blocked_reasons(node, kname, is_md, mounted_at, holders, is_os_disk):
+    # Human sentences for the panel, alongside — never instead of — the
+    # structured fields the control plane's own refusal reads. The CP does not
+    # parse these; inventoryDeviceBlockedReason() looks at is_os_disk,
+    # mounted_at, holders, foreign_homehost, fstype and fs_label.
+    reasons = []
+    if is_os_disk:
+        reasons.append('carries an OS filesystem')
+    if mounted_at:
+        reasons.append('mounted at ' + mounted_at)
+    if holders:
+        reasons.append('has holders: ' + ', '.join(holders))
+    if node.get('fstype'):
+        reasons.append('carries a %s signature' % node['fstype'])
+    if node.get('pttype'):
+        reasons.append('carries a %s partition table' % node['pttype'])
+    if as_bool(node.get('rm')):
+        reasons.append('is removable')
+    if is_md and foreign_homehost(node.get('path') or ('/dev/' + kname)):
+        reasons.append('was assembled for another host')
+    return [cap(r, 256) for r in reasons][:16]
+
+
+devices = []
+for node in flat:
+    node_type = node.get('type') or ''
+    is_md = bool(MD_TYPE_RE.fullmatch(node_type))
+    if not (node_type == 'disk' or is_md) or len(devices) >= 64:
+        continue
+    kname = node.get('name') or ''
+    devpath = node.get('path') or ('/dev/' + kname)
+    mounted_at = node.get('mountpoint') or ''
+    for child in node.get('children') or []:
+        mounted_at = mounted_at or child.get('mountpoint') or ''
+    holders = [cap(h, 64) for h in holders_for(kname)][:32]
+    if is_md:
+        is_os_disk = bool(member_closure(kname) & os_member_closure) or devpath in os_source_paths
+        entry = {
+            'kind': 'md',
+            # An array has no serial, WWN or model of its own; its identity is
+            # the array UUID in the by-id link, its size, and the disks its
+            # members sit on — strictly stronger than a disk fingerprint.
+            'by_id': cap(by_id_for(devpath, 'md-uuid-', require=True), 256),
+            'serial': '', 'wwn': '', 'model': '',
+            'members': members_of(kname),
+            'foreign_homehost': foreign_homehost(devpath),
+            'is_os_disk': is_os_disk,
+        }
+    else:
+        is_os_disk = kname in os_disk_names
+        entry = {
+            'kind': 'disk',
+            'by_id': cap(by_id_for(devpath, ('ata-', 'scsi-', 'nvme-', 'wwn-')), 256),
+            'serial': cap(node.get('serial'), 128),
+            'wwn': cap(node.get('wwn'), 128),
+            'model': cap(node.get('model'), 128),
+            'members': [],
+            'is_os_disk': is_os_disk,
+        }
+    entry.update({
+        'name': cap(kname, 64),
+        'size_bytes': as_int(node.get('size')),
+        'rotational': as_bool(node.get('rota')),
+        'fstype': cap(node.get('fstype'), 32),
+        'fs_label': cap(node.get('label'), 64),
+        'partition_table': cap(node.get('pttype'), 32),
+        'mounted_at': cap(mounted_at, 256),
+        'holders': holders,
+        'removable': as_bool(node.get('rm')),
+        'blocked_reasons': blocked_reasons(node, kname, is_md, mounted_at, holders, is_os_disk),
+    })
+    devices.append(entry)
+
+# ── addresses ────────────────────────────────────────────────────────────────
+
+TAILNET_V4 = ipaddress.ip_network('100.64.0.0/10')
+
+
+def address_is_private(ip):
+    # The SAME definition resolve_listen_addr() applies to --listen, and it has
+    # to be: an address classed public here is one the panel will not offer, and
+    # an address classed private here that the agent then refuses to bind is a
+    # half-finished install. 100.64.0.0/10 is the shared/CGNAT range the tailnet
+    # runs on and is where this fleet's private path actually lives; Python does
+    # not report it as private, so it is named explicitly.
+    return bool(ip.is_loopback or ip.is_private or ip.is_link_local
+                or (ip.version == 4 and ip in TAILNET_V4))
+
+
+addresses = []
+seen_addresses = set()
+
+
+def add_address(ifname, addr, family, scope):
+    if len(addresses) >= 32 or not ifname or not addr:
+        return
+    try:
+        parsed = ipaddress.ip_address(addr)
+    except ValueError:
+        return
+    # Loopback and link-local are classified by address_is_private() above, and
+    # then dropped from the list anyway: classifyEndpointHost() in the control
+    # plane refuses a loopback endpoint outright, and a link-local address is
+    # unusable as an endpoint without a zone index no URL carries. Reporting
+    # them would only put unpickable options in the panel's endpoint dropdown.
+    if parsed.is_loopback or parsed.is_link_local or scope == 'link':
+        return
+    key = (ifname, addr)
+    if key in seen_addresses:
+        return
+    seen_addresses.add(key)
+    addresses.append({
+        'iface': cap(ifname, 64),
+        'address': cap(addr, 64),
+        'family': 'inet6' if parsed.version == 6 else 'inet',
+        'private': address_is_private(parsed),
+    })
+
+
+try:
+    with open(addr_json_path, encoding='utf-8') as f:
+        ip_json = json.load(f)
+except (OSError, ValueError):
+    ip_json = []
+for iface in ip_json if isinstance(ip_json, list) else []:
+    for info in iface.get('addr_info') or []:
+        add_address(iface.get('ifname', ''), info.get('local', ''),
+                    info.get('family', ''), info.get('scope', ''))
+
+if not addresses:
+    # `ip -4 -o addr show`:
+    #   2: enp3s0f0np0    inet 51.159.203.252/32 brd ... scope global enp3s0f0np0
+    for line in open(addr_lines_path, encoding='utf-8') if os.path.exists(addr_lines_path) else []:
+        parts = line.split()
+        if len(parts) < 4 or parts[2] not in ('inet', 'inet6'):
+            continue
+        scope = ''
+        if 'scope' in parts:
+            idx = parts.index('scope')
+            scope = parts[idx + 1] if idx + 1 < len(parts) else ''
+        add_address(parts[1].rstrip(':'), parts[3].split('/')[0], parts[2], scope)
 
 # ── Mounted filesystems: the candidates for a directory plan ─────────────────
 #
@@ -405,8 +850,10 @@ PSEUDO_FSTYPES = {
     'hugetlbfs', 'ramfs', 'selinuxfs', 'resctrl',
 }
 
+
 def is_pseudo(fstype):
     return fstype in PSEUDO_FSTYPES or fstype.startswith('cgroup')
+
 
 try:
     with open(findmnt_path, encoding='utf-8') as f:
@@ -418,11 +865,6 @@ reserve = int(min_free_gib) * 1024 ** 3
 margin_pct = int(min_free_pct)
 filesystems = []
 
-def as_int(value):
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
 
 # findmnt -J emits a TREE: every mount but the root one hangs off some other
 # entry's 'children'. Walking only the top level reports exactly one mount on a
@@ -441,13 +883,14 @@ def walk(nodes):
             avail_bytes = as_int(fs.get('avail'))
             # The same arithmetic the box will run again in phase 2 (see
             # usable_directory_capacity_bytes). Reported so the admin panel can
-            # show, and approve against, the number this box will actually
-            # accept — rather than the raw free space, which it never will.
+            # show, and the control plane can approve against, the number this
+            # box will actually accept — rather than the raw free space, which
+            # it never will.
             usable = avail_bytes - reserve - (size_bytes * margin_pct) // 100
             filesystems.append({
-                'mount': target[:256],
-                'source': (fs.get('source') or '')[:256],
-                'fstype': fstype[:32],
+                'mount': cap(target, 256),
+                'source': cap(fs.get('source'), 256),
+                'fstype': cap(fstype, 32),
                 'size_bytes': size_bytes,
                 'avail_bytes': avail_bytes,
                 'usable_bytes': usable if usable > 0 else 0,
@@ -456,25 +899,32 @@ def walk(nodes):
             })
         walk(fs.get('children'))
 
+
 walk(fs_tree.get('filesystems'))
 
 inventory = {
-    'node_name': node_name,
-    'listen': listen,
-    'hostname': os.uname().nodename,
-    'kernel': os.uname().release,
-    'os_release': read('/etc/os-release')[:2000],
+    # 'installer' rather than a version string, and identical to what
+    # install-cache-node.sh reports: at inventory time there is no agent on this
+    # box yet, and claiming a version for a binary that has not been fetched
+    # would put a lie in the panel's `agent` field for the whole enrollment.
+    'agent_version': 'installer',
+    'os': cap(os_pretty or 'unknown', 128),
+    'kernel': cap(kernel, 128),
+    'ram_bytes': as_int(mem_kib) * 1024,
     'devices': devices,
+    'addresses': addresses,
     'filesystems': filesystems,
-    # The headroom rule these usable_bytes were computed under, so the control
-    # plane can prove the box and the panel agree rather than assume it.
+    # Box-asserted, and the control plane treats them as such: node_name and
+    # hostname are for the panel to show next to the unspoofable
+    # inventory_source_ip, and `listen` is what this box will actually bind, so
+    # an admin approving some other endpoint can be shown that it disagrees.
+    'node_name': cap(node_name, 120),
+    'hostname': cap(os.uname().nodename, 120),
+    'listen': cap(listen, 120),
+    # The headroom rule usable_bytes was computed under, so the control plane
+    # can prove the box and the panel agree rather than assume it.
     'headroom': {'min_free_gib': int(min_free_gib), 'min_free_pct': margin_pct},
 }
-try:
-    inventory['tailscale_status'] = subprocess.run(
-        ['tailscale', 'status', '--json'], capture_output=True, text=True, timeout=10).stdout[:20000]
-except Exception:
-    pass
 with open(out, 'w', encoding='utf-8') as f:
     json.dump(inventory, f)
 PY
