@@ -1479,6 +1479,52 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   juicefsLogicalCk: check('volume_snapshots_juicefs_logical_ck', sql`${t.logicalBytes} >= 0 and ${t.inodeCount} >= 0 and ${t.reservedBytes} >= 0 and ${t.reservedInodes} >= 0`),
 }));
 
+/**
+ * A durability barrier receipt: what a caller was told about its own writes.
+ *
+ * The row is written BEFORE the HTTP response, which is the whole point — a
+ * control plane that dies between admitting a barrier and answering it must be
+ * able to reach the same verdict afterwards instead of losing the claim. The
+ * reconciler re-drives anything left `pending`.
+ *
+ * `attachments` is frozen at admission and never widened. It is the covered
+ * set: writers that continue after the barrier was accepted are outside it by
+ * construction, so a receipt cannot quietly grow to cover work it never saw.
+ * `covers` is the verbatim coverage statement handed to the caller, stored so
+ * the receipt re-reads identically forever even if the wording moves on.
+ */
+export const volumeBarriers = pgTable('volume_barriers', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'restrict' }),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  // The volume generation this receipt is bound to. A restore moves the
+  // generation, and a receipt from an earlier one proves nothing about the
+  // contents that replaced it.
+  generation: bigint('generation', { mode: 'number' }).notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  state: text('state').notNull().default('pending'),
+  // A stable code, never host detail and never prose. Null once settled.
+  reason: text('reason'),
+  covers: jsonb('covers').notNull(),
+  attachments: jsonb('attachments').notNull(),
+  acceptedAt: timestamp('accepted_at', { withTimezone: true }).defaultNow().notNull(),
+  settleDeadlineAt: timestamp('settle_deadline_at', { withTimezone: true }).notNull(),
+  settledAt: timestamp('settled_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  idempotencyUq: uniqueIndex('volume_barriers_idempotency_uq').on(t.orgId, t.idempotencyKey),
+  pendingIdx: index('volume_barriers_pending_idx').on(t.state, t.settleDeadlineAt).where(sql`${t.state} = 'pending'`),
+  volumeIdx: index('volume_barriers_volume_idx').on(t.volumeId, t.createdAt.desc()),
+  // `uncertain` is a first-class outcome, not an error state: a check that
+  // could not be completed must never collapse into failed or into settled.
+  stateCk: check('volume_barriers_state_ck', sql`${t.state} in ('pending', 'settled', 'failed', 'uncertain')`),
+  settledCk: check('volume_barriers_settled_ck', sql`(${t.state} = 'settled') = (${t.settledAt} is not null)`),
+  requestHashCk: check('volume_barriers_hash_ck', sql`${t.requestHash} ~ '^[0-9a-f]{64}$'`),
+  generationCk: check('volume_barriers_generation_ck', sql`${t.generation} > 0`),
+}));
+
 /** Durable desired-state record for every JuiceFS lifecycle action. Request
  * hashes contain a canonical, public-safe request shape only; do not add host
  * paths, filesystem roots, metadata URLs, credentials or user file names. */

@@ -6,6 +6,7 @@ import {
   publicVolume,
   publicVolumeAttachment,
   publicVolumeSnapshot,
+  volumeDurability,
 } from './volumeApiModels';
 
 test('Volume API models use canonical snake_case and never expose backing paths', () => {
@@ -33,6 +34,19 @@ test('Volume API models use canonical snake_case and never expose backing paths'
       shared_file_writes: 'single-writer',
       attachment_model: 'single-writer',
       safe_pattern: 'write whole files; one read-write attachment at a time',
+    },
+    // Where an acknowledged write has actually landed. `replicated` is the
+    // state 'unavailable', deliberately not 0 and deliberately not absent: an
+    // omitted field reads as "fine" and a 0 reads as a counter that might move.
+    durability: {
+      class: 'remote-object-store',
+      acknowledged_writes: 'accepted-by-the-remote-object-store',
+      replicated: 'unavailable',
+      scope: 'single-region-single-bucket',
+      buffered_writes: 'not-observable',
+      atomic_multi_file_snapshot: false,
+      barrier_supported: true,
+      verification: 'barrier',
     },
     host_id: null, mount_path: '/mnt/project', attachment_count: 2, attachments: [],
     usage_bytes: 42, inode_quota: null, usage_inodes: 0, usage_drift_bytes: 0, usage_drift_inodes: 0,
@@ -89,4 +103,47 @@ test('attachment and direct file models match documented response fields', () =>
 test('snapshot deletion contract retains the parent volume id', async () => {
   const source = await Bun.file(import.meta.dir + '/volumes.ts').text();
   expect(source).toContain("return c.json({ id: snapshotId, volume_id: v.id, state: 'deleted' })");
+});
+
+test('durability is published for every storage implementation, and states what is NOT true', () => {
+  const remote = { class: 'remote-object-store', acknowledged_writes: 'accepted-by-the-remote-object-store',
+    replicated: 'unavailable', scope: 'single-region-single-bucket', buffered_writes: 'not-observable',
+    atomic_multi_file_snapshot: false, barrier_supported: true, verification: 'barrier' };
+  expect(volumeDurability({ type: 'shared', driver: 'juicefs' })).toEqual(remote);
+  // Both shared implementations put an acknowledged write in the same remote
+  // store. The difference between them is a consistency question, answered by
+  // volumeAttachmentConsistency, not a durability one.
+  expect(volumeDurability({ type: 'shared', driver: 'object_fuse' })).toEqual(remote);
+
+  const onOneMachine = {
+    class: 'single-machine-disk', acknowledged_writes: 'written-to-one-machines-disk',
+    replicated: 'unavailable', scope: 'single-machine', buffered_writes: 'not-observable',
+    atomic_multi_file_snapshot: false,
+    // There is no remote store to verify against, so a barrier is refused with
+    // a documented code rather than answered with a receipt that attests
+    // nothing.
+    barrier_supported: false, verification: 'unavailable',
+  };
+  expect(volumeDurability({ type: 'local', driver: 'local' })).toEqual(onOneMachine);
+  // A row written before `driver` was non-null is the same product.
+  expect(volumeDurability({ type: 'local', driver: null })).toEqual(onOneMachine);
+});
+
+test('replication is reported as a STATE, never as a zero and never by omission', () => {
+  for (const driver of ['juicefs', 'object_fuse', 'local', null]) {
+    const block = volumeDurability({ type: driver === 'local' || driver === null ? 'local' : 'shared', driver });
+    // A missing field reads as "fine"; a 0 reads as a counter that might move.
+    // Neither is true: there is one copy, in one place, and that is the answer.
+    expect(Object.keys(block)).toContain('replicated');
+    expect(block.replicated).toBe('unavailable');
+    expect(block.buffered_writes).toBe('not-observable');
+  }
+});
+
+test('the durability vocabulary never names a storage implementation', () => {
+  for (const driver of ['juicefs', 'object_fuse', 'local', null]) {
+    const text = JSON.stringify(volumeDurability({ type: 'shared', driver })).toLowerCase();
+    // A tenant never chose the implementation and cannot act on its name.
+    for (const banned of ['juicefs', 'lix', 'virtiofs', 'object_fuse']) expect(text).not.toContain(banned);
+  }
 });

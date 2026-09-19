@@ -98,6 +98,12 @@ export function publicVolume(row: any) {
     size_gb: row.sizeGb,
     // What a mounted volume actually guarantees, for EVERY engine.
     consistency: volumeAttachmentConsistency(driver),
+    // Where an acknowledged write has actually landed, and what is NOT true
+    // of it. Published on every volume because silence here was being read as
+    // "it is replicated somewhere", which is the most expensive thing a
+    // customer can wrongly believe about storage. `replicated: 'unavailable'`
+    // is a state, not a zero and not an omission.
+    durability: volumeDurability(row),
     state: row.state,
     host_id: row.hostId ?? null,
     mount_path: row.mountPath ?? null,
@@ -191,6 +197,47 @@ export function volumeAttachmentConsistency(driver: string | null) {
     shared_file_writes: 'single-writer',
     attachment_model: 'single-writer',
     safe_pattern: 'one sandbox at a time; the volume follows it to its host',
+  };
+}
+
+export type VolumeDurabilityClass = 'remote-object-store' | 'single-machine-disk';
+
+/**
+ * WHERE AN ACKNOWLEDGED WRITE HAS ACTUALLY LANDED.
+ *
+ * Pure, and deliberately kept beside volumeAttachmentConsistency: the two
+ * answer the two questions a customer actually has about storage — what two
+ * writers do to each other, and what survives. It reads only `type`/`driver`,
+ * so it can be asserted without a database.
+ *
+ * THE VOCABULARY, used identically everywhere a durability state is reported
+ * so one cannot be taken for another:
+ *
+ *   buffered    bytes written but not yet closed or fsynced. Not observable
+ *               from the API — nothing here can see a sandbox's page cache —
+ *               and never covered by a barrier.
+ *   durable     a closed/fsynced write the storage accepted.
+ *   replicated  UNAVAILABLE. One region, one bucket, one copy. Reported as
+ *               unavailable rather than as 0 or by omission, because a missing
+ *               field reads as "fine" and a 0 reads as a counter.
+ */
+export function volumeDurability(row: { type?: string | null; driver?: string | null }) {
+  const remote = rowDriver(row) !== 'local';
+  return {
+    class: (remote ? 'remote-object-store' : 'single-machine-disk') as VolumeDurabilityClass,
+    // What is true the moment close()/fsync() returns. No write-back tier runs
+    // on this deployment, so an acknowledged write is already accepted by the
+    // remote store rather than queued on a machine.
+    acknowledged_writes: remote ? 'accepted-by-the-remote-object-store' : 'written-to-one-machines-disk',
+    replicated: 'unavailable' as const,
+    scope: remote ? 'single-region-single-bucket' : 'single-machine',
+    buffered_writes: 'not-observable' as const,
+    // No barrier, checkpoint or restore point captures every file of a volume
+    // at one instant. Saying so here stops a client inferring it.
+    atomic_multi_file_snapshot: false as const,
+    // A receipt can only attest to a remote store that accepted the bytes.
+    barrier_supported: remote,
+    verification: (remote ? 'barrier' : 'unavailable') as 'barrier' | 'unavailable',
   };
 }
 

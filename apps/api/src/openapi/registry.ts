@@ -270,6 +270,7 @@ export const COMPONENTS: Record<string, JSON> = {
       error: { type: ['string', 'null'] }, attached_at: { type: ['string', 'null'] }, detached_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, updated_at: { type: 'string' },
       consistency: { $ref: '#/components/schemas/VolumeAttachmentConsistency' },
+      durability: { $ref: '#/components/schemas/VolumeDurability' },
     },
     required: ['id', 'volume_id', 'sandbox_id', 'mount_path', 'subpath', 'mode', 'state', 'created_at', 'updated_at'],
   },
@@ -292,6 +293,108 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['model', 'atomic_append', 'advisory_locks', 'shared_file_writes', 'attachment_model', 'safe_pattern'],
     additionalProperties: false,
+  },
+  VolumeDurability: {
+    type: 'object',
+    description:
+      'Where an acknowledged write to this volume has actually landed, and what is deliberately NOT true of it. '
+      + 'Published on every volume: silence here was being read as "it is replicated somewhere". '
+      + '`replicated` is the state `unavailable` — one region, one bucket, one copy — reported as a state rather '
+      + 'than as 0 or by omission, because an omitted field reads as fine and a 0 reads as a counter that might move. '
+      + '`buffered_writes` is `not-observable`: nothing in the API can see a sandbox\u2019s page cache, so bytes written '
+      + 'but not yet closed or fsynced are never counted, never covered, and never reported as zero. '
+      + '`atomic_multi_file_snapshot` is always false: no barrier, checkpoint or restore point captures every file of a '
+      + 'volume at one instant, and none of them makes a database data directory on a shared volume crash-safe.',
+    properties: {
+      class: { type: 'string', enum: ['remote-object-store', 'single-machine-disk'] },
+      acknowledged_writes: { type: 'string', enum: ['accepted-by-the-remote-object-store', 'written-to-one-machines-disk'], description: 'What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.' },
+      replicated: { type: 'string', enum: ['unavailable'] },
+      scope: { type: 'string', enum: ['single-region-single-bucket', 'single-machine'] },
+      buffered_writes: { type: 'string', enum: ['not-observable'] },
+      atomic_multi_file_snapshot: { type: 'boolean', enum: [false] },
+      barrier_supported: { type: 'boolean', description: 'False when there is no remote durable store to verify against; POST /v1/volumes/{id}/barriers then returns 409 volume_barrier_unsupported rather than inventing a receipt.' },
+      verification: { type: 'string', enum: ['barrier', 'unavailable'] },
+    },
+    required: ['class', 'acknowledged_writes', 'replicated', 'scope', 'buffered_writes', 'atomic_multi_file_snapshot', 'barrier_supported', 'verification'],
+    additionalProperties: false,
+  },
+  VolumeBarrier: {
+    type: 'object',
+    description:
+      'A durability barrier receipt. It is NOT a flush: an acknowledged close()/fsync() on this deployment has '
+      + 'already been accepted by the durable store, so there is no staging queue to drain. It is a verification '
+      + 'primitive that identifies exactly what it covers \u2014 one volume, one generation, and the live read-write '
+      + 'attachments frozen at the instant it was accepted \u2014 and records whether that coverage could be confirmed. '
+      + 'It covers writes CLOSED OR FSYNCED BEFORE `covers.accepted_at`; it never covers bytes still in a '
+      + 'sandbox\u2019s page cache, and it is never widened to cover writes other attachments made afterwards. It '
+      + 'takes no lock and blocks no writer. A checkpoint or restore point receipt is a different thing and is not a '
+      + 'capture of every write to the volume.',
+    properties: {
+      barrier_id: { type: 'string' },
+      volume_id: { type: 'string' },
+      generation: { type: 'integer', minimum: 1, description: 'The volume generation this receipt is bound to. A restore moves the generation and supersedes the receipt.' },
+      state: { type: 'string', enum: ['pending', 'settled', 'failed', 'uncertain'], description: '`uncertain` is a first-class outcome: a check that could not be completed \u2014 including a timeout \u2014 is reported as uncertain, never as failed and never as success.' },
+      covers: { type: 'object', description: 'The verbatim coverage statement, stored on the receipt so an old receipt re-reads exactly as issued. Carries accepted_at, the buffered/durable/replicated states, what is excluded, and what is not implied.' },
+      attachments_at_barrier: { type: 'array', items: ref('VolumeBarrierAttachment') },
+      reason: { type: ['string', 'null'], enum: ['storage_binding_unconfirmed', 'machine_unreachable', 'storage_recovery_in_progress', 'generation_advanced', 'volume_deleted', 'settle_window_elapsed', null], description: 'A stable code, never prose and never machine detail. Null once settled.' },
+      created_at: { type: 'string' },
+      settled_at: { type: ['string', 'null'] },
+      poll_after_ms: { type: ['integer', 'null'] },
+    },
+    required: ['barrier_id', 'volume_id', 'generation', 'state', 'covers', 'attachments_at_barrier', 'created_at', 'settled_at'],
+  },
+  VolumeBarrierAttachment: {
+    type: 'object',
+    description: 'One covered attachment, frozen at admission. `verification` is filled in when the receipt settles and says whether the machine serving it still reports the same storage binding the control plane holds \u2014 machine-reported evidence, not an assumption from configuration.',
+    properties: {
+      attachment_id: { type: 'string' }, sandbox_id: { type: 'string' }, host_id: { type: ['string', 'null'] },
+      mount_path: { type: 'string' }, mode: { type: 'string' }, state_at_barrier: { type: 'string' },
+      verification: { type: 'string', enum: ['confirmed', 'unconfirmed'] },
+      reason: { type: ['string', 'null'] },
+    },
+    required: ['attachment_id', 'sandbox_id', 'mount_path', 'mode', 'state_at_barrier'],
+  },
+  VolumeSyncStatus: {
+    type: 'object',
+    description:
+      'Per-attachment write state and the volume\u2019s durability class. `state` is `verified` if and ONLY if a '
+      + 'SETTLED barrier receipt of the volume\u2019s CURRENT generation proves it \u2014 no attachment state, machine '
+      + 'health or elapsed time produces that word on its own, and a receipt taken before a restore replaced the '
+      + 'volume\u2019s contents is reported as superseded (`last_settled_barrier.current: false`) rather than as proof. '
+      + '`unverifiable` means this volume has no remote durable store to verify against.',
+    properties: {
+      volume_id: { type: 'string' }, generation: { type: 'integer', minimum: 1 },
+      durability: { $ref: '#/components/schemas/VolumeDurability' },
+      state: { type: 'string', enum: ['verified', 'verifying', 'unverified', 'uncertain', 'unverifiable'] },
+      verified_through: { type: ['string', 'null'], description: 'The instant a current-generation receipt proved coverage through. Null whenever state is not `verified`.' },
+      last_settled_barrier: { type: ['object', 'null'] },
+      pending_barrier_id: { type: ['string', 'null'] },
+      attachments: { type: 'array', items: ref('VolumeSyncAttachment') },
+      error: { type: ['object', 'null'] },
+      caveat: { type: 'string' },
+    },
+    required: ['volume_id', 'generation', 'durability', 'state', 'attachments'],
+  },
+  VolumeSyncAttachment: {
+    type: 'object',
+    description: 'One live read-write attachment. `writes` uses the same three words everywhere a durability state is reported, so one cannot be taken for another: buffered (not observable from here), durable (on-close when the machine confirms its binding, unconfirmed when it does not), replicated (unavailable).',
+    properties: {
+      attachment_id: { type: 'string' }, sandbox_id: { type: 'string' }, host_id: { type: ['string', 'null'] },
+      mount_path: { type: 'string' }, mode: { type: 'string' }, state: { type: 'string' },
+      writes: {
+        type: 'object',
+        properties: {
+          buffered: { type: 'string', enum: ['not-observable'] },
+          durable: { type: 'string', enum: ['on-close', 'unconfirmed'] },
+          replicated: { type: 'string', enum: ['unavailable'] },
+        },
+        required: ['buffered', 'durable', 'replicated'],
+        additionalProperties: false,
+      },
+      verification: { type: 'string', enum: ['confirmed', 'unconfirmed'] },
+      reason: { type: ['string', 'null'] },
+    },
+    required: ['attachment_id', 'sandbox_id', 'mount_path', 'mode', 'state', 'writes', 'verification'],
   },
   SandboxVolumeAttachment: {
     type: 'object',
@@ -1065,6 +1168,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
   'POST /v1/volumes/{id}/attach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] } },
   'POST /v1/volumes/{id}/detach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] } },
+  'POST /v1/volumes/{id}/barriers': { '200': ref('VolumeBarrier'), '201': ref('VolumeBarrier') },
+  'GET /v1/volumes/{id}/barriers/{barrierId}': { '200': ref('VolumeBarrier') },
+  'GET /v1/volumes/{id}/sync': { '200': ref('VolumeSyncStatus') },
   'GET /v1/volumes/{id}/snapshots': { '200': { type: 'array', items: ref('VolumeSnapshot') } },
   'POST /v1/volumes/{id}/snapshots': { '201': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsCheckpointResponse')] } },
   'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsRestoreForkResponse')] } },

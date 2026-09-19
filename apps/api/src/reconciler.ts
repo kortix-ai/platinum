@@ -45,6 +45,7 @@ import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
 import { findVolumeMountPathCollision } from './volumeMountPaths';
+import { reconcileVolumeBarriers } from './volumeDurability';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
@@ -5421,6 +5422,11 @@ async function cycle(): Promise<void> {
   // so command completion—not request timing—is the authority for attachment
   // state. This also releases a retry lease only after a definitive failure.
   await reconcileSharedVolumeAttachments();
+  // A durability barrier is committed before its response is written, so a
+  // control plane that died between the two left a `pending` receipt with no
+  // verdict. Re-drive it here rather than leaving a caller polling a row
+  // nothing will ever advance.
+  await reconcileVolumeBarriers();
   await reconcileJuicefsVolumeOperations();
   await replayUncertainJuicefsOperations();
   // Runs after the replayer, never before: an operation that is about to be

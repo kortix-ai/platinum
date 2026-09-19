@@ -7,7 +7,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsGitWorkspaces } from '../db/schema';
+import { volumes, volumeAttachments, volumeBarriers, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes, juicefsVolumeOperations, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsGitWorkspaces } from '../db/schema';
 import { audit as writeAudit } from '../audit';
 import { eq, and, or, sql as sqlExpr, desc, inArray, isNull, getTableColumns } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -77,6 +77,16 @@ import { findJuicefsOperationReplay, getOrCreateJuicefsOperation, JuicefsFilesys
 import { sha256hex } from '../idempotency';
 import { admitJuicefsClientCheckpoint } from '../juicefsCheckpointProtocol';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
+import {
+  createVolumeBarrier,
+  publicVolumeBarrier,
+  settleVolumeBarrier,
+  volumeBarrierKey,
+  volumeBarrierSettled,
+  VolumeBarrierRequestError,
+  volumeDurability,
+  volumeSyncStatus,
+} from '../volumeDurability';
 import {
   assertVolumeCapacityWithinMax,
   effectiveVolumeCapacityLimits,
@@ -1373,6 +1383,117 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       git_available: gitHosts.length > 0,
       git_hosts: gitHosts.map((row) => ({ id: row.id })),
     });
+  })
+
+  /**
+   * TAKE A DURABILITY BARRIER.
+   *
+   * It blocks nobody. It takes no lease, holds no write lock and never touches
+   * a writer: it reads the live read-write attachment set, freezes that set
+   * into a durable receipt, and answers. Writes closed after the receipt was
+   * accepted are outside it by construction — there is no later step that
+   * could widen the claim to cover them.
+   *
+   * On this deployment an acknowledged close()/fsync() has ALREADY been
+   * accepted by the remote object store; there is no write-back tier and no
+   * staging backlog to drain. So this is a verification primitive, not a
+   * flush: it identifies precisely what is covered, re-checks the machines
+   * serving the covered attachments against the storage binding the control
+   * plane holds, and records the verdict. When it cannot check, it says
+   * `uncertain` — never `settled`, and never `failed`.
+   *
+   * Idempotency-Key is REQUIRED. A receipt is something a caller keeps and
+   * quotes later; without a key a lost response leaves two receipts covering
+   * two different instants and no way to tell which one was already acted on.
+   */
+  .post('/:id/barriers', async (c) => {
+    const auth = c.get('auth');
+    let idempotencyKey: string;
+    try { idempotencyKey = volumeBarrierKey(c.req.header('idempotency-key')); }
+    catch (error) {
+      if (error instanceof VolumeBarrierRequestError) return c.json({ error: error.message, code: error.code }, error.status);
+      throw error;
+    }
+    const [v] = await db.select().from(volumes).where(and(
+      eq(volumes.id, c.req.param('id')),
+      orgScope(auth, volumes),
+    )).limit(1);
+    if (!v || v.deletedAt || !volumeReadableForOrg(v, auth.role === 'admin')) return c.json({ error: 'volume not found' }, 404);
+    const durability = volumeDurability(v);
+    if (!durability.barrier_supported) {
+      // The honest refusal. This volume's bytes live on one machine's disk;
+      // there is no remote store that could have accepted them, so there is
+      // nothing a receipt could attest and we do not invent one.
+      return c.json({
+        error: 'this volume has no remote durable store to verify against',
+        code: 'volume_barrier_unsupported',
+        durability,
+      }, 409);
+    }
+    if (v.deletionStartedAt || ['pending', 'deleting'].includes(v.state)) {
+      return c.json({ error: 'volume is not in a state a barrier can describe', code: 'volume_barrier_volume_not_ready', state: v.state }, 409);
+    }
+    let created: Awaited<ReturnType<typeof createVolumeBarrier>>;
+    try { created = await createVolumeBarrier({ orgId: v.orgId, volume: v, idempotencyKey }); }
+    catch (error) {
+      if (error instanceof VolumeBarrierRequestError) return c.json({ error: error.message, code: error.code }, error.status);
+      throw error;
+    }
+    // Durable first, verdict second: a process that dies here loses nothing,
+    // because the reconciler re-drives the row it already committed.
+    const settled = created.replayed ? created.row : (await settleVolumeBarrier(created.row.id)) ?? created.row;
+    await audit(auth, 'volume.barrier', v.id, c, { barrier_id: settled.id, generation: Number(settled.generation), replayed: created.replayed });
+    return c.json({
+      ...publicVolumeBarrier(settled),
+      poll_after_ms: volumeBarrierSettled(settled) ? null : 500,
+    }, created.replayed ? 200 : 201);
+  })
+
+  /** Poll one receipt. `wait_ms` is capped at 5000 for the same reason the
+   * operation poll is: settling stays asynchronous and a caller must re-poll
+   * rather than hold a server connection open. */
+  .get('/:id/barriers/:barrierId', async (c) => {
+    const auth = c.get('auth');
+    const waitMs = Math.max(0, Math.min(5_000, Number(c.req.query('wait_ms') ?? 0) || 0));
+    const deadline = Date.now() + waitMs;
+    let row: typeof volumeBarriers.$inferSelect | undefined;
+    do {
+      [row] = await db.select().from(volumeBarriers).where(and(
+        eq(volumeBarriers.id, c.req.param('barrierId')),
+        eq(volumeBarriers.volumeId, c.req.param('id')),
+        orgScope(auth, volumeBarriers),
+      )).limit(1);
+      if (!row) return c.json({ error: 'barrier not found' }, 404);
+      if (volumeBarrierSettled(row) || Date.now() >= deadline) break;
+      // Re-drive rather than merely wait: the caller is here, the row is
+      // durable, and a settle that a dead process never ran should not have to
+      // wait for the next reconciler cycle.
+      await settleVolumeBarrier(row.id);
+      if (Date.now() < deadline) await Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+    } while (true);
+    return c.json({
+      ...publicVolumeBarrier(row!),
+      poll_after_ms: volumeBarrierSettled(row!) ? null : 500,
+    });
+  })
+
+  /**
+   * THE SYNC SURFACE.
+   *
+   * Per-attachment write state, the volume's durability class, the last
+   * settled receipt, and any error — with one rule enforced in one place: it
+   * reports `verified` if and ONLY if a settled receipt of the volume's
+   * CURRENT generation proves it. A restore moves the generation, and a
+   * receipt taken before that is reported as superseded rather than as proof.
+   */
+  .get('/:id/sync', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(
+      eq(volumes.id, c.req.param('id')),
+      orgScope(auth, volumes),
+    )).limit(1);
+    if (!v || v.deletedAt || !volumeReadableForOrg(v, auth.role === 'admin')) return c.json({ error: 'volume not found' }, 404);
+    return c.json(await volumeSyncStatus(v));
   })
 
   .get('/:id/snapshots', async (c) => {
