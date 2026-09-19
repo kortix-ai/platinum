@@ -2368,6 +2368,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .where(eq(volumeAttachments.id, attachmentId)).returning();
         return { kind: 'ok' as const, operation: operation!, attachment: attachment ?? inserted!, hostId: sandboxHostId };
       }).catch((error) => {
+        // A live-attachment unique index is a CONFLICT, not a server fault.
+        // Leaking the Postgres index name out of a 500 tells a caller nothing
+        // they can act on, and the state it reports (an attachment row still
+        // live for a volume the control plane already calls available) is
+        // reachable after an abrupt guest death.
+        if (error?.code === '23505') return { kind: 'collision' as const };
         if (error instanceof JuicefsAttachmentAdmissionError) {
           switch (error.kind) {
             case 'sandbox': return { kind: 'sandbox' as const };
