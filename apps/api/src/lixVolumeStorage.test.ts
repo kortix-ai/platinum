@@ -6,9 +6,11 @@ import {
   lixVolumesEnabled,
 } from './config';
 import {
+  LixCommitOutcomeUnknownError,
   LixDaemonError,
   LixDurabilityUnprovenError,
   LixNoRemoteConfiguredError,
+  LixPartialReplicaWriteLimitError,
   LixUnsupportedOperationError,
   LixVolumeStorage,
   clampBarrierTimeout,
@@ -299,5 +301,92 @@ describe('backend selection by driver', () => {
       for (const key of Object.keys(GOOD_ENV)) delete (process.env as Record<string, string | undefined>)[key];
       Object.assign(process.env, saved);
     }
+  });
+});
+
+// ── daemon addressing ────────────────────────────────────────────────────────
+// lixvold serves repository create on the COLLECTION path only. Posting to the
+// volume path made it resolve the volume first and answer 404, which escaped
+// through the control plane as a 500 and left the row in state='failed'. These
+// pin the exact URLs so that cannot come back.
+
+describe('repository create addresses the collection path', () => {
+  test('POST goes to /orgs/<org>/volumes, with the volume id in the body', async () => {
+    stubDaemon(() => json({ volumeId: 'vol_01LIX', repoPath: '/var/lix/vol_01LIX', lixId: 'lix_9' }));
+    const created = await store().createRepository({ sizeBytes: 4 * 1024 ** 3, inodeQuota: null });
+    expect(created).toMatchObject({ volumeId: 'vol_01LIX', lixId: 'lix_9' });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.method).toBe('POST');
+    // Exact path. NOT `/orgs/org_alice/volumes/vol_01LIX`.
+    expect(seen[0]!.path).toBe('/lixvol/v1/orgs/org_alice/volumes');
+    expect(seen[0]!.path).not.toContain('/volumes/vol_01LIX');
+    expect(JSON.parse(seen[0]!.body!)).toMatchObject({ orgId: 'org_alice', volumeId: 'vol_01LIX', sizeBytes: 4 * 1024 ** 3 });
+  });
+
+  test('every other call stays on the volume path', async () => {
+    stubDaemon(() => json({ usageBytes: 0, objectCount: 0, mode: 'local_only', state: 'inactive' }));
+    const subject = store();
+    await subject.usage();
+    await subject.syncStatus();
+    await subject.checkpoints();
+    expect(seen.map((call) => call.path)).toEqual([
+      '/lixvol/v1/orgs/org_alice/volumes/vol_01LIX',
+      '/lixvol/v1/orgs/org_alice/volumes/vol_01LIX/sync',
+      '/lixvol/v1/orgs/org_alice/volumes/vol_01LIX/checkpoints',
+    ]);
+  });
+
+  test('the health probe is daemon-scoped and survives an unreachable daemon', async () => {
+    stubDaemon(() => json({ ok: true, service: 'lixvold', remoteConfigured: true }));
+    expect(await store().health()).toEqual({ ok: true, remoteConfigured: true });
+    expect(seen[0]!.path).toBe('/lixvol/v1/health');
+
+    seen.length = 0;
+    globalThis.fetch = (async () => { throw new Error('connection refused'); }) as unknown as typeof fetch;
+    // Non-throwing by contract: the availability endpoint must never 5xx on it.
+    expect(await store().health()).toBeNull();
+  });
+});
+
+describe('a daemon 404 on a control call is diagnosable, not an anonymous failure', () => {
+  test('a misrouted control call raises a typed daemon error carrying the status', async () => {
+    stubDaemon(() => json({ error: 'volume not found', code: 'lix_not_found' }, 404));
+    const error = await store().createRepository({ sizeBytes: 1 }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixDaemonError);
+    expect(error.status).toBe(404);
+    expect(error.daemonCode).toBe('lix_not_found');
+    // Specifically NOT the tenant-facing object-not-found class, which is what
+    // let the misroute escape as a 500.
+    expect(error).not.toBeInstanceOf(SharedVolumeNotFoundError);
+  });
+
+  test('a 404 inside a repository is still an object-not-found', async () => {
+    stubDaemon(() => json({ error: 'no such file', code: 'lix_not_found' }, 404));
+    const error = await store().readableStream('missing.txt').then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(SharedVolumeNotFoundError);
+  });
+});
+
+describe('terminal and ambiguous write outcomes are named, never retried away', () => {
+  test('an exhausted read-interest budget is terminal and says so', async () => {
+    stubDaemon(() => json({
+      error: 'retained logical read interests exceed configured count or byte budget',
+      code: 'LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN',
+      cause: 'LIX_PARTIAL_READ_INTEREST_LIMIT',
+    }, 500));
+    const error = await store().put('a.txt', new Response('x')).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixPartialReplicaWriteLimitError);
+    expect(error.code).toBe('lix_partial_replica_write_limit');
+    expect(error.retryable).toBe(false);
+    // The interest-limit classification wins over the generic unknown-outcome
+    // wrapper it arrives inside; a retry would fail identically.
+    expect(error).not.toBeInstanceOf(LixCommitOutcomeUnknownError);
+  });
+
+  test('an unknown commit outcome on its own keeps its ambiguity', async () => {
+    stubDaemon(() => json({ error: 'commit outcome unknown', code: 'LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN' }, 500));
+    const error = await store().put('a.txt', new Response('x')).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixCommitOutcomeUnknownError);
+    expect(error.code).toBe('lix_commit_outcome_unknown');
   });
 });

@@ -27,16 +27,36 @@ let grantEnabled = true;
 let row: Record<string, any> | null = null;
 const updated: Array<Record<string, any>> = [];
 
-const realConfig = await import('../config');
-mock.module('../config', () => ({ ...realConfig, lixVolumesEnabled: () => grantEnabled }));
+// Per-org caps come from the config cache, which is empty in a unit test (so
+// every limit resolves to 0 and every create would be refused). Give the Lix
+// admission a realistic budget; `lixVolumeCap` exists so the refusal itself can
+// still be exercised.
+let lixVolumeCap = { sharedVolumeMaxSizeGiB: 100, sharedVolumeMaxCount: 10 };
+// Snapshot the real namespace BEFORE mocking: `mock.module` replaces the live
+// module object, so reading through the imported namespace afterwards returns
+// the mock — and a mock that delegates to itself recurses forever.
+const realConfig = { ...(await import('../config')) };
+mock.module('../config', () => ({
+  ...realConfig,
+  lixVolumesEnabled: () => grantEnabled,
+  sharedVolumeLimits: (orgId: string) => ({ ...realConfig.sharedVolumeLimits(orgId), ...lixVolumeCap }),
+}));
 
-const realDbClient = await import('../db/client');
+const realDbClient = { ...(await import('../db/client')) };
 const audited: Array<Record<string, any>> = [];
+const inserted: Array<Record<string, any>> = [];
+const tx: any = {
+  execute: async () => [{ count: 0 }],
+  insert: () => ({ values: async (values: Record<string, any>) => { inserted.push(values); return []; } }),
+  select: () => ({ from: () => ({ where: () => ({ limit: async () => (row ? [row] : []) }) }) }),
+};
 const fakeDb: any = {
   select: () => ({ from: () => ({ where: () => ({ limit: async () => (row ? [row] : []) }) }) }),
   update: () => ({ set: (values: Record<string, any>) => ({ where: async () => { updated.push(values); return []; } }) }),
   // The audit writer is the only other table these routes touch.
   insert: () => ({ values: async (values: Record<string, any>) => { audited.push(values); return []; } }),
+  execute: async () => [{ count: 0 }],
+  transaction: async (fn: (t: any) => Promise<unknown>) => await fn(tx),
 };
 mock.module('../db/client', () => ({ ...realDbClient, db: fakeDb }));
 
@@ -75,6 +95,8 @@ afterEach(() => {
   row = null;
   updated.length = 0;
   audited.length = 0;
+  inserted.length = 0;
+  lixVolumeCap = { sharedVolumeMaxSizeGiB: 100, sharedVolumeMaxCount: 10 };
 });
 
 // ── the barrier ──────────────────────────────────────────────────────────────
@@ -246,5 +268,127 @@ describe('a Lix volume is projected through the unchanged Volume contract', () =
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: 'driver_unsupported', driver: 'object_fuse' });
     expect(publicVolume({ ...lixRow(), driver: null }).driver).toBe('object_fuse');
+  });
+});
+
+// ── create: the daemon's collection path ─────────────────────────────────────
+// Regression: the CP posted repo-create to the VOLUME path. lixvold resolves
+// the volume first there and answers 404, which reached the client as a 500
+// `internal` and left the row in state='failed'.
+
+describe('POST /v1/volumes with driver=lix', () => {
+  test('creates the repository on the collection path and returns 201', async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: any, init: any = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      calls.push(`${init.method ?? 'GET'} ${url.pathname}`);
+      return url.pathname.endsWith('/volumes')
+        ? json({ volumeId: 'vol_new', repoPath: '/var/lix/vol_new', lixId: 'lix_7' })
+        : json({ usageBytes: 0, objectCount: 0, inodeCount: 0, branchId: 'branch_main', headCommitId: 'commit_0' });
+    }) as typeof fetch;
+
+    const response = await app.request('/v1/volumes', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'lix-eval', type: 'shared', driver: 'lix', size_gb: 4 }),
+    });
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ name: 'lix-eval', type: 'shared', driver: 'lix', size_gb: 4, state: 'available' });
+    // The create must land on the COLLECTION path.
+    expect(calls[0]).toMatch(/^POST \/lixvol\/v1\/orgs\/org_1\/volumes$/);
+    expect(inserted.some((values) => values.driver === 'lix' && values.state === 'pending')).toBe(true);
+    expect(updated.some((values) => values.state === 'available' && values.lixRepoId === 'lix_7')).toBe(true);
+  });
+
+  test('a daemon 404 is a diagnosable 502, never an anonymous 500', async () => {
+    stubDaemon(() => json({ error: 'volume not found', code: 'lix_not_found' }, 404));
+    const response = await app.request('/v1/volumes', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'lix-eval', type: 'shared', driver: 'lix', size_gb: 4 }),
+    });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ code: 'lix_daemon_error', daemon_status: 404 });
+    expect(updated.some((values) => values.state === 'failed')).toBe(true);
+  });
+
+  test('an unreachable daemon is 503 lix_daemon_unreachable', async () => {
+    globalThis.fetch = (async () => { throw new Error('connection refused'); }) as unknown as typeof fetch;
+    const response = await app.request('/v1/volumes', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'lix-eval', type: 'shared', driver: 'lix', size_gb: 4 }),
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: 'lix_daemon_unreachable' });
+  });
+});
+
+// ── terminal write failures reach the client as terminal ─────────────────────
+
+describe('a write the partial replica will never accept again', () => {
+  test('is 409 with retryable:false, not a retry-inviting 5xx', async () => {
+    row = lixRow();
+    stubDaemon(() => json({
+      error: 'retained logical read interests exceed configured count or byte budget',
+      code: 'LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN', cause: 'LIX_PARTIAL_READ_INTEREST_LIMIT',
+    }, 500));
+    const response = await app.request('/v1/volumes/vol_01LIX/restore', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commit_id: 'commit_x' }),
+    });
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body.code).toBe('lix_partial_replica_write_limit');
+    expect(body.retryable).toBe(false);
+  });
+});
+
+// ── availability ─────────────────────────────────────────────────────────────
+
+describe('GET /v1/volumes/availability', () => {
+  test('carries a lix key so the experimental card can be gated on it', async () => {
+    stubDaemon(() => json({ ok: true, service: 'lixvold', remoteConfigured: true }));
+    const response = await app.request('/v1/volumes/availability');
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.lix).toEqual({ enabled: true, available: true });
+    // The pre-existing keys are untouched.
+    expect(Object.keys(body).sort()).toEqual(['juicefs', 'lix', 'local', 'shared']);
+  });
+
+  test('an unreachable daemon reports available:false with a reason, not a 5xx', async () => {
+    globalThis.fetch = (async () => { throw new Error('connection refused'); }) as unknown as typeof fetch;
+    const response = await app.request('/v1/volumes/availability');
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.lix.enabled).toBe(true);
+    expect(body.lix.available).toBe(false);
+    expect(body.lix.reason).toContain('health probe');
+  });
+
+  test('an ungranted organization reports enabled:false with a reason', async () => {
+    grantEnabled = false;
+    const body = await (await app.request('/v1/volumes/availability')).json() as any;
+    expect(body.lix).toEqual({ enabled: false, available: false, reason: 'the organization has no Lix volume grant' });
+  });
+
+  test('the response satisfies the registered VolumeAvailability schema', async () => {
+    stubDaemon(() => json({ ok: true, remoteConfigured: true }));
+    const body = await (await app.request('/v1/volumes/availability')).json() as Record<string, any>;
+    const schema = COMPONENTS.VolumeAvailability as any;
+    for (const key of Object.keys(body)) expect(Object.keys(schema.properties)).toContain(key);
+    for (const key of schema.required as string[]) expect(body[key]).toBeDefined();
+    for (const key of Object.keys(body.lix)) expect(Object.keys(schema.properties.lix.properties)).toContain(key);
+  });
+});
+
+describe('Lix admission uses its own budget', () => {
+  test('an oversized Lix volume is refused with lix_volume_limit, not a shared-volume code', async () => {
+    lixVolumeCap = { sharedVolumeMaxSizeGiB: 2, sharedVolumeMaxCount: 10 };
+    const response = await app.request('/v1/volumes', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'too-big', type: 'shared', driver: 'lix', size_gb: 64 }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'lix_volume_limit' });
+    // Refused before anything was written or any daemon call was made.
+    expect(inserted).toHaveLength(0);
   });
 });

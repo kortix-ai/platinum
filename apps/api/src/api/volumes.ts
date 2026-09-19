@@ -15,9 +15,11 @@ import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath, type VolumeObjectStorage } from '../sharedVolumeStorage';
 import {
+  LixCommitOutcomeUnknownError,
   LixDaemonError,
   LixDurabilityUnprovenError,
   LixNoRemoteConfiguredError,
+  LixPartialReplicaWriteLimitError,
   LixUnsupportedOperationError,
   LixVolumeStorage,
   clampBarrierTimeout,
@@ -317,10 +319,25 @@ function lixError(c: any, error: unknown): Response | null {
   if (error instanceof LixNoRemoteConfiguredError) {
     return c.json({ error: error.message, code: error.code }, 409);
   }
+  if (error instanceof LixPartialReplicaWriteLimitError) {
+    // TERMINAL. 409, not a 5xx, precisely so no client retry loop treats an
+    // exhausted read-interest budget as a transient blip: on the live rig every
+    // subsequent write failed the same way, and an immediate retry failed too.
+    return c.json({ error: error.message, code: error.code, retryable: false, reason: error.reason }, 409);
+  }
+  if (error instanceof LixCommitOutcomeUnknownError) {
+    // The write MAY have applied. Saying either "it worked" or "it failed"
+    // would be a claim we cannot support, so the ambiguity is the answer.
+    return c.json({ error: error.message, code: error.code, outcome_known: false, reason: error.reason }, 502);
+  }
   if (error instanceof LixDaemonError) {
     // Do not reflect the daemon's own message: it is an internal component and
-    // its errors are not part of any tenant contract.
-    return c.json({ error: 'lix volume backend operation failed', code: 'lix_daemon_error' }, 502);
+    // its errors are not part of any tenant contract. The STATUS is carried,
+    // because an anonymous 500 made a misrouted control call undiagnosable.
+    if (error.status === 0) {
+      return c.json({ error: 'the Lix volume daemon is unreachable', code: 'lix_daemon_unreachable' }, 503);
+    }
+    return c.json({ error: 'lix volume backend operation failed', code: 'lix_daemon_error', daemon_status: error.status }, 502);
   }
   return null;
 }
@@ -618,10 +635,34 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // EXPERIMENTAL Lix. `enabled` is the organization grant; `available`
+    // additionally requires the PT_LIX_* coordinates to resolve (which includes
+    // the bucket/prefix isolation rules) AND the daemon to answer its health
+    // probe. The probe is bounded and non-throwing: an unreachable daemon makes
+    // this endpoint report false, never fail.
+    const lixEnabled = lixVolumesEnabled(auth.orgId, isAdmin);
+    let lixAvailable = false;
+    let lixReason: string | undefined;
+    if (!lixEnabled) {
+      lixReason = 'the organization has no Lix volume grant';
+    } else {
+      const configReason = lixBackendUnavailableReason();
+      if (configReason) {
+        lixReason = configReason;
+      } else {
+        // Probed against the daemon itself, not a volume: availability is asked
+        // before any Lix volume exists.
+        const probe = await openLixVolumeStorage(auth.orgId, 'vol_availability_probe')?.health() ?? null;
+        if (!probe?.ok) lixReason = 'the Lix volume daemon did not answer its health probe';
+        else lixAvailable = true;
+      }
+    }
+
     return c.json({
       local: { enabled: localEnabled, available: localEnabled },
       shared: { enabled: sharedEnabled, available: sharedAvailable },
       juicefs: { enabled: juicefsEnabled, available: juicefsAvailable },
+      lix: { enabled: lixEnabled, available: lixAvailable, ...(lixReason ? { reason: lixReason } : {}) },
     });
   })
 

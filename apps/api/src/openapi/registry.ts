@@ -358,6 +358,12 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       local: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
       shared: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+      lix: {
+        type: 'object',
+        description: 'EXPERIMENTAL Lix backend. `enabled` is the organization grant; `available` additionally requires the isolated PT_LIX_* configuration to resolve and the lixvold daemon to answer its health probe. `reason` is present only when `available` is false.',
+        properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' }, reason: { type: 'string' } },
+        required: ['enabled', 'available'], additionalProperties: false,
+      },
       juicefs: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
     },
     required: ['local', 'shared', 'juicefs'],
@@ -574,6 +580,24 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['error', 'code', 'operation', 'reason'],
     additionalProperties: false,
+  },
+  LixPartialReplicaWriteLimit: {
+    type: 'object',
+    description: 'HTTP 409, TERMINAL. The Lix partial replica has exhausted its retained read-interest budget (LIX_PARTIAL_READ_INTEREST_LIMIT) and will refuse every subsequent write. Measured on a live rig: an immediate retry fails identically. DO NOT RETRY — `retryable` is false.',
+    properties: {
+      error: { type: 'string' }, code: { type: 'string', enum: ['lix_partial_replica_write_limit'] },
+      retryable: { type: 'boolean', enum: [false] }, reason: { type: 'string' },
+    },
+    required: ['error', 'code', 'retryable'], additionalProperties: false,
+  },
+  LixCommitOutcomeUnknown: {
+    type: 'object',
+    description: 'HTTP 502. The Lix storage layer reported LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN: the write may or may not have been applied. Read the volume back before deciding; do not assume either outcome.',
+    properties: {
+      error: { type: 'string' }, code: { type: 'string', enum: ['lix_commit_outcome_unknown'] },
+      outcome_known: { type: 'boolean', enum: [false] }, reason: { type: 'string' },
+    },
+    required: ['error', 'code', 'outcome_known'], additionalProperties: false,
   },
   LixHistoryResponse: {
     type: 'object',

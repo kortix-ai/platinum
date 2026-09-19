@@ -97,6 +97,45 @@ export class LixNoRemoteConfiguredError extends Error {
   }
 }
 
+/**
+ * A write the partial replica will not accept again.
+ *
+ * MEASURED on a real lix-server with SDK 0.17.1: after roughly 383 small
+ * writes, a partial replica began failing EVERY subsequent write with
+ * `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping
+ * `LIX_PARTIAL_READ_INTEREST_LIMIT` ("retained logical read interests exceed
+ * configured count or byte budget"), and an immediate retry failed identically.
+ *
+ * This is TERMINAL, not transient. It is a distinct class precisely so no
+ * caller — SDK, dashboard or future CP retry loop — can mistake it for a
+ * condition worth retrying: it carries `retryable: false` all the way out to
+ * the HTTP body, and the route layer answers 409, never a 5xx that invites a
+ * retry.
+ */
+export class LixPartialReplicaWriteLimitError extends Error {
+  readonly code = 'lix_partial_replica_write_limit';
+  readonly retryable = false;
+  constructor(readonly reason: string) {
+    super('the Lix partial replica has exhausted its retained read-interest budget and will not accept further writes');
+    this.name = 'LixPartialReplicaWriteLimitError';
+  }
+}
+
+/**
+ * The daemon could not determine whether a commit applied.
+ *
+ * `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` on its own means exactly that: the write
+ * may or may not have landed. Reporting it as a clean failure would be a claim
+ * we cannot make, so it gets its own code and says `outcome_known: false`.
+ */
+export class LixCommitOutcomeUnknownError extends Error {
+  readonly code = 'lix_commit_outcome_unknown';
+  constructor(readonly reason: string) {
+    super('the Lix write completed with an unknown outcome; it may or may not have been applied');
+    this.name = 'LixCommitOutcomeUnknownError';
+  }
+}
+
 export type LixSyncStatus = {
   mode: 'partial_replica' | 'remote' | 'local_only' | string;
   state: string;
@@ -141,7 +180,36 @@ type LixCallOptions = {
   contentType?: string;
   allow404?: boolean;
   signal?: AbortSignal;
+  /** Which daemon path this call addresses. lixvold serves repository CREATE
+   * and LIST on the COLLECTION path only (`/orgs/:orgId/volumes`); addressing
+   * the volume path with a volume id makes it resolve the volume first and
+   * answer 404. Getting this wrong is not a typo — it is a 500 at create
+   * time, so the scope is explicit at every call site. */
+  scope?: 'volume' | 'collection' | 'daemon';
+  /** True only for calls that address a path INSIDE a repository. For those a
+   * daemon 404 means "no such object" and is a tenant-visible 404. For every
+   * control call a 404 means the CP addressed the daemon wrongly, which must
+   * surface as a diagnosable backend error, never as an anonymous 500. */
+  fileScoped?: boolean;
 };
+
+/** Recognise the two terminal/ambiguous write outcomes anywhere in the daemon's
+ * error payload — code, error text or a wrapped cause. */
+function classifyLixWriteFailure(payload: Record<string, any>): Error | null {
+  const haystack = [payload.code, payload.error, payload.reason, payload.cause, payload.detail]
+    .filter((part) => typeof part === 'string').join(' ');
+  if (haystack.includes('LIX_PARTIAL_READ_INTEREST_LIMIT')) {
+    return new LixPartialReplicaWriteLimitError(
+      typeof payload.error === 'string' ? payload.error : 'retained logical read interests exceed the configured count or byte budget',
+    );
+  }
+  if (haystack.includes('LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN')) {
+    return new LixCommitOutcomeUnknownError(
+      typeof payload.error === 'string' ? payload.error : 'the storage layer reported an unknown commit outcome',
+    );
+  }
+  return null;
+}
 
 function reservedPathError(path: string): SharedVolumeNotFoundError | null {
   const head = path.split('/', 1)[0];
@@ -156,15 +224,23 @@ function reservedPathError(path: string): SharedVolumeNotFoundError | null {
  * lixvold independently refuses a volume whose registered org differs.
  */
 export class LixVolumeStorage implements VolumeObjectStorage {
+  /** `<daemon>/lixvol/v1` */
+  private readonly daemonBase: string;
+  /** `<daemon>/lixvol/v1/orgs/<org>/volumes` — the COLLECTION: create + list. */
+  private readonly collectionBase: string;
+  /** `<collection>/<volumeId>` — everything addressed to one repository. */
   private readonly base: string;
 
   constructor(readonly cfg: LixBackendCfg, readonly orgId: string, readonly volumeId: string) {
-    this.base = `${cfg.daemonUrl}/lixvol/v1/orgs/${encodeURIComponent(orgId)}/volumes/${encodeURIComponent(volumeId)}`;
+    this.daemonBase = `${cfg.daemonUrl}/lixvol/v1`;
+    this.collectionBase = `${this.daemonBase}/orgs/${encodeURIComponent(orgId)}/volumes`;
+    this.base = `${this.collectionBase}/${encodeURIComponent(volumeId)}`;
   }
 
-  /** Volume-scoped daemon URL. No caller may supply a raw daemon path. */
-  private url(suffix: string, query?: Record<string, string | number | undefined>): string {
-    const url = new URL(`${this.base}${suffix}`);
+  /** Scoped daemon URL. No caller may supply a raw daemon path. */
+  private url(suffix: string, query?: Record<string, string | number | undefined>, scope: 'volume' | 'collection' | 'daemon' = 'volume'): string {
+    const root = scope === 'collection' ? this.collectionBase : scope === 'daemon' ? this.daemonBase : this.base;
+    const url = new URL(`${root}${suffix}`);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined) url.searchParams.set(key, String(value));
     }
@@ -181,7 +257,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     const headers = this.headers(opts.json !== undefined ? { 'content-type': 'application/json' } : opts.contentType ? { 'content-type': opts.contentType } : undefined);
     let response: Response;
     try {
-      response = await fetch(this.url(suffix, opts.query), {
+      response = await fetch(this.url(suffix, opts.query, opts.scope ?? 'volume'), {
         method,
         headers,
         body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body ?? undefined,
@@ -206,7 +282,18 @@ export class LixVolumeStorage implements VolumeObjectStorage {
       );
     }
     if (response.status === 409 && daemonCode === 'lix_no_remote_configured') throw new LixNoRemoteConfiguredError();
-    if (response.status === 404) throw new SharedVolumeNotFoundError('lix volume object not found');
+    // A terminal or ambiguous write outcome is named before any generic
+    // mapping, so it never degrades into "lix daemon returned 500".
+    const writeFailure = classifyLixWriteFailure(payload);
+    if (writeFailure) throw writeFailure;
+    // Only a call INSIDE a repository can legitimately 404 "no such object". A
+    // 404 on a control call means we addressed the daemon wrongly; surfacing
+    // that as a tenant-facing not-found made a misrouted create escape as an
+    // anonymous 500, which is exactly what this branch exists to prevent.
+    if (response.status === 404) {
+      if (opts.fileScoped) throw new SharedVolumeNotFoundError('lix volume object not found');
+      throw new LixDaemonError(404, daemonCode, `lix daemon answered 404 for control operation ${method} ${suffix || '/'}`);
+    }
     throw new LixDaemonError(response.status, daemonCode, typeof payload.error === 'string' ? payload.error : `lix daemon returned ${response.status}`);
   }
 
@@ -230,14 +317,14 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   async put(path: string, body: Response, contentType?: string): Promise<number> {
     const clean = this.path(path);
     const result = await this.json<{ sizeBytes?: number; commitId?: string }>('PUT', '/files', {
-      query: { path: clean }, body: body.body, contentType: contentType ?? 'application/octet-stream',
+      query: { path: clean }, body: body.body, contentType: contentType ?? 'application/octet-stream', fileScoped: true,
     });
     return Number(result.sizeBytes ?? 0);
   }
 
   async stat(path: string): Promise<VolumeObjectStat | null> {
     const clean = this.path(path);
-    const response = await this.call('GET', '/files/stat', { query: { path: clean }, allow404: true });
+    const response = await this.call('GET', '/files/stat', { query: { path: clean }, allow404: true, fileScoped: true });
     if (!response) return null;
     const stat = await response.json() as { type?: string; sizeBytes?: number; etag?: string; lastModified?: string };
     return {
@@ -250,7 +337,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
 
   async readableStream(path: string): Promise<ReadableStream<Uint8Array>> {
     const clean = this.path(path);
-    const response = await this.call('GET', '/files', { query: { path: clean } });
+    const response = await this.call('GET', '/files', { query: { path: clean }, fileScoped: true });
     const stream = response!.body;
     if (!stream) throw new SharedVolumeNotFoundError('lix volume object not found');
     return stream;
@@ -259,7 +346,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   async list(path = '', cursor?: string, limit = 100): Promise<SharedVolumeListPage> {
     const clean = this.path(path, { allowEmpty: true });
     const page = await this.json<{ entries?: Array<{ path: string; type?: string; sizeBytes?: number; etag?: string; lastModified?: string }>; nextCursor?: string }>(
-      'GET', '/files/list', { query: { path: clean, cursor, limit } },
+      'GET', '/files/list', { query: { path: clean, cursor, limit }, fileScoped: true },
     );
     return {
       entries: (page.entries ?? [])
@@ -280,7 +367,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   async mkdir(path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
     const clean = this.path(path);
     await guard();
-    await this.json('POST', '/files/mkdir', { json: { path: clean } });
+    await this.json('POST', '/files/mkdir', { json: { path: clean }, fileScoped: true });
   }
 
   async remove(path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<boolean> {
@@ -288,7 +375,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     const existing = await this.stat(clean);
     if (!existing) return false;
     await guard();
-    const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: false } });
+    const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: false }, fileScoped: true });
     return result.deleted === true || Number(result.deleted ?? 0) > 0;
   }
 
@@ -305,7 +392,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     void maxObjects;
     const clean = this.path(path, { allowEmpty: true });
     await guard();
-    const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: true } });
+    const result = await this.json<{ deleted?: boolean | number }>('DELETE', '/files', { json: { path: clean, recursive: true }, fileScoped: true });
     if (typeof result.deleted === 'number') return result.deleted;
     return result.deleted ? 1 : 0;
   }
@@ -314,7 +401,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     const source = this.path(sourcePath);
     const destination = this.path(destinationPath);
     await guard();
-    await this.json('POST', '/files/copy', { json: { sourcePath: source, destinationPath: destination } });
+    await this.json('POST', '/files/copy', { json: { sourcePath: source, destinationPath: destination }, fileScoped: true });
   }
 
   /** Atomic: lixvold performs a single `UPDATE lix_file SET path`. */
@@ -322,7 +409,7 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     const source = this.path(sourcePath);
     const destination = this.path(destinationPath);
     await guard();
-    await this.json('POST', '/files/move', { json: { sourcePath: source, destinationPath: destination } });
+    await this.json('POST', '/files/move', { json: { sourcePath: source, destinationPath: destination }, fileScoped: true });
   }
 
   // ── staged uploads ─────────────────────────────────────────────────────
@@ -346,20 +433,20 @@ export class LixVolumeStorage implements VolumeObjectStorage {
   async putStaged(uploadId: string, body: Response, contentType?: string): Promise<number> {
     const staging = this.stagingPath(uploadId);
     const result = await this.json<{ sizeBytes?: number }>('PUT', '/files', {
-      query: { path: staging }, body: body.body, contentType: contentType ?? 'application/octet-stream',
+      query: { path: staging }, body: body.body, contentType: contentType ?? 'application/octet-stream', fileScoped: true,
     });
     return Number(result.sizeBytes ?? 0);
   }
 
   async discardStaged(uploadId: string): Promise<void> {
-    await this.call('DELETE', '/files', { json: { path: this.stagingPath(uploadId), recursive: false }, allow404: true });
+    await this.call('DELETE', '/files', { json: { path: this.stagingPath(uploadId), recursive: false }, allow404: true, fileScoped: true });
   }
 
   async commitStaged(uploadId: string, path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
     const staging = this.stagingPath(uploadId);
     const destination = this.path(path);
     await guard();
-    await this.json('POST', '/files/move', { json: { sourcePath: staging, destinationPath: destination } });
+    await this.json('POST', '/files/move', { json: { sourcePath: staging, destinationPath: destination }, fileScoped: true });
   }
 
   /** Reap abandoned staged uploads for THIS volume. The object backend reaps a
@@ -372,12 +459,12 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     let removed = 0;
     for (let page = 0; page < maxPages; page += 1) {
       const listed = await this.json<{ entries?: Array<{ path: string; lastModified?: string }>; nextCursor?: string }>(
-        'GET', '/files/list', { query: { path: LIX_STAGING_DIR, cursor, limit: pageSize } },
+        'GET', '/files/list', { query: { path: LIX_STAGING_DIR, cursor, limit: pageSize }, fileScoped: true },
       );
       for (const entry of listed.entries ?? []) {
         if (!entry.lastModified) continue;
         if (new Date(entry.lastModified).getTime() >= cutoff.getTime()) continue;
-        await this.call('DELETE', '/files', { json: { path: entry.path, recursive: false }, allow404: true });
+        await this.call('DELETE', '/files', { json: { path: entry.path, recursive: false }, allow404: true, fileScoped: true });
         removed += 1;
       }
       cursor = listed.nextCursor;
@@ -489,10 +576,40 @@ export class LixVolumeStorage implements VolumeObjectStorage {
 
   // ── Lix-native surface (no object-store equivalent) ────────────────────
 
+  /**
+   * Create the repository.
+   *
+   * lixvold serves create on the COLLECTION path only — `POST
+   * /lixvol/v1/orgs/:orgId/volumes`, with the volume id in the BODY. Posting to
+   * the volume path (`.../volumes/<id>`) makes the daemon resolve the volume
+   * first and answer 404 `lix_not_found`, which is not a hypothetical: it was
+   * observed against the live daemon and surfaced through the CP as a 500 that
+   * left the row in `state='failed'`. `scope: 'collection'` is what keeps this
+   * correct, and a test pins the exact URL.
+   */
   async createRepository(input: { sizeBytes: number; inodeQuota?: number | null }): Promise<{ volumeId: string; repoPath?: string; lixId?: string }> {
     return await this.json('POST', '', {
+      scope: 'collection',
       json: { orgId: this.orgId, volumeId: this.volumeId, sizeBytes: input.sizeBytes, inodeQuota: input.inodeQuota ?? null },
     });
+  }
+
+  /**
+   * Daemon liveness for the availability endpoint.
+   *
+   * Deliberately bounded and non-throwing: an availability probe must never
+   * hang a tenant request or turn an unreachable daemon into a 5xx. It is
+   * daemon-scoped, so it works before any volume exists.
+   */
+  async health(timeoutMs = 2_000): Promise<{ ok: boolean; remoteConfigured: boolean } | null> {
+    try {
+      const payload = await this.json<Record<string, any>>('GET', '/health', {
+        scope: 'daemon', signal: AbortSignal.timeout(timeoutMs),
+      });
+      return { ok: payload.ok === true, remoteConfigured: payload.remoteConfigured === true };
+    } catch {
+      return null;
+    }
   }
 
   async info(): Promise<{ usageBytes: number; objectCount: number; inodeCount: number; branchId: string | null; headCommitId: string | null }> {
