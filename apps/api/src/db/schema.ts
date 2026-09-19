@@ -3855,3 +3855,65 @@ export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
   pk:              primaryKey({ columns: [t.orgId, t.meter, t.usageTs] }),
   quantityCk:      check('billing_usage_export_rollup_quantity_ck', sql`${t.deliveredQuantity} > 0 and ${t.deliveredEvents} > 0`),
 }));
+
+// ── Volume metering ──────────────────────────────────────────────────────────
+// See drizzle/migrations/0108_volume_metering.sql for the model. In short: one
+// customer-facing product, one rate, quantity is provisioned capacity. Rows are
+// written by database triggers on volumes / volume_snapshots, never by the API,
+// so a transition cannot be lost by a control-plane crash between the two.
+
+/** One open row per resource while it is billable; closed on every change that
+ *  moves the bill, and deleted once fully settled. */
+export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
+  id:              bigserial('id', { mode: 'number' }).primaryKey(),
+  orgId:           text('org_id').notNull().references(() => bauthOrganization.id),
+  resourceId:      text('resource_id').notNull(),
+  resourceKind:    text('resource_kind').notNull(),     // volume | volume_snapshot
+  sourceKind:      text('source_kind').notNull(),       // volumes | volume_snapshots
+  billableBytes:   bigint('billable_bytes', { mode: 'number' }).notNull(),
+  startedAt:       timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt:         timestamp('ended_at', { withTimezone: true }),
+  settledThrough:  timestamp('settled_through', { withTimezone: true }).notNull(),
+  lastAttemptAt:   timestamp('last_attempt_at', { withTimezone: true }).notNull(),
+}, (t) => ({
+  openUq:  uniqueIndex('volume_billing_intervals_open_uq').on(t.sourceKind, t.resourceId).where(sql`${t.endedAt} is null`),
+  pending: index('volume_billing_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
+}));
+
+/** Frozen settings at a moment. Settlement reads the epoch covering the slice,
+ *  so changing a price never reprices history. */
+export const volumeBillingConfigEpochs = pgTable('volume_billing_config_epochs', {
+  id:          bigserial('id', { mode: 'number' }).primaryKey(),
+  effectiveAt: timestamp('effective_at', { withTimezone: true }).notNull(),
+  settings:    jsonb('settings').notNull(),
+}, (t) => ({
+  timeIdx: index('volume_billing_config_epochs_time_idx').on(t.effectiveAt, t.id),
+}));
+
+/** One receipt per resource per UTC day. cost_numerator holds byte-milliseconds
+ *  exactly, so settling a day in several passes cannot drift; amount_micros is
+ *  its floor and is the only figure ever debited. */
+export const volumeBillingUsage = pgTable('volume_billing_usage', {
+  orgId:               text('org_id').notNull().references(() => bauthOrganization.id),
+  resourceId:          text('resource_id').notNull(),
+  resourceKind:        text('resource_kind').notNull(),
+  usageDay:            text('usage_day').notNull(),     // YYYY-MM-DD, UTC
+  costNumerator:       numeric('cost_numerator').notNull(),
+  chargeableNumerator: numeric('chargeable_numerator').notNull(),
+  gibHours:            numeric('gib_hours').notNull(),
+  exactMicros:         numeric('exact_micros').notNull(),
+  chargeableMicros:    numeric('chargeable_micros').notNull(),
+  amountMicros:        bigint('amount_micros', { mode: 'number' }).notNull(),
+  debitedMicros:       bigint('debited_micros', { mode: 'number' }).notNull(),
+  /** False once a day was built from anything but one contiguous run at one
+   *  size and one price — where an invoice dispute starts. */
+  uniform:             boolean('uniform').notNull(),
+  lastBytes:           bigint('last_bytes', { mode: 'number' }).notNull(),
+  lastRate:            numeric('last_rate').notNull(),
+  startedAt:           timestamp('started_at', { withTimezone: true }).notNull(),
+  settledThrough:      timestamp('settled_through', { withTimezone: true }).notNull(),
+}, (t) => ({
+  pk:     primaryKey({ columns: [t.orgId, t.resourceKind, t.resourceId, t.usageDay] }),
+  orgDay: index('volume_billing_usage_org_day_idx').on(t.orgId, t.usageDay),
+  dayIdx: index('volume_billing_usage_day_idx').on(t.usageDay),
+}));

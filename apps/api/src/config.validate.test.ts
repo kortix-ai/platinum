@@ -294,6 +294,11 @@ describe('the validation hook itself', () => {
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
+      // One rate for every Volume, and one for the snapshots they leave behind.
+      // Both are money keys with an integer-microdollar validator, because a
+      // fractional rate rounds to zero and would silently bill storage free.
+      'billing.volume_gib_hour_micros',
+      'billing.volume_snapshot_gib_hour_micros',
       // Closed enum. An unrecognised value must be refused at write time rather
       // than coerced at read time: this key decides whether usage is metered at
       // all, and a typo that silently fell back to a default would either meter

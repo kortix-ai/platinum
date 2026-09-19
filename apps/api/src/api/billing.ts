@@ -27,6 +27,7 @@ import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
@@ -1266,6 +1267,18 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Metered-usage roll-up (moved from server.ts to consolidate /v1/billing).
   // Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
+  // Volume + volume-snapshot metering. Separate from /usage because volumes
+  // keep their own interval ledger and never write usage_events, and because
+  // metered and debited must stay two numbers: while the meter runs with
+  // enforcement off, debited is 0 and a single "cost" would hide that.
+  .get('/volume-usage', async (c) => {
+    const auth = c.get('auth');
+    const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
+    const sinceMs = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    const untilMs = finiteInt(c.req.query('until_ms'), { ...sinceBounds(), fallback: undefined });
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 1000, fallback: undefined });
+    return c.json(await getVolumeUsage(orgId, { sinceMs, untilMs, limit }));
+  })
   .get('/usage', async (c) => {
     const auth = c.get('auth');
     // `?since_ms=9999999999999999` used to reach `new Date(ms).toISOString()` and

@@ -734,6 +734,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // rate silently bills FREE. min stays 0 (a free resource is a valid policy).
   'pricing.cpu_second_micros':       { type: 'number', default: 9, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
   'pricing.ram_gib_second_micros':   { type: 'number', default: 3,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
+  // VOLUME METERING. One rate for every Volume: a tenant picks a name and a
+  // capacity, never the engine behind it, so the engine must not reach the
+  // invoice. Quantity is PROVISIONED capacity — an idle volume costs what a
+  // full one costs — which is why no telemetry can make this bill drift.
+  // Both default to 0: turning the flag on meters without charging until an
+  // operator sets a price, and enrollment never back-bills.
+  'billing.volume_gib_hour_micros':          { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per provisioned Volume GiB-hour, detached volumes included. One rate for every engine and for legacy rows.', validate: validateMicrosPrice('per GiB-hour') },
+  'billing.volume_snapshot_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored Volume snapshot GiB-hour. A snapshot reserves no capacity, so this meters the bytes it actually holds.', validate: validateMicrosPrice('per GiB-hour') },
   'pricing.storage_gb_hour_micros':  { type: 'number', default: 72, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
   // Per REQUEST, not per second — the unit a cell runtime is billed in. A
   // hibernated cell burns no CPU and no RAM, so cpu/ram/storage all meter it at
@@ -918,6 +926,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
+  'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter and charge for Volumes and their snapshots. Rates default to 0, so ON alone meters without charging; flags.billing_enforced separately controls whether credits are deducted. Enrollment starts now and never back-bills.' },
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
   // Shared Volumes are deliberately a second, rollout gate beneath the
   // volume master switch. A local volume remains available to every org that
@@ -1406,6 +1415,9 @@ export const K = {
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
   PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
+  BILL_VOLUMES:     'flags.bill_volumes',
+  VOLUME_PRICE:     'billing.volume_gib_hour_micros',
+  VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
   SHARED_VOLUMES_ENABLED: 'flags.shared_volumes_enabled',
   SHARED_VOLUME_CREATION_ENABLED: 'flags.shared_volume_creation_enabled',
   SHARED_VOLUME_RW_MOUNTS_ENABLED: 'flags.shared_volume_rw_mounts_enabled',
