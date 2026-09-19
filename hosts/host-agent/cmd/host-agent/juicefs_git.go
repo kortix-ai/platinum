@@ -2332,16 +2332,64 @@ func juicefsGitMerge(p juicefsGitRequest, sourceBranch, targetBranch, expectedTa
 	return map[string]any{"projectId": p.ProjectID, "mergeId": p.MergeID, "sourceBranch": sourceBranch, "targetBranch": targetBranch, "commit": strings.TrimSpace(string(merged)), "tree": strings.TrimSpace(string(tree)), "merged": true}, nil
 }
 
+// errJuiceFSGitBranchMoved reports that the canonical branch is neither where
+// the workspace last left it nor already at the requested commit. That is a
+// product-visible conflict for the caller to resolve, never a host fault.
+var errJuiceFSGitBranchMoved = errors.New("canonical Git branch moved under the workspace")
+
+// juicefsGitRewindCanonicalBranch points the project's branch at an earlier
+// checkpoint, under a lease on the exact commit the workspace believes the
+// branch holds. Already being at the target is success, so a replayed restore
+// is idempotent rather than a false conflict.
+func juicefsGitRewindCanonicalBranch(ctx context.Context, gitDir, dir, bare string, state juicefsGitWorkspace, commit string) error {
+	ref := "refs/heads/" + state.Branch
+	current, err := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return errors.New("canonical Git branch is unavailable for restore")
+	}
+	canonical := strings.TrimSpace(string(current))
+	if canonical == commit {
+		return nil
+	}
+	if canonical != state.HeadCommit {
+		return errJuiceFSGitBranchMoved
+	}
+	env := []string{"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=remote.platinum.url", "GIT_CONFIG_VALUE_0=" + bare, "GIT_CONFIG_KEY_1=protocol.file.allow", "GIT_CONFIG_VALUE_1=always"}
+	if _, err := juicefsGitRun(ctx, gitDir, dir, env, "push", "--atomic", "platinum", commit+":"+ref, "--force-with-lease="+ref+":"+canonical); err != nil {
+		readback, readErr := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", ref+"^{commit}")
+		if readErr != nil {
+			return juicefsPostEffectUncertain("Git workspace restore canonical rewind", err)
+		}
+		if strings.TrimSpace(string(readback)) == commit {
+			return nil
+		}
+		return errJuiceFSGitBranchMoved
+	}
+	return nil
+}
+
 func juicefsGitRestore(p juicefsGitRequest, commit string) (map[string]any, error) {
 	if commit == "" || len(commit) > 128 || strings.ContainsAny(commit, "\r\n\x00 ") {
 		return nil, errors.New("invalid Git checkpoint commit")
 	}
-	return withJuiceFSGitWorkspace(p, func(ctx context.Context, gitDir, dir string, state juicefsGitWorkspace, _ string) (map[string]any, error) {
+	return withJuiceFSGitWorkspace(p, func(ctx context.Context, gitDir, dir string, state juicefsGitWorkspace, bare string) (map[string]any, error) {
 		if p.ExpectedHead != "" && p.ExpectedHead != state.HeadCommit {
 			return map[string]any{"workspaceId": state.WorkspaceID, "projectId": state.ProjectID, "checkpointId": p.CheckpointID, "conflicted": true}, nil
 		}
 		if _, err := juicefsGitRun(ctx, gitDir, dir, nil, "cat-file", "-e", commit+"^{commit}"); err != nil {
 			return nil, errors.New("Git checkpoint commit is unavailable")
+		}
+		// Move the canonical branch back with the worktree. A restore that only
+		// rewound local HEAD left the project's branch ahead of the workspace,
+		// and every later checkpoint was then rejected and reported as a
+		// conflict, because its force-with-lease named a commit the branch no
+		// longer pointed at. The rewound checkpoints are not lost: each one is
+		// pinned by the durable operation ref its push wrote atomically.
+		if err := juicefsGitRewindCanonicalBranch(ctx, gitDir, dir, bare, state, commit); err != nil {
+			if errors.Is(err, errJuiceFSGitBranchMoved) {
+				return map[string]any{"workspaceId": state.WorkspaceID, "projectId": state.ProjectID, "checkpointId": p.CheckpointID, "conflicted": true}, nil
+			}
+			return nil, err
 		}
 		if _, err := juicefsGitRun(ctx, gitDir, dir, nil, "reset", "--hard", commit); err != nil {
 			return nil, juicefsPostEffectUncertain("Git workspace restore reset", err)
