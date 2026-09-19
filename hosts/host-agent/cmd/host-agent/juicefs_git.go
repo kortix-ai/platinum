@@ -2115,8 +2115,21 @@ func juicefsGitDelete(p juicefsGitRequest, retainUntil time.Time) (map[string]an
 	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
 	_, bareErr := juicefsGitOpenBare(bareCtx, c, p.ProjectID, p.OrganizationID)
 	cancelBare()
+	// A workspace whose create failed before the canonical repository existed
+	// has no bare identity to prove, and demanding one made it undeletable
+	// forever — which permanently strands its sandbox, because a sandbox may
+	// own only one live workspace. Accept the missing project only when the
+	// whole project namespace is positively absent: there is then no hidden
+	// metadata to reach, no other tenant's repository to confuse it with, and
+	// no project quota to account against. Any other identity failure, an
+	// absence that cannot be proven included, still refuses.
+	uninitializedProject := false
 	if bareErr != nil {
-		return nil, bareErr
+		absent, absentErr := juicefsConfinedRelativeAbsent(c, []string{"system", "git", p.ProjectID + ".git"})
+		if absentErr != nil || !absent {
+			return nil, bareErr
+		}
+		uninitializedProject = true
 	}
 	var state juicefsGitWorkspace
 	stateLoaded := true
@@ -2149,8 +2162,12 @@ func juicefsGitDelete(p juicefsGitRequest, retainUntil time.Time) (map[string]an
 		// confined skip-trash cleanup above is followed by an exact quota/summary
 		// readback. We deliberately do not put these values in the delete result;
 		// CP consumes project usage only through the separate evidence command.
-		if _, err := juicefsGitProjectEvidence(c, p); err != nil {
-			return nil, juicefsPostEffectUncertain("Git workspace purge accounting", err)
+		// An absent project has no directory to summarize and no quota to read
+		// back, so requiring the readback would only reintroduce the refusal.
+		if !uninitializedProject {
+			if _, err := juicefsGitProjectEvidence(c, p); err != nil {
+				return nil, juicefsPostEffectUncertain("Git workspace purge accounting", err)
+			}
 		}
 		if err := os.Remove(juicefsGitWorkspaceStatePath(p.WorkspaceID)); err != nil && !os.IsNotExist(err) {
 			return nil, juicefsPostEffectUncertain("Git workspace purge durable evidence", err)
