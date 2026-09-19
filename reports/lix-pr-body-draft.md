@@ -25,8 +25,10 @@ every other driver are unchanged.
   acknowledgement does not say so.
 - **Two replicas writing the same file: one side's bytes were discarded**, and neither
   client was told which. Concurrent writers are the core promise of a shared volume.
-- **A partial replica stopped accepting writes after 383 small files**, with a
-  non-retryable error; an immediate retry failed identically.
+- **A server-backed volume is permanently destroyed at about 350 files.** Through the
+  mount, 16-byte files failed first at file #350 — at 87 KB, so it is a retained-read count
+  limit, not a byte limit. Afterwards writes, deletes **and reads** all fail, at the mount
+  and at the daemon, and deleting files does not recover it. Sync still reports healthy.
 - **`syncHealth()` reported `running` with no failures while the server was completely
   down.** The only health signal the SDK offers is not one.
 - **Small files cost 66 ms each at the daemon and 23 ms through the mount, with 122x
@@ -36,7 +38,10 @@ every other driver are unchanged.
 
 Two things the evidence does *not* support, and which earlier drafts got wrong: a replica
 held open across a server outage does reconnect and converge (proven 9 ms after the server
-returned), and the capacity cliff is recoverable by deleting content.
+returned), and the local capacity cliff is recoverable by deleting content. The
+partial-replica wedge is not.
+
+Attaching a volume to a server also costs ~10x the median write latency and ~25x the p95.
 
 Operationally: the server publishes **no release tag** — `ghcr.io/opral/lix-server:latest`
 is a 404 — so it cannot be pinned against the SDK version we pinned; a replica is
