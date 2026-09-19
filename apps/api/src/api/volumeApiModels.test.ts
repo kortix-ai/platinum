@@ -108,7 +108,7 @@ test('snapshot deletion contract retains the parent volume id', async () => {
 test('durability is published for every storage implementation, and states what is NOT true', () => {
   const remote = { class: 'remote-object-store', acknowledged_writes: 'accepted-by-the-remote-object-store',
     replicated: 'unavailable', scope: 'single-region-single-bucket', buffered_writes: 'not-observable',
-    atomic_multi_file_snapshot: false, barrier_supported: true, verification: 'barrier' };
+    atomic_multi_file_snapshot: false, barrier_supported: true, verification: 'barrier' } as const;
   expect(volumeDurability({ type: 'shared', driver: 'juicefs' })).toEqual(remote);
   // Both shared implementations put an acknowledged write in the same remote
   // store. The difference between them is a consistency question, answered by
@@ -123,7 +123,7 @@ test('durability is published for every storage implementation, and states what 
     // a documented code rather than answered with a receipt that attests
     // nothing.
     barrier_supported: false, verification: 'unavailable',
-  };
+  } as const;
   expect(volumeDurability({ type: 'local', driver: 'local' })).toEqual(onOneMachine);
   // A row written before `driver` was non-null is the same product.
   expect(volumeDurability({ type: 'local', driver: null })).toEqual(onOneMachine);

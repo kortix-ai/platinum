@@ -70,10 +70,17 @@ a `D3`-rung table across them is permitted because both reach D3 and both measur
 | `api-sync` | poll volume state + `GET /:id/attachments` until the write is visible — this is the V2 probe |
 | `api-checkpoint` | `POST /:id/snapshots`, poll to ready, `POST /:id/snapshots/:sid/restore` |
 
-There is **no barrier endpoint** in the control plane today (`apps/api/src/api/volumes.ts`
-exposes no `/barrier` or `/sync-status` route). The harness therefore implements the
-barrier as *polling to first-visible-bytes* and labels the metric
-`v2_visible_api_ms (polled)`. It does not claim to have measured a barrier primitive.
+`POST /v1/volumes/:id/barriers` and `GET /v1/volumes/:id/sync` now exist, but they do
+**not** replace this probe and the harness still polls. The barrier is a *verification*
+primitive, not a flush: an acknowledged `close()`/`fsync()` is already accepted by the
+durable store, so the receipt proves WHAT IS COVERED and cannot be timed as "how long
+until the bytes are safe" — that interval is zero by construction and measuring it would
+produce a number that means nothing.
+
+Visibility is a different question with a real latency, and only polling answers it. The
+metric therefore stays `v2_visible_api_ms (polled)` and still does not claim to be a
+barrier measurement. A barrier rung would measure control-plane round-trip time, which
+belongs in the API ladder, not in the durability ladder.
 
 ### 3.2 In-sandbox filesystem (`fsload/`)
 Runs **inside** a sandbox against a mounted volume. An HTTP benchmark is not a mounted
