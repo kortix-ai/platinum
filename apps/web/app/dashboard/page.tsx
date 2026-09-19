@@ -8356,7 +8356,12 @@ function LixSyncPanel({ api, volume }) {
           h('thead', { className: 'text-zinc-500' }, h('tr', null, h('th', null, 'commit'), h('th', null, 'path'), h('th', null, 'message'), h('th', null, 'created'))),
           h('tbody', { className: 'divide-y divide-zinc-900' }, history.map((e, i) => h('tr', { key: e.commit_id || i },
             h('td', { className: 'font-mono text-zinc-300' }, String(e.commit_id ?? '—').slice(0, 16)),
-            h('td', { className: 'font-mono text-zinc-500 max-w-[220px] truncate', title: e.path || '' }, e.path || '—'),
+            // A removal has a null `path`; the name is in `previous_path`, and
+            // `affected_path` is the backend's resolution of the two. A null
+            // previous_path can also mean WITHHELD, so nothing here reads it
+            // as "this file was created from nothing".
+            h('td', { className: 'font-mono text-zinc-500 max-w-[220px] truncate', title: e.affected_path || e.path || '' },
+              e.affected_path || e.path || e.previous_path || '—'),
             h('td', { className: 'text-zinc-400 max-w-[220px] truncate', title: e.change_type || '' }, e.change_type || '—'),
             h('td', { className: 'text-zinc-500' }, e.created_at ? fmtDate(e.created_at) : '—'))))),
         ));

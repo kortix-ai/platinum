@@ -39,7 +39,10 @@ beforeAll(() => {
       if (url.pathname === '/v1/volumes/vol_silent/sync/barrier') return json(200, { commit_id: 'c9', elapsed_ms: 11 });
       if (url.pathname === '/v1/volumes/vol_lix/history') {
         return json(200, { volume_id: 'vol_lix', entries: [
-          { commit_id: 'c9', previous_commit_id: 'c4', change_type: 'modified', path: 'a.txt', previous_path: 'a.txt', size_bytes: 41, is_checkpoint: true, created_at: '2026-09-19T00:00:00Z' },
+          { commit_id: 'c9', previous_commit_id: 'c4', change_type: 'modified', path: 'a.txt', previous_path: 'a.txt', affected_path: 'a.txt', size_bytes: 41, is_checkpoint: true, created_at: '2026-09-19T00:00:00Z' },
+          // A removal: `path` is null and the name lives in previous_path.
+          // The column must show the file, not a dash.
+          { commit_id: 'c8', previous_commit_id: 'c7', change_type: 'removed', path: null, previous_path: 'gone.txt', affected_path: 'gone.txt', created_at: '2026-09-19T00:00:00Z' },
         ] });
       }
       if (url.pathname === '/v1/volumes/vol_lix/branches' && req.method === 'GET') {
@@ -123,6 +126,9 @@ describe('pt volume sync|history|branches|restore (EXPERIMENTAL lix driver)', ()
     expect(h.out).toContain('modified');
     expect(h.out).toContain('41');
     expect(h.out).toContain('yes');          // is_checkpoint
+    // The removal names the file it removed rather than rendering a dash.
+    expect(h.out).toContain('removed');
+    expect(h.out).toContain('gone.txt');
     const b = await pt(['volume', 'branches', 'list', 'vol_lix']);
     expect(b.code).toBe(0);
     expect(b.out).toContain('HEAD');

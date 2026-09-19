@@ -404,7 +404,10 @@ const LIX_SYNC_COLS: Column[] = [
 const LIX_HISTORY_COLS: Column[] = [
   { key: 'commit_id', header: 'commit', get: (r) => r.commit_id ?? '-' },
   { key: 'change_type', header: 'change', get: (r) => r.change_type ?? '-' },
-  { key: 'path', get: (r) => r.path ?? '-' },
+  // `path` is null on a removal and the name that went away is in
+  // `previous_path`, so the column shows the backend's `affected_path` —
+  // "which file is this row about" — rather than a dash for every delete.
+  { key: 'affected_path', header: 'path', get: (r) => r.affected_path ?? r.path ?? r.previous_path ?? '-' },
   { key: 'size_bytes', header: 'bytes', get: (r) => r.size_bytes ?? '-' },
   { key: 'is_checkpoint', header: 'checkpoint', get: (r) => (r.is_checkpoint === true ? 'yes' : '-') },
   { key: 'created_at', header: 'created', get: (r) => r.created_at ?? '-' },

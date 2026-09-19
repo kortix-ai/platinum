@@ -118,7 +118,9 @@ control plane's own refusal verbatim rather than guessing.
 `seed.sh` does not stop at "uploaded": it downloads each file back and compares
 it with the fixture byte for byte, and **exits non-zero** if any upload or
 read-back fails, saying the rig is not seeded. A partial seed is never reported
-as a seeded rig.
+as a seeded rig. Seeding twice without a `./reset.sh` in between currently fails
+on the second run (see the re-upload row in Troubleshooting); that is a real
+backend limitation the seed surfaces rather than hides.
 
 ## The barrier refuses here, on purpose
 
@@ -168,6 +170,6 @@ from the server side (a temporary Next route that 302s to `/dashboard` with a
 | `lix_no_remote_configured` from the barrier | expected: no `PT_LIX_SERVER_URL` is set |
 | `409 lix_volume_limit` on create | the org override has no `sharedVolumeMaxSizeGiB`; the free-tier allowance is 0 GiB |
 | `409 lix_unsupported_operation` from resize | by design: `lixvold` registers a repository size at creation and exposes no quota mutation, so a Lix volume cannot be resized in place. The `reason` field carries the limitation verbatim. |
-| an uploaded file is missing from `GET /history` | known defect at the time of writing: a direct upload is staged under the reserved `.ptstaging/` prefix and renamed into place, so the history row carries a reserved `previous_path` and the reserved-namespace filter drops the whole row. The file itself is fine; only its history row is suppressed. |
+| re-uploading an existing path 502s with `daemon_status: 409` | known defect at the time of writing: a direct upload is staged under the reserved `.ptstaging/` prefix and **renamed** into place, and the daemon refuses a rename onto an existing destination (`lix_destination_exists`). A direct `PUT` over an existing file in the daemon succeeds, so the limitation is the rename step, not overwrite itself. Consequence: uploads are not idempotent and `seed.sh` is not re-runnable — run `./reset.sh` first. |
 | `check.sh` reports 2 listeners | a second control plane co-bound the port (`SO_REUSEPORT`); results would be split between them |
 | schema looks incomplete | lane 2 was not applied; run `./reset.sh` |

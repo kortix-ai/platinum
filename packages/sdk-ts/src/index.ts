@@ -376,12 +376,27 @@ export interface LixBarrierOptions {
   timeoutMs?: number;
 }
 
-/** One history entry. Paths are tenant-relative, like every other volume API. */
+/**
+ * One history entry. Paths are tenant-relative, like every other volume API.
+ *
+ * `path` is null on a removal; `previous_path` carries the name that went away.
+ * Use `affected_path` — the backend's `path ?? previous_path` — when you just
+ * want "which file is this row about".
+ *
+ * A null `previous_path` does NOT mean the file was created from nothing. The
+ * backend also nulls it when the real predecessor was an internal path (a
+ * direct upload is staged under a reserved prefix and renamed into place), so
+ * null means "no previous path OR withheld". Never render or infer "created"
+ * from it; read `change_type` instead.
+ */
 export interface LixHistoryEntry {
   commit_id: string;
   previous_commit_id?: string | null;
   path?: string | null;
+  /** Null when absent OR withheld — see the note above. */
   previous_path?: string | null;
+  /** `path ?? previous_path`, null only when the backend supplied neither. */
+  affected_path?: string | null;
   change_type?: string;
   size_bytes?: number;
   is_checkpoint?: boolean;
