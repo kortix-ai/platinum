@@ -65,12 +65,20 @@ beforeAll(async () => {
   originalFlags = {
     [K.VOLUMES_ENABLED]: cfgJson(K.VOLUMES_ENABLED),
     [K.LOCAL_VOLUMES_ENABLED]: cfgJson(K.LOCAL_VOLUMES_ENABLED),
+    [K.VOLUME_CAPACITY_MAX_GIB]: cfgJson(K.VOLUME_CAPACITY_MAX_GIB),
   };
   await setConfig(K.VOLUMES_ENABLED, true, 'localVolumeQuota.int.test');
   await setConfig(K.LOCAL_VOLUMES_ENABLED, true, 'localVolumeQuota.int.test');
   await setConfig(K.LOCAL_VOLUME_CREATION_ENABLED, true, 'localVolumeQuota.int.test');
   await setConfig(K.LOCAL_VOLUME_HOST_MIN_FREE_GIB, 50, 'localVolumeQuota.int.test');
   await setConfig(K.LOCAL_VOLUME_HOST_MIN_FREE_PCT, 15, 'localVolumeQuota.int.test');
+  // The engine-independent product ceiling (limits.volume_capacity_max_gib,
+  // default 5 GiB) sits AHEAD of every per-engine cap, so at its default it
+  // would be the thing refusing every size this suite exercises — and the tier
+  // caps these tests exist to prove would never be reached. Raised here so the
+  // subject of each assertion stays the Local Volume cap; the product ceiling
+  // is covered in volumeCapacity.int.test.ts.
+  await setConfig(K.VOLUME_CAPACITY_MAX_GIB, 8192, 'localVolumeQuota.int.test');
   await loadConfig();
 });
 

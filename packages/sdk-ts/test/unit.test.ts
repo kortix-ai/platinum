@@ -6,6 +6,7 @@ import {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  serializeVolumeCreateSpec, volumeGiBToBytes, volumeSizeGiB,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -107,6 +108,54 @@ describe('constructor', () => {
       expect(new Platinum({ token: 't' }).apiUrl).toBe('http://127.0.0.1:3000');
     } finally {
       if (prev === undefined) delete process.env.PT_API_URL; else process.env.PT_API_URL = prev;
+    }
+  });
+});
+
+describe('Volume capacity', () => {
+  test('reads the server policy instead of assuming a maximum', async () => {
+    const { dn, calls } = client(() => json(200, {
+      capacity: { default_gib: 5, max_gib: 64, unit: 'GiB', default_bytes: 5368709120, max_bytes: 68719476736 },
+      permitted: { local: true, shared: true, juicefs: false },
+    }));
+    const policy = await dn.volumes.limits();
+    expect(calls[0].url.pathname).toBe('/v1/volumes/limits');
+    expect(policy.capacity.max_gib).toBe(64);
+    // A GiB is 2^30 bytes. A single place where 10^9 crept in would
+    // under-provision every volume by 7% and nothing would report it.
+    expect(policy.capacity.default_bytes).toBe(volumeGiBToBytes(policy.capacity.default_gib));
+    expect(volumeGiBToBytes(5)).toBe(5_368_709_120);
+  });
+
+  test('sizeGiB serializes to the frozen size_gb wire field', async () => {
+    const { dn, calls } = client(() => json(201, { id: 'vol_1', name: 'data', type: 'local', size_gb: 5, state: 'available' }));
+    await dn.volumes.create({ name: 'data', type: 'local', sizeGiB: 5 });
+    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'data', type: 'local', size_gb: 5 });
+    // Both spellings, disagreeing, is a volume of the wrong size. Refuse it
+    // rather than silently picking a winner.
+    expect(() => serializeVolumeCreateSpec({ size_gb: 4, sizeGiB: 5 })).toThrow(ValidationError);
+    expect(serializeVolumeCreateSpec({ size_gb: 5, sizeGiB: 5 })).toEqual({ size_gb: 5 });
+  });
+
+  test('capacity is readable under a name that states its unit', () => {
+    expect(volumeSizeGiB({ size_gb: 20, capacity: { gib: 20 } })).toBe(20);
+    // An older control plane sends only the frozen field; it means the same.
+    expect(volumeSizeGiB({ size_gb: 20 })).toBe(20);
+  });
+
+  test('a refusal above the maximum arrives with the numbers on the body', async () => {
+    const { dn } = client(() => json(413, {
+      error: 'volume capacity of 64 GiB exceeds the 5 GiB maximum for this organization',
+      code: 'volume_capacity_above_max', requested_gib: 64, max_gib: 5, unit: 'GiB',
+    }));
+    try {
+      await dn.volumes.create({ name: 'too-big', type: 'local', sizeGiB: 64 });
+      throw new Error('expected a refusal');
+    } catch (error: any) {
+      expect(error).toBeInstanceOf(PlatinumError);
+      expect(error.code).toBe('volume_capacity_above_max');
+      expect(error.body.max_gib).toBe(5);
+      expect(error.body.unit).toBe('GiB');
     }
   });
 });
@@ -1002,4 +1051,51 @@ test('sandboxes.create({ runtime }) sends runtime in the body, and omits it when
   expect(JSON.parse(String(calls[0].body)).runtime).toBe('cell');
   await dn.sandboxes.create({ template: 'pt-base' });
   expect('runtime' in JSON.parse(String(calls[1].body))).toBe(false);
+});
+
+describe('durability barriers', () => {
+  const receipt = {
+    barrier_id: 'vbar_1', volume_id: 'vol_1', generation: 1, state: 'settled',
+    covers: { writes: 'closed-or-fsynced-before-accepted-at', accepted_at: '2026-09-19T00:00:00.000Z' },
+    attachments_at_barrier: [], reason: null, created_at: '2026-09-19T00:00:00.000Z',
+    settled_at: '2026-09-19T00:00:00.000Z',
+  };
+
+  test('a barrier refuses to be taken without a caller-retained key', async () => {
+    const { dn, calls } = client(() => json(201, receipt));
+    // A receipt is something you keep and quote. Minting a key here would let
+    // a lost response take a SECOND barrier covering a different instant, and
+    // the caller would have no way to tell which one it had already acted on.
+    await expect(dn.volumes.sync.barrier('vol_1', { idempotencyKey: '  ' }))
+      .rejects.toMatchObject({ name: 'ValidationError' });
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a barrier sends the key as a header and returns the receipt', async () => {
+    const { dn, calls } = client(() => json(201, receipt));
+    const got = await dn.volumes.sync.barrier('vol_1', { idempotencyKey: 'keep-this-key-01' });
+    expect(got.barrier_id).toBe('vbar_1');
+    expect(calls[0]!.method).toBe('POST');
+    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers');
+    expect(calls[0]!.headers?.get('idempotency-key')).toBe('keep-this-key-01');
+  });
+
+  test('a receipt poll is capped at the server long-poll limit', async () => {
+    const { dn, calls } = client(() => json(200, { ...receipt, state: 'pending', settled_at: null }));
+    await expect(dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 9_000 }))
+      .rejects.toMatchObject({ code: 'invalid_wait_ms' });
+    const pending = await dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 2_000 });
+    // `pending` is not a failure and must not be thrown: the caller polls.
+    expect(pending.state).toBe('pending');
+    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers/vbar_1');
+    expect(calls[0]!.url.searchParams.get('wait_ms')).toBe('2000');
+  });
+
+  test('sync status is a plain read', async () => {
+    const { dn, calls } = client(() => json(200, { volume_id: 'vol_1', generation: 1, state: 'unverified', attachments: [], durability: {} }));
+    const status = await dn.volumes.sync.status('vol_1');
+    expect(status.state).toBe('unverified');
+    expect(calls[0]!.method).toBe('GET');
+    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/sync');
+  });
 });

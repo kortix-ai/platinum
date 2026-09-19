@@ -622,6 +622,19 @@ if (!/^(|0|[1-9]|[12][0-9]|30)$/.test(String(env.PT_JUICEFS_TRASH_DAYS ?? ''))) 
 // live filesystem's retention is a deliberate, operator-run action on the
 // bootstrap owner, not fleet configuration.
 if (String(env.PT_JUICEFS_TRASH_DAYS_APPLY ?? '')) throw new Error('PT_JUICEFS_TRASH_DAYS_APPLY must not be set in the shared carrier');
+// The metadata backup: optional in the profile, off unless explicitly enabled.
+// The OWNER flag is deliberately NOT renderable, for the same reason
+// PT_JUICEFS_BOOTSTRAP_OWNER is forced to 0 below — which host takes the
+// authoritative dump is a per-host designation, and the backup script already
+// defaults it to the bootstrap owner.
+if (String(env.PT_JUICEFS_META_BACKUP_OWNER ?? '')) throw new Error('PT_JUICEFS_META_BACKUP_OWNER must not be set in the shared carrier; it follows PT_JUICEFS_BOOTSTRAP_OWNER');
+if (!['', '0', '1'].includes(String(env.PT_JUICEFS_META_BACKUP_ENABLED ?? ''))) throw new Error('PT_JUICEFS_META_BACKUP_ENABLED must be 0 or 1');
+if (!/^(|0|[1-9][0-9]{0,3})$/.test(String(env.PT_JUICEFS_META_BACKUP_RETENTION_DAYS ?? '')) || Number(env.PT_JUICEFS_META_BACKUP_RETENTION_DAYS ?? 0) > 3650) {
+  throw new Error('PT_JUICEFS_META_BACKUP_RETENTION_DAYS must be an integer between 0 and 3650');
+}
+if (!/^(|[1-9][0-9]{0,3})$/.test(String(env.PT_JUICEFS_META_BACKUP_RETENTION_MIN ?? '')) || Number(env.PT_JUICEFS_META_BACKUP_RETENTION_MIN ?? 1) > 1000) {
+  throw new Error('PT_JUICEFS_META_BACKUP_RETENTION_MIN must be an integer between 1 and 1000');
+}
 if (String(env.PT_JUICEFS_S3_PREFIX).trim().replace(/^\/+|\/+$/g, '') !== String(env.PT_JUICEFS_FILESYSTEM_NAME).trim()) {
   throw new Error('PT_JUICEFS_S3_PREFIX must equal PT_JUICEFS_FILESYSTEM_NAME for JuiceFS CE physical object isolation');
 }
@@ -642,6 +655,21 @@ if (String(env.PT_JUICEFS_S3_BUCKET) === String(env.PT_S3_BUCKET) && String(env.
 if (sameStore(env.PT_S3_ENDPOINT, env.PT_S3_BUCKET) && namespacesOverlap(jfsPrefix, trimPrefix(env.PT_S3_PREFIX))) {
   throw new Error('JuiceFS physical filesystem-name prefix overlaps the CAS namespace');
 }
+// A metadata backup stored inside the namespace it describes shares that
+// namespace's blast radius, which is the whole reason it is written elsewhere.
+const metaBackupPrefix = trimPrefix(env.PT_JUICEFS_META_BACKUP_PREFIX);
+const metaBackupBucket = String(env.PT_JUICEFS_META_BACKUP_BUCKET ?? '') || String(env.PT_JUICEFS_S3_BUCKET);
+if (metaBackupPrefix) {
+  if (metaBackupBucket === String(env.PT_JUICEFS_S3_BUCKET) && namespacesOverlap(metaBackupPrefix, jfsPrefix)) {
+    throw new Error('PT_JUICEFS_META_BACKUP_PREFIX overlaps the JuiceFS object-data namespace');
+  }
+  if (String(env.PT_S3_BUCKET ?? '') && metaBackupBucket === String(env.PT_S3_BUCKET)) {
+    throw new Error('JuiceFS metadata backups must not be written to the CAS bucket');
+  }
+  if (String(env.PT_VOLUME_S3_BUCKET ?? '') && metaBackupBucket === String(env.PT_VOLUME_S3_BUCKET)) {
+    throw new Error('JuiceFS metadata backups must not be written to the object-FUSE Shared Volume bucket');
+  }
+}
 const volumeKeys = ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_PREFIX'];
 const configuredVolume = volumeKeys.filter((key) => String(env[key] ?? '')).length;
 if (configuredVolume !== 0 && configuredVolume !== volumeKeys.length) throw new Error('PT_VOLUME_S3 namespace is incomplete while rendering JuiceFS carrier');
@@ -651,7 +679,8 @@ if (configuredVolume === volumeKeys.length && String(env.PT_JUICEFS_S3_BUCKET) =
 if (configuredVolume === volumeKeys.length && sameStore(env.PT_VOLUME_S3_ENDPOINT, env.PT_VOLUME_S3_BUCKET) && namespacesOverlap(jfsPrefix, trimPrefix(env.PT_VOLUME_S3_PREFIX))) {
   throw new Error('JuiceFS physical filesystem-name prefix overlaps the object-FUSE Shared Volume namespace');
 }
-for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID', 'PT_JUICEFS_TRASH_DAYS']) {
+const metaBackupKeys = ['PT_JUICEFS_META_BACKUP_ENABLED', 'PT_JUICEFS_META_BACKUP_BUCKET', 'PT_JUICEFS_META_BACKUP_PREFIX', 'PT_JUICEFS_META_BACKUP_RETENTION_DAYS', 'PT_JUICEFS_META_BACKUP_RETENTION_MIN'];
+for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID', 'PT_JUICEFS_TRASH_DAYS', ...metaBackupKeys]) {
   const value = String(env[key] ?? '');
   if (value && /[\r\n\0]/.test(value)) throw new Error(`${key} contains an unsafe control character`);
 }
@@ -660,6 +689,7 @@ lines.splice(2, 0, 'PT_JUICEFS_BOOTSTRAP_OWNER=0');
 if (String(env.PT_JUICEFS_FILESYSTEM_UUID ?? '')) lines.push(`PT_JUICEFS_FILESYSTEM_UUID=${env.PT_JUICEFS_FILESYSTEM_UUID}`);
 if (String(env.PT_JUICEFS_GIT_WORKSPACES_ENABLED ?? '')) lines.push(`PT_JUICEFS_GIT_WORKSPACES_ENABLED=${env.PT_JUICEFS_GIT_WORKSPACES_ENABLED}`);
 if (String(env.PT_JUICEFS_TRASH_DAYS ?? '')) lines.push(`PT_JUICEFS_TRASH_DAYS=${env.PT_JUICEFS_TRASH_DAYS}`);
+for (const key of metaBackupKeys) { if (String(env[key] ?? '')) lines.push(`${key}=${env[key]}`); }
 fs.writeFileSync(output, `${lines.join('\n')}\n`, { mode: 0o600 });
 fs.chmodSync(output, 0o600);
 NODE

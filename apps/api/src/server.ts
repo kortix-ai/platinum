@@ -15,6 +15,7 @@ import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
+import { storageConfinementDenial } from './storageConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
@@ -45,6 +46,8 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { juicefsRecoveryAdminRoute } from './api/juicefsRecoveryAdmin';
+import { juicefsRecoveryResolveRoute } from './api/juicefsRecoveryResolve';
+import { startJuicefsParkedVolumeNotices } from './juicefsParkedRecovery';
 import { providersRoute } from './api/providers';
 import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
 import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
@@ -61,6 +64,7 @@ import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHos
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
+import { storageNodesAdminRoute, storageNodesInternalRoute } from './api/storageNodes';
 import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
@@ -89,6 +93,8 @@ import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
+import { startStorageNodeStaleWatch } from './storageNodeStaleWatch';
+import { startJuicefsMetaBackupWatch } from './juicefsMetaBackupFreshness';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
@@ -661,6 +667,26 @@ app.get('/install-cache-node.sh', async (c) => {
   const file = Bun.file(scriptPath);
   if (!(await file.exists())) {
     return c.text('cache-node installer not available on this control plane', 503);
+  }
+  return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
+});
+
+// Storage-node installer, on exactly the same terms as the cache one above and
+// for the same reason: this script embeds no secret, the enrollment stok is
+// pasted separately at a hidden prompt and travels only over stdin, and gating
+// the download would force that token into curl argv to authenticate it —
+// recreating the leak class /install.sh's bootstrap-token gate exists to avoid.
+// ZERO template interpolation and ZERO process.env reads on purpose: this
+// handler must stay a pure byte-for-byte file serve, or it stops being provably
+// secret-free. 503 while the script does not exist yet, which is the honest
+// answer for a subsystem whose node-side half lands separately.
+app.get('/install-storage-node.sh', async (c) => {
+  const path = await import('node:path');
+  const repoRoot = path.resolve(process.cwd(), '..', '..');
+  const scriptPath = path.join(repoRoot, 'infra', 'scripts', 'install-storage-node.sh');
+  const file = Bun.file(scriptPath);
+  if (!(await file.exists())) {
+    return c.text('storage-node installer not available on this control plane', 503);
   }
   return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
 });
@@ -1586,6 +1612,14 @@ const authMiddleware = async (c: any, next: any) => {
     console.warn(`[cache-confinement] ${cacheDenial}`);
     return c.json({ error: 'forbidden', code: 'cache_credential_confined' }, 403);
   }
+  // Storage nodes get their own allow-list rather than joining the cache one.
+  // The two fleets hold different things and a single shared list would make
+  // every route added for one of them reachable by the other.
+  const storageDenial = storageConfinementDenial(auth, c.req.method, path);
+  if (storageDenial) {
+    console.warn(`[storage-confinement] ${storageDenial}`);
+    return c.json({ error: 'forbidden', code: 'storage_credential_confined' }, 403);
+  }
   c.set('auth', auth);
   await next();
 };
@@ -1873,7 +1907,7 @@ app.use('/internal/*', async (c: any, next: any) => {
   // authMiddleware, above) and each of those re-pins it to its own host id via
   // hostSelfGuard. Real admin surfaces under /internal/admin/* stay 'admin'-only
   // because confinement never lets a host credential get this far for them.
-  if (auth?.role !== 'admin' && auth?.role !== 'host' && auth?.role !== 'cache') {
+  if (auth?.role !== 'admin' && auth?.role !== 'host' && auth?.role !== 'cache' && auth?.role !== 'storage') {
     return c.json({ error: 'admin or confined machine credential required' }, 403);
   }
   await next();
@@ -1972,7 +2006,10 @@ app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
+app.route('/v1/admin', storageNodesAdminRoute); // super-admin only — storage fleet enrollment/lifecycle
 app.route('/v1/admin', juicefsRecoveryAdminRoute);
+// super-admin only — discharge a Shared Volume delete parked for manual recovery.
+app.route('/v1/admin', juicefsRecoveryResolveRoute);
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // SDK compatibility endpoints carry their own header-aware authentication and
@@ -3139,6 +3176,7 @@ app.post('/internal/gc/cas-sweep', async (c) => {
 });
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
+app.route('/internal/storage-nodes', storageNodesInternalRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
@@ -3394,6 +3432,9 @@ regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
   startHostReachabilityProbe();
+  // Keeps `deletion_error` truthful about deletes parked for manual recovery.
+  // Leader-only: it is a fleet-wide sweep over one table, not per-process work.
+  startJuicefsParkedVolumeNotices();
 });
 // Memory self-watch. Deliberately NOT a leader singleton: every colour has its
 // own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08
@@ -3413,6 +3454,18 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// Same watch for the storage fleet. A storage node holds no authoritative
+// bytes, so losing one costs read latency rather than data — but a node that
+// went quiet is still being counted on for placement until something notices.
+// See storageNodeStaleWatch.ts.
+startStorageNodeStaleWatch(() => globalLeader.isLeader());
+
+// Leader-only: the JuiceFS object bucket is unreadable without its metadata, so
+// a metadata backup that quietly stopped turns a healthy-looking filesystem
+// into unrecoverable data. Every pass re-reads the backup prefix rather than a
+// stored verdict, so a fixed backup stops paging at the next tick instead of
+// after a backoff. See juicefsMetaBackupFreshness.ts.
+startJuicefsMetaBackupWatch(() => globalLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.

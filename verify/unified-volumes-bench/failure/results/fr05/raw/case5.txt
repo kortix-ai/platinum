@@ -1,0 +1,8 @@
+attach:
+202
+{"id":"vatt_16e04ed32455cd44922dbc0623dc3aeca6e44460","volume_id":"vol_01M2VVWDFCCCQXD26CSR4TG5SP","sandbox_id":"sbx_01M2VVWMT12QTAER4AZZQC9Q6B","host_id":"host_01M29CPNJSJM87TW9XWARFRX18","mount_path":"/mnt/shared","subpath":"","mode":"rw","driver":"juicefs","consistency":{"model":"close-to-open","atomic_append":false,"advisory_locks":false,"shared_file_writes":"unsafe","attachment_model":"multi-writer","safe_pattern":"give each concurrent writer its own file"},"attach_epoch":1,"state":"pending","error":null,"attached_at":null,"detached_at":null,"created_at":"2026-09-19T03:38:19.662Z","updated_at":"2026-09-19T03:38:19.671Z","operation_id":"jfop_01M2VVWNMM2RM2ZE2FGMQ4R6M6"}
+agent=active attachment=attached
+ptsv-1af7cc6eb92505a215202f20 on /mnt/shared type virtiofs (rw,relatime)
+420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0  /mnt/shared/seed.txt
+sandboxes on host_01M29CPNJSJM87TW9XWARFRX18 before: sbx_01M2VPFYNRKZP6Q1FB0WAK2C4S:running,sbx_01M2VVWMT12QTAER4AZZQC9Q6B:running
+after: sbx_01M2VPFYNRKZP6Q1FB0WAK2C4S:running,sbx_01M2VVWMT12QTAER4AZZQC9Q6B:running

@@ -10,6 +10,8 @@ import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { juicefsVolumeRateEvents, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
 import { juicefsVolumeLimits, type JuicefsVolumeLimits } from './config';
+import { assertVolumeCapacityWithinMax } from './volumeCapacity';
+import { heldJuicefsVolumeSlots } from './juicefsParkedRecovery';
 import {
   incomingJuicefsRwAttachmentsByVolume,
   juicefsEffectiveRwAttachmentCap,
@@ -85,7 +87,14 @@ export async function admitJuicefsVolumeCreate(input: {
   }
   return db.transaction(async (tx) => {
     await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
+    // A replay must return the operation already accepted, so the capacity
+    // ceiling is asserted only for a genuinely NEW create. Refusing a replay
+    // because policy tightened afterwards would turn a lost response into a
+    // permanent failure for a volume that already exists.
     if (await input.replay?.(tx)) return { replayed: true };
+    // Engine-independent capacity ceiling, under the org admission lock this
+    // transaction already holds. See volumeCapacity.ts.
+    assertVolumeCapacityWithinMax(input.orgId, input.sizeGiB);
     await cleanRateEvents(tx, input.orgId);
     const limits = juicefsVolumeLimits(input.orgId);
     assertWritable(limits, 'JuiceFS volume creation');
@@ -104,7 +113,39 @@ export async function admitJuicefsVolumeCreate(input: {
        WHERE org_id = ${input.orgId} AND driver = 'juicefs' AND deleted_at IS NULL
     `) as Array<{ count: number; declared_gib: number | string }>;
     if (Number(totals[0]?.count ?? 0) >= limits.juicefsVolumeMaxCount) {
-      throw new JuicefsVolumeLimitError('juicefs_volume_max_count', `organization has reached its ${limits.juicefsVolumeMaxCount} JuiceFS volume limit`);
+      // DOES A DELETE PARKED FOR MANUAL RECOVERY STILL COUNT AGAINST THE CAP?
+      //
+      // The case against counting it: the tenant asked for the volume to be
+      // gone, the control plane accepted, and nothing they can do will finish
+      // it. Charging a slot for a delete THEY cannot complete punishes them for
+      // our unresolved operation, and on the rig it was fatal — three parked
+      // deletes took three of five slots and the organization simply could not
+      // create another volume. Releasing the slot would have made the incident
+      // invisible instead of blocking.
+      //
+      // The case for counting it, which is the one implemented: a park means
+      // the outcome is UNKNOWN. The export may still exist, still hold bytes
+      // and inodes against the real per-filesystem quota, and still be
+      // mounted. Freeing the slot would let the organization create a
+      // replacement while the original namespace is alive, so the cap would
+      // stop bounding what is actually on the filesystem — an accounting
+      // fiction that converts a bounded, visible problem into unbounded,
+      // invisible overcommit on shared storage. The cap's job is to bound real
+      // capacity, not to reflect intent.
+      //
+      // So the slot is held, and the price of that is honesty: the tenant must
+      // be told, both on the volume (deletion_error carries
+      // VOLUME_DELETE_AWAITING_RECOVERY) and here. A bare "you have reached
+      // your 5 volume limit" on an organization holding three parked deletes is
+      // true and useless — it points at deleting a volume, which is the one
+      // action that cannot help.
+      const held = await heldJuicefsVolumeSlots(tx, input.orgId);
+      if (held > 0) {
+        throw new JuicefsVolumeLimitError('juicefs_volume_max_count_manual_recovery',
+          `organization has reached its ${limits.juicefsVolumeMaxCount} Shared Volume limit; ${held} of those `
+          + `${held === 1 ? 'volume is' : 'volumes are'} held by a delete awaiting operator attention and cannot be freed by retrying`);
+      }
+      throw new JuicefsVolumeLimitError('juicefs_volume_max_count', `organization has reached its ${limits.juicefsVolumeMaxCount} Shared Volume limit`);
     }
     if (Number(totals[0]?.declared_gib ?? 0) + input.sizeGiB > limits.juicefsVolumeMaxTotalGiB) {
       throw new JuicefsVolumeLimitError('juicefs_volume_aggregate_capacity', `organization aggregate declared JuiceFS capacity would exceed ${limits.juicefsVolumeMaxTotalGiB} GiB`, 413);
