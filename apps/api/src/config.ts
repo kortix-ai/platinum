@@ -957,6 +957,18 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.usage_export_reconcile_max_orgs': { type: 'number', default: 200, min: 1, max: 5000, category: 'limits', description: 'Organizations compared per period in one reconciliation sweep. A sweep that hits this ceiling reports reduced coverage rather than silently checking a subset.' },
   'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
   'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
+  // A directory-mode storage node is a GUEST on a filesystem the OS owns, so
+  // these two are the only thing standing between a cache filling up and a box
+  // whose root disk is full. Both apply: the pool is the filesystem's free
+  // space minus BOTH, so once the node is full at its approved capacity the
+  // filesystem still has (floor + margin) bytes free. The defaults are
+  // duplicated as STORAGE_NODE_MIN_FREE_GIB/PCT in
+  // infra/scripts/install-storage-node.sh, which is served byte-verbatim and
+  // unauthenticated and so cannot read this config;
+  // apps/api/src/installStorageNodeSh.guards.test.ts asserts the two copies
+  // still agree, so changing one fails the build until the other follows.
+  'limits.storage_node_min_free_gib': { type: 'number', default: 64, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) held back from a directory-mode storage node, on a filesystem it shares with the OS. Protects the fixed-size needs that do not scale with the disk: the journal, a package upgrade unpacking a kernel, a core dump.' },
+  'limits.storage_node_min_free_pct': { type: 'number', default: 10, min: 0, max: 90, category: 'limits', description: 'Percentage of a shared filesystem held back from a directory-mode storage node, on top of the absolute floor. Protects against what the fixed floor cannot see: allocation quality collapses in the last few percent, and on a 4 TB filesystem a fixed 64 GiB is only 1.6% of it.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -1342,6 +1354,8 @@ export const K = {
   LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
   LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
   LOCAL_VOLUME_HOST_MIN_FREE_PCT: 'limits.local_volume_host_min_free_pct',
+  STORAGE_NODE_MIN_FREE_GIB: 'limits.storage_node_min_free_gib',
+  STORAGE_NODE_MIN_FREE_PCT: 'limits.storage_node_min_free_pct',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
