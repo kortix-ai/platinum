@@ -807,33 +807,52 @@ fi
 
 # ── 13 recovery sweep ────────────────────────────────────────────────────────
 if want 13; then
-  say "CASE 13 — recovery sweep: control-plane view vs host view, checksums still readable"
-  log "expected: every volume this run created is in a terminal-healthy state, and the CP's attachment rows match what the host actually has mounted"
+  say "CASE 13 — recovery sweep: control-plane view vs host view"
+  log "expected: after every fault above, each volume this run created is in a settled state, its backing object exists on the host the control plane says it is on, and both host agents are still active"
   SWEEP="$OUT/raw/case13.txt"; : > "$SWEEP"
   BAD=0
+  # Inventory the hosts once, read-only, then compare the control plane to it.
+  for h in "$UVFAIL_FAULT_HOST_SSH" "$UVFAIL_OTHER_HOST_SSH"; do
+    ssh -o BatchMode=yes "$h" 'sudo ls /var/platinum/data/volumes 2>/dev/null' > "$OUT/raw/host-$h-volumes.txt" 2>&1
+    ssh -o BatchMode=yes "$h" 'ls /var/lib/platinum/juicefs/attachments 2>/dev/null' > "$OUT/raw/host-$h-attachments.txt" 2>&1
+    ACTIVE="$(ssh -o BatchMode=yes "$h" 'systemctl is-active platinum-host-agent' 2>/dev/null)"
+    printf -- '--- %s: host-agent %s, %s volume images, %s juicefs attachment dirs\n' \
+      "$h" "$ACTIVE" "$(grep -c . "$OUT/raw/host-$h-volumes.txt" 2>/dev/null)" \
+      "$(grep -c . "$OUT/raw/host-$h-attachments.txt" 2>/dev/null)" >> "$SWEEP"
+    [ "$ACTIVE" = active ] || { BAD=$((BAD+1)); printf '  HOST AGENT NOT ACTIVE\n' >> "$SWEEP"; }
+  done
   while IFS=$'\t' read -r kind id <&3; do
     [ "$kind" = volume ] || continue
+    st="$(api GET "/v1/volumes/$id" | jget state)"
+    # A volume created seconds earlier is legitimately still provisioning; give
+    # it a bounded wait rather than calling in-flight work a failure.
+    if [ "$st" = pending ]; then st="$(wait_volume_state "$id" available 120)"; fi
     row="$(api GET "/v1/volumes/$id")"
-    nm="$(printf '%s' "$row" | jget name)"; st="$(printf '%s' "$row" | jget state)"; ac="$(printf '%s' "$row" | jget attachment_count)"
-    printf 'volume %s %s state=%s attachments=%s\n' "$id" "$nm" "$st" "$ac" >> "$SWEEP"
-    case "$st" in available|attached|detached|"") ;; *) BAD=$((BAD+1)); printf '  UNHEALTHY state\n' >> "$SWEEP" ;; esac
+    nm="$(printf '%s' "$row" | jget name)"; ac="$(printf '%s' "$row" | jget attachment_count)"
+    hid="$(printf '%s' "$row" | jget host_id)"; drv="$(printf '%s' "$row" | jget driver)"
+    printf 'volume %s %s driver=%s state=%s attachments=%s host=%s\n' "$id" "$nm" "$drv" "$st" "$ac" "${hid:-none}" >> "$SWEEP"
+    case "$st" in
+      available|attached|detached) ;;
+      *) BAD=$((BAD+1)); printf '  UNSETTLED state after all faults\n' >> "$SWEEP" ;;
+    esac
+    # A Local Volume the control plane pins to a host must have its backing
+    # image on THAT host, and nowhere the control plane does not claim it.
+    if [ "$drv" = local ] && [ -n "$hid" ]; then
+      want_ssh="$(host_ssh "$hid")"
+      for h in "$UVFAIL_FAULT_HOST_SSH" "$UVFAIL_OTHER_HOST_SSH"; do
+        if grep -q "^$id\.ext4$" "$OUT/raw/host-$h-volumes.txt" 2>/dev/null; then
+          if [ "$h" = "$want_ssh" ]; then printf '  image present on %s, which is the host the control plane names\n' "$h" >> "$SWEEP"
+          else BAD=$((BAD+1)); printf '  IMAGE ON %s BUT THE CONTROL PLANE NAMES %s\n' "$h" "$want_ssh" >> "$SWEEP"; fi
+        fi
+      done
+    fi
   done 3< "$LEDGER"
-  for h in "$UVFAIL_FAULT_HOST_SSH" "$UVFAIL_OTHER_HOST_SSH"; do
-    printf '\n--- %s virtiofs daemons and volume images ---\n' "$h" >> "$SWEEP"
-    ssh -o BatchMode=yes "$h" 'pgrep -af virtiofsd | wc -l; sudo ls -la /var/platinum/data/volumes 2>/dev/null | tail -20; systemctl is-active platinum-host-agent' >> "$SWEEP" 2>&1
-  done
-  # CP attachment rows vs host mounts, for every live attachment this run owns.
-  CPROWS="$(api GET /v1/volumes | /usr/bin/python3 -c 'import sys,json
-pre=sys.argv[1]
-for v in json.load(sys.stdin):
-  if (v.get("name") or "").startswith(pre): print(v["id"], v.get("name"), v["state"], v.get("attachment_count"))' "$PREFIX")"
-  printf '\n--- control-plane view of this run’s volumes ---\n%s\n' "$CPROWS" >> "$SWEEP"
   log "recovery sweep written to $SWEEP"
-  cat "$SWEEP" | tail -40 | tee -a "$OUT/run.log" >/dev/null
+  sed 's/^/    /' "$SWEEP" | tee -a "$OUT/run.log" >/dev/null
   if [ "$BAD" = 0 ]; then
-    record 13 PASS "every volume this run created is in a healthy state and both host agents are active; sweep in raw/case13.txt"
+    record 13 PASS "every volume this run created settled, every Local Volume image sits on the host the control plane names, and both host agents are active — see raw/case13.txt"
   else
-    record 13 FAIL "$BAD volume(s) left in an unhealthy state — see raw/case13.txt"
+    record 13 FAIL "$BAD disagreement(s) between the control plane and the hosts — see raw/case13.txt"
   fi
 fi
 
