@@ -24,6 +24,7 @@ import {
   mergeIntoBranch,
   restoreToCommit,
 } from "./history.js";
+import { logFailure, logRefusal, type LogContext } from "./log.js";
 import { normalizePath } from "./paths.js";
 import { RepoRegistry, readLixId, type RepoHandle } from "./repo.js";
 import { VolumeRegistry, assertId, checkToken, repoPathFor, type VolumeRecord } from "./tenancy.js";
@@ -71,10 +72,26 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-function errorResponse(error: unknown): Response {
-  if (error instanceof LixvolError) return json(error.toBody(), error.status);
+function errorResponse(error: unknown, context: LogContext): Response {
+  const response = buildErrorResponse(error, context);
+  return response;
+}
+
+function reportUnexpected(context: LogContext, status: number, code: string, error: unknown): void {
+  // Anything the daemon did not deliberately refuse is logged with its stack. A 500
+  // with no trace is the worst outcome for an experimental backend.
+  if (status >= 500) logFailure(context, status, code, error);
+}
+
+function buildErrorResponse(error: unknown, context: LogContext): Response {
+  if (error instanceof LixvolError) {
+    // Deliberate, including a deliberate 5xx: one line, no stack.
+    if (error.status >= 500) logRefusal(context, error.status, error.code, error);
+    return json(error.toBody(), error.status);
+  }
   const code = lixErrorCode(error);
   if (code === "LIX_PARTIAL_REPLICA_OFFLINE") {
+    reportUnexpected(context, 503, "lix_replica_offline", error);
     // The replica needs its authority for this read and cannot reach it. This is a
     // dependency failure, not a bug in the request.
     return json(
@@ -89,11 +106,11 @@ function errorResponse(error: unknown): Response {
     );
   }
   if (code) {
-    return json(
-      { error: errorMessage(error), code: "lix_engine_error", lix_code: code },
-      code === "LIX_ERROR_UNIQUE" ? 409 : 500,
-    );
+    const status = code === "LIX_ERROR_UNIQUE" ? 409 : 500;
+    reportUnexpected(context, status, "lix_engine_error", error);
+    return json({ error: errorMessage(error), code: "lix_engine_error", lix_code: code }, status);
   }
+  reportUnexpected(context, 500, "lix_internal_error", error);
   return json({ error: errorMessage(error), code: "lix_internal_error" }, 500);
 }
 
@@ -158,6 +175,9 @@ async function handle(daemon: Daemon, request: Request): Promise<Response> {
   }
   const rest = url.pathname.slice(BASE.length) || "/";
   const segments = rest.split("/").filter(Boolean);
+  // Filled in as the request is resolved, so a failure anywhere can be logged with
+  // the volume it was about.
+  const context: LogContext = { operation: `${request.method} ${rest}` };
 
   try {
     if (segments[0] === "health" && segments.length === 1) {
@@ -188,6 +208,7 @@ async function handle(daemon: Daemon, request: Request): Promise<Response> {
       const header = request.headers.get("x-pt-org-id");
       if (header) orgId = assertId(header, "x-pt-org-id");
     }
+    context.orgId = orgId;
 
     if (tail[0] !== "volumes") throw LixvolError.notFound("unknown route");
 
@@ -198,6 +219,7 @@ async function handle(daemon: Daemon, request: Request): Promise<Response> {
     }
 
     const volumeId = assertId(tail[1], "volumeId");
+    context.volumeId = volumeId;
     if (!orgId) {
       throw LixvolError.badRequest(
         "the owning org must be given either in the path (/lixvol/v1/orgs/:orgId/...) or in the x-pt-org-id header",
@@ -206,7 +228,7 @@ async function handle(daemon: Daemon, request: Request): Promise<Response> {
     const record = daemon.volumes.resolve(orgId, volumeId);
     return await volumeRoute(daemon, request, url, record, tail.slice(2));
   } catch (error) {
-    return errorResponse(error);
+    return errorResponse(error, context);
   }
 }
 
@@ -478,8 +500,11 @@ async function volumeRoute(
 
   if (route === "branches") {
     if (method === "GET") {
+      // Lix's internal branches (`global`) are hidden by default: they are not volume
+      // branches, and offering one as a merge target strands the volume on it.
+      const includeHidden = url.searchParams.get("includeHidden") === "true";
       return daemon.repos.withRepo(record, async (handle) =>
-        json({ branches: await listBranches(handle.lix) }),
+        json({ branches: await listBranches(handle.lix, { includeHidden }) }),
       );
     }
     if (method === "POST") {

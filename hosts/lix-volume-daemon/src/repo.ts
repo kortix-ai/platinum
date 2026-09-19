@@ -3,6 +3,7 @@ import { openLix, type Lix } from "@lix-js/sdk";
 import { FilesystemStorage } from "@lix-js/storage-filesystem";
 import type { DaemonConfig } from "./config.js";
 import { LixvolError, errorMessage, lixErrorCode } from "./errors.js";
+import { logNotice } from "./log.js";
 import { Mutex } from "./mutex.js";
 import { repoPathFor, type VolumeRecord } from "./tenancy.js";
 
@@ -169,6 +170,7 @@ export class RepoRegistry {
       }
     }
 
+    await recoverHiddenActiveBranch(lix, record);
     const localLixId = await readLixId(lix);
     const lixId = record.lixId || localLixId;
     const entry: Entry = {
@@ -244,6 +246,36 @@ export class RepoRegistry {
     this.stopIdleSweeper();
     for (const entry of [...this.entries.values()]) await this.closeEntry(entry);
   }
+}
+
+/**
+ * A volume must never sit on one of Lix's internal hidden branches: while it does,
+ * every read path reports an empty volume (usage 0, no files, no history) and there
+ * is no request that moves it back. A failed merge used to be able to leave it there.
+ * That is fixed at the source, but a repository already in that state is repaired
+ * here, loudly, when it is opened.
+ */
+async function recoverHiddenActiveBranch(lix: Lix, record: VolumeRecord): Promise<void> {
+  const activeId = await lix.activeBranchId();
+  const active = await lix.execute<{ id: string; name: string; hidden: boolean }>(
+    "SELECT id, name, hidden FROM lix_branch WHERE id = $1",
+    [activeId],
+  );
+  const row = active.rows[0];
+  if (!row || !row.hidden) return;
+
+  const visible = await lix.execute<{ id: string; name: string }>(
+    "SELECT id, name FROM lix_branch WHERE hidden = false ORDER BY name",
+  );
+  const target =
+    visible.rows.find((branch) => branch.name === "main") ?? visible.rows[0];
+  if (!target) return;
+
+  await lix.switchBranch({ branchId: target.id });
+  logNotice(
+    { operation: "open_repository", orgId: record.orgId, volumeId: record.volumeId },
+    `recovered active branch from internal hidden branch ${row.id} (${row.name}) to ${target.id} (${target.name})`,
+  );
 }
 
 export async function readLixId(lix: Lix): Promise<string> {

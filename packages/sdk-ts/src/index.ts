@@ -376,26 +376,33 @@ export interface LixBarrierOptions {
   timeoutMs?: number;
 }
 
+/** One history entry. Paths are tenant-relative, like every other volume API. */
 export interface LixHistoryEntry {
   commit_id: string;
+  previous_commit_id?: string | null;
   path?: string | null;
-  author?: string | null;
-  message?: string | null;
+  previous_path?: string | null;
+  change_type?: string;
+  size_bytes?: number;
+  is_checkpoint?: boolean;
   created_at?: string | null;
   [key: string]: unknown;
 }
 export interface LixHistoryResponse { entries: LixHistoryEntry[]; [key: string]: unknown; }
 
+/** A branch. `commit_id` is its head. A `hidden` branch is backend
+ * bookkeeping, not a branch a caller should target. */
 export interface LixBranch {
-  id: string;
+  branch_id: string;
   name: string;
-  head_commit_id?: string | null;
+  commit_id?: string | null;
+  working_base_commit_id?: string | null;
+  hidden?: boolean;
   active?: boolean;
-  created_at?: string | null;
   [key: string]: unknown;
 }
 export interface LixBranchesResponse { branches: LixBranch[]; [key: string]: unknown; }
-export interface LixBranchCreateResponse { branch_id: string; [key: string]: unknown; }
+export interface LixBranchCreateResponse { branch_id: string; branch?: LixBranch; [key: string]: unknown; }
 
 /** A merge receipt. `preview: true` asks the backend what a merge WOULD do;
  * it writes nothing. Inspect the receipt rather than assuming it applied. */

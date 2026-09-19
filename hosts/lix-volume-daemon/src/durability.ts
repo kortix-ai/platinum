@@ -140,11 +140,16 @@ export class DurabilityTracker {
     const proven = await this.lastProven(record);
     const head = await localHeadCommitId(handle.lix);
     const unprovenCommits = await unprovenCommitCount(handle.lix, proven?.commitId ?? null);
-    const stall = this.trackStall(
-      record,
-      handle.mode === "partial_replica" ? stallSignatureOf(health) : null,
-      unprovenCommits > 0,
-    );
+    // A volume whose replica could not attach at all is as stalled as one whose
+    // upload is failing: with a server configured, its writes are not leaving the
+    // host either way.
+    const signature =
+      handle.mode === "partial_replica"
+        ? stallSignatureOf(health)
+        : this.config.server
+          ? `attach:${handle.serverError?.code ?? "local_only"}`
+          : null;
+    const stall = this.trackStall(record, signature, unprovenCommits > 0);
     return {
       ...stall,
       mode: handle.mode === "partial_replica" ? "partial_replica" : "local_only",

@@ -8316,7 +8316,7 @@ function LixSyncPanel({ api, volume }) {
     h('div', { className: 'text-[9px] uppercase text-zinc-600' }, label),
     h('div', { className: 'text-[12px] text-zinc-200 font-mono truncate', title: String(value ?? '') }, value ?? 'unavailable'),
     hint && h('div', { className: 'text-[9px] text-zinc-600 mt-0.5' }, hint));
-  const unprovenCount = Number(status?.unproven_commits ?? status?.unprovenCommits ?? 0);
+  const unprovenCount = Number(status?.unproven_commits ?? 0);
   return h('div', { className: 'mt-5' },
     h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 text-amber-200 px-3 py-2 text-[11px] mb-3 leading-relaxed' },
       h('span', { className: 'badge border-amber-700 text-amber-300 mr-2' }, 'EXPERIMENTAL'),
@@ -8331,15 +8331,15 @@ function LixSyncPanel({ api, volume }) {
     h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
       tile('mode', status?.mode),
       tile('state', status?.state),
-      tile('local head', status?.local_head_commit_id ?? status?.localHeadCommitId),
+      tile('local head', status?.local_head_commit_id),
       tile('unproven commits', String(unprovenCount), unprovenCount > 0 ? 'not yet proven, not lost' : null),
-      tile('last proven commit', status?.last_proven_remote_commit_id ?? status?.lastProvenRemoteCommitId ?? 'none'),
+      tile('last proven commit', status?.last_proven_remote_commit_id ?? 'none'),
       tile('last proven at', status?.last_proven_at ? fmtDate(status.last_proven_at) : 'never'),
-      tile('applied cursor', status?.applied_cursor ?? status?.appliedCursor, 'inbound, not your writes'),
-      tile('observed cursor', status?.observed_cursor ?? status?.observedCursor, 'inbound, not your writes')),
-    (status?.terminal_error || status?.terminalError) && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2 mb-3' },
+      tile('applied cursor', status?.applied_cursor, 'inbound, not your writes'),
+      tile('observed cursor', status?.observed_cursor, 'inbound, not your writes')),
+    status?.terminal_error && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2 mb-3' },
       h('div', { className: 'font-medium' }, 'Replication stopped'),
-      h('div', { className: 'mt-0.5' }, String(status.terminal_error ?? status.terminalError))),
+      h('div', { className: 'mt-0.5' }, String(status.terminal_error))),
     proof && h('div', { className: 'frame border-emerald-900/60 bg-emerald-950/15 text-emerald-200 text-[11px] px-3 py-2 mb-3', role: 'status' },
       h('div', { className: 'font-medium text-emerald-100' }, 'Durability proven'),
       h('div', { className: 'mt-0.5 font-mono' }, `commit ${proof.commit_id} · ${proof.method || 'remote read-back'} · ${proof.elapsed_ms ?? '?'}ms · ${proof.verified_files ?? 0} file(s) verified`)),
@@ -8355,10 +8355,10 @@ function LixSyncPanel({ api, volume }) {
       : h('div', { className: 'frame overflow-x-auto' }, h('table', { className: 'w-full data-table text-[12px]' },
           h('thead', { className: 'text-zinc-500' }, h('tr', null, h('th', null, 'commit'), h('th', null, 'path'), h('th', null, 'message'), h('th', null, 'created'))),
           h('tbody', { className: 'divide-y divide-zinc-900' }, history.map((e, i) => h('tr', { key: e.commit_id || i },
-            h('td', { className: 'font-mono text-zinc-300' }, String(e.commit_id ?? e.commitId ?? '—').slice(0, 16)),
+            h('td', { className: 'font-mono text-zinc-300' }, String(e.commit_id ?? '—').slice(0, 16)),
             h('td', { className: 'font-mono text-zinc-500 max-w-[220px] truncate', title: e.path || '' }, e.path || '—'),
-            h('td', { className: 'text-zinc-400 max-w-[220px] truncate', title: e.message || '' }, e.message || '—'),
-            h('td', { className: 'text-zinc-500' }, e.created_at || e.createdAt ? fmtDate(e.created_at ?? e.createdAt) : '—'))))),
+            h('td', { className: 'text-zinc-400 max-w-[220px] truncate', title: e.change_type || '' }, e.change_type || '—'),
+            h('td', { className: 'text-zinc-500' }, e.created_at ? fmtDate(e.created_at) : '—'))))),
         ));
 }
 

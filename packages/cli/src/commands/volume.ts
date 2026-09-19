@@ -402,18 +402,19 @@ const LIX_SYNC_COLS: Column[] = [
   { key: 'observed_cursor', header: 'observed(in)' },
 ];
 const LIX_HISTORY_COLS: Column[] = [
-  { key: 'commit_id', header: 'commit' },
+  { key: 'commit_id', header: 'commit', get: (r) => r.commit_id ?? '-' },
+  { key: 'change_type', header: 'change', get: (r) => r.change_type ?? '-' },
   { key: 'path', get: (r) => r.path ?? '-' },
-  { key: 'author', get: (r) => r.author ?? '-' },
-  { key: 'message', get: (r) => r.message ?? '-' },
-  { key: 'created_at', header: 'created', get: (r) => r.created_at ?? r.createdAt ?? '-' },
+  { key: 'size_bytes', header: 'bytes', get: (r) => r.size_bytes ?? '-' },
+  { key: 'is_checkpoint', header: 'checkpoint', get: (r) => (r.is_checkpoint === true ? 'yes' : '-') },
+  { key: 'created_at', header: 'created', get: (r) => r.created_at ?? '-' },
 ];
 const LIX_BRANCH_COLS: Column[] = [
-  { key: 'id' },
+  { key: 'branch_id', header: 'id', get: (r) => r.branch_id ?? '-' },
   { key: 'name', get: (r) => r.name ?? '-' },
-  { key: 'head_commit_id', header: 'head', get: (r) => r.head_commit_id ?? r.headCommitId ?? '-' },
+  { key: 'commit_id', header: 'head', get: (r) => r.commit_id ?? '-' },
   { key: 'active', get: (r) => (r.active === true ? 'yes' : '-') },
-  { key: 'created_at', header: 'created', get: (r) => r.created_at ?? r.createdAt ?? '-' },
+  { key: 'hidden', get: (r) => (r.hidden === true ? 'yes' : '-') },
 ];
 
 /** An unproven barrier is reported as a failure and nothing else. It is not a

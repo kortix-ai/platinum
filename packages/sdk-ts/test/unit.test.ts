@@ -1017,7 +1017,7 @@ describe('Lix Shared Volumes (EXPERIMENTAL)', () => {
         last_proven_remote_commit_id: 'c4', last_proven_at: '2026-09-19T00:00:00Z', unproven_commits: 3,
       });
       if (call.url.pathname.endsWith('/history')) return json(200, { entries: [{ commit_id: 'c9' }] });
-      return json(200, { branches: [{ id: 'br_1', name: 'main' }] });
+      return json(200, { branches: [{ branch_id: 'br_1', name: 'main', commit_id: 'c9', active: true }] });
     });
     const status = await dn.volumes.sync.status('vol_1');
     expect(status.unproven_commits).toBe(3);
@@ -1025,7 +1025,7 @@ describe('Lix Shared Volumes (EXPERIMENTAL)', () => {
     const history = await dn.volumes.history('vol_1', { limit: 5, path: 'a/b.txt' });
     expect(history.entries[0].commit_id).toBe('c9');
     const branches = await dn.volumes.branches.list('vol_1');
-    expect(branches.branches[0].id).toBe('br_1');
+    expect(branches.branches[0].branch_id).toBe('br_1');
     expect(calls.map((c) => [c.method, c.url.pathname])).toEqual([
       ['GET', '/v1/volumes/vol_1/sync'],
       ['GET', '/v1/volumes/vol_1/history'],

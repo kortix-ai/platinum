@@ -38,10 +38,14 @@ beforeAll(() => {
       }
       if (url.pathname === '/v1/volumes/vol_silent/sync/barrier') return json(200, { commit_id: 'c9', elapsed_ms: 11 });
       if (url.pathname === '/v1/volumes/vol_lix/history') {
-        return json(200, { entries: [{ commit_id: 'c9', path: 'a.txt', author: 'agent', message: 'write', created_at: '2026-09-19T00:00:00Z' }] });
+        return json(200, { volume_id: 'vol_lix', entries: [
+          { commit_id: 'c9', previous_commit_id: 'c4', change_type: 'modified', path: 'a.txt', previous_path: 'a.txt', size_bytes: 41, is_checkpoint: true, created_at: '2026-09-19T00:00:00Z' },
+        ] });
       }
       if (url.pathname === '/v1/volumes/vol_lix/branches' && req.method === 'GET') {
-        return json(200, { branches: [{ id: 'br_1', name: 'main', head_commit_id: 'c9', active: true, created_at: '2026-09-19T00:00:00Z' }] });
+        return json(200, { volume_id: 'vol_lix', branches: [
+          { branch_id: 'br_1', name: 'main', commit_id: 'c9', working_base_commit_id: 'c4', hidden: false, active: true },
+        ] });
       }
       if (url.pathname === '/v1/volumes/vol_lix/branches') return json(200, { branch_id: 'br_2' });
       if (url.pathname === '/v1/volumes/vol_lix/branches/br_2/merge') {
@@ -111,14 +115,20 @@ describe('pt volume sync|history|branches|restore (EXPERIMENTAL lix driver)', ()
   });
 
   test('history and branches render as tables', async () => {
+    // The projection is snake_case, like every other volume API.
     const h = await pt(['volume', 'history', 'vol_lix', '--limit', '10', '--path', 'a.txt']);
     expect(h.code).toBe(0);
     expect(h.out).toContain('COMMIT');
     expect(h.out).toContain('c9');
+    expect(h.out).toContain('modified');
+    expect(h.out).toContain('41');
+    expect(h.out).toContain('yes');          // is_checkpoint
     const b = await pt(['volume', 'branches', 'list', 'vol_lix']);
     expect(b.code).toBe(0);
     expect(b.out).toContain('HEAD');
     expect(b.out).toContain('br_1');
+    expect(b.out).toContain('main');
+    expect(b.out).toContain('c9');
   });
 
   test('branch create and restore send the documented bodies', async () => {

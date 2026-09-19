@@ -65,8 +65,18 @@ export class LixvolError extends Error {
   }
 }
 
-/** A `LixError` thrown by @lix-js/sdk carries a `code` string. */
+/**
+ * A `LixError` thrown by @lix-js/sdk carries a `LIX_*` code string. Node errors carry
+ * a `code` too (`EEXIST`, `ENOENT`), so only the Lix namespace is reported as a Lix
+ * error: a broken disk is not an engine error.
+ */
 export function lixErrorCode(error: unknown): string | undefined {
+  const code = anyErrorCode(error);
+  return code !== undefined && code.startsWith("LIX_") ? code : undefined;
+}
+
+/** Any `code` the error carries, Lix or not. Diagnostics only. */
+export function anyErrorCode(error: unknown): string | undefined {
   if (error && typeof error === "object" && "code" in error) {
     const code = (error as { code: unknown }).code;
     if (typeof code === "string") return code;

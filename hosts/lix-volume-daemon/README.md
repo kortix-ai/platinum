@@ -96,15 +96,23 @@ attempt costs a round trip each time and loads the same connection the replica w
 is uploading through.
 
 **The server URL is not a movable detail.** A partial replica is bound to the
-authority origin it was created against: opening the same local replica against a
-different URL — even a proxy proven transparent for a remote handle — fails its first
-read with `LIX_PARTIAL_REPLICA_OFFLINE: missing input requires a configured
-authority`, and `createLix` refuses outright with `LIX_SERVER_PROTOCOL_ERROR: created
-repository URL must match its ID and server origin`. Moving the lix-server behind a
-new host, port or load balancer therefore invalidates every existing local replica.
+authority origin it was created against. Opening the same local replica against a
+different URL — even a proxy proven transparent for a remote handle — fails, in one of
+two ways Lix has been observed to use: the attach is refused with
+`LIX_PARTIAL_REPLICA_ADMISSION_MISMATCH: configured authority differs from durable
+partial admission`, or it attaches and the first read fails with
+`LIX_PARTIAL_REPLICA_OFFLINE: missing input requires a configured authority`. Creating
+through a different origin is refused outright with `LIX_SERVER_PROTOCOL_ERROR:
+created repository URL must match its ID and server origin`. Moving the lix-server
+behind a new host, port or load balancer therefore invalidates every existing local
+replica. The daemon degrades such a volume to `local_only`, names the cause in
+`serverAttachError`, and marks it `uploadStalled` — it never reports a healthy
+partial replica against the wrong origin.
 
 **Stalled replicas.** `GET /sync` reports `uploadStalled`, `stalledForMs` and
-`stallSignature`, derived from `syncHealth()`. These are a **warning only**: their
+`stallSignature`, derived from `syncHealth()` — and also raised when a server is
+configured but the volume fell back to `local_only`, because its writes are not
+leaving the host either way. These are a **warning only**: their
 absence is never evidence of durability. A stall right after an attach is normal and
 clears itself (`descriptor: LIX_ERROR_SYNC_TRANSPORT`). A persistent one means writes
 are not reaching the server, and the remedy is to reopen the replica:
@@ -173,9 +181,10 @@ Read this section before trusting anything to this backend.
    file content and the directory tree only — not anything Lix does not model.
 9. **Merge always merges into the active branch.** `lix.mergeBranch()` takes only a
    source. To merge into a non-active branch the daemon switches the repository's
-   active branch to the target first. For a preview the original branch is restored;
-   for a real merge the target **stays active**, and the response says so in
-   `activeBranchId`.
+   active branch to the target first. That switch is unwound on every path except a
+   merge that actually succeeded — a preview writes nothing, and a merge that throws
+   must not leave the volume pointing somewhere nobody asked for. Only a successful
+   merge leaves the target active, and the response says so in `activeBranchId`.
 10. **`unprovenCommits` is capped.** It is the position of the last proven commit in
    `lix_log()`; with nothing ever proven it is the commit count, scanned up to 1000.
 11. **Deleting a volume deletes its data.** `DELETE /volumes/:id` closes the handle,
@@ -233,6 +242,52 @@ being relied on.
   (reproduced). With the default `syncAllFiles: true` the second process is correctly
   refused with `LIX_STORAGE_IN_USE`. `src/repo.ts` therefore always passes `true`;
   do not "optimise" that away.
+
+## Branches, and the one way to make a volume look empty
+
+Lix keeps internal branches in `lix_branch` with `hidden = true` — notably `global`
+(`ffffffff-ffff-7fff-bfff-ffffffffffff`). They are not volume branches, and a volume
+left sitting on one reports itself **empty through every read path**: `usageBytes: 0`,
+`objectCount: 0`, files 404, history empty. There is no request in this protocol that
+moves the active branch, so that state used to be a dead end.
+
+Three things keep it from happening, and one repairs it if it already did:
+
+- `GET /volumes/:id/branches` **omits hidden branches**, so a client cannot offer one
+  as a merge target. `?includeHidden=true` returns them, each marked `hidden: true`.
+- A merge naming a hidden branch as target **or** source is refused with `409
+  lix_hidden_branch` naming the branch and the role. It is never attempted.
+- A merge that throws unwinds the active-branch switch it made.
+- On open, a repository whose active branch is hidden is switched back to `main` (or
+  the first non-hidden branch) and the repair is logged. A volume stranded by an
+  earlier failure becomes readable again the next time it is opened.
+
+**A preview never claims it committed.** `lix.mergeBranchPreview()` reports
+`outcome: "mergeCommitted"` for a merge it did not perform. The daemon rephrases a
+preview's outcome as `alreadyUpToDate` / `wouldFastForward` / `wouldCommitMerge`,
+adds `wrote: false`, and keeps the raw value as `lixOutcome`. A real merge carries
+`wrote: true` and Lix's own wording.
+
+## Logging
+
+Every response of 500 or more is logged as one line with the status, the daemon's
+error code, the underlying error code, the operation, the org, the volume and the
+message, followed by the stack:
+
+```
+[lixvold] ERROR status=500 code=lix_internal_error err_code="EEXIST" op="GET /orgs/acme/volumes/v1" org="acme" volume="v1" message="..."
+```
+
+A 5xx the daemon returned **deliberately** — a dependency failure (502
+`lix_server_create_failed`) or an honest barrier timeout (504
+`lix_durability_unproven`) — is logged as one `[lixvold] REFUSED` line with no stack,
+so real faults are not buried under them. Deliberate refusals below 500 are not logged
+at all: they are the API working.
+
+Nothing that could carry a secret or file content is ever logged: no headers, no
+bodies, no tokens, no file paths. A Node error code such as `EEXIST` is reported as
+`lix_internal_error`, not as a Lix engine error: a broken disk is not an engine
+failure.
 
 ## Operating the lix-server (evaluation rig)
 

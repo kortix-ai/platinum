@@ -1,5 +1,5 @@
 import type { Lix, MergeBranchPreview, MergeBranchReceipt } from "@lix-js/sdk";
-import { LixvolError, lixErrorCode } from "./errors.js";
+import { LixvolError, errorMessage, lixErrorCode } from "./errors.js";
 import { commitIdOf, toBytes, usageOf } from "./files.js";
 import { LIX_RESERVED_PREFIX, isReserved } from "./paths.js";
 import { assertQuota, type VolumeRecord } from "./tenancy.js";
@@ -108,6 +108,11 @@ export async function restoreToCommit(
     if (code === "LIX_SYNC_HISTORY_REQUIRED" || code === "LIX_NOT_FOUND") {
       throw LixvolError.notFound(`commit ${commitId} is not available in this repository's history`);
     }
+    // A commit id that is not even well formed is the caller's mistake, not an
+    // internal failure: it must not surface as a 500.
+    if (code === "LIX_INVALID_PARAM" || /must be a UUID/i.test(errorMessage(error))) {
+      throw LixvolError.badRequest(`commitId is not a valid commit id: ${commitId}`);
+    }
     throw error;
   }
 
@@ -199,7 +204,20 @@ export type BranchInfo = {
   active: boolean;
 };
 
-export async function listBranches(lix: Lix): Promise<BranchInfo[]> {
+/**
+ * Lix keeps internal branches (`global`, id `ffffffff-ffff-7fff-bfff-ffffffffffff`)
+ * in `lix_branch` with `hidden = true`. They are not volume branches: they cannot be
+ * a merge target, and a volume must never be left sitting on one — doing so makes
+ * every read path report an empty volume.
+ */
+export function isHiddenBranch(branch: { hidden: boolean }): boolean {
+  return branch.hidden;
+}
+
+export async function listBranches(
+  lix: Lix,
+  options: { includeHidden?: boolean } = {},
+): Promise<BranchInfo[]> {
   const active = await lix.activeBranchId();
   const result = await lix.execute<{
     id: string;
@@ -208,14 +226,22 @@ export async function listBranches(lix: Lix): Promise<BranchInfo[]> {
     commit_id: string | null;
     working_base_commit_id: string | null;
   }>("SELECT id, name, hidden, commit_id, working_base_commit_id FROM lix_branch ORDER BY name");
-  return result.rows.map((row) => ({
-    branchId: row.id,
-    name: row.name,
-    hidden: Boolean(row.hidden),
-    commitId: row.commit_id,
-    workingBaseCommitId: row.working_base_commit_id,
-    active: row.id === active,
-  }));
+  return result.rows
+    .filter((row) => (options.includeHidden ? true : !row.hidden))
+    .map((row) => ({
+      branchId: row.id,
+      name: row.name,
+      hidden: Boolean(row.hidden),
+      commitId: row.commit_id,
+      workingBaseCommitId: row.working_base_commit_id,
+      active: row.id === active,
+    }));
+}
+
+/** The branch a volume should be sitting on: the first non-hidden one, `main` first. */
+export async function defaultVisibleBranch(lix: Lix): Promise<BranchInfo | undefined> {
+  const branches = await listBranches(lix);
+  return branches.find((branch) => branch.name === "main") ?? branches[0];
 }
 
 export async function createBranch(
@@ -235,16 +261,38 @@ export async function createBranch(
   };
 }
 
+export type MergePreviewOutcome = "alreadyUpToDate" | "wouldFastForward" | "wouldCommitMerge";
+
 export type MergeResult =
-  | { preview: true; receipt: MergeBranchPreview; activeBranchId: string }
-  | { preview: false; receipt: MergeBranchReceipt; activeBranchId: string };
+  | {
+      preview: true;
+      /** Deliberately NOT the raw Lix outcome: a preview writes nothing, so it must
+       * never report "mergeCommitted". The raw value is kept as `lixOutcome`. */
+      receipt: Omit<MergeBranchPreview, "outcome"> & {
+        outcome: MergePreviewOutcome;
+        lixOutcome: MergeBranchPreview["outcome"];
+        wrote: false;
+      };
+      activeBranchId: string;
+    }
+  | { preview: false; receipt: MergeBranchReceipt & { wrote: true }; activeBranchId: string };
+
+const PREVIEW_OUTCOME: Record<MergeBranchPreview["outcome"], MergePreviewOutcome> = {
+  alreadyUpToDate: "alreadyUpToDate",
+  fastForward: "wouldFastForward",
+  mergeCommitted: "wouldCommitMerge",
+};
 
 /**
  * `lix.mergeBranch()` in 0.17.1 always merges INTO the active branch; there is no
  * target parameter. To merge into a branch that is not active, the daemon switches
- * the repository's active branch to the target first. For a preview the original
- * active branch is restored; for a real merge the target stays active (the merge
- * result is what the volume must now serve), and the response says so.
+ * the repository's active branch to the target first.
+ *
+ * That switch is unwound on EVERY path except a successful real merge: a preview
+ * writes nothing, and a merge that throws must not leave the volume pointing
+ * somewhere the caller never asked for. Only a merge that actually succeeded leaves
+ * the target active, because the merge result is what the volume must now serve, and
+ * the response says so in `activeBranchId`.
  */
 export async function mergeIntoBranch(
   lix: Lix,
@@ -252,28 +300,51 @@ export async function mergeIntoBranch(
   sourceBranchId: string,
   preview: boolean,
 ): Promise<MergeResult> {
-  const branches = await listBranches(lix);
+  const branches = await listBranches(lix, { includeHidden: true });
   const target = branches.find((branch) => branch.branchId === targetBranchId);
+  const source = branches.find((branch) => branch.branchId === sourceBranchId);
   if (!target) throw LixvolError.notFound(`no such branch: ${targetBranchId}`);
-  if (!branches.some((branch) => branch.branchId === sourceBranchId)) {
-    throw LixvolError.notFound(`no such branch: ${sourceBranchId}`);
-  }
+  if (!source) throw LixvolError.notFound(`no such branch: ${sourceBranchId}`);
   if (targetBranchId === sourceBranchId) {
     throw LixvolError.badRequest("sourceBranchId and the target branch are identical");
+  }
+  for (const [role, branch] of [
+    ["target", target],
+    ["source", source],
+  ] as const) {
+    if (isHiddenBranch(branch)) {
+      throw LixvolError.conflict(
+        "lix_hidden_branch",
+        `branch ${branch.branchId} (${branch.name}) is an internal Lix branch and cannot be used as a merge ${role}`,
+        { branchId: branch.branchId, name: branch.name, role },
+      );
+    }
   }
 
   const originalActive = await lix.activeBranchId();
   const mustSwitch = originalActive !== targetBranchId;
   if (mustSwitch) await lix.switchBranch({ branchId: targetBranchId });
+
+  let keepTargetActive = false;
   try {
     if (preview) {
       const receipt = await lix.mergeBranchPreview({ sourceBranchId });
-      return { preview: true, receipt, activeBranchId: originalActive };
+      const { outcome, ...rest } = receipt;
+      return {
+        preview: true,
+        receipt: { ...rest, outcome: PREVIEW_OUTCOME[outcome], lixOutcome: outcome, wrote: false },
+        activeBranchId: originalActive,
+      };
     }
     const receipt = await lix.mergeBranch({ sourceBranchId });
-    return { preview: false, receipt, activeBranchId: targetBranchId };
+    keepTargetActive = true;
+    return { preview: false, receipt: { ...receipt, wrote: true }, activeBranchId: targetBranchId };
   } finally {
-    if (preview && mustSwitch) await lix.switchBranch({ branchId: originalActive });
+    // Unwound for a preview and for ANY failure, including a thrown one. Without this
+    // a failed merge strands the volume on another branch with no way back.
+    if (mustSwitch && !keepTargetActive) {
+      await lix.switchBranch({ branchId: originalActive }).catch(() => undefined);
+    }
   }
 }
 

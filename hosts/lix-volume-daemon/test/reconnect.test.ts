@@ -171,16 +171,37 @@ describe.skipIf(!ENABLED)("partial replica across a server outage", () => {
     }
   }, 180_000);
 
-  test("(finding) a replica opened against a different origin cannot serve reads", async () => {
+  test("(finding) a replica cannot be pointed at a different origin", async () => {
     // Both controls above hold: the proxy is a transparent HTTP passthrough, and the
-    // same data directory reopens fine against the real origin. So this failure is
-    // about the ORIGIN the replica was created against, nothing else.
+    // same data directory reopens fine against the real origin. So what fails here is
+    // the ORIGIN the replica was created against, nothing else.
+    //
+    // Lix has been seen to report this two ways — refusing the attach with
+    // LIX_PARTIAL_REPLICA_ADMISSION_MISMATCH, or attaching and then failing the first
+    // read with LIX_PARTIAL_REPLICA_OFFLINE. The invariant that matters either way:
+    // the daemon never reports a healthy partial replica against the wrong origin.
     const { h, V } = await setup("reconnect-origin");
-    const { status, body } = await h.json<{ code: string; lix_code: string; reason: string }>(`${V}/sync`);
+    const { status, body } = await h.json<{
+      code?: string;
+      lix_code?: string;
+      mode?: string;
+      serverAttachError?: { code: string; message: string } | null;
+      uploadStalled?: boolean;
+    }>(`${V}/sync`);
     console.log(`[reconnect] replica through a different origin: HTTP ${status} ${JSON.stringify(body)}`);
-    expect(status).toBe(503);
-    expect(body.code).toBe("lix_replica_offline");
-    expect(body.lix_code).toBe("LIX_PARTIAL_REPLICA_OFFLINE");
+
+    expect(body.mode).not.toBe("partial_replica");
+    if (status === 200) {
+      expect(body.mode).toBe("local_only");
+      expect(body.serverAttachError).not.toBeNull();
+      expect(String(body.serverAttachError?.code)).toMatch(/AUTHORITY|ADMISSION|OFFLINE|REPLICA/i);
+      // A configured server the volume is not actually replicating to is a stall.
+      expect(body.uploadStalled).toBe(true);
+    } else {
+      expect(status).toBe(503);
+      expect(body.code).toBe("lix_replica_offline");
+      expect(body.lix_code).toBe("LIX_PARTIAL_REPLICA_OFFLINE");
+    }
   }, 180_000);
 
   /**
