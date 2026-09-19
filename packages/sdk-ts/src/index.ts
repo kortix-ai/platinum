@@ -45,7 +45,9 @@ export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
 export type VolumeType = 'local' | 'shared';
 /** Never infer JuiceFS from type=shared: object_fuse and juicefs are distinct products. */
-export type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
+/** `lix` is an EXPERIMENTAL Shared Volume backend, off unless the control
+ * plane enables it. It never replaces `juicefs`; it is selected explicitly. */
+export type VolumeDriver = 'local' | 'object_fuse' | 'juicefs' | 'lix';
 export type VolumeMode = 'rw' | 'ro';
 
 export type JuicefsOperationState = 'pending' | 'dispatched' | 'running' | 'succeeded' | 'failed' | 'uncertain' | 'cancelled';
@@ -325,6 +327,90 @@ export interface VolumeSnapshot {
   completed_at?: string | null;
 }
 
+// ── EXPERIMENTAL: Lix volume backend ────────────────────────────────────────
+//
+// A `driver: 'lix'` Shared Volume is an evaluation backend, gated off by
+// default in the control plane. Every existing volume call works on one
+// unchanged; the members below are the extra surface it publishes, and they
+// 404 (route absent) on a control plane where the backend is disabled.
+//
+// The one rule worth reading before using any of it: `sync.status()` reports
+// *cursors*, and inbound cursors are not an acknowledgement of your own
+// writes. The only statement this SDK will make about your bytes being on the
+// remote is `sync.barrier()`, which proves a specific commit id by reading it
+// back from the server — and throws when it cannot.
+
+/** Snapshot of the replication state. Nothing here is a durability proof
+ * except `last_proven_remote_commit_id`, which only `sync.barrier()` sets. */
+export interface LixSyncStatus {
+  mode: 'partial_replica' | 'remote' | 'local_only' | string;
+  state: 'inactive' | 'running' | 'stalled' | 'failed' | 'stopped' | string;
+  /** INBOUND server-repository cursors. They do not acknowledge local writes. */
+  applied_cursor: number;
+  observed_cursor: number;
+  failures: Record<string, unknown>;
+  terminal_error: string | null;
+  local_head_commit_id: string | null;
+  last_proven_remote_commit_id: string | null;
+  last_proven_at: string | null;
+  /** Commits after the last proven one. Non-zero means unproven, not lost. */
+  unproven_commits: number;
+  [key: string]: unknown;
+}
+
+/** Returned ONLY when the commit was read back from the remote. There is no
+ * shape of this object in which `proven` is false — that path throws. */
+export interface LixDurabilityProof {
+  proven: true;
+  commit_id: string;
+  method: string;
+  elapsed_ms: number;
+  verified_files: number;
+  [key: string]: unknown;
+}
+
+export interface LixBarrierOptions {
+  /** Prove this commit instead of the current local head. */
+  commitId?: string;
+  /** Server-side proof deadline. The call throws when it expires. */
+  timeoutMs?: number;
+}
+
+export interface LixHistoryEntry {
+  commit_id: string;
+  path?: string | null;
+  author?: string | null;
+  message?: string | null;
+  created_at?: string | null;
+  [key: string]: unknown;
+}
+export interface LixHistoryResponse { entries: LixHistoryEntry[]; [key: string]: unknown; }
+
+export interface LixBranch {
+  id: string;
+  name: string;
+  head_commit_id?: string | null;
+  active?: boolean;
+  created_at?: string | null;
+  [key: string]: unknown;
+}
+export interface LixBranchesResponse { branches: LixBranch[]; [key: string]: unknown; }
+export interface LixBranchCreateResponse { branch_id: string; [key: string]: unknown; }
+
+/** A merge receipt. `preview: true` asks the backend what a merge WOULD do;
+ * it writes nothing. Inspect the receipt rather than assuming it applied. */
+export interface LixMergeReceipt {
+  branch_id?: string;
+  source_branch_id?: string;
+  preview?: boolean;
+  applied?: boolean;
+  commit_id?: string | null;
+  conflicts?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface LixRestoreResponse { commit_id: string; restored_files?: number; [key: string]: unknown; }
+
 /**
  * Options for a direct Shared Volume upload. The control plane deliberately
  * requires a byte length so it can admit an upload against the volume quota
@@ -381,6 +467,40 @@ function volumeIdempotencyHeaders(opts?: VolumeIdempotencyOptions): Record<strin
   const key = opts.idempotencyKey.trim();
   if (!key) throw new ValidationError(0, undefined, 'idempotencyKey must not be empty', 'idempotency_key_invalid');
   return { 'idempotency-key': key };
+}
+
+// EXPERIMENTAL (Lix backend). Two failure shapes carry a verdict the generic
+// status-code mapping would flatten, so they are re-thrown as their own types:
+// a refused unsupported operation (409) and an UNPROVEN durability barrier
+// (504). Everything else keeps the existing hierarchy untouched.
+function asLixError(e: unknown): unknown {
+  if (!(e instanceof PlatinumError)) return e;
+  const body = (e.body && typeof e.body === 'object') ? e.body as Record<string, unknown> : undefined;
+  if (e.code === 'lix_unsupported_operation') {
+    return new LixUnsupportedOperationError(e.status, e.body, e.message,
+      typeof body?.operation === 'string' ? body.operation : undefined,
+      typeof body?.reason === 'string' ? body.reason : undefined);
+  }
+  if (e.code === 'lix_durability_unproven') {
+    return new LixDurabilityUnprovenError(e.status, e.body, e.message,
+      typeof body?.commit_id === 'string' ? body.commit_id : undefined,
+      typeof body?.elapsed_ms === 'number' ? body.elapsed_ms : undefined,
+      typeof body?.reason === 'string' ? body.reason : undefined);
+  }
+  return e;
+}
+
+/** A proof is only a proof when the server said `proven: true` about a named
+ * commit. Any other 200 body — a missing flag, a falsy flag, a missing commit
+ * id — is treated as UNPROVEN and throws. There is no "probably durable". */
+function assertLixProven(result: unknown): LixDurabilityProof {
+  const o = (result && typeof result === 'object') ? result as Record<string, unknown> : undefined;
+  if (o?.proven === true && typeof o.commit_id === 'string') return o as unknown as LixDurabilityProof;
+  throw new LixDurabilityUnprovenError(0, result,
+    'POST /v1/volumes/:id/sync/barrier returned a body that does not prove the commit reached the remote',
+    typeof o?.commit_id === 'string' ? o.commit_id : undefined,
+    typeof o?.elapsed_ms === 'number' ? o.elapsed_ms : undefined,
+    typeof o?.reason === 'string' ? o.reason : 'the response did not carry proven:true with a commit id');
 }
 
 function isTerminalJuicefsOperation(op: JuicefsVolumeOperation): boolean {
@@ -1124,12 +1244,14 @@ export interface RegionInfo {
 // class of everything the SDK throws.
 import {
   PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  LixDurabilityUnprovenError, LixUnsupportedOperationError,
   errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  LixDurabilityUnprovenError, LixUnsupportedOperationError,
 } from './errors.js';
 
 // Managed processes (`sbx.process.*`) — a process that outlives the call that
@@ -1455,6 +1577,12 @@ export class Platinum {
       this.request('POST', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/deliveries/${resourceIdSegment(deliveryId, 'delivery id')}/retry`, {}),
   };
 
+  /** EXPERIMENTAL (Lix backend) — funnel a lix-only call through the two
+   * verdict-carrying error types. Adds nothing to a non-lix code path. */
+  private async _lix<T>(call: Promise<T>): Promise<T> {
+    try { return await call; } catch (e) { throw asLixError(e); }
+  }
+
   /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
    * object_fuse and JuiceFS are distinct Shared drivers. JuiceFS lifecycle
    * mutations are durable asynchronous operations. Callers persist and supply
@@ -1622,6 +1750,65 @@ export class Platinum {
           this.request('DELETE', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}`, opts?.retentionDays === undefined ? {} : { retention_days: opts.retentionDays }, { headers: volumeIdempotencyHeaders(opts) }),
       },
     },
+    /**
+     * EXPERIMENTAL — replication surface of a `driver: 'lix'` Shared Volume.
+     * Absent (404) unless the control plane has the backend enabled.
+     */
+    sync: {
+      /** Observational only. `applied_cursor`/`observed_cursor` are INBOUND
+       * cursors: they never acknowledge a write of yours. Use `barrier()` for
+       * that, and read `unproven_commits` as "not yet proven", not "lost". */
+      status: async (id: string): Promise<LixSyncStatus> =>
+        this._lix(this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/sync`)),
+      /**
+       * Prove a commit reached the remote by reading it back there.
+       *
+       * Resolves ONLY on a proof. When delivery cannot be proven within the
+       * timeout the control plane answers 504 and this throws
+       * `LixDurabilityUnprovenError` carrying `commitId`, `elapsedMs` and
+       * `reason`. An unproven commit is not necessarily a lost one — but it is
+       * never reported here as durable.
+       *
+       *     try { await client.volumes.sync.barrier(id, { timeoutMs: 30_000 }); }
+       *     catch (e) { if (e instanceof LixDurabilityUnprovenError) ... }
+       */
+      barrier: async (id: string, opts?: LixBarrierOptions): Promise<LixDurabilityProof> => {
+        const timeoutMs = opts?.timeoutMs;
+        if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000)) {
+          throw new ValidationError(0, undefined, 'timeoutMs must be an integer from 1 through 600000', 'invalid_barrier_timeout');
+        }
+        const result = await this._lix(this.request<unknown>('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/sync/barrier`, {
+          ...(opts?.commitId !== undefined ? { commit_id: opts.commitId } : {}),
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        }, timeoutMs === undefined ? undefined : { timeoutMs: Math.max(this.timeoutMs, timeoutMs + 5_000) }));
+        return assertLixProven(result);
+      },
+    },
+    /** EXPERIMENTAL (Lix backend) — commit history, newest first. */
+    history: async (id: string, opts?: { limit?: number; path?: string }): Promise<LixHistoryResponse> =>
+      this._lix(this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/history`, undefined,
+        { query: { limit: opts?.limit, path: opts?.path } })),
+    /** EXPERIMENTAL (Lix backend) — named branches over the same volume. */
+    branches: {
+      list: async (id: string): Promise<LixBranchesResponse> =>
+        this._lix(this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/branches`)),
+      create: async (id: string, name: string, opts?: { from?: string }): Promise<LixBranchCreateResponse> =>
+        this._lix(this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/branches`, {
+          name, ...(opts?.from !== undefined ? { from: opts.from } : {}),
+        })),
+      /** `preview: true` returns what the merge would do and writes nothing.
+       * Read the receipt; it is not an assertion that the merge applied. */
+      merge: async (id: string, branchId: string, sourceBranchId: string, opts?: { preview?: boolean }): Promise<LixMergeReceipt> =>
+        this._lix(this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/branches/${resourceIdSegment(branchId, 'branch id')}/merge`, {
+          source_branch_id: sourceBranchId,
+          ...(opts?.preview !== undefined ? { preview: opts.preview } : {}),
+        })),
+    },
+    /** EXPERIMENTAL (Lix backend) — write the volume back to a commit in
+     * place. Unlike a JuiceFS snapshot restore this does not fork a new
+     * volume; the current contents are replaced. */
+    restore: async (id: string, commitId: string): Promise<LixRestoreResponse> =>
+      this._lix(this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/restore`, { commit_id: commitId })),
     files: {
       /** Stream bytes directly through the control plane; it does not buffer
        * the file in SDK memory. The byte length is inferred for byte-like

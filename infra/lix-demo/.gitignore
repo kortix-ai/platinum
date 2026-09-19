@@ -1,0 +1,4 @@
+# Everything this rig writes at runtime: pid files, logs, the generated env
+# file, the generated API key, and the daemon's data directory. None of it is
+# ever committed — the env file and the key are freshly minted per machine.
+.run/

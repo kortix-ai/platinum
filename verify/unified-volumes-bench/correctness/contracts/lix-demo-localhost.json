@@ -1,0 +1,11 @@
+{
+  "config_id": "lix-demo-localhost",
+  "doc_ref": "docs/internal/lix-volume-backend-protocol.md — ptlixfs refuses flock, fcntl(F_SETLK), MAP_SHARED write-back coherence and O_DIRECT with ENOSYS/EOPNOTSUPP and logs them, never silently succeeding; writes are buffer-on-open with a whole-file flush on release()/fsync(); a move is a single UPDATE lix_file SET path and is therefore atomic.",
+  "max_staleness_ms": 5000,
+  "lost_writes_allowed": 0,
+  "torn_reads_allowed": 0,
+  "concurrent_writers": "one-writer",
+  "atomic_rename": true,
+  "file_locking": false,
+  "hard_links": false
+}

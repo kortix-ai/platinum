@@ -29,6 +29,11 @@ from . import (
     PlatinumError,
     PlatinumTimeoutError,
     JuicefsManualRecoveryRequiredError,
+    LixDurabilityUnprovenError,
+    LixUnsupportedOperationError,
+    _lix_assert_proven,
+    _lix_barrier_body,
+    _lix_barrier_timeout,
     ProcessEvent,
     ProcessLogs,
     Template,
@@ -586,6 +591,52 @@ class _AsyncVolumes:
             delay = min(max(float(operation.get("poll_after_ms") or 500) / 1000.0, 0.025), deadline - time.monotonic())
             if delay > 0:
                 await asyncio.sleep(delay)
+
+    # ── EXPERIMENTAL: Lix volume backend ────────────────────────────────
+    # Mirror of the sync surface; same contracts, same refusals.
+
+    async def sync_status(self, volume_id: str) -> dict[str, Any]:
+        """Replication state of a lix volume. Observational only: the cursors
+        are INBOUND and never acknowledge a write of yours."""
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
+
+    async def sync_barrier(self, volume_id: str, *, commit_id: Optional[str] = None,
+                           timeout_ms: Optional[int] = None) -> dict[str, Any]:
+        """Prove a commit reached the remote by reading it back there.
+
+        Returns only on a proof; an unproven result raises
+        :class:`LixDurabilityUnprovenError` and is never returned as success.
+        """
+        result = await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync/barrier",
+                                       json=_lix_barrier_body(commit_id, timeout_ms),
+                                       timeout=_lix_barrier_timeout(timeout_ms))
+        return _lix_assert_proven(result)
+
+    async def history(self, volume_id: str, *, limit: Optional[int] = None,
+                      path: Optional[str] = None) -> dict[str, Any]:
+        """Commit history of a lix volume, newest first."""
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/history",
+                                     query={"limit": limit, "path": path}))
+
+    async def list_branches(self, volume_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/branches"))
+
+    async def create_branch(self, volume_id: str, name: str, *, from_commit: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/branches",
+                                     json=_compact({"name": name, "from": from_commit})))
+
+    async def merge_branch(self, volume_id: str, branch_id: str, source_branch_id: str, *,
+                           preview: Optional[bool] = None) -> dict[str, Any]:
+        """``preview=True`` writes nothing. An unsupported operation raises
+        :class:`LixUnsupportedOperationError` rather than no-opping."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/branches/{_resource_id_segment(branch_id, 'branch id')}/merge",
+            json=_compact({"source_branch_id": source_branch_id, "preview": preview})))
+
+    async def restore(self, volume_id: str, commit_id: str) -> dict[str, Any]:
+        """Write a lix volume back to a commit IN PLACE; nothing is forked."""
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/restore",
+                                     json={"commit_id": commit_id}))
 
     async def upload(self, volume_id: str, path: str, content: Any, *,
                      content_type: Optional[str] = None, content_length: Optional[int] = None,

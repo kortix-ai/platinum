@@ -1,0 +1,11 @@
+{
+  "config_id": "juicefs-s3-writeback",
+  "doc_ref": "docs/volumes.md — \"They do not support file locking, hard links, atomic rename, or general random and append writes.\" / \"at most one writable attachment\"",
+  "max_staleness_ms": 30000,
+  "lost_writes_allowed": 0,
+  "torn_reads_allowed": 0,
+  "concurrent_writers": "one-writer",
+  "atomic_rename": false,
+  "file_locking": false,
+  "hard_links": false
+}

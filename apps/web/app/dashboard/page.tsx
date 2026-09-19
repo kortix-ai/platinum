@@ -941,6 +941,11 @@ const Ico = {
 // not forwarded across the virtio-fs boundary, so two sandboxes can hold the
 // same "exclusive" lock. "Not for databases" is the honest counterpart to
 // Local's "Great for databases" — a shared-volume fsync is ~215 ms.
+// Which key of GET /v1/volumes/availability describes a driver. A driver with
+// no probe (or an availability payload that predates it) is simply not offered.
+const VOLUME_AVAIL_KEY = { local: 'local', object_fuse: 'shared', juicefs: 'juicefs', lix: 'lix' };
+function volumeAvailabilityKey(driver) { return VOLUME_AVAIL_KEY[driver] || 'juicefs'; }
+
 const VOLUME_TYPES = [
   {
     driver: 'local', label: 'Local Volume', many: false, availKey: 'local',
@@ -953,6 +958,16 @@ const VOLUME_TYPES = [
     chips: ['Across hosts', 'Hard quotas', 'Not for databases'],
     subtitle: 'Same files in many sandboxes, on any host.',
     enabled: (_shared, juicefs) => juicefs,
+  },
+  // EXPERIMENTAL evaluation backend. It is offered ONLY when this control
+  // plane advertises it in /v1/volumes/availability — an older API, or one
+  // with the backend switched off, simply has no `lix` probe and this card
+  // never renders. It does not replace the Shared Volume above.
+  {
+    driver: 'lix', label: 'Versioned Volume', many: true, availKey: 'lix', experimental: true,
+    chips: ['Experimental', 'Commit history', 'Durability must be proven'],
+    subtitle: 'Evaluation backend: every write is a commit, and remote durability is proven on request.',
+    enabled: (_shared, _juicefs, availability) => availability?.lix?.available === true,
   },
 ];
 
@@ -7264,7 +7279,7 @@ function Volumes({ api, me, authedAt }) {
   const sharedEnabled = !!me?.features?.sharedVolumesEnabled;
   const juicefsEnabled = !!me?.features?.juicefsVolumesEnabled;
   const juicefsGitEnabled = !!me?.features?.juicefsGitWorkspacesEnabled;
-  const driverAvailable = useCallback((driver) => driver === 'local' || availability?.[driver === 'object_fuse' ? 'shared' : 'juicefs']?.available === true, [availability]);
+  const driverAvailable = useCallback((driver) => driver === 'local' || availability?.[volumeAvailabilityKey(driver)]?.available === true, [availability]);
   const visibleRows = rows == null ? null : rows.filter(v => {
     const driver = volumeDriver(v);
     return driver === 'juicefs' ? juicefsEnabled : driver !== 'object_fuse' || sharedEnabled;
@@ -7485,7 +7500,7 @@ function Volumes({ api, me, authedAt }) {
                   title: driverAvailable(driver) ? undefined : 'Shared storage is temporarily unavailable',
                 }, 'attach'),
                 !deletionStarted && (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
-                !deletionStarted && v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, juicefs ? 'checkpoints' : 'details'),
+                !deletionStarted && v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, juicefs ? 'checkpoints' : driver === 'lix' ? 'sync' : 'details'),
                 !deletionStarted && h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
                 // Keep the blocked action focusable so keyboard and touch
                 // users can discover why deletion is unavailable.
@@ -7542,7 +7557,7 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
   const [busy, setBusy] = useState(false);
   const [createdVolume, setCreatedVolume] = useState(null);
   const [partialError, setPartialError] = useState('');
-  const selectedDriverAvailable = driver === 'local' || availability?.[driver === 'object_fuse' ? 'shared' : 'juicefs']?.available === true;
+  const selectedDriverAvailable = driver === 'local' || availability?.[volumeAvailabilityKey(driver)]?.available === true;
 
   const setTargetStatus = (id, patch) => setTargets(prev => prev.map(t => t.id === id ? { ...t, ...patch } : t));
   const removeTarget = (id) => setTargets(prev => prev.filter(t => t.id !== id));
@@ -7782,6 +7797,9 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
     h('div', { className: 'flex flex-col gap-4' },
       !selectedDriverAvailable && driver !== 'local' && h('div', { className: 'frame border-zinc-800 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-400', role: 'status' },
         'Shared storage became unavailable. Choose Local Volume to continue.'),
+      driver === 'lix' && h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 text-amber-200 px-3 py-2 text-[11px] leading-relaxed', role: 'status' },
+        h('span', { className: 'badge border-amber-700 text-amber-300 mr-2' }, 'EXPERIMENTAL'),
+        'A Versioned Volume is an evaluation backend, not a replacement for the Shared Volume above. Writes become commits, and a write counts as durable on the remote only once a durability proof succeeds in the volume’s Sync panel.'),
       partialError && h('div', { className: 'frame border-amber-700/60 bg-amber-950/20 text-amber-200 text-[12px] px-3 py-3 leading-relaxed' },
         h('div', { className: 'font-medium text-amber-100 mb-1' }, 'Created, but not attached'),
         h('div', null, partialError),
@@ -7801,11 +7819,11 @@ function VolumeCreateModal({ api, sbxs, volumes, sharedEnabled, juicefsEnabled, 
       // and its corner tag carries the reason instead of the sandbox count —
       // the picker must not offer a type the create call is going to refuse.
       h('div', { className: 'grid grid-cols-2 gap-2.5', role: 'group', 'aria-label': 'Volume type' },
-        VOLUME_TYPES.filter(v => v.enabled(sharedEnabled, juicefsEnabled)).map(v => {
+        VOLUME_TYPES.filter(v => v.enabled(sharedEnabled, juicefsEnabled, availability)).map(v => {
           const on = driver === v.driver;
           const probe = v.availKey ? availability?.[v.availKey] : null;
           const ready = v.availKey ? probe?.available === true : true;
-          const tag = ready ? (v.many ? 'many sandboxes' : 'one sandbox')
+          const tag = ready ? (v.experimental ? 'experimental' : v.many ? 'many sandboxes' : 'one sandbox')
             : availability == null ? 'checking…' : 'temporarily unavailable';
           return h('button', {
             key: v.driver,
@@ -8255,6 +8273,95 @@ function JuicefsGitWorkspacePanel({ api, volume, juicefsScope, onOperation, onCh
   );
 }
 
+// ── EXPERIMENTAL: Lix (Versioned) Volume sync + history ────────────────────
+// Rendered only for a driver='lix' volume, which can only exist while the
+// control plane advertises the backend. Two rules this panel exists to keep:
+//
+//  1. The cursors are INBOUND. They are labelled as such, and they are never
+//     presented as an acknowledgement of the user's own writes.
+//  2. A durability proof that did not succeed is rendered as a FAILURE. There
+//     is no tick, no green, and no "queued" wording for an unproven commit.
+function LixSyncPanel({ api, volume }) {
+  const [status, setStatus] = useState(null);
+  const [history, setHistory] = useState(null);
+  const [err, setErr] = useState('');
+  const [proving, setProving] = useState(false);
+  const [proof, setProof] = useState(null);       // { proven: true, ... }
+  const [unproven, setUnproven] = useState(null); // { reason, commit_id, elapsed_ms }
+  const refresh = useCallback(async () => {
+    try {
+      const [sync, hist] = await Promise.all([
+        api.get(`/v1/volumes/${volume.id}/sync`, { quiet: true }),
+        api.get(`/v1/volumes/${volume.id}/history?limit=25`, { quiet: true }).catch(() => null),
+      ]);
+      setStatus(sync); setHistory(hist?.entries ?? []); setErr('');
+    } catch (e) { setErr(String(e?.message || e)); }
+  }, [api, volume.id]);
+  useEffect(() => { refresh(); }, [refresh]);
+  const prove = async () => {
+    setProving(true); setProof(null); setUnproven(null);
+    try {
+      const result = await api.post(`/v1/volumes/${volume.id}/sync/barrier`, { timeout_ms: 30000 }, { quiet: true });
+      // A 200 that does not say proven:true about a named commit is still
+      // unproven. It must never render as a success.
+      if (result?.proven === true && typeof result?.commit_id === 'string') { setProof(result); toast.success('durability proven on the remote'); }
+      else { setUnproven({ ...(result || {}), reason: result?.reason || 'the response did not prove a commit on the remote' }); toast.error('durability could not be proven'); }
+    } catch (e) {
+      const body = e?.body && typeof e.body === 'object' ? e.body : {};
+      setUnproven({ ...body, reason: body.reason || String(e?.message || e) });
+      toast.error('durability could not be proven');
+    } finally { setProving(false); await refresh(); }
+  };
+  const tile = (label, value, hint) => h('div', { className: 'frame px-2 py-2' },
+    h('div', { className: 'text-[9px] uppercase text-zinc-600' }, label),
+    h('div', { className: 'text-[12px] text-zinc-200 font-mono truncate', title: String(value ?? '') }, value ?? 'unavailable'),
+    hint && h('div', { className: 'text-[9px] text-zinc-600 mt-0.5' }, hint));
+  const unprovenCount = Number(status?.unproven_commits ?? status?.unprovenCommits ?? 0);
+  return h('div', { className: 'mt-5' },
+    h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 text-amber-200 px-3 py-2 text-[11px] mb-3 leading-relaxed' },
+      h('span', { className: 'badge border-amber-700 text-amber-300 mr-2' }, 'EXPERIMENTAL'),
+      'This backend is under evaluation. A write is durable on the remote only once a durability proof succeeds below; replication cursors are not a proof.'),
+    h('div', { className: 'flex items-center gap-2 mb-2' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'sync'),
+      h('button', {
+        onClick: prove, className: 'btn-secondary text-[11px] ml-auto', disabled: proving,
+        title: 'Reads the current head commit back from the remote and reports whether it is there',
+      }, proving ? 'proving…' : 'Prove durability')),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+    h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
+      tile('mode', status?.mode),
+      tile('state', status?.state),
+      tile('local head', status?.local_head_commit_id ?? status?.localHeadCommitId),
+      tile('unproven commits', String(unprovenCount), unprovenCount > 0 ? 'not yet proven, not lost' : null),
+      tile('last proven commit', status?.last_proven_remote_commit_id ?? status?.lastProvenRemoteCommitId ?? 'none'),
+      tile('last proven at', status?.last_proven_at ? fmtDate(status.last_proven_at) : 'never'),
+      tile('applied cursor', status?.applied_cursor ?? status?.appliedCursor, 'inbound, not your writes'),
+      tile('observed cursor', status?.observed_cursor ?? status?.observedCursor, 'inbound, not your writes')),
+    (status?.terminal_error || status?.terminalError) && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2 mb-3' },
+      h('div', { className: 'font-medium' }, 'Replication stopped'),
+      h('div', { className: 'mt-0.5' }, String(status.terminal_error ?? status.terminalError))),
+    proof && h('div', { className: 'frame border-emerald-900/60 bg-emerald-950/15 text-emerald-200 text-[11px] px-3 py-2 mb-3', role: 'status' },
+      h('div', { className: 'font-medium text-emerald-100' }, 'Durability proven'),
+      h('div', { className: 'mt-0.5 font-mono' }, `commit ${proof.commit_id} · ${proof.method || 'remote read-back'} · ${proof.elapsed_ms ?? '?'}ms · ${proof.verified_files ?? 0} file(s) verified`)),
+    unproven && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2 mb-3', role: 'alert' },
+      h('div', { className: 'font-medium text-red-200' }, 'Durability UNPROVEN'),
+      h('div', { className: 'mt-0.5' }, unproven.reason),
+      h('div', { className: 'mt-0.5 font-mono text-red-300/80' },
+        `commit ${unproven.commit_id || 'unknown'}${typeof unproven.elapsed_ms === 'number' ? ` · after ${unproven.elapsed_ms}ms` : ''}`),
+      h('div', { className: 'mt-1 text-red-300/80' }, 'The commit may still reach the remote later. Prove it again to find out; until a proof succeeds, do not treat these bytes as durable.')),
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'history'),
+    history == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading history…')
+      : history.length === 0 ? h('div', { className: 'frame px-3 py-4 text-[12px] text-zinc-500 text-center' }, 'no commits yet')
+      : h('div', { className: 'frame overflow-x-auto' }, h('table', { className: 'w-full data-table text-[12px]' },
+          h('thead', { className: 'text-zinc-500' }, h('tr', null, h('th', null, 'commit'), h('th', null, 'path'), h('th', null, 'message'), h('th', null, 'created'))),
+          h('tbody', { className: 'divide-y divide-zinc-900' }, history.map((e, i) => h('tr', { key: e.commit_id || i },
+            h('td', { className: 'font-mono text-zinc-300' }, String(e.commit_id ?? e.commitId ?? '—').slice(0, 16)),
+            h('td', { className: 'font-mono text-zinc-500 max-w-[220px] truncate', title: e.path || '' }, e.path || '—'),
+            h('td', { className: 'text-zinc-400 max-w-[220px] truncate', title: e.message || '' }, e.message || '—'),
+            h('td', { className: 'text-zinc-500' }, e.created_at || e.createdAt ? fmtDate(e.created_at ?? e.createdAt) : '—'))))),
+        ));
+}
+
 function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsAvailable = true, onClose, onOperation, onChanged }) {
   const [attachments, setAttachments] = useState(null);
   const [snapshots, setSnapshots] = useState(null);
@@ -8319,7 +8426,7 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
   // notice both call this quota "files and folders", matching the volumes
   // table row. A missing/zero quota (nothing to divide by) yields no notice.
   const fileNotice = juicefs ? fileCountNotice(volume.usageInodes ?? volume.usage_inodes, volume.inodeQuota ?? volume.inode_quota) : null;
-  return h(Drawer, { title: volume.name || volume.id, subtitle: juicefs ? 'Shared Volume attachments · checkpoints' : 'Shared Volume attachments', onClose, width: '760px' },
+  return h(Drawer, { title: volume.name || volume.id, subtitle: juicefs ? 'Shared Volume attachments · checkpoints' : driver === 'lix' ? 'Versioned Volume attachments · sync · history (experimental)' : 'Shared Volume attachments', onClose, width: '760px' },
     h('div', { className: 'frame ' + (juicefs ? 'border-violet-900/60 bg-violet-950/15 text-violet-200' : 'border-sky-900/60 bg-sky-950/15 text-sky-200') + ' px-3 py-2 text-[11px] mb-4 leading-relaxed' },
       juicefs ? 'Guest files are POSIX mounts only; credentials and sibling directories are never exposed. Direct object/file actions are intentionally unavailable on this volume.' : 'Writes are shared across active mounts. Concurrent writes to the same path are last-writer-wins.'),
     juicefs && h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4' },
@@ -8375,6 +8482,8 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
     // advertises the exact Git wire capability for this filesystem.
     juicefs && mutationsAvailable && gitEnabled && compatibleHosts?.git_available === true
       && h(JuicefsGitWorkspacePanel, { api, volume, juicefsScope, onOperation, onChanged }),
+    // EXPERIMENTAL Lix backend. Nothing here renders for any other driver.
+    driver === 'lix' && h(LixSyncPanel, { api, volume }),
   );
 }
 

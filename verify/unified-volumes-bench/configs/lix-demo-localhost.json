@@ -1,0 +1,41 @@
+{
+  "schema": "uvbench/config/v1",
+  "id": "lix-demo-localhost",
+  "label": "EXPERIMENTAL Lix volume on the infra/lix-demo localhost rig",
+  "hosts": ["localhost-demo"],
+  "volume_type": "shared",
+  "volume_driver": "lix",
+  "close_implies": "D0",
+  "close_implies_verified": false,
+  "close_implies_note": "D0 is the highest rung claimable WITHOUT a measurement. lixvold acknowledges a write once the Lix SDK has committed it into the daemon's local store; nothing here has verified that the commit is fsynced to disk before the acknowledgement returns. Claiming D1 would be an assumption, and an assumed rung is exactly what this harness refuses to let into a latency table. Moving this to D1 requires evidence — a traced fsync on the daemon's storage write path, or a power-cut test — not a reading of the source.",
+  "failure_domain": "localhost-single-disk",
+  "failure_domain_verified": false,
+  "failure_domain_note": "One developer machine, one disk, one process. Never an independent failure domain, and never comparable with a replicated or object-store configuration.",
+  "rungs": {
+    "D0": {
+      "state": "unavailable",
+      "reason": "the demo rig has no compute host polling its control plane, so no sandbox can mount the volume and no in-guest write(2) can be observed. The API workload is the only one that runs here."
+    },
+    "D1": {
+      "state": "unavailable",
+      "reason": "same absence of a guest mount; and the daemon's own fsync behaviour on its local store is unverified, so a D1 number would be an assumption in either direction."
+    },
+    "D2": {
+      "state": "unavailable",
+      "reason": "one node holds the only copy of the repository; no second independent failure domain is provisioned for this rig."
+    },
+    "D3": {
+      "state": "unavailable",
+      "reason": "no PT_LIX_SERVER_URL is configured on the demo rig, so nothing replicates to an object-store tier. With a lix-server configured, D3 would be observable ONLY through POST /v1/volumes/:id/sync/barrier, which returns a proof of one named commit or HTTP 504 lix_durability_unproven. This harness has no observer for that endpoint yet, so D3 would be not_measured — never inferred from V2 and never from a sync cursor."
+    },
+    "V1": {
+      "state": "unavailable",
+      "reason": "no compute host, therefore no second sandbox on a second host to read the bytes back."
+    },
+    "V2": {
+      "state": "measurable",
+      "observer": "k6",
+      "caveat": "polled to first-visible-bytes, exactly as for every other configuration in this harness. It is a visibility measurement, not a durability one."
+    }
+  }
+}

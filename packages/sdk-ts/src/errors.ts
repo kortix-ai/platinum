@@ -108,6 +108,37 @@ export class JuicefsManualRecoveryRequiredError extends PlatinumError {
   }
 }
 
+/** EXPERIMENTAL (Lix volume backend) — the barrier could not PROVE that a
+ * commit reached the remote. The control plane answers 504 with
+ * `lix_durability_unproven`; the SDK never resolves that as a durable write.
+ * Unproven is not the same as lost: the commit may still land later. Re-run
+ * the barrier to find out; do not report it as durable in the meantime. */
+export class LixDurabilityUnprovenError extends PlatinumError {
+  /** Always false. Present so a log line carries the verdict verbatim. */
+  readonly proven = false as const;
+  constructor(
+    status: number, body: unknown, message: string,
+    public readonly commitId?: string,
+    public readonly elapsedMs?: number,
+    public readonly reason?: string,
+  ) {
+    super(status, body, message, 'lix_durability_unproven');
+    this.name = 'LixDurabilityUnprovenError';
+  }
+}
+
+/** EXPERIMENTAL (Lix volume backend) — the operation is not supported by this
+ * backend and was refused (HTTP 409 `lix_unsupported_operation`). It is a
+ * refusal, never a silent no-op: nothing was written. */
+export class LixUnsupportedOperationError extends ConflictError {
+  constructor(status: number, body: unknown, message: string,
+              public readonly operation?: string,
+              public readonly reason?: string) {
+    super(status, body, message, 'lix_unsupported_operation');
+    this.name = 'LixUnsupportedOperationError';
+  }
+}
+
 /** Transport failure — DNS, refused connection, TLS, socket reset. status is
  *  always 0; `.cause` carries the underlying runtime error. */
 export class PlatinumConnectionError extends PlatinumError {

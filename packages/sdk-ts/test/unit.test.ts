@@ -6,6 +6,7 @@ import {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  LixDurabilityUnprovenError, LixUnsupportedOperationError,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -1002,4 +1003,98 @@ test('sandboxes.create({ runtime }) sends runtime in the body, and omits it when
   expect(JSON.parse(String(calls[0].body)).runtime).toBe('cell');
   await dn.sandboxes.create({ template: 'pt-base' });
   expect('runtime' in JSON.parse(String(calls[1].body))).toBe(false);
+});
+
+// ── EXPERIMENTAL: Lix volume backend ────────────────────────────────────────
+// The point of these tests is the refusal: an unproven barrier must never
+// resolve, whatever shape the failure arrives in.
+describe('Lix Shared Volumes (EXPERIMENTAL)', () => {
+  test('sync.status and the read-only surface serialize onto the documented routes', async () => {
+    const { dn, calls } = client((call) => {
+      if (call.url.pathname.endsWith('/sync')) return json(200, {
+        mode: 'partial_replica', state: 'running', applied_cursor: 7, observed_cursor: 9,
+        failures: {}, terminal_error: null, local_head_commit_id: 'c9',
+        last_proven_remote_commit_id: 'c4', last_proven_at: '2026-09-19T00:00:00Z', unproven_commits: 3,
+      });
+      if (call.url.pathname.endsWith('/history')) return json(200, { entries: [{ commit_id: 'c9' }] });
+      return json(200, { branches: [{ id: 'br_1', name: 'main' }] });
+    });
+    const status = await dn.volumes.sync.status('vol_1');
+    expect(status.unproven_commits).toBe(3);
+    expect(status.last_proven_remote_commit_id).toBe('c4');
+    const history = await dn.volumes.history('vol_1', { limit: 5, path: 'a/b.txt' });
+    expect(history.entries[0].commit_id).toBe('c9');
+    const branches = await dn.volumes.branches.list('vol_1');
+    expect(branches.branches[0].id).toBe('br_1');
+    expect(calls.map((c) => [c.method, c.url.pathname])).toEqual([
+      ['GET', '/v1/volumes/vol_1/sync'],
+      ['GET', '/v1/volumes/vol_1/history'],
+      ['GET', '/v1/volumes/vol_1/branches'],
+    ]);
+    expect(calls[1].url.searchParams.get('limit')).toBe('5');
+    expect(calls[1].url.searchParams.get('path')).toBe('a/b.txt');
+  });
+
+  test('a proven barrier resolves with the proof it was given', async () => {
+    const { dn, calls } = client(() => json(200, {
+      proven: true, commit_id: 'c9', method: 'remote_read_back', elapsed_ms: 412, verified_files: 1,
+    }));
+    const proof = await dn.volumes.sync.barrier('vol_1', { commitId: 'c9', timeoutMs: 30_000 });
+    expect(proof.proven).toBe(true);
+    expect(proof.commit_id).toBe('c9');
+    expect(JSON.parse(String(calls[0].body))).toEqual({ commit_id: 'c9', timeout_ms: 30_000 });
+  });
+
+  test('a 504 unproven barrier throws the typed error and never resolves', async () => {
+    const { dn } = client(() => json(504, {
+      error: 'durability could not be proven', code: 'lix_durability_unproven', proven: false,
+      commit_id: 'c9', elapsed_ms: 30000, reason: 'the commit was not observable on the server within the barrier timeout',
+    }));
+    const failure = await dn.volumes.sync.barrier('vol_1').then(() => null, (e) => e);
+    expect(failure).toBeInstanceOf(LixDurabilityUnprovenError);
+    expect(failure.proven).toBe(false);
+    expect(failure.commitId).toBe('c9');
+    expect(failure.elapsedMs).toBe(30000);
+    expect(failure.reason).toContain('not observable on the server');
+    // still a PlatinumError, so existing catch-alls keep working
+    expect(failure).toBeInstanceOf(PlatinumError);
+  });
+
+  test('a 200 body that does not carry proven:true is treated as UNPROVEN, not success', async () => {
+    const { dn } = client(() => json(200, { commit_id: 'c9', elapsed_ms: 12 }));
+    await expect(dn.volumes.sync.barrier('vol_1')).rejects.toBeInstanceOf(LixDurabilityUnprovenError);
+  });
+
+  test('a refused unsupported operation surfaces as LixUnsupportedOperationError (still a ConflictError)', async () => {
+    const { dn } = client(() => json(409, {
+      error: 'branch merge is not supported', code: 'lix_unsupported_operation',
+      operation: 'merge_branch', reason: 'Lix 0.17.1 exposes no three-way merge primitive',
+    }));
+    const failure = await dn.volumes.branches.merge('vol_1', 'br_2', 'br_1').then(() => null, (e) => e);
+    expect(failure).toBeInstanceOf(LixUnsupportedOperationError);
+    expect(failure).toBeInstanceOf(ConflictError);
+    expect(failure.operation).toBe('merge_branch');
+    expect(failure.reason).toContain('three-way merge');
+  });
+
+  test('branch create/merge and restore serialize their documented bodies', async () => {
+    const { dn, calls } = client(() => json(200, { branch_id: 'br_2', commit_id: 'c9' }));
+    await dn.volumes.branches.create('vol_1', 'feature', { from: 'c4' });
+    await dn.volumes.branches.merge('vol_1', 'br_2', 'br_1', { preview: true });
+    await dn.volumes.restore('vol_1', 'c4');
+    expect(calls.map((c) => [c.method, c.url.pathname])).toEqual([
+      ['POST', '/v1/volumes/vol_1/branches'],
+      ['POST', '/v1/volumes/vol_1/branches/br_2/merge'],
+      ['POST', '/v1/volumes/vol_1/restore'],
+    ]);
+    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'feature', from: 'c4' });
+    expect(JSON.parse(String(calls[1].body))).toEqual({ source_branch_id: 'br_1', preview: true });
+    expect(JSON.parse(String(calls[2].body))).toEqual({ commit_id: 'c4' });
+  });
+
+  test('barrier rejects an out-of-range timeout client-side, before any request', async () => {
+    const { dn, calls } = client(() => json(200, { proven: true, commit_id: 'c9' }));
+    await expect(dn.volumes.sync.barrier('vol_1', { timeoutMs: 0 })).rejects.toBeInstanceOf(ValidationError);
+    expect(calls.length).toBe(0);
+  });
 });

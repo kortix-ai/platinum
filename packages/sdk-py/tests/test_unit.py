@@ -28,6 +28,8 @@ from platinum import (
     PlatinumError,
     PlatinumTimeoutError,
     JuicefsManualRecoveryRequiredError,
+    LixDurabilityUnprovenError,
+    LixUnsupportedOperationError,
     Process,
     ProcessEvent,
     ProcessLogs,
@@ -2209,3 +2211,126 @@ def test_create_runtime_reaches_the_body_and_is_omitted_when_unset():
         dn.sandboxes.create(template="pt-base")
     assert seen[0]["runtime"] == "cell"
     assert "runtime" not in seen[1]
+
+
+# ── EXPERIMENTAL: Lix volume backend ───────────────────────────────────────
+# The refusal is the point: an unproven barrier must raise in both clients,
+# whatever shape the failure arrives in.
+
+def _lix_handler(seen):
+    def handler(req):
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, str(req.url.query, "utf-8"), body))
+        path = req.url.path
+        if path.endswith("/sync"):
+            return httpx.Response(200, json={
+                "mode": "partial_replica", "state": "running", "applied_cursor": 7,
+                "observed_cursor": 9, "failures": {}, "terminal_error": None,
+                "local_head_commit_id": "c9", "last_proven_remote_commit_id": "c4",
+                "last_proven_at": "2026-09-19T00:00:00Z", "unproven_commits": 3,
+            })
+        if path.endswith("/history"):
+            return httpx.Response(200, json={"entries": [{"commit_id": "c9"}]})
+        if path.endswith("/branches") and req.method == "GET":
+            return httpx.Response(200, json={"branches": [{"id": "br_1", "name": "main"}]})
+        return httpx.Response(200, json={"branch_id": "br_2", "commit_id": "c4"})
+    return handler
+
+
+def test_lix_read_surface_routes_sync_and_async():
+    seen = []
+    dn = make_client(_lix_handler(seen))
+    status = dn.volumes.sync_status("vol_1")
+    assert status["unproven_commits"] == 3 and status["last_proven_remote_commit_id"] == "c4"
+    assert dn.volumes.history("vol_1", limit=5, path="a/b.txt")["entries"][0]["commit_id"] == "c9"
+    assert dn.volumes.list_branches("vol_1")["branches"][0]["id"] == "br_1"
+    dn.volumes.create_branch("vol_1", "feature", from_commit="c4")
+    dn.volumes.merge_branch("vol_1", "br_2", "br_1", preview=True)
+    dn.volumes.restore("vol_1", "c4")
+
+    async def main():
+        async_seen = []
+        async with make_async_client(_lix_handler(async_seen)) as adn:
+            await adn.volumes.sync_status("vol_1")
+            await adn.volumes.history("vol_1", limit=5, path="a/b.txt")
+            await adn.volumes.list_branches("vol_1")
+            await adn.volumes.create_branch("vol_1", "feature", from_commit="c4")
+            await adn.volumes.merge_branch("vol_1", "br_2", "br_1", preview=True)
+            await adn.volumes.restore("vol_1", "c4")
+        return async_seen
+    async_seen = run(main())
+
+    for calls in (seen, async_seen):
+        assert [(m, p) for m, p, _q, _b in calls] == [
+            ("GET", "/v1/volumes/vol_1/sync"),
+            ("GET", "/v1/volumes/vol_1/history"),
+            ("GET", "/v1/volumes/vol_1/branches"),
+            ("POST", "/v1/volumes/vol_1/branches"),
+            ("POST", "/v1/volumes/vol_1/branches/br_2/merge"),
+            ("POST", "/v1/volumes/vol_1/restore"),
+        ]
+        assert "limit=5" in calls[1][2] and "path=a%2Fb.txt" in calls[1][2]
+        assert calls[3][3] == {"name": "feature", "from": "c4"}
+        assert calls[4][3] == {"source_branch_id": "br_1", "preview": True}
+        assert calls[5][3] == {"commit_id": "c4"}
+
+
+def test_lix_barrier_returns_only_a_proof():
+    def handler(req):
+        assert json.loads(req.content) == {"commit_id": "c9", "timeout_ms": 30000}
+        return httpx.Response(200, json={"proven": True, "commit_id": "c9",
+                                         "method": "remote_read_back", "elapsed_ms": 412,
+                                         "verified_files": 1})
+    proof = make_client(handler).volumes.sync_barrier("vol_1", commit_id="c9", timeout_ms=30000)
+    assert proof["proven"] is True and proof["commit_id"] == "c9"
+
+
+def test_lix_barrier_504_raises_in_both_clients():
+    def handler(req):
+        return httpx.Response(504, json={
+            "error": "durability could not be proven", "code": "lix_durability_unproven",
+            "proven": False, "commit_id": "c9", "elapsed_ms": 30000,
+            "reason": "the commit was not observable on the server within the barrier timeout",
+        })
+    with pytest.raises(LixDurabilityUnprovenError) as excinfo:
+        make_client(handler).volumes.sync_barrier("vol_1")
+    assert excinfo.value.commit_id == "c9"
+    assert excinfo.value.elapsed_ms == 30000
+    assert excinfo.value.proven is False
+    assert "not observable on the server" in (excinfo.value.reason or "")
+    assert isinstance(excinfo.value, PlatinumError)
+
+    async def main():
+        async with make_async_client(handler) as adn:
+            with pytest.raises(LixDurabilityUnprovenError):
+                await adn.volumes.sync_barrier("vol_1")
+    run(main())
+
+
+def test_lix_barrier_200_without_proven_is_treated_as_unproven():
+    handler = lambda req: httpx.Response(200, json={"commit_id": "c9", "elapsed_ms": 12})
+    with pytest.raises(LixDurabilityUnprovenError):
+        make_client(handler).volumes.sync_barrier("vol_1")
+
+
+def test_lix_unsupported_operation_is_a_typed_conflict():
+    def handler(req):
+        return httpx.Response(409, json={
+            "error": "branch merge is not supported", "code": "lix_unsupported_operation",
+            "operation": "merge_branch", "reason": "Lix 0.17.1 exposes no three-way merge primitive",
+        })
+    with pytest.raises(LixUnsupportedOperationError) as excinfo:
+        make_client(handler).volumes.merge_branch("vol_1", "br_2", "br_1")
+    assert isinstance(excinfo.value, ConflictError)
+    assert excinfo.value.operation == "merge_branch"
+    assert "three-way merge" in (excinfo.value.reason or "")
+
+
+def test_lix_barrier_rejects_an_out_of_range_timeout_before_http():
+    calls = []
+    def handler(req):
+        calls.append(req.url.path)
+        return httpx.Response(200, json={"proven": True, "commit_id": "c9"})
+    with pytest.raises(ValueError):
+        make_client(handler).volumes.sync_barrier("vol_1", timeout_ms=0)
+    assert calls == []

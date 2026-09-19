@@ -8,7 +8,11 @@ test('degraded Shared storage stays visible but cannot start new mutations', () 
   assert.match(dashboard, /api\.get\('\/v1\/volumes\/availability'/);
   assert.match(dashboard, /Shared storage is temporarily unavailable/);
   assert.match(dashboard, /Local Volumes remain available/);
-  assert.match(dashboard, /const driverAvailable = useCallback\(\(driver\) => driver === 'local' \|\| availability\?\.\[driver === 'object_fuse' \? 'shared' : 'juicefs'\]\?\.available === true/);
+  // The driver -> availability-probe mapping moved into volumeAvailabilityKey
+  // when the experimental lix probe was added; local/object_fuse/juicefs keep
+  // the exact same probes they had.
+  assert.match(dashboard, /const driverAvailable = useCallback\(\(driver\) => driver === 'local' \|\| availability\?\.\[volumeAvailabilityKey\(driver\)\]\?\.available === true/);
+  assert.match(dashboard, /const VOLUME_AVAIL_KEY = \{ local: 'local', object_fuse: 'shared', juicefs: 'juicefs', lix: 'lix' \}/);
   assert.match(dashboard, /disabled: !driverAvailable\(driver\)/);
   assert.match(dashboard, /disabled: attachments == null \|\| !mutationsAvailable/);
   assert.match(dashboard, /juicefs && mutationsAvailable && gitEnabled/);

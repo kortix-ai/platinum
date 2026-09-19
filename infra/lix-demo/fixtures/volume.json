@@ -1,0 +1,6 @@
+{
+  "name": "lix-demo-volume",
+  "type": "shared",
+  "driver": "lix",
+  "size_gb": 1
+}

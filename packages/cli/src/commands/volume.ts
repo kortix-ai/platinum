@@ -1,5 +1,6 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
+import { CliError } from '../context';
 import { render, paint, type Column } from '../output';
 
 type BunStreamingIO = {
@@ -386,6 +387,149 @@ const filesDownload = defineCommand({
   }),
 });
 
+// ── EXPERIMENTAL: Lix volume backend ────────────────────────────────────────
+// These routes exist only on a control plane with the Lix backend enabled, and
+// only for a volume whose driver is `lix`. Every other `pt volume` command is
+// unchanged, and nothing below runs unless the user types it.
+
+const LIX_SYNC_COLS: Column[] = [
+  { key: 'mode' },
+  { key: 'state' },
+  { key: 'local_head_commit_id', header: 'head' },
+  { key: 'last_proven_remote_commit_id', header: 'proven' },
+  { key: 'unproven_commits', header: 'unproven' },
+  { key: 'applied_cursor', header: 'applied(in)' },
+  { key: 'observed_cursor', header: 'observed(in)' },
+];
+const LIX_HISTORY_COLS: Column[] = [
+  { key: 'commit_id', header: 'commit' },
+  { key: 'path', get: (r) => r.path ?? '-' },
+  { key: 'author', get: (r) => r.author ?? '-' },
+  { key: 'message', get: (r) => r.message ?? '-' },
+  { key: 'created_at', header: 'created', get: (r) => r.created_at ?? r.createdAt ?? '-' },
+];
+const LIX_BRANCH_COLS: Column[] = [
+  { key: 'id' },
+  { key: 'name', get: (r) => r.name ?? '-' },
+  { key: 'head_commit_id', header: 'head', get: (r) => r.head_commit_id ?? r.headCommitId ?? '-' },
+  { key: 'active', get: (r) => (r.active === true ? 'yes' : '-') },
+  { key: 'created_at', header: 'created', get: (r) => r.created_at ?? r.createdAt ?? '-' },
+];
+
+/** An unproven barrier is reported as a failure and nothing else. It is not a
+ * lost write — the commit may still land — but it is not durability either,
+ * and this command never exits 0 on one. */
+function unprovenBarrierError(volumeId: string, detail: { reason?: unknown; commit_id?: unknown; elapsed_ms?: unknown }): CliError {
+  const commit = typeof detail.commit_id === 'string' ? detail.commit_id : 'unknown commit';
+  const elapsed = typeof detail.elapsed_ms === 'number' ? `${detail.elapsed_ms}ms` : 'an unreported time';
+  const reason = typeof detail.reason === 'string' && detail.reason
+    ? detail.reason
+    : 'the control plane did not prove the commit on the remote';
+  return new CliError(
+    `durability UNPROVEN for ${volumeId}: ${reason} (commit ${commit}, after ${elapsed})`,
+    'the commit may still reach the remote later — re-run the barrier to find out; until it returns proven, do not treat these bytes as durable',
+  );
+}
+
+const syncStatus = defineCommand({
+  meta: { name: 'status', description: 'EXPERIMENTAL (lix driver): show replication state. The cursors are INBOUND and do not acknowledge your writes.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/sync`), ctx.output, LIX_SYNC_COLS)),
+});
+const syncBarrier = defineCommand({
+  meta: { name: 'barrier', description: 'EXPERIMENTAL (lix driver): prove a commit reached the remote by reading it back. Exits non-zero when it cannot be proven.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    'commit-id': { type: 'string', description: 'Prove this commit instead of the current local head' },
+    'timeout-ms': { type: 'string', description: 'Server-side proof deadline (1 through 600000)' },
+  },
+  run: handler(async (ctx, args) => {
+    const timeoutMs = args['timeout-ms'] === undefined ? undefined : Number(args['timeout-ms']);
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000)) {
+      throw new CliError('--timeout-ms must be an integer from 1 through 600000');
+    }
+    let result: any;
+    try {
+      result = await ctx.client.request('POST', `/v1/volumes/${args.id}/sync/barrier`, {
+        body: {
+          ...(args['commit-id'] ? { commit_id: args['commit-id'] } : {}),
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        },
+      });
+    } catch (e: any) {
+      // The documented unproven answer is HTTP 504 lix_durability_unproven.
+      if (e?.code === 'lix_durability_unproven') throw unprovenBarrierError(String(args.id), (e.body ?? {}) as any);
+      throw e;
+    }
+    // A 200 that does not say proven:true about a named commit is still
+    // unproven. Never print a success line for it.
+    if (result?.proven !== true || typeof result?.commit_id !== 'string') throw unprovenBarrierError(String(args.id), result ?? {});
+    render(result, ctx.output);
+    note(ctx, paint.green('✓') + ` proven on the remote: commit ${result.commit_id}`
+      + (typeof result.verified_files === 'number' ? ` · ${result.verified_files} file(s) verified` : ''));
+  }),
+});
+const sync = defineCommand({
+  meta: { name: 'sync', description: 'EXPERIMENTAL (lix driver): replication status and the durability barrier.' },
+  subCommands: { status: syncStatus, barrier: syncBarrier },
+});
+
+const history = defineCommand({
+  meta: { name: 'history', description: 'EXPERIMENTAL (lix driver): commit history, newest first.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, limit: { type: 'string' }, path: { type: 'string' } },
+  run: handler(async (ctx, args) => {
+    const limit = args.limit === undefined ? undefined : Number(args.limit);
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)) {
+      throw new CliError('--limit must be an integer from 1 through 1000');
+    }
+    const result = await ctx.client.get(`/v1/volumes/${args.id}/history`, { limit, path: args.path });
+    render(Array.isArray(result?.entries) ? result.entries : result, ctx.output, LIX_HISTORY_COLS);
+  }),
+});
+
+const branchesList = defineCommand({
+  meta: { name: 'list', description: 'EXPERIMENTAL (lix driver): list branches.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    const result = await ctx.client.get(`/v1/volumes/${args.id}/branches`);
+    render(Array.isArray(result?.branches) ? result.branches : result, ctx.output, LIX_BRANCH_COLS);
+  }),
+});
+const branchesCreate = defineCommand({
+  meta: { name: 'create', description: 'EXPERIMENTAL (lix driver): create a branch, optionally from a commit.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'positional', required: true }, from: { type: 'string', description: 'Commit id to branch from' } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/branches`, {
+    name: args.name, ...(args.from ? { from: args.from } : {}),
+  }), ctx.output)),
+});
+const branchesMerge = defineCommand({
+  meta: { name: 'merge', description: 'EXPERIMENTAL (lix driver): merge a source branch into a target branch. --preview writes nothing.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    branch: { type: 'positional', required: true, description: 'Target branch id' },
+    source: { type: 'string', required: true, description: 'Source branch id' },
+    preview: { type: 'boolean', description: 'Ask what the merge would do without writing' },
+  },
+  run: handler(async (ctx, args) => render(await ctx.client.post(
+    `/v1/volumes/${args.id}/branches/${resourceIdSegment(args.branch, 'branch id')}/merge`,
+    { source_branch_id: resourceIdSegment(args.source, 'source branch id'), ...(args.preview === true ? { preview: true } : {}) },
+  ), ctx.output)),
+});
+const branches = defineCommand({
+  meta: { name: 'branches', description: 'EXPERIMENTAL (lix driver): branches over one volume.' },
+  subCommands: { list: branchesList, ls: branchesList, create: branchesCreate, merge: branchesMerge },
+});
+
+const lixRestore = defineCommand({
+  meta: { name: 'restore', description: 'EXPERIMENTAL (lix driver): write the volume back to a commit IN PLACE (nothing is forked).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, commit: { type: 'positional', required: true, description: 'Commit id to restore' } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/restore`, {
+    commit_id: resourceIdSegment(args.commit, 'commit id'),
+  }), ctx.output)),
+});
+
 const files = defineCommand({
   meta: { name: 'files', description: 'Manage files in an unmounted Shared Volume.' },
   subCommands: { list: filesList, ls: filesList, stat: filesStat, mkdir: filesMkdir, rm: filesRm, delete: filesRm, copy: filesCopy, move: filesMove, presign: filesPresign, upload: filesUpload, download: filesDownload },
@@ -393,5 +537,5 @@ const files = defineCommand({
 
 export const volumeCommand = defineCommand({
   meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, 'get-by-name': getByName, create, rename, resize, attach, detach, attachments, snapshots, checkpoints: snapshots, usage, operations, git, files, rm, delete: rm },
+  subCommands: { list, ls: list, get, 'get-by-name': getByName, create, rename, resize, attach, detach, attachments, snapshots, checkpoints: snapshots, usage, operations, git, files, sync, history, branches, restore: lixRestore, rm, delete: rm },
 });

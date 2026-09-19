@@ -42,6 +42,7 @@ __all__ = [
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
+    "LixDurabilityUnprovenError", "LixUnsupportedOperationError",
     "ALL_TRAFFIC",
     "serialize_network",
 ]
@@ -101,6 +102,37 @@ def _volume_idempotency_headers(idempotency_key: Optional[str] = None) -> dict[s
     if not key:
         raise ValueError("idempotency_key must not be empty")
     return {"idempotency-key": key}
+
+
+def _lix_barrier_body(commit_id: Optional[str], timeout_ms: Optional[int]) -> dict[str, Any]:
+    """Validate and build the barrier request body (shared by both clients)."""
+    if timeout_ms is not None:
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms < 1 or timeout_ms > 600_000:
+            raise ValueError("timeout_ms must be an integer from 1 through 600000")
+    return _compact({"commit_id": commit_id, "timeout_ms": timeout_ms})
+
+
+def _lix_barrier_timeout(timeout_ms: Optional[int]) -> float:
+    """The transport deadline must outlast the server's proof deadline, or a
+    client timeout would be reported where an honest unproven verdict exists."""
+    if timeout_ms is None:
+        return _SHARE_TIMEOUT
+    return max(_DEFAULT_TIMEOUT, (timeout_ms / 1000.0) + 5.0)
+
+
+def _lix_assert_proven(result: Any) -> dict[str, Any]:
+    """A proof is only a proof when the server said ``proven: true`` about a
+    named commit. Any other body is UNPROVEN and raises. There is no
+    "probably durable" return value anywhere in this SDK."""
+    body = result if isinstance(result, dict) else {}
+    if body.get("proven") is True and isinstance(body.get("commit_id"), str):
+        return cast("dict[str, Any]", body)
+    raise LixDurabilityUnprovenError(
+        0, result,
+        "POST /v1/volumes/:id/sync/barrier returned a body that does not prove the commit reached the remote",
+        body.get("commit_id"), body.get("elapsed_ms"),
+        body.get("reason") or "the response did not carry proven:true with a commit id",
+    )
 
 
 class PlatinumError(Exception):
@@ -178,6 +210,38 @@ class JuicefsManualRecoveryRequiredError(PlatinumError):
         self.operation = operation
 
 
+class LixDurabilityUnprovenError(PlatinumError):
+    """EXPERIMENTAL (Lix volume backend) — the barrier could not PROVE that a
+    commit reached the remote.
+
+    Raised instead of returning, so an unproven write can never be mistaken for
+    a durable one. Unproven is not the same as lost: the commit may still land.
+    Re-run the barrier to find out; do not call it durable in the meantime.
+    """
+
+    proven = False
+
+    def __init__(self, status: int, body: Any, message: str,
+                 commit_id: Optional[str] = None, elapsed_ms: Optional[int] = None,
+                 reason: Optional[str] = None):
+        super().__init__(status, body, message, "lix_durability_unproven")
+        self.commit_id = commit_id
+        self.elapsed_ms = elapsed_ms
+        self.reason = reason
+
+
+class LixUnsupportedOperationError(ConflictError):
+    """EXPERIMENTAL (Lix volume backend) — the operation is not supported by
+    this backend and was refused (HTTP 409). A refusal, never a silent no-op:
+    nothing was written."""
+
+    def __init__(self, status: int, body: Any, message: str,
+                 operation: Optional[str] = None, reason: Optional[str] = None):
+        super().__init__(status, body, message, "lix_unsupported_operation")
+        self.operation = operation
+        self.reason = reason
+
+
 class PlatinumConnectionError(PlatinumError):
     """Transport failure — DNS, refused connection, TLS, socket reset.
     status == 0; ``__cause__`` carries the underlying httpx error."""
@@ -201,6 +265,18 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
         message += f" [{code}]"
     if detail and isinstance(detail, str):
         message += f": {detail}"
+    # EXPERIMENTAL (Lix backend): two codes carry a verdict the status-family
+    # mapping alone would flatten. Both subclass the class their status would
+    # otherwise produce for the unsupported case, so existing handlers still fire.
+    if code == "lix_unsupported_operation" and status == 409:
+        detail_body = body if isinstance(body, dict) else {}
+        return LixUnsupportedOperationError(status, body, message,
+                                            detail_body.get("operation"), detail_body.get("reason"))
+    if code == "lix_durability_unproven":
+        detail_body = body if isinstance(body, dict) else {}
+        return LixDurabilityUnprovenError(status, body, message,
+                                          detail_body.get("commit_id"), detail_body.get("elapsed_ms"),
+                                          detail_body.get("reason"))
     if status in (400, 422):
         return ValidationError(status, body, message, code)
     if status == 401:
@@ -707,6 +783,70 @@ class _Volumes:
             delay = min(max(float(operation.get("poll_after_ms") or 500) / 1000.0, 0.025), deadline - time.monotonic())
             if delay > 0:
                 time.sleep(delay)
+
+    # ── EXPERIMENTAL: Lix volume backend ────────────────────────────────
+    # Extra surface published by a ``driver='lix'`` Shared Volume. Absent (404)
+    # on a control plane where the backend is disabled; every other volume
+    # method behaves identically on a lix volume.
+
+    def sync_status(self, volume_id: str) -> dict[str, Any]:
+        """Replication state of a lix volume. Observational only.
+
+        ``applied_cursor``/``observed_cursor`` are INBOUND server cursors; they
+        never acknowledge a write of yours. ``unproven_commits`` means "not yet
+        proven", not "lost". The only durability statement is sync_barrier().
+        """
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
+
+    def sync_barrier(self, volume_id: str, *, commit_id: Optional[str] = None,
+                     timeout_ms: Optional[int] = None) -> dict[str, Any]:
+        """Prove a commit reached the remote by reading it back there.
+
+        Returns only on a proof. When delivery cannot be proven the control
+        plane answers HTTP 504 and this raises
+        :class:`LixDurabilityUnprovenError` carrying ``commit_id``,
+        ``elapsed_ms`` and ``reason``. It never returns an unproven result.
+        """
+        result = self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync/barrier",
+                                 json=_lix_barrier_body(commit_id, timeout_ms),
+                                 timeout=_lix_barrier_timeout(timeout_ms))
+        return _lix_assert_proven(result)
+
+    def history(self, volume_id: str, *, limit: Optional[int] = None,
+                path: Optional[str] = None) -> dict[str, Any]:
+        """Commit history of a lix volume, newest first."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/history",
+                               query={"limit": limit, "path": path}))
+
+    def list_branches(self, volume_id: str) -> dict[str, Any]:
+        """List the branches of a lix volume."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/branches"))
+
+    def create_branch(self, volume_id: str, name: str, *, from_commit: Optional[str] = None) -> dict[str, Any]:
+        """Create a branch, optionally from an explicit commit."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/branches",
+                               json=_compact({"name": name, "from": from_commit})))
+
+    def merge_branch(self, volume_id: str, branch_id: str, source_branch_id: str, *,
+                     preview: Optional[bool] = None) -> dict[str, Any]:
+        """Merge ``source_branch_id`` into ``branch_id``.
+
+        ``preview=True`` asks what the merge would do and writes nothing; read
+        the receipt rather than assuming the merge applied. An operation this
+        backend cannot perform raises :class:`LixUnsupportedOperationError`.
+        """
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/branches/{_resource_id_segment(branch_id, 'branch id')}/merge",
+            json=_compact({"source_branch_id": source_branch_id, "preview": preview})))
+
+    def restore(self, volume_id: str, commit_id: str) -> dict[str, Any]:
+        """Write a lix volume back to a commit IN PLACE.
+
+        Unlike a JuiceFS snapshot restore this forks nothing: the current
+        contents are replaced.
+        """
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/restore",
+                               json={"commit_id": commit_id}))
 
     def upload(self, volume_id: str, path: str, content: Any, *,
                content_type: Optional[str] = None, content_length: Optional[int] = None,
