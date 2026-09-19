@@ -2286,7 +2286,15 @@ func juicefsGitMerge(p juicefsGitRequest, sourceBranch, targetBranch, expectedTa
 	// the canonical commit before it is pushed. A simple post-merge ref is not
 	// enough: a crash between branch push and ref update would otherwise make
 	// the next retry report a false conflict.
-	if _, err = juicefsGitHostRun(ctx, base, nil, "merge", "--no-ff", "--no-commit", "refs/remotes/platinum/"+sourceBranch); err != nil {
+	//
+	// `merge` needs the identity too, even with --no-commit: Git resolves the
+	// committer before it will record a merge at all, and the environment here
+	// deliberately has no system, global or user config to fall back on. Giving
+	// it only to `commit` made every merge die on "unable to auto-detect email
+	// address" — and that failure is indistinguishable here from a real
+	// conflict, so every merge was reported to the caller as conflicted.
+	identity := []string{"-c", "user.name=" + name, "-c", "user.email=" + email}
+	if _, err = juicefsGitHostRun(ctx, base, nil, append(identity, "merge", "--no-ff", "--no-commit", "refs/remotes/platinum/"+sourceBranch)...); err != nil {
 		_, _ = juicefsGitHostRun(ctx, base, nil, "merge", "--abort")
 		return map[string]any{"projectId": p.ProjectID, "mergeId": p.MergeID, "sourceBranch": sourceBranch, "targetBranch": targetBranch, "conflicted": true}, nil
 	}
