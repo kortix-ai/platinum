@@ -6,8 +6,14 @@ Date: 2026-09-19. Branch `codex/unified-volumes-lix`. Pinned: `@lix-js/sdk@0.17.
 
 > ## Verdict: EXPERIMENTAL EVALUATION ONLY. Not a production-ready alternative.
 >
-> This is not a judgement about polish. Five measured results make it a verdict:
+> This is not a judgement about polish. Six measured results make it a verdict:
 >
+> 0. **A repository is unusable past ~64 MiB of total file content, and is then
+>    permanently unopenable.** Measured twice with different file shapes, on a disk with
+>    879 GB free: 63 x 1 MiB, and 511 x 128 KiB (63.9 MiB). The write past the wall fails
+>    with "the storage commit outcome is unknown", and every subsequent attempt to open
+>    that repository fails with `LIX_READ_RESOURCE_EXHAUSTED`. The data is not readable
+>    again. This alone ends the discussion for a volume product.
 > 1. **A locally acknowledged write was absent from the server in 5 of 5 SIGKILL runs.**
 >    The JuiceFS backend's acknowledged write is synchronously S3-durable. Lix's is not,
 >    and nothing in the acknowledgement tells the caller which state they are in.
@@ -148,7 +154,8 @@ an `npm install`, or a build tree is thousands of small files.
 
 | Limit | Result |
 |---|---|
-| **Maximum writable file size** | 48 MiB succeeds (93 ms write+read). **64 MiB, 96 MiB and 128 MiB all fail** with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"* — carrying `retryable: false` and the hint *"Do not automatically retry this request; a mutation may still have completed."* |
+| **Total repository content ceiling** | **~64 MiB, after which the repository cannot be opened again.** Measured on a filesystem with 879 GB free, twice, with different file shapes: writes failed at 63 x 1 MiB and at 511 x 128 KiB (63.9 MiB), both with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED`. Reopening either repository then failed with `LIX_READ_RESOURCE_EXHAUSTED` — the content is unrecoverable through the SDK. A repository of 48 x 1 MiB reopened cleanly, so the wall sits between 48 and 64 MiB. **This is a property of `FilesystemStorage`, the only durable storage backend the JS SDK can use**; an in-memory repository accepted a single 140 MiB value without complaint. |
+| **Maximum single file size** | 48 MiB succeeds (93 ms write+read). **64 MiB, 96 MiB and 128 MiB all fail** with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"* — carrying `retryable: false` and the hint *"Do not automatically retry this request; a mutation may still have completed."* |
 | **Partial-replica write ceiling** | After **383** consecutive 512 B inserts, every subsequent write failed with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_PARTIAL_READ_INTEREST_LIMIT` — *"retained logical read interests exceed configured count or byte budget"*. An immediate retry failed identically. The same 5,000-file workload against a **local-only** repository completed without error, so this ceiling belongs to the replicated mode specifically. |
 | **lix-server open-repository cap** | The server logs `max_open_lixes=32` at boot, with a 60 s idle eviction and one SlateDB runtime per open repository. Not exceeded in testing; **NOT MEASURED** under load. |
 
@@ -175,7 +182,8 @@ outcome a `502` that says the outcome is unknown.
 | Object store killed underneath the server | Local writes still succeeded; the barrier failed honestly. |
 | **Already-open partial replica after the server returned** | The during-outage commit was **still unproven after 60 s**, with `syncHealth` stuck at `stalled` and a persistent `push sync commits` transport failure that never cleared. An outage can strand every write made during it until the owning process is restarted, and neither the local acknowledgement nor the health signal says so. (The daemon now treats a persistent upload failure as a reason to re-open and surfaces it in `GET /sync`.) |
 | **lix-server killed and restarted** | It did **not** self-heal: the restart failed with *"SlateDB cache root /tmp/lix-server-slatedb-cache is already owned by another lix-server process; configure a distinct SLATEDB_CACHE_DIR"*, then sat in an unbounded `object_store` retry loop, alive but never binding its port, until the stale cache root was removed by hand. |
-| Repository restart recovery | A clean close and reopen restored every file (5,001 files, 286 ms). After an outage, reopening the repository showed all files including the ones written during the outage. |
+| Repository restart recovery | A clean close and reopen restored every file (5,001 files of 512 B, 286 ms). After an outage, reopening showed all files including those written during it. **But see the 64 MiB content ceiling in §3.5: past it, reopening fails permanently.** |
+| **The server URL is baked into a replica** | A local partial replica is bound to the authority *origin* it was created against. Reopening the same data directory against a different host or port for the same repository fails: `createLix` refuses with `LIX_SERVER_PROTOCOL_ERROR: created repository URL must match its ID and server origin`, and an existing replica's first read fails with `LIX_PARTIAL_REPLICA_OFFLINE: missing input requires a configured authority`. Controls rule out the proxy itself: a `mode:"remote"` handle through the same proxy read the commit fine, and the same data directory reopened against the real origin attached and read normally. **Putting the lix-server behind a VIP, a load balancer, or a new hostname invalidates every existing replica.** |
 
 ### 3.8 Conflict semantics and cross-replica behaviour — measured
 
@@ -220,7 +228,7 @@ Printed literally, as required:
 | Head-to-head latency table against the JuiceFS backend | **NOT MEASURED** — see §4 |
 | Sandboxes on `allen-metal` and `pt-jfs-b` | **NOT MEASURED** — blocked, see §6 |
 | Cross-host visibility with two live *mounts* (two replicas were proven; two FUSE mounts were not) | **NOT MEASURED** |
-| Disk exhaustion behaviour | **NOT MEASURED** |
+| Disk exhaustion behaviour, distinguished from the content ceiling | **NOT MEASURED** — an ext4 loopback with 156 MiB free was filled to 63 MiB of content and failed, but the identical failure occurred with 879 GB free, so the observed failure was the content ceiling and not ENOSPC. True ENOSPC behaviour below the 64 MiB ceiling is untested. |
 | Compute-host CPU and RAM under sustained load | **NOT MEASURED** |
 | lix-server behaviour at its 32-open-repository cap | **NOT MEASURED** |
 | Throughput in MB/s at any size | **NOT MEASURED** |

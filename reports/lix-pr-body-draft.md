@@ -12,21 +12,27 @@ Adds a Lix-backed volume backend behind the existing Volumes API, SDK and CLI co
 selected by `flags.lix_volumes_enabled`, which defaults to off. The JuiceFS backend and
 every other driver are unchanged.
 
-## Why experimental, in five measured results
+## Why experimental, in six measured results
 
+- **A repository is unusable past ~64 MiB of total file content, and is then permanently
+  unopenable.** Measured twice with different file shapes on a disk with 879 GB free
+  (63 x 1 MiB; 511 x 128 KiB). The write past the wall reports an unknown outcome and the
+  repository cannot be opened again. This alone ends the discussion for a volume product.
 - A locally acknowledged write was **absent from the server in 5 of 5 runs** when the
   process was killed immediately afterwards. A JuiceFS acknowledged write is synchronously
   S3-durable; this one is not, and the acknowledgement does not say so.
 - A partial replica **stopped accepting writes after 383 small files**, permanently, with a
   non-retryable error. The same workload against a local-only repository completed.
-- **A 64 MiB file cannot be written.** It fails with "the storage commit outcome is
-  unknown", flagged not-retryable. 48 MiB works.
+- **A 64 MiB single file cannot be written** either, with the same unknown-outcome error.
+  48 MiB works.
 - **`syncHealth()` reported `running` with no failures while the server was completely
   down.** The only health signal the SDK offers is not one.
 - Two replicas writing the same file concurrently: **one side's bytes were discarded** and
   neither client was told which. That is the core promise of a shared volume.
 
-Plus: 66 ms median to write a 512-byte file, 122× on-disk amplification for a tree of small
+Plus: a replica is permanently bound to the server origin it was created against, so
+putting the server behind a VIP or a new hostname invalidates every existing replica.
+And: 66 ms median to write a 512-byte file, 122× on-disk amplification for a tree of small
 files, an 8 MiB file costing 32 MiB of disk for eight one-byte edits, and no release tag for
 the server at all — `ghcr.io/opral/lix-server:latest` is a 404, so it cannot be pinned
 against the SDK version we pinned.
