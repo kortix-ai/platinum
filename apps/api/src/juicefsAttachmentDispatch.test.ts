@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { canRelocateJuicefsAttachment } from './juicefsAttachmentRelocationSafety';
-import { parseManualAttachTransportIdentity } from './juicefsAttachmentDispatch';
+import { juicefsGitWorkspaceAttachmentIdentity, parseManualAttachTransportIdentity } from './juicefsAttachmentDispatch';
 
 const src = await Bun.file(new URL('./juicefsAttachmentDispatch.ts', import.meta.url)).text();
 const schema = await Bun.file(new URL('./db/schema.ts', import.meta.url)).text();
@@ -137,4 +137,66 @@ test('every relocation takes sorted JuiceFS organization fences before its sandb
     const firstLock = caller.indexOf('lockJuicefsAttachmentOrgsForSandbox', firstMove + 1);
     expect(firstLock).toBeGreaterThan(firstMove);
   }
+});
+
+// A Git worktree is an ordinary RW JuiceFS attachment whose subpath directory
+// nothing has created yet, because the host only bootstraps a workspace once
+// the control plane can prove a live guest export. The attach therefore has to
+// name the workspace it exports, and it may only do so for an exact pairing.
+function gitWorkspaceTx(workspace: Record<string, unknown> | null) {
+  const rows = workspace ? [workspace] : [];
+  const chain: any = {
+    from: () => chain, where: () => chain, limit: () => chain, for: () => Promise.resolve(rows),
+  };
+  return { select: () => chain };
+}
+
+const gitAttachment = {
+  id: 'vatt_git', mode: 'rw' as const, subpath: 'workspaces/jfgw_1',
+  volumeId: 'vol_1', sandboxId: 'sbx_1',
+};
+const gitWorkspaceRow = {
+  id: 'jfgw_1', volumeId: 'vol_1', sandboxId: 'sbx_1', hostId: 'host_1', state: 'creating',
+};
+
+test('an attach naming a Git workspace must match the locked workspace row exactly', async () => {
+  await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx(gitWorkspaceRow), gitAttachment, 'org_1', 'host_1'))
+    .resolves.toBe('jfgw_1');
+  // Every live post-create state still needs its worktree back after a guest
+  // restart; a deleting/retained/deleted one is having that directory purged.
+  for (const state of ['ready', 'checkpointing', 'restoring', 'conflicted']) {
+    await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx({ ...gitWorkspaceRow, state }), gitAttachment, 'org_1', 'host_1'))
+      .resolves.toBe('jfgw_1');
+  }
+  for (const state of ['deleting', 'retained', 'deleted', 'failed']) {
+    await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx({ ...gitWorkspaceRow, state }), gitAttachment, 'org_1', 'host_1'))
+      .resolves.toBeNull();
+  }
+});
+
+test('no Git workspace is declared for an ordinary attachment or a corrupted pairing', async () => {
+  // An ordinary attachment that happens to use a `workspaces/...` subpath has
+  // no workspace row and stays an ordinary attachment.
+  await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx(null), gitAttachment, 'org_1', 'host_1'))
+    .resolves.toBeNull();
+  // A read-only export can never be a worktree, and is never even looked up.
+  await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx(gitWorkspaceRow), { ...gitAttachment, mode: 'ro' as const }, 'org_1', 'host_1'))
+    .resolves.toBeNull();
+  await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx(gitWorkspaceRow), { ...gitAttachment, subpath: '' }, 'org_1', 'host_1'))
+    .resolves.toBeNull();
+  // The subpath has to be the one the control plane derives from the ID.
+  await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx(gitWorkspaceRow), { ...gitAttachment, subpath: 'workspaces/jfgw_other' }, 'org_1', 'host_1'))
+    .resolves.toBeNull();
+  for (const drift of [{ volumeId: 'vol_other' }, { sandboxId: 'sbx_other' }, { hostId: 'host_other' }]) {
+    await expect(juicefsGitWorkspaceAttachmentIdentity(gitWorkspaceTx({ ...gitWorkspaceRow, ...drift }), gitAttachment, 'org_1', 'host_1'))
+      .resolves.toBeNull();
+  }
+});
+
+test('the workspace declaration reaches the host only as an extra attach field', () => {
+  expect(src).toContain('const gitWorkspaceId = await juicefsGitWorkspaceAttachmentIdentity(tx, a, v.orgId, row.host.id);');
+  expect(src).toContain('...(gitWorkspaceId ? { gitWorkspaceId } : {})');
+  // The workspace row is authority, never the caller-supplied subpath.
+  expect(src).toContain('eq(juicefsGitWorkspaces.attachmentId, attachment.id)');
+  expect(src).toContain('isNull(juicefsGitWorkspaces.deletedAt)');
 });
