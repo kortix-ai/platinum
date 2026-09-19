@@ -1,0 +1,19 @@
+accepted create:
+202
+{"id":"vol_01M2VX4YX86KSQ9RWK02D87GS2","name":"uvfail-fr06b-c6vol","type":"shared","driver":"juicefs","size_gb":1,"inode_quota":10000,"state":"pending","operation_id":"jfop_01M2VX4YXBQDZJAA1G2J2J3QS4"}
+dashboard: stopped pid 19369
+control plane: stopped pid 19341
+starting control plane on :3082
+starting dashboard on :3083
+
+  dashboard    http://localhost:3083
+  control API  http://localhost:3082
+  database     pt_unified_volumes
+
+run ./check.sh to validate the environment
+retry after the restart:
+202
+{"id":"vol_01M2VX4YX86KSQ9RWK02D87GS2","name":"uvfail-fr06b-c6vol","type":"shared","driver":"juicefs","size_gb":1,"inode_quota":10000,"state":"pending","operation_id":"jfop_01M2VX4YXBQDZJAA1G2J2J3QS4","operation":{"id":"jfop_01M2VX4YXBQDZJAA1G2J2J3QS4","operation_id":"jfop_01M2VX4YXBQDZJAA1G2J2J3QS4","kind":"create","state":"dispatched","volume_id":"vol_01M2VX4YX86KSQ9RWK02D87GS2","target_volume_id":null,"attachment_id":null,"snapshot_id":null,"error":null,"manual_required":false,"manual_resolution":null,"created_at":"2026-09-19T04:00:19.882Z","completed_at":null}}
+volume state after restart: pending
+retry id: vol_01M2VX4YX86KSQ9RWK02D87GS2
+volumes carrying that name: 1

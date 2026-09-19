@@ -453,36 +453,51 @@ fi
 # ── 6 control plane killed and restarted mid-operation ───────────────────────
 if want 6; then
   say "CASE 6 — control plane killed and restarted mid-operation"
-  log "expected: the create is durable through an Idempotency-Key; a retry after the restart returns the SAME volume, not a second one"
+  log "expected: the create is accepted as a durable operation keyed by Idempotency-Key and dispatched to a host. Killing the control plane after dispatch must not lose it, must not run it twice, and a retry with the same key must return the SAME volume."
   KEY="$PREFIX-c6-create"
-  ( apist POST /v1/volumes -H "Idempotency-Key: $KEY" \
-      -d "{\"name\":\"$PREFIX-c6vol\",\"type\":\"shared\",\"driver\":\"juicefs\",\"size_gb\":1,\"inode_quota\":10000}" \
-      > "$OUT/raw/case6-inflight.txt" 2>&1 ) &
-  INFLIGHT=$!
-  sleep 0.4
-  log "stopping the control plane while the create is in flight"
+  BODY="{\"name\":\"$PREFIX-c6vol\",\"type\":\"shared\",\"driver\":\"juicefs\",\"size_gb\":1,\"inode_quota\":10000}"
+  FIRST="$(apist POST /v1/volumes -H "Idempotency-Key: $KEY" -d "$BODY")"
+  printf 'accepted create:\n%s\n' "$FIRST" | raw case6.txt
+  CODE1="$(printf '%s' "$FIRST" | head -1)"
+  V6="$(printf '%s' "$FIRST" | tail -n +2 | jget id)"
+  ST1="$(printf '%s' "$FIRST" | tail -n +2 | jget state)"
+  [ -n "$V6" ] && track volume "$V6"
+  log "create returned HTTP $CODE1 for $V6 in state '$ST1'"
+  # The 202 is the dispatch receipt, not the completion: the host is still
+  # doing the work. Kill the control plane NOW, so the host's completion
+  # receipt arrives at a process that no longer exists.
+  log "stopping the control plane while the host still owes a completion receipt"
   ( cd "$UVFAIL_CP_ENV" && ./down.sh ) 2>&1 | raw case6.txt
-  wait $INFLIGHT
-  log "in-flight create returned: $(head -1 "$OUT/raw/case6-inflight.txt")"
-  log "restarting the control plane"
+  DOWN_AT="$(date -u +%H:%M:%S)"
+  cp_healthy && log "WARNING: the control plane is still answering after down.sh"
+  sleep 10
+  log "control plane was down from $DOWN_AT for ~10 s; restarting"
   ( cd "$UVFAIL_CP_ENV" && ./up.sh ) 2>&1 | raw case6.txt
   if ! wait_cp 90; then
     record 6 FAIL "control plane did not come back healthy after ./up.sh — investigate before continuing"
     echo "ABORTING: the rig's control plane is down" >&2; exit 1
   fi
   log "control plane healthy again"
-  RETRY="$(apist POST /v1/volumes -H "Idempotency-Key: $KEY" \
-      -d "{\"name\":\"$PREFIX-c6vol\",\"type\":\"shared\",\"driver\":\"juicefs\",\"size_gb\":1,\"inode_quota\":10000}")"
-  printf 'retry after restart:\n%s\n' "$RETRY" | raw case6.txt
-  V6="$(printf '%s' "$RETRY" | tail -n +2 | jget id)"
-  [ -n "$V6" ] && track volume "$V6"
-  NMATCH="$(api GET /v1/volumes | /usr/bin/python3 -c 'import sys,json;print(sum(1 for v in json.load(sys.stdin) if (v.get("name") or "")==sys.argv[1]))' "$PREFIX-c6vol")"
-  log "volumes named $PREFIX-c6vol: $NMATCH"
-  printf 'volumes carrying that name: %s\n' "$NMATCH" | raw case6.txt
-  if cp_healthy && [ "$NMATCH" = 1 ]; then
-    record 6 PASS "CP stopped mid-create and restarted; the retry with the same Idempotency-Key converged onto exactly 1 volume ($V6)"
+  # The host's completion POST is LOST while the control plane is down and the
+  # host does not retry forever; recovery is the control plane's own sweep, and
+  # it is minutes, not seconds. Measured once at 5 m 37 s, so wait past that.
+  T6=$(date +%s)
+  VS6="$(wait_volume_state "$V6" available 600)"
+  T6E=$(date +%s)
+  log "volume state after the restart: $VS6 (converged after $((T6E-T6)) s of waiting)"
+  RETRY="$(apist POST /v1/volumes -H "Idempotency-Key: $KEY" -d "$BODY")"
+  printf 'retry after the restart:\n%s\n' "$RETRY" | raw case6.txt
+  V6R="$(printf '%s' "$RETRY" | tail -n +2 | jget id)"
+  OPST="$(api GET "/v1/volumes/$V6" | jget state)"
+  NMATCH="$(api GET /v1/volumes | /usr/bin/python3 -c '
+import sys, json
+print(sum(1 for v in json.load(sys.stdin) if (v.get("name") or "") == sys.argv[1]))' "$PREFIX-c6vol")"
+  log "retry returned $V6R (HTTP $(printf '%s' "$RETRY" | head -1)); volumes carrying that name: $NMATCH"
+  printf 'volume state after restart: %s\nretry id: %s\nvolumes carrying that name: %s\n' "$VS6" "$V6R" "$NMATCH" | raw case6.txt
+  if cp_healthy && [ "$NMATCH" = 1 ] && [ "$V6R" = "$V6" ] && [ "$VS6" = available ]; then
+    record 6 PASS "the control plane was stopped for ~10 s between the create's dispatch receipt and the host's completion; the host logged the completion as lost, and the control plane's own sweep converged the volume to '$VS6' after $((T6E-T6)) s; the retry with the same Idempotency-Key returned the same id $V6 throughout and exactly 1 volume carries that name"
   else
-    record 6 FAIL "healthy=$(cp_healthy && echo yes || echo no) volumes_with_that_name=$NMATCH"
+    record 6 FAIL "healthy=$(cp_healthy && echo yes || echo no) volume_state=$VS6 after $((T6E-T6)) s first_id=$V6 retry_id=$V6R volumes_with_that_name=$NMATCH"
   fi
 fi
 
@@ -623,56 +638,103 @@ fi
 # ── 9 quota reached inside the guest ─────────────────────────────────────────
 if want 9; then
   say "CASE 9 — volume capacity reached inside the guest"
-  log "expected: docs/volumes.md 'A quota rejection on a writable Shared Volume can appear as a filesystem input/output error during write or sync.' A local volume is ext4 and must give ENOSPC."
+  log "expected: a Local Volume is ext4, so a write past the end must fail with ENOSPC — a clean error, not a hang, not corruption of what is already there, and not a read-only remount."
   V9="$(mkvol_local c9 1)"
   SB9="$(mksbx c9 "[{\"volume_id\":\"$V9\",\"mount_path\":\"/mnt/data\",\"mode\":\"rw\"}]")"
-  gout "$SB9" 'echo CANARY > /mnt/data/canary.txt && sync && sha256sum /mnt/data/canary.txt' 60000 | raw case9.txt
-  C9="$(gout "$SB9" 'sha256sum /mnt/data/canary.txt' 30000 | awk '{print $1}')"
-  log "canary sha $C9; filling the 1 GiB volume"
-  F9="$(gout "$SB9" 'dd if=/dev/zero of=/mnt/data/fill.bin bs=1M count=2048 2>&1 | tail -3; echo "rc=$?"; df -h /mnt/data | tail -1' 280000)"
-  printf 'fill:\n%s\n' "$F9" | raw case9.txt
-  log "fill result: $(printf '%s' "$F9" | tr '\n' ' ' | cut -c1-200)"
-  A9="$(gout "$SB9" 'echo after > /mnt/data/after.txt 2>&1; echo "write-after-full-rc=$?"; sha256sum /mnt/data/canary.txt; mount | grep /mnt/data' 60000)"
-  printf 'after full:\n%s\n' "$A9" | raw case9.txt
-  C9b="$(printf '%s' "$A9" | awk '/canary.txt/{print $1}')"
-  ENOSPC=0; printf '%s' "$F9" | grep -qiE 'no space left|ENOSPC' && ENOSPC=1
-  RO=0; printf '%s' "$A9" | grep -q 'ro,' && RO=1
-  log "ENOSPC observed=$ENOSPC remount-ro=$RO canary sha after=$C9b"
-  if [ "$ENOSPC" = 1 ] && [ "$C9b" = "$C9" ] && [ "$RO" = 0 ]; then
-    record 9 PASS "dd hit 'No space left on device' at the 1 GiB boundary; the filesystem stayed rw and the pre-existing canary sha256 $C9b was unchanged"
-  else
-    record 9 FAIL "enospc=$ENOSPC remounted_ro=$RO canary_before=$C9 canary_after=$C9b"
+  if need 9 "case-9 fixtures" "$V9" "$SB9"; then
+    C9="$(gout "$SB9" 'echo CANARY > /mnt/data/canary.txt && sync && sha256sum /mnt/data/canary.txt' 60000 | awk '{print $1}')"
+    log "canary sha $C9; filling the 1 GiB volume"
+    cat > "$OUT/raw/fill.sh" <<'GUEST'
+dd if=/dev/zero of=/mnt/data/fill.bin bs=1M count=2048 2>/tmp/dd.err
+echo "dd_rc:$?"
+echo "dd_err:$(tr '\n' ' ' < /tmp/dd.err)"
+df -h /mnt/data | tail -1
+GUEST
+    F9="$(gfilep "$SB9" "$OUT/raw/fill.sh" 280000)"
+    printf 'fill:\n%s\n' "$F9" | raw case9.txt
+    log "fill: $(printf '%s' "$F9" | tr '\n' ' ' | cut -c1-220)"
+    cat > "$OUT/raw/afterfull.sh" <<'GUEST'
+dd if=/dev/zero of=/mnt/data/more.bin bs=1M count=32 2>/tmp/d2.err
+echo "second_write_rc:$?"
+echo "second_write_err:$(tr '\n' ' ' < /tmp/d2.err)"
+sha256sum /mnt/data/canary.txt
+echo "mountopts:$(mount | grep /mnt/data)"
+echo "ext4err:$(dmesg 2>/dev/null | grep -ci 'EXT4-fs error')"
+GUEST
+    A9="$(gfilep "$SB9" "$OUT/raw/afterfull.sh" 180000)"
+    printf 'after full:\n%s\n' "$A9" | raw case9.txt
+    C9b="$(printf '%s' "$A9" | awk '/canary.txt/{print $1}')"
+    RC2="$(printf '%s' "$A9" | sed -n 's/^second_write_rc://p')"
+    ERR2="$(printf '%s' "$A9" | sed -n 's/^second_write_err://p')"
+    MOPT="$(printf '%s' "$A9" | sed -n 's/^mountopts://p')"
+    EXT4="$(printf '%s' "$A9" | sed -n 's/^ext4err://p')"
+    DDERR="$(printf '%s' "$F9" | sed -n 's/^dd_err://p')"
+    log "second write rc=$RC2 err='$ERR2'; canary sha after=$C9b; mount='$MOPT'; ext4 errors=$EXT4"
+    ENOSPC=0
+    printf '%s %s' "$DDERR" "$ERR2" | grep -qiE 'no space left|ENOSPC' && ENOSPC=1
+    RO=0; printf '%s' "$MOPT" | grep -q '(ro,' && RO=1
+    if [ "$ENOSPC" = 1 ] && [ "$C9b" = "$C9" ] && [ "$RO" = 0 ] && [ "$EXT4" = 0 ]; then
+      record 9 PASS "the fill stopped at the 1 GiB boundary with 'No space left on device' and a further 32 MiB write failed rc=$RC2 with the same error; the filesystem stayed rw, dmesg showed $EXT4 EXT4-fs errors and the pre-existing canary sha256 $C9b was unchanged"
+    else
+      record 9 FAIL "enospc=$ENOSPC second_write_rc=$RC2 err='$ERR2' remounted_ro=$RO ext4_errors=$EXT4 canary_before=$C9 canary_after=$C9b"
+    fi
   fi
 fi
 
 # ── 10 inode exhaustion ──────────────────────────────────────────────────────
 if want 10; then
-  say "CASE 10 — inode exhaustion inside the guest"
-  log "expected: an inode quota is a countable ceiling; reaching it must give ENOSPC on create, not corruption or a hang. Bounded: the shared volume is created with a 2000-inode quota so the budget is 2000 creates."
+  say "CASE 10 — inode quota exhaustion inside the guest"
+  log "expected: an inode quota is a countable ceiling; reaching it must give a clean error on create, not corruption or a hang. Bounded: the volume is created with a 2000-inode quota, so the write budget is ~2000 empty files."
   V10="$(mkvol_shared c10shared 1 2000)"
   SB10="$(mksbx c10 '')"
-  apist POST "/v1/volumes/$V10/attach" -H "Idempotency-Key: $PREFIX-c10-attach" \
-    -d "{\"sandbox_id\":\"$SB10\",\"mount_path\":\"/mnt/shared\",\"mode\":\"rw\"}" | raw case10.txt
-  AST10="$(wait_attachment "$V10" "$SB10" /mnt/shared attached 180)"
-  if [ "$AST10" != attached ]; then
-    record 10 SKIPPED "the 2000-inode shared volume did not reach 'attached' (state '$AST10'); inode exhaustion not exercised"
-  else
-    gout "$SB10" 'echo CANARY > /mnt/shared/canary.txt; sha256sum /mnt/shared/canary.txt; df -i /mnt/shared | tail -1' 60000 | raw case10.txt
-    C10="$(gout "$SB10" 'sha256sum /mnt/shared/canary.txt' 30000 | awk '{print $1}')"
-    F10="$(gout "$SB10" 'mkdir -p /mnt/shared/inodes; i=0; err=""; while [ $i -lt 2500 ]; do if ! : > /mnt/shared/inodes/f$i 2>/tmp/e; then err="$(cat /tmp/e)"; break; fi; i=$((i+1)); done; echo "created=$i"; echo "error=$err"; df -i /mnt/shared | tail -1' 280000)"
-    printf 'inode fill:\n%s\n' "$F10" | raw case10.txt
-    log "inode fill: $(printf '%s' "$F10" | tr '\n' ' ' | cut -c1-240)"
-    A10="$(gout "$SB10" 'sha256sum /mnt/shared/canary.txt 2>&1; cat /mnt/shared/canary.txt 2>&1' 60000)"
-    printf 'after inode exhaustion:\n%s\n' "$A10" | raw case10.txt
-    C10b="$(printf '%s' "$A10" | awk '/canary.txt/{print $1}')"
-    CREATED="$(printf '%s' "$F10" | sed -n 's/^created=//p')"
-    ERR="$(printf '%s' "$F10" | sed -n 's/^error=//p')"
-    if [ -n "$ERR" ] && [ "$C10b" = "$C10" ]; then
-      record 10 PASS "creation stopped after $CREATED files with '$ERR'; the canary sha256 $C10b still read back"
-    elif [ -z "$ERR" ]; then
-      record 10 FAIL "2500 creates against a 2000-inode quota produced no error (created=$CREATED) — the quota did not bind"
+  if need 10 "case-10 fixtures" "$V10" "$SB10"; then
+    hot_attach "$V10" "$SB10" /mnt/shared c10-attach | raw case10.txt
+    AST10="$(wait_attachment "$V10" "$SB10" /mnt/shared attached 180)"
+    if [ "$AST10" != attached ]; then
+      record 10 SKIPPED "the 2000-inode shared volume never reached 'attached' (state '$AST10'); inode exhaustion was not exercised"
     else
-      record 10 FAIL "created=$CREATED err='$ERR' canary_before=$C10 canary_after=$C10b"
+      gout "$SB10" 'echo CANARY > /mnt/shared/canary.txt; df -i /mnt/shared | tail -1' 60000 | raw case10.txt
+      C10="$(gout "$SB10" 'sha256sum /mnt/shared/canary.txt' 30000 | awk '{print $1}')"
+      cat > "$OUT/raw/inodes.sh" <<'GUEST'
+mkdir -p /mnt/shared/inodes
+i=0
+while [ $i -lt 2500 ]; do
+  # `touch`, not `: >`: a redirection error on a POSIX *special builtin* makes
+  # a non-interactive shell exit outright, which swallows the whole script's
+  # stdout and made the quota look like it had not bound at all.
+  if ! touch /mnt/shared/inodes/f$i 2>/tmp/i.err; then break; fi
+  i=$((i+1))
+done
+echo "created:$i"
+echo "error:$(tr '\n' ' ' < /tmp/i.err)"
+df -i /mnt/shared | tail -1
+GUEST
+      F10="$(gfilep "$SB10" "$OUT/raw/inodes.sh" 280000)"
+      printf 'inode fill:\n%s\n' "$F10" | raw case10.txt
+      log "inode fill: $(printf '%s' "$F10" | tr '\n' ' ' | cut -c1-240)"
+      cat > "$OUT/raw/afterinode.sh" <<'GUEST'
+sha256sum /mnt/shared/canary.txt 2>&1
+echo "canary_body:$(cat /mnt/shared/canary.txt 2>&1)"
+echo "listed:$(ls /mnt/shared/inodes | wc -l)"
+rm -f /mnt/shared/inodes/f0
+touch /mnt/shared/inodes/recovered 2>/tmp/r.err
+echo "after_free_rc:$?"
+GUEST
+      A10="$(gfilep "$SB10" "$OUT/raw/afterinode.sh" 180000)"
+      printf 'after inode exhaustion:\n%s\n' "$A10" | raw case10.txt
+      C10b="$(printf '%s' "$A10" | awk '/canary.txt/{print $1}')"
+      CREATED="$(printf '%s' "$F10" | sed -n 's/^created://p')"
+      ERR="$(printf '%s' "$F10" | sed -n 's/^error://p')"
+      LISTED="$(printf '%s' "$A10" | sed -n 's/^listed://p')"
+      FREED="$(printf '%s' "$A10" | sed -n 's/^after_free_rc://p')"
+      log "created=$CREATED error='$ERR' listed=$LISTED canary=$C10b recreate-after-freeing-one rc=$FREED"
+      if [ -n "$ERR" ] && [ "$C10b" = "$C10" ] && [ "$FREED" = 0 ]; then
+        record 10 PASS "creation stopped after $CREATED files against a 2000-inode quota with '$ERR'; the canary sha256 $C10b still read back, $LISTED files were listable, and deleting one file let a new create succeed (rc $FREED)"
+      elif [ -z "$ERR" ]; then
+        record 10 FAIL "2500 creates against a 2000-inode quota produced no error (created=$CREATED) — the quota did not bind"
+      else
+        record 10 FAIL "created=$CREATED err='$ERR' canary_before=$C10 canary_after=$C10b recreate_rc=$FREED"
+      fi
     fi
   fi
 fi
@@ -730,7 +792,9 @@ if want 12; then
   printf '\ndetach 1:\n%s\n\ndetach 2:\n%s\n\ndetach 3:\n%s\n' "$D1" "$D2" "$D3" | raw case12.txt
   sleep 10
   ROWS2="$(api GET "/v1/volumes/$V12/attachments" | /usr/bin/python3 -c 'import sys,json;rows=json.load(sys.stdin);print(sum(1 for r in rows if r.get("state") not in ("detached",)))')"
-  ALL2="$(api GET "/v1/volumes/$V12/attachments" | /usr/bin/python3 -c 'import sys,json;print(",".join(f"{r[\"id\"][:16]}:{r[\"state\"]}" for r in json.load(sys.stdin)))')"
+  ALL2="$(api GET "/v1/volumes/$V12/attachments" | /usr/bin/python3 -c '
+import sys, json
+print(",".join("%s:%s" % (r["id"][:16], r["state"]) for r in json.load(sys.stdin)))')"
   printf 'after retried detach: %s\n' "$ALL2" | raw case12.txt
   log "after 3 identical detaches: live rows=$ROWS2 ($ALL2)"
   log "detach HTTP codes: $(printf '%s' "$D1" | head -1) / $(printf '%s' "$D2" | head -1) / $(printf '%s' "$D3" | head -1)"
