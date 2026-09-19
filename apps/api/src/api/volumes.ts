@@ -1,3 +1,4 @@
+import { juicefsNamespace } from '../juicefsEnvironment';
 // Volume API — persistent volumes attached to sandboxes.
 // v1: local NVMe sparse file per volume, single-attach.
 // Survives sandbox stop/start because the file lives at /var/platinum/data/volumes/<id>.ext4
@@ -538,7 +539,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (juicefsEnabled) {
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
       const [recovery] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
       // A healthy peer cannot admit new volumes while another host's root
       // incident has fenced the shared filesystem globally.
       if (namespaceFingerprint && (!recovery || recovery.state === 'completed')) {
@@ -603,7 +604,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!juicefsVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
       if (!body.inode_quota) return c.json({ error: 'inode_quota is required for JuiceFS volumes', code: 'inode_quota_required' }, 400);
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
-      if (!namespaceFingerprint) return c.json({ error: 'JuiceFS Development configuration is unavailable', code: 'juicefs_configuration_unavailable' }, 503);
+      if (!namespaceFingerprint) return c.json({ error: 'JuiceFS deployment configuration is unavailable', code: 'juicefs_configuration_unavailable' }, 503);
       const [host] = await db.select({
         id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV,
         juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
@@ -928,7 +929,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Bootstrap is global to Development, but its operation remains scoped to
     // the granted administrator's org. Probe before config/carrier checks so
     // a lease accepted before a rollout can still be observed and recovered.
-    const bootstrapRequest = { namespace: 'development' };
+    const bootstrapRequest = { namespace: juicefsNamespace() };
     const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
       orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest,
     }));
@@ -950,15 +951,15 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       juicefsBootstrapHostSqlGate(bootstrapConfigFingerprint),
     )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
     if (!candidate || !hostSupportsJuicefsBootstrap(candidate, bootstrapConfigFingerprint)) {
-      return c.json({ error: 'no fresh Development host advertises the required JuiceFS bootstrap carrier', code: 'juicefs_bootstrap_host_unavailable' }, 503);
+      return c.json({ error: 'no fresh configured host advertises the required JuiceFS bootstrap carrier', code: 'juicefs_bootstrap_host_unavailable' }, 503);
     }
     let outcome: any;
     try {
       outcome = await db.transaction(async (tx) => {
-      const existingRows = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1).for('update');
+      const existingRows = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1).for('update');
       let bootstrap = existingRows[0];
       if (!bootstrap) {
-        [bootstrap] = await tx.insert(juicefsFilesystemBootstraps).values({ namespace: 'development', bootstrapConfigFingerprint, filesystemName, state: 'uninitialized' }).returning();
+        [bootstrap] = await tx.insert(juicefsFilesystemBootstraps).values({ namespace: juicefsNamespace(), bootstrapConfigFingerprint, filesystemName, state: 'uninitialized' }).returning();
       }
       if (bootstrap!.state === 'ready' && bootstrap!.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap!.storageIdentityHash)) {
         return { kind: 'ready' as const, bootstrap: bootstrap! };
@@ -971,12 +972,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await tx.update(juicefsFilesystemBootstraps).set({
           state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null,
           error: 'storage identity hash required after upgrade', updatedAt: new Date(),
-        }).where(eq(juicefsFilesystemBootstraps.namespace, 'development'));
+        }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
         bootstrap = { ...bootstrap!, state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, storageIdentityHash: null };
       }
       if (bootstrap!.bootstrapConfigFingerprint !== bootstrapConfigFingerprint || bootstrap!.filesystemName !== filesystemName) return { kind: 'mismatch' as const };
       const leaseExpired = bootstrap!.state === 'formatting' && (!bootstrap!.leaseExpiresAt || bootstrap!.leaseExpiresAt <= new Date());
-      const replay = await getOrCreateJuicefsOperation(tx, { orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest, expected: { namespace: 'development', bootstrapConfigFingerprint, filesystemName }, hostId: bootstrap!.bootstrapOwnerHostId ?? candidate.id });
+      const replay = await getOrCreateJuicefsOperation(tx, { orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest, expected: { namespace: juicefsNamespace(), bootstrapConfigFingerprint, filesystemName }, hostId: bootstrap!.bootstrapOwnerHostId ?? candidate.id });
       if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
       // A new idempotency key while a lease is live must not leave a
       // cancelled operation behind. Throwing rolls back the just-created
@@ -987,14 +988,14 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       if (leaseExpired) {
         await tx.update(juicefsVolumeOperations).set({ state: 'uncertain', error: 'bootstrap lease expired; awaiting idempotent verification', updatedAt: new Date() }).where(and(eq(juicefsVolumeOperations.hostId, bootstrap!.bootstrapOwnerHostId!), eq(juicefsVolumeOperations.kind, 'bootstrap'), eq(juicefsVolumeOperations.state, 'dispatched')));
-        await tx.update(juicefsFilesystemBootstraps).set({ state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, error: 'previous bootstrap lease expired', updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, 'development'));
+        await tx.update(juicefsFilesystemBootstraps).set({ state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, error: 'previous bootstrap lease expired', updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
         bootstrap = { ...bootstrap!, state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null };
       }
       const leaseId = `jflease_${ulid()}`;
       const ownerHostId = bootstrap!.bootstrapOwnerHostId ?? candidate.id;
-      const commandId = await enqueueHostCommand({ hostId: ownerHostId, sandboxId: null, op: 'volume.juicefs_bootstrap', payload: { bootstrapNamespace: 'development', bootstrapFingerprint: bootstrapConfigFingerprint, leaseId, operationId: replay.row.id } }, tx);
+      const commandId = await enqueueHostCommand({ hostId: ownerHostId, sandboxId: null, op: 'volume.juicefs_bootstrap', payload: { bootstrapNamespace: juicefsNamespace(), bootstrapFingerprint: bootstrapConfigFingerprint, leaseId, operationId: replay.row.id } }, tx);
       const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
-      await tx.update(juicefsFilesystemBootstraps).set({ state: 'formatting', bootstrapOwnerHostId: ownerHostId, leaseId, leaseExpiresAt: new Date(Date.now() + 10 * 60_000), error: null, updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, 'development'));
+      await tx.update(juicefsFilesystemBootstraps).set({ state: 'formatting', bootstrapOwnerHostId: ownerHostId, leaseId, leaseExpiresAt: new Date(Date.now() + 10 * 60_000), error: null, updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
       return { kind: 'ok' as const, operation: operation!, hostId: ownerHostId };
       });
     } catch (error) {
@@ -1002,11 +1003,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (response) return response;
       throw error;
     }
-    if (outcome.kind === 'ready') return c.json({ namespace: 'development', state: 'ready', filesystem_name: outcome.bootstrap.filesystemName, filesystem_uuid: outcome.bootstrap.filesystemUuid }, 200);
-    if (outcome.kind === 'mismatch') return c.json({ error: 'recorded JuiceFS bootstrap identity does not match Development configuration', code: 'juicefs_bootstrap_identity_mismatch' }, 409);
+    if (outcome.kind === 'ready') return c.json({ namespace: juicefsNamespace(), state: 'ready', filesystem_name: outcome.bootstrap.filesystemName, filesystem_uuid: outcome.bootstrap.filesystemUuid }, 200);
+    if (outcome.kind === 'mismatch') return c.json({ error: 'recorded JuiceFS bootstrap identity does not match deployment configuration', code: 'juicefs_bootstrap_identity_mismatch' }, 409);
     if (outcome.kind === 'replay') return c.json(publicJuicefsOperation(outcome.operation), juicefsReplayStatus(outcome.operation));
     wakeHost(outcome.hostId);
-    await audit(auth, 'juicefs_filesystem.bootstrap', 'development', c, { operation_id: outcome.operation.id });
+    await audit(auth, 'juicefs_filesystem.bootstrap', juicefsNamespace(), c, { operation_id: outcome.operation.id });
     return c.json(publicJuicefsOperation(outcome.operation), 202);
   })
 
@@ -1217,7 +1218,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             throw new JuicefsVolumeLimitError('juicefs_emergency_write_lock', 'JuiceFS quota mutation is disabled by the emergency write lock', 503);
           }
           if (body.size_gb > locked.sizeGb) {
-            throw new JuicefsVolumeLimitError('juicefs_resize_growth_disabled', 'JuiceFS Development resize only permits lowering a quota');
+            throw new JuicefsVolumeLimitError('juicefs_resize_growth_disabled', 'JuiceFS resize only permits lowering a quota');
           }
           if (locked.juicefsResizeOperationId) {
             throw new JuicefsVolumeLimitError('juicefs_resize_in_progress', 'a JuiceFS quota mutation is already awaiting a verified host receipt');

@@ -1,3 +1,4 @@
+import { juicefsNamespace, juicefsEnvironmentEnabled } from '../juicefsEnvironment';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { eq } from 'drizzle-orm';
@@ -9,7 +10,6 @@ import { db } from '../db/client';
 import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsRecoveryHandoffs, juicefsVolumeOperations, volumes } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { canonicalJson, sha256hex } from '../idempotency';
-import { juicefsDevelopmentEnvironment } from '../config';
 import { JuicefsRecoveryResumeError, juicefsRecoveryRoundAllowsWork, resumeJuicefsFilesystemRecovery } from '../juicefsQuotaRecovery';
 import { JuicefsFilesystemAckRecoveryError, verifyJuicefsFilesystemRecoveryAck } from '../juicefsFilesystemAckRecovery';
 import { JuicefsRecoveryHandoffError, requestJuicefsQuotaRecoveryHandoff } from '../juicefsQuotaRecoveryHandoff';
@@ -51,12 +51,12 @@ function runtimeOperationKey(kind: 'probe' | 'abort', body: Record<string, unkno
 export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .use('*', async (c, next) => {
     if (c.get('auth')?.role !== 'admin') return c.json({ error: 'super-admin only', code: 'forbidden' }, 403);
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'no such route', code: 'not_found' }, 404);
     await next();
   })
   .get('/juicefs/filesystem-recovery', async c => {
     const [epoch] = await db.select().from(juicefsFilesystemRecoveryEpochs)
-      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
     return c.json({ recovery: epoch ?? null });
   })
   .post('/juicefs/filesystem-recovery/sandboxes/:id/delete-retry', async c => {
@@ -156,17 +156,17 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
     const body = parsed.data;
     try {
     const result = await db.transaction(async tx => {
-      const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+      const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
       const [checkpoint] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, body.checkpoint_operation_id)).limit(1).for('update');
       const [volume] = checkpoint?.volumeId ? await tx.select().from(volumes).where(eq(volumes.id, checkpoint.volumeId)).limit(1).for('update') : [];
-      const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1).for('update');
+      const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1).for('update');
       const expected = checkpoint?.expected as Record<string, unknown> | null;
       const volumeGeneration = expected?.volumeGeneration;
       const namespaceFingerprint = expected?.namespaceFingerprint;
       const [host] = await tx.select().from(hosts).where(and(eq(hosts.id, body.target_host_id), eq(hosts.state, 'ready'),
         sql`${hosts.lastHeartbeat} > now() - interval '60 seconds'`)).limit(1).for('update');
       const [enrollment] = host ? await tx.select({ hostId: juicefsHostEnrollments.hostId }).from(juicefsHostEnrollments).where(and(
-        eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, host.id), eq(juicefsHostEnrollments.state, 'succeeded'))).limit(1).for('update') : [];
+        eq(juicefsHostEnrollments.namespace, juicefsNamespace()), eq(juicefsHostEnrollments.hostId, host.id), eq(juicefsHostEnrollments.state, 'succeeded'))).limit(1).for('update') : [];
       const targetRecoveryMember = !!host && !!bootstrap && (
         (host.juicefsVolumeV === 3 && host.juicefsConfigFingerprint === namespaceFingerprint)
         || (host.juicefsBootstrapV === 1 && host.juicefsBootstrapConfigFingerprint === bootstrap.bootstrapConfigFingerprint)
@@ -222,12 +222,12 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
     const body = parsed.data;
     try {
     const result = await db.transaction(async tx => {
-      const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+      const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
       const [probe] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, body.probe_operation_id)).limit(1).for('update');
       const [checkpoint] = await tx.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, body.checkpoint_operation_id)).limit(1).for('update');
       const witness = probe?.result as Record<string, unknown> | null;
       const [volume] = checkpoint?.volumeId ? await tx.select().from(volumes).where(eq(volumes.id, checkpoint.volumeId)).limit(1).for('update') : [];
-      const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1).for('update');
+      const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1).for('update');
       const checkpointExpected = checkpoint?.expected as Record<string, unknown> | null;
       const probeExpected = probe?.expected as Record<string, unknown> | null;
       const namespaceFingerprint = checkpointExpected?.namespaceFingerprint;

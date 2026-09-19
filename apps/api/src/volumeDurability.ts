@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 /**
  * Volume durability: what an acknowledged write has actually reached, and the
  * barrier that proves it.
@@ -370,7 +371,7 @@ export async function machineStorageVerdicts(hostIds: string[], driver: string):
 async function storageRecoveryActive(): Promise<boolean> {
   const [recovery] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state })
     .from(juicefsFilesystemRecoveryEpochs)
-    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
   return Boolean(recovery) && recovery!.state !== 'completed';
 }
 

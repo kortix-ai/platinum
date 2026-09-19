@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Reconciliation worker — runs in the control plane every 10s.
 //
 // Reconciles drift between DB state and the world. The model is causal,
@@ -1693,7 +1694,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
       // Failed-create retirement changes the canonical root inventory. Fence
       // it against the global coordinator before taking any org/resource lock.
       const [createCancellationEpoch] = cancellingUnmaterializedCreate ? await tx.select().from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update') : [];
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update') : [];
       // Completion shares public admission's canonical resource-first order.
       // A lost response can race its exact retry; locking the operation first
       // would otherwise create an operation<->resource deadlock.
@@ -1960,7 +1961,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
               eq(volumes.juicefsQuotaRecoveryHostId, sourceHostId), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
               eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId),
               sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
-                WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+                WHERE current_epoch.namespace = ${juicefsNamespace()} AND current_epoch.incident_id = ${incidentId}
                   AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
                   AND current_epoch.previous_root_generation = ${String(expected.previousRootGeneration)}
                   AND current_epoch.root_generation = ${String(expected.rootGeneration)}
@@ -2002,7 +2003,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
               eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
               eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId), eq(volumes.writeLocked, true),
               sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
-                WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+                WHERE current_epoch.namespace = ${juicefsNamespace()} AND current_epoch.incident_id = ${incidentId}
                   AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
                   AND current_epoch.roots_fenced_at IS NOT NULL AND current_epoch.state = 'manual_required'
                   AND current_epoch.manual_resolution = 'namespace_mutation')`,
@@ -2058,7 +2059,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
             eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
             eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId), eq(volumes.writeLocked, true),
             sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
-              WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+              WHERE current_epoch.namespace = ${juicefsNamespace()} AND current_epoch.incident_id = ${incidentId}
                 AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
                 AND current_epoch.roots_fenced_at IS NOT NULL AND current_epoch.state = 'manual_required'
                 AND current_epoch.manual_resolution = 'namespace_mutation')`,
@@ -2214,12 +2215,12 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         const leaseId = typeof row.payload?.leaseId === 'string' ? row.payload.leaseId : '';
         if (done && /^[0-9a-f-]{8,128}$/.test(filesystemUuid) && /^[0-9a-f]{64}$/.test(bootstrapConfigFingerprint) && /^[0-9a-f]{64}$/.test(configFingerprint) && /^[0-9a-f]{64}$/.test(storageIdentityHash) && leaseId) {
           const updated = await tx.update(juicefsFilesystemBootstraps).set({ state: 'ready', filesystemUuid, configFingerprint, storageIdentityHash, leaseId: null, leaseExpiresAt: null, completedAt: new Date(), updatedAt: new Date(), error: null })
-            .where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!), eq(juicefsFilesystemBootstraps.state, 'formatting'), eq(juicefsFilesystemBootstraps.leaseId, leaseId), eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapConfigFingerprint))).returning({ namespace: juicefsFilesystemBootstraps.namespace });
+            .where(and(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!), eq(juicefsFilesystemBootstraps.state, 'formatting'), eq(juicefsFilesystemBootstraps.leaseId, leaseId), eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapConfigFingerprint))).returning({ namespace: juicefsFilesystemBootstraps.namespace });
           if (updated.length) await finish('succeeded', null, { filesystemUuid, bootstrapConfigFingerprint, configFingerprint, storageIdentityHash });
           else await fenceLifecycleCompletion('bootstrap completion did not match the active lease owner/identity');
         } else {
           if (done) await fenceLifecycleCompletion('bootstrap completion returned an invalid identity after host side effect');
-          await tx.update(juicefsFilesystemBootstraps).set({ state: 'failed', leaseId: null, leaseExpiresAt: null, error: done ? 'invalid bootstrap identity result' : failure, updatedAt: new Date() }).where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!)));
+          await tx.update(juicefsFilesystemBootstraps).set({ state: 'failed', leaseId: null, leaseExpiresAt: null, error: done ? 'invalid bootstrap identity result' : failure, updatedAt: new Date() }).where(and(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!)));
           await finish('failed', done ? 'invalid bootstrap identity result' : failure, null);
         }
         return;
@@ -3003,7 +3004,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           if (bootstrapFingerprint) await tx.update(juicefsFilesystemBootstraps).set({
             state: 'failed', error: 'successful bootstrap completion requires manual identity verification', updatedAt: new Date(),
           }).where(and(
-            eq(juicefsFilesystemBootstraps.namespace, 'development'),
+            eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()),
             eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapFingerprint),
           ));
         }
@@ -3065,7 +3066,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     const cancellingUnmaterializedCreate = row.kind === 'create' && row.payload?.cancelUnmaterialized === true;
     if (cancellingUnmaterializedCreate) {
       const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
       if (!epoch || epoch.rootsFencedAt || !['manual_required', 'quiescing'].includes(epoch.state)
         || epoch.incidentId !== row.payload.filesystemRecoveryIncidentId || epoch.leaseId !== row.payload.filesystemRecoveryLeaseId
         || epoch.sourceHostId !== row.payload.filesystemRecoverySourceHostId) return;
@@ -3874,7 +3875,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
   // mutated merely because the control plane restarted.
   const grantsEnabled = juicefsVolumeEnabledOrgIds().length > 0;
   const [recoveryAtStart] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
-    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
   if (!grantsEnabled && (!recoveryAtStart || recoveryAtStart.state === 'completed')) return;
 
   const [bootstrap] = await db.select({
@@ -3884,7 +3885,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
     configFingerprint: juicefsFilesystemBootstraps.configFingerprint,
     storageIdentityHash: juicefsFilesystemBootstraps.storageIdentityHash,
   }).from(juicefsFilesystemBootstraps)
-    .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+    .where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
   if (!bootstrap || bootstrap.state !== 'ready' || !bootstrap.filesystemUuid || !bootstrap.configFingerprint || !bootstrap.storageIdentityHash) return;
 
   const schedulerFingerprint = await readyJuicefsConfigFingerprint();
@@ -3920,26 +3921,26 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
       // deliberately retracts v3 capability, but still needs the previously
       // proved membership to dispatch cleanup and repair to that exact host.
       const [recovery] = await tx.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('share');
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('share');
       const recovering = recovery && recovery.state !== 'completed';
       const mounted = hostSupportsJuicefs(host, schedulerFingerprint);
       const carrier = hostSupportsJuicefsBootstrap(host, bootstrap.bootstrapConfigFingerprint);
       if (!mounted && !carrier) return;
       const existing = await tx.select().from(juicefsHostEnrollments).where(and(
-        eq(juicefsHostEnrollments.namespace, 'development'),
+        eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
         eq(juicefsHostEnrollments.hostId, host.id),
       )).limit(1).for('update');
       let enrollment = existing[0];
       if (!enrollment) {
         if (recovering && !mounted) return;
         const [inserted] = await tx.insert(juicefsHostEnrollments).values({
-          namespace: 'development', hostId: host.id, operationId: `jfenroll_${ulid()}`,
+          namespace: juicefsNamespace(), hostId: host.id, operationId: `jfenroll_${ulid()}`,
           state: 'pending', attempt: 0,
         }).onConflictDoNothing().returning();
         enrollment = inserted;
         if (!enrollment) {
           [enrollment] = await tx.select().from(juicefsHostEnrollments).where(and(
-            eq(juicefsHostEnrollments.namespace, 'development'),
+            eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
             eq(juicefsHostEnrollments.hostId, host.id),
           )).limit(1).for('update');
         }
@@ -3994,7 +3995,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
           await tx.update(juicefsHostEnrollments).set({
             state: 'succeeded', commandId: null, error: null, completedAt: new Date(), updatedAt: new Date(),
           }).where(and(
-            eq(juicefsHostEnrollments.namespace, 'development'),
+            eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
             eq(juicefsHostEnrollments.hostId, host.id),
             inArray(juicefsHostEnrollments.state, ['pending', 'dispatched', 'failed', 'uncertain']),
           ));
@@ -4032,7 +4033,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         if (verified || formatter) {
           await tx.update(juicefsHostEnrollments).set({ state: 'succeeded', commandId: verified?.id ?? null,
             error: null, completedAt: verified?.finishedAt ?? formatter?.completedAt ?? new Date(), updatedAt: new Date() })
-            .where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, host.id),
+            .where(and(eq(juicefsHostEnrollments.namespace, juicefsNamespace()), eq(juicefsHostEnrollments.hostId, host.id),
               eq(juicefsHostEnrollments.operationId, enrollment.operationId), eq(juicefsHostEnrollments.state, enrollment.state)));
         }
         return;
@@ -4047,7 +4048,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         const [reset] = await tx.update(juicefsHostEnrollments).set({
           state: 'pending', commandId: null, error: null, completedAt: null, updatedAt: new Date(),
         }).where(and(
-          eq(juicefsHostEnrollments.namespace, 'development'),
+          eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
           eq(juicefsHostEnrollments.hostId, host.id),
           eq(juicefsHostEnrollments.state, 'succeeded'),
         )).returning();
@@ -4062,7 +4063,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         const [reset] = await tx.update(juicefsHostEnrollments).set({
           state: 'pending', commandId: null, error: null, completedAt: null, updatedAt: new Date(),
         }).where(and(
-          eq(juicefsHostEnrollments.namespace, 'development'),
+          eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
           eq(juicefsHostEnrollments.hostId, host.id),
           eq(juicefsHostEnrollments.state, 'failed'),
         )).returning();
@@ -4085,7 +4086,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         commandId, state: 'dispatched', attempt: enrollment.attempt + 1,
         error: null, updatedAt: new Date(),
       }).where(and(
-        eq(juicefsHostEnrollments.namespace, 'development'),
+        eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
         eq(juicefsHostEnrollments.hostId, host.id),
         eq(juicefsHostEnrollments.operationId, enrollment.operationId),
         eq(juicefsHostEnrollments.state, 'pending'),
@@ -4117,7 +4118,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
            c.op AS command_op, c.status AS command_status, c.result
       FROM ${juicefsHostEnrollments} e
       JOIN ${hostCommands} c ON c.id = e.command_id
-     WHERE e.namespace = 'development' AND e.state = 'dispatched'
+     WHERE e.namespace = ${juicefsNamespace()} AND e.state = 'dispatched'
        AND c.status IN ('done', 'failed', 'timeout', 'cancelled', 'retryable')
      ORDER BY c.finished_at ASC NULLS LAST
      LIMIT 100
@@ -4169,7 +4170,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
   }
 
   const uncertain = await db.select().from(juicefsHostEnrollments).where(and(
-    eq(juicefsHostEnrollments.namespace, 'development'),
+    eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
     eq(juicefsHostEnrollments.state, 'uncertain'),
     sql`${juicefsHostEnrollments.updatedAt} < NOW() - INTERVAL '15 seconds'`,
   )).limit(100);
@@ -4210,7 +4211,7 @@ export async function reconcileJuicefsSnapshotRetention(): Promise<void> {
   // otherwise one due clone throws before the phase-two drain/fence pass runs
   // and recovery starves every reconciler tick.
   const [recoveryEpoch] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state })
-    .from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    .from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
   if (recoveryEpoch && recoveryEpoch.state !== 'completed') return;
   const candidates = await db.execute(sql`
     SELECT s.id AS snapshot_id, s.volume_id, s.org_id, s.state, s.staging_cleanup_after,

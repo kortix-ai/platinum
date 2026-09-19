@@ -67,8 +67,8 @@ REPO_DIR="${PT_REPO:-/opt/platinum}"
 # because this repository contains the feature.
 JUICEFS_DEVELOPMENT_ENABLED="${PT_JUICEFS_VOLUMES_ENABLED:-0}"
 case "$JUICEFS_DEVELOPMENT_ENABLED" in 0|1) ;; *) echo "FATAL: PT_JUICEFS_VOLUMES_ENABLED must be 0 or 1" >&2; exit 1;; esac
-if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
-  echo "FATAL: JuiceFS may be enabled only with PT_JUICEFS_ENVIRONMENT=development" >&2
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ] && ! [[ "${PT_JUICEFS_ENVIRONMENT:-}" =~ ^(development|staging|production)$ ]]; then
+  echo "FATAL: JuiceFS may be enabled only with an explicit JuiceFS deployment environment" >&2
   exit 1
 fi
 
@@ -368,8 +368,8 @@ if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   )
   juicefs_set=0
   for key in "${JUICEFS_KEYS[@]}"; do [ -n "${!key:-}" ] && juicefs_set=$((juicefs_set + 1)); done
-  if [ "$juicefs_set" -ne "${#JUICEFS_KEYS[@]}" ] || [ -z "${PT_JUICEFS_META_PASSWORD:-}" ] || [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
-    echo "FATAL: enabling JuiceFS requires its complete Development-only configuration and metadata password" >&2; exit 1
+  if [ "$juicefs_set" -ne "${#JUICEFS_KEYS[@]}" ] || [ -z "${PT_JUICEFS_META_PASSWORD:-}" ] || ! [[ "${PT_JUICEFS_ENVIRONMENT:-}" =~ ^(development|staging|production)$ ]]; then
+    echo "FATAL: enabling JuiceFS requires its complete deployment-specific configuration and metadata password" >&2; exit 1
   fi
   if [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 0 ] && [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 1 ]; then
     echo "FATAL: PT_JUICEFS_BOOTSTRAP_OWNER must be explicitly 0 or 1" >&2; exit 1
@@ -385,7 +385,7 @@ if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   trap cleanup_juicefs_carrier EXIT
   {
     printf 'PT_JUICEFS_VOLUMES_ENABLED=1\n'
-    printf 'PT_JUICEFS_ENVIRONMENT=development\n'
+    printf 'PT_JUICEFS_ENVIRONMENT=%s\n' "$PT_JUICEFS_ENVIRONMENT"
     printf 'PT_JUICEFS_META_PASSWORD=%s\n' "$PT_JUICEFS_META_PASSWORD"
     for key in "${JUICEFS_KEYS[@]}"; do
       value="${!key}"

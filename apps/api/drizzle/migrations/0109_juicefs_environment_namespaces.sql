@@ -1,0 +1,16 @@
+ALTER TABLE "juicefs_filesystem_bootstraps" DROP CONSTRAINT "juicefs_filesystem_bootstraps_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_epochs" DROP CONSTRAINT "juicefs_filesystem_recovery_epochs_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_evidence_attempts" DROP CONSTRAINT "juicefs_recovery_evidence_attempts_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_participants" DROP CONSTRAINT "juicefs_filesystem_recovery_participants_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_resource_obligations" DROP CONSTRAINT "juicefs_filesystem_recovery_resource_obligations_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_rounds" DROP CONSTRAINT "juicefs_filesystem_recovery_rounds_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_host_enrollments" DROP CONSTRAINT "juicefs_host_enrollments_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_transport_closures" DROP CONSTRAINT "juicefs_transport_closures_namespace_ck";--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_bootstraps" ADD CONSTRAINT "juicefs_filesystem_bootstraps_namespace_ck" CHECK ("juicefs_filesystem_bootstraps"."namespace" IN ('development', 'staging', 'production'));--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_epochs" ADD CONSTRAINT "juicefs_filesystem_recovery_epochs_namespace_ck" CHECK ("juicefs_filesystem_recovery_epochs"."namespace" IN ('development', 'staging', 'production'));--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_evidence_attempts" ADD CONSTRAINT "juicefs_recovery_evidence_attempts_namespace_ck" CHECK ("juicefs_filesystem_recovery_evidence_attempts"."namespace" IN ('development', 'staging', 'production'));--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_participants" ADD CONSTRAINT "juicefs_filesystem_recovery_participants_namespace_ck" CHECK ("juicefs_filesystem_recovery_participants"."namespace" IN ('development', 'staging', 'production'));--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_resource_obligations" ADD CONSTRAINT "juicefs_filesystem_recovery_resource_obligations_namespace_ck" CHECK ("juicefs_filesystem_recovery_resource_obligations"."namespace" IN ('development', 'staging', 'production'));--> statement-breakpoint
+ALTER TABLE "juicefs_filesystem_recovery_rounds" ADD CONSTRAINT "juicefs_filesystem_recovery_rounds_namespace_ck" CHECK ("juicefs_filesystem_recovery_rounds"."namespace" IN ('development', 'staging', 'production'));--> statement-breakpoint
+ALTER TABLE "juicefs_host_enrollments" ADD CONSTRAINT "juicefs_host_enrollments_namespace_ck" CHECK ("juicefs_host_enrollments"."namespace" IN ('development', 'staging', 'production'));--> statement-breakpoint
+ALTER TABLE "juicefs_transport_closures" ADD CONSTRAINT "juicefs_transport_closures_namespace_ck" CHECK ("juicefs_transport_closures"."namespace" IN ('development', 'staging', 'production'));

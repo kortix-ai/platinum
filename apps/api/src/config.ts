@@ -1,3 +1,4 @@
+import { juicefsEnvironmentEnabled } from './juicefsEnvironment';
 // Runtime config + feature flags, DB-backed so operators can change pricing,
 // overcommit thresholds, and flags WITHOUT a code deploy. Design invariants:
 //
@@ -142,7 +143,7 @@ const TIER_NUMERIC_FIELDS = new Set([
   'sharedVolumeMaxRwAttachments', 'sharedVolumeCreatePerMinute',
   'sharedVolumeCreatePerHour', 'sharedVolumeSnapshotPerTenMinutes', 'sharedVolumeSnapshotPerDay',
   // JuiceFS is independently admitted. A zero in every one of these fields is
-  // deliberately DISABLED, never "unlimited"; the feature is Development-only
+  // deliberately DISABLED, never "unlimited"; the feature requires explicit deployment configuration
   // until its host fleet and filesystem bootstrap are proven compatible.
   'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
   'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
@@ -1742,15 +1743,8 @@ export const cfgBool   = (key: string): boolean => Boolean(effective(key));
 export const cfgString = (key: string): string  => String(effective(key));
 export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 
-/**
- * JuiceFS is intentionally a Development-rig feature, independent of the
- * database-backed rollout switches.  A copied flag row must never make it
- * reachable in staging or production: the process has to opt in with this
- * non-secret, deployment-owned environment marker as well.
- *
- * The parameter keeps this small safety boundary deterministic in tests and
- * avoids making callers parse a potentially inherited NODE_ENV value.
- */
+/** Development acceptance evidence remains restricted to the test lane.
+ * Product admission uses juicefsEnvironmentEnabled plus its DB-backed gates. */
 export function juicefsDevelopmentEnvironment(env: Record<string, string | undefined> = process.env): boolean {
   return env.PT_JUICEFS_ENVIRONMENT === 'development';
 }
@@ -2008,11 +2002,11 @@ export function sharedVolumeEnabledOrgIds(): string[] {
   } catch { return []; }
 }
 
-/** Development-only JuiceFS grant. Like the existing private-beta shared
+/** Deployment-gated JuiceFS grant. Like the existing private-beta shared
  * gate, this is intentionally not admin-bypassed: durable host reconciliation
  * must obey the identical grant that admitted the original request. */
 export function juicefsVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
-  if (!juicefsDevelopmentEnvironment() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return false;
+  if (!juicefsEnvironmentEnabled() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return false;
   void isAdmin;
   try {
     const map = cfgJson<Record<string, { juicefsVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
@@ -2021,7 +2015,7 @@ export function juicefsVolumesEnabled(orgId: string, isAdmin: boolean): boolean 
 }
 
 export function juicefsVolumeEnabledOrgIds(): string[] {
-  if (!juicefsDevelopmentEnvironment() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return [];
+  if (!juicefsEnvironmentEnabled() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return [];
   try {
     const map = cfgJson<Record<string, { juicefsVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
     return Object.entries(map)
@@ -2137,7 +2131,7 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
   };
 }
 
-/** Development-only Git workspace gate. It deliberately composes the exact
+/** Deployment-gated Git workspace gate. It deliberately composes the exact
  * JuiceFS org grant with the independent global flag and tier/emergency policy;
  * an administrator request must not admit a durable workspace that a later
  * reconciler is forbidden to replay. */

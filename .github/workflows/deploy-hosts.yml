@@ -313,7 +313,7 @@ jobs:
             echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Render Development JuiceFS host config
+      - name: Render lane-specific JuiceFS host config
         id: juicefs-config
         # Optional-capability credentials move only during an explicit, watched
         # configure operation — never on an ordinary binary roll.
@@ -323,22 +323,20 @@ jobs:
           DEPLOY_BRANCH: ${{ github.ref_name }}
           DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
         run: |
-          # Do not decrypt, render, transfer or enable the Development-only
-          # metadata/object client on another release line.
-          if [ "$FLEET_ENVIRONMENT" != Development ]; then
+          case "$FLEET_ENVIRONMENT:$DEPLOY_BRANCH" in
+            Development:main) profile=dev; export DOTENV_PRIVATE_KEY_DEV="$DOTENV_PRIVATE_KEY" ;;
+            Staging:staging) profile=staging; export DOTENV_PRIVATE_KEY_STAGING="$DOTENV_PRIVATE_KEY" ;;
+            Production:prod) profile=prod; export DOTENV_PRIVATE_KEY_PROD="$DOTENV_PRIVATE_KEY" ;;
+            *) echo "::error::JuiceFS environment/release branch mismatch"; exit 1 ;;
+          esac
+          [ -n "$DOTENV_PRIVATE_KEY" ] || { echo "::error::environment decryption key missing"; exit 1; }
+          carrier="$RUNNER_TEMP/platinum-host-juicefs.env"
+          PT_ENV_NO_ARMOR=1 infra/env.sh host-juicefs "$profile" "$carrier"
+          if ! grep -qx 'PT_JUICEFS_VOLUMES_ENABLED=1' "$carrier"; then
+            rm -f "$carrier"
             echo "configured=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$DEPLOY_BRANCH" != main ]; then
-            echo "::error::Development JuiceFS host rolls must run from main"
-            exit 1
-          fi
-          [ -n "$DOTENV_PRIVATE_KEY" ] || {
-            echo "::error::DOTENV_PRIVATE_KEY is missing from the Development environment"; exit 1;
-          }
-          export DOTENV_PRIVATE_KEY_DEV="$DOTENV_PRIVATE_KEY"
-          carrier="$RUNNER_TEMP/platinum-host-juicefs.env"
-          PT_ENV_NO_ARMOR=1 infra/env.sh host-juicefs dev "$carrier"
           echo "configured=true" >> "$GITHUB_OUTPUT"
           echo "path=$carrier" >> "$GITHUB_OUTPUT"
 

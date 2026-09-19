@@ -30,7 +30,7 @@ test('control-plane uses only a precomputed non-secret bootstrap identity', () =
     PT_JUICEFS_META_PASSWORD: 'password', PT_JUICEFS_S3_ACCESS_KEY: 'key',
     PT_JUICEFS_S3_SECRET_KEY: 'secret', PT_JUICEFS_S3_ENDPOINT: 'https://bucket.example',
   })).toBe(bootstrap);
-  expect(juicefsBootstrapConfigFingerprint({ ...cpEnv, PT_JUICEFS_ENVIRONMENT: 'production' })).toBeNull();
+  expect(juicefsBootstrapConfigFingerprint({ ...cpEnv, PT_JUICEFS_ENVIRONMENT: 'production' })).toBe(bootstrap);
   expect(juicefsBootstrapConfigFingerprint({ ...cpEnv, PT_JUICEFS_BOOTSTRAP_CONFIG_FINGERPRINT: 'not-a-hash' })).toBeNull();
   expect(juicefsConfigFingerprint({ PT_JUICEFS_CONFIG_FINGERPRINT: full })).toBe(full);
 });

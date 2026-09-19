@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 import { and, eq, or, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands, hosts, juicefsFilesystemRecoveryEpochs, juicefsVolumeOperations, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
@@ -39,7 +40,7 @@ export async function cancelUnmaterializedJuicefsCreate(operationId: string, inp
     // The coordinator also takes epoch -> org -> resource -> operation. Its
     // root snapshot must not race a proof-carrying failed-create retirement.
     const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     if (!epoch || epoch.incidentId !== input.incidentId || epoch.sourceHostId !== input.sourceHostId || epoch.leaseId !== input.leaseId) {
       return refuse('juicefs_recovery_identity_changed', 'read and supply the exact current filesystem recovery tuple');
     }

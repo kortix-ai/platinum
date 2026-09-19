@@ -6,7 +6,7 @@ fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture/infra" "$fixture/apps/api/node_modules/.bin"
 cp "$ROOT/infra/env.sh" "$fixture/infra/env.sh"
-touch "$fixture/apps/api/.env.dev" "$fixture/apps/api/.env.staging"
+touch "$fixture/apps/api/.env.dev" "$fixture/apps/api/.env.staging" "$fixture/apps/api/.env.prod"
 cat >"$fixture/apps/api/node_modules/.bin/dotenvx" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$PT_TEST_ENV_JSON"
@@ -180,4 +180,25 @@ if run "$no_floor" dev "$fixture/nofloor.env" >/dev/null 2>&1; then
   exit 1
 fi
 
+# The same renderer and on-host validator must accept each exact lane and
+# reject a carrier with another lane's DB or mount root.
+for spec in 'staging staging' 'prod production'; do
+  read -r profile environment <<< "$spec"
+  lane_json=$(printf '%s' "$full" | sed "s/development/$environment/g; s/juicefs_dev/juicefs_$profile/g; s@juicefs/dev@juicefs/$profile@g")
+  run "$lane_json" "$profile" "$fixture/$profile.env"
+  bash "$ROOT/infra/scripts/apply-host-juicefs-env.sh" --validate "$fixture/$profile.env"
+  for mismatch in db root; do
+    if [ "$mismatch" = db ]; then
+      bad=$(printf '%s' "$lane_json" | sed "s/juicefs_$profile?/juicefs_dev?/g")
+    else
+      bad=$(printf '%s' "$lane_json" | sed "s@juicefs/$profile@juicefs/dev@g")
+    fi
+    if run "$bad" "$profile" "$fixture/bad-lane.env" >/dev/null 2>&1; then
+      echo "accepted cross-lane $mismatch" >&2; exit 1
+    fi
+  done
+  if run "$lane_json" dev "$fixture/bad-profile.env" >/dev/null 2>&1; then
+    echo 'accepted cross-lane profile' >&2; exit 1
+  fi
+done
 printf 'host-juicefs-env-render: pass\n'

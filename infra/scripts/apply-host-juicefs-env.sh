@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Atomically install the complete Development JuiceFS host carrier. Input is
-# root-only plaintext rendered from the encrypted Development profile; values
+# Atomically install the complete lane-specific JuiceFS host carrier. Input is
+# root-only plaintext rendered from the encrypted deployment profile; values
 # are intentionally never printed. This script accepts no partial enabled
 # configuration, so an upgrade cannot mix two metadata/object namespaces.
 set -euo pipefail
@@ -47,8 +47,8 @@ validate_systemd_value() {
   done
   case "$key" in
     PT_JUICEFS_VOLUMES_ENABLED|PT_JUICEFS_BOOTSTRAP_OWNER|PT_JUICEFS_GIT_WORKSPACES_ENABLED) [[ "$val" =~ ^[01]$ ]] ;;
-    PT_JUICEFS_ENVIRONMENT) [ "$val" = development ] ;;
-    PT_JUICEFS_META_URL) [[ "$val" =~ ^postgres://[A-Za-z0-9._-]+@[A-Za-z0-9.-]+(:[0-9]{1,5})?/juicefs_dev\?sslmode=(verify-ca|verify-full)\&sslrootcert=/etc/platinum/juicefs-meta-ca.pem\&max_open_conns=[1-4]\&max_idle_conns=[0-4]\&max_life_time=[1-9][0-9]*$ ]] ;;
+    PT_JUICEFS_ENVIRONMENT) [[ "$val" =~ ^(development|staging|production)$ ]] ;;
+    PT_JUICEFS_META_URL) [[ "$val" =~ ^postgres://[A-Za-z0-9._-]+@[A-Za-z0-9.-]+(:[0-9]{1,5})?/juicefs_(dev|staging|prod)\?sslmode=(verify-ca|verify-full)\&sslrootcert=/etc/platinum/juicefs-meta-ca.pem\&max_open_conns=[1-4]\&max_idle_conns=[0-4]\&max_life_time=[1-9][0-9]*$ ]] ;;
     PT_JUICEFS_META_TLS_CA_BASE64) [[ "$val" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] ;;
     PT_JUICEFS_META_TLS_CA_SHA256) [[ "$val" =~ ^[0-9a-f]{64}$ ]] ;;
     PT_JUICEFS_S3_ENDPOINT) [[ "$val" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] ;;
@@ -58,7 +58,7 @@ validate_systemd_value() {
     PT_JUICEFS_S3_BUCKET) [[ "$val" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$ ]] ;;
     PT_JUICEFS_S3_PREFIX) [[ "$val" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$val" != /* ]] && [[ "$val" != */ ]] && [[ "$val" != *//* ]] ;;
     PT_JUICEFS_S3_ACCESS_KEY|PT_JUICEFS_S3_SECRET_KEY) [[ "$val" =~ ^[A-Za-z0-9+/=_-]+$ ]] ;;
-    PT_JUICEFS_MOUNT_ROOT) [ "$val" = /var/lib/platinum/juicefs/dev ] ;;
+    PT_JUICEFS_MOUNT_ROOT) [[ "$val" =~ ^/var/lib/platinum/juicefs/(dev|staging|prod)$ ]] ;;
     PT_JUICEFS_CACHE_DIR) [[ "$val" =~ ^/var/lib/platinum/juicefs/cache/[A-Za-z0-9._-]+$ ]] ;;
     PT_JUICEFS_LOG_DIR) [[ "$val" =~ ^/var/lib/platinum/juicefs/log/[A-Za-z0-9._-]+$ ]] ;;
     PT_JUICEFS_CACHE_SIZE_MIB) [[ "$val" =~ ^(1024|[1-3][0-9]{3}|4096)$ ]] ;;
@@ -133,7 +133,11 @@ if [ "$enabled" = 0 ]; then
   [ "$(grep -c '=' "$input")" -eq 1 ] || { echo 'disabled JuiceFS carrier must contain only PT_JUICEFS_VOLUMES_ENABLED=0' >&2; exit 2; }
 elif [ "$enabled" = 1 ]; then
   for key in "${required[@]}"; do has_key "$key" || { echo "missing JuiceFS carrier key: $key" >&2; exit 2; }; done
-  [ "$(value_of PT_JUICEFS_ENVIRONMENT)" = development ] || { echo 'JuiceFS carrier is Development-only' >&2; exit 2; }
+  case "$(value_of PT_JUICEFS_ENVIRONMENT)" in
+    development) lane=dev;; staging) lane=staging;; production) lane=prod;;
+    *) echo 'invalid JuiceFS environment' >&2; exit 2;;
+  esac
+  [[ "$(value_of PT_JUICEFS_META_URL)" == */juicefs_${lane}\?* ]] || { echo 'JuiceFS metadata database does not match deployment lane' >&2; exit 2; }
   meta_url=$(value_of PT_JUICEFS_META_URL)
   [[ "$meta_url" =~ max_open_conns=([1-4]) ]] && meta_open=${BASH_REMATCH[1]} || { echo 'PT_JUICEFS_META_URL max_open_conns must be 1-4' >&2; exit 2; }
   [[ "$meta_url" =~ max_idle_conns=([0-4]) ]] && meta_idle=${BASH_REMATCH[1]} || { echo 'PT_JUICEFS_META_URL max_idle_conns must be 0-4' >&2; exit 2; }
@@ -142,7 +146,7 @@ elif [ "$enabled" = 1 ]; then
   # This disposable Development rig has one AppArmor-reviewed host-only mount
   # location. Accepting an arbitrary root here would defer failure until mount
   # time (or, worse, make policy and capability disagree across hosts).
-  [ "$(value_of PT_JUICEFS_MOUNT_ROOT)" = /var/lib/platinum/juicefs/dev ] || { echo 'PT_JUICEFS_MOUNT_ROOT must be the canonical Development mount root' >&2; exit 2; }
+  [ "$(value_of PT_JUICEFS_MOUNT_ROOT)" = "/var/lib/platinum/juicefs/$lane" ] || { echo 'PT_JUICEFS_MOUNT_ROOT must be the canonical deployment mount root' >&2; exit 2; }
   case "$(value_of PT_JUICEFS_CACHE_DIR)" in /var/lib/platinum/juicefs/cache/*) ;; *) echo 'PT_JUICEFS_CACHE_DIR must stay under the dedicated JuiceFS cache root' >&2; exit 2;; esac
   case "$(value_of PT_JUICEFS_LOG_DIR)" in /var/lib/platinum/juicefs/log/*) ;; *) echo 'PT_JUICEFS_LOG_DIR must stay under the dedicated JuiceFS log root' >&2; exit 2;; esac
   # CE 1.4.1 applies the formatted filesystem name as the physical S3 object

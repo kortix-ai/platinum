@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 import { and, eq, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands, hosts, juicefsFilesystemRecoveryEpochs } from './db/schema';
@@ -95,7 +96,7 @@ export class JuicefsFilesystemAckRecoveryError extends Error {
 export async function verifyJuicefsFilesystemRecoveryAck(input: { incidentId: string; sourceHostId: string; leaseId: string }) {
   const result = await db.transaction(async tx => {
     const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     if (!epoch || epoch.incidentId !== input.incidentId || epoch.sourceHostId !== input.sourceHostId || epoch.leaseId !== input.leaseId) {
       throw new JuicefsFilesystemAckRecoveryError('juicefs_recovery_identity_changed', 'read and supply the exact current recovery tuple');
     }

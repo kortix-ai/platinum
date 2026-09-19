@@ -1,7 +1,8 @@
+import { juicefsNamespace, juicefsEnvironmentEnabled } from './juicefsEnvironment';
 // JuiceFS host capability contract.
 //
 // The control plane deliberately does not know how to mount JuiceFS. It owns
-// only Development enablement, a filesystem display name, and a precomputed
+// only deployment enablement, a filesystem display name, and a precomputed
 // non-secret bootstrap fingerprint. Metadata URLs/passwords, object-store
 // endpoint/credentials, mount/cache paths and discovered UUIDs stay in the
 // root-only host carrier. The first verified host bootstrap records the full
@@ -24,13 +25,13 @@ export const JUICEFS_BOOTSTRAP_WIRE_VERSION = 1;
 export const JUICEFS_USAGE_BATCH_WIRE_VERSION = 1;
 
 const Hash = /^[0-9a-f]{64}$/;
-const Development = 'development';
+
 
 /** CP-safe carrier input. This must be precomputed by the host-only carrier
  * renderer from the complete non-secret mount identity; the API process never
  * parses a metadata URL or object-store coordinate. */
 export function juicefsBootstrapConfigFingerprint(env: Record<string, string | undefined> = process.env): string | null {
-  if (env.PT_JUICEFS_ENVIRONMENT !== Development) return null;
+  if (!juicefsEnvironmentEnabled(env)) return null;
   const filesystemName = env.PT_JUICEFS_FILESYSTEM_NAME?.trim() ?? '';
   const fingerprint = env.PT_JUICEFS_BOOTSTRAP_CONFIG_FINGERPRINT?.trim().toLowerCase() ?? '';
   if (!filesystemName || /[\r\n\0]/.test(filesystemName) || !Hash.test(fingerprint)) return null;
@@ -57,7 +58,7 @@ export async function readyJuicefsConfigFingerprint(): Promise<string | null> {
     bootstrapConfigFingerprint: juicefsFilesystemBootstraps.bootstrapConfigFingerprint,
     configFingerprint: juicefsFilesystemBootstraps.configFingerprint,
     storageIdentityHash: juicefsFilesystemBootstraps.storageIdentityHash,
-  }).from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, Development)).limit(1);
+  }).from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
   if (!row || row.state !== 'ready' || !row.filesystemUuid
     || row.bootstrapConfigFingerprint !== expectedBootstrapFingerprint
     || !row.configFingerprint || !Hash.test(row.configFingerprint)
@@ -137,7 +138,7 @@ export function juicefsRecoveryHostSqlGate(fingerprint: string | null) {
     JOIN ${juicefsFilesystemBootstraps} AS recovery_filesystem
       ON recovery_filesystem.namespace = recovery_member.namespace
     WHERE recovery_member.host_id = ${hosts.id} AND recovery_member.state = 'succeeded'
-      AND recovery_filesystem.namespace = 'development' AND recovery_filesystem.state = 'ready'
+      AND recovery_filesystem.namespace = ${juicefsNamespace()} AND recovery_filesystem.state = 'ready'
       AND recovery_filesystem.config_fingerprint = ${fingerprint}
   ))`;
 }

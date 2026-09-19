@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Durable multi-stage JuiceFS checkpoint barrier.
 //
 // A metadata clone is not a point-in-time snapshot while a guest can write.
@@ -140,7 +141,7 @@ async function finalizeCheckpointAfterResume(tx: any, input: {
     snapshotOperationError: null,
     writeLocked: sql<boolean>`CASE WHEN EXISTS (
       SELECT 1 FROM ${juicefsFilesystemRecoveryEpochs} AS recovery_epoch
-       WHERE recovery_epoch.namespace = 'development'
+       WHERE recovery_epoch.namespace = ${juicefsNamespace()}
          AND recovery_epoch.state IN ('quiescing', 'repairing', 'reattaching', 'manual_required')
     ) THEN TRUE ELSE FALSE END`,
   }).where(and(eq(volumes.id, input.volume.id), eq(volumes.snapshotOperationId, input.snapshot.id),

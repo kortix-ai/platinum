@@ -201,7 +201,7 @@ func juicefsTransportClosureHeartbeatStateValid(s *juicefsTransportClosureState)
 // mounted JuiceFS client. It only observes an existing closure marker for the
 // heartbeat; capability is not readiness and never creates or arms a fence.
 func juicefsTransportClosureCapabilityForBeat() (int, map[string]any) {
-	if os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" || os.Getenv("PT_JUICEFS_ENVIRONMENT") != "development" || hostID == "" {
+	if os.Getenv("PT_JUICEFS_VOLUMES_ENABLED") != "1" || juicefsDeploymentLane() == "" || hostID == "" {
 		return 0, nil
 	}
 	c, err := juicefsTransportClosureConfig()

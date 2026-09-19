@@ -28,6 +28,6 @@ if [ -z "${PT_JUICEFS_VOLUMES_ENABLED:-}" ] && [ -r /etc/platinum/juicefs.env ];
     echo 'JuiceFS installer carrier environment gate is invalid' >&2; exit 2;
   }
 fi
-[ "${PT_JUICEFS_VOLUMES_ENABLED:-0}" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" = development ] \
-  || { echo 'JuiceFS installer is Development-only and requires an enabled carrier' >&2; exit 2; }
+[ "${PT_JUICEFS_VOLUMES_ENABLED:-0}" = 1 ] && [[ "${PT_JUICEFS_ENVIRONMENT:-}" =~ ^(development|staging|production)$ ]] \
+  || { echo 'JuiceFS installer requires a deployment environment and an enabled carrier' >&2; exit 2; }
 exec /opt/platinum/infra/scripts/install-juicefs-runtime.sh /opt/platinum/dist/juicefs /opt/platinum/dist/juicefs.sha256
