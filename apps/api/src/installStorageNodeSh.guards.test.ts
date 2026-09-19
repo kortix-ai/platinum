@@ -131,7 +131,15 @@ test('the installer and the control plane hold back the same headroom', () => {
 test('directory mode adds no secret, no env interpolation and no new argv token', () => {
   const script = installerSource();
   // The credentials still arrive only in the register response, over TLS.
-  expect(script).toContain('/internal/storage-nodes/enrollment/register');
+  // The register route is /internal/storage-nodes/register, NOT
+  // /enrollment/register: it is the one endpoint of the flow that is not under
+  // the enrollment prefix, storageConfinement's allow-list names it that way,
+  // and a mint response advertises it that way. The installer posted to the
+  // prefixed path and was 403ed by the confinement layer before it ever
+  // reached a handler — after the disk had been prepared and the binary
+  // installed. Pinned here so the two cannot drift apart again.
+  expect(script).toContain('/internal/storage-nodes/register');
+  expect(script).not.toContain('/internal/storage-nodes/enrollment/register');
   // Nothing the script embeds may be read out of this control plane's own
   // environment: the file is served byte-verbatim to anyone who asks for it.
   expect(/\$\{?PT_S3_|\$\{?AWS_|\$\{?SCW_/.test(script)).toBe(false);

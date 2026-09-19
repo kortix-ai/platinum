@@ -193,6 +193,8 @@ plan = {
     'binary_sha256': 'a' * 64,
     'upstream_endpoint': 'https://s3.fr-par.scw.cloud',
     'upstream_region': 'fr-par',
+    'upstream_bucket': 'platinum-local-storage',
+    'upstream_prefix': 'local/cas',
 }
 for pair in sys.argv[2:]:
     key, _, value = pair.partition('=')
@@ -489,8 +491,10 @@ render_env() {
   REVALIDATE_TTL_SECONDS=300
   UPSTREAM_ENDPOINT=https://s3.fr-par.scw.cloud
   UPSTREAM_REGION=fr-par
+  UPSTREAM_BUCKET=platinum-local-storage
+  UPSTREAM_PREFIX=local/cas
   CONTROL_PLANE_URL=https://api.example.test
-  NODE_ID=stor_abcdef012345
+  NODE_ID=snode_abcdef012345
   SERVICE_USER=platinum-storage
   if [ "$kind" = directory ]; then
     STORAGE_ROOT="$DATA/objects"; GUARD_MOUNT=''
@@ -508,6 +512,14 @@ grep -Fqx 'PT_STORAGE_GUARD_MOUNT=/var/lib/platinum-storage' "$TMP/env-device.ou
   || fail 'a device node no longer arms the boot-drift guard'
 grep -Fqx "PT_STORAGE_ROOT=$DATA/objects" "$TMP/env-directory.out" \
   || fail 'a directory node points the agent at the wrong root'
+# The scope pin reaches the agent, or the agent refuses to start and a node
+# that did start would re-sign anything a caller asked for.
+for f in "$TMP/env-directory.out" "$TMP/env-device.out"; do
+  grep -Fqx 'PT_STORAGE_UPSTREAM_BUCKET=platinum-local-storage' "$f" \
+    || fail "the env file does not pin the node to its bucket: $f"
+  grep -Fqx 'PT_STORAGE_UPSTREAM_PREFIX=local/cas' "$f" \
+    || fail "the env file does not pin the node to its prefix: $f"
+done
 for f in "$TMP/env-directory.out" "$TMP/env-device.out"; do
   grep -Eq 'SECRET|ACCESS_KEY=|PASSWORD' "$f" && fail "the env file embeds a credential: $f"
 done

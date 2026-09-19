@@ -150,6 +150,33 @@ unauthenticated caller reach a bucket through a credential it does not hold.
   > exists so closing the gap is a configuration change, not a code change.
   > `GET /v1/admin/storage-nodes` reports `metadata.upstream_credential_scoped`
   > per node; on a production fleet every node must read `true`.
+
+- **The node pins itself to one bucket and one prefix**, independently of what
+  its credential could reach. `PT_STORAGE_UPSTREAM_BUCKET` is **required** —
+  the agent refuses to start without it — and `PT_STORAGE_UPSTREAM_PREFIX`
+  bounds it further; both come from the approved plan. Every request outside
+  them is refused with a 403 **before** it is re-signed with the provider
+  credential, so a caller's reach here is the *intersection* of the credential
+  and the pin. A bucket-level listing must name a prefix under the pinned one,
+  or it is refused too. This is the in-code half of the scoping above: the
+  scoped key is a deployment concern and this is what holds when it has not
+  been done, when it was done wrongly, or when a bug in this process would
+  otherwise have turned one node into fleet-wide object access.
+- **A caller's preconditions are the provider's to evaluate.** A request
+  carrying `If-None-Match`, `If-Match`, `If-Modified-Since`,
+  `If-Unmodified-Since` or `If-Range` is forwarded untouched and never served
+  from cache or used to revalidate one. The node's own revalidation strips
+  them and sends only the ETag it holds. Forwarding them was a real hole: under
+  S3's precedence rule a caller-supplied future `If-Modified-Since` turned the
+  node's "is this still my ETag?" into a 304 for an object that had changed,
+  after which the node served the pre-change body as a confirmed hit — a
+  caller could make the node lie to itself.
+- **A `Range` is answered as a `Range`, or not by this node.** A ranged request
+  it cannot satisfy from cache is forwarded with its `Range` intact and the
+  provider's `206` is returned verbatim. It is never answered with a full-body
+  `200`: JuiceFS's `s3client.Get` does not check `206` against `200`, so such a
+  response is accepted and read at the requested offset — silent corruption of
+  a tenant's data rather than a cache miss.
 - **The unit** runs as a dedicated non-root account with an empty
   `CapabilityBoundingSet`, `NoNewPrivileges=true`, `ProtectSystem=strict`,
   `MemoryDenyWriteExecute=true`, and a generated drop-in that names the one
@@ -324,6 +351,16 @@ ordering constraint with anything else. That is the whole point of ADR-002.
   output at enrollment time and configuring the client by hand. That is
   consistent with §6 — a compute host is pointed at a node deliberately, by an
   operator — but it is the piece to build next.
+- **A HEAD is answered from the index, a GET from the verified body.** A HEAD
+  on an entry whose body has been corrupted still returns 200 with the right
+  length while a GET falls through to the provider. There is no body, so no
+  wrong byte reaches anyone — but the two answers disagree until the GET
+  discards the entry. Verifying a body to answer a request that has no body was
+  not judged worth the read.
+- **An out-of-band overwrite is served stale for up to `revalidate_ttl`**
+  (300 s by default). Nothing closes that window except the immutable-key
+  restriction below, which is what makes it unreachable in practice rather than
+  merely unlikely.
 - **The cache serves only write-once keys.** Admission is restricted to JuiceFS
   slice blocks and CAS chunks; every other object, including anything under a
   prefix the agent has not seen, is proxied uncached. That is what makes the

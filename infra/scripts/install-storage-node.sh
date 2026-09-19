@@ -1235,6 +1235,14 @@ fields = {
     'BINARY_SHA256': need(d.get('binary_sha256'), r'[0-9a-f]{64}', 'binary_sha256'),
     'UPSTREAM_ENDPOINT': need(d.get('upstream_endpoint'), r'https://[A-Za-z0-9_.:-]{5,200}', 'upstream_endpoint'),
     'UPSTREAM_REGION': need(d.get('upstream_region'), r'[a-z0-9-]{2,32}', 'upstream_region'),
+    # The bucket and prefix this node is PINNED to. The agent refuses every
+    # request outside them before it re-signs anything with the provider
+    # credential, so they are what bounds a node that is holding a key wider
+    # than it should be. The bucket is required; an empty prefix means the
+    # whole bucket and is accepted, because a fleet that does not prefix its
+    # objects still gets the bucket pin.
+    'UPSTREAM_BUCKET': need(d.get('upstream_bucket'), r'[A-Za-z0-9][A-Za-z0-9._-]{1,62}', 'upstream_bucket'),
+    'UPSTREAM_PREFIX': need(d.get('upstream_prefix', ''), r'[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}|', 'upstream_prefix'),
 }
 if fields['LISTEN'].rsplit(':', 1)[1] == '18048':
     raise SystemExit('plan asks for port 18048, which is the vsock-RPC port')
@@ -1591,9 +1599,25 @@ compute_cert_sha256() {
   openssl x509 -in "$1" -outform der 2>/dev/null | openssl dgst -sha256 -r | awk '{print $1}'
 }
 
+# The download is stok-gated, so the enrollment token has to be presented --
+# and it travels the same way it does everywhere else in this script: in a 0600
+# curl config file, never in argv where ps would read it.
+#
+# The URL must be THIS control plane's own origin, and that is enforced rather
+# than assumed. Attaching a bearer to whatever host a plan happens to name
+# would hand the enrollment token to that host, and the plan arrives over the
+# network. The control plane builds the URL from the request this box made, so
+# an honest one always matches --control-plane exactly.
 fetch_agent_binary() {
-  local url="$1" want_sha="$2" dest="$INSTALL_TEMP_DIR/storage-agent"
-  curl --silent --show-error --fail --location --max-time 300 --output "$dest" "$url" \
+  local token_file="$1" url="$2" want_sha="$3" dest="$INSTALL_TEMP_DIR/storage-agent"
+  case "$url" in
+    "$CONTROL_PLANE_URL"/*) ;;
+    *) die "the plan points the agent binary at $url, which is not this control plane; refusing to send the enrollment token there" ;;
+  esac
+  local curl_config="$INSTALL_TEMP_DIR/binary-curl.conf"
+  curl_config_with_token "$token_file" "$curl_config"
+  curl --config "$curl_config" --silent --show-error --fail --location --max-time 300 \
+      --output "$dest" "$url" \
     || die 'failed to download the storage-agent binary'
   local got; got="$(sha256sum "$dest" | awk '{print $1}')"
   [ "$got" = "$want_sha" ] || die "storage-agent sha256 is $got, not the approved $want_sha"
@@ -1702,7 +1726,7 @@ PY
   curl --config "$curl_config" --silent --show-error --fail-with-body \
       --request POST --header 'Content-Type: application/json' \
       --data-binary "@$body_file" --output "$out_file" \
-      "$CONTROL_PLANE_URL/internal/storage-nodes/enrollment/register" \
+      "$CONTROL_PLANE_URL/internal/storage-nodes/register" \
     || die 'registration failed'
   chmod 0600 "$out_file"
 }
@@ -1722,7 +1746,11 @@ def need(value, pattern, name):
         raise SystemExit('register response field %s is not acceptable' % name)
     return value
 
-node_id = need(d.get('node_id'), r'stor_[A-Za-z0-9_-]{8,80}', 'node_id')
+# `snode_` + a ULID, which is what the control plane mints and what the
+# heartbeat URL carries. This pattern said `stor_`, and so did the agent's, so
+# a perfectly good register response was refused after the token had already
+# been consumed.
+node_id = need(d.get('node_id'), r'snode_[A-Za-z0-9_-]{8,80}', 'node_id')
 api_key = need(d.get('node_api_key'), r'\S{16,200}', 'node_api_key')
 up = d.get('upstream_credentials') or {}
 lo = d.get('local_credentials') or {}
@@ -1775,6 +1803,11 @@ PT_STORAGE_MAX_OBJECT_BYTES=$MAX_OBJECT_BYTES
 PT_STORAGE_REVALIDATE_TTL_SECONDS=$REVALIDATE_TTL_SECONDS
 PT_STORAGE_UPSTREAM_ENDPOINT=$UPSTREAM_ENDPOINT
 PT_STORAGE_UPSTREAM_REGION=$UPSTREAM_REGION
+# The scope pin. The agent refuses anything outside this bucket and prefix
+# BEFORE re-signing it with the provider credential, so a bug or a leaked local
+# credential cannot become access to the rest of the object store.
+PT_STORAGE_UPSTREAM_BUCKET=$UPSTREAM_BUCKET
+PT_STORAGE_UPSTREAM_PREFIX=$UPSTREAM_PREFIX
 PT_STORAGE_UPSTREAM_CREDENTIAL_FILE=$UPSTREAM_CREDS_DEST
 PT_STORAGE_LOCAL_CREDENTIAL_FILE=$LOCAL_CREDS_DEST
 PT_STORAGE_CONTROL_PLANE_URL=$CONTROL_PLANE_URL
@@ -1893,7 +1926,7 @@ enroll_apply_plan() {
   [[ "$CERT_SHA256_HEX" =~ ^[0-9a-f]{64}$ ]] || die 'failed to compute the fingerprint of the generated certificate'
 
   post_stage "$token_file" 'fetching the verified storage-agent binary'
-  fetch_agent_binary "$BINARY_URL" "$BINARY_SHA256"
+  fetch_agent_binary "$token_file" "$BINARY_URL" "$BINARY_SHA256"
 
   post_stage "$token_file" 'registering the node'
   local response="$INSTALL_TEMP_DIR/register-response.json"

@@ -203,15 +203,22 @@ async function agentBinaryHandoff(c: any): Promise<{ binary_url: string; binary_
  * issued exactly once, in the register response — see
  * storageNodeUpstreamCredential.
  */
-export function storageNodeUpstreamCoordinates(): { endpoint: string; region: string } | null {
+export function storageNodeUpstreamCoordinates(): { endpoint: string; region: string; bucket: string; prefix: string } | null {
   const raw = (process.env.PT_STORAGE_NODE_UPSTREAM_ENDPOINT ?? process.env.PT_S3_ENDPOINT ?? '').trim();
   const region = (process.env.PT_STORAGE_NODE_UPSTREAM_REGION ?? process.env.PT_S3_REGION ?? '').trim();
-  if (!raw || !region) return null;
+  // The bucket and prefix the node PINS ITSELF to. The agent refuses every
+  // request outside them before re-signing it with the provider credential, so
+  // a node's reach is the intersection of its credential and this pin rather
+  // than whatever the credential happens to allow. It is defence in depth
+  // behind the scoped key, not a replacement for it.
+  const bucket = (process.env.PT_STORAGE_NODE_UPSTREAM_BUCKET ?? process.env.PT_S3_BUCKET ?? '').trim();
+  const prefix = (process.env.PT_STORAGE_NODE_UPSTREAM_PREFIX ?? process.env.PT_S3_PREFIX ?? '').trim().replace(/^\/+|\/+$/g, '');
+  if (!raw || !region || !bucket) return null;
   // PT_S3_ENDPOINT is bare in prod (`s3.fr-par.scw.cloud`); s3.ts normalises it
   // the same way. The node speaks TLS to the provider unconditionally.
   const endpoint = raw.startsWith('http') ? raw : `https://${raw}`;
   if (!endpoint.startsWith('https://')) return null;
-  return { endpoint, region };
+  return { endpoint, region, bucket, prefix };
 }
 
 /**
@@ -2125,12 +2132,17 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
       // The same plan in the vocabulary the on-box gate reads.
       ...planFieldsForBox(row.plan as Record<string, unknown>, row.endpoint),
       ...(binary ?? {}),
-      ...(upstream ? { upstream_endpoint: upstream.endpoint, upstream_region: upstream.region } : {}),
+      ...(upstream ? {
+        upstream_endpoint: upstream.endpoint,
+        upstream_region: upstream.region,
+        upstream_bucket: upstream.bucket,
+        ...(upstream.prefix ? { upstream_prefix: upstream.prefix } : {}),
+      } : {}),
       // Named rather than left to a missing field, so the box can say WHY it
       // refused a plan it otherwise understood. Both of these are control-plane
       // configuration problems, not anything an operator can fix on the node.
       ...(binary ? {} : { binary_unavailable: 'dist/storage-agent is missing on the control plane' }),
-      ...(upstream ? {} : { upstream_unavailable: 'no object-store endpoint/region is configured on the control plane' }),
+      ...(upstream ? {} : { upstream_unavailable: 'no object-store endpoint, region or bucket is configured on the control plane' }),
     });
   })
 
