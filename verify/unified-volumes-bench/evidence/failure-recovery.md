@@ -185,3 +185,42 @@ a correctness one.
 three `*.restoring.manifest-{etag,sha256}` stubs dated 2026-09-18 whose volume ids are not in this
 control plane's database. They may simply belong to an earlier rig database rather than being
 orphans. I did not touch them and did not investigate further.
+
+---
+
+# D1 — FIXED AND VERIFIED ON HARDWARE (2026-09-19)
+
+**Defect.** A Local Volume listed in `POST /v1/sandboxes` could never be detached.
+The cold-boot `--disk` builder (`main.go:6108 diskSpec`) emitted no `id=`, while
+`attachVolume` sets `id=vol_<volumeID>` and `detachVolume` removes by exactly that
+id. `ch-remote remove-device` therefore answered *"Failed to find device
+corresponding to the given identifier"*. Detach returned `202 detaching`, the guest
+unmounted, the device stayed plugged, and the control plane held the volume
+`attached` indefinitely. Any other sandbox asking for it got `409 volume not
+available`. The only recovery was deleting the sandbox.
+
+**Fix.** `chVolumeDeviceID()` in `volumes.go` is now the single definition of the
+device id; attach, detach and the cold-boot builder all call it. A regression test
+pins that it is built exactly once and that the cold-boot loop stamps it on every
+volume it appends.
+
+**Verified on `em-trusting-jang` with the rebuilt agent deployed:**
+
+```
+volume  vol_01M2VZFZDBFRZFR6W1XHZ1H17Z   (1 GiB, local)
+sandbox sbx_01M2VZGJ9624NM40C6YBM47V4H   volume listed AT CREATE — the broken path
+
+in guest   /dev/vdb on /mnt/d1 type ext4 (rw,relatime)
+wrote      /mnt/d1/proof.txt              sha256 255d2a90f2b151bf
+
+DETACH  ->  {"state":"available"}   http 200      (previously: 202, then never settled)
+volume  ->  state available, attachment_count 0
+
+re-attached to a NEW sandbox sbx_01M2VZHHX3W5GQ73Q22GF8KYM2
+read back  hello-d1                       sha256 255d2a90f2b151bf   IDENTICAL
+```
+
+Detach is now synchronous and the volume is genuinely released — proven by a
+different sandbox taking it and reading the same bytes.
+
+**D2, D3 and D4 remain open** and are unfixed; see their entries above.
