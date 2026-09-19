@@ -523,11 +523,15 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // skips it in silence.
   //
   // Moved for 0105 (volume_barriers, the durability barrier receipt):
-  // 1789787193267, which is the current tail and sits above 0104's.
+  // 1789787193267, which sits above 0104's.
+  //
+  // Moved for 0106 (cache_generation on storage_nodes, and the same column on
+  // cache_nodes, which schema.ts has declared since the regional cache landed
+  // and no migration ever created): 1789800007221, the current tail.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789787193267);
+  expect(finalMigration.folderMillis).toBe(1789800007221);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

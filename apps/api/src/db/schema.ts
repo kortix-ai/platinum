@@ -107,6 +107,18 @@ export const cacheNodes = pgTable('cache_nodes', {
   state:          text('state').notNull().default('registering'), // registering | ready | draining | disabled
   capacityBytes:  bigint('capacity_bytes', { mode: 'number' }).notNull(),
   usedBytes:      bigint('used_bytes', { mode: 'number' }).notNull().default(0),
+  // The cache generation this node is vouched for, issued on every heartbeat.
+  //
+  // It is the ONLY mechanism that makes a JuiceFS metadata restore safe: a
+  // restore regresses the slice counter, so the same object key can afterwards
+  // hold different bytes, and any change to this number retires the node's
+  // whole cache at once. The agent refuses to serve anything from cache while
+  // it is unknown, which is what a control plane that cannot name a generation
+  // must look like.
+  //
+  // Per node, not per fleet, so one node can be retired without cold-starting
+  // every other one. Starts at 1: 0 is the agent's reserved "unknown".
+  cacheGeneration: bigint('cache_generation', { mode: 'number' }).notNull().default(1),
   weight:         integer('weight').notNull().default(100),
   lastHeartbeat:  timestamp('last_heartbeat', { withTimezone: true }),
   agentVersion:   text('agent_version'),
@@ -237,6 +249,18 @@ export const storageNodes = pgTable('storage_nodes', {
   // Cache occupancy — how warm the node is, not what it owes anyone. Losing the
   // node loses this number and nothing else.
   usedBytes:      bigint('used_bytes', { mode: 'number' }).notNull().default(0),
+  // The cache generation this node is vouched for, issued on every heartbeat.
+  //
+  // It is the ONLY mechanism that makes a JuiceFS metadata restore safe: a
+  // restore regresses the slice counter, so the same object key can afterwards
+  // hold different bytes, and any change to this number retires the node's
+  // whole cache at once. The agent refuses to serve anything from cache while
+  // it is unknown, which is what a control plane that cannot name a generation
+  // must look like.
+  //
+  // Per node, not per fleet, so one node can be retired without cold-starting
+  // every other one. Starts at 1: 0 is the agent's reserved "unknown".
+  cacheGeneration: bigint('cache_generation', { mode: 'number' }).notNull().default(1),
   weight:         integer('weight').notNull().default(100),
   // The data service this node was enrolled to run, and the version of it the
   // node last reported. Approved by an admin in the enrollment plan and

@@ -73,6 +73,16 @@ ENROLL_TOKEN_DEST=/etc/platinum/storage-enroll-token
 NODE_KEY_DEST=/etc/platinum/storage-node-api-key
 UPSTREAM_CREDS_DEST=/etc/platinum/storage-upstream-credentials
 LOCAL_CREDS_DEST=/etc/platinum/storage-local-credentials
+# Same layout and the same permissions as install-cache-node.sh's data-plane
+# material: the certificate is public and readable, the key is 0600 and owned
+# by the service account, and neither is ever written anywhere else.
+TLS_CERT_DEST=/etc/platinum/storage-data-plane-cert.pem
+TLS_KEY_DEST=/etc/platinum/storage-data-plane-key.pem
+# Same layout and the same permissions as install-cache-node.sh's data-plane
+# material: the certificate is public and readable, the key is 0600 and owned
+# by the service account, and neither is ever written anywhere else.
+TLS_CERT_DEST=/etc/platinum/storage-data-plane-cert.pem
+TLS_KEY_DEST=/etc/platinum/storage-data-plane-key.pem
 SERVICE_USER=platinum-storage
 STORAGE_MARKER_BASENAME=.platinum-storage-node
 # The three kernel-owned trees build_inventory_json reads to answer "what is
@@ -117,6 +127,8 @@ LISTEN_PORT=''
 POLL_TIMEOUT_SECONDS=3600
 POLL_INTERVAL_SECONDS=10
 POLL_LOG_INTERVAL_SECONDS=60
+SPKI_PIN_HEX=''
+CERT_SHA256_HEX=''
 
 # Set from the approved plan in phase 2. 'device' is the default everywhere a
 # target kind is absent: every plan written before directory mode existed is a
@@ -1153,7 +1165,7 @@ poll_plan() {
 # command. Prints NUL-free KEY=VALUE lines on success.
 extract_plan_fields() {
   python3 - "$1" "$DEFAULT_FS_LABEL" "$DEFAULT_MOUNT" "$DEFAULT_DATA_ROOT" <<'PY'
-import json, re, sys
+import ipaddress, json, re, sys
 from urllib.parse import urlsplit
 path, default_label, default_mount, default_root = sys.argv[1:]
 with open(path, encoding='utf-8') as f:
@@ -1166,6 +1178,14 @@ def need(value, pattern, name):
     if not re.fullmatch(pattern, value):
         raise SystemExit('plan field %s is not acceptable' % name)
     return value
+
+# The control plane names these explicitly when it cannot supply the binary or
+# the object-store coordinates. Without this the operator gets 'plan field
+# binary_url is not acceptable', which reads like a malformed plan rather than
+# a control plane that is missing a file.
+for gap in ('binary_unavailable', 'upstream_unavailable'):
+    if d.get(gap):
+        raise SystemExit('the control plane cannot complete this plan: %s' % d[gap])
 
 # Absent target_kind means device. Every plan written before directory mode
 # existed is a device plan, and the admin panel's "format a whole disk" path
@@ -1211,15 +1231,33 @@ fields = {
     'MAX_OBJECT_BYTES': need(d.get('max_object_bytes', 67108864), r'[1-9][0-9]{3,12}', 'max_object_bytes'),
     'REVALIDATE_TTL_SECONDS': need(d.get('revalidate_ttl_seconds', 300), r'[1-9][0-9]{0,5}', 'revalidate_ttl_seconds'),
     'LISTEN': need(d.get('listen'), r'[0-9a-fA-F:.\[\]]{3,60}:[0-9]{2,5}', 'listen'),
-    'BINARY_URL': need(d.get('binary_url'), r'https://[A-Za-z0-9_.:/%-]{5,300}', 'binary_url'),
+    'BINARY_URL': need(d.get('binary_url'), r'https?://[A-Za-z0-9_.:/%-]{5,300}', 'binary_url'),
     'BINARY_SHA256': need(d.get('binary_sha256'), r'[0-9a-f]{64}', 'binary_sha256'),
     'UPSTREAM_ENDPOINT': need(d.get('upstream_endpoint'), r'https://[A-Za-z0-9_.:-]{5,200}', 'upstream_endpoint'),
     'UPSTREAM_REGION': need(d.get('upstream_region'), r'[a-z0-9-]{2,32}', 'upstream_region'),
 }
 if fields['LISTEN'].rsplit(':', 1)[1] == '18048':
     raise SystemExit('plan asks for port 18048, which is the vsock-RPC port')
-if urlsplit(fields['BINARY_URL']).scheme != 'https':
-    raise SystemExit('binary_url must be https')
+# The SAME rule validate_control_plane_url applies, and for the same reason:
+# the binary URL is this control plane's own origin, so a fleet whose CP is
+# reachable only over a tailnet would otherwise have a plan its own installer
+# refuses. Plaintext is allowed exactly where the enrollment token already
+# travels in plaintext — loopback, RFC1918, and 100.64.0.0/10, which Python
+# does NOT report as private and which therefore has to be named. Anything
+# routable on the public internet must be https.
+#
+# The binary is sha256-verified against a digest that arrived in this same
+# response either way, so http here weakens the transport, not the artifact.
+_binary = urlsplit(fields['BINARY_URL'])
+if _binary.scheme == 'http':
+    try:
+        _ip = ipaddress.ip_address(_binary.hostname)
+    except (ValueError, TypeError):
+        raise SystemExit('binary_url must be https unless it names a literal private address')
+    if not (_ip.is_loopback or _ip.is_private or _ip in ipaddress.ip_network('100.64.0.0/10')):
+        raise SystemExit('binary_url must be https on any publicly routable address')
+elif _binary.scheme != 'https':
+    raise SystemExit('binary_url must be http(s)')
 
 # The charset patterns above accept a '..' segment — '/var/lib/../../etc' is
 # nothing but permitted characters. Traversal is therefore checked structurally,
@@ -1520,6 +1558,39 @@ ensure_traversable_ancestors() {
   done
 }
 
+# Mirrors install-cache-node.sh's generate_enroll_tls, deliberately invocation
+# for invocation: the same self-signed P-256 leaf, the same ten-year lifetime,
+# the same single IP SAN, the same 0600 on the key the moment it exists.
+#
+# The SAN is the host of the APPROVED endpoint and nothing else. A certificate
+# whose SAN is the box's hostname, or its public NIC, is one no caller can
+# verify against the address the control plane actually recorded -- and on this
+# fleet that address is a tailnet IP, which is why the IP form is the one that
+# matters.
+generate_data_plane_tls() {
+  local host="$1" cert_out="$2" key_out="$3"
+  [[ "$host" =~ ^[0-9a-fA-F:.]{2,45}$ ]] || die 'refusing to generate TLS material for a malformed endpoint address'
+  umask 077
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$key_out" -out "$cert_out" -days 3650 -subj "/CN=$host" \
+    -addext "subjectAltName=IP:$host" >/dev/null 2>&1 \
+    || die 'failed to generate the self-signed data-plane TLS keypair'
+  chmod 600 "$key_out"
+  chmod 644 "$cert_out"
+}
+
+# SHA-256 over the SubjectPublicKeyInfo -- what a pinning client pins, and what
+# survives a certificate renewal that keeps the key.
+compute_spki_pin() {
+  openssl pkey -in "$1" -pubout -outform der 2>/dev/null | openssl dgst -sha256 -r | awk '{print $1}'
+}
+
+# SHA-256 over the certificate's own DER bytes -- what `openssl x509
+# -fingerprint -sha256` prints on the box, and what the agent logs at boot.
+compute_cert_sha256() {
+  openssl x509 -in "$1" -outform der 2>/dev/null | openssl dgst -sha256 -r | awk '{print $1}'
+}
+
 fetch_agent_binary() {
   local url="$1" want_sha="$2" dest="$INSTALL_TEMP_DIR/storage-agent"
   curl --silent --show-error --fail --location --max-time 300 --output "$dest" "$url" \
@@ -1589,9 +1660,10 @@ register_node() {
     *) endpoint="https://$LISTEN" ;;
   esac
   python3 - "$body_file" "$endpoint" "$CAPACITY_BYTES" "$SERVICE_KIND" "$TARGET_KIND" \
-      "$STORAGE_FSTYPE" "$MOUNT" "$DATA_ROOT" <<'PY'
+      "$STORAGE_FSTYPE" "$MOUNT" "$DATA_ROOT" "$SPKI_PIN_HEX" "$CERT_SHA256_HEX" <<'PY'
 import json, os, sys
-path, endpoint, capacity, service_kind, target_kind, filesystem, mount, data_root = sys.argv[1:]
+(path, endpoint, capacity, service_kind, target_kind, filesystem, mount, data_root,
+ spki_pin, cert_sha256) = sys.argv[1:]
 body = {
     # 'installer', matching what this script reported at inventory time and what
     # install-cache-node.sh reports: the agent binary on this box was fetched
@@ -1613,6 +1685,15 @@ body = {
 }
 if filesystem:
     body['filesystem'] = filesystem
+# The certificate this box is about to serve on the approved endpoint, in both
+# useful forms: the SPKI pin a client pins, and the certificate's own
+# fingerprint an operator can read off the box with `openssl x509`. Neither is a
+# secret and neither decides anything -- the control plane records what was
+# reported, and it never dials a node to check.
+if spki_pin:
+    body['spki_pin_sha256'] = spki_pin
+if cert_sha256:
+    body['cert_sha256'] = cert_sha256
 with open(path, 'w', encoding='utf-8') as f:
     json.dump(body, f)
 os.chmod(path, 0o600)
@@ -1669,6 +1750,13 @@ PY
   IFS= read -r NODE_ID < "$INSTALL_TEMP_DIR/node-id"
 }
 
+install_data_plane_tls() {
+  local cert="$1" key="$2"
+  install -d -m 0755 /etc/platinum
+  install -m 0644 -o root -g root "$cert" "$TLS_CERT_DEST"
+  install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" "$key" "$TLS_KEY_DEST"
+}
+
 write_env_file() {
   # No secret in this file. Every credential is a path to a 0600 file the
   # service account owns; this file is only knobs, and is therefore safe to read
@@ -1691,6 +1779,11 @@ PT_STORAGE_UPSTREAM_CREDENTIAL_FILE=$UPSTREAM_CREDS_DEST
 PT_STORAGE_LOCAL_CREDENTIAL_FILE=$LOCAL_CREDS_DEST
 PT_STORAGE_CONTROL_PLANE_URL=$CONTROL_PLANE_URL
 PT_STORAGE_CONTROL_PLANE_API_KEY_FILE=$NODE_KEY_DEST
+# The data listener's keypair. The agent parses it at startup and refuses to
+# bind at all if it is unreadable or malformed, so an install that believed it
+# was serving https can never quietly serve plaintext instead.
+PT_STORAGE_TLS_CERT_FILE=$TLS_CERT_DEST
+PT_STORAGE_TLS_KEY_FILE=$TLS_KEY_DEST
 PT_STORAGE_NODE_ID=$NODE_ID
 # Empty on a shared-directory node, which disarms the boot-drift guard. That is
 # not a weakening: the guard's job is to prove this node's filesystem came back
@@ -1735,7 +1828,7 @@ enroll_apply_plan() {
   # flock) is required per target kind below instead: demanding mkfs.ext4 of a
   # plan that formats nothing would refuse a perfectly good directory install
   # on a box that simply has no e2fsprogs.
-  require_command curl python3 lsblk findmnt sha256sum install systemctl useradd
+  require_command curl python3 lsblk findmnt sha256sum install systemctl useradd openssl
   [ "$(id -u)" -eq 0 ] || die 'phase 2 must run as root'
   CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-${PT_STORAGE_ENROLL_CONTROL_PLANE_URL:-}}"
   NODE_ID_ARG="${NODE_ID_ARG:-${PT_STORAGE_ENROLL_NODE_NAME:-}}"
@@ -1785,6 +1878,20 @@ enroll_apply_plan() {
     *) die "plan names an unknown target kind: $TARGET_KIND" ;;
   esac
 
+  # The endpoint host the control plane approved, which is what the SAN must
+  # name. LISTEN is the plan's own `host:port`, so the host is everything
+  # before the last colon with any IPv6 brackets removed.
+  local endpoint_host="${LISTEN%:*}"
+  endpoint_host="${endpoint_host#[}"
+  endpoint_host="${endpoint_host%]}"
+  post_stage "$token_file" "generating the data-plane certificate | san $endpoint_host"
+  local tls_cert="$INSTALL_TEMP_DIR/data-cert.pem" tls_key="$INSTALL_TEMP_DIR/data-key.pem"
+  generate_data_plane_tls "$endpoint_host" "$tls_cert" "$tls_key"
+  SPKI_PIN_HEX="$(compute_spki_pin "$tls_key")"
+  CERT_SHA256_HEX="$(compute_cert_sha256 "$tls_cert")"
+  [[ "$SPKI_PIN_HEX" =~ ^[0-9a-f]{64}$ ]] || die 'failed to compute the SPKI pin for the generated certificate'
+  [[ "$CERT_SHA256_HEX" =~ ^[0-9a-f]{64}$ ]] || die 'failed to compute the fingerprint of the generated certificate'
+
   post_stage "$token_file" 'fetching the verified storage-agent binary'
   fetch_agent_binary "$BINARY_URL" "$BINARY_SHA256"
 
@@ -1792,6 +1899,7 @@ enroll_apply_plan() {
   local response="$INSTALL_TEMP_DIR/register-response.json"
   register_node "$token_file" "$response"
   install_credentials_from_register "$response"
+  install_data_plane_tls "$tls_cert" "$tls_key"
   # The marker now names the node this storage belongs to. Until this line it
   # still reads "unenrolled", which is exactly the state a half-finished install
   # should leave behind: on a device-mode node the agent's guard refuses on it.

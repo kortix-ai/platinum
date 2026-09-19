@@ -200,9 +200,17 @@ describe('zero data loss by construction: the schema records no content', () => 
     const rows = await pg!`
       SELECT column_name FROM information_schema.columns
        WHERE table_name = 'storage_nodes' ORDER BY column_name`;
+    //
+    // `cache_generation` is the one addition this ratchet has been asked to
+    // accept, and it is the opposite of a content claim: it is a VALIDITY
+    // EPOCH, issued to the node on every heartbeat, whose only effect is to
+    // make the node throw its whole cache away when it changes. Losing it, or
+    // resetting it to 1, costs a refill from the provider and nothing else —
+    // which is the same thing ADR-002 says about losing the node. It records
+    // nothing about what the node holds, and cannot be read to find out.
     expect(rows.map((r: any) => r.column_name)).toEqual([
-      'agent_version', 'capacity_bytes', 'created_at', 'endpoint', 'failure_domain',
-      'id', 'label', 'last_heartbeat', 'metadata', 'region', 'reserved_bytes',
+      'agent_version', 'cache_generation', 'capacity_bytes', 'created_at', 'endpoint',
+      'failure_domain', 'id', 'label', 'last_heartbeat', 'metadata', 'region', 'reserved_bytes',
       'service_kind', 'service_version', 'state', 'updated_at', 'used_bytes', 'weight', 'zone',
     ]);
   });

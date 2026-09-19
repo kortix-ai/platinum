@@ -680,3 +680,125 @@ func TestDataListenerServesTLSWithTheConfiguredCertificate(t *testing.T) {
 		}
 	}
 }
+
+// ── The heartbeat contract, against what the control plane really sends ─────
+//
+// testdata/control-plane-heartbeat.json is WRITTEN by the control plane's own
+// integration test, by driving the real route — see
+// "the real heartbeat response is recorded for the agent that decodes it" in
+// apps/api/src/api/storageNodes.enrollment.int.test.ts. Nothing in this file
+// hand-writes the JSON, and that is the point: this agent required
+// `cache_generation`, the control plane had never sent it, and both sides had
+// a passing test because each had written its own idea of the payload.
+func TestControlPlaneHeartbeatResponseIsUnderstood(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "control-plane-heartbeat.json"))
+	if err != nil {
+		t.Fatalf("the control plane has not recorded a heartbeat response: %v", err)
+	}
+	var captured struct {
+		Healthy  json.RawMessage `json:"healthy"`
+		Draining json.RawMessage `json:"draining"`
+	}
+	if err := json.Unmarshal(raw, &captured); err != nil {
+		t.Fatal(err)
+	}
+	if len(captured.Healthy) == 0 || len(captured.Draining) == 0 {
+		t.Fatal("the recorded heartbeat is missing one of its two responses")
+	}
+
+	r := newRig(t)
+	guard := &storageGuard{}
+	cfg := &config{controlPlaneURL: "https://cp.invalid", nodeID: "stor_abcdefgh12", nodeKey: "pt_live_x"}
+	cp, err := newControlPlane(cfg, r.proxy, r.store, guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A real, healthy response is ACCEPTED — no error at all — and the cache
+	// is live under the generation it named.
+	if err := cp.applyDirective(captured.Healthy); err != nil {
+		t.Fatalf("the agent rejected a real control-plane heartbeat response: %v", err)
+	}
+	if got := r.store.Generation(); got != 1 {
+		t.Fatalf("generation %d after a real response, want 1", got)
+	}
+	if r.proxy.Draining() {
+		t.Fatal("a healthy response put the node into drain")
+	}
+	// capacity_bytes in the recorded response is the node's approved budget.
+	// The store clamps an adoption to the size of the filesystem it lives on,
+	// so the rig's fake statfs has to be big enough for the adoption to be a
+	// real one rather than a refusal.
+	r.total.Store(1 << 50)
+	r.store.refreshFilesystem()
+	if err := cp.applyDirective(captured.Healthy); err != nil {
+		t.Fatal(err)
+	}
+	var healthy struct {
+		CapacityBytes   int64 `json:"capacity_bytes"`
+		CacheGeneration int64 `json:"cache_generation"`
+	}
+	if err := json.Unmarshal(captured.Healthy, &healthy); err != nil {
+		t.Fatal(err)
+	}
+	if healthy.CacheGeneration <= 0 {
+		t.Fatal("the control plane recorded a heartbeat with no usable cache_generation; the cache is bypassed in production")
+	}
+	if got := r.store.Stats().CapacityBytes; got != healthy.CapacityBytes {
+		t.Fatalf("capacity %d after adopting the real response, want %d", got, healthy.CapacityBytes)
+	}
+
+	// And the draining response drains, bumps the generation it carries, and
+	// stops admission.
+	if err := cp.applyDirective(captured.Draining); err != nil {
+		t.Fatalf("the agent rejected the draining heartbeat response: %v", err)
+	}
+	if !r.proxy.Draining() {
+		t.Fatal("a response with drain=true did not drain the node")
+	}
+	if r.store.AdmissionDisabledReason() != "node is draining" {
+		t.Fatalf("admission reason %q, want the drain", r.store.AdmissionDisabledReason())
+	}
+	var draining struct {
+		CacheGeneration int64 `json:"cache_generation"`
+	}
+	if err := json.Unmarshal(captured.Draining, &draining); err != nil {
+		t.Fatal(err)
+	}
+	if draining.CacheGeneration <= healthy.CacheGeneration {
+		t.Fatal("the recorded pair does not show a generation bump, so it proves nothing about retirement")
+	}
+	if got := r.store.Generation(); got != draining.CacheGeneration {
+		t.Fatalf("generation %d after the bump, want %d", got, draining.CacheGeneration)
+	}
+}
+
+// The ordering half of the same defect: a response this agent cannot fully
+// understand must still be able to drain the node. Before the fix, a missing
+// cache_generation returned before drain or capacity were looked at, so one
+// absent field took the whole control channel down.
+func TestADirectiveWithNoGenerationStillDrainsAndResizes(t *testing.T) {
+	r := newRig(t)
+	r.total.Store(1 << 50)
+	r.store.refreshFilesystem()
+	guard := &storageGuard{}
+	cfg := &config{controlPlaneURL: "https://cp.invalid", nodeID: "stor_abcdefgh12", nodeKey: "pt_live_x"}
+	cp, err := newControlPlane(cfg, r.proxy, r.store, guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.store.SetGeneration(7)
+	err = cp.applyDirective([]byte(`{"ok":true,"drain":true,"capacity_bytes":4194304}`))
+	if err == nil {
+		t.Fatal("a response with no cache_generation was reported as fine; the cache is silently bypassed")
+	}
+	if !r.proxy.Draining() {
+		t.Fatal("drain was dropped because another field was missing")
+	}
+	if got := r.store.Stats().CapacityBytes; got != 4194304 {
+		t.Fatalf("capacity %d, want the pushed 4194304", got)
+	}
+	if got := r.store.Generation(); got != 0 {
+		t.Fatalf("generation %d, want 0 — an unvouched cache must be bypassed", got)
+	}
+}

@@ -118,9 +118,38 @@ unauthenticated caller reach a bucket through a credential it does not hold.
   credential in exactly one function. The two credentials are required to
   differ, and the agent refuses to start if they do not. Neither ever appears in
   argv, in a unit file, in a log line, or in the installer.
+- **The data endpoint is TLS.** The installer generates a self-signed P-256
+  keypair at install time whose only SAN is the **approved endpoint host** —
+  an IP SAN, because on this fleet that host is a tailnet address. The
+  certificate is `0644` root-owned at
+  `/etc/platinum/storage-data-plane-cert.pem`, the key is `0600` owned by the
+  service account at `/etc/platinum/storage-data-plane-key.pem`, and the agent
+  parses both at startup: an unreadable, malformed or group-readable key is a
+  process that **refuses to bind**, never one that quietly serves plaintext. A
+  non-loopback listener requires a keypair outright. The loopback admin
+  listener stays plain HTTP — it binds a concrete loopback address and carries
+  no credential. Both the SPKI pin and the certificate's own SHA-256 are
+  reported at register and recorded on the node row.
 - **Credentials live in 0600 files** owned by the `platinum-storage` service
   account, delivered in the register response over TLS. Group- or
   world-readable credential files are refused at startup.
+- **The object-store credential a node is issued must be prefix-scoped and
+  carry NO delete permission.** A storage node is a disposable box on a tailnet
+  that terminates an S3 endpoint for other machines; the credential it holds is
+  the blast radius of losing one. The control plane issues
+  `PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY` / `PT_STORAGE_NODE_UPSTREAM_SECRET_KEY`
+  when they are set, and **that pair is the production posture**: scoped to the
+  bucket prefix whose objects the node may serve, read-only.
+
+  > **The `PT_S3_*` fallback is a rig convenience and NOT the production
+  > posture.** When the scoped pair is unset, the control plane falls back to
+  > its OWN `PT_S3_ACCESS_KEY` / `PT_S3_SECRET_KEY` so a node can be enrolled
+  > on a development fleet before a scoped key has been cut. That hands the
+  > node the control plane's full-bucket credential — delete included — which
+  > is far more authority than a storage node should ever hold. The split
+  > exists so closing the gap is a configuration change, not a code change.
+  > `GET /v1/admin/storage-nodes` reports `metadata.upstream_credential_scoped`
+  > per node; on a production fleet every node must read `true`.
 - **The unit** runs as a dedicated non-root account with an empty
   `CapabilityBoundingSet`, `NoNewPrivileges=true`, `ProtectSystem=strict`,
   `MemoryDenyWriteExecute=true`, and a generated drop-in that names the one
@@ -170,8 +199,33 @@ to `/etc/platinum/storage-enroll-token` (0600 root), installs itself at
 `/usr/local/libexec/platinum-storage-enroll-apply`, and enables
 `platinum-storage-enroll.service`.
 
-An admin then approves a disk in the admin panel. Phase 2 wakes up, polls the
-plan, and on the box re-verifies every claim the plan makes: `/dev/disk/by-id`
+An admin then approves a **plan** in the admin panel — either a whole blank
+disk or, on a box whose disks all back `/`, a directory on an existing
+filesystem. The approved plan is what the box polls for, and the control plane
+answers it with, in one response:
+
+| Field | Where it comes from |
+| --- | --- |
+| `target_kind`, `mount`/`data_root` or `device_path`, `service_kind` | the admin's audited decision |
+| `listen` | the approved endpoint's `host:port` |
+| `binary_url`, `binary_sha256` | this control plane's own origin plus the stok-gated download route, and the digest of the file on its disk |
+| `upstream_endpoint`, `upstream_region` | the control plane's object-store configuration — **coordinates only** |
+
+Nothing in that response is a secret, which is the rule the route is held to: it
+is polled repeatedly by a bearer sitting on the disk of a box that is not yet
+finished being provisioned. The **credentials** arrive exactly once, in the
+register response, and are written straight to `0600` files:
+
+| Returned once at register | What it is |
+| --- | --- |
+| `node_id`, `node_api_key` | this node's control-plane credential, for register and heartbeat only |
+| `upstream_credentials` | the object-store key the node fetches with on a miss — see the scoping rule in §5 |
+| `local_credentials` | the SigV4 identity a compute host presents **to** this node; never equal to the upstream pair, and the agent refuses to start if they match |
+
+The box verifies `binary_sha256` before installing the binary, and generates its
+data-plane certificate against the approved endpoint host before it registers.
+
+Phase 2 then re-verifies every claim the plan makes on the box itself: `/dev/disk/by-id`
 addressing, not an OS disk, not mounted, no holders, not an LVM PV, not an md
 member, the approved serial still present, an exclusive `flock`, and a blank
 signature (or an operator re-typing the serial at the terminal). Only then does
@@ -261,11 +315,33 @@ ordering constraint with anything else. That is the whole point of ADR-002.
 
 ## 12. Known gaps
 
-- The control-plane side of enrollment (`/internal/storage-nodes/enrollment/*`)
-  and the heartbeat endpoint (`POST /internal/storage-nodes/:id/heartbeat`) are
-  not implemented in this change. The agent and installer speak the contract
-  described here; the CP routes, the `storage_nodes` table, the host-confinement
-  allowlist entry and the admin panel are a separate workstream.
+- **A node's `local_credentials` are returned once and never stored.** The
+  control plane keeps only the access key id
+  (`metadata.local_access_key_id`), so an operator can see which identity a
+  node enforces without the control plane holding the means to use it. The
+  consequence is that there is **no distribution path to a compute host yet**:
+  pointing a JuiceFS mount at a node means capturing the pair from the register
+  output at enrollment time and configuring the client by hand. That is
+  consistent with §6 — a compute host is pointed at a node deliberately, by an
+  operator — but it is the piece to build next.
+- **The cache serves only write-once keys.** Admission is restricted to JuiceFS
+  slice blocks and CAS chunks; every other object, including anything under a
+  prefix the agent has not seen, is proxied uncached. That is what makes the
+  node safe without a coherence protocol — a mutation landing at the provider
+  directly cannot invalidate anything, because no cached key can be given
+  different bytes. A new **immutable** namespace on this bucket will be proxied
+  rather than accelerated until it is named.
+- The heartbeat request body must be validated **non-strictly** on the control
+  plane. A `.strict()` heartbeat schema caused a P0 in PR #759: one field an
+  agent did not send turned every beat in the fleet into a 400. The agent omits
+  optional fields rather than sending nulls, and the CP must ignore fields it
+  does not know. The RESPONSE has the mirrored hazard and it has already bitten:
+  the agent required `cache_generation` and the control plane never sent it, so
+  every beat failed its own decode and the cache was permanently bypassed. The
+  response shape is now recorded from the real route into
+  `hosts/host-agent/cmd/storage-agent/testdata/control-plane-heartbeat.json`
+  and fed to the real decoder by the agent's own test; neither side hand-writes
+  it.
 - The heartbeat request body must be validated **non-strictly** on the control
   plane. A `.strict()` heartbeat schema caused a P0 in PR #759: one field an
   agent did not send turned every beat in the fleet into a 400. The agent omits

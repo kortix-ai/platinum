@@ -21,6 +21,8 @@
 //   DATABASE_URL=postgres://... bun test src/api/storageNodes.enrollment.int.test.ts
 
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { storageNodesAdminRoute, storageNodesInternalRoute } from './storageNodes';
@@ -39,6 +41,14 @@ const uniq = (prefix: string) => `${prefix}_${process.pid}_${Date.now().toString
 type AuthApp = Hono<{ Variables: { auth: AuthCtx } }>;
 
 const oldAdminOrgId = process.env.PT_ADMIN_ORG_ID;
+// The credential a node is issued to read the bucket through. Register refuses
+// with a 503 when the control plane has none — deliberately, because it
+// consumes the one-time token and a box that got that far has already prepared
+// a disk. The suite therefore configures a fake scoped pair, which is also the
+// posture production is expected to run in.
+const oldUpstreamAccess = process.env.PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY;
+const oldUpstreamSecret = process.env.PT_STORAGE_NODE_UPSTREAM_SECRET_KEY;
+const FAKE_UPSTREAM = { access_key: 'SCWFIXTUREACCESSKEY0', secret_key: 'fixture-secret-not-a-real-key' };
 
 function appWithAuth(prefix: string, route: any, auth: AuthCtx): AuthApp {
   const app = new Hono<{ Variables: { auth: AuthCtx } }>();
@@ -74,12 +84,18 @@ beforeAll(async () => {
   process.env.PT_ADMIN_ORG_ID = adminOrgId;
   __resetAdminOrgCacheForTests();
   resetStorageTopologyForTest();
+  process.env.PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY = FAKE_UPSTREAM.access_key;
+  process.env.PT_STORAGE_NODE_UPSTREAM_SECRET_KEY = FAKE_UPSTREAM.secret_key;
   await setConfig(K.STORAGE_NODES_ENABLED, true, 'storageNodes.enrollment.int');
 });
 
 afterAll(async () => {
   if (!DB_READY) return;
   resetStorageTopologyForTest();
+  if (oldUpstreamAccess === undefined) delete process.env.PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY;
+  else process.env.PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY = oldUpstreamAccess;
+  if (oldUpstreamSecret === undefined) delete process.env.PT_STORAGE_NODE_UPSTREAM_SECRET_KEY;
+  else process.env.PT_STORAGE_NODE_UPSTREAM_SECRET_KEY = oldUpstreamSecret;
   __clearAuthCacheForTests();
   await resetConfig(K.STORAGE_NODES_ENABLED, 'storageNodes.enrollment.int').catch(() => {});
   if (pg) {
@@ -338,15 +354,29 @@ describe('plan approval guards', () => {
     const admin = adminApp();
     const { body } = await mintDiscovery(admin, nodeId, `region-${uniq('pub')}`);
     // A stock cloud box: public NIC, tailnet NIC, private NIC. The panel offers
-    // all three; the installer binds only the last.
+    // all three; the installer binds the last two and never the first.
     await reportInventory(body.token_returned_once, ['51.159.203.248', '100.85.91.114', '10.42.0.15']);
     const pub = await approvePlan(admin, body.id, 'https://51.159.203.248:9443');
     expect(pub.status).toBe(400);
-    expect((await json(pub)).error).toContain('RFC1918/ULA');
-    const cgnat = await approvePlan(admin, body.id, 'https://100.85.91.114:9443');
-    expect(cgnat.status).toBe(400);
+    expect((await json(pub)).error).toContain('private address');
     // The private one is fine.
     expect((await approvePlan(admin, body.id, 'https://10.42.0.15:9443')).status).toBe(200);
+  });
+
+  // The tailnet address is the one this fleet actually reaches each other on,
+  // and it is what the installer picks with no --listen at all. It was refused
+  // here, which made every managed enrollment on a tailnet-only fleet
+  // unapprovable — the box sat at awaiting_plan with no endpoint an admin
+  // could pick.
+  dbTest('approves the tailnet NIC, which is the one the installer prefers', async () => {
+    const nodeId = `snode_${uniq('tailnet')}`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body } = await mintDiscovery(admin, nodeId, `region-${uniq('tailnet')}`);
+    await reportInventory(body.token_returned_once, ['51.159.203.248', '100.110.106.21']);
+    const approved = await approvePlan(admin, body.id, 'https://100.110.106.21:18450');
+    expect(approved.status).toBe(200);
+    expect((await json(approved)).endpoint).toBe('https://100.110.106.21:18450');
   });
 
   dbTest('refuses a privileged port the unprivileged agent cannot bind', async () => {
@@ -638,6 +668,83 @@ describe('heartbeat and lifecycle', () => {
     expect((await beat()).body.node.state).toBe('degraded');
     expect((await beat()).body.node.state).toBe('degraded');
     expect((await beat()).body.node.state).toBe('ready');
+  });
+
+  // ── The heartbeat contract, captured for the agent that consumes it ──────
+  //
+  // The agent's applyDirective REQUIRED `cache_generation` and this control
+  // plane had never sent it, so every beat in the fleet failed its own decode,
+  // returned before applying drain or capacity, and left the cache permanently
+  // bypassed. Both sides had a test for the heartbeat. Both tests hand-wrote
+  // the JSON, and the two hand-writings disagreed — which is exactly how a
+  // contract drifts while it looks covered.
+  //
+  // So neither side hand-writes it any more. This test drives the REAL route
+  // and records what it actually answered; the agent's
+  // TestControlPlaneHeartbeatResponseIsUnderstood reads the same file and
+  // feeds it to the real decoder. A change on either side fails one of them,
+  // and the fixture is a file a human can read in a diff.
+  //
+  // Regenerate deliberately: PT_WRITE_HEARTBEAT_FIXTURE=1 bun test <this file>
+  dbTest('the real heartbeat response is recorded for the agent that decodes it', async () => {
+    const nodeId = `snode_${uniq('contract')}`;
+    const { admin, registered } = await enrollNode(nodeId, `region-${uniq('contract')}`, '10.42.2.20');
+    const node = internalApp(await authFor(registered.control_plane_api_key_returned_once));
+    const beat = async () => json(await node.request(`/internal/storage-nodes/${nodeId}/heartbeat`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        used_bytes: 1_000_000, disk_healthy: true, service_healthy: true,
+        cache_generation: 1,
+        filesystem_total_bytes: DEVICE.size_bytes, filesystem_available_bytes: 7_000_000_000_000,
+      }),
+    }));
+
+    const healthy = await beat();
+    // The three directives the agent acts on. Asserted here as well as in the
+    // fixture so a regenerated fixture cannot silently bless a missing one.
+    expect(healthy.cache_generation).toBe(1);
+    expect(healthy.capacity_bytes).toBe(DEVICE_PLAN.capacity_bytes);
+    expect(healthy.drain).toBe(false);
+
+    // A bump has to be visible to the node, or the mechanism that makes a
+    // metadata restore safe does not exist.
+    const bumped = await admin.request(`/v1/admin/storage-nodes/${nodeId}/cache-generation`, { method: 'POST' });
+    expect(bumped.status).toBe(200);
+    expect((await json(bumped)).node.cache_generation).toBe(2);
+    expect((await beat()).cache_generation).toBe(2);
+
+    // ...and so does a drain.
+    expect((await admin.request(`/v1/admin/storage-nodes/${nodeId}/drain`, { method: 'POST' })).status).toBe(200);
+    const draining = await beat();
+    expect(draining.drain).toBe(true);
+
+    // Volatile identity is normalised so the fixture is a statement about the
+    // SHAPE and the directives, not about which node happened to run it.
+    const normalise = (payload: any) => ({
+      ...payload,
+      node: {
+        ...payload.node,
+        id: 'stor_fixture', label: 'fixture', region: 'fixture-region',
+        endpoint: 'https://100.64.0.1:18450',
+        last_heartbeat: '2026-01-01T00:00:00.000Z',
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+        heartbeat_age_seconds: 0,
+        // Minted fresh on every register, so it is identity and not shape.
+        metadata: { ...payload.node.metadata, local_access_key_id: 'PTSTORFIXTURE' },
+      },
+    });
+    const captured = { healthy: normalise(healthy), draining: normalise(draining) };
+    const fixturePath = resolve(import.meta.dir, '..', '..', '..', '..',
+      'hosts', 'host-agent', 'cmd', 'storage-agent', 'testdata', 'control-plane-heartbeat.json');
+    const rendered = `${JSON.stringify(captured, null, 2)}\n`;
+    if (process.env.PT_WRITE_HEARTBEAT_FIXTURE === '1') {
+      mkdirSync(dirname(fixturePath), { recursive: true });
+      writeFileSync(fixturePath, rendered);
+    }
+    expect(readFileSync(fixturePath, 'utf8'), 
+      'the heartbeat response changed shape; re-run with PT_WRITE_HEARTBEAT_FIXTURE=1 and check the agent still decodes it',
+    ).toBe(rendered);
   });
 
   dbTest('a beat cannot claim more than the node capacity, and cannot cancel a drain', async () => {

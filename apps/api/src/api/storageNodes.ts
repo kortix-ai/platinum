@@ -155,6 +155,137 @@ export function storageAgentBinaryPath(): string {
   return path.join(repoRoot, 'dist', 'storage-agent');
 }
 
+/**
+ * Where the box fetches the storage-agent binary from, and the digest it must
+ * match.
+ *
+ * The URL is THIS control plane's own origin plus the stok-gated download
+ * route, derived from the request the box just made rather than from
+ * configuration. That is deliberate: the box is polling us at some origin it
+ * can demonstrably reach, so that origin is the one address we know works for
+ * it — PT_PUBLIC_API_URL is frequently a name only the outside world resolves
+ * (on this rig it is literally `localhost`). An operator who fronts the CP
+ * with something else overrides it explicitly.
+ *
+ * Spoofing the Host header buys nothing: the caller is the box, it is being
+ * told where to fetch its own binary, and the sha256 it must match is computed
+ * here from the file on this disk.
+ */
+function agentBinaryOrigin(c: any): string {
+  const configured = process.env.PT_STORAGE_NODE_BINARY_BASE_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  const url = new URL(c.req.url);
+  // Behind a TLS terminator the socket is http and the box dialled https.
+  const forwarded = String(c.req.header('x-forwarded-proto') ?? '').split(',')[0]!.trim().toLowerCase();
+  const protocol = forwarded === 'https' || forwarded === 'http' ? `${forwarded}:` : url.protocol;
+  return `${protocol}//${url.host}`;
+}
+
+const AGENT_BINARY_PATH = '/internal/storage-nodes/enrollment/agent-binary';
+
+async function agentBinaryHandoff(c: any): Promise<{ binary_url: string; binary_sha256: string } | null> {
+  const binPath = storageAgentBinaryPath();
+  const file = Bun.file(binPath);
+  if (!(await file.exists())) return null;
+  return {
+    binary_url: agentBinaryOrigin(c) + AGENT_BINARY_PATH,
+    binary_sha256: await agentBinarySha256(binPath, file.lastModified),
+  };
+}
+
+/**
+ * The object store a node fetches from on a cache miss — COORDINATES ONLY.
+ *
+ * Endpoint and region are configuration, not secrets, so they belong in the
+ * plan: the plan is polled repeatedly by a bearer sitting on the disk of a box
+ * that is not yet finished being provisioned, and nothing that appears in it
+ * may be worth stealing. The access key and secret for the same bucket are
+ * issued exactly once, in the register response — see
+ * storageNodeUpstreamCredential.
+ */
+export function storageNodeUpstreamCoordinates(): { endpoint: string; region: string } | null {
+  const raw = (process.env.PT_STORAGE_NODE_UPSTREAM_ENDPOINT ?? process.env.PT_S3_ENDPOINT ?? '').trim();
+  const region = (process.env.PT_STORAGE_NODE_UPSTREAM_REGION ?? process.env.PT_S3_REGION ?? '').trim();
+  if (!raw || !region) return null;
+  // PT_S3_ENDPOINT is bare in prod (`s3.fr-par.scw.cloud`); s3.ts normalises it
+  // the same way. The node speaks TLS to the provider unconditionally.
+  const endpoint = raw.startsWith('http') ? raw : `https://${raw}`;
+  if (!endpoint.startsWith('https://')) return null;
+  return { endpoint, region };
+}
+
+/**
+ * The provider credential a node uses to fetch on a cache miss.
+ *
+ * SECURITY POSTURE, AND WHY THE FALLBACK EXISTS. What belongs on a storage
+ * node is a PREFIX-SCOPED, READ-ONLY key: scoped to the bucket prefix whose
+ * objects that node is allowed to serve, and carrying NO delete permission. A
+ * storage node is a disposable box on a tailnet that terminates an S3 endpoint
+ * for other machines; the key it holds is the blast radius of losing it.
+ *
+ * PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY / _SECRET_KEY is that key, and it is the
+ * pair production is expected to set. The fall back to the control plane's own
+ * PT_S3_* credentials is a RIG CONVENIENCE so a node can be enrolled on a
+ * development fleet where no scoped key has been cut yet — it hands the node
+ * the CP's full-bucket credential, which is more authority than a storage node
+ * should ever hold. The split exists so closing that gap is a configuration
+ * change and not a code change. docs/internal/storage-nodes.md says the same
+ * thing in the same words.
+ */
+export function storageNodeUpstreamCredential(): { access_key: string; secret_key: string } | null {
+  const access = (process.env.PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY ?? process.env.PT_S3_ACCESS_KEY ?? '').trim();
+  const secret = (process.env.PT_STORAGE_NODE_UPSTREAM_SECRET_KEY ?? process.env.PT_S3_SECRET_KEY ?? '').trim();
+  if (!access || !secret) return null;
+  return { access_key: access, secret_key: secret };
+}
+
+/** True when the node is being handed the CP's own credential rather than a scoped one. */
+export function storageNodeUpstreamCredentialIsScoped(): boolean {
+  return Boolean(process.env.PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY?.trim()
+    && process.env.PT_STORAGE_NODE_UPSTREAM_SECRET_KEY?.trim());
+}
+
+/**
+ * `host:port`, which is what the agent binds (PT_STORAGE_LISTEN) and what the
+ * installer's plan gate expects. An endpoint written without a port is a 443
+ * listener, so the port is made explicit here rather than left for the box to
+ * reinterpret.
+ */
+export function listenFromEndpoint(normalizedEndpoint: string): string {
+  const u = new URL(normalizedEndpoint);
+  return u.port ? u.host : `${u.host}:${effectiveEndpointPort(normalizedEndpoint)}`;
+}
+
+/**
+ * The plan, in the vocabulary the box's on-box gate actually reads.
+ *
+ * WHY THIS IS FLAT. `extract_plan_fields` in install-storage-node.sh reads
+ * every field off the TOP level of this response and charset-checks each one
+ * before it reaches a root shell. The stored `plan` column is the audited
+ * admin artifact and keeps its own names; this is the machine contract, and
+ * the two were never the same shape — `device_by_id` against `device_path`,
+ * `filesystem_label` against `fs_label`, an endpoint URL against a listen
+ * address. The raw plan is still returned alongside, unchanged, so the panel
+ * and an operator reading the response see exactly what was approved.
+ */
+function planFieldsForBox(plan: Record<string, unknown>, endpoint: string): Record<string, unknown> {
+  const targetKind = plan.target_kind === 'directory' ? 'directory' : 'device';
+  const common = {
+    target_kind: targetKind,
+    service_kind: plan.service_kind,
+    listen: listenFromEndpoint(endpoint),
+  };
+  if (targetKind === 'directory') {
+    return { ...common, mount: plan.mount, data_root: plan.data_root };
+  }
+  return {
+    ...common,
+    device_path: plan.device_by_id,
+    device_serial: plan.device_serial,
+    ...(plan.filesystem_label ? { fs_label: plan.filesystem_label } : {}),
+  };
+}
+
 /** Discovery-mode enrollment states, derived — never stored directly. */
 export type PendingEnrollmentState = 'awaiting_inventory' | 'awaiting_plan' | 'installing' | 'failed';
 
@@ -292,11 +423,25 @@ function endpointReportedByBox(normalizedEndpoint: string, inventory: unknown, i
  * The address classes the box's own installer will actually bind.
  *
  * "The box reported it" is necessary but not sufficient: a stock cloud box
- * reports its PUBLIC address, and often a 100.64/10 tailnet one as well, and
- * both show up in the panel's list of reported NICs as perfectly pickable
- * options — and the installer binds neither. An endpoint the box is going to
- * refuse has to be refused here, at approval time, or the admin gets a plan
- * that looks accepted and a box that quietly dies half-installed.
+ * reports its PUBLIC address as well, and it shows up in the panel's list of
+ * reported NICs as a perfectly pickable option — and the installer binds it on
+ * no account. An endpoint the box is going to refuse has to be refused here,
+ * at approval time, or the admin gets a plan that looks accepted and a box
+ * that quietly dies half-installed.
+ *
+ * 100.64.0.0/10 IS accepted, and the earlier refusal of it was simply wrong
+ * about the box. The installer's resolve_listen_addr does not merely tolerate
+ * a tailnet address, it PREFERS one — with no --listen it discovers the
+ * box's 100.64/10 NIC and binds that — and the agent's own isPrivateListenIP
+ * names the range explicitly. Refusing it here meant the only address a
+ * cross-datacentre fleet can actually reach each other on was unapprovable,
+ * which on a tailnet-only fleet is every managed enrollment.
+ *
+ * Python's ipaddress does not report 100.64/10 as private and neither does any
+ * RFC1918 test, so it is named explicitly on all three sides rather than
+ * folded into a broader "private" notion that would also widen what else is
+ * accepted. Tailscale's IPv6 range (fd7a:115c:a1e0::/48) is already covered by
+ * the ULA branch.
  *
  * ULA is checked on the leading byte rather than by a textual `fc*`/`fd*` glob,
  * which would also accept a non-ULA address such as fc0::1. Refusing slightly
@@ -316,6 +461,7 @@ export function classifyEndpointHost(normalizedEndpoint: string): EndpointHostCl
     if (a === 10) return 'private';
     if (a === 192 && b === 168) return 'private';
     if (a === 172 && b! >= 16 && b! <= 31) return 'private';
+    if (a === 100 && b! >= 64 && b! <= 127) return 'private'; // 100.64.0.0/10, the tailnet
     return 'other';
   }
   if (version === 6) {
@@ -451,6 +597,10 @@ function nodeView(row: typeof storageNodes.$inferSelect) {
     fault: storageNodeFault(row),
     topology_depooled: (row.metadata as Record<string, unknown> | null)?.topology_depooled === true,
     agent_version: row.agentVersion,
+    // What this node is currently vouched for. An operator comparing it
+    // against the node's own /statusz is the only way to see whether a
+    // generation bump has actually been adopted.
+    cache_generation: row.cacheGeneration,
     metadata: row.metadata,
     created_at: row.createdAt.toISOString(),
     updated_at: row.updatedAt.toISOString(),
@@ -992,8 +1142,8 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
         detail: 'the installer refuses a loopback plan endpoint for a managed enrollment — pick a private-network NIC the region can reach',
       }, 400);
       case 'endpoint_not_private': return c.json({
-        error: 'endpoint host must be an RFC1918/ULA private address (10.x, 172.16-31.x, 192.168.x, or fc00::/7)',
-        detail: 'the installer binds this address verbatim and accepts no other class, so a public or carrier-grade-NAT address (100.64/10 — a Tailscale address, for example) is refused on the box after the disk has already been prepared',
+        error: 'endpoint host must be a private address (10.x, 172.16-31.x, 192.168.x, 100.64/10, or fc00::/7)',
+        detail: 'the installer binds this address verbatim and accepts no other class, so a public address is refused on the box after the disk has already been prepared',
       }, 400);
       case 'endpoint_privileged_port': return c.json({
         error: `endpoint port ${outcome.port} is privileged and cannot be bound`,
@@ -1143,6 +1293,41 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
   // a claim about the disk: raising it gives back space the node had promised,
   // lowering it takes space the operator had held in reserve. Neither can
   // invalidate data already written.
+  // Retire everything a node holds. The bump is issued on the next heartbeat
+  // and the agent retires its whole index synchronously on receiving it, so
+  // the node is a plain proxy from that moment and refills from the provider.
+  //
+  // This is the operator control a JuiceFS metadata restore needs: a restore
+  // REGRESSES the slice counter, so after one the same object key can hold
+  // different bytes and every cached body on every node in that filesystem is
+  // potentially a wrong answer. Nothing else invalidates them — the keys the
+  // node caches are immutable by construction, which is exactly why the
+  // restore is the one event that breaks the assumption.
+  //
+  // Costs a warm-up and nothing else: a storage node holds no authoritative
+  // byte, so there is never a reason to hesitate over this.
+  .post('/storage-nodes/:id/cache-generation', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const off = requireStorageNodesEnabled(c); if (off) return off;
+    const id = c.req.param('id');
+    // Monotonic in the database, not read-then-write: two operators bumping at
+    // once must produce two bumps, and a node that saw the intermediate value
+    // has already retired its cache for it.
+    const [row] = await db.update(storageNodes)
+      .set({ cacheGeneration: sql`${storageNodes.cacheGeneration} + 1`, updatedAt: new Date() })
+      .where(eq(storageNodes.id, id)).returning();
+    if (!row) return c.json({ error: 'storage node not found' }, 404);
+    await audit(c, 'storage_node.cache_generation_bumped', {
+      sync: true, resourceType: 'storage_node', resourceId: id,
+      metadata: { cache_generation: row.cacheGeneration },
+    });
+    return c.json({
+      ok: true,
+      node: nodeView(row),
+      detail: 'the node retires its whole cache on the heartbeat that carries this generation',
+    });
+  })
+
   .post('/storage-nodes/:id/capacity', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     let body: z.infer<typeof CapacityBody>;
@@ -1343,6 +1528,17 @@ export const RegisterBody = z.object({
   // than fall open to unverified TLS. The CP's only job is to store exactly
   // what was reported.
   spki_pin_sha256: z.string().trim().regex(/^[0-9a-f]{64}$/i).optional(),
+  // SHA-256 over the DER bytes of the leaf certificate the node is serving on
+  // its data endpoint, hex. Recorded so the control plane holds the exact
+  // certificate it approved an https endpoint for, and so a later silent swap
+  // is visible. Stored in metadata and read by nothing here — the CP never
+  // dials a node, so it is evidence, not a check this side performs.
+  //
+  // Distinct from spki_pin_sha256 on purpose: the SPKI pin survives a
+  // certificate renewal that keeps the key, which is what a pinning client
+  // wants; this is the certificate itself, which is what an operator comparing
+  // against `openssl x509 -fingerprint` on the box has in hand.
+  cert_sha256: z.string().trim().regex(/^[0-9a-f]{64}$/i).optional(),
   // Where on the box the bytes actually landed — the mount the plan named, and
   // the data root under it. Accepted rather than dropped because for a
   // directory-mode node this is the ONLY record of it anywhere: the node owns
@@ -1583,11 +1779,35 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
     let attestedEndpoint: string;
     try { attestedEndpoint = normalizeStorageEndpoint(body.endpoint); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
+    // Checked BEFORE the transaction, because /register consumes the one-time
+    // token: a box that reaches this point with a prepared disk and then finds
+    // the control plane cannot issue it a provider credential must get a
+    // retryable error, not a burned token and an unusable node.
+    const upstreamCredential = storageNodeUpstreamCredential();
+    if (!upstreamCredential) {
+      return c.json({
+        error: 'the control plane has no object-store credential to issue this node',
+        detail: 'set PT_STORAGE_NODE_UPSTREAM_ACCESS_KEY/_SECRET_KEY (a prefix-scoped, delete-less key) or PT_S3_ACCESS_KEY/PT_S3_SECRET_KEY on the control plane, then re-run the installer — the enrollment token is untouched',
+      }, 503);
+    }
 
     const nodeKeyId = `key_${ulid()}`;
     const pub = b32(8).toLowerCase();
     const plaintext = `pt_live_${pub}_${b32(32).toLowerCase()}`;
     const prefix = `pt_live_${pub}`;
+    // The SigV4 identity a compute host will present TO this node, minted here
+    // and returned exactly once. It is NOT the provider credential and must
+    // never equal it — the agent refuses to start if the two match, because a
+    // caller that can reach the node would then hold the bucket key by reading
+    // its own configuration.
+    //
+    // Shaped like an AWS pair because that is what the agent's SigV4 verifier
+    // and every S3 client expect: an uppercase-alphanumeric access key id and
+    // a long opaque secret.
+    const localCredential = {
+      access_key: `PTSTOR${b32(14).toUpperCase()}`,
+      secret_key: b32(40).toLowerCase(),
+    };
     const orgId = await getAdminOrgId();
     try {
       const outcome = await db.transaction(async (tx) => {
@@ -1663,6 +1883,13 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
           // Lowercased so a case-varying agent can't fork the pin into two
           // "different" values across re-registrations of the same node.
           ...(body.spki_pin_sha256 ? { spkiPin: body.spki_pin_sha256.toLowerCase() } : {}),
+          ...(body.cert_sha256 ? { certSha256: body.cert_sha256.toLowerCase() } : {}),
+          // The identity the node will accept from compute hosts. The SECRET
+          // half is returned once below and never stored: this is only the
+          // access key id, so an operator can tell which credential a node is
+          // enforcing without the control plane holding the means to use it.
+          local_access_key_id: localCredential.access_key,
+          upstream_credential_scoped: storageNodeUpstreamCredentialIsScoped(),
         };
         // Plan approval deliberately lets a replacement claim a terminal node's
         // endpoint — but endpoint carries a unique index, so the predecessor's
@@ -1769,10 +1996,36 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
           },
         });
       }
+      // ── The one-time credential handoff ──────────────────────────────────
+      //
+      // WHICH SIDE MOVED, AND WHY: the control plane did. The installer's
+      // vocabulary (node_id / node_api_key / upstream_credentials /
+      // local_credentials) is what install_credentials_from_register reads,
+      // and that script is served byte-verbatim and unauthenticated to boxes
+      // that fetch it fresh on every enrollment — but a box that fetched it
+      // yesterday is running yesterday's copy, and a control plane can add a
+      // field compatibly where a deployed script cannot be recalled. The
+      // installer's names are also the better ones: `node_api_key` says what
+      // the value is, and there was no name at all for the other two because
+      // the CP never issued them.
+      //
+      // control_plane_api_key_returned_once is kept as an alias for the same
+      // value. It is the cache fleet's word for it and it is what the existing
+      // enrollment tests read; dropping it would break a contract to rename a
+      // field, which is not a trade worth making.
+      //
+      // upstream_credentials appears HERE and nowhere else: never in the plan
+      // (polled repeatedly by a bearer on an unattended box), never in the
+      // installer (published unauthenticated), never in argv. The installer
+      // writes it to a 0600 file owned by the service account.
       return c.json({
         node: nodeView(registered),
+        node_id: registered.id,
+        node_api_key: plaintext,
         control_plane_api_key_returned_once: plaintext,
         credential_use: 'CP registration and heartbeat only; never expose this key on the storage data endpoint or copy it to compute hosts',
+        upstream_credentials: upstreamCredential,
+        local_credentials: localCredential,
       }, 201);
     } catch (e: any) {
       if (String(e?.code) === '23505') return c.json({ error: 'storage endpoint or node credential already registered' }, 409);
@@ -1855,14 +2108,29 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
     if (!row.plan || row.endpoint === null || row.capacityBytes === null) {
       return c.json({ status: 'awaiting_plan' as const });
     }
+    // The three things the box needs that are not an admin decision: where to
+    // get the agent, what it must hash to, and which bucket to read through.
+    // None of them is a secret, which is the rule this route is held to.
+    const binary = await agentBinaryHandoff(c);
+    const upstream = storageNodeUpstreamCoordinates();
     return c.json({
       status: 'approved' as const,
+      // The audited artifact, verbatim and unrenamed.
       plan: row.plan,
       endpoint: row.endpoint,
       capacity_bytes: row.capacityBytes,
       node_id: row.nodeId,
       region: row.region,
       expires_at: row.expiresAt.toISOString(),
+      // The same plan in the vocabulary the on-box gate reads.
+      ...planFieldsForBox(row.plan as Record<string, unknown>, row.endpoint),
+      ...(binary ?? {}),
+      ...(upstream ? { upstream_endpoint: upstream.endpoint, upstream_region: upstream.region } : {}),
+      // Named rather than left to a missing field, so the box can say WHY it
+      // refused a plan it otherwise understood. Both of these are control-plane
+      // configuration problems, not anything an operator can fix on the node.
+      ...(binary ? {} : { binary_unavailable: 'dist/storage-agent is missing on the control plane' }),
+      ...(upstream ? {} : { upstream_unavailable: 'no object-store endpoint/region is configured on the control plane' }),
     });
   })
 
@@ -2005,6 +2273,12 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
       // these; a new agent adopts them under a clamp to its own physical disk.
       capacity_bytes: row.capacityBytes,
       reserved_bytes: row.reservedBytes,
+      // The generation this node is vouched for. The agent serves NOTHING from
+      // cache while it is unknown, so a response that omits it turns every
+      // node into a plain proxy — which is what happened for as long as this
+      // field did not exist. Any change to it retires that node's whole cache,
+      // which is the mechanism that makes a JuiceFS metadata restore safe.
+      cache_generation: row.cacheGeneration,
       ...(depool.topology_depooled ? { depool_reason: depool.depool_reason } : {}),
     });
   });

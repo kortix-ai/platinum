@@ -63,11 +63,26 @@ describe('classifyEndpointHost', () => {
     expect(classifyEndpointHost('http://[::1]:9443')).toBe('loopback');
   });
 
-  test('a public or CGNAT address is refused — this is the common mistake', () => {
-    // A stock cloud box reports its public NIC and usually a tailnet one too,
-    // and both are perfectly pickable in the panel. The installer binds neither.
+  // 100.64.0.0/10 is where this fleet's private path actually lives. The
+  // installer does not merely tolerate a tailnet address, it PREFERS one: with
+  // no --listen it discovers the box's 100.64/10 NIC and binds that. Refusing
+  // the range here made every managed enrollment on a tailnet-only fleet
+  // unapprovable.
+  test('the tailnet range is approvable, because it is what the box binds', () => {
+    expect(classifyEndpointHost('https://100.64.0.1:18450')).toBe('private');
+    expect(classifyEndpointHost('https://100.110.106.21:18450')).toBe('private');
+    expect(classifyEndpointHost('https://100.127.255.255:18450')).toBe('private');
+    // Tailscale's IPv6 ULA prefix falls out of the fd00::/8 branch.
+    expect(classifyEndpointHost('https://[fd7a:115c:a1e0::1]:18450')).toBe('private');
+    // The bounds: 100.63 and 100.128 are ordinary public space.
+    expect(classifyEndpointHost('https://100.63.255.255:18450')).toBe('other');
+    expect(classifyEndpointHost('https://100.128.0.0:18450')).toBe('other');
+  });
+
+  test('a public address is refused — this is the common mistake', () => {
+    // A stock cloud box reports its public NIC, and it is perfectly pickable
+    // in the panel. The installer binds it on no account.
     expect(classifyEndpointHost('https://51.159.203.248:9443')).toBe('other');
-    expect(classifyEndpointHost('https://100.85.91.114:9443')).toBe('other');
     expect(classifyEndpointHost('https://172.15.0.1:9443')).toBe('other');
     expect(classifyEndpointHost('https://172.32.0.1:9443')).toBe('other');
     expect(classifyEndpointHost('https://[2001:db8::1]:9443')).toBe('other');
