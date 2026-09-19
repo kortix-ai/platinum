@@ -1,0 +1,19 @@
+{
+  "name": "lixvold",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "EXPERIMENTAL Lix-backed volume daemon for Platinum",
+  "scripts": {
+    "start": "bun src/index.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@lix-js/sdk": "0.17.1",
+    "@lix-js/storage-filesystem": "0.17.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.2.21",
+    "typescript": "5.9.2"
+  }
+}
