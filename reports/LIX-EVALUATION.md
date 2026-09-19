@@ -86,6 +86,13 @@ behaviour on Scaleway). The lix-server was therefore backed by a single-node **G
 v1.1.0** object store on the same Linux host. Every S3-related number below is against
 that local store and is **optimistic relative to a real remote bucket**; it is labelled so.
 
+**Runtime constraint discovered on the way.** `createLix({ server })` throws
+`DataCloneError: The object can not be cloned.` from inside the SDK's own worker
+(`dist/worker/entry.node.js` `postMessage`) **under Bun 1.2.21**, and the identical call
+succeeds under **Bun 1.4.2** and under Node 22.14. Verified in both directions. A
+server-backed volume is therefore impossible on an older Bun, with a failure that names
+neither Lix nor the server — worth pinning in any deployment.
+
 Two client positions were measured:
 
 - **co-located** — client, lix-server and object store all on the Linux host, RTT ≈ 0.
