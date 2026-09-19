@@ -1526,15 +1526,47 @@ func createJuiceFSGitWorkspace(p juicefsGitRequest) (juicefsGitWorkspace, error)
 	}
 	// Fetch by an ephemeral path argument, never `remote add`: guest-readable
 	// .git/config has no usable host remote or JuiceFS root.
+	//
+	// A workspace's branch is a canonical project branch, so when one already
+	// exists the workspace continues it rather than silently rewinding it to
+	// the default branch. That is also what keeps the first checkpoint's
+	// force-with-lease truthful: the lease names where the workspace believes
+	// the canonical branch is, and a workspace that started from somewhere
+	// else would never satisfy it.
+	canonicalBranchRef := "refs/heads/" + p.Branch
+	canonicalBranchExists := false
+	if _, refErr := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", canonicalBranchRef+"^{commit}"); refErr == nil {
+		canonicalBranchExists = true
+	}
 	baseCommit := p.BaseCommit
 	if baseCommit == "" {
 		baseCommit = "refs/heads/main"
+		if canonicalBranchExists {
+			baseCommit = canonicalBranchRef
+		}
 	}
 	if _, err = juicefsGitRun(ctx, gitDir, dir, []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always"}, "fetch", "--", bare, baseCommit); err != nil {
 		return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace fetch", err)
 	}
 	if _, err = juicefsGitRun(ctx, gitDir, dir, nil, "checkout", "-B", p.Branch, "FETCH_HEAD", "--"); err != nil {
 		return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace checkout", err)
+	}
+	// Publish the branch into the canonical repository. Until it exists there,
+	// the project has no record of the branch — it is missing from the branch
+	// listing, it cannot be merged, and every first checkpoint is rejected and
+	// reported as a conflict because its force-with-lease names a commit for a
+	// ref the canonical repository has never had. A branch resumed above is
+	// already published, so this only ever creates a new one.
+	if !canonicalBranchExists {
+		publishEnv := []string{"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=remote.platinum.url", "GIT_CONFIG_VALUE_0=" + bare, "GIT_CONFIG_KEY_1=protocol.file.allow", "GIT_CONFIG_VALUE_1=always"}
+		if _, err = juicefsGitRun(ctx, gitDir, dir, publishEnv, "push", "--atomic", "platinum", "HEAD:"+canonicalBranchRef, "--force-with-lease="+canonicalBranchRef+":"); err != nil {
+			// The lease expects the branch to still be absent, so a concurrent
+			// creator of the same branch loses here rather than overwriting it.
+			if _, refErr := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", canonicalBranchRef+"^{commit}"); refErr != nil {
+				return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace branch publication", err)
+			}
+			return juicefsGitWorkspace{}, errors.New("Git workspace branch was published by another writer")
+		}
 	}
 	state := juicefsGitWorkspace{WorkspaceID: p.WorkspaceID, ProjectID: p.ProjectID, OrganizationID: p.OrganizationID, VolumeID: p.VolumeID, SandboxID: p.SandboxID, Branch: p.Branch, BaseCommit: p.BaseCommit, State: "active", OperationID: p.OperationID, UpdatedAt: time.Now().UTC()}
 	if head, headErr := juicefsGitRun(ctx, gitDir, dir, nil, "rev-parse", "HEAD"); headErr == nil {
