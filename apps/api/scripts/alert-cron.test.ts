@@ -14,7 +14,8 @@ const cfg: Config = {
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
-  billingUnsettledWarnSec: 900, billingUnsettledCritSec: 3600,
+  billingUnsettledWarnSec: 900,
+  dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
 };
@@ -942,6 +943,19 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
   test('a genuinely leaked colour still pages', () => {
     expect(leakAt(34).length).toBe(1);
     expect(leakAt(60).length).toBe(1);
+  });
+
+  test('THE 2026-09-17 FALSE POSITIVE: the threshold follows PT_DB_POOL_MAX', () => {
+    // The request pool went 8 → 16 and a fixed 34 paged on the next swap: 35
+    // held, every one of them a healthy pool member. Same architecture, twice
+    // the pool, so twice the number.
+    const wide = { ...cfg, dbConnLeakAt: 4 * 16 + 2 };
+    const at = (n: number) => evaluate({ ...zero, ourDbConns: n }, wide, Number.MAX_SAFE_INTEGER)
+      .filter((a) => a.key === 'db_conn_leak');
+    expect(at(35).length).toBe(0);
+    expect(at(54).length).toBe(0);
+    expect(at(66).length).toBe(1);
+    expect(at(66)[0].message).toContain('normal is ~32, ~64 mid-deploy');
   });
 
   test('it stays critical, and fires well before the server is exhausted at 100', () => {

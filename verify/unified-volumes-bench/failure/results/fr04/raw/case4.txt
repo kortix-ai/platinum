@@ -1,0 +1,17 @@
+{"result":{"ok":true,"stdout":"5390\n","exit_code":0}}writer liveness before detach: 5824 -> 11628 lines
+detach-during-write response after 13 s:
+200
+{"id":"vol_01M2VVGJVBSE8SG1T59PPSXDHN","state":"available"}
+volume state after: available
+guest view:
+NOT-MOUNTED
+writer.log
+re-attach after the interrupted write:
+200
+{"id":"vol_01M2VVGJVBSE8SG1T59PPSXDHN","attachment_id":"vatt_01M2VVR9JV709PV65HNYZHG6N5","sandbox_id":"sbx_01M2VVGFC3HTMK2E4NKFKQDQ77","mount_path":"/mnt/data","device_path":"/dev/vdb"}
+post-detach fsck:
+420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0  /mnt/data/seed.txt
+lines:35451
+tail:line-35450
+malformed:0
+ext4err:0

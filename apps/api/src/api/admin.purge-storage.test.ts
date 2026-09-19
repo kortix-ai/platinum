@@ -36,6 +36,10 @@ mock.module('../db/client', () => ({
 
 mock.module('../hostCommandPolicy', () => ({
   enqueueHostCommand: async (a: any) => { enqueued.push({ hostId: a.hostId, op: a.op, payload: a.payload }); return 'cmd_x'; },
+  // hosts.ts -> migration.ts statically imports stageCloneBudgetS; this mock
+  // replaces the whole module, so the name must exist or the import fails to
+  // link with "Export named 'stageCloneBudgetS' not found in module".
+  stageCloneBudgetS: () => 0,
 }));
 
 mock.module('../audit', () => ({

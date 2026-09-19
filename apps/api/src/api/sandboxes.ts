@@ -15,11 +15,20 @@ import {
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
+// Every `insert(volumeAttachments)` below is wrapped in the classifier, not
+// only the ones whose route catch maps a 409. A live-attachment index name is
+// an internal identifier, and classifying it at the INSERT is what makes it
+// structurally unable to reach a response body: even a catch that nobody
+// updated rethrows a clean sentence instead of the driver's `duplicate key
+// value violates unique constraint "volume_attachments_…"`. The route catches
+// then turn that into the 409 it always was. Pinned by
+// volumeAttachmentConflicts.guard.test.ts.
+import { volumeAttachmentConflictError, volumeAttachmentConflictResponse } from './volumeAttachmentConflicts';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, shareRequest, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
   isUnknownOpError, type ManagedProc, type ProcLogs,
@@ -30,15 +39,22 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
+import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
-import { acquireBodyBudget, budgetBytesFor, BodyBudgetExhausted } from '../bodyBudget';
+import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
+import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
+import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
 function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
   c.header('retry-after', String(e.retryAfterS));
   return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: e.code, retry_after_s: e.retryAfterS }, 503);
+}
+
+/** The client went away mid-transfer (nginx's 499); nobody reads this body. */
+function fileClientGone(message: string) {
+  return new Response(JSON.stringify({ error: message }), { status: 499, headers: { 'content-type': 'application/json' } });
 }
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
@@ -57,6 +73,7 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
+import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -1629,17 +1646,19 @@ async function preAdmitSharedRestoreAttachments(
     })),
   });
   for (const { entry, driver } of missing) {
-    await tx.insert(volumeAttachments).values({
-      id: `vatt_${ulid()}`,
-      volumeId: entry.volumeId,
-      sandboxId,
-      hostId,
-      mountPath: entry.mountPath,
-      subpath: entry.subpath,
-      mode: entry.mode,
-      driver,
-      state: 'pending',
-    });
+    try {
+      await tx.insert(volumeAttachments).values({
+        id: `vatt_${ulid()}`,
+        volumeId: entry.volumeId,
+        sandboxId,
+        hostId,
+        mountPath: entry.mountPath,
+        subpath: entry.subpath,
+        mode: entry.mode,
+        driver,
+        state: 'pending',
+      });
+    } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
   }
   return supersededAttachmentIds;
 }
@@ -2191,6 +2210,10 @@ function assertAttachSetPlaceable(
     );
   }
 }
+
+// Freshness of the S3 refs for the current stop. Defined next to the other
+// resume-ref predicates in migration.ts; re-exported for existing importers.
+export { snapRefsFreshForCurrentStop };
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -3262,7 +3285,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .where(inArray(volumes.id, localVolumeIds));
         for (const attachment of vols) {
           await assertMountedVolumeCountInTransaction(tx, auth.orgId, sbxId);
-          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.id, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: '', mode: 'rw', driver: 'local', state: 'pending' });
+          try {
+            await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.id, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: '', mode: 'rw', driver: 'local', state: 'pending' });
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
       }
       if (sharedVolumePlans.length > 0) {
@@ -3272,7 +3297,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           } else {
             await assertSharedAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
           }
-          await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.volumeId, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: attachment.subpath, mode: attachment.mode, driver: attachment.driver, state: 'pending' });
+          try {
+            await tx.insert(volumeAttachments).values({ id: `vatt_${ulid()}`, volumeId: attachment.volumeId, sandboxId: sbxId, hostId: placement.hostId, mountPath: attachment.mountPath, subpath: attachment.subpath, mode: attachment.mode, driver: attachment.driver, state: 'pending' });
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
       }
 
@@ -3508,6 +3535,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (isVsockCidCollision(e)) {
         return c.json({ error: 'host saturated — could not allocate a vsock cid', code: 'capacity' }, 503);
       }
+      // A live volume-attachment fence is a CONFLICT, and the create path races
+      // it exactly like /v1/volumes/:id/attach does: the `volumes[]` pre-check
+      // at the top of this handler reads a volume the reconciler has already
+      // put back to `available` after an abrupt guest death, while the old
+      // attachment row is still live, and the INSERT above then collides. This
+      // branch is last because it is the narrowest — it matches only the
+      // volume_attachments live indexes, so it can neither shadow nor be
+      // shadowed by the idempotency/name/vsock branches above, and every other
+      // 23505 still reaches `throw e` unchanged. Without it the raw driver text
+      // (index name included) was rendered into a 500 body by app.onError.
+      const attachmentConflict = volumeAttachmentConflictResponse(e);
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       throw e;
     }
 
@@ -4578,29 +4617,41 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Optional ranged read: when `offset` and/or `limit` query params are present
     // we transfer only that byte window from the guest instead of the whole file
-    // (P1-2: a 1 KiB page no longer pulls the entire file). ABSENT → the unchanged
-    // full-file path below (200, byte-for-byte identical to before).
+    // (P1-2: a 1 KiB page no longer pulls the entire file). ABSENT → the full-file
+    // read (200).
     const offsetRaw = c.req.query('offset');
     const limitRaw = c.req.query('limit');
+    let range: { offset: number; length: number } | undefined;
     if (offsetRaw !== undefined || limitRaw !== undefined) {
       const offset = Number(offsetRaw ?? '0');
       const limit = Number(limitRaw);
       if (!Number.isInteger(offset) || offset < 0) return err(c, 400, 'bad_request', 'offset must be a non-negative integer');
       if (!Number.isInteger(limit) || limit <= 0) return err(c, 400, 'bad_request', 'limit must be a positive integer');
       if (limit > MAX_RANGE_READ_BYTES) return err(c, 400, 'bad_request', `limit exceeds ${MAX_RANGE_READ_BYTES} byte cap`, { max_bytes: MAX_RANGE_READ_BYTES });
+      range = { offset, length: limit };
+    }
+
+    // HEAD is answered from stat metadata. HTTP suppresses the body of an
+    // automatically-handled HEAD without cancelling it, so opening a file
+    // stream here would hold a transfer slot and a guest session for nothing.
+    if (c.req.method === 'HEAD') {
       try {
-        const { data, totalBytes, eof, mode, release } = await readFileRange(sbx.id, path, { offset, length: limit }, 120000, acquireBodyBudget);
-        release?.();
-        return new Response(data, {
-          status: 206,
-          headers: {
-            'content-type': 'application/octet-stream',
-            'content-length': String(data.byteLength),
-            'x-total-bytes': String(totalBytes),
-            'x-pt-eof': eof ? 'true' : 'false',
-            'x-pt-mode': (mode ?? 0o644).toString(8),
-          },
-        });
+        const stat = await statFile(sbx.id, path);
+        if (!stat.ok) throw new Error(stat.error || 'stat_file failed');
+        if (stat.is_dir) throw new Error(`is a directory: ${path}`);
+        const size = stat.size ?? 0;
+        const mode = (stat.mode ?? 0o644).toString(8);
+        if (range) {
+          const returned = Math.max(0, Math.min(range.length, size - range.offset));
+          return new Response(null, { status: 206, headers: {
+            'content-type': 'application/octet-stream', 'content-length': String(returned),
+            'x-total-bytes': String(size), 'x-pt-eof': range.offset + returned >= size ? 'true' : 'false',
+            'x-pt-mode': mode,
+          } });
+        }
+        return new Response(null, { status: 200, headers: {
+          'content-type': 'application/octet-stream', 'content-length': String(size), 'x-pt-mode': mode,
+        } });
       } catch (e: any) {
         const msg = e?.message ?? String(e);
         if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
@@ -4608,19 +4659,45 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    let releaseBudget: (() => void) | undefined;
+    // Streamed, not buffered: the payload is piped from the guest as the client
+    // consumes it. The caller's org holds one transfer slot (and the reader its
+    // window) until the response settles: fully sent, errored, or cancelled by a
+    // client disconnect. Every path below releases both exactly once.
+    const signal = c.req.raw.signal;
+    let releaseTransfer: (() => void) | undefined;
+    let releaseRead: (() => void) | undefined;
+    let released = false;
+    const releaseAll = () => {
+      if (released) return;
+      released = true;
+      try { releaseRead?.(); } finally { releaseTransfer?.(); }
+    };
     try {
-      const { size, mode, data, release } = await readFile(sbx.id, path, 120000, acquireBodyBudget);
-      releaseBudget = release;
-      return new Response(data, {
-        status: 200,
-        headers: {
+      releaseTransfer = await acquireBodyTransfer(c.get('auth')?.orgId, BODY_BUDGET_WAIT_MS, signal);
+      const file = await readFileStream(sbx.id, path, 120000, undefined, range, signal);
+      releaseRead = file.release;
+      // A slow reader leaves the socket write-blocked for longer than Bun's
+      // idleTimeout while still making progress; see responseStream.ts.
+      const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+      const body = releaseOnSettle(file.body, () => { try { releaseAll(); } finally { restoreIdle(); } });
+      const mode = (file.mode ?? 0o644).toString(8);
+      if (range) {
+        return new Response(body, { status: 206, headers: {
           'content-type': 'application/octet-stream',
-          'content-length': String(size),
-          'x-pt-mode': (mode ?? 0o644).toString(8),
-        },
-      });
+          'content-length': String(file.returned),
+          'x-total-bytes': String(file.size),
+          'x-pt-eof': file.eof ? 'true' : 'false',
+          'x-pt-mode': mode,
+        } });
+      }
+      return new Response(body, { status: 200, headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': String(file.size),
+        'x-pt-mode': mode,
+      } });
     } catch (e: any) {
+      releaseAll();
+      if (e?.name === 'AbortError') return fileClientGone('download aborted');
       if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
       // able to tell them apart. loadRunning tags a gone box `sandbox_not_found`;
@@ -4631,7 +4708,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
       return c.json({ error: msg }, 404);
     }
-    finally { releaseBudget?.(); }
   })
   .put('/:id/files', async (c) => {
     const sbx = await loadRunning(c);
@@ -4642,30 +4718,56 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // validation by encoding %00 mid-path. Reject at the API edge.
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
-    // Reject oversize up front on Content-Length: this handler buffers the WHOLE
-    // body via arrayBuffer(), so without this an oversized upload either pins RAM
-    // or trips the Bun transport cap mid-read and 500s. The cap is the global body
-    // limit (same backstop the share put uses).
-    const declaredLen = Number(c.req.header('content-length') ?? '');
-    if (Number.isFinite(declaredLen) && declaredLen > MAX_REQUEST_BODY_BYTES) {
+    // Reject oversize up front on Content-Length. The cap is the global body
+    // limit (same backstop the share put uses); the spool enforces it again
+    // on the bytes actually received.
+    const declaredHeader = c.req.header('content-length');
+    const declaredLen = declaredHeader === undefined ? null : Number(declaredHeader);
+    if (declaredLen !== null && (!Number.isSafeInteger(declaredLen) || declaredLen < 0)) {
+      return c.json({ error: 'invalid Content-Length' }, 400);
+    }
+    if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
       return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
     }
+    // The host proxy has its own per-write cap (see assertWriteFitsTransport in
+    // invmAgent.ts). Refuse a declared body over it before buffering a single
+    // byte; an undeclared one is spooled and then caught inside writeFileStream.
+    // Either way the answer is a 413 carrying the limit — not a 97 s hang and a
+    // truncated file on the guest.
+    if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
+      return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
+    }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
-    // The bytes this upload will hold in process memory come out of one budget
-    // shared with GET /files and the sandbox proxy (bodyBudget.ts). Declared
-    // length when the client sent one, the cap otherwise.
-    let releaseBudget: () => void;
-    try { releaseBudget = await acquireBodyBudget(budgetBytesFor(declaredLen)); }
-    catch (e: any) { if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e); throw e; }
+    const signal = c.req.raw.signal;
+    let spool: FileUploadSpool | undefined;
+    let upload: ReadableStream<Uint8Array> | undefined;
     try {
-      // Buffer the full body — simplest correct path for files up to a few hundred MB.
-      // For multi-GB transfers the right path is chunked + shared host-disk staging,
-      // tracked in GAPS.md.
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      await writeFile(sbx.id, path, buf, mode);
-      return c.json({ ok: true, size: buf.length, mode: mode.toString(8) });
-    } catch (e: any) { return c.json({ error: e.message }, 500); }
-    finally { releaseBudget(); }
+      // Receive the whole body into a bounded disk spool first. Only a complete,
+      // length-checked spool reaches write_file: the guest truncates its
+      // destination before copying, so replaying an interrupted client body
+      // would corrupt an existing file.
+      spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+      upload = await spool.openReadable();
+      await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal);
+      return c.json({ ok: true, size: spool.size, mode: mode.toString(8) });
+    } catch (e: any) {
+      if (e instanceof WriteTooLargeForTransport) return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
+      if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+      if (e instanceof FileUploadLengthMismatch) return c.json({ error: e.message, code: 'content_length_mismatch' }, 400);
+      if (e instanceof FileUploadSpoolExhausted) {
+        c.header('retry-after', String(e.retryAfterS));
+        return c.json({ error: e.message, code: e.code, retry_after_s: e.retryAfterS }, 503);
+      }
+      if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
+      if (e?.name === 'AbortError') return fileClientGone('upload aborted');
+      return c.json({ error: e?.message ?? String(e) }, 500);
+    } finally {
+      // A guest write that failed before draining the spool reader must not
+      // leave its file handle open; cancel is a no-op on a closed stream and
+      // rejects (ignored) while writeFileStream still holds the lock.
+      if (upload) await upload.cancel().catch(() => {});
+      await spool?.dispose();
+    }
   })
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
@@ -5324,6 +5426,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           code: 'name_taken', name: sbx.name,
         }, 409);
       }
+      // Same live-attachment fence as the in-place restore: this path also
+      // pre-admits a fresh attachment generation, and the volume it replays may
+      // have been re-attached elsewhere while the backup was being scheduled.
+      const attachmentConflict = volumeAttachmentConflictResponse(e);
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       throw e;
     }
 
@@ -5482,6 +5589,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (sbx.archiveS3Key && sbx.hostId) {
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
         const origAlive = origHost && origHost.state === 'ready'
+          // A cordon means no NEW work: an unarchive materializes a whole rootfs
+          // (node-6 hit ENOSPC on exactly this while cordoned for disk, 2026-09-17).
+          && String((origHost.metadata as any)?.cordoned ?? '') !== 'true'
           && origHost.lastHeartbeat
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
@@ -5602,8 +5712,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
         && (!requiredSharedVolumeFingerprint || hostSupportsSharedVolumeConfig(origHost, requiredSharedVolumeFingerprint))
         && (!requiredJuicefsVolumeFingerprint || hostSupportsJuicefs(origHost, requiredJuicefsVolumeFingerprint));
-      const refsFresh = !!(sbx.snapRefsUploadedAt
-        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
 
       // A LIVE host can still be unable to resume this box: another sandbox may
@@ -5674,7 +5783,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (mustRelocate) {
         let reservedTarget: string | null = null;
         try {
-          const sched = await schedule({
+          // The stop-snap carries the guest IP; a host that already claims it
+          // refuses the resume (guestIpPlacement.ts). Steer around those.
+          const sched = await scheduleAvoidingGuestIp({
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
@@ -5704,7 +5815,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requireS3Configured: true,
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
-          });
+          }, sbx, 'start');
           if (!sched) {
             await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
             invalidateSbx(id);
@@ -5729,6 +5840,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 descriptorKey:     sbx.snapRefsDescriptorKey ?? '',
                 descriptorETag:    sbx.snapRefsDescriptorEtag ?? '',
                 generation:        sbx.snapRefsGeneration ?? '',
+                captureToken:      sbx.snapCaptureToken ?? '',
               },
             },
           });
@@ -5880,7 +5992,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
     // self-heal /resume already had; /start was the odd one out and hit
     // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
-    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
+    const startRefsFresh = snapRefsFreshForCurrentStop(fresh!);
+    if (hasCompleteImmutableResumeRefs(fresh!) && !startRefsFresh) {
+      console.log(`[start] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
+    }
+    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) && startRefsFresh ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
@@ -5891,6 +6007,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
       descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
       generation:        fresh!.snapRefsGeneration ?? '',
+      captureToken:      fresh!.snapCaptureToken ?? '',
     } : null;
     // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
@@ -6387,6 +6504,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (error) {
       if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, 409);
       if (error instanceof JuicefsVolumeLimitError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, error.status);
+      // preAdmitSharedRestoreAttachments inserts a fresh attachment generation,
+      // so this path races the same live-attachment fences as create and
+      // clone/fork. Its checked conflicts are already 409 VolumePolicyErrors;
+      // the one the index wins is the same refusal, and must read like it
+      // instead of as a 500 carrying the index name.
+      const attachmentConflict = volumeAttachmentConflictResponse(error, { snapshot_id: snapId });
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       throw error;
     }
     invalidateSbx(id);
@@ -6506,17 +6630,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
         if (admittedReattach.length) {
-          await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
-            id: `vatt_${ulid()}`,
-            volumeId: attachment.volumeId,
-            sandboxId: newId,
-            hostId: sbx.hostId,
-            mountPath: attachment.mountPath,
-            subpath: attachment.subpath,
-            mode: attachment.mode,
-            driver: manifestStorageDriver(attachment),
-            state: 'pending',
-          })));
+          try {
+            await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
+              id: `vatt_${ulid()}`,
+              volumeId: attachment.volumeId,
+              sandboxId: newId,
+              hostId: sbx.hostId,
+              mountPath: attachment.mountPath,
+              subpath: attachment.subpath,
+              mode: attachment.mode,
+              driver: manifestStorageDriver(attachment),
+              state: 'pending',
+            })));
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
         await enqueueHostCommand({
           hostId: sbx.hostId!,
@@ -6539,6 +6665,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (error instanceof JuicefsVolumeLimitError) {
         return c.json({ error: error.message, code: error.code }, error.status);
       }
+      // The reattach INSERT above races the same live-attachment fences the
+      // attach routes do — the source sandbox may still hold a live row for a
+      // volume this clone is asking to mount. That is a conflict the caller can
+      // act on, not a 500, and the `detail` below would otherwise have carried
+      // the Postgres index name into the response body.
+      const attachmentConflict = volumeAttachmentConflictResponse(error);
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       return c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -6720,17 +6853,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
         if (admittedReattach.length) {
-          await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
-            id: `vatt_${ulid()}`,
-            volumeId: attachment.volumeId,
-            sandboxId: newId,
-            hostId: sbx.hostId,
-            mountPath: attachment.mountPath,
-            subpath: attachment.subpath,
-            mode: attachment.mode,
-            driver: manifestStorageDriver(attachment),
-            state: 'pending',
-          })));
+          try {
+            await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
+              id: `vatt_${ulid()}`,
+              volumeId: attachment.volumeId,
+              sandboxId: newId,
+              hostId: sbx.hostId,
+              mountPath: attachment.mountPath,
+              subpath: attachment.subpath,
+              mode: attachment.mode,
+              driver: manifestStorageDriver(attachment),
+              state: 'pending',
+            })));
+          } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
         }
         await enqueueHostCommand({
           hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
@@ -6746,6 +6881,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (error instanceof JuicefsVolumeLimitError) {
         return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, error.status);
       }
+      // Same live-attachment fence as the clone route above. The snapshot is
+      // already taken and still usable, so it is reported alongside the
+      // conflict exactly as the capacity refusal does.
+      const attachmentConflict = volumeAttachmentConflictResponse(error, { snapshot_id: snapId });
+      if (attachmentConflict) return c.json(attachmentConflict.body, attachmentConflict.status);
       return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -7027,8 +7167,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ipConflict = activeIpNeighbour || refusedHereBefore;
       const sourceUnavailable = !srcHost || srcHost.state !== 'ready'
         || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000;
-      const refsFresh = !!(sbx.snapRefsUploadedAt
-        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const hasOffHostSnapshot = refsFresh && hasCompleteImmutableResumeRefs(sbx);
       if (sourceUnavailable && !hasOffHostSnapshot) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
@@ -7131,7 +7270,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }
         }
         if (!sched) {
-          sched = await schedule({
+          // Same rule as /start: the carried guest IP must be free on the target.
+          sched = await scheduleAvoidingGuestIp({
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
@@ -7153,7 +7293,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             requiredVsockCid: sbx.vsockCid,
             requiredSharedVolumeFingerprint,
             requiredJuicefsVolumeFingerprint,
-          });
+          }, sbx, 'resume');
         }
         if (sched && sched.hostId !== sbx.hostId) {
           const target = sched.hostId;
@@ -7203,8 +7343,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // the one way to get a policy that is one read out of date.
               // Same fields as the in-place start above — this is the
               // CROSS-HOST arm, which is precisely where they matter.
+              // Refs only when they are complete and describe the current stop
+              // (hasOffHostSnapshot); otherwise the migrated local capture is
+              // the only copy the target may resume.
               await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
-                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } });
+                payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                  ...(hasOffHostSnapshot ? { snapRefs: {
+                    rootfsManifestKey: sbx.snapRefsRootfsKey, rootfsSizeBytes: sbx.snapRefsRootfsSize ?? 0,
+                    memManifestKey: sbx.snapRefsMemKey, memSizeBytes: sbx.snapRefsMemSize ?? 0,
+                    sidecarS3Key: sbx.snapRefsSidecarKey ?? '', sidecarSizeBytes: sbx.snapRefsSidecarSize ?? 0,
+                    s3Bucket: sbx.snapRefsBucket ?? '', descriptorKey: sbx.snapRefsDescriptorKey ?? '',
+                    descriptorETag: sbx.snapRefsDescriptorEtag ?? '', generation: sbx.snapRefsGeneration ?? '',
+                    captureToken: sbx.snapCaptureToken ?? '',
+                  } } : {}) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               // migrateSandbox's rollback is non-destructive — the box is back on
@@ -7295,7 +7446,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stop-snap dir is missing (e.g. after a host restart that lost
     // the jaildir, or after a cleanup script). Without this the host
     // would hit "read stop-meta: ENOENT" and fail-start.
-    const snapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
+    const resumeRefsFresh = snapRefsFreshForCurrentStop(fresh!);
+    if (hasCompleteImmutableResumeRefs(fresh!) && !resumeRefsFresh) {
+      console.log(`[resume] ${id}: withholding snap refs (generation ${fresh!.snapRefsGeneration} uploaded before the current stop)`);
+    }
+    const snapRefs = hasCompleteImmutableResumeRefs(fresh!) && resumeRefsFresh ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
@@ -7306,6 +7461,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
       descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
       generation:        fresh!.snapRefsGeneration ?? '',
+      captureToken:      fresh!.snapCaptureToken ?? '',
     } : null;
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({

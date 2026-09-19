@@ -1,0 +1,11 @@
+{
+  "config_id": "local-xfs",
+  "doc_ref": "docs/volumes.md — \"Local Volumes stay on one host. Host loss also loses their data.\" / \"One sandbox at a time, on the same host\"",
+  "max_staleness_ms": 0,
+  "lost_writes_allowed": 0,
+  "torn_reads_allowed": 0,
+  "concurrent_writers": "one-writer",
+  "atomic_rename": true,
+  "file_locking": true,
+  "hard_links": true
+}

@@ -38,6 +38,7 @@ from . import (
     _DEFAULT_TIMEOUT,
     _SHARE_TIMEOUT,
     _shared_volume_upload_headers,
+    _volume_create_size_gib,
     _volume_idempotency_headers,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
@@ -489,14 +490,25 @@ class _AsyncVolumes:
         self.git = _AsyncGitWorkspaces(client)
 
     async def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-                     size_gb: Optional[int] = None, inode_quota: Optional[int] = None,
+                     size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
                      mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
                      host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """``size_gib`` and ``size_gb`` are the same field: GiB (2**30 bytes)."""
         return cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes",
-                                     json=_compact({"name": name, "type": type, "driver": driver, "size_gb": size_gb,
+                                     json=_compact({"name": name, "type": type, "driver": driver,
+                                                    "size_gb": _volume_create_size_gib(size_gb, size_gib),
                                                     "inode_quota": inode_quota, "mount_path": mount_path,
                                                     "sandbox_id": sandbox_id, "host_id": host_id}),
                                      headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def limits(self) -> dict[str, Any]:
+        """The effective capacity policy for this organization.
+
+        Mirrors :meth:`platinum.Platinum.volumes.limits`. Read it instead of
+        hardcoding a maximum; capacity is in GiB (2**30 bytes) and exceeding
+        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max``.
+        """
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/limits"))
 
     async def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/volumes",
@@ -558,6 +570,57 @@ class _AsyncVolumes:
     async def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
                                      headers=_volume_idempotency_headers(idempotency_key)))
+
+    # ── Durability: what is safe, and how you would know ──────────────────
+    #
+    # A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
+    # is already accepted by the durable store, so there is nothing to drain:
+    # the receipt names exactly what it covers and records whether that
+    # coverage could be confirmed. It takes no lock and blocks no writer.
+
+    async def sync_status(self, volume_id: str) -> dict[str, Any]:
+        """Durability status: per-attachment write state and the last receipt.
+
+        ``state`` is ``verified`` if and ONLY if a SETTLED barrier receipt of
+        the volume's CURRENT generation proves it. A healthy attachment is not
+        proof, and a receipt taken before a restore replaced the contents is
+        reported as superseded (``last_settled_barrier.current`` false) rather
+        than as proof. ``unverifiable`` means this volume has no remote durable
+        store to verify against.
+
+        Every write state uses the same three words: ``buffered``
+        (``not-observable`` — nothing in the API can see a sandbox's page
+        cache), ``durable``, and ``replicated`` (``unavailable``: one region,
+        one bucket, one copy, reported as a state rather than as 0 or by
+        omission).
+        """
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
+
+    async def barrier(self, volume_id: str, *, idempotency_key: str) -> dict[str, Any]:
+        """Take a durability barrier and return its receipt.
+
+        The key is REQUIRED and is never invented for you: a receipt is
+        something you keep and quote later, so a lost response has to recover
+        the SAME receipt instead of taking a second one covering a different
+        instant.
+
+        A ``pending`` receipt is not a failure — poll it with
+        :meth:`get_barrier`. An ``uncertain`` one means the check could not be
+        completed; it is neither success nor failure, and taking another
+        barrier will not turn it into either.
+        """
+        if not idempotency_key or not idempotency_key.strip():
+            raise ValueError("idempotency_key is required for a durability barrier; keep it and resend it to recover the same receipt")
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+                               json={}, headers=_volume_idempotency_headers(idempotency_key)))
+
+    async def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
+        """Read one barrier receipt; the server-side wait is capped at 5 s."""
+        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
+            raise ValueError("wait_ms must be an integer from 0 through 5000")
+        return cast("dict[str, Any]", await self._c.request(
+            "GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
+            query={"wait_ms": wait_ms}))
 
     async def get_operation(self, operation_id: str, *, wait_ms: int = 0,
                             timeout: Optional[float] = None) -> dict[str, Any]:

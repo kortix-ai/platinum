@@ -1,0 +1,2 @@
+548ac43d5c0c6855f385c26c69f2e108bbc50af20837f6f13dc13b958a00de12  /mnt/data/fsynced.txt
+{"result":{"ok":true,"stdout":"12263\n","exit_code":0}}

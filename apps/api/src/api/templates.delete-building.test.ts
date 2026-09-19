@@ -113,6 +113,10 @@ const enqueued: any[] = [];
 mock.module('../hostCommandPolicy', () => ({
   enqueueHostCommand: async (args: any) => { enqueued.push(args); return 'cmd_test'; },
   policyFor: () => ({}),
+  // hostsRoute -> migration.ts statically imports stageCloneBudgetS; this mock
+  // replaces the whole module, so the name must exist or the import fails to
+  // link with "Export named 'stageCloneBudgetS' not found in module".
+  stageCloneBudgetS: () => 0,
 }));
 
 const webhooks: any[] = [];

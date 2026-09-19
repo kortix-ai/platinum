@@ -85,7 +85,7 @@ test('#2 archive flow sets state=archived + archive_s3_key atomically (single up
   expect(seg.includes('upd.archiveS3Key'), 'archiveS3Key written into the shared upd object').toBe(true);
 });
 
-test('#2 reconciler converges both drift signatures', () => {
+test('#2 reconciler converges tombstones without archiving failed resumes', () => {
   expect(RECON.includes('reconcileDriftedTombstones'),
     'a reconcileDriftedTombstones sweep must exist').toBe(true);
   const i = RECON.indexOf('async function reconcileDriftedTombstones');
@@ -102,10 +102,8 @@ test('#2 reconciler converges both drift signatures', () => {
   expect(/NOT EXISTS[\s\S]*hc\.sandbox_id = s\.id[\s\S]*hc\.finished_at IS NULL/.test(seg),
     'race-guard waits for every unfinished same-sandbox command').toBe(true);
   expect(seg.includes("op: 'sandbox.delete'"), 're-enqueues host delete to purge on-disk homes').toBe(true);
-  // archive_s3_key set + failed-start → archived.
-  expect(/archive_s3_key IS NOT NULL[\s\S]*state = 'failed-start'[\s\S]*SET state = 'archived'/.test(seg)
-      || /SET state = 'archived'[\s\S]*archive_s3_key IS NOT NULL[\s\S]*failed-start/.test(seg),
-    'converges archive_s3_key + failed-start → archived').toBe(true);
+  // An archive key alone must not make a failed resume's local disk reapable.
+  expect(seg).not.toContain("SET state = 'archived'");
 });
 
 test('#2 the drift sweep runs each reconciler cycle', () => {

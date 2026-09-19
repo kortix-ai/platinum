@@ -1,6 +1,10 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { capabilityLost } from './capabilityLoss';
+import { assertSupportedBunRuntime } from './bunRuntime';
+import { bodyBudgetStats } from './bodyBudget';
+import { proxyAdmissionStats } from './proxyAdmission';
+import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -11,11 +15,13 @@ import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
+import { storageConfinementDenial } from './storageConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, AuthUnavailableError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
+import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
 import { orgMutationCheck, orgMutationCounters } from './orgMutationLimit';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
@@ -40,6 +46,8 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { juicefsRecoveryAdminRoute } from './api/juicefsRecoveryAdmin';
+import { juicefsRecoveryResolveRoute } from './api/juicefsRecoveryResolve';
+import { startJuicefsParkedVolumeNotices } from './juicefsParkedRecovery';
 import { providersRoute } from './api/providers';
 import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
 import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
@@ -56,6 +64,7 @@ import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHos
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
+import { storageNodesAdminRoute, storageNodesInternalRoute } from './api/storageNodes';
 import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
@@ -72,7 +81,7 @@ import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
-import { MAX_REQUEST_BODY_BYTES } from './limits';
+import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
@@ -82,8 +91,10 @@ import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
+import { startStorageNodeStaleWatch } from './storageNodeStaleWatch';
+import { startJuicefsMetaBackupWatch } from './juicefsMetaBackupFreshness';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
@@ -105,6 +116,9 @@ import { workersRoute } from './api/workers';
 
 type Variables = { auth: AuthCtx };
 
+// Streamed file responses are only bounded on Bun >= 1.4.2 (bunRuntime.ts).
+// Refuse to serve below the floor rather than stream unbounded.
+assertSupportedBunRuntime();
 const app = new Hono<{ Variables: Variables }>();
 // Request log — one structured line per NON-CHATTY request.
 //
@@ -287,6 +301,27 @@ app.use('*', async (c: any, next: any) => {
     await brakeShed();
     c.header('Retry-After', String(shedRetryAfterSeconds()));
     return c.json({ error: 'server overloaded, retry shortly', code: 'overloaded' }, 503);
+  }
+  // Memory-admission valve — the OTHER dimension of admission control, and the
+  // one MAX_INFLIGHT (a COUNT gate) structurally cannot cover. The 2026-09-18
+  // heap snapshot proved the OOM-risk bytes are INCOMING request bodies buffered
+  // in Socket._readableState (Bun has no server-side body backpressure), and the
+  // 2026-08 data proved the growth is driven by allocation CHURN, not by the
+  // in-flight count — so a memory climb can outrun the armed handover with
+  // inFlight still in single digits. When the cgroup itself is over the engage
+  // fraction (memoryAdmission.ts), shed customer WRITES (the body flood) so the
+  // swap can land before the kill. Braked for the same reason as the gate above
+  // (a wire-speed refusal sets its own arrival rate and was itself the growth),
+  // and Connection: close so the flood's keep-alive sockets are torn down and
+  // their buffered bodies freed instead of reused for the next write. Reads,
+  // /health and /internal fleet control are never shed (isShedableWrite). AFTER
+  // MAX_INFLIGHT and BEFORE the counter, so a shed request occupies no slot.
+  if (memoryShedEngaged() && isShedableWrite(c.req.method, path)) {
+    countMemoryShed();
+    await brakeShed();
+    c.header('Retry-After', String(shedRetryAfterSeconds()));
+    c.header('Connection', 'close');
+    return c.json({ error: 'server memory-saturated, retry shortly', code: 'overloaded' }, 503);
   }
   inFlight++;
   if (inFlight > inFlightPeak) inFlightPeak = inFlight;
@@ -632,6 +667,26 @@ app.get('/install-cache-node.sh', async (c) => {
   const file = Bun.file(scriptPath);
   if (!(await file.exists())) {
     return c.text('cache-node installer not available on this control plane', 503);
+  }
+  return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
+});
+
+// Storage-node installer, on exactly the same terms as the cache one above and
+// for the same reason: this script embeds no secret, the enrollment stok is
+// pasted separately at a hidden prompt and travels only over stdin, and gating
+// the download would force that token into curl argv to authenticate it —
+// recreating the leak class /install.sh's bootstrap-token gate exists to avoid.
+// ZERO template interpolation and ZERO process.env reads on purpose: this
+// handler must stay a pure byte-for-byte file serve, or it stops being provably
+// secret-free. 503 while the script does not exist yet, which is the honest
+// answer for a subsystem whose node-side half lands separately.
+app.get('/install-storage-node.sh', async (c) => {
+  const path = await import('node:path');
+  const repoRoot = path.resolve(process.cwd(), '..', '..');
+  const scriptPath = path.join(repoRoot, 'infra', 'scripts', 'install-storage-node.sh');
+  const file = Bun.file(scriptPath);
+  if (!(await file.exists())) {
+    return c.text('storage-node installer not available on this control plane', 503);
   }
   return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
 });
@@ -1090,6 +1145,14 @@ HOST_ID_FILE=/etc/platinum/host-id
 # host is invisible to the operator because the failure happens post-reboot.
 REGION=$PT_REGION
 ZONE=$PT_ZONE
+# Anti-spoof ENFORCE from the first boot. secretsCapability() is an AND of the
+# credential path and antispoofEnforcing(); l2Mode() parses an UNSET value as
+# 'audit', so a host installed without this line advertised no org-secret
+# datapath and every /secrets/lease on it answered 503 — prod node-5/6,
+# 2026-09-16, promoted by hand with promote-host-secret-carrier.sh. A fresh host
+# has no guests to grandfather, which is exactly why host-install.sh writes it
+# and why the audit default is wrong here (see OPS.md 6b).
+PT_L2_ISOLATION=enforce
 ${[
   // S3 credentials propagated FROM THE CP at install-time. Without these
   // the host-agent's cas materializer is off and the host can't fetch
@@ -1549,6 +1612,14 @@ const authMiddleware = async (c: any, next: any) => {
     console.warn(`[cache-confinement] ${cacheDenial}`);
     return c.json({ error: 'forbidden', code: 'cache_credential_confined' }, 403);
   }
+  // Storage nodes get their own allow-list rather than joining the cache one.
+  // The two fleets hold different things and a single shared list would make
+  // every route added for one of them reachable by the other.
+  const storageDenial = storageConfinementDenial(auth, c.req.method, path);
+  if (storageDenial) {
+    console.warn(`[storage-confinement] ${storageDenial}`);
+    return c.json({ error: 'forbidden', code: 'storage_credential_confined' }, 403);
+  }
   c.set('auth', auth);
   await next();
 };
@@ -1836,7 +1907,7 @@ app.use('/internal/*', async (c: any, next: any) => {
   // authMiddleware, above) and each of those re-pins it to its own host id via
   // hostSelfGuard. Real admin surfaces under /internal/admin/* stay 'admin'-only
   // because confinement never lets a host credential get this far for them.
-  if (auth?.role !== 'admin' && auth?.role !== 'host' && auth?.role !== 'cache') {
+  if (auth?.role !== 'admin' && auth?.role !== 'host' && auth?.role !== 'cache' && auth?.role !== 'storage') {
     return c.json({ error: 'admin or confined machine credential required' }, 403);
   }
   await next();
@@ -1935,7 +2006,10 @@ app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
+app.route('/v1/admin', storageNodesAdminRoute); // super-admin only — storage fleet enrollment/lifecycle
 app.route('/v1/admin', juicefsRecoveryAdminRoute);
+// super-admin only — discharge a Shared Volume delete parked for manual recovery.
+app.route('/v1/admin', juicefsRecoveryResolveRoute);
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // SDK compatibility endpoints carry their own header-aware authentication and
@@ -2251,6 +2325,10 @@ app.get('/metrics', async (c) => {
   // rate; see that module for what it no longer computes and why.
   const meter = requestMeterDiagnostics();
   const proxyMeter = sandboxProxyMeteringDiagnostics();
+  const runtimeMemory = readHeap();
+  const responseStreams = responseStreamDiagnostics();
+  const bodyTransfers = bodyBudgetStats();
+  const proxyResponses = proxyAdmissionStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2961,6 +3039,36 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_bytes This control plane's cgroup memory.current at the last sample.`,
     `# TYPE platinum_cp_memory_bytes gauge`,
     `platinum_cp_memory_bytes ${memorySnapshot().usedBytes}`,
+    `# HELP platinum_cp_process_rss_bytes Resident set reported by process.memoryUsage, distinct from cgroup memory.current.`,
+    `# TYPE platinum_cp_process_rss_bytes gauge`,
+    `platinum_cp_process_rss_bytes ${runtimeMemory.rss}`,
+    `# HELP platinum_cp_process_external_bytes Native memory attached to JavaScript objects.`,
+    `# TYPE platinum_cp_process_external_bytes gauge`,
+    `platinum_cp_process_external_bytes ${runtimeMemory.external}`,
+    `# HELP platinum_cp_response_transports Streamed response bodies that have not yet closed, errored or been cancelled.`,
+    `# TYPE platinum_cp_response_transports gauge`,
+    `platinum_cp_response_transports{state="active"} ${responseStreams.active}`,
+    `# HELP platinum_cp_body_transfers Streamed file transfer slots: active and waiting now, refused since boot.`,
+    `# TYPE platinum_cp_body_transfers gauge`,
+    `platinum_cp_body_transfers{state="active"} ${bodyTransfers.activeTransfers}`,
+    `platinum_cp_body_transfers{state="waiting"} ${bodyTransfers.transferWaiters}`,
+    `platinum_cp_body_transfers{state="refused"} ${bodyTransfers.transfersRefused}`,
+    `# HELP platinum_cp_body_transfers_refused_org_cap_total Transfers refused because their organization was at its per-org cap.`,
+    `# TYPE platinum_cp_body_transfers_refused_org_cap_total counter`,
+    `platinum_cp_body_transfers_refused_org_cap_total ${bodyTransfers.transfersRefusedOrgCap}`,
+    `# HELP platinum_cp_body_transfers_busiest_org Active plus waiting transfers of the busiest organization (no org label, by design).`,
+    `# TYPE platinum_cp_body_transfers_busiest_org gauge`,
+    `platinum_cp_body_transfers_busiest_org ${bodyTransfers.perOrg[0] ? bodyTransfers.perOrg[0].active + bodyTransfers.perOrg[0].waiting : 0}`,
+    `# HELP platinum_cp_proxy_responses Proxied sandbox responses: admitted and not yet settled now, refused since boot.`,
+    `# TYPE platinum_cp_proxy_responses gauge`,
+    `platinum_cp_proxy_responses{state="active"} ${proxyResponses.active}`,
+    `platinum_cp_proxy_responses{state="refused"} ${proxyResponses.refused}`,
+    `# HELP platinum_cp_proxy_responses_refused_sandbox_cap_total Proxied responses refused because their sandbox was at its per-sandbox cap.`,
+    `# TYPE platinum_cp_proxy_responses_refused_sandbox_cap_total counter`,
+    `platinum_cp_proxy_responses_refused_sandbox_cap_total ${proxyResponses.refusedSandboxCap}`,
+    `# HELP platinum_cp_proxy_responses_busiest_sandbox Active proxied responses of the busiest sandbox (no sandbox label, by design).`,
+    `# TYPE platinum_cp_proxy_responses_busiest_sandbox gauge`,
+    `platinum_cp_proxy_responses_busiest_sandbox ${proxyResponses.busiestSandbox}`,
     `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
     `# TYPE platinum_cp_memory_peak_bytes gauge`,
     `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
@@ -2970,6 +3078,15 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_excursions_total Samples whose climb rate exceeded the excursion threshold.`,
     `# TYPE platinum_cp_memory_excursions_total counter`,
     `platinum_cp_memory_excursions_total ${memorySnapshot().excursions}`,
+    `# HELP platinum_cp_memory_admission_engaged 1 while the memory-admission valve is shedding customer writes to survive a cliff, 0 otherwise. Sustained 1 means the request flood exceeds what the handover can drain — shape it at the edge.`,
+    `# TYPE platinum_cp_memory_admission_engaged gauge`,
+    `platinum_cp_memory_admission_engaged ${memoryAdmissionCounters().engaged ? 1 : 0}`,
+    `# HELP platinum_cp_memory_admission_sheds_total Customer writes (POST/PUT/PATCH /v1/*) refused by the memory-admission valve since boot. /health and /internal are never counted here because they are never shed.`,
+    `# TYPE platinum_cp_memory_admission_sheds_total counter`,
+    `platinum_cp_memory_admission_sheds_total ${memoryAdmissionCounters().sheds}`,
+    `# HELP platinum_cp_memory_admission_episodes_total Distinct engage→release episodes of the valve since boot. Many short episodes = a flood the handover keeps only just losing to.`,
+    `# TYPE platinum_cp_memory_admission_episodes_total counter`,
+    `platinum_cp_memory_admission_episodes_total ${memoryAdmissionCounters().engagements}`,
     `# HELP platinum_cp_memory_sample_age_s Age of the newest memory sample; -1 = the self-watch has never sampled.`,
     `# TYPE platinum_cp_memory_sample_age_s gauge`,
     `platinum_cp_memory_sample_age_s ${memorySnapshot().ageMs < 0 ? -1 : (memorySnapshot().ageMs / 1000).toFixed(1)}`,
@@ -3059,6 +3176,7 @@ app.post('/internal/gc/cas-sweep', async (c) => {
 });
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
+app.route('/internal/storage-nodes', storageNodesInternalRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
@@ -3314,6 +3432,9 @@ regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
   startHostReachabilityProbe();
+  // Keeps `deletion_error` truthful about deletes parked for manual recovery.
+  // Leader-only: it is a fleet-wide sweep over one table, not per-process work.
+  startJuicefsParkedVolumeNotices();
 });
 // Memory self-watch. Deliberately NOT a leader singleton: every colour has its
 // own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08
@@ -3333,6 +3454,18 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// Same watch for the storage fleet. A storage node holds no authoritative
+// bytes, so losing one costs read latency rather than data — but a node that
+// went quiet is still being counted on for placement until something notices.
+// See storageNodeStaleWatch.ts.
+startStorageNodeStaleWatch(() => globalLeader.isLeader());
+
+// Leader-only: the JuiceFS object bucket is unreadable without its metadata, so
+// a metadata backup that quietly stopped turns a healthy-looking filesystem
+// into unrecoverable data. Every pass re-reads the backup prefix rather than a
+// stored verdict, so a fixed backup stops paging at the next tick instead of
+// after a backoff. See juicefsMetaBackupFreshness.ts.
+startJuicefsMetaBackupWatch(() => globalLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.
@@ -3350,9 +3483,13 @@ const server = Bun.serve({
   // Second consumer, added later: this value is also the sandbox preview
   // proxy's effective upstream deadline. Bun aborts req.signal at
   // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort instead of running its own timer. Retuning this number for API
-  // reasons moves that bound too.
-  idleTimeout: 60,
+  // that abort. Once a proxied body is open the timer is suspended and
+  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
+  // value for a silent upstream. Retuning this number moves that bound too.
+  // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
+  // stalled upload gets its 408 before Bun closes the socket, and file
+  // downloads suspend it per request (responseStream.ts).
+  idleTimeout: SERVER_IDLE_TIMEOUT_S,
   // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
   // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
   // is the transport backstop — streamed routes reject oversize earlier on the
@@ -3378,6 +3515,8 @@ const server = Bun.serve({
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+    // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
+    bindServerRequest(reqWithPeer, req);
 
     // Admission control. This is the ONLY choke point that also covers the
     // pre-Hono short-circuits below (e2b hosts, sandbox preview, terminal
@@ -3480,7 +3619,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal);
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 
@@ -3512,7 +3651,7 @@ const server = Bun.serve({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal);
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
     }
 

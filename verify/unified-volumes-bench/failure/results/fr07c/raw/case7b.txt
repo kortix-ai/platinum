@@ -1,0 +1,4 @@
+volume state/attachment_count with the VM dead: available/1
+attach attempt on that reading:
+500
+{"error":"duplicate key value violates unique constraint \"volume_attachments_one_live_rw_per_legacy_volume_uq\"","code":"internal"}

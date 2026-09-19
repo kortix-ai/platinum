@@ -1,0 +1,60 @@
+[Unit]
+Description=Platinum storage node read accelerator
+After=network-online.target
+Wants=network-online.target
+OnFailure=platinum-storage-agent-alert.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# The installer creates this locked service account and makes only its
+# node-scoped control credential, its two 0600 S3 credential carriers, and its
+# cache directory readable by it. It owns no login shell and no home.
+User=platinum-storage
+Group=platinum-storage
+# The agent reads PT_STORAGE_NODE_ENABLED from here and exits 0 when it is not
+# 1. Turning the accelerator off is one line in this file plus a restart; there
+# is nothing to drain and nothing to migrate, because the node holds no
+# authoritative state.
+EnvironmentFile=/etc/platinum/storage-agent.env
+ExecStart=/usr/local/bin/platinum-storage-agent
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+StateDirectory=platinum-storage-agent
+StateDirectoryMode=0700
+
+# The installer adds a validated, mount-specific ReadWritePaths directive in
+# /etc/systemd/system/platinum-storage-agent.service.d/20-storage.conf. The
+# base unit can therefore make the remainder of the machine read-only.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+LimitNOFILE=1048576
+TasksMax=2048
+MemoryAccounting=true
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

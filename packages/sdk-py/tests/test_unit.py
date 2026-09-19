@@ -149,6 +149,62 @@ def test_share_removed_from_surface():
     assert not hasattr(AsyncSandbox(AsyncPlatinum(token="t", api_url="http://t"), "sbx_x"), "share")
 
 
+def test_volume_capacity_policy_is_read_not_assumed():
+    """A client constant drifts the moment an operator moves the limit."""
+    seen = []
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json={
+            "capacity": {"default_gib": 5, "max_gib": 64, "unit": "GiB",
+                         "default_bytes": 5368709120, "max_bytes": 68719476736},
+            "permitted": {"local": True, "shared": True, "juicefs": False},
+        })
+    dn = make_client(handler)
+    policy = dn.volumes.limits()
+    assert seen[0] == ("GET", "/v1/volumes/limits")
+    assert policy["capacity"]["max_gib"] == 64
+    # A GiB is 2**30 bytes, everywhere.
+    assert platinum.VOLUME_GIB_BYTES == 1073741824
+    assert platinum.volume_gib_to_bytes(5) == 5368709120
+    assert policy["capacity"]["default_bytes"] == platinum.volume_gib_to_bytes(5)
+
+
+def test_volume_size_gib_and_create_alias():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content) if req.content else None)
+        return httpx.Response(201, json={"id": "vol_1", "size_gb": 5, "capacity": {"gib": 5, "bytes": 5368709120}})
+    dn = make_client(handler)
+    dn.volumes.create("data", type="local", size_gib=5)
+    assert seen[0] == {"name": "data", "type": "local", "size_gb": 5}
+    # Both spellings, disagreeing, is a volume of the wrong size: refuse it
+    # rather than silently picking a winner.
+    with pytest.raises(PlatinumError):
+        dn.volumes.create("data", type="local", size_gb=4, size_gib=5)
+    assert platinum.volume_size_gib({"capacity": {"gib": 20}, "size_gb": 20}) == 20
+    # An older control plane sends only the frozen field; it means the same.
+    assert platinum.volume_size_gib({"size_gb": 20}) == 20
+
+
+def test_async_volume_limits_mirrors_the_sync_client():
+    """The two halves must not drift: same route, same shape."""
+    seen = []
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json={"capacity": {"default_gib": 5, "max_gib": 5, "unit": "GiB",
+                                                      "default_bytes": 5368709120, "max_bytes": 5368709120},
+                                         "permitted": {"local": True, "shared": False, "juicefs": False}})
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(handler)) as dn:
+            return await dn.volumes.limits()
+    policy = run(go())
+    assert seen[0] == ("GET", "/v1/volumes/limits")
+    assert policy["capacity"]["unit"] == "GiB"
+    assert inspect.signature(AsyncPlatinum(token="t", api_url="http://t").volumes.create).parameters.keys() \
+        == inspect.signature(Platinum(token="t", api_url="http://t").volumes.create).parameters.keys()
+
+
 def test_shared_volumes_named_create_attachment_and_file_routes():
     seen = []
     def handler(req):

@@ -17,6 +17,7 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { SERVER_IDLE_TIMEOUT_S } from './limits';
 
 const SERVER = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
 const TERM_TAB = (() => {
@@ -28,10 +29,12 @@ const TERM_TAB = (() => {
   } catch { return ''; }
 })();
 
+// Bun.serve's idleTimeout is either a literal or the shared constant; either
+// way the value the server runs with is what the keepalive is fenced against.
 const idleTimeoutSeconds = (): number => {
-  const m = SERVER.match(/idleTimeout:\s*(\d+)/);
+  const m = SERVER.match(/idleTimeout:\s*(\d+|SERVER_IDLE_TIMEOUT_S)\b/);
   expect(m, 'Bun.serve must set an explicit idleTimeout').toBeTruthy();
-  return Number(m![1]);
+  return m![1] === 'SERVER_IDLE_TIMEOUT_S' ? SERVER_IDLE_TIMEOUT_S : Number(m![1]);
 };
 
 const keepAlivePeriodMs = (): number => {

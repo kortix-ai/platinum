@@ -3627,6 +3627,17 @@ type juicefsAttachmentMeta struct {
 	// never affect a newer reattach with the same attachment ID.
 	AttachEpoch int64  `json:"attachEpoch,omitempty"`
 	OperationID string `json:"operationId"`
+	// GitWorkspaceID names the CP-minted Git workspace this attachment exports.
+	//
+	// A Git worktree is an ordinary RW JuiceFS attachment whose subpath is
+	// `workspaces/<id>`, but nothing else creates that directory: the host-side
+	// workspace bootstrap only runs once the CP has proof of a live guest
+	// export, so an attach that merely opens the subpath can never succeed on a
+	// first create. When this field is set, and only then, the attach creates
+	// exactly that one CP-derived directory before exporting it. The subpath
+	// still has to match, and the directory is still made and opened beneath the
+	// authorized volume with openat2 — this widens nothing the guest controls.
+	GitWorkspaceID string `json:"gitWorkspaceId,omitempty"`
 }
 
 // juicefsAttachmentIdentityMatches deliberately excludes the live directory
@@ -3646,7 +3657,8 @@ func juicefsAttachmentIdentityMatches(a, b juicefsAttachmentMeta) bool {
 		a.Mode == b.Mode &&
 		a.NamespaceFingerprint == b.NamespaceFingerprint &&
 		a.VolumeGeneration == b.VolumeGeneration &&
-		a.AttachEpoch == b.AttachEpoch
+		a.AttachEpoch == b.AttachEpoch &&
+		a.GitWorkspaceID == b.GitWorkspaceID
 }
 
 // The control-plane DB stores generations numerically, while persisted host
@@ -3655,13 +3667,17 @@ func juicefsAttachmentIdentityMatches(a, b juicefsAttachmentMeta) bool {
 func (m *juicefsAttachmentMeta) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		AttachmentID, VolumeID, OrganizationID, SandboxID, MountPath, Subpath, Mode, NamespaceFingerprint, OperationID string
+		GitWorkspaceID                                                                                                 string
 		QuotaBytes, InodeQuota, AttachEpoch                                                                            int64
 		VolumeGeneration                                                                                               json.RawMessage `json:"volumeGeneration"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	*m = juicefsAttachmentMeta{AttachmentID: raw.AttachmentID, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, NamespaceFingerprint: raw.NamespaceFingerprint, QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota, AttachEpoch: raw.AttachEpoch, OperationID: raw.OperationID}
+	// This decoder rebuilds the struct field by field, so anything left out of
+	// it is silently dropped rather than rejected. Every field the attachment
+	// carries has to be listed here as well as on the struct.
+	*m = juicefsAttachmentMeta{AttachmentID: raw.AttachmentID, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, NamespaceFingerprint: raw.NamespaceFingerprint, QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota, AttachEpoch: raw.AttachEpoch, OperationID: raw.OperationID, GitWorkspaceID: raw.GitWorkspaceID}
 	generation, err := juicefsCanonicalDecimal(raw.VolumeGeneration)
 	if err != nil {
 		return err
@@ -5318,6 +5334,27 @@ func juicefsSummaryLogicalUsage(row []string) (logicalBytes, inodes int64, err e
 	return logicalBytes, inodes, nil
 }
 
+// validateJuiceFSGitWorkspaceAttachment fails closed on any attachment that
+// claims a Git workspace identity without being one. The declaration is only
+// ever honoured for the exact `workspaces/<id>` subpath the control plane
+// derives from the workspace ID, and only for a writable export: nothing else
+// may reach the workspace-creating attach branch.
+func validateJuiceFSGitWorkspaceAttachment(meta juicefsAttachmentMeta) error {
+	if meta.GitWorkspaceID == "" {
+		return nil
+	}
+	if err := validateSharedID("git_workspace_id", meta.GitWorkspaceID); err != nil {
+		return err
+	}
+	if meta.Subpath != "workspaces/"+meta.GitWorkspaceID {
+		return errors.New("JuiceFS Git workspace attachment subpath does not match its workspace identity")
+	}
+	if meta.Mode != "rw" {
+		return errors.New("JuiceFS Git workspace attachment must be writable")
+	}
+	return nil
+}
+
 func validateJuiceFSIDs(values map[string]string) error {
 	for label, v := range values {
 		if err := validateSharedID(label, v); err != nil {
@@ -6555,6 +6592,9 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 	if meta.Mode != "ro" && meta.Mode != "rw" {
 		return nil, errors.New("mode must be ro or rw")
 	}
+	if err := validateJuiceFSGitWorkspaceAttachment(meta); err != nil {
+		return nil, err
+	}
 	if meta.AttachEpoch < 1 || meta.AttachEpoch > int64(juicefsMetricsMaxCounter) {
 		return nil, errors.New("JuiceFS attach epoch is required and must be a safe positive integer")
 	}
@@ -6644,6 +6684,22 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 	}
 	removeAttachmentFence := func() error {
 		return juicefsRemoveRWAttachmentMarker(c, meta.OrganizationID, meta.VolumeID, meta.AttachmentID)
+	}
+	// A Git worktree's subpath is created here, under the same cross-host write
+	// fence as the export itself, because no earlier operation can have made it:
+	// the workspace bootstrap deliberately waits for a proven guest export. The
+	// directory is derived entirely from CP-fenced identity and made with the
+	// same confined openat2 walk the bootstrap uses, so this is the ordering fix
+	// and not a relaxation of the subpath boundary.
+	if meta.GitWorkspaceID != "" {
+		if !juicefsGitRuntimeHealthy(c) {
+			return nil, errors.Join(errors.New("Development JuiceFS Git capability is unavailable"), removeAttachmentFence())
+		}
+		workspace, wErr := ensureJuiceFSGitWorkspace(c, meta.OrganizationID, meta.VolumeID, meta.GitWorkspaceID)
+		if wErr != nil {
+			return nil, errors.Join(wErr, removeAttachmentFence())
+		}
+		workspace.Close()
 	}
 	source, err := openJuiceFSConfinedExport(c, meta)
 	if err != nil {

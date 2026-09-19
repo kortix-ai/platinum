@@ -42,9 +42,9 @@ const (
 	// upload workers (PT_CAS_PARALLELISM is 64 on a compute host), so a single
 	// host could hold 64 concurrent writes against one node — while its reads,
 	// which matter far more, were politely limited to eight. Eight is not a
-	// throughput ceiling here: a fill that loses the slot is dropped rather
-	// than queued, because the content is already durable in S3 and the read
-	// path refills L2 on the first miss.
+	// throughput ceiling here: fills wait for a slot within their existing
+	// write budget. Dropping immediately discards fresh chunks just because
+	// healthy upload workers briefly outnumber the slots.
 	defaultProducerWritesPerEndpoint = 8
 	defaultOpenAfter                 = 3
 	defaultOpenFor                   = 30 * time.Second
@@ -159,8 +159,8 @@ type Config struct {
 	// overloaded accelerator fails open without manufacturing breaker failures.
 	MaxConcurrentReadsPerEndpoint int
 	// MaxConcurrentProducerWritesPerEndpoint is the read bound's counterpart for
-	// fills. A fill that cannot get in is dropped, not queued: it is best-effort
-	// work whose content is already authoritative in S3.
+	// fills. Admission and transfer share FillTimeout; a fill that exhausts its
+	// admission budget is suppressed without marking the endpoint unhealthy.
 	MaxConcurrentProducerWritesPerEndpoint int
 	// jitterSource replaces the per-client random source that spreads
 	// suppression windows. Unexported on purpose: it is a determinism hook for
@@ -833,19 +833,31 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	if !ep.availableForFill(time.Now()) {
 		return errFillSuppressed
 	}
-	// Per-endpoint write admission, the mirror of the read semaphore in
-	// GetVerified. Reads wait for their slot because a resume has nothing better
-	// to do; a fill takes what is free or gives up, which is why this is a
-	// suppression rather than an error — nothing failed, the write was never
-	// offered.
+	// Admission and HTTP share one budget. Callers already own these bytes:
+	// waiting adds no queue/copy and keeps both the endpoint concurrency cap
+	// and background fill byte cap intact. A busy healthy slot is not evidence
+	// that this chunk should be omitted from L2.
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
 	select {
 	case ep.writes <- struct{}{}:
 		defer func() { <-ep.writes }()
-	default:
+	case <-ctx.Done():
+		if err := parent.Err(); err != nil {
+			return err
+		}
+		return errFillSuppressed
+	case <-c.ctx.Done():
 		return errFillSuppressed
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
-	defer cancel()
+	// Another in-flight fill may have opened suppression while we waited.
+	// Also resolve cancellation if both it and the slot were ready in select.
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil || c.ctx.Err() != nil || !ep.availableForFill(time.Now()) {
+		return errFillSuppressed
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, chunkURL(ep.base, fill.sha), bytes.NewReader(fill.blob))
 	if err != nil {
 		return err

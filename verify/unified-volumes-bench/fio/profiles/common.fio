@@ -1,0 +1,17 @@
+# Shared settings for every uvbench fio profile.
+#
+# These profiles characterize the RAW DEVICE. They are not end-to-end volume numbers and
+# must never be presented next to one. A device that services a 4k fsync write in 80 us
+# says nothing about what a Shared Volume write costs.
+[global]
+directory=${UVBENCH_DIR}
+filename_format=uvbench-${UVBENCH_RUNID}.$jobnum
+size=${UVBENCH_SIZE}
+ioengine=libaio
+direct=1
+group_reporting=1
+runtime=${UVBENCH_RUNTIME}
+time_based=1
+ramp_time=10
+percentile_list=50:95:99:99.9
+unlink=1

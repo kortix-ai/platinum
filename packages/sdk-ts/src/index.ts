@@ -221,7 +221,18 @@ export interface VolumeCreateSpec {
   type?: VolumeType;
   /** Local is the only Local driver; Shared must choose object_fuse or juicefs explicitly for new integrations. */
   driver?: VolumeDriver;
+  /**
+   * Capacity in GiB (2^30 bytes). The wire field is `size_gb` and the `gb` is a
+   * frozen legacy spelling — it has always meant gibibytes, never 10^9 bytes.
+   * Prefer `sizeGiB`, which is the same value under a name that says so.
+   */
   size_gb?: number;
+  /**
+   * Capacity in GiB (2^30 bytes). Serialized as `size_gb`, which means the same
+   * thing; this is the spelling to reach for in new code. Supplying both is a
+   * ValidationError rather than a silent winner.
+   */
+  sizeGiB?: number;
   /** Required for driver='juicefs'. This is the logical inode hard quota. */
   inode_quota?: number;
   /** Local Volume default mount path; Shared Volumes set it per attachment. */
@@ -241,18 +252,20 @@ export interface VolumeAttachment {
   mode: VolumeMode;
   driver?: VolumeDriver | null;
   /**
-   * What this mount actually guarantees. Sent for `juicefs` attachments, where
-   * two sandboxes appending to one file silently lose and tear writes and
-   * `flock`/`fcntl` are not visible inside a guest. Give each concurrent writer
-   * its own file.
+   * What this mount actually guarantees. Sent for EVERY storage implementation,
+   * because a missing answer was being read as a guarantee.
+   *
+   * On the shared paths, two sandboxes appending to one file silently lose and
+   * tear writes, and `flock`/`fcntl` are not visible inside a guest — so the
+   * usual workaround for the first problem is unavailable too. Give each
+   * concurrent writer its own file.
+   *
+   * A host-local volume is an ordinary POSIX filesystem inside its one guest,
+   * so appends and locks behave normally; `attachment_model: 'single-writer'`
+   * says there is never a second writer rather than claiming a sharing
+   * guarantee it does not offer.
    */
-  consistency?: {
-    model: 'close-to-open' | string;
-    atomic_append: boolean;
-    advisory_locks: boolean;
-    shared_file_writes: 'unsafe' | string;
-    safe_pattern: string;
-  };
+  consistency?: VolumeConsistency;
   state: 'pending' | 'attached' | 'detaching' | 'detached' | 'failed' | string;
   error?: string | null;
   attached_at?: string | null;
@@ -261,11 +274,192 @@ export interface VolumeAttachment {
   updated_at?: string;
 }
 
+/** What a mounted volume actually guarantees. Reported for every driver. */
+export interface VolumeConsistency {
+  model: 'close-to-open' | 'whole-object-replace' | 'posix' | string;
+  atomic_append: boolean;
+  advisory_locks: boolean;
+  shared_file_writes: 'unsafe' | 'single-writer' | string;
+  /** Whether more than one live read-write attachment can exist at once. */
+  attachment_model: 'single-writer' | 'multi-writer' | string;
+  safe_pattern: string;
+}
+
+/**
+ * The effective, organization-scoped capacity policy — read it instead of
+ * hardcoding a maximum. A client-side constant drifts the moment the
+ * server-side limit moves, and the customer then meets the ceiling as a failed
+ * request rather than as a disabled control.
+ */
+export interface VolumeLimits {
+  capacity: {
+    /** What a create form should pre-fill, in GiB (2^30 bytes). Advisory. */
+    default_gib: number;
+    /** Largest capacity a create, or a resize that GROWS a volume, may ask for. */
+    max_gib: number;
+    unit: 'GiB';
+    default_bytes: number;
+    max_bytes: number;
+  };
+  /** What this organization is granted, by storage implementation. */
+  permitted: { local: boolean; shared: boolean; juicefs: boolean };
+  [key: string]: unknown;
+}
+
+/** The refusal body returned with 413 when a request exceeds the maximum. */
+export interface VolumeCapacityErrorBody {
+  error: string;
+  code: 'volume_capacity_above_max';
+  requested_gib: number;
+  max_gib: number;
+  unit: 'GiB';
+}
+
+/**
+ * WHERE AN ACKNOWLEDGED WRITE HAS ACTUALLY LANDED — and what is NOT true of it.
+ *
+ * Three words, used identically everywhere this SDK reports a durability
+ * state, so one cannot be taken for another:
+ *
+ *   buffered    bytes written but not yet closed or fsynced. `not-observable`:
+ *               nothing in the API can see a sandbox's page cache, so these are
+ *               never counted, never covered by a barrier, and never reported
+ *               as zero.
+ *   durable     a closed/fsynced write the storage accepted.
+ *   replicated  `unavailable`. One region, one bucket, one copy. Reported as a
+ *               state rather than as 0 or by omission, because an omitted field
+ *               reads as "fine" and a 0 reads as a counter that might move.
+ */
+export interface VolumeDurability {
+  class: 'remote-object-store' | 'single-machine-disk' | string;
+  /** What is true the moment close()/fsync() returns. */
+  acknowledged_writes: string;
+  replicated: 'unavailable' | string;
+  scope: 'single-region-single-bucket' | 'single-machine' | string;
+  buffered_writes: 'not-observable' | string;
+  /** Always false. No barrier, checkpoint or restore point captures every file
+   *  of a volume at one instant. */
+  atomic_multi_file_snapshot: boolean;
+  /** False when there is no remote durable store to verify against; a barrier
+   *  is then refused with `volume_barrier_unsupported` rather than issued. */
+  barrier_supported: boolean;
+  verification: 'barrier' | 'unavailable' | string;
+}
+
+/** One covered attachment, frozen into a receipt at the instant it was taken. */
+export interface VolumeBarrierAttachment {
+  attachment_id: string;
+  sandbox_id: string;
+  host_id?: string | null;
+  mount_path: string;
+  mode: string;
+  state_at_barrier: string;
+  /** Filled in when the receipt settles: whether the machine serving this
+   *  attachment still reports the storage binding the control plane holds. */
+  verification?: 'confirmed' | 'unconfirmed' | string;
+  reason?: string | null;
+}
+
+/**
+ * A DURABILITY BARRIER RECEIPT.
+ *
+ * It is not a flush. An acknowledged close()/fsync() is already accepted by
+ * the durable store, so there is nothing to drain: the receipt IDENTIFIES what
+ * is covered — one volume, one generation, and the read-write attachments live
+ * at the instant it was accepted — and records whether that coverage could be
+ * confirmed. It takes no lock and blocks no writer, and it is never widened to
+ * cover writes made afterwards.
+ *
+ * `state` is never optimistic. `uncertain` means the check could not be
+ * completed (an unreachable machine, a timeout); it is neither success nor
+ * failure, and it must not be retried as though it were either.
+ */
+export interface VolumeBarrier {
+  barrier_id: string;
+  volume_id: string;
+  /** A restore moves the volume generation and supersedes this receipt. */
+  generation: number;
+  state: 'pending' | 'settled' | 'failed' | 'uncertain' | string;
+  /** The verbatim coverage statement: `accepted_at`, the buffered/durable/
+   *  replicated states, what is excluded, and what is not implied. */
+  covers: Record<string, unknown>;
+  attachments_at_barrier: VolumeBarrierAttachment[];
+  /** A stable code, never prose. Null once settled. */
+  reason?: string | null;
+  created_at: string;
+  settled_at?: string | null;
+  poll_after_ms?: number | null;
+}
+
+/** One live read-write attachment's write state. */
+export interface VolumeSyncAttachment {
+  attachment_id: string;
+  sandbox_id: string;
+  host_id?: string | null;
+  mount_path: string;
+  mode: string;
+  state: string;
+  writes: { buffered: string; durable: string; replicated: string };
+  verification: 'confirmed' | 'unconfirmed' | string;
+  reason?: string | null;
+}
+
+/**
+ * Durability status for a volume.
+ *
+ * `state` is `verified` if and ONLY if a SETTLED barrier receipt of the
+ * volume's CURRENT generation proves it. A healthy attachment is not proof; a
+ * receipt from before a restore is not proof either, and is reported as
+ * `last_settled_barrier.current: false`. `unverifiable` means the volume has
+ * no remote durable store to verify against.
+ */
+export interface VolumeSyncStatus {
+  volume_id: string;
+  generation: number;
+  durability: VolumeDurability;
+  state: 'verified' | 'verifying' | 'unverified' | 'uncertain' | 'unverifiable' | string;
+  /** The instant a current-generation receipt proved coverage through. Null
+   *  whenever `state` is not `verified`. */
+  verified_through?: string | null;
+  last_settled_barrier?: {
+    barrier_id: string; generation: number; settled_at: string | null;
+    covers_through: string | null; current: boolean;
+  } | null;
+  pending_barrier_id?: string | null;
+  attachments: VolumeSyncAttachment[];
+  error?: { code: string; barrier_id: string; state: string } | null;
+  caveat?: string;
+}
+
 export interface Volume {
   id: string;
   name: string;
   type: VolumeType;
   driver: VolumeDriver;
+  /**
+   * The one customer-facing product word. Everything created since the storage
+   * products were unified is `'volume'`, whichever implementation serves it.
+   * The two legacy values mark rows written earlier whose behaviour differs in
+   * ways a UI must be able to show — badge them, do not name the engine.
+   */
+  kind?: 'volume' | 'local-legacy' | 'shared-object-legacy' | string;
+  /**
+   * Whether this volume constrains where its sandbox can run. `reason` is a
+   * stable code, not display text: `single_host_backed` means the bytes live
+   * on one machine, so a sandbox mounting it is scheduled there.
+   */
+  placement?: { pinned: boolean; reason?: 'single_host_backed' | string };
+  /** Declared capacity. `gib` is 2^30 bytes; `bytes` saves you the arithmetic. */
+  capacity?: { gib: number; bytes: number };
+  /** What this volume guarantees once mounted. Present for every driver. */
+  consistency?: VolumeConsistency;
+  /** Where an acknowledged write has actually landed. Present for every driver. */
+  durability?: VolumeDurability;
+  /**
+   * Declared capacity in GiB (2^30 bytes), despite the `gb` in this frozen wire
+   * name. Identical to `capacity.gib`. Use {@link volumeSizeGiB} to read it
+   * under a name that states the unit.
+   */
   size_gb: number;
   state: string;
   host_id?: string | null;
@@ -905,6 +1099,36 @@ export function serializeVolumeAttachment(entry: VolumeAttachmentSpec): Record<s
   return out;
 }
 
+/**
+ * Capacity in GiB (2^30 bytes), read under a name that states its unit.
+ *
+ * Prefers `capacity.gib` and falls back to the frozen `size_gb` wire field,
+ * which means the same thing and is what an older control plane sends.
+ */
+export function volumeSizeGiB(volume: Pick<Volume, 'size_gb'> & { capacity?: { gib?: number } }): number {
+  const fromCapacity = volume.capacity?.gib;
+  return typeof fromCapacity === 'number' ? fromCapacity : volume.size_gb;
+}
+
+/** GiB (2^30 bytes) → bytes, so no caller reaches for 10^9 by accident. */
+export function volumeGiBToBytes(gib: number): number {
+  return gib * (1024 ** 3);
+}
+
+/**
+ * `sizeGiB` and `size_gb` name the same number. Serialize exactly one, and
+ * refuse rather than pick a winner when a caller sends both with different
+ * values — a silent choice there is a volume of the wrong size.
+ */
+export function serializeVolumeCreateSpec(spec: VolumeCreateSpec): Record<string, unknown> {
+  const { sizeGiB, ...rest } = spec;
+  if (sizeGiB === undefined) return { ...rest };
+  if (rest.size_gb !== undefined && rest.size_gb !== sizeGiB) {
+    throw new ValidationError(0, undefined, 'volume create received both sizeGiB and size_gb with different values; they are the same field (GiB, 2^30 bytes)', 'invalid_volume_size');
+  }
+  return { ...rest, size_gb: sizeGiB };
+}
+
 function toAttachedSecret(raw: unknown): AttachedSecret {
   const r = (raw ?? {}) as Record<string, unknown>;
   const alias = str(r.alias) || str(r.env_name);
@@ -1461,7 +1685,16 @@ export class Platinum {
    * their idempotency key before I/O; this SDK never mints a retry identity. */
   readonly volumes = {
     create: async (spec: VolumeCreateSpec, opts?: VolumeIdempotencyOptions): Promise<Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation> =>
-      this.request('POST', '/v1/volumes', spec, { headers: volumeIdempotencyHeaders(opts) }),
+      this.request('POST', '/v1/volumes', serializeVolumeCreateSpec(spec), { headers: volumeIdempotencyHeaders(opts) }),
+    /**
+     * The effective capacity policy for this organization, resolved server-side
+     * by the same function admission uses. Read this rather than hardcoding a
+     * maximum: a client constant drifts the moment an operator moves the limit.
+     * Exceeding `capacity.max_gib` returns 413 `volume_capacity_above_max` with
+     * the requested and permitted sizes on the error body.
+     */
+    limits: async (): Promise<VolumeLimits> =>
+      this.request('GET', '/v1/volumes/limits'),
     list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
       this.request('GET', '/v1/volumes', undefined, { query: {
         include_deleted: opts?.includeDeleted ? 'true' : undefined,
@@ -1513,6 +1746,47 @@ export class Platinum {
         this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
       delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
         this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+    },
+    /**
+     * Durability: what is safe, and how you would know.
+     *
+     * A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
+     * is already accepted by the durable store, so there is nothing to drain:
+     * the receipt names exactly what it covers and records whether that
+     * coverage could be confirmed. It blocks no writer.
+     */
+    sync: {
+      /** Per-attachment write state, the volume's durability class, and the
+       *  last receipt that proved anything. Reports `verified` only when a
+       *  settled receipt of the CURRENT generation says so. */
+      status: async (id: string): Promise<VolumeSyncStatus> =>
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/sync`),
+      /**
+       * Take a barrier. The idempotency key is REQUIRED and this SDK never
+       * mints one: a receipt is something you keep and quote later, so a lost
+       * response has to recover the SAME receipt rather than take a second one
+       * covering a different instant.
+       *
+       * A `pending` receipt is not a failure — poll it with
+       * {@link barrierStatus}. An `uncertain` one means the check could not be
+       * completed; it is neither success nor failure, and taking another
+       * barrier will not make it either.
+       */
+      barrier: async (id: string, opts: { idempotencyKey: string }): Promise<VolumeBarrier> => {
+        const headers = volumeIdempotencyHeaders(opts);
+        if (!headers['idempotency-key']) {
+          throw new ValidationError(0, undefined, 'idempotencyKey is required for a durability barrier; keep it and resend it to recover the same receipt', 'idempotency_key_required');
+        }
+        return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers`, {}, { headers });
+      },
+      /** Read one receipt. `waitMs` long-polls server-side for at most 5000 ms. */
+      barrierStatus: async (id: string, barrierId: string, opts?: { waitMs?: number }): Promise<VolumeBarrier> => {
+        const waitMs = opts?.waitMs;
+        if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
+          throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
+        }
+        return this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers/${resourceIdSegment(barrierId, 'barrier id')}`, undefined, { query: { wait_ms: waitMs } });
+      },
     },
     /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
     usage: {

@@ -1,0 +1,5 @@
+[uvbench-rand-read-4k]
+rw=randread
+bs=4k
+iodepth=64
+numjobs=4

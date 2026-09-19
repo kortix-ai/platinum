@@ -270,24 +270,131 @@ export const COMPONENTS: Record<string, JSON> = {
       error: { type: ['string', 'null'] }, attached_at: { type: ['string', 'null'] }, detached_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, updated_at: { type: 'string' },
       consistency: { $ref: '#/components/schemas/VolumeAttachmentConsistency' },
+      durability: { $ref: '#/components/schemas/VolumeDurability' },
     },
     required: ['id', 'volume_id', 'sandbox_id', 'mount_path', 'subpath', 'mode', 'state', 'created_at', 'updated_at'],
   },
   VolumeAttachmentConsistency: {
     type: 'object',
     description:
-      'What this mount actually guarantees. Present for driver=juicefs, where two sandboxes writing one file '
-      + 'silently lose and tear writes: appends are not atomic between clients, and flock/fcntl do not reach '
-      + 'the guest across virtio-fs. Absent for drivers that hold one live read-write attachment per volume.',
+      'What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer '
+      + 'was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear '
+      + 'writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the '
+      + 'virtio-fs re-export does not negotiate the FUSE lock operations. A host-local volume is an ordinary POSIX '
+      + 'filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing '
+      + 'guarantee it does not offer: exactly one live read-write attachment exists per volume.',
     properties: {
-      model: { type: 'string', enum: ['close-to-open'] },
+      model: { type: 'string', enum: ['close-to-open', 'whole-object-replace', 'posix'] },
       atomic_append: { type: 'boolean' },
       advisory_locks: { type: 'boolean' },
-      shared_file_writes: { type: 'string', enum: ['unsafe'] },
+      shared_file_writes: { type: 'string', enum: ['unsafe', 'single-writer'] },
+      attachment_model: { type: 'string', enum: ['single-writer', 'multi-writer'], description: 'Whether more than one live read-write attachment can exist at once.' },
       safe_pattern: { type: 'string' },
     },
-    required: ['model', 'atomic_append', 'advisory_locks', 'shared_file_writes', 'safe_pattern'],
+    required: ['model', 'atomic_append', 'advisory_locks', 'shared_file_writes', 'attachment_model', 'safe_pattern'],
     additionalProperties: false,
+  },
+  VolumeDurability: {
+    type: 'object',
+    description:
+      'Where an acknowledged write to this volume has actually landed, and what is deliberately NOT true of it. '
+      + 'Published on every volume: silence here was being read as "it is replicated somewhere". '
+      + '`replicated` is the state `unavailable` — one region, one bucket, one copy — reported as a state rather '
+      + 'than as 0 or by omission, because an omitted field reads as fine and a 0 reads as a counter that might move. '
+      + '`buffered_writes` is `not-observable`: nothing in the API can see a sandbox\u2019s page cache, so bytes written '
+      + 'but not yet closed or fsynced are never counted, never covered, and never reported as zero. '
+      + '`atomic_multi_file_snapshot` is always false: no barrier, checkpoint or restore point captures every file of a '
+      + 'volume at one instant, and none of them makes a database data directory on a shared volume crash-safe.',
+    properties: {
+      class: { type: 'string', enum: ['remote-object-store', 'single-machine-disk'] },
+      acknowledged_writes: { type: 'string', enum: ['accepted-by-the-remote-object-store', 'written-to-one-machines-disk'], description: 'What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.' },
+      replicated: { type: 'string', enum: ['unavailable'] },
+      scope: { type: 'string', enum: ['single-region-single-bucket', 'single-machine'] },
+      buffered_writes: { type: 'string', enum: ['not-observable'] },
+      atomic_multi_file_snapshot: { type: 'boolean', enum: [false] },
+      barrier_supported: { type: 'boolean', description: 'False when there is no remote durable store to verify against; POST /v1/volumes/{id}/barriers then returns 409 volume_barrier_unsupported rather than inventing a receipt.' },
+      verification: { type: 'string', enum: ['barrier', 'unavailable'] },
+    },
+    required: ['class', 'acknowledged_writes', 'replicated', 'scope', 'buffered_writes', 'atomic_multi_file_snapshot', 'barrier_supported', 'verification'],
+    additionalProperties: false,
+  },
+  VolumeBarrier: {
+    type: 'object',
+    description:
+      'A durability barrier receipt. It is NOT a flush: an acknowledged close()/fsync() on this deployment has '
+      + 'already been accepted by the durable store, so there is no staging queue to drain. It is a verification '
+      + 'primitive that identifies exactly what it covers \u2014 one volume, one generation, and the live read-write '
+      + 'attachments frozen at the instant it was accepted \u2014 and records whether that coverage could be confirmed. '
+      + 'It covers writes CLOSED OR FSYNCED BEFORE `covers.accepted_at`; it never covers bytes still in a '
+      + 'sandbox\u2019s page cache, and it is never widened to cover writes other attachments made afterwards. It '
+      + 'takes no lock and blocks no writer. A checkpoint or restore point receipt is a different thing and is not a '
+      + 'capture of every write to the volume.',
+    properties: {
+      barrier_id: { type: 'string' },
+      volume_id: { type: 'string' },
+      generation: { type: 'integer', minimum: 1, description: 'The volume generation this receipt is bound to. A restore moves the generation and supersedes the receipt.' },
+      state: { type: 'string', enum: ['pending', 'settled', 'failed', 'uncertain'], description: '`uncertain` is a first-class outcome: a check that could not be completed \u2014 including a timeout \u2014 is reported as uncertain, never as failed and never as success.' },
+      covers: { type: 'object', description: 'The verbatim coverage statement, stored on the receipt so an old receipt re-reads exactly as issued. Carries accepted_at, the buffered/durable/replicated states, what is excluded, and what is not implied.' },
+      attachments_at_barrier: { type: 'array', items: ref('VolumeBarrierAttachment') },
+      reason: { type: ['string', 'null'], enum: ['storage_binding_unconfirmed', 'machine_unreachable', 'storage_recovery_in_progress', 'generation_advanced', 'volume_deleted', 'settle_window_elapsed', null], description: 'A stable code, never prose and never machine detail. Null once settled.' },
+      created_at: { type: 'string' },
+      settled_at: { type: ['string', 'null'] },
+      poll_after_ms: { type: ['integer', 'null'] },
+    },
+    required: ['barrier_id', 'volume_id', 'generation', 'state', 'covers', 'attachments_at_barrier', 'created_at', 'settled_at'],
+  },
+  VolumeBarrierAttachment: {
+    type: 'object',
+    description: 'One covered attachment, frozen at admission. `verification` is filled in when the receipt settles and says whether the machine serving it still reports the same storage binding the control plane holds \u2014 machine-reported evidence, not an assumption from configuration.',
+    properties: {
+      attachment_id: { type: 'string' }, sandbox_id: { type: 'string' }, host_id: { type: ['string', 'null'] },
+      mount_path: { type: 'string' }, mode: { type: 'string' }, state_at_barrier: { type: 'string' },
+      verification: { type: 'string', enum: ['confirmed', 'unconfirmed'] },
+      reason: { type: ['string', 'null'] },
+    },
+    required: ['attachment_id', 'sandbox_id', 'mount_path', 'mode', 'state_at_barrier'],
+  },
+  VolumeSyncStatus: {
+    type: 'object',
+    description:
+      'Per-attachment write state and the volume\u2019s durability class. `state` is `verified` if and ONLY if a '
+      + 'SETTLED barrier receipt of the volume\u2019s CURRENT generation proves it \u2014 no attachment state, machine '
+      + 'health or elapsed time produces that word on its own, and a receipt taken before a restore replaced the '
+      + 'volume\u2019s contents is reported as superseded (`last_settled_barrier.current: false`) rather than as proof. '
+      + '`unverifiable` means this volume has no remote durable store to verify against.',
+    properties: {
+      volume_id: { type: 'string' }, generation: { type: 'integer', minimum: 1 },
+      durability: { $ref: '#/components/schemas/VolumeDurability' },
+      state: { type: 'string', enum: ['verified', 'verifying', 'unverified', 'uncertain', 'unverifiable'] },
+      verified_through: { type: ['string', 'null'], description: 'The instant a current-generation receipt proved coverage through. Null whenever state is not `verified`.' },
+      last_settled_barrier: { type: ['object', 'null'] },
+      pending_barrier_id: { type: ['string', 'null'] },
+      attachments: { type: 'array', items: ref('VolumeSyncAttachment') },
+      error: { type: ['object', 'null'] },
+      caveat: { type: 'string' },
+    },
+    required: ['volume_id', 'generation', 'durability', 'state', 'attachments'],
+  },
+  VolumeSyncAttachment: {
+    type: 'object',
+    description: 'One live read-write attachment. `writes` uses the same three words everywhere a durability state is reported, so one cannot be taken for another: buffered (not observable from here), durable (on-close when the machine confirms its binding, unconfirmed when it does not), replicated (unavailable).',
+    properties: {
+      attachment_id: { type: 'string' }, sandbox_id: { type: 'string' }, host_id: { type: ['string', 'null'] },
+      mount_path: { type: 'string' }, mode: { type: 'string' }, state: { type: 'string' },
+      writes: {
+        type: 'object',
+        properties: {
+          buffered: { type: 'string', enum: ['not-observable'] },
+          durable: { type: 'string', enum: ['on-close', 'unconfirmed'] },
+          replicated: { type: 'string', enum: ['unavailable'] },
+        },
+        required: ['buffered', 'durable', 'replicated'],
+        additionalProperties: false,
+      },
+      verification: { type: 'string', enum: ['confirmed', 'unconfirmed'] },
+      reason: { type: ['string', 'null'] },
+    },
+    required: ['attachment_id', 'sandbox_id', 'mount_path', 'mode', 'state', 'writes', 'verification'],
   },
   SandboxVolumeAttachment: {
     type: 'object',
@@ -333,7 +440,23 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     properties: {
       id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
-      size_gb: { type: 'integer', minimum: 1, maximum: 500 }, state: { type: 'string' },
+      kind: { type: 'string', enum: ['volume', 'local-legacy', 'shared-object-legacy'], description: 'The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn.' },
+      placement: {
+        type: 'object',
+        description: 'Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume\u2019s bytes live on one machine, so a sandbox that mounts it is scheduled there.',
+        properties: { pinned: { type: 'boolean' }, reason: { type: 'string', enum: ['single_host_backed'] } },
+        required: ['pinned'],
+        additionalProperties: false,
+      },
+      capacity: {
+        type: 'object',
+        description: 'Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself.',
+        properties: { gib: { type: 'integer', minimum: 0 }, bytes: { type: 'integer', minimum: 0 } },
+        required: ['gib', 'bytes'],
+        additionalProperties: false,
+      },
+      consistency: { $ref: '#/components/schemas/VolumeAttachmentConsistency' },
+      size_gb: { type: 'integer', minimum: 1, maximum: 8192, description: 'Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed.' }, state: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
       attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
       usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.' },
@@ -351,6 +474,47 @@ export const COMPONENTS: Record<string, JSON> = {
       deletion_error: { type: ['string', 'null'], description: 'Sanitized last asynchronous deletion error; the reaper continues retrying.' },
     },
     required: ['id', 'name', 'type', 'size_gb', 'state'],
+  },
+  VolumeLimits: {
+    type: 'object',
+    description: 'The effective, organization-scoped capacity policy, resolved by the same function admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.',
+    properties: {
+      capacity: {
+        type: 'object',
+        description: 'GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.',
+        properties: {
+          default_gib: { type: 'integer', minimum: 1, description: 'What a create form should pre-fill. Advisory: never substituted for a size the caller actually sent.' },
+          max_gib: { type: 'integer', minimum: 1, description: 'Largest capacity a create, or a resize that grows a volume, may ask for.' },
+          unit: { type: 'string', enum: ['GiB'] },
+          default_bytes: { type: 'integer', minimum: 0 },
+          max_bytes: { type: 'integer', minimum: 0 },
+        },
+        required: ['default_gib', 'max_gib', 'unit', 'default_bytes', 'max_bytes'],
+        additionalProperties: false,
+      },
+      permitted: {
+        type: 'object',
+        description: 'What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.',
+        properties: { local: { type: 'boolean' }, shared: { type: 'boolean' }, juicefs: { type: 'boolean' } },
+        required: ['local', 'shared', 'juicefs'],
+        additionalProperties: false,
+      },
+    },
+    required: ['capacity', 'permitted'],
+    additionalProperties: false,
+  },
+  VolumeCapacityError: {
+    type: 'object',
+    description: 'A capacity refusal a caller can act on: what was asked for, what the ceiling is, and the unit both are in.',
+    properties: {
+      error: { type: 'string' },
+      code: { type: 'string', enum: ['volume_capacity_above_max'] },
+      requested_gib: { type: 'integer', minimum: 1 },
+      max_gib: { type: 'integer', minimum: 1 },
+      unit: { type: 'string', enum: ['GiB'] },
+    },
+    required: ['error', 'code', 'requested_gib', 'max_gib', 'unit'],
+    additionalProperties: false,
   },
   VolumeAvailability: {
     type: 'object',
@@ -725,7 +889,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 128 },
       type: { type: 'string', enum: ['local', 'shared'], default: 'local' },
       driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'], description: 'Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes.' },
-      size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.' },
+      size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Capacity in GiB (2^30 bytes) — the `gb` in this frozen wire name has always meant gibibytes. The effective maximum is server policy, identical for every storage implementation, and is readable at GET /v1/volumes/limits; exceeding it returns 413 volume_capacity_above_max. Per-implementation organization caps still apply on top.' },
       inode_quota: { type: 'integer', minimum: 1, maximum: 100000000, description: 'Required for driver=juicefs; the logical inode hard quota.' },
       mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
       mount_path_policy: { type: 'string', enum: ['volume_id'], description: 'Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.' },
@@ -739,7 +903,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['name'], additionalProperties: false,
   },
   'POST /v1/volumes/{id}/resize': {
-    type: 'object', properties: { size_gb: { type: 'integer', minimum: 1, maximum: 8192 } }, required: ['size_gb'], additionalProperties: false,
+    type: 'object',
+    properties: { size_gb: { type: 'integer', minimum: 1, maximum: 8192, description: 'New capacity in GiB (2^30 bytes). The capacity maximum is enforced only when GROWING: a volume already larger than the current maximum keeps working and may still be resized DOWN to any legal value.' } },
+    required: ['size_gb'], additionalProperties: false,
   },
   'POST /v1/volumes/{id}/usage/reconcile': { type: 'object', properties: {}, additionalProperties: false },
   'POST /v1/volumes/{id}/snapshots': { type: 'object', properties: {}, additionalProperties: false },
@@ -981,7 +1147,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '201': ref('VolumeCreateResponse'), '207': ref('VolumeCreateResponse'),
     '200': ref('JuicefsVolumeOperation'),
     '202': { oneOf: [ref('JuicefsVolumeCreateResponse'), ref('JuicefsVolumeOperation')] },
+    '413': ref('VolumeCapacityError'),
   },
+  'GET /v1/volumes/limits': { '200': ref('VolumeLimits') },
   'GET /v1/volumes': { '200': { type: 'array', items: ref('Volume') } },
   'GET /v1/volumes/availability': { '200': ref('VolumeAvailability') },
   'GET /v1/volumes/by-name': { '200': ref('Volume') },
@@ -990,6 +1158,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{id}/resize': {
     '200': { oneOf: [{ type: 'object', properties: { id: { type: 'string' }, size_gb: { type: 'integer' } }, required: ['id', 'size_gb'] }, ref('JuicefsVolumeOperation')] },
     '202': ref('JuicefsVolumeOperation'),
+    '413': ref('VolumeCapacityError'),
   },
   'POST /v1/volumes/{id}/usage/reconcile': { '200': ref('JuicefsVolumeOperation'), '202': ref('JuicefsVolumeOperation') },
   'DELETE /v1/volumes/{id}': {
@@ -999,6 +1168,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
   'POST /v1/volumes/{id}/attach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] } },
   'POST /v1/volumes/{id}/detach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] } },
+  'POST /v1/volumes/{id}/barriers': { '200': ref('VolumeBarrier'), '201': ref('VolumeBarrier') },
+  'GET /v1/volumes/{id}/barriers/{barrierId}': { '200': ref('VolumeBarrier') },
+  'GET /v1/volumes/{id}/sync': { '200': ref('VolumeSyncStatus') },
   'GET /v1/volumes/{id}/snapshots': { '200': { type: 'array', items: ref('VolumeSnapshot') } },
   'POST /v1/volumes/{id}/snapshots': { '201': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsCheckpointResponse')] } },
   'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsRestoreForkResponse')] } },

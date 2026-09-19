@@ -212,7 +212,7 @@ State: `running → migrating → starting → running` (migration.ts).
 | `EDGE_HMAC_SECRET` / `EDGE_HINT_SECRET` / `AUTO_RESUME_MS` | — / — / 30000 | edge |
 | `PT_SIG_PRIVATE_KEY` / `PT_SIG_REQUIRED` / `PT_SIG_RETIRED_KEYS` | — / prod=1 | snapshot signing |
 | `PT_ADMIN_IP_ALLOWLIST` / `PT_SIGNUP_MODE` | — / open | auth |
-| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `IP_OFFSET` | — | host-agent |
+| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `IP_OFFSET`, `IP_SLICE_SIZE` | — | host-agent |
 
 ---
 
