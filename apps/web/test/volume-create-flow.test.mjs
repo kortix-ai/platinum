@@ -97,7 +97,9 @@ test('the table carries no kind or placement column', () => {
 });
 
 test('capacity and usage are labelled with their unit', () => {
-  expect(volumesTable).toContain("h('th', null, 'usage / capacity (GiB)')");
+  // The header carries an alignment class now, so assert the label rather than
+  // the exact call shape — the unit is what this test is about.
+  expect(volumesTable).toContain("'usage / capacity (GiB)'");
   expect(volumesTable).toContain('GiB`');
 });
 

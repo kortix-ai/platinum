@@ -52,6 +52,7 @@ import {
   publicVolumeSnapshot,
 } from './volumeApiModels';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
+import { volumeAttachmentConflict } from './volumeAttachmentConflicts';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import {
   JUICEFS_GIB,
@@ -2373,7 +2374,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // they can act on, and the state it reports (an attachment row still
         // live for a volume the control plane already calls available) is
         // reachable after an abrupt guest death.
-        if (error?.code === '23505') return { kind: 'collision' as const };
+        // Carry WHICH fence fired. A blanket map here reported an RW-fence
+        // collision as a mount-path conflict, which sends a caller to change
+        // a path that was never the problem.
+        if (error?.code === '23505') return { kind: 'collision' as const, conflict: volumeAttachmentConflict(error) };
         if (error instanceof JuicefsAttachmentAdmissionError) {
           switch (error.kind) {
             case 'sandbox': return { kind: 'sandbox' as const };
@@ -2397,7 +2401,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
       if (admitted.kind === 'locked') return c.json({ error: 'JuiceFS checkpoint, restore, or emergency write lock blocks this attachment', code: 'juicefs_write_locked' }, 409);
       if (admitted.kind === 'lifecycle') return c.json({ error: 'wait for the active JuiceFS create, restore, or delete operation before attaching this volume', code: 'juicefs_volume_lifecycle_busy' }, 409);
-      if (admitted.kind === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
+      if (admitted.kind === 'collision') return c.json((admitted as any).conflict
+        ? { error: (admitted as any).conflict.message, code: (admitted as any).conflict.code }
+        : { error: 'mount path is already attached on this sandbox' }, 409);
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.attach', v.id, c, { operation_id: admitted.operation.id, mode: body.mode });
       return c.json({ ...publicVolumeAttachment(admitted.attachment), operation_id: admitted.operation.id }, 202);
@@ -2462,7 +2468,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // Only the active mount-path indexes are an expected 409. A lost DB
           // connection or any other write fault must stay visible as a real
           // failure, never be misreported as a duplicate attachment.
-          if (error?.code === '23505') return { kind: 'collision' as const };
+          if (error?.code === '23505') return { kind: 'collision' as const, conflict: volumeAttachmentConflict(error) };
           throw error;
         }
       }).catch((error) => {
@@ -2477,7 +2483,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
       if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
       if (admitted.kind === 'snapshotting') return c.json({ error: 'shared volume is snapshotting; read/write attachments are temporarily blocked' }, 409);
-      if (admitted.kind === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
+      if (admitted.kind === 'collision') return c.json((admitted as any).conflict
+        ? { error: (admitted as any).conflict.message, code: (admitted as any).conflict.code }
+        : { error: 'mount path is already attached on this sandbox' }, 409);
       const cmd = await waitForCommand(admitted.commandId, SHARED_ATTACHMENT_INLINE_WAIT_MS);
       if (!cmd) {
         // Unknown, not failed. The host can complete after this request closes;
@@ -2697,7 +2705,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const lockedSandbox = await tx.execute(sqlExpr`
           SELECT id, state, host_id, deleted_at
             FROM ${sandboxes}
-           WHERE id = ${body.sandbox_id}
+           WHERE id = ${body.sandbox_id} AND org_id = ${v.orgId}
            FOR UPDATE
         `) as Array<{ id: string; state: string; host_id: string | null; deleted_at: Date | null }>;
         const sandboxRow = lockedSandbox[0];
