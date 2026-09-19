@@ -351,3 +351,15 @@ New host tests, run on Linux: `TestJuiceFSGitWorkspaceAttachmentDeclaration`,
 Control plane: `bun test src/juicefsAttachmentDispatch.test.ts
 src/api/juicefsGitWorkspaces.test.ts src/api/juicefsGitWorkspaces.route.test.ts`
 — 35 pass, 0 fail. `tsc --noEmit` clean.
+
+## Rig state left behind
+
+The two workspaces above were deleted after the run, and
+`juicefsVolumeMaxRwAttachments` / `juicefsVolumeMaxMountedPerSandbox` were put
+back to 4 and 4. The shared volume is back to the three pre-existing
+`/mnt/shared` attachments it had before this run.
+
+The `uvgit-demo` project is kept — it holds the branches, checkpoints and
+merges above. Note that it and the pre-existing failed `agentmem` project
+together reserve the org's whole 20 GiB Git project aggregate, so deleting one
+of them is a precondition for creating a third project.
