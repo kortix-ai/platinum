@@ -49,6 +49,35 @@ test('every mapped code is free of the engine name', () => {
   }
 });
 
+test('a delete parked for manual recovery reads as something a human is on, not as silence', () => {
+  // The rig showed `{"state":"deleting","deletion_error":null}` for ever, which
+  // renders as a spinner and says "nothing is wrong" about a volume that needs
+  // an operator. The code now carried on deletion_error has to become a
+  // sentence that says both halves: your data is safe, and we know.
+  const copy = userFacingStorageError('volume_delete_awaiting_recovery');
+  assert.match(copy, /attention/i);
+  assert.match(copy, /preserved/i);
+  assert.doesNotMatch(copy, /juicefs/i);
+  assert.notEqual(copy, 'volume_delete_awaiting_recovery');
+
+  const abandoned = userFacingStorageError('volume_delete_abandoned');
+  assert.match(abandoned, /returned the volume to service/i);
+  assert.doesNotMatch(abandoned, /juicefs/i);
+});
+
+test('the volume cap distinguishes "delete one" from "some are held for us"', () => {
+  // Same ceiling, different advice: at a cap held by parked deletes, deleting
+  // another volume is the obvious move and the one that cannot help.
+  const plain = userFacingStorageError('juicefs_volume_max_count');
+  assert.match(plain, /delete a volume/i);
+  assert.doesNotMatch(plain, /juicefs/i);
+
+  const held = userFacingStorageError('juicefs_volume_max_count_manual_recovery');
+  assert.match(held, /held by a delete/i);
+  assert.doesNotMatch(held, /juicefs/i);
+  assert.notEqual(held, plain);
+});
+
 test('server prose naming the engine is rewritten in place, keeping the sentence', () => {
   assert.equal(
     userFacingStorageError('the JuiceFS mount is busy'),

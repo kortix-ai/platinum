@@ -71,9 +71,24 @@ const STORAGE_ERROR_COPY: Record<string, string> = {
   juicefs_usage_reconcile_in_progress: 'Usage is being recounted. Try again shortly.',
   juicefs_usage_volume_busy: 'This volume is busy. Wait for its current operation to finish.',
   juicefs_volume_lifecycle_busy: 'This volume is busy. Wait for its current operation to finish.',
+  juicefs_volume_max_count: 'You have reached your Shared Volume limit. Delete a volume you no longer need, or ask us to raise the limit.',
+  // Same cap, different advice. Deleting another volume is the obvious move and
+  // the one that cannot help here: the slots are held by deletes that are
+  // already waiting on us, so the honest instruction is to wait or escalate.
+  juicefs_volume_max_count_manual_recovery: 'You have reached your Shared Volume limit, and some of those volumes are held by a delete that needs our attention. We have been alerted; contact support if it persists.',
   juicefs_volume_not_empty: 'This volume still has data. Empty it before deleting.',
   juicefs_volume_not_found: 'That volume no longer exists. Refresh the list.',
   juicefs_write_locked: 'This volume is read-only right now. Your data is preserved.',
+  // Product-level codes, not engine codes: these two arrive on a volume's
+  // `deletion_error` and describe a state a tenant has to act on, so they are
+  // named for the product and mapped here rather than collapsing to the
+  // generic line the way an unmapped engine code does.
+  //
+  // Before this existed, a delete parked for manual recovery read as
+  // `{"state":"deleting","deletion_error":null}` for ever — a spinner with no
+  // error, which says "nothing is wrong" about a volume that needs a human.
+  volume_delete_awaiting_recovery: 'This delete needs our attention before it can finish. Your data is preserved, and our team has been alerted.',
+  volume_delete_abandoned: 'We could not complete this delete and have returned the volume to service. Your data is intact — delete it again when you are ready.',
 };
 
 const GENERIC_STORAGE_FAILURE = 'Shared storage could not complete that operation. Try again shortly.';
