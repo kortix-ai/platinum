@@ -54,6 +54,9 @@ import { readyJuicefsConfigFingerprint, hostSupportsJuicefs } from './juicefsHos
 import { configuredSharedVolumeFingerprint, hostSupportsSharedVolumeConfig } from './sharedVolumeHostCapability';
 import { volumeDurability } from './api/volumeApiModels';
 
+/** The projection itself is PURE and lives with the other public Volume
+ *  projections, so it can be asserted without a database. Re-exported here so
+ *  every durability caller has one import. */
 export { volumeDurability };
 
 function rowDriver(row: { type?: string | null; driver?: string | null }): string {
