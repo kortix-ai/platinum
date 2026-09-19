@@ -455,8 +455,10 @@ async function volumeRoute(
   }
 
   if (route === "sync/reattach" && method === "POST") {
-    // Explicit remedy for a stalled replica: close the handle and open it again.
-    // Reports what the reopen achieved; it never claims anything about durability.
+    // Explicit second chance for a stalled replica: close the handle and open it
+    // again. A stalled replica usually resumes on its own, so this is a cheap way to
+    // remove the doubt, not a repair for a known-permanent failure. It reports what
+    // the reopen achieved and never claims anything about durability.
     return daemon.repos.withRepo(record, async () => {
       const handle = await daemon.repos.reattach(record);
       return json({

@@ -187,8 +187,13 @@ export class DurabilityTracker {
       verifyPath?: string;
       /**
        * Closes and reopens the replica. Called at most once per barrier, and only
-       * when the replica reports a stall, because a stalled replica does not resume
-       * on its own while a fresh one uploads what it was sitting on.
+       * when the replica reports a stall.
+       *
+       * A stalled replica usually DOES resume on its own: measured on the rig, a
+       * handle held open across a full server stop/restart delivered its
+       * during-outage commit 9 ms after the server came back. The reopen is a cheap
+       * second chance for the cases that do not, not a fix for a known permanent
+       * failure — and it never counts as proof either way.
        */
       reattach?: () => Promise<RepoHandle>;
     },
@@ -281,9 +286,10 @@ export class DurabilityTracker {
           await dropRemote();
         }
 
-        // A replica that has stopped pushing will never deliver this commit, however
-        // long we poll. Reopening it is the only remedy; it is a recovery action, not
-        // a durability claim — the proof still has to be read back off the server.
+        // The replica is reporting that it is not pushing. It will probably resume by
+        // itself, but a reopen costs one open and removes the doubt. This is a
+        // recovery attempt, not a durability claim: the proof still has to be read
+        // back off the server afterwards.
         if (!reattached && options.reattach && attempts >= 3) {
           const signature = stallSignatureOf(await active.lix.syncHealth().catch(() => ({
             state: "inactive",

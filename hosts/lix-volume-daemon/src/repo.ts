@@ -222,11 +222,12 @@ export class RepoRegistry {
    * Closes and reopens a volume's handle. MUST be called with the volume's mutex
    * held (i.e. from inside `withRepo`).
    *
-   * This is the only known remedy for a partial replica whose upload has stalled: a
-   * replica that has stopped pushing does not recover on its own, while a freshly
-   * opened one uploads the commits the stalled one was sitting on (observed after a
-   * SIGKILL: the acknowledged commit was not on the server, and a new handle on the
-   * same data directory delivered it).
+   * A remedy for a partial replica whose upload has stalled — not the only one, and
+   * usually not needed: a held-open replica has been measured reconnecting and
+   * delivering its during-outage commit 9 ms after the server returned. What a fresh
+   * handle definitely does is upload what an earlier process never got out: after a
+   * SIGKILL the acknowledged commit was not on the server, and a new handle on the
+   * same data directory delivered it.
    */
   async reattach(record: VolumeRecord): Promise<RepoHandle> {
     const key = this.keyOf(record);

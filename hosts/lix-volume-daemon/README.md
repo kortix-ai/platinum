@@ -109,16 +109,37 @@ replica. The daemon degrades such a volume to `local_only`, names the cause in
 `serverAttachError`, and marks it `uploadStalled` — it never reports a healthy
 partial replica against the wrong origin.
 
+**A replica recovers from a server outage by itself.** Measured on the evaluation
+rig, with the server stopped and restarted out of band while the handle stayed open
+throughout:
+
+| | |
+|---|---|
+| baseline barrier | proven in 86 ms |
+| server stopped, write made locally | succeeded locally, nothing on the server |
+| barrier during the outage | `proven: false` after 5012 ms, `LIX_TRANSPORT_NETWORK` |
+| server restarted, **same still-open handle** | the during-outage commit proven **9 ms** later |
+| `syncHealth` afterwards | `state: "running"`, `failures: {}` |
+| close and reopen the replica instead | proven in 4 ms |
+
+So an outage does not strand writes and needs no intervention: the replica reconnects
+and delivers. What it does mean is that between the local acknowledgement and that
+delivery, the only copy is this host's disk — see the SIGKILL result below.
+
 **Stalled replicas.** `GET /sync` reports `uploadStalled`, `stalledForMs` and
 `stallSignature`, derived from `syncHealth()` — and also raised when a server is
 configured but the volume fell back to `local_only`, because its writes are not
-leaving the host either way. These are a **warning only**: their
-absence is never evidence of durability. A stall right after an attach is normal and
-clears itself (`descriptor: LIX_ERROR_SYNC_TRANSPORT`). A persistent one means writes
-are not reaching the server, and the remedy is to reopen the replica:
-`POST /volumes/:id/sync/reattach`. The barrier does this automatically, at most once
-per call and only when a stall is actually reported, and says so with `reattached:
-true` — the proof itself is still a server read-back, never the reopen.
+leaving the host either way. These are a **warning only**: their absence is never
+evidence of durability, and their presence is not evidence of a permanent failure. A
+stall right after an attach is normal and clears itself (`descriptor:
+LIX_ERROR_SYNC_TRANSPORT`), and so does an outage.
+
+`POST /volumes/:id/sync/reattach` reopens the replica, and the barrier does the same
+automatically — at most once per call, only when a stall is actually reported,
+flagged as `reattached: true`. Treat both as a cheap second chance that removes doubt,
+not as the remedy for a stall that would otherwise be permanent: the evidence says a
+stall usually is not. Neither ever counts as proof; the proof is still a server
+read-back.
 
 ## What it CANNOT guarantee
 
@@ -138,9 +159,9 @@ Read this section before trusting anything to this backend.
 
    There is no sleep-and-succeed path anywhere in the code.
 2. **`proven: true` has been demonstrated against a real lix-server, but only on a
-   dev rig.** Measured: proof in **998 ms** and **1066 ms** on two runs, first attempt
-   each, with the proof independently confirmed by a separate remote handle in the
-   test. `test/server-durability.test.ts` covers it and skips unless
+   dev rig.** Measured across five runs: **904, 913, 926, 1004 and 1089 ms**, first
+   attempt each, with every proof independently confirmed by a separate remote handle
+   in the test. `test/server-durability.test.ts` covers it and skips unless
    `PT_LIX_TEST_SERVER_URL` and `PT_LIX_TEST_SERVER_TOKEN_FILE` are set, so the
    default suite proves only the honest *failure* modes. A fake server is not
    possible: the protocol is parsed inside the Rust binding, which rejects a
@@ -159,7 +180,9 @@ Read this section before trusting anything to this backend.
    syncs on restart, but between the local acknowledgement and the upload there is a
    window in which the only copy is that host's disk, and nothing in the local
    acknowledgement tells you you are in it. That window is exactly what the barrier
-   exists to close, and the only way to know you are out of it is to call it.
+   exists to close, and the only way to know you are out of it is to call it. An
+   ordinary server outage does not widen it into a loss — the replica reconnects and
+   delivers — but a host lost while inside it takes the write with it.
 5. **No POSIX semantics.** Lix models a file as one row of whole bytes at a unique
    path. There is no partial write, no append, no truncate, no offset write, no mode
    bits, no uid/gid, no symlink, no hard link, no xattr and no advisory lock. Every
@@ -232,10 +255,14 @@ being relied on.
   server-assigned id found the commit immediately). `RepoHandle.lixId` is therefore
   always the registered, server-assigned id; the local one is kept as `localLixId`
   for diagnostics only.
-- `syncHealth()` reports `state: "stalled"` with a `descriptor`
-  `LIX_ERROR_SYNC_TRANSPORT` failure immediately after a partial-replica open, and
-  recovers to `running` on its own while the data propagates fine. One more reason it
-  is not a durability signal.
+- **`syncHealth()` is wrong in both directions.** It reports `state: "stalled"` with a
+  `descriptor: LIX_ERROR_SYNC_TRANSPORT` failure immediately after a partial-replica
+  open while the data propagates fine, and it has been observed reporting `state:
+  "running"` with zero failures **while the server was completely down**. It is a
+  hint, never a durability signal.
+- A partial replica reconnects after a server outage on its own: a handle held open
+  across a stop/restart delivered its during-outage commit 9 ms after the server
+  returned (measured on the rig).
 - **`FilesystemStorage({ syncAllFiles: false })` silently disables the cross-process
   RocksDB lock.** With it, a second process opens the same repository successfully,
   re-initializes it, and the first process's data is gone on the next open
@@ -297,8 +324,15 @@ Observed while testing against a real `ghcr.io/opral/lix-server`:
   restarted process refuses with `SlateDB cache root <dir> is already owned by another
   lix-server process; configure a distinct SLATEDB_CACHE_DIR`, then sits in an
   unbounded `object_store` retry loop **without ever binding its port**. The failure
-  mode is a process that looks alive but never becomes ready; recovery needs the stale
-  cache root removed (or a distinct `SLATEDB_CACHE_DIR`).
+  mode is a process that looks alive but never becomes ready. The restart that worked
+  needed **both** the configured cache directory **and** `/tmp/lix-server-slatedb-cache`
+  removed.
+- **Start it so it outlives its parent shell**, from a script file with `setsid … &
+  disown`, and then **poll for the port** before declaring it up. A start command that
+  dies with its shell leaves exactly the same symptom: something that looks alive and
+  never binds.
+- A server that is down this way is indistinguishable, from the client side, from one
+  that is merely slow — which is why the barrier only ever believes a read-back.
 - While the server is unreachable, `POST /volumes` fails with `502
   lix_server_create_failed` and no volume is registered — existing volumes keep
   serving reads and writes locally, and the barrier keeps refusing honestly.

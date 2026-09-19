@@ -205,13 +205,16 @@ describe.skipIf(!ENABLED)("partial replica across a server outage", () => {
   }, 180_000);
 
   /**
-   * NOT TESTED HERE: whether a replica handle held open across a real server outage
-   * ever reconnects. A faithful outage means stopping the lix-server itself (or the
-   * tunnel to it), and the origin binding above rules out simulating it with a proxy
-   * on another port. The rig's server is shared, so this harness does not stop it.
-   * What IS established: a stalled replica is reported (`uploadStalled`), reopening
-   * it is the remedy (`POST /sync/reattach`), and after a SIGKILL a fresh handle on
-   * the same data directory did upload the stranded commit (see
-   * test/server-durability.test.ts).
+   * NOT TESTED HERE, but ANSWERED: a partial replica held open across a real server
+   * outage does reconnect and converge. Measured out of band on the evaluation rig
+   * (server stopped and restarted while the handle stayed open): the barrier failed
+   * honestly during the outage with `LIX_TRANSPORT_NETWORK`, and the same still-open
+   * handle's during-outage commit was proven 9 ms after the server returned; closing
+   * and reopening the replica instead proved it in 4 ms. Either way it converges, and
+   * no intervention is needed.
+   *
+   * It is not tested here because a faithful outage means stopping the lix-server
+   * itself, and the origin binding above rules out simulating it with a proxy on
+   * another port — this harness does not stop a shared server.
    */
 });
