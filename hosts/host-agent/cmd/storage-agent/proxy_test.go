@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -113,9 +114,9 @@ func TestGetMissThenHitServesFromCache(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(1)
 	want := bytes.Repeat([]byte("chunk"), 200)
-	r.upstream.put("/juicefs/chunks/0/1_0_1024", want)
+	r.upstream.put("/juicefs/chunks/0/0/1_0_1024", want)
 
-	status, body, header := r.get("/juicefs/chunks/0/1_0_1024")
+	status, body, header := r.get("/juicefs/chunks/0/0/1_0_1024")
 	if status != http.StatusOK || !bytes.Equal(body, want) {
 		t.Fatalf("miss returned %d and %d bytes, want 200 and %d", status, len(body), len(want))
 	}
@@ -129,7 +130,7 @@ func TestGetMissThenHitServesFromCache(t *testing.T) {
 	// read again only once it is actually there.
 	r.waitAdmitted(1)
 
-	status, body, header = r.get("/juicefs/chunks/0/1_0_1024")
+	status, body, header = r.get("/juicefs/chunks/0/0/1_0_1024")
 	if status != http.StatusOK || !bytes.Equal(body, want) {
 		t.Fatalf("hit returned %d and %d bytes, want 200 and %d", status, len(body), len(want))
 	}
@@ -148,10 +149,10 @@ func TestHeadIsServedFromCacheWithoutABody(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(1)
 	want := []byte("headable")
-	etag := r.upstream.put("/bucket/head-me", want)
-	r.get("/bucket/head-me")
+	etag := r.upstream.put(chunkKey("head-me"), want)
+	r.get(chunkKey("head-me"))
 
-	resp := r.do(http.MethodHead, "/bucket/head-me", nil)
+	resp := r.do(http.MethodHead, chunkKey("head-me"), nil)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("HEAD status %d, want 200", resp.StatusCode)
@@ -171,18 +172,18 @@ func TestStaleEntryWithAChangedETagIsNeverServed(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(1)
 	old := []byte("the body before the change")
-	r.upstream.put("/bucket/mutable", old)
-	if _, body, _ := r.get("/bucket/mutable"); !bytes.Equal(body, old) {
+	r.upstream.put(chunkKey("mutable"), old)
+	if _, body, _ := r.get(chunkKey("mutable")); !bytes.Equal(body, old) {
 		t.Fatalf("seed read returned %q", body)
 	}
 
 	updated := []byte("the body after the change")
-	r.upstream.put("/bucket/mutable", updated)
+	r.upstream.put(chunkKey("mutable"), updated)
 	// Push the confirmation past the revalidation window.
 	r.cfg.revalidateTTL = 1
 	r.advance(2 * time.Hour)
 
-	status, body, header := r.get("/bucket/mutable")
+	status, body, header := r.get(chunkKey("mutable"))
 	if status != http.StatusOK {
 		t.Fatalf("status %d, want 200", status)
 	}
@@ -205,13 +206,13 @@ func TestRevalidationConfirmsWithoutRefetchingTheBody(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(1)
 	want := []byte("unchanged bytes")
-	r.upstream.put("/bucket/steady", want)
-	r.get("/bucket/steady")
+	r.upstream.put(chunkKey("steady"), want)
+	r.get(chunkKey("steady"))
 	r.waitAdmitted(1)
 
 	r.cfg.revalidateTTL = 1
 	r.advance(time.Hour)
-	status, body, header := r.get("/bucket/steady")
+	status, body, header := r.get(chunkKey("steady"))
 	if status != http.StatusOK || !bytes.Equal(body, want) {
 		t.Fatalf("revalidated read returned %d %q", status, body)
 	}
@@ -228,8 +229,8 @@ func TestGenerationBumpPreventsAStaleBodyFromEverBeingServed(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(1)
 	before := []byte("pre-restore bytes")
-	r.upstream.putWithETag("/bucket/restored", before, "identical-etag")
-	if _, body, _ := r.get("/bucket/restored"); !bytes.Equal(body, before) {
+	r.upstream.putWithETag(chunkKey("restored"), before, "identical-etag")
+	if _, body, _ := r.get(chunkKey("restored")); !bytes.Equal(body, before) {
 		t.Fatalf("seed read returned %q", body)
 	}
 	if r.store.Stats().Entries != 1 {
@@ -242,17 +243,17 @@ func TestGenerationBumpPreventsAStaleBodyFromEverBeingServed(t *testing.T) {
 
 	// The restore: same key, same ETag, different bytes.
 	after := []byte("post-restore bytes!")
-	r.upstream.putWithETag("/bucket/restored", after, "identical-etag")
+	r.upstream.putWithETag(chunkKey("restored"), after, "identical-etag")
 
 	// Without the bump the node would still be inside its TTL and would serve
 	// `before`. Prove that first, so the bump is doing the work.
-	if _, body, _ := r.get("/bucket/restored"); !bytes.Equal(body, before) {
+	if _, body, _ := r.get(chunkKey("restored")); !bytes.Equal(body, before) {
 		t.Fatalf("expected the pre-bump read to still be the cached body, got %q", body)
 	}
 
 	r.store.SetGeneration(2)
 
-	status, body, header := r.get("/bucket/restored")
+	status, body, header := r.get(chunkKey("restored"))
 	if status != http.StatusOK {
 		t.Fatalf("status %d, want 200", status)
 	}
@@ -275,8 +276,8 @@ func TestCacheCorruptionDegradesToPassThrough(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(3)
 	want := []byte("intact upstream bytes")
-	r.upstream.put("/bucket/corruptible", want)
-	r.get("/bucket/corruptible")
+	r.upstream.put(chunkKey("corruptible"), want)
+	r.get(chunkKey("corruptible"))
 
 	// Truncate every cached body to simulate a half-written or damaged file.
 	corrupted := 0
@@ -291,7 +292,7 @@ func TestCacheCorruptionDegradesToPassThrough(t *testing.T) {
 		t.Fatal("nothing was cached, so this test would prove nothing")
 	}
 
-	status, body, _ := r.get("/bucket/corruptible")
+	status, body, _ := r.get(chunkKey("corruptible"))
 	if status != http.StatusOK {
 		t.Fatalf("a corrupt cache produced status %d; it must degrade to the provider, never to an error", status)
 	}
@@ -305,7 +306,7 @@ func TestDiskFullDisablesCachingButNotServing(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(4)
 	want := []byte("still readable with a full disk")
-	r.upstream.put("/bucket/full-disk", want)
+	r.upstream.put(chunkKey("full-disk"), want)
 
 	r.free.Store(1024) // far below cfg.minFreeBytes
 	r.store.refreshFilesystem()
@@ -314,7 +315,7 @@ func TestDiskFullDisablesCachingButNotServing(t *testing.T) {
 	}
 
 	for i := 0; i < 2; i++ {
-		status, body, _ := r.get("/bucket/full-disk")
+		status, body, _ := r.get(chunkKey("full-disk"))
 		if status != http.StatusOK || !bytes.Equal(body, want) {
 			t.Fatalf("read %d returned %d %q with a full disk", i, status, body)
 		}
@@ -332,7 +333,7 @@ func TestDiskFullDisablesCachingButNotServing(t *testing.T) {
 	if reason := r.store.AdmissionDisabledReason(); reason != "" {
 		t.Fatalf("admission stayed off after the floor cleared: %s", reason)
 	}
-	r.get("/bucket/full-disk")
+	r.get(chunkKey("full-disk"))
 	if r.store.Stats().Entries != 1 {
 		t.Fatal("the node did not resume caching after the floor cleared")
 	}
@@ -353,7 +354,7 @@ func TestUnwritableCacheRootDegradesToPassThrough(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(5)
 	want := []byte("readable from a read-only cache root")
-	r.upstream.put("/bucket/readonly", want)
+	r.upstream.put(chunkKey("readonly"), want)
 
 	generationDir := filepath.Join(r.cfg.root, "g5")
 	if err := os.MkdirAll(generationDir, 0o700); err != nil {
@@ -364,7 +365,7 @@ func TestUnwritableCacheRootDegradesToPassThrough(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(generationDir, 0o700) })
 
-	status, body, _ := r.get("/bucket/readonly")
+	status, body, _ := r.get(chunkKey("readonly"))
 	if status != http.StatusOK || !bytes.Equal(body, want) {
 		t.Fatalf("an unwritable cache root produced %d %q", status, body)
 	}
@@ -377,10 +378,10 @@ func TestUnwritableCacheRootDegradesToPassThrough(t *testing.T) {
 func TestUnknownGenerationBypassesTheCacheEntirely(t *testing.T) {
 	r := newRig(t)
 	want := []byte("proxied without a generation")
-	r.upstream.put("/bucket/no-generation", want)
+	r.upstream.put(chunkKey("no-generation"), want)
 
 	for i := 0; i < 3; i++ {
-		status, body, header := r.get("/bucket/no-generation")
+		status, body, header := r.get(chunkKey("no-generation"))
 		if status != http.StatusOK || !bytes.Equal(body, want) {
 			t.Fatalf("read %d returned %d %q", i, status, body)
 		}
@@ -463,10 +464,10 @@ func TestRangeReadIsServedFromAFullCachedObject(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(1)
 	want := []byte("0123456789abcdef")
-	r.upstream.put("/bucket/ranged", want)
-	r.get("/bucket/ranged")
+	r.upstream.put(chunkKey("ranged"), want)
+	r.get(chunkKey("ranged"))
 
-	req, _ := http.NewRequest(http.MethodGet, r.server.URL+"/bucket/ranged", nil)
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+chunkKey("ranged"), nil)
 	req.Header.Set("Range", "bytes=4-7")
 	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
 	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
@@ -490,11 +491,11 @@ func TestRangeReadIsServedFromAFullCachedObject(t *testing.T) {
 func TestDrainStopsAdmissionAndReportsUnready(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(1)
-	r.upstream.put("/bucket/draining", []byte("still served while draining"))
+	r.upstream.put(chunkKey("draining"), []byte("still served while draining"))
 	r.proxy.SetDraining(true)
 	r.store.DisableAdmission("node is draining")
 
-	status, body, _ := r.get("/bucket/draining")
+	status, body, _ := r.get(chunkKey("draining"))
 	if status != http.StatusOK || string(body) != "still served while draining" {
 		t.Fatalf("a draining node stopped answering: %d %q", status, body)
 	}
@@ -511,5 +512,258 @@ func TestDrainStopsAdmissionAndReportsUnready(t *testing.T) {
 	admin.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/healthz returned %d while draining, want 200", rec.Code)
+	}
+}
+
+// ── P1: a successful overwrite must never be followed by a stale read ───────
+//
+// Reproduction of the reported defect: cache a body, PUT a new one through the
+// same node, read it back. Before the fix the read was answered from the
+// cached entry for the whole revalidate TTL (300 s) and returned the OLD bytes
+// with a 200 — a caller reading back its own write got the version it had just
+// replaced.
+func TestSuccessfulOverwriteInvalidatesTheCachedBody(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("overwritten")
+	r.upstream.put(key, []byte("good"))
+
+	if _, body, _ := r.get(key); string(body) != "good" {
+		t.Fatalf("seed read returned %q", body)
+	}
+	r.waitAdmitted(1)
+	if r.store.Stats().Entries != 1 {
+		t.Fatal("the seed read was not cached, so this test would prove nothing")
+	}
+
+	resp := r.do(http.MethodPut, key, []byte("new!"))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		t.Fatalf("the overwrite was not accepted upstream: %d", resp.StatusCode)
+	}
+	if r.store.Stats().Entries != 0 {
+		t.Fatal("a successful overwrite left the pre-write body in the cache")
+	}
+
+	status, body, header := r.get(key)
+	if status != http.StatusOK || string(body) != "new!" {
+		t.Fatalf("a read after a successful overwrite returned %d %q, want the new bytes", status, body)
+	}
+	if header.Get("X-Platinum-Storage-Cache") == "hit" {
+		t.Fatal("the pre-write body was served from cache after the overwrite")
+	}
+}
+
+// The same rule for DELETE: a key the provider has removed must not keep
+// answering out of this node's disk.
+func TestSuccessfulDeleteInvalidatesTheCachedBody(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("deleted")
+	r.upstream.put(key, []byte("present"))
+	r.get(key)
+	r.waitAdmitted(1)
+	if r.store.Stats().Entries != 1 {
+		t.Fatal("the seed read was not cached, so this test would prove nothing")
+	}
+	resp := r.do(http.MethodDelete, key, nil)
+	resp.Body.Close()
+	if r.store.Stats().Entries != 0 {
+		t.Fatal("a successful DELETE left the body in the cache")
+	}
+}
+
+// A mutation the provider REFUSED changed nothing upstream, so it must not
+// evict a good entry — otherwise any caller that can reach this port has a free
+// cache-miss channel.
+func TestARefusedMutationDoesNotInvalidate(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("refused-mutation")
+	r.upstream.put(key, []byte("kept"))
+	r.get(key)
+	r.waitAdmitted(1)
+	if r.store.Stats().Entries != 1 {
+		t.Fatal("the seed read was not cached, so this test would prove nothing")
+	}
+	r.upstream.failNextWrite()
+	resp := r.do(http.MethodPut, key, []byte("rejected"))
+	resp.Body.Close()
+	if resp.StatusCode < 400 {
+		t.Fatalf("the fake upstream accepted a write it was told to refuse: %d", resp.StatusCode)
+	}
+	if r.store.Stats().Entries != 1 {
+		t.Fatal("a REFUSED mutation dropped a valid cache entry")
+	}
+}
+
+// The load-bearing half of the same fix: only write-once keys are admitted at
+// all, so "the bytes behind this key changed" is not an event that can happen
+// to a cached object — including when the change lands at the provider
+// directly, where no invalidation hook could ever fire.
+func TestOnlyImmutableChunkKeysAreAdmitted(t *testing.T) {
+	cacheable := []string{
+		"/juicefs/chunks/0/0/1_0_1024",
+		"/bucket/platinum-dev-juicefs/chunks/12/12345/12345678_3_4194304",
+		"/bucket/prod/chunks/ab/abcdef0123456789012345678901234567890123456789012345678901234567",
+	}
+	for _, key := range cacheable {
+		if !cacheableObjectKey(key) {
+			t.Errorf("%s is an immutable object and was refused", key)
+		}
+	}
+	uncacheable := []string{
+		"/bucket/object",                    // an ordinary mutable key
+		"/bucket/juicefs/meta/dump.json",    // metadata, rewritten in place
+		"/bucket/chunks",                    // the prefix itself
+		"/bucket/chunks/not-a-block",        // under chunks/, wrong leaf shape
+		"/bucket/chunks/0/0/1_0",            // a truncated block name
+		"/bucket/chunks/0/0/1_0_1024/extra", // a deeper key that merely passes through chunks/
+		"/bucket/chunks/ab/ABCDEF0123456789012345678901234567890123456789012345678901234567", // not lowercase hex
+		"/bucket/chunks/ab/cdef0123456789012345678901234567890123456789012345678901234567ab", // shard does not match the sha
+		"/backups/chunks-trash/ab/abcdef0123456789012345678901234567890123456789012345678901234567",
+		"/",
+		"",
+	}
+	for _, key := range uncacheable {
+		if cacheableObjectKey(key) {
+			t.Errorf("%q is not a provably immutable object and was admitted", key)
+		}
+	}
+}
+
+func TestAMutableKeyIsProxiedAndNeverCached(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	want := []byte("mutable content")
+	r.upstream.put("/bucket/juicefs/meta/dump.json", want)
+
+	for i := 0; i < 3; i++ {
+		status, body, header := r.get("/bucket/juicefs/meta/dump.json")
+		if status != http.StatusOK || !bytes.Equal(body, want) {
+			t.Fatalf("read %d returned %d %q", i, status, body)
+		}
+		if header.Get("X-Platinum-Storage-Cache") == "hit" {
+			t.Fatal("a mutable key was served from cache")
+		}
+	}
+	if r.upstream.gets.Load() != 3 {
+		t.Fatalf("upstream saw %d reads, want all 3 proxied", r.upstream.gets.Load())
+	}
+	if r.store.Stats().Entries != 0 || r.localFileCount() != 0 {
+		t.Fatal("a mutable key was written to the cache")
+	}
+	if r.proxy.metrics.notImmutable.Load() != 3 {
+		t.Fatalf("not_immutable=%d, want 3", r.proxy.metrics.notImmutable.Load())
+	}
+}
+
+// ── P3: same-length corruption must never be served ─────────────────────────
+//
+// Reproduction of the reported defect: overwrite a cached body with different
+// bytes of the SAME length. The entry hash is an identity over
+// (generation, key, ETag) and the only stored check was the file length, so
+// both matched and the corrupt body was returned with a 200.
+func TestSameLengthCorruptionIsDiscardedNotServed(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("same-length-corruption")
+	r.upstream.put(key, []byte("good"))
+	if _, body, _ := r.get(key); string(body) != "good" {
+		t.Fatalf("seed read returned %q", body)
+	}
+	r.waitAdmitted(1)
+	entries := r.cachedBodies()
+	if len(entries) != 1 {
+		t.Fatalf("expected exactly one cached body, found %d", len(entries))
+	}
+	if err := os.WriteFile(entries[0], []byte("evil"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	status, body, header := r.get(key)
+	if status != http.StatusOK {
+		t.Fatalf("status %d after corruption, want a transparent refetch", status)
+	}
+	if string(body) == "evil" {
+		t.Fatal("a corrupt cached body was served to a client")
+	}
+	if string(body) != "good" {
+		t.Fatalf("body %q, want the provider's bytes", body)
+	}
+	if header.Get("X-Platinum-Storage-Cache") == "hit" {
+		t.Fatal("the corrupt entry was reported as a cache hit")
+	}
+	if r.store.Stats().IntegrityFailures != 1 {
+		t.Fatalf("integrity_failures=%d, want 1", r.store.Stats().IntegrityFailures)
+	}
+	if r.store.Stats().DiskHealthy {
+		t.Fatal("a node that served corrupt bytes off its own disk still reports disk_healthy")
+	}
+}
+
+// A range read is served out of the full cached object, so it has to be
+// covered by the same verification — a corrupt body must not leak through the
+// 206 path.
+func TestSameLengthCorruptionIsNotServedThroughARangeRead(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("corrupt-range")
+	r.upstream.put(key, []byte("0123456789abcdef"))
+	r.get(key)
+	r.waitAdmitted(1)
+	entries := r.cachedBodies()
+	if len(entries) != 1 {
+		t.Fatalf("expected exactly one cached body, found %d", len(entries))
+	}
+	if err := os.WriteFile(entries[0], []byte("EVILEVILEVILEVIL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+key, nil)
+	req.Header.Set("Range", "bytes=4-7")
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if bytes.Contains(body, []byte("EVIL")) {
+		t.Fatalf("corrupt bytes were served through a range read: %q", body)
+	}
+}
+
+// An entry written by an agent that recorded no content digest cannot be
+// verified, so it is dropped at index time rather than trusted.
+func TestADigestlessEntryIsNotAdoptedAcrossARestart(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("digestless")
+	r.upstream.put(key, []byte("indexed"))
+	r.get(key)
+	r.waitAdmitted(1)
+	metas := r.cachedMeta()
+	if len(metas) != 1 {
+		t.Fatalf("expected exactly one meta file, found %d", len(metas))
+	}
+	raw, err := os.ReadFile(metas[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		t.Fatal(err)
+	}
+	delete(entry, "digest")
+	stripped, _ := json.Marshal(entry)
+	if err := os.WriteFile(metas[0], stripped, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Re-index the same generation, as a restart does.
+	r.store.SetGeneration(0)
+	r.store.SetGeneration(1)
+	if r.store.Stats().Entries != 0 {
+		t.Fatal("an entry with no content digest was adopted at index time")
 	}
 }

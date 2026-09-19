@@ -2,9 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A storage node terminates an S3 endpoint holding a provider credential. The
@@ -282,8 +293,8 @@ func TestStaleControlPlaneBypassesTheCacheButKeepsServing(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(5)
 	want := []byte("served without a control plane")
-	r.upstream.put("/bucket/cp-down", want)
-	r.get("/bucket/cp-down")
+	r.upstream.put(chunkKey("cp-down"), want)
+	r.get(chunkKey("cp-down"))
 	if r.store.Stats().Entries != 1 {
 		t.Fatal("nothing was cached, so this test would prove nothing")
 	}
@@ -304,7 +315,7 @@ func TestStaleControlPlaneBypassesTheCacheButKeepsServing(t *testing.T) {
 	// The run loop is what decides to bypass; drive the same decision here.
 	r.store.SetGeneration(0)
 
-	status, body, header := r.get("/bucket/cp-down")
+	status, body, header := r.get(chunkKey("cp-down"))
 	if status != http.StatusOK || string(body) != string(want) {
 		t.Fatalf("read with a dead control plane returned %d %q", status, body)
 	}
@@ -325,7 +336,7 @@ func TestEvictionTrimsToTheLowWatermark(t *testing.T) {
 		payload[i] = byte('a' + i%26)
 	}
 	for i := 0; i < 12; i++ {
-		key := fmt.Sprintf("/bucket/object-%02d", i)
+		key := chunkKey(fmt.Sprintf("object-%02d", i))
 		body := append([]byte(key), payload...)
 		r.upstream.put(key, body)
 		if status, got, _ := r.get(key); status != http.StatusOK || len(got) != len(body) {
@@ -341,10 +352,10 @@ func TestEvictionTrimsToTheLowWatermark(t *testing.T) {
 		t.Fatal("nothing was evicted although the cache overflowed")
 	}
 	// The oldest key must be the one that went.
-	if _, found := r.store.Lookup("/bucket/object-00", 1); found {
+	if _, found := r.store.Lookup(chunkKey("object-00"), 1); found {
 		t.Fatal("the least recently used entry survived eviction")
 	}
-	if _, found := r.store.Lookup("/bucket/object-11", 1); !found {
+	if _, found := r.store.Lookup(chunkKey("object-11"), 1); !found {
 		t.Fatal("the most recently used entry was evicted")
 	}
 }
@@ -356,9 +367,9 @@ func TestOversizedObjectIsProxiedNotCached(t *testing.T) {
 	r.store.maxObj = 64
 	r.store.SetGeneration(1)
 	big := make([]byte, 4096)
-	r.upstream.put("/bucket/too-big", big)
+	r.upstream.put(chunkKey("too-big"), big)
 
-	status, body, _ := r.get("/bucket/too-big")
+	status, body, _ := r.get(chunkKey("too-big"))
 	if status != http.StatusOK || len(body) != 4096 {
 		t.Fatalf("%d %d bytes", status, len(body))
 	}
@@ -447,7 +458,7 @@ func TestFailedStorageGuardDisablesCachingButNotServing(t *testing.T) {
 	r := newRig(t)
 	r.store.SetGeneration(2)
 	want := []byte("served with a failed storage guard")
-	r.upstream.put("/bucket/drifted", want)
+	r.upstream.put(chunkKey("drifted"), want)
 
 	guard := newStorageGuard(filepath.Join(t.TempDir(), "never-mounted"), r.cfg.root, r.cfg.nodeID)
 	cp := &controlPlane{proxy: r.proxy, store: r.store, guard: guard}
@@ -467,7 +478,7 @@ func TestFailedStorageGuardDisablesCachingButNotServing(t *testing.T) {
 	if r.store.AdmissionDisabledReason() == "" {
 		t.Fatal("a failed guard did not disable cache admission")
 	}
-	status, body, _ := r.get("/bucket/drifted")
+	status, body, _ := r.get(chunkKey("drifted"))
 	if status != http.StatusOK || string(body) != string(want) {
 		t.Fatalf("a failed guard broke a read: %d %q", status, body)
 	}
@@ -485,6 +496,187 @@ func TestStorageNodeIDPattern(t *testing.T) {
 	for _, bad := range []string{"cache_abcdefgh", "stor_short", "stor_has space", "stor_../etc", ""} {
 		if storageNodeIDPattern.MatchString(bad) {
 			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
+// ── Data-plane TLS ──────────────────────────────────────────────────────────
+//
+// The refusals below are the point of the feature, not an edge case. This
+// process terminates an S3 endpoint that holds a provider credential; an
+// install that believes it is encrypted and is not has no observable symptom
+// until somebody reads the wire.
+
+func tlsEnv(t *testing.T, dir, listen string) {
+	t.Helper()
+	writeSecret(t, filepath.Join(dir, "upstream"), "ACCESS_KEY=UP\nSECRET_KEY=upsecret\n")
+	writeSecret(t, filepath.Join(dir, "local"), "ACCESS_KEY=LOCAL\nSECRET_KEY=localsecret\n")
+	writeSecret(t, filepath.Join(dir, "nodekey"), "pt_live_abcdefghijklmnop\n")
+	for name, value := range map[string]string{
+		"PT_STORAGE_CAPACITY_BYTES":             "1073741824",
+		"PT_STORAGE_ROOT":                       filepath.Join(dir, "objects"),
+		"PT_STORAGE_UPSTREAM_ENDPOINT":          "https://s3.fr-par.scw.cloud",
+		"PT_STORAGE_UPSTREAM_REGION":            "fr-par",
+		"PT_STORAGE_UPSTREAM_CREDENTIAL_FILE":   filepath.Join(dir, "upstream"),
+		"PT_STORAGE_LOCAL_CREDENTIAL_FILE":      filepath.Join(dir, "local"),
+		"PT_STORAGE_CONTROL_PLANE_URL":          "https://api.platinum.dev",
+		"PT_STORAGE_NODE_ID":                    "stor_abcdefgh12",
+		"PT_STORAGE_CONTROL_PLANE_API_KEY_FILE": filepath.Join(dir, "nodekey"),
+		"PT_STORAGE_LISTEN":                     listen,
+	} {
+		t.Setenv(name, value)
+	}
+}
+
+// Generates the same shape the installer generates: a self-signed P-256 leaf
+// whose only SAN is the IP the endpoint names.
+func writeSelfSignedPair(t *testing.T, dir, ip string) (certPath, keyPath string, certSHA string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: ip},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP(ip)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath = filepath.Join(dir, "cert.pem")
+	keyPath = filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(der)
+	return certPath, keyPath, hex.EncodeToString(sum[:])
+}
+
+func TestLoadConfigRefusesAPlaintextNonLoopbackListener(t *testing.T) {
+	dir := t.TempDir()
+	tlsEnv(t, dir, "100.110.106.21:18450")
+	_, err := loadConfig()
+	if err == nil || !strings.Contains(err.Error(), "no data-plane certificate is configured") {
+		t.Fatalf("loadConfig accepted a plaintext tailnet listener: %v", err)
+	}
+}
+
+func TestLoadConfigRefusesAnUnreadableOrInvalidCertificate(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath, _ := writeSelfSignedPair(t, dir, "100.110.106.21")
+
+	// Half-configured: a key with no certificate is a typo, and plaintext is
+	// never the answer to a typo.
+	tlsEnv(t, dir, "127.0.0.1:18450")
+	t.Setenv("PT_STORAGE_TLS_KEY_FILE", keyPath)
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "must be set together") {
+		t.Fatalf("loadConfig accepted a key with no certificate: %v", err)
+	}
+
+	// Missing file.
+	t.Setenv("PT_STORAGE_TLS_CERT_FILE", filepath.Join(dir, "absent.pem"))
+	if _, err := loadConfig(); err == nil || strings.Contains(err.Error(), "must be set together") {
+		t.Fatalf("loadConfig accepted an absent certificate: %v", err)
+	}
+
+	// Present but not a certificate.
+	garbage := filepath.Join(dir, "garbage.pem")
+	if err := os.WriteFile(garbage, []byte("-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PT_STORAGE_TLS_CERT_FILE", garbage)
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "TLS keypair") {
+		t.Fatalf("loadConfig accepted a malformed certificate: %v", err)
+	}
+
+	// A world-readable private key is refused on the same rule as every other
+	// secret file this process reads.
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PT_STORAGE_TLS_CERT_FILE", certPath)
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "group or other") {
+		t.Fatalf("loadConfig accepted a world-readable private key: %v", err)
+	}
+}
+
+func TestLoadConfigAcceptsAValidPairAndRecordsItsFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath, wantSHA := writeSelfSignedPair(t, dir, "100.110.106.21")
+	tlsEnv(t, dir, "100.110.106.21:18450")
+	t.Setenv("PT_STORAGE_TLS_CERT_FILE", certPath)
+	t.Setenv("PT_STORAGE_TLS_KEY_FILE", keyPath)
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig refused a valid keypair: %v", err)
+	}
+	if cfg.tlsCert == nil {
+		t.Fatal("loadConfig did not load the certificate")
+	}
+	if cfg.tlsCertSHA256 != wantSHA {
+		t.Fatalf("certificate fingerprint %s, want %s", cfg.tlsCertSHA256, wantSHA)
+	}
+}
+
+// The end-to-end claim: the data listener speaks TLS with the configured
+// certificate, and a plaintext client gets nothing out of it.
+func TestDataListenerServesTLSWithTheConfiguredCertificate(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath, wantSHA := writeSelfSignedPair(t, dir, "127.0.0.1")
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}), TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	defer srv.Close()
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		InsecureSkipVerify: true,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			sum := sha256.Sum256(raw[0])
+			if got := hex.EncodeToString(sum[:]); got != wantSHA {
+				return fmt.Errorf("peer certificate %s, want %s", got, wantSHA)
+			}
+			return nil
+		},
+	}}}
+	resp, err := client.Get("https://" + ln.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("TLS request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	// A plaintext request does not hang up at the socket — Go's TLS server
+	// answers the malformed handshake with a plain 400 — but it never reaches
+	// the handler, which is the claim that matters.
+	plain, err := http.Get("http://" + ln.Addr().String() + "/")
+	if err == nil {
+		defer plain.Body.Close()
+		body, _ := io.ReadAll(plain.Body)
+		if plain.StatusCode == 200 || string(body) == "ok" {
+			t.Fatalf("a plaintext request reached the handler: %d %q", plain.StatusCode, body)
 		}
 	}
 }

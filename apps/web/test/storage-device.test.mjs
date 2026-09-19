@@ -36,6 +36,8 @@ import {
   storageFilesystemCeiling,
   storageFilesystemCeilingExplanation,
   storageFilesystemCeilingGiB,
+  storageListenPort,
+  storageNodeRaiseCeiling,
   storagePrivateAddresses,
   storageServiceKindIssue,
 } from '../lib/storage-device.ts';
@@ -312,5 +314,33 @@ describe('service kind', () => {
     expect(storageServiceKindIssue('ReadCache')).toContain('lowercase identifier');
     expect(storageServiceKindIssue('-leading')).toContain('lowercase identifier');
     expect(storageServiceKindIssue('a'.repeat(65))).toContain('at most 64');
+  });
+});
+
+describe('raising capacity after enrollment', () => {
+  // Without fresh telemetry the control plane refuses the raise outright, so
+  // the input must not be offered rather than offered and 409'd.
+  test('stale or absent telemetry offers no ceiling at all', () => {
+    const m = { storage_mode: 'device', filesystem_total_bytes: 4e12, min_free_bytes: 5e10 };
+    expect(storageNodeRaiseCeiling(m, 0, null)).toBeNull();
+    expect(storageNodeRaiseCeiling(m, 0, 121)).toBeNull();
+    expect(storageNodeRaiseCeiling({}, 0, 5)).toBeNull();
+  });
+
+  test('a device-mode node is bounded by its filesystem, less the floor it never spends', () => {
+    expect(storageNodeRaiseCeiling({ storage_mode: 'device', filesystem_total_bytes: 4e12, min_free_bytes: 5e10 }, 1e12, 5))
+      .toEqual({ bytes: 4e12 - 5e10, basis: 'filesystem_size' });
+  });
+
+  test('a directory-mode node keeps the 70%-of-available rule', () => {
+    expect(storageNodeRaiseCeiling({ storage_mode: 'directory', filesystem_available_bytes: 1e12 }, 4e11, 5))
+      .toEqual({ bytes: Math.floor(0.7 * 1.4e12), basis: 'available_fraction' });
+  });
+
+  test('the preselected port is the one the box says it will bind', () => {
+    expect(storageListenPort('100.110.106.21:18055', 18450)).toBe(18055);
+    expect(storageListenPort('[fd00::5]:18055', 18450)).toBe(18055);
+    expect(storageListenPort(undefined, 18450)).toBe(18450);
+    expect(storageListenPort('garbage', 18450)).toBe(18450);
   });
 });

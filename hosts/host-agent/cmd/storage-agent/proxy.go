@@ -43,6 +43,14 @@ type counters struct {
 	errors        atomic.Uint64
 	unauthorized  atomic.Uint64
 	upstreamFail  atomic.Uint64
+	// A cached body whose content digest did not match on the way out. Not an
+	// error the caller ever sees — the read falls through to the provider —
+	// but the single most important number on a node that is rotting.
+	integrityFail atomic.Uint64
+	// A successful mutating verb whose key was dropped from the cache.
+	invalidations atomic.Uint64
+	// A read refused admission because the key is not an immutable object.
+	notImmutable atomic.Uint64
 }
 
 type proxy struct {
@@ -105,6 +113,9 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // answer back verbatim. It writes nothing to disk and it writes no response
 // header until the provider's status line is in hand, which is what makes an
 // acknowledgement here mean the same thing it would mean without this node.
+//
+// It does one thing besides forwarding: a mutating verb the provider ACCEPTED
+// drops whatever this node holds for that key. See invalidateOnMutation.
 func (p *proxy) passThrough(w http.ResponseWriter, r *http.Request) {
 	p.metrics.passThrough.Add(1)
 	resp, err := p.forward(r, nil)
@@ -114,7 +125,141 @@ func (p *proxy) passThrough(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	p.invalidateOnMutation(r, resp)
 	copyResponse(w, resp)
+}
+
+// invalidateOnMutation drops the cached body for a key the provider has just
+// accepted a write or a delete for. It runs BEFORE the response is copied to
+// the client, so no caller can observe its own successful write and then read
+// the pre-write body back through this node.
+//
+// This is belt-and-braces, and the braces are cacheableObjectKey: with
+// admission restricted to write-once objects there is no mutable key in the
+// cache for a PUT to invalidate. It is here anyway because the cost is one map
+// lookup on a path that has already paid for a wide-area round trip, and the
+// failure it prevents — a successful overwrite followed by a stale read for up
+// to the whole revalidate TTL — is silent, data-shaped, and was real.
+//
+// WHAT ABOUT A MUTATION THAT DOES NOT COME THROUGH THIS NODE? A write landing
+// at the provider directly, or through a second storage node, is invisible
+// here and this hook cannot fire. That is precisely why the admission
+// restriction, not this hook, is the load-bearing half: every key this node
+// will cache is write-once by construction, so "the bytes behind this key
+// changed" is not an event that happens. A JuiceFS slice block is named by a
+// slice id the metadata engine never reuses and a CAS chunk is named by the
+// SHA-256 of its own contents; neither can be given different bytes without
+// being given a different key. The generation counter covers the one case that
+// does invalidate that reasoning — a metadata restore that regresses the slice
+// counter — by retiring the whole cache at once.
+func (p *proxy) invalidateOnMutation(r *http.Request, resp *http.Response) {
+	switch r.Method {
+	case http.MethodPut, http.MethodPost, http.MethodDelete, http.MethodPatch:
+	default:
+		return
+	}
+	// Only a mutation the provider actually accepted. A 403 or a 412 changed
+	// nothing upstream, and dropping a good entry for it would be a free
+	// cache-miss channel for any caller that can reach this port.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	key := r.URL.EscapedPath()
+	if key == "" || key == "/" {
+		return
+	}
+	p.store.DropKey(key)
+	p.metrics.invalidations.Add(1)
+}
+
+// cacheableObjectKey is the admission gate, and the reason the cache is safe
+// without a coherence protocol: this node caches ONLY objects whose key can
+// never be given different bytes.
+//
+// Two shapes qualify, and nothing else does:
+//
+//	<…>/chunks/<a>/<b>/<sliceid>_<index>_<length>   a JuiceFS slice block
+//	<…>/chunks/<2 hex>/<64 hex>                     a Platinum CAS chunk
+//
+// A JuiceFS block is named by a slice id the metadata engine allocates once and
+// never reuses, plus the block's offset and length inside that slice — writing
+// different data produces a different slice id and therefore a different key.
+// A CAS chunk is named by the SHA-256 of its own contents, which is the
+// definition of write-once. Both are the bulk of the bytes on this bucket and
+// the only reads worth accelerating.
+//
+// Everything else is forwarded uncached: the JuiceFS metadata objects, backups,
+// manifests, templates, anything under a prefix this function has never seen.
+// Unrecognised is deliberately NOT cacheable — a new mutable namespace added to
+// this bucket must not become silently cacheable because nobody remembered to
+// exclude it.
+func cacheableObjectKey(key string) bool {
+	segments := strings.Split(strings.Trim(key, "/"), "/")
+	// A leaf and at least a bucket before it: <bucket>/…/chunks/<leaf>.
+	if len(segments) < 3 {
+		return false
+	}
+	chunksAt := -1
+	for i := 0; i < len(segments)-1; i++ {
+		if segments[i] == "chunks" {
+			chunksAt = i
+		}
+	}
+	if chunksAt < 0 {
+		return false
+	}
+	leaf := segments[len(segments)-1]
+	switch len(segments) - chunksAt - 1 {
+	case 3:
+		// chunks/<id/1000/1000>/<id/1000>/<id>_<index>_<length>
+		return juicefsBlockLeaf(leaf) &&
+			allDigits(segments[chunksAt+1]) && allDigits(segments[chunksAt+2])
+	case 2:
+		// chunks/<first two of the sha>/<sha>
+		return len(segments[chunksAt+1]) == 2 && allHex(segments[chunksAt+1]) &&
+			len(leaf) == 64 && allHex(leaf) && strings.HasPrefix(leaf, segments[chunksAt+1])
+	default:
+		return false
+	}
+}
+
+func juicefsBlockLeaf(leaf string) bool {
+	parts := strings.Split(leaf, "_")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if !allDigits(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func allHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // forward re-signs the caller's request with the provider credential. The
@@ -169,6 +314,15 @@ func (p *proxy) serveRead(w http.ResponseWriter, r *http.Request) {
 	// of those are cacheable and none of them are this node's business.
 	if generation <= 0 || r.URL.RawQuery != "" || key == "" || key == "/" || strings.Count(strings.Trim(key, "/"), "/") < 1 {
 		p.metrics.bypass.Add(1)
+		p.passThrough(w, r)
+		return
+	}
+	// Not an immutable object: this node has no way to know when its bytes
+	// change, so it never holds them. Proxied, and counted separately from a
+	// generation bypass so "this node caches nothing" can be told apart from
+	// "this workload is not cacheable".
+	if !cacheableObjectKey(key) {
+		p.metrics.notImmutable.Add(1)
 		p.passThrough(w, r)
 		return
 	}
@@ -238,7 +392,11 @@ func (p *proxy) fetchAndMaybeAdmit(w http.ResponseWriter, r *http.Request, key s
 func (p *proxy) streamAndMaybeAdmit(w http.ResponseWriter, r *http.Request, resp *http.Response, key string, generation int64, rangeHeader string) {
 	defer resp.Body.Close()
 	etag := resp.Header.Get("ETag")
-	admit := r.Method == http.MethodGet && resp.StatusCode == http.StatusOK && rangeHeader == "" && !p.draining.Load()
+	// cacheableObjectKey is re-asserted here and not only at the top of
+	// serveRead: this is the only function that writes to the cache, so it is
+	// the one place the restriction has to hold for it to hold at all.
+	admit := r.Method == http.MethodGet && resp.StatusCode == http.StatusOK && rangeHeader == "" &&
+		!p.draining.Load() && cacheableObjectKey(key)
 	if admit {
 		if refusal := p.store.AdmissionRefusal(generation, resp.ContentLength, etag); refusal != "" {
 			p.metrics.admitRefused.Add(1)
@@ -276,7 +434,7 @@ func (p *proxy) serveFromCache(w http.ResponseWriter, r *http.Request, entry *ca
 		w.WriteHeader(http.StatusOK)
 		return true
 	}
-	file, ok := p.store.Open(entry)
+	file, ok := p.store.OpenVerified(entry)
 	if !ok {
 		return false
 	}

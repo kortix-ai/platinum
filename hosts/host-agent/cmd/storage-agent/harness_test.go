@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -71,6 +74,20 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 				_, _ = w.Write(object.body)
 			}
 		default:
+			// A real provider APPLIES an accepted mutation. The fake used to
+			// answer 201 and leave its object table untouched, which meant a
+			// test could not tell a node that invalidated a stale entry from
+			// one that did not: the re-read returned the pre-write bytes
+			// either way, from here.
+			u.mu.Lock()
+			switch r.Method {
+			case http.MethodPut, http.MethodPost, http.MethodPatch:
+				sum := md5.Sum(body)
+				u.objects[r.URL.Path] = fakeObject{body: body, etag: hex.EncodeToString(sum[:])}
+			case http.MethodDelete:
+				delete(u.objects, r.URL.Path)
+			}
+			u.mu.Unlock()
 			w.Header().Set("X-Upstream-Answered", r.Method)
 			w.Header().Set("ETag", `"upstream-mutation"`)
 			w.WriteHeader(http.StatusCreated)
@@ -234,3 +251,51 @@ func (r *rig) advance(d time.Duration) {
 	base := time.Now().Add(d)
 	r.store.now = func() time.Time { return base }
 }
+
+// chunkKey turns a readable test name into a REAL JuiceFS slice-block key —
+// chunks/<id/1000/1000>/<id/1000>/<id>_<index>_<length> — which, together with
+// the content-addressed CAS form, is the only shape this node admits to its
+// cache.
+//
+// A test whose subject is the cache MUST use one. `/bucket/some-name` is not an
+// immutable object: it is proxied uncached, so a cache test written against one
+// passes while proving nothing. That is exactly how the earlier fixtures read.
+func chunkKey(name string) string {
+	id := int(crc32.ChecksumIEEE([]byte(name)) % 1_000_000_000)
+	return fmt.Sprintf("/juicefs/chunks/%d/%d/%d_0_1024", id/1_000_000, id/1_000, id)
+}
+
+// failNextWrite makes the fake provider refuse exactly one mutating request,
+// which is how a test tells a mutation the provider ACCEPTED from one it did
+// not.
+func (u *fakeUpstream) failNextWrite() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.handler = func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			return false
+		}
+		u.mu.Lock()
+		u.handler = nil
+		u.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		return true
+	}
+}
+
+// cachedBodies / cachedMeta name the on-disk halves of every cache entry, so a
+// test can corrupt or edit one the way a failing disk would.
+func (r *rig) cachedFiles(suffix string) []string {
+	var out []string
+	_ = filepath.WalkDir(r.cfg.root, func(path string, d os.DirEntry, err error) error {
+		if err == nil && d != nil && !d.IsDir() && strings.HasSuffix(path, suffix) {
+			out = append(out, path)
+		}
+		return nil
+	})
+	return out
+}
+
+func (r *rig) cachedBodies() []string { return r.cachedFiles(".bin") }
+func (r *rig) cachedMeta() []string   { return r.cachedFiles(".json") }

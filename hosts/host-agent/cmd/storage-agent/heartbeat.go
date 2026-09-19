@@ -133,6 +133,9 @@ func (c *controlPlane) heartbeatBody() map[string]any {
 		"error_count":             m.errors.Load() + m.upstreamFail.Load(),
 		"unauthorized_count":      m.unauthorized.Load(),
 		"eviction_count":          st.Evictions,
+		// Cached bodies discarded because their content digest did not match.
+		// Non-zero means this node's disk is returning bytes it was not given.
+		"integrity_failure_count": st.IntegrityFailures,
 		// The generation this node is ACTUALLY serving under. 0 means it is
 		// serving nothing from cache and proxying everything, which is the
 		// state a control plane needs to be able to tell apart from a node
@@ -228,9 +231,33 @@ func (c *controlPlane) applyDirective(payload []byte) error {
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return fmt.Errorf("%w: %v", errHeartbeatInvalid, err)
 	}
+
+	// Drain and capacity are applied FIRST, and unconditionally.
+	//
+	// They used to sit after the generation check, which returned early when
+	// the response named no generation — so a control plane that did not send
+	// `cache_generation` could not drain a node or change its budget either.
+	// One missing field took the whole control channel down rather than the
+	// one directive it belonged to. These three directives are independent and
+	// are now applied independently: a response this agent cannot fully
+	// understand must still be able to say "stop serving".
+	if decoded.Drain != nil {
+		c.proxy.SetDraining(*decoded.Drain)
+		if *decoded.Drain {
+			c.store.DisableAdmission("node is draining")
+		} else if c.store.AdmissionDisabledReason() == "node is draining" {
+			c.store.DisableAdmission("")
+		}
+	}
+	if decoded.CapacityBytes != nil {
+		c.store.AdoptCapacity(*decoded.CapacityBytes)
+	}
+
 	if decoded.CacheGeneration == nil {
 		// A response that names no generation cannot vouch for a cached body.
-		// Bypass rather than guess.
+		// Bypass rather than guess. Still an error, because it means the
+		// control plane is older than this agent and the node is running as a
+		// plain proxy — that has to be visible in the log, not silent.
 		if changed, previous := c.store.SetGeneration(0); changed {
 			log.Printf("storage-agent cache bypassed: control plane sent no generation (was %d)", previous)
 		}
@@ -246,17 +273,6 @@ func (c *controlPlane) applyDirective(payload []byte) error {
 		} else {
 			log.Printf("storage-agent cache generation %d -> %d; whole cache retired", previous, generation)
 		}
-	}
-	if decoded.Drain != nil {
-		c.proxy.SetDraining(*decoded.Drain)
-		if *decoded.Drain {
-			c.store.DisableAdmission("node is draining")
-		} else if c.store.AdmissionDisabledReason() == "node is draining" {
-			c.store.DisableAdmission("")
-		}
-	}
-	if decoded.CapacityBytes != nil {
-		c.store.AdoptCapacity(*decoded.CapacityBytes)
 	}
 	return nil
 }

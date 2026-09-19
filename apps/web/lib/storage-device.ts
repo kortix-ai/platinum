@@ -375,3 +375,57 @@ export const storageServiceKindIssue = (value: string): string | null => {
   if (!SERVICE_KIND_RE.test(v)) return 'service kind must be a lowercase identifier (letters, digits, . _ -)';
   return null;
 };
+
+// ── capacity, after enrollment ────────────────────────────────────────────
+
+/**
+ * How fresh a node's telemetry has to be for the control plane to validate a
+ * raise against it — CAPACITY_TELEMETRY_MAX_AGE_MS. Two heartbeat intervals:
+ * generous enough to survive a blip, tight enough that the numbers describe the
+ * box as it is now rather than before somebody filled the disk.
+ */
+export const STORAGE_CAPACITY_TELEMETRY_MAX_AGE_S = 120;
+
+/**
+ * The ceiling POST /storage-nodes/:id/capacity will enforce, recomputed from
+ * the node's own last heartbeat exactly as `storageNodeRaiseCeiling` does.
+ * Null when the telemetry cannot support any ceiling — in which case the input
+ * is not offered at all, rather than offered and refused.
+ *
+ * 'device' is a whole-filesystem mode: the installer formatted and mounted that
+ * block device for this node, so the bound is the filesystem's SIZE less the
+ * floor the store will not spend. Everything else keeps the 70%-of-available
+ * rule, which is exactly what that rule is for.
+ */
+export const storageNodeRaiseCeiling = (
+  metadata: Record<string, any> | null | undefined,
+  usedBytes: number,
+  heartbeatAgeSeconds: number | null,
+): { bytes: number; basis: 'filesystem_size' | 'available_fraction' } | null => {
+  if (heartbeatAgeSeconds === null || !Number.isFinite(heartbeatAgeSeconds)) return null;
+  if (heartbeatAgeSeconds > STORAGE_CAPACITY_TELEMETRY_MAX_AGE_S) return null;
+  const m = metadata ?? {};
+  const total = Number(m.filesystem_total_bytes);
+  if (String(m.storage_mode ?? '') === 'device' && Number.isFinite(total) && total > 0) {
+    const minFree = Number(m.min_free_bytes);
+    const floor = Number.isFinite(minFree) && minFree > 0 ? minFree : 0;
+    return { bytes: Math.max(0, Math.floor(total - floor)), basis: 'filesystem_size' };
+  }
+  const available = Number(m.filesystem_available_bytes);
+  if (!Number.isFinite(available)) return null;
+  return { bytes: Math.floor(0.7 * (available + (Number(usedBytes) || 0))), basis: 'available_fraction' };
+};
+
+/**
+ * The port the box says it WILL bind, read off `inventory.listen`. An endpoint
+ * approved that disagrees with it is a node that installs and then cannot be
+ * reached, so this is the number to preselect — falling back to the fleet
+ * default only when the box reported nothing.
+ */
+export const storageListenPort = (listen: unknown, fallback: number): number => {
+  const raw = String(listen ?? '').trim();
+  // Last colon, so an IPv6 `[fd00::5]:18450` keeps its port rather than its
+  // first hextet.
+  const port = Number(raw.slice(raw.lastIndexOf(':') + 1));
+  return Number.isFinite(port) && port > 0 && port <= 65535 ? Math.trunc(port) : fallback;
+};

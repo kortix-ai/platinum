@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"net/http"
@@ -47,6 +48,12 @@ type cacheEntry struct {
 	Generation  int64       `json:"generation"`
 	ConfirmedAt int64       `json:"confirmed_at"`
 	Header      http.Header `json:"header"`
+	// SHA-256 of the body as it was admitted, hex. The entry hash is an
+	// IDENTITY — sha256(generation || key || ETag) — and says nothing about
+	// the bytes on disk, so without this field a same-length corruption of a
+	// cached body is indistinguishable from the body itself and is served with
+	// a 200. See OpenVerified.
+	Digest string `json:"digest"`
 
 	element *list.Element
 }
@@ -70,22 +77,23 @@ func replayHeaders(src http.Header) http.Header {
 }
 
 type cacheStats struct {
-	CapacityBytes  int64
-	UsedBytes      int64
-	Entries        int
-	Evictions      uint64
-	Generation     int64
-	FreeBytes      int64
-	TotalBytes     int64
-	FreeInodes     int64
-	TotalInodes    int64
-	MinFreeBytes   int64
-	AdmissionOff   string
-	DiskHealthy    bool
-	LastDiskError  string
-	FloorBreaches  uint64
-	PurgedEntries  uint64
-	GenerationBump uint64
+	CapacityBytes     int64
+	UsedBytes         int64
+	Entries           int
+	Evictions         uint64
+	Generation        int64
+	FreeBytes         int64
+	TotalBytes        int64
+	FreeInodes        int64
+	TotalInodes       int64
+	MinFreeBytes      int64
+	AdmissionOff      string
+	DiskHealthy       bool
+	LastDiskError     string
+	FloorBreaches     uint64
+	PurgedEntries     uint64
+	GenerationBump    uint64
+	IntegrityFailures uint64
 }
 
 type store struct {
@@ -111,10 +119,11 @@ type store struct {
 	lastDiskError string
 	diskHealthy   bool
 
-	evictions      uint64
-	floorBreaches  uint64
-	purged         uint64
-	generationBump uint64
+	evictions         uint64
+	floorBreaches     uint64
+	purged            uint64
+	generationBump    uint64
+	integrityFailures uint64
 
 	freeBytes, totalBytes  int64
 	freeInodes, totalNodes int64
@@ -245,7 +254,10 @@ func (s *store) loadGeneration(generation int64) {
 			return nil
 		}
 		var entry cacheEntry
-		if err := json.Unmarshal(raw, &entry); err != nil || entry.Generation != generation || entry.Key == "" || !strongETag(entry.ETag) {
+		// A missing digest is an entry written by an agent that could not
+		// prove its own bytes. It is dropped rather than trusted: the
+		// authoritative copy is upstream and a refill costs one round trip.
+		if err := json.Unmarshal(raw, &entry); err != nil || entry.Generation != generation || entry.Key == "" || !strongETag(entry.ETag) || !validDigest(entry.Digest) {
 			_ = os.Remove(path)
 			_ = os.Remove(strings.TrimSuffix(path, ".json") + ".bin")
 			return nil
@@ -343,10 +355,38 @@ func (s *store) Confirm(hash string, generation int64) {
 	}
 }
 
-// Open returns a reader for a cached body. Any failure — a truncated file, a
-// deleted file, an I/O error — drops the entry and reports miss, so the caller
-// falls through to upstream. There is no error path that reaches a client.
-func (s *store) Open(entry *cacheEntry) (*os.File, bool) {
+// OpenVerified returns a reader for a cached body whose CONTENT has just been
+// proved to be the content that was admitted. Any failure — a truncated file, a
+// deleted file, an I/O error, a digest mismatch — drops the entry and reports
+// miss, so the caller falls through to upstream. There is no error path that
+// reaches a client, and no path on which unverified bytes do.
+//
+// Why the length check was not enough: the entry hash is an identity derived
+// from (generation, key, ETag) and the size field is a length. Neither is a
+// function of the stored bytes, so any corruption that preserves the length —
+// a flipped bit, a partial overwrite, a bit-rot event, a same-size file swapped
+// in by anything that can write the cache directory — passed both checks and
+// was served with a 200 and a correct-looking ETag. That is the one failure
+// mode a read accelerator must never have: it turns a cache into a source of
+// wrong answers that look authoritative.
+//
+// WHAT THIS COSTS, AND WHY IT IS STILL THE DEFAULT. Verification is a full
+// SHA-256 pass over the body before the first byte is written to the client, so
+// a hit reads the file twice. The second pass is served from page cache, and
+// SHA-256 runs at multiple GB/s on any CPU this fleet uses, so the added
+// latency is roughly size/3GB/s: ~1.3 ms for a 4 MiB JuiceFS block and ~21 ms
+// at the 64 MiB per-object ceiling. That is charged against a cache hit whose
+// alternative is a wide-area round trip to Scaleway, so it is not close.
+//
+// The faster alternatives were considered and rejected as DEFAULTS, not
+// forever: verifying on admission only (leaves rest-corruption undetected,
+// which is the case actually reported), verifying lazily while streaming
+// (detects the corruption after the client already has it, which is the thing
+// being fixed), and a background scrub (bounded staleness on a correctness
+// property). If a profile ever shows this pass is the bottleneck, the right
+// answer is a scrub PLUS admission verification and an explicit, documented
+// weakening — not silently dropping the check here.
+func (s *store) OpenVerified(entry *cacheEntry) (*os.File, bool) {
 	f, err := os.Open(s.bodyPath(entry.Generation, entry.hash))
 	if err != nil {
 		s.noteDiskError(err)
@@ -359,7 +399,61 @@ func (s *store) Open(entry *cacheEntry) (*os.File, bool) {
 		s.Drop(entry.hash)
 		return nil, false
 	}
+	if !validDigest(entry.Digest) {
+		_ = f.Close()
+		s.Drop(entry.hash)
+		return nil, false
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, f); err != nil {
+		_ = f.Close()
+		s.noteDiskError(err)
+		s.Drop(entry.hash)
+		return nil, false
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != entry.Digest {
+		_ = f.Close()
+		s.mu.Lock()
+		s.integrityFailures++
+		s.mu.Unlock()
+		// A corrupt body is a disk fact, not a request fact: it is recorded so
+		// the heartbeat carries it and an operator sees a node rotting rather
+		// than a cache that has merely gone cold.
+		s.noteDiskError(fmt.Errorf("cached body %s failed its content digest and was discarded", entry.hash))
+		s.Drop(entry.hash)
+		return nil, false
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		s.Drop(entry.hash)
+		return nil, false
+	}
 	return f, true
+}
+
+func validDigest(d string) bool {
+	if len(d) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(d)
+	return err == nil
+}
+
+// DropKey removes whatever this node holds for an object key, whatever ETag or
+// generation it was admitted under. It is what a successful mutating verb calls:
+// see proxy.passThrough.
+func (s *store) DropKey(key string) {
+	s.mu.Lock()
+	entry, ok := s.byKey[key]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	hash, generation := entry.hash, entry.Generation
+	s.removeLocked(entry)
+	s.mu.Unlock()
+	_ = os.Remove(s.bodyPath(generation, hash))
+	_ = os.Remove(s.metaPath(generation, hash))
 }
 
 func (s *store) Drop(hash string) {
@@ -436,6 +530,11 @@ type Spooler struct {
 	generation int64
 	written    int64
 	broken     bool
+	// Computed from the same bytes the client is receiving, on the way past.
+	// Hashing here rather than re-reading the finished file means the digest is
+	// a fact about what was SERVED, not about what a later read finds on disk —
+	// which is exactly the difference OpenVerified checks.
+	digest hash.Hash
 }
 
 func (s *store) Spool(generation int64) *Spooler {
@@ -449,7 +548,7 @@ func (s *store) Spool(generation int64) *Spooler {
 		s.noteDiskError(err)
 		return &Spooler{store: s, broken: true}
 	}
-	return &Spooler{store: s, file: f, path: f.Name(), generation: generation}
+	return &Spooler{store: s, file: f, path: f.Name(), generation: generation, digest: sha256.New()}
 }
 
 func (sp *Spooler) Write(p []byte) (int, error) {
@@ -457,6 +556,9 @@ func (sp *Spooler) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	n, err := sp.file.Write(p)
+	if err == nil && sp.digest != nil {
+		_, _ = sp.digest.Write(p[:n])
+	}
 	if err != nil {
 		sp.store.noteDiskError(err)
 		sp.Abort()
@@ -504,9 +606,21 @@ func (sp *Spooler) Commit(key, etag string, size int64, header http.Header) bool
 	sp.file = nil
 
 	hash := entryHash(sp.generation, key, etag)
+	digest := ""
+	if sp.digest != nil {
+		digest = hex.EncodeToString(sp.digest.Sum(nil))
+	}
+	if !validDigest(digest) {
+		// Unreachable with a live hasher, and a deliberate hard stop if that
+		// ever changes: an entry with no digest is an entry OpenVerified will
+		// refuse, so writing one would silently turn the cache off.
+		_ = os.Remove(sp.path)
+		return false
+	}
 	entry := &cacheEntry{
 		hash: hash, Key: key, ETag: normalizeETag(etag), Size: size,
 		Generation: sp.generation, ConfirmedAt: s.now().Unix(), Header: replayHeaders(header),
+		Digest: digest,
 	}
 	bodyPath := s.bodyPath(sp.generation, hash)
 	if err := os.MkdirAll(filepath.Dir(bodyPath), 0o700); err != nil {
@@ -681,7 +795,7 @@ func (s *store) Stats() cacheStats {
 		MinFreeBytes: s.minFree, AdmissionOff: s.admissionOff,
 		DiskHealthy: s.diskHealthy, LastDiskError: s.lastDiskError,
 		FloorBreaches: s.floorBreaches, PurgedEntries: s.purged,
-		GenerationBump: s.generationBump,
+		GenerationBump: s.generationBump, IntegrityFailures: s.integrityFailures,
 	}
 }
 
