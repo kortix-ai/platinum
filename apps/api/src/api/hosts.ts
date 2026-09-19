@@ -19,6 +19,7 @@ import { sha256Hex, b32 } from '../crypto';
 import { canonicalJson, sha256hex } from '../idempotency';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
+import { volumeAttachmentConflictError } from './volumeAttachmentConflicts';
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
@@ -1260,16 +1261,30 @@ async function replaySharedAttachmentsFromManifest(
         )).limit(1);
       if (!volume) throw new Error(`Shared Volume ${entry.volumeId} is no longer available for restore`);
       const replayId = `vatt_${ulid()}`;
-      await tx.insert(volumeAttachments).values({
-        id: replayId,
-        volumeId: entry.volumeId,
-        sandboxId,
-        hostId,
-        mountPath: entry.mountPath,
-        subpath: entry.subpath,
-        mode: entry.mode,
-        state: 'pending',
-      });
+      try {
+        await tx.insert(volumeAttachments).values({
+          id: replayId,
+          volumeId: entry.volumeId,
+          sandboxId,
+          hostId,
+          mountPath: entry.mountPath,
+          subpath: entry.subpath,
+          mode: entry.mode,
+          state: 'pending',
+        });
+      } catch (error) {
+        // A live-attachment index collision here is a conflict with a row the
+        // SELECT above could not see — most plainly an attachment at the same
+        // mount path whose volume is soft-deleted, which the `v.deleted_at IS
+        // NULL` join excludes while the index still counts it. Named as that
+        // conflict rather than left as the driver's `duplicate key value
+        // violates unique constraint "volume_attachments_…"`, which is an
+        // internal schema identifier wherever it is rendered — the caller logs
+        // `error.message` verbatim, and this function's other failure modes are
+        // already plain sentences. The replay stays failed and retryable either
+        // way; only what it says about itself changes.
+        throw volumeAttachmentConflictError(error) ?? error;
+      }
       replayIds.push(replayId);
     }
     return replayIds;
