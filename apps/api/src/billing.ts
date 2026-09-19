@@ -33,6 +33,7 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
+import { sampleVolumeBilling } from './volumeMetering';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
@@ -153,6 +154,9 @@ export function startBillingSampler(): void {
       if (metering) {
         try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
         try { await flushRequestUsage(); } catch (e: any) { console.warn(`[billing] request flush err: ${e.message}`); }
+        // Volumes meter on provisioned capacity and keep their own interval
+        // ledger, so this neither reads nor writes usage_events.
+        try { await sampleVolumeBilling(); } catch (e: any) { console.warn(`[billing] volume-metering err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Auto top-up runs immediately after this cycle's debits and BEFORE the

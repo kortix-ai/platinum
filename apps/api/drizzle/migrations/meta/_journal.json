@@ -694,6 +694,13 @@
       "when": 1789812743498,
       "tag": "0107_host_cas_tier_stats",
       "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1789825084011,
+      "tag": "0108_volume_metering",
+      "breakpoints": true
     }
   ]
 }
