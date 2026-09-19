@@ -109,6 +109,16 @@ func validateGuestMountPath(p string) error {
 	return nil
 }
 
+// chVolumeDeviceID is the Cloud Hypervisor device id for a volume's disk.
+//
+// It is deliberately the ONLY place this string is built. attachVolume sets it
+// on `add-disk`, detachVolume removes by it, and the cold-boot `--disk` builder
+// in main.go stamps it too. When the cold-boot path omitted it, a volume given
+// at sandbox create could be unmounted but never unplugged: `remove-device`
+// could not find it, the control plane kept the volume `attached` for ever, and
+// every other sandbox asking for it got a conflict.
+func chVolumeDeviceID(volumeID string) string { return "vol_" + volumeID }
+
 func createVolume(volumeID string, sizeGb int) (string, error) {
 	unlock := lockLocalVolumeOperation(volumeID)
 	defer unlock()
@@ -192,7 +202,7 @@ func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, e
 	// CH falls back to writeback through the host page cache, which IS
 	// flushed by the guest's virtio FLUSH command and our explicit host
 	// fsync on detach.
-	chId := "vol_" + volumeID
+	chId := chVolumeDeviceID(volumeID)
 	// image_type=raw is required: CH 51.1's auto-detection on add-disk
 	// chooses qcow2 by default for sparse files like our truncated ext4
 	// images, which then causes "I/O error sector 0" on the first write
@@ -349,7 +359,7 @@ true
 	}
 
 	// 2. ch-remote remove-device by id (the id we set on add-disk).
-	chId := "vol_" + volumeID
+	chId := chVolumeDeviceID(volumeID)
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "remove-device", chId).CombinedOutput(); err != nil {
 		return fmt.Errorf("ch remove-device: %w: %s", err, out)
 	}
