@@ -1321,7 +1321,9 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
 
 // ── Internal (machine) router ────────────────────────────────────────────
 
-const RegisterBody = z.object({
+// Exported for storageNodeInventoryContract.test.ts, for the same reason
+// InventoryBody is: the test parses the body the real installer builds.
+export const RegisterBody = z.object({
   agent_version: z.string().trim().min(1).max(120),
   endpoint: z.string().trim().min(1).max(512),
   capacity_bytes: STORAGE_NODE_CAPACITY_SCHEMA,
@@ -1341,6 +1343,16 @@ const RegisterBody = z.object({
   // than fall open to unverified TLS. The CP's only job is to store exactly
   // what was reported.
   spki_pin_sha256: z.string().trim().regex(/^[0-9a-f]{64}$/i).optional(),
+  // Where on the box the bytes actually landed — the mount the plan named, and
+  // the data root under it. Accepted rather than dropped because for a
+  // directory-mode node this is the ONLY record of it anywhere: the node owns
+  // no filesystem, so "delete the node" leaves a directory on somebody else's
+  // disk that an operator has to be able to find. Recorded into metadata and
+  // read by nothing — the plan, not the box, remains the authority on what was
+  // approved. Optional: a device-mode installer that predates the field, and
+  // any unmanaged install, reports neither.
+  storage_mount: z.string().trim().max(4096).optional(),
+  data_root: z.string().trim().max(4096).optional(),
 }).strict();
 
 // This renders in a @ts-nocheck admin app — don't trust it to be defensive.
@@ -1643,6 +1655,8 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
           ...(body.storage_kind ? { storage_kind: body.storage_kind } : {}),
           ...(body.filesystem ? { filesystem: body.filesystem } : {}),
           ...(body.storage_mode ? { storage_mode: body.storage_mode } : {}),
+          ...(body.storage_mount ? { storage_mount: body.storage_mount } : {}),
+          ...(body.data_root ? { data_root: body.data_root } : {}),
           ...(body.capacity_bytes !== configured.capacityBytes
             ? { approved_capacity_bytes: configured.capacityBytes }
             : {}),

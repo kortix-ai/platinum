@@ -26,13 +26,18 @@
 // payload with a field nobody agreed to. It does not prove that the probe reads
 // a live kernel correctly — only running it on a box does that, and it has
 // been.
+//
+// The register body is pinned here too, at the bottom of the file: it is the
+// same failure one step later, and a worse one — RegisterBody is .strict() as
+// well, and a 400 there lands after the disk is prepared and the one-time token
+// is spent.
 
 import { test, expect } from 'bun:test';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { InventoryBody } from './api/storageNodes';
+import { InventoryBody, RegisterBody, normalizeStorageEndpoint } from './api/storageNodes';
 import { MIDDAY_HOT_STORAGE_PROBE, type StorageNodeProbeFixture } from './storageNodeInventoryContract.fixture';
 
 const REPO_ROOT = resolve(import.meta.dir, '..', '..', '..');
@@ -251,4 +256,95 @@ test('the box identifies itself, and none of it is trusted for anything', () => 
   expect(body.agent_version).toBe('installer');
   expect(body.os).toBe('Ubuntu 24.04.3 LTS');
   expect(body.ram_bytes).toBe(63376228 * 1024);
+});
+
+// ── The register body, joined the same way ──────────────────────────────────
+//
+// Same failure mode one step later, and a worse one: RegisterBody is .strict()
+// too, and a 400 there lands AFTER the disk has been prepared and after the
+// one-time token has been spent. This runs the installer's real register_node
+// with curl stubbed out, and parses the body it wrote with the real
+// RegisterBody.
+
+/** Run register_node for one target kind and return the body it built. */
+function buildRegisterBody(targetKind: 'device' | 'directory'): unknown {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-storage-register-'));
+  try {
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    // register_node's only side effect other than writing the body is the POST.
+    // The stub creates the response file register_node then chmods, and nothing
+    // else: this is a body-shape test, not an install.
+    const curl = join(bin, 'curl');
+    writeFileSync(curl, '#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do [ "$1" = --output ] && printf "{}" > "$2"; shift; done\nexit 0\n');
+    chmodSync(curl, 0o755);
+
+    const work = join(dir, 'work');
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(work, 'token'), 'stok_deadbeefcafe0123\n');
+
+    const script = [
+      'set -euo pipefail',
+      `source ${JSON.stringify(INSTALLER)}`,
+      `INSTALL_TEMP_DIR=${JSON.stringify(work)}`,
+      'CONTROL_PLANE_URL=http://100.90.243.126:3082',
+      `LISTEN=${JSON.stringify(LISTEN)}`,
+      'CAPACITY_BYTES=700000000000',
+      'SERVICE_KIND=pt-storage',
+      `TARGET_KIND=${JSON.stringify(targetKind)}`,
+      // ext4 either way here: a device target is formatted ext4 by this script,
+      // and the recorded box's root filesystem — the only directory target it
+      // has — is ext4 too.
+      'STORAGE_FSTYPE=ext4',
+      'MOUNT=/',
+      'DATA_ROOT=/var/platinum/storage-node',
+      `register_node ${JSON.stringify(join(work, 'token'))} ${JSON.stringify(join(work, 'response.json'))}`,
+    ].join('\n');
+    const run = spawnSync('bash', ['-c', script], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` },
+    });
+    expect(run.stderr + run.stdout, 'register_node failed').toBe('');
+    expect(run.status).toBe(0);
+    return JSON.parse(readFileSync(join(work, 'register.json'), 'utf8'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('the register body the installer builds parses as RegisterBody', () => {
+  for (const kind of ['device', 'directory'] as const) {
+    const parsed = RegisterBody.safeParse(buildRegisterBody(kind));
+    expect(parsed.success ? null : `${kind}: ${JSON.stringify(parsed.error.issues, null, 2)}`).toBe(null);
+  }
+});
+
+test('storage_mode uses the plan vocabulary, and the endpoint is a URL the CP can compare', () => {
+  const directory = buildRegisterBody('directory') as any;
+  // Not 'shared-directory'. The enum accepts these two values, the plan uses
+  // them, and storageNodeRaiseCeiling() keys a later capacity raise off them.
+  expect(directory.storage_mode).toBe('directory');
+  expect((buildRegisterBody('device') as any).storage_mode).toBe('device');
+  // normalizeStorageEndpoint() is what the approval stored and what register
+  // compares against, so the box's string has to survive it unchanged.
+  expect(normalizeStorageEndpoint(directory.endpoint)).toBe(directory.endpoint);
+  expect(directory.endpoint).toBe(`https://${LISTEN}`);
+  expect(directory.service_kind).toBe('pt-storage');
+});
+
+test('a register body that still speaks the old vocabulary is refused', () => {
+  // The exact payload this installer used to send. Pinned as a negative so a
+  // revert to it fails here instead of at the end of a real install, with the
+  // disk prepared and the one-time token already spent.
+  const old = {
+    node_name: NODE_NAME, listen: LISTEN, capacity_bytes: 700000000000,
+    storage_mount: '/', data_root: '/var/platinum/storage-node',
+    hostname: NODE_NAME, storage_mode: 'shared-directory',
+    target_kind: 'directory', storage_root: '/var/platinum/storage-node/objects',
+  };
+  const parsed = RegisterBody.safeParse(old);
+  expect(parsed.success).toBe(false);
+  const issues = JSON.stringify(parsed.success ? [] : parsed.error.issues);
+  expect(issues).toContain('node_name');
+  expect(issues).toContain('agent_version');
 });

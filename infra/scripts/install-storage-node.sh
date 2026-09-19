@@ -122,6 +122,13 @@ POLL_LOG_INTERVAL_SECONDS=60
 # target kind is absent: every plan written before directory mode existed is a
 # device plan, and defaulting the other way would format a disk nobody chose.
 TARGET_KIND=device
+# The data service an admin approved this box to run. Read out of the plan,
+# never chosen here, and re-asserted at register so a box that came up running
+# something else is refused before a node row exists.
+SERVICE_KIND=''
+# The filesystem the storage actually lands on: ext4 for a device target this
+# script formatted, and whatever was already mounted for a directory one.
+STORAGE_FSTYPE=''
 # Where the agent actually writes. Device mode: the data root itself, which is
 # a 0700 directory on the filesystem this node owns. Directory mode: a
 # subdirectory of the data root, because the data root has to stay root-owned
@@ -1195,6 +1202,10 @@ fields = {
     'TARGET_KIND': target_kind,
     **device_fields,
     **path_fields,
+    # Allowed to be empty so a plan written before this field existed still
+    # extracts; register_node refuses on an empty one rather than inventing a
+    # service the control plane never approved.
+    'SERVICE_KIND': need(d.get('service_kind', ''), r'[a-z0-9][a-z0-9._-]{0,63}|', 'service_kind'),
     'CAPACITY_BYTES': need(d.get('capacity_bytes'), r'[1-9][0-9]{6,15}', 'capacity_bytes'),
     'MIN_FREE_BYTES': need(d.get('min_free_bytes', 8589934592), r'[1-9][0-9]{5,15}', 'min_free_bytes'),
     'MAX_OBJECT_BYTES': need(d.get('max_object_bytes', 67108864), r'[1-9][0-9]{3,12}', 'max_object_bytes'),
@@ -1398,6 +1409,10 @@ validate_directory_target() {
 
   read -r source fstype options < <(findmnt -n -T "$mount" -o SOURCE,FSTYPE,OPTIONS) \
     || die "could not inspect the filesystem mounted at $mount"
+  # Reported at register: a directory node is a guest, and which filesystem it
+  # is a guest ON is the difference between an ext4 that will honour the
+  # reserve arithmetic above and something that will not.
+  STORAGE_FSTYPE="$fstype"
   [ -n "${source:-}" ] && [ -n "${fstype:-}" ] || die "could not inspect the filesystem mounted at $mount"
   case ",${options:-}," in
     *,rw,*) ;;
@@ -1524,28 +1539,83 @@ ensure_service_user() {
 # API key, the upstream provider credential, and the local caller credential
 # that consumers will present to this node. Nothing here is echoed and nothing
 # reaches argv.
+#
+# The body is RegisterBody's shape, field for field, because that schema is
+# .strict(): a near-miss here is not a dropped field, it is a 400 on the very
+# last step of an install that has already prepared storage. This half was
+# written against a different vocabulary and every field in it was wrong:
+#
+#   node_name / hostname   dropped. The node id comes from the one-time token,
+#                          and the box's own name was already recorded — with
+#                          the unspoofable source IP beside it — at inventory
+#                          time. A box-asserted identity at register decides
+#                          nothing, so sending it only invites belief.
+#   listen                 -> endpoint. The control plane compares this string
+#                          exactly against the endpoint an admin approved, so a
+#                          bare host:port is not something it can check.
+#                          Derived the way install-cache-node.sh derives it:
+#                          https, or http for a loopback listener.
+#   storage_mode           the VALUES move, not the field. 'shared-directory'
+#                          and 'dedicated-filesystem' were this script's names
+#                          for 'directory' and 'device' — which is what the plan
+#                          calls them, what the enum accepts, and what
+#                          storageNodeRaiseCeiling() keys a later capacity raise
+#                          off. Two vocabularies for one fact is how a raise
+#                          silently falls back to the conservative ceiling.
+#   target_kind            dropped as a duplicate of storage_mode, now that the
+#                          two agree on their values.
+#   storage_root           dropped: it is data_root, or data_root/objects, by a
+#                          rule this script owns. Reporting a derived path
+#                          invites the control plane to act on it.
+#
+# New, because RegisterBody requires them: agent_version, and service_kind —
+# which is NOT chosen here. It is the service an admin approved this box to run,
+# read back out of the plan and re-asserted so a mismatch is caught before the
+# node row exists.
+#
+# storage_mount and data_root are kept, and the control-plane schema was widened
+# to accept them. They are what the plan NAMED, echoed back by the box that
+# applied it, and for a directory-mode node they are the only record anywhere of
+# where its bytes actually live — an operator reclaiming that space later has
+# nothing else to go on.
 register_node() {
   local token_file="$1" out_file="$2" body_file="$INSTALL_TEMP_DIR/register.json"
   local curl_config="$INSTALL_TEMP_DIR/register-curl.conf"
   curl_config_with_token "$token_file" "$curl_config"
-  python3 - "$body_file" "$NODE_ID_ARG" "$LISTEN" "$CAPACITY_BYTES" "$MOUNT" "$DATA_ROOT" \
-      "$TARGET_KIND" "$STORAGE_ROOT" <<'PY'
+  [ -n "$SERVICE_KIND" ] || die 'the approved plan names no service_kind; re-approve it in the admin panel'
+  local endpoint
+  case "$LISTEN" in
+    127.*:*|\[::1\]:*) endpoint="http://$LISTEN" ;;
+    *) endpoint="https://$LISTEN" ;;
+  esac
+  python3 - "$body_file" "$endpoint" "$CAPACITY_BYTES" "$SERVICE_KIND" "$TARGET_KIND" \
+      "$STORAGE_FSTYPE" "$MOUNT" "$DATA_ROOT" <<'PY'
 import json, os, sys
-path, name, listen, capacity, mount, data_root, target_kind, storage_root = sys.argv[1:]
+path, endpoint, capacity, service_kind, target_kind, filesystem, mount, data_root = sys.argv[1:]
+body = {
+    # 'installer', matching what this script reported at inventory time and what
+    # install-cache-node.sh reports: the agent binary on this box was fetched
+    # from a plan, not built with a version this script can read.
+    'agent_version': 'installer',
+    'endpoint': endpoint,
+    # Reported AFTER any clamp, so the control plane's view of this node's size
+    # is what the box actually enforces rather than what was approved. The
+    # approval is a ceiling; registering under it is expected and recorded.
+    'capacity_bytes': int(capacity),
+    'service_kind': service_kind,
+    # 'directory' says the node is a guest on a filesystem it does not own: the
+    # boot-drift guard is disarmed for it, and a later capacity raise is bounded
+    # by 70% of free space rather than by the filesystem's size. That has to be
+    # visible from the registry rather than inferred.
+    'storage_mode': 'directory' if target_kind == 'directory' else 'device',
+    'storage_mount': mount,
+    'data_root': data_root,
+}
+if filesystem:
+    body['filesystem'] = filesystem
 with open(path, 'w', encoding='utf-8') as f:
-    json.dump({
-        'node_name': name, 'listen': listen, 'capacity_bytes': int(capacity),
-        'storage_mount': mount, 'data_root': data_root,
-        'hostname': os.uname().nodename,
-        # The capacity is reported AFTER any clamp, so the control plane's view
-        # of this node's size is what the box actually enforces, not what was
-        # approved. 'shared-directory' says the node is a guest on a filesystem
-        # it does not own — the boot-drift guard is disarmed for it, and that
-        # has to be visible from the registry rather than inferred.
-        'storage_mode': 'shared-directory' if target_kind == 'directory' else 'dedicated-filesystem',
-        'target_kind': target_kind,
-        'storage_root': storage_root,
-    }, f)
+    json.dump(body, f)
+os.chmod(path, 0o600)
 PY
   umask 077
   curl --config "$curl_config" --silent --show-error --fail-with-body \
@@ -1698,6 +1768,10 @@ enroll_apply_plan() {
 
       post_stage "$token_file" 'formatting and mounting the storage filesystem'
       prepare_filesystem "$DEVICE" "$FS_LABEL" "$MOUNT" "$DATA_ROOT"
+      # Not probed back off the mount: this script is the thing that chose it
+      # one line above, and a device target that came back as anything else
+      # would mean the mount is not the one just made.
+      STORAGE_FSTYPE=ext4
       ;;
     directory)
       post_stage "$token_file" 'verifying the approved directory target on the box'
