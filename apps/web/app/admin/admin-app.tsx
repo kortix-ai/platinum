@@ -2996,7 +2996,7 @@ const StorageTargetModal = ({ token, tokenId, nodeId, inventory, inventorySource
 
   return html`
     <${Modal} title="approve a storage target · ${nodeId}" onClose=${onClose} wide=${true}>
-      <p class="text-[11px] text-zinc-500 mb-1">reported by the box ${ageSec}s ago${inventory?.hostname ? html` · calls itself <span class="font-mono text-zinc-300">${inventory.hostname}</span>` : ''}${inventory?.listen ? html` · intends to listen on <span class="font-mono text-zinc-300">${inventory.listen}</span>` : ''}</p>
+      <p class="text-[11px] text-zinc-500 mb-1">reported by the box ${ageSec}s ago${inventory?.hostname ? html`<span> · calls itself <span class="font-mono text-zinc-300">${inventory.hostname}</span></span>` : ''}${inventory?.listen ? html`<span> · intends to listen on <span class="font-mono text-zinc-300">${inventory.listen}</span></span>` : ''}</p>
       <p class="text-[11px] text-zinc-500 mb-3">nothing on the box is written until you approve one of the targets below.</p>
 
       <${Field} label="service kind" hint="which read-accelerator service this node runs. bound by this approval and matched at placement time; the control plane stores it and knows nothing else about it.">
@@ -3205,10 +3205,10 @@ const PendingStorageNodeCard = ({ row, token, onChanged, onChooseTarget, onRemin
       <div class="mt-2 space-y-1 text-[11px] text-zinc-500">
         <div title=${row.inventory_reported_at || ''}>
           ${row.inventory_source_ip
-            ? html`source <span class="font-mono text-zinc-300">${row.inventory_source_ip}</span> · ${ageStr(row.inventory_reported_at)} ago`
+            ? html`<span>source <span class="font-mono text-zinc-300">${row.inventory_source_ip}</span> · ${ageStr(row.inventory_reported_at)} ago</span>`
             : 'no inventory reported yet'}
         </div>
-        ${row.inventory?.hostname && html`<div>box <span class="font-mono text-zinc-300">${row.inventory.hostname}</span>${row.inventory.listen ? html` · listens on <span class="font-mono text-zinc-300">${row.inventory.listen}</span>` : ''}</div>`}
+        ${row.inventory?.hostname && html`<div>box <span class="font-mono text-zinc-300">${row.inventory.hostname}</span>${row.inventory.listen ? html`<span> · listens on <span class="font-mono text-zinc-300">${row.inventory.listen}</span></span>` : ''}</div>`}
         <div>agent <span class="font-mono text-zinc-300">${row.inventory?.agent_version || '—'}</span></div>
         ${expired && html`<div class="text-amber-400/90">enrollment token expired</div>`}
       </div>

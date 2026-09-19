@@ -313,6 +313,28 @@ describe('the panel renders', () => {
     expect(out).toContain('awaiting plan');
   });
 
+  // htm returns an ARRAY when a template has more than one root node, and an
+  // array interpolated into another template is a list React wants keys for.
+  // The warning is the only signal, and it goes to console.error — so it is
+  // caught here rather than left to whoever next opens the browser console.
+  test('nothing in it renders as an unkeyed list', () => {
+    globalThis.__SN_ROWS__ = [registered, joining, pending];
+    const errors = [];
+    const real = console.error;
+    console.error = (...args) => { errors.push(args.map(String).join(' ')); };
+    try {
+      render(panel.StorageNodesTab, { token: 't', onAdd: () => {} });
+      render(panel.StorageTargetModal, {
+        token: 't', tokenId: pending.token_id, nodeId: pending.node_id, inventory,
+        inventorySourceIp: pending.inventory_source_ip, inventoryReportedAt: pending.inventory_reported_at,
+        onClose: () => {}, onPlanned: () => {},
+      });
+      render(panel.EditStorageNodeModal, { node: registered, token: 't', onClose: () => {}, onSaved: () => {} });
+      render(panel.NewStorageNodeModal, { token: 't', onClose: () => {}, onMinted: () => {} });
+    } finally { console.error = real; }
+    expect(errors.filter((e) => e.includes('unique "key"'))).toEqual([]);
+  });
+
   test('the empty state names the button and what happens next', () => {
     globalThis.__SN_ROWS__ = [];
     const out = render(panel.StorageNodesTab, { token: 't', onAdd: () => {} });
