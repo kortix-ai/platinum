@@ -225,8 +225,12 @@ are recorded.
   TLS in its code at all, while the installer advertises https and the CP requires
   it. Behind that: no `binary_url`/`binary_sha256`, no `upstream_endpoint`, and **no
   per-node object-store credential issuance**.
-- **Horizontal scalability is unproven** — add/drain/kill/recover never demonstrated,
-  therefore never claimed.
+- **Storage-node scaling is unproven** — add/drain/kill/recover of a *storage
+  node* needs enrollment phase 2, which is blocked on the agent having no TLS.
+  Withheld. (Compute-tier scaling IS proven — see `evidence/horizontal-scaling.md`:
+  drain sent 4/4 new placements to the surviving host and evicted nothing, a host
+  loss left the volume readable and writable from the other host, and the
+  recovered host took 4/4 placements with no data loss across the cycle.)
 - **A second bug at `hosts.ts:3448`, reported not fixed**: it releases the Local
   Volume lease of a sandbox the API still treats as restartable, contradicting
   the rule `reconcileTerminalLocalVolumeLeases` states. Reversing it would strand
