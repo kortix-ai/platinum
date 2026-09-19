@@ -23,6 +23,7 @@ import { getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, Juice
 import { assertJuicefsAttachLimitsInTransaction, JuicefsVolumeLimitError, juicefsVolumeLimitResponse, lockJuicefsVolumeOrgInTransaction } from '../juicefsVolumeQuota';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
+import { dispatchPendingJuicefsAttachments } from '../juicefsAttachmentDispatch';
 import { validateGuestMountPath } from './volumes';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 
@@ -432,6 +433,14 @@ export const juicefsGitWorkspacesRoute = new Hono<RouteEnv>()
       const response = operationError(c, error); if (response) return response; throw error;
     }
     if (!result) throw new Error('Git workspace operation was not persisted');
+    // Dispatch this workspace's own attachment now. The public attach route
+    // publishes its host command inside its admission transaction; leaving a
+    // Git worktree's attachment to the next reconciler pass adds a whole cycle
+    // of latency to every create before anything reaches a host. This is the
+    // same dispatcher the reconciler runs, narrowed to the attachment just
+    // admitted, so the reconciler stays the recovery path if this never runs.
+    try { await dispatchPendingJuicefsAttachments(1, attachmentId); }
+    catch (error) { console.warn(`[juicefs-git] workspace ${workspaceId} attachment dispatch deferred to the reconciler: ${(error as Error).message}`); }
     await audit(c, 'juicefs_git.workspace_create', { resourceType: 'juicefs_git_workspace', resourceId: result.gitWorkspaceId, metadata: { operation_id: result.id, project_id: body.project_id, volume_id: volume.id } });
     return c.json({ workspace_id: result.gitWorkspaceId, operation: publicOperation(result) }, result.state === 'succeeded' ? 200 : 202);
   })

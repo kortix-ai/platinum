@@ -193,12 +193,25 @@ export async function juicefsGitWorkspaceAttachmentIdentity(
   return workspace.id;
 }
 
-export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<number> {
+/**
+ * Dispatch the desired attachments a caller already owns, without waiting for
+ * the reconciler's next pass.
+ *
+ * The public attach route publishes its own host command inside the admission
+ * transaction; a Git workspace's attachment is the one that does not, and the
+ * whole workspace create then stalls for a full reconciler cycle before
+ * anything reaches a host. Admitting one and dispatching it here is the same
+ * work the reconciler would do — the same candidate scan, locks, idempotent
+ * operation key and attachment CAS — so the reconciler remains the recovery
+ * path for a control plane that dies between the two.
+ */
+export async function dispatchPendingJuicefsAttachments(limit = 50, onlyAttachmentId?: string): Promise<number> {
   const fingerprint = await readyJuicefsConfigFingerprint();
   if (!fingerprint) return 0;
   const rows = await db.select({ attachment: volumeAttachments, volume: volumes, sandbox: sandboxes, host: hosts })
     .from(volumeAttachments).innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId)).innerJoin(sandboxes, eq(sandboxes.id, volumeAttachments.sandboxId)).innerJoin(hosts, eq(hosts.id, volumeAttachments.hostId))
-    .where(and(eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), eq(sandboxes.hostId, volumeAttachments.hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`)).limit(limit);
+    .where(and(eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), eq(sandboxes.hostId, volumeAttachments.hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+      ...(onlyAttachmentId ? [eq(volumeAttachments.id, onlyAttachmentId)] : []))).limit(limit);
   let dispatched = 0;
   for (const row of rows) {
     const committed = await db.transaction(async (tx) => {
