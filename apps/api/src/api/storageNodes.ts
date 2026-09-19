@@ -1439,7 +1439,10 @@ const InventoryHeadroomSchema = z.object({
   min_free_pct: z.number().int().min(0).max(100),
 }).strict();
 
-const InventoryBody = z.object({
+// Exported for storageNodeInventoryContract.test.ts, which parses the payload
+// the real installer builds with this exact schema object. A second copy of the
+// shape in a test would only ever prove the copy right.
+export const InventoryBody = z.object({
   agent_version: z.string().trim().min(1).max(120),
   os: z.string().trim().max(256),
   kernel: z.string().trim().max(256),
