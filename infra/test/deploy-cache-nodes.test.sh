@@ -176,3 +176,16 @@ case "$FLEET_OUT" in
 esac
 
 printf 'deploy-cache-nodes: pass\n'
+
+# The memory envelope was written once at install time and never revisited, so a
+# node kept an 8.34 GB ceiling on a 125 GB box forever. The deploy must refresh
+# it, and must do so from the installer's own derivation rather than a second
+# copy of the arithmetic that can drift away from it.
+grep -Fq 'infra/scripts/install-cache-node.sh' "$DEPLOY"
+grep -Fq 'derive_memory_limits' "$DEPLOY"
+grep -Fq 'MemoryHigh=$PROCESS_MEMORY_HIGH_BYTES' "$DEPLOY"
+grep -Fq 'MemoryMax=$PROCESS_MEMORY_MAX_BYTES' "$DEPLOY"
+if grep -Eq 'PROCESS_MEMORY_(MAX|HIGH)_BYTES=\$\(\(' "$DEPLOY"; then
+  echo 'deploy computes the memory envelope itself; it must source the installer derivation' >&2
+  exit 1
+fi
