@@ -167,6 +167,35 @@ latency, is what ends it.
 5. A leaked `fuse.ptlixfs` test mount left on the storage node, polluting its
    filesystem inventory. Removed.
 
+## 8b. Defects fixed after the matrix ran
+
+**D1 — a Local Volume attached at sandbox create could never be detached.**
+The cold-boot `--disk` builder omitted the Cloud Hypervisor device id that
+`detachVolume` removes by, so `remove-device` answered *"Failed to find device
+corresponding to the given identifier"*. Detach returned `202 detaching` and
+never settled; the volume stayed `attached` for ever, every other sandbox got
+`409`, and the only escape was deleting the sandbox. The id now has one
+definition shared by attach, detach and the cold-boot builder, pinned by a test.
+**Verified on hardware**: detach returned `200 available`, and a different
+sandbox then took the volume and read identical bytes (`255d2a90f2b151bf`).
+
+**D3 — a live-attachment collision surfaced a raw Postgres index name out of a
+`500`.** Reachable after an abrupt guest death, when the volume already reads
+`available` while its attachment row is still live. It now answers the same
+`409` as every other conflict on that route; the local, shared and create-time
+paths already did, the JuiceFS attach did not.
+
+**D2 and D4 remain open** — see §9.
+
+## 8c. Test isolation
+
+Run file-by-file, the volume, barrier and storage-node suites are **151 pass /
+0 fail**. Run together in one process they report 5 failures: the storage-node
+catalogue assertions see another file's state. That cross-contamination is
+pre-existing — `apps/api/scripts/test-isolated.sh` exists for it — and is not
+caused by this work. Quoting only the clean number would be misleading, so both
+are recorded.
+
 ## 9. Not done, not verified, not claimed
 
 **Blocking a production claim:**
