@@ -97,7 +97,7 @@ export function validateVolumeCapacity(value: unknown, limits: VolumeCapacityLim
   if (gib > effective.maxGib) {
     return {
       ok: false,
-      message: `Maximum volume size is ${effective.maxGib} ${effective.unit}. Ask your administrator to raise the limit.`,
+      message: `Maximum volume size is ${effective.maxGib} ${effective.unit}.`,
     };
   }
   return { ok: true, gib };

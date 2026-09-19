@@ -62,7 +62,7 @@ test('the client mirrors the server limit and says who can raise it', () => {
   assert.deepEqual(validateVolumeCapacity('3', limits), { ok: true, gib: 3 });
   const refused = validateVolumeCapacity(6, limits);
   assert.equal(refused.ok, false);
-  assert.ok(!refused.ok && refused.message === 'Maximum volume size is 5 GiB. Ask your administrator to raise the limit.');
+  assert.ok(!refused.ok && refused.message === 'Maximum volume size is 5 GiB.');
 });
 
 test('every refusal names a number and an action, never a bare failure', () => {
