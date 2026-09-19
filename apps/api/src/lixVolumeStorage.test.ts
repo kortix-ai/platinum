@@ -512,14 +512,82 @@ describe('history hides the reserved namespaces', () => {
     expect(entries.map((entry) => entry.path)).toEqual(['hello.txt', 'notes/todo.md']);
   });
 
-  test('a rename OUT of a reserved directory does not disclose the old name', async () => {
-    // `path` is innocent here; only `previousPath` is reserved. Checking one
-    // field would leak the other.
+  // The four cases, exhaustively. REDACT when only the origin is internal;
+  // DROP only when the row is about nothing but internal paths.
+  test('case 1 — reserved previousPath, real path: redacted and KEPT', async () => {
+    // This is the common case, not an edge case: every direct upload stages at
+    // .ptstaging/ and is renamed into place. Dropping these hid every file the
+    // tenant uploaded from its own volume's history.
     stubDaemon(() => json({ entries: [
-      { changeType: 'rename', path: '/escaped.txt', previousPath: '/.ptstaging/vup_01', commitId: 'c1', isCheckpoint: false },
+      { changeType: 'modified', path: '/uploaded/report.json', previousPath: '/.ptstaging/vup_01M2VK25', commitId: 'c1', isCheckpoint: false },
+    ] }));
+    const entries = await store().history({ limit: 100 });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ path: 'uploaded/report.json', previousPath: null });
+    expect(JSON.stringify(entries)).not.toContain('ptstaging');
+  });
+
+  test('case 2 — reserved path, real previousPath: DROPPED', async () => {
+    // A tenant must not learn that one of its files moved into an internal
+    // namespace, so the innocent previousPath cannot save this row.
+    stubDaemon(() => json({ entries: [
       { changeType: 'rename', path: '/.ptlixfs/hidden.txt', previousPath: '/was-visible.txt', commitId: 'c2', isCheckpoint: false },
     ] }));
     expect(await store().history({ limit: 100 })).toEqual([]);
+  });
+
+  test('case 3 — both reserved: DROPPED', async () => {
+    stubDaemon(() => json({ entries: [
+      { changeType: 'rename', path: '/.ptlixfs/b', previousPath: '/.ptstaging/a', commitId: 'c3', isCheckpoint: false },
+    ] }));
+    expect(await store().history({ limit: 100 })).toEqual([]);
+  });
+
+  test('case 4 — neither reserved: UNCHANGED', async () => {
+    stubDaemon(() => json({ entries: [
+      { changeType: 'rename', path: '/b.txt', previousPath: '/a.txt', sizeBytes: 9, commitId: 'c4', isCheckpoint: false },
+    ] }));
+    expect(await store().history({ limit: 100 })).toMatchObject([
+      { changeType: 'rename', path: 'b.txt', previousPath: 'a.txt', sizeBytes: 9 },
+    ]);
+  });
+
+  test('a rename genuinely out of a reserved directory still reports the arrival', async () => {
+    stubDaemon(() => json({ entries: [
+      { changeType: 'rename', path: '/escaped.txt', previousPath: '/.ptstaging/vup_01', commitId: 'c1', isCheckpoint: false },
+    ] }));
+    const entries = await store().history({ limit: 100 });
+    expect(entries[0]).toMatchObject({ path: 'escaped.txt', previousPath: null });
+  });
+
+  test('removing an internal file is dropped; removing a real file survives', async () => {
+    // With no destination, redaction would leave a row describing nothing.
+    stubDaemon(() => json({ entries: [
+      { changeType: 'removed', path: null, previousPath: '/.ptstaging/vup_01', commitId: 'c5', isCheckpoint: false },
+      { changeType: 'removed', path: null, previousPath: '/real.txt', commitId: 'c6', isCheckpoint: false },
+    ] }));
+    const entries = await store().history({ limit: 100 });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ previousPath: 'real.txt' });
+  });
+
+  test('a realistic mixed page keeps every tenant row and no internal path', async () => {
+    // The rig measured 14 daemon rows collapsing to 3. Uploads must survive.
+    stubDaemon(() => json({ entries: [
+      { changeType: 'modified', path: '/hello.txt', previousPath: '/.ptstaging/vup_a', commitId: 'c1', isCheckpoint: false },
+      { changeType: 'modified', path: '/data.json', previousPath: '/.ptstaging/vup_b', commitId: 'c2', isCheckpoint: false },
+      { changeType: 'modified', path: '/notes/todo.md', previousPath: '/.ptstaging/vup_c', commitId: 'c3', isCheckpoint: false },
+      { changeType: 'insert', path: '/copied.txt', previousPath: null, commitId: 'c4', isCheckpoint: false },
+      { changeType: 'rename', path: '/moved.txt', previousPath: '/old.txt', commitId: 'c5', isCheckpoint: false },
+      { changeType: 'removed', path: null, previousPath: '/deleted.txt', commitId: 'c6', isCheckpoint: false },
+      { changeType: 'insert', path: '/.ptlixfs/meta.json', previousPath: null, commitId: 'c7', isCheckpoint: false },
+    ] }));
+    const entries = await store().history({ limit: 100 });
+    expect(entries).toHaveLength(6);
+    expect(entries.map((entry) => entry.path)).toEqual(['hello.txt', 'data.json', 'notes/todo.md', 'copied.txt', 'moved.txt', null]);
+    const serialized = JSON.stringify(entries);
+    expect(serialized).not.toContain('ptstaging');
+    expect(serialized).not.toContain('ptlixfs');
   });
 
   test('a removal row keeps its previous path, which is what names the file', async () => {

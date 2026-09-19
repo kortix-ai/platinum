@@ -2439,7 +2439,7 @@
       },
       "LixPartialReplicaWriteLimit": {
         "type": "object",
-        "description": "HTTP 409, TERMINAL. The Lix partial replica has exhausted its retained read-interest budget (LIX_PARTIAL_READ_INTEREST_LIMIT) and will refuse every subsequent write. Measured on a live rig: an immediate retry fails identically. DO NOT RETRY — `retryable` is false.",
+        "description": "HTTP 409, TERMINAL AND UNRECOVERABLE. The Lix partial replica has hit LIX_PARTIAL_READ_INTEREST_LIMIT and is permanently wedged: measured on a live rig at roughly 350 files / 87 KB, after which writes, deletes AND reads all fail. THIS IS NOT A QUOTA. There is no space to free and deleting files does not recover the volume, because the delete fails too — the only remedy is a new volume. Do not retry and do not advise the caller to free space; `retryable` and `recoverable` are both false.",
         "properties": {
           "error": {
             "type": "string"
@@ -2456,6 +2456,13 @@
               false
             ]
           },
+          "recoverable": {
+            "type": "boolean",
+            "enum": [
+              false
+            ],
+            "description": "Always false. Present so a 409 here cannot be read as the \"free some space and retry\" that 409 usually means."
+          },
           "reason": {
             "type": "string"
           }
@@ -2463,7 +2470,8 @@
         "required": [
           "error",
           "code",
-          "retryable"
+          "retryable",
+          "recoverable"
         ],
         "additionalProperties": false
       },
@@ -2517,7 +2525,7 @@
               "string",
               "null"
             ],
-            "description": "Relative path before the change; set on a rename."
+            "description": "Relative path before the change; set on a rename. NULL means either that the change had no previous path, or that the previous path was an internal control-plane location (a direct upload is staged and renamed into place) and has been withheld. Do not infer from null that a file was created from nothing."
           },
           "size_bytes": {
             "type": [
@@ -8370,6 +8378,25 @@
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "description": "Move receipt. `atomic` is a property of the volume's backend, not a constant: the object-FUSE backend moves by copy + delete and reports false, while a Lix move is one statement applied as a single commit and reports true with `atomicity: \"single_statement_rename\"`. A Lix DIRECTORY move is not non-atomic — it is refused outright with 409 lix_unsupported_operation.",
+                  "properties": {
+                    "source_path": {
+                      "type": "string"
+                    },
+                    "destination_path": {
+                      "type": "string"
+                    },
+                    "atomic": {
+                      "type": "boolean"
+                    },
+                    "atomicity": {
+                      "type": "string",
+                      "enum": [
+                        "single_statement_rename"
+                      ],
+                      "description": "Present only when atomic is true."
+                    }
+                  },
                   "additionalProperties": true
                 }
               }

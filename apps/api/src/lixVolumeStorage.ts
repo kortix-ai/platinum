@@ -98,25 +98,33 @@ export class LixNoRemoteConfiguredError extends Error {
 }
 
 /**
- * A write the partial replica will not accept again.
+ * The partial replica is permanently wedged.
  *
- * MEASURED on a real lix-server with SDK 0.17.1: after roughly 383 small
- * writes, a partial replica began failing EVERY subsequent write with
- * `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping
- * `LIX_PARTIAL_READ_INTEREST_LIMIT` ("retained logical read interests exceed
- * configured count or byte budget"), and an immediate retry failed identically.
+ * MEASURED on a real lix-server with SDK 0.17.1, twice. Through the SDK: after
+ * roughly 383 small writes a partial replica began failing every subsequent
+ * write with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping
+ * `LIX_PARTIAL_READ_INTEREST_LIMIT`, and an immediate retry failed identically.
+ * Through the FUSE integration: a replica-backed volume wedges at about 350
+ * files / 87 KB, and past that point WRITES, DELETES AND READS ALL FAIL.
  *
- * This is TERMINAL, not transient. It is a distinct class precisely so no
- * caller — SDK, dashboard or future CP retry loop — can mistake it for a
- * condition worth retrying: it carries `retryable: false` all the way out to
- * the HTTP body, and the route layer answers 409, never a 5xx that invites a
- * retry.
+ * THIS IS NOT A QUOTA, and the difference matters because the HTTP status it
+ * carries (409) is the one a caller associates with "you are out of room".
+ * There is no budget to free: deleting files does not recover the volume,
+ * because the delete fails too. The volume is finished, and the only remedy is
+ * a new one.
+ *
+ * TERMINAL, never transient. A distinct class precisely so no caller — SDK,
+ * dashboard or future CP retry loop — can mistake it for something worth
+ * retrying or for something the tenant can clean up: it carries
+ * `retryable: false` all the way out to the HTTP body.
  */
 export class LixPartialReplicaWriteLimitError extends Error {
   readonly code = 'lix_partial_replica_write_limit';
   readonly retryable = false;
+  /** Explicit, because 409 otherwise reads as "free some space and retry". */
+  readonly recoverable = false;
   constructor(readonly reason: string) {
-    super('the Lix partial replica has exhausted its retained read-interest budget and will not accept further writes');
+    super('the Lix partial replica has hit its retained read-interest limit and is permanently wedged; writes, deletes and reads all fail, and deleting files does not recover it');
     this.name = 'LixPartialReplicaWriteLimitError';
   }
 }
@@ -750,19 +758,35 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     });
     // The daemon answers in its own absolute form. Nothing absolute may reach a
     // tenant: the public contract is relative on the way in AND on the way out.
-    return (result.entries ?? [])
-      .map((entry) => ({
-        ...entry,
-        path: toTenantVolumePath(entry.path as string | null | undefined),
-        previousPath: toTenantVolumePath(entry.previousPath as string | null | undefined),
-      }))
-      // ...and the reserved namespaces are invisible here for exactly the same
-      // reason they are invisible to `list()` and `stat()`. History is a second
-      // way to enumerate paths, so it needs the same filter or a file written
-      // straight into the repository at `.ptstaging/` or `.ptlixfs/` is named
-      // back to the tenant. BOTH path fields are checked: a rename OUT of a
-      // reserved directory would otherwise disclose the old name.
-      .filter((entry) => !reservedPathError(entry.path ?? '') && !reservedPathError(entry.previousPath ?? ''));
+    //
+    // The reserved namespaces stay invisible here, for the same reason they are
+    // invisible to `list()` and `stat()` — history is a second way to enumerate
+    // paths. But the rule is REDACT, not drop.
+    //
+    // Dropping any row that mentioned a reserved path ate almost all of them.
+    // Every direct upload stages at `.ptstaging/vup_…` and is renamed into
+    // place, so its history row is `modified path='/report.json'
+    // previousPath='/.ptstaging/vup_…'` — a row about the tenant's own file,
+    // discarded for the internal path it came from. On the rig 14 daemon rows
+    // became 3: only copy, move and rm survived, because they do not stage.
+    const visible: LixHistoryEntry[] = [];
+    for (const entry of result.entries ?? []) {
+      const path = toTenantVolumePath(entry.path as string | null | undefined) ?? null;
+      const previousPath = toTenantVolumePath(entry.previousPath as string | null | undefined) ?? null;
+      // A reserved DESTINATION means the row is about an internal file. Drop
+      // it: a tenant must not learn that anything moved into that namespace.
+      if (path !== null && reservedPathError(path)) continue;
+      const previousReserved = previousPath !== null && reservedPathError(previousPath) !== null;
+      // With no destination either (a removal of an internal file), redaction
+      // would leave a row describing nothing. Drop that too.
+      if (path === null && previousReserved) continue;
+      // Otherwise the row is about a real tenant path. Keep it, and withhold
+      // only the internal origin — which is also the right answer for a genuine
+      // rename out of a reserved directory: the row should still say that the
+      // destination appeared.
+      visible.push({ ...entry, path, previousPath: previousReserved ? null : previousPath });
+    }
+    return visible;
   }
 
   async checkpoints(): Promise<Array<Record<string, unknown>>> {

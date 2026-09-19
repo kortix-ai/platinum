@@ -583,12 +583,14 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   LixPartialReplicaWriteLimit: {
     type: 'object',
-    description: 'HTTP 409, TERMINAL. The Lix partial replica has exhausted its retained read-interest budget (LIX_PARTIAL_READ_INTEREST_LIMIT) and will refuse every subsequent write. Measured on a live rig: an immediate retry fails identically. DO NOT RETRY — `retryable` is false.',
+    description: 'HTTP 409, TERMINAL AND UNRECOVERABLE. The Lix partial replica has hit LIX_PARTIAL_READ_INTEREST_LIMIT and is permanently wedged: measured on a live rig at roughly 350 files / 87 KB, after which writes, deletes AND reads all fail. THIS IS NOT A QUOTA. There is no space to free and deleting files does not recover the volume, because the delete fails too — the only remedy is a new volume. Do not retry and do not advise the caller to free space; `retryable` and `recoverable` are both false.',
     properties: {
       error: { type: 'string' }, code: { type: 'string', enum: ['lix_partial_replica_write_limit'] },
-      retryable: { type: 'boolean', enum: [false] }, reason: { type: 'string' },
+      retryable: { type: 'boolean', enum: [false] },
+      recoverable: { type: 'boolean', enum: [false], description: 'Always false. Present so a 409 here cannot be read as the "free some space and retry" that 409 usually means.' },
+      reason: { type: 'string' },
     },
-    required: ['error', 'code', 'retryable'], additionalProperties: false,
+    required: ['error', 'code', 'retryable', 'recoverable'], additionalProperties: false,
   },
   LixCommitOutcomeUnknown: {
     type: 'object',
@@ -605,7 +607,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       change_type: { type: 'string', description: 'The underlying lix_history diff type.' },
       path: { type: ['string', 'null'], description: 'Relative path after the change; null when the row only removes a path.' },
-      previous_path: { type: ['string', 'null'], description: 'Relative path before the change; set on a rename.' },
+      previous_path: { type: ['string', 'null'], description: 'Relative path before the change; set on a rename. NULL means either that the change had no previous path, or that the previous path was an internal control-plane location (a direct upload is staged and renamed into place) and has been withheld. Do not infer from null that a file was created from nothing.' },
       size_bytes: { type: ['integer', 'null'], minimum: 0 },
       commit_id: { type: ['string', 'null'] },
       previous_commit_id: { type: ['string', 'null'] },
@@ -1224,7 +1226,16 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': { type: 'object', properties: { path: { type: 'string' }, deleted: { type: 'integer', minimum: 0 }, recursive: { type: 'boolean' } }, required: ['path', 'deleted', 'recursive'] },
   },
   'POST /v1/volumes/{id}/files/copy': { '201': { type: 'object', additionalProperties: true } },
-  'POST /v1/volumes/{id}/files/move': { '200': { type: 'object', additionalProperties: true } },
+  'POST /v1/volumes/{id}/files/move': { '200': {
+    type: 'object',
+    description: 'Move receipt. `atomic` is a property of the volume\'s backend, not a constant: the object-FUSE backend moves by copy + delete and reports false, while a Lix move is one statement applied as a single commit and reports true with `atomicity: "single_statement_rename"`. A Lix DIRECTORY move is not non-atomic — it is refused outright with 409 lix_unsupported_operation.',
+    properties: {
+      source_path: { type: 'string' }, destination_path: { type: 'string' },
+      atomic: { type: 'boolean' },
+      atomicity: { type: 'string', enum: ['single_statement_rename'], description: 'Present only when atomic is true.' },
+    },
+    additionalProperties: true,
+  } },
   'POST /v1/volumes/{id}/files/presign': {
     '200': { type: 'object', properties: { path: { type: 'string' }, operation: { type: 'string', enum: ['download'] }, url: { type: 'string', format: 'uri' }, expires_in: { type: 'integer' } }, required: ['path', 'operation', 'url', 'expires_in'] },
   },

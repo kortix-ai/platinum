@@ -585,6 +585,22 @@ describe('history never names a reserved path, and a removal names its file', ()
     expect(JSON.stringify(body)).not.toContain('ptlixfs');
   });
 
+  test('an uploaded file appears in its own history, with the staging origin withheld', async () => {
+    // Regression: every upload stages and is renamed, so dropping rows that
+    // mention a reserved path hid every uploaded file from the tenant.
+    row = lixRow();
+    stubDaemon(() => json({ entries: [
+      { changeType: 'modified', path: '/uploaded/report.json', previousPath: '/.ptstaging/vup_01M2VK25', sizeBytes: 28, commitId: 'c1', isCheckpoint: false },
+    ] }));
+    const body = await (await app.request('/v1/volumes/vol_01LIX/history')).json() as any;
+    expect(body.entries).toHaveLength(1);
+    expect(body.entries[0]).toMatchObject({
+      change_type: 'modified', path: 'uploaded/report.json',
+      previous_path: null, affected_path: 'uploaded/report.json',
+    });
+    expect(JSON.stringify(body)).not.toContain('ptstaging');
+  });
+
   test('a removal row names its file through affected_path', async () => {
     row = lixRow();
     stubDaemon(() => json({ entries: [
@@ -645,5 +661,51 @@ describe('quota predicates: per-volume widened, pooled accounting untouched', ()
     expect(quota).toMatch(/SELECT count\(\*\)::int AS count FROM volumes\s*\n\s*WHERE org_id = \$\{input\.orgId\} AND driver = 'object_fuse'/);
     expect(quota).toMatch(/SELECT usage_bytes, deleted_at FROM volumes\s*\n\s*WHERE id = \$\{input\.volumeId\} AND org_id = \$\{input\.orgId\} AND driver = 'object_fuse'/);
     expect(quota).toMatch(/FROM volume_snapshots\s*\n\s*WHERE volume_id = \$\{input\.volumeId\} AND driver = 'object_fuse'/);
+  });
+});
+
+// ── move atomicity is per-backend ────────────────────────────────────────────
+
+describe('the move receipt reports what the backend actually does', () => {
+  test('a lix move is atomic: one statement, one commit', async () => {
+    row = lixRow();
+    stubDaemon((url) => url.pathname.endsWith('/files/stat')
+      ? json({ path: '/a.txt', type: 'file', sizeBytes: 4 })
+      : json({ usageBytes: 4, objectCount: 1, commitId: 'c1' }));
+    const response = await app.request('/v1/volumes/vol_01LIX/files/move', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source_path: 'a.txt', destination_path: 'b.txt' }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      source_path: 'a.txt', destination_path: 'b.txt',
+      atomic: true, atomicity: 'single_statement_rename',
+    });
+  });
+
+  test('the object-FUSE receipt is untouched', () => {
+    // Its move is genuinely copy + delete. The source guard keeps the false
+    // arm in place rather than wiring S3 for it.
+    const routes = readFileSync(new URL('./volumes.ts', import.meta.url), 'utf8');
+    expect(routes).toMatch(/return c\.json\(\{ \.\.\.body, atomic: false \}, 200\);/);
+    expect(routes).toMatch(/if \(reservationDriver\(shared\.volume\) === 'lix'\) \{\n\s*return c\.json\(\{ \.\.\.body, atomic: true, atomicity: 'single_statement_rename' \}, 200\);/);
+  });
+});
+
+describe('the wedged-replica answer cannot be read as a quota', () => {
+  test('409 carries retryable:false AND recoverable:false', async () => {
+    row = lixRow();
+    stubDaemon(() => json({
+      error: 'retained logical read interests exceed configured count or byte budget',
+      code: 'LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN', cause: 'LIX_PARTIAL_READ_INTEREST_LIMIT',
+    }, 500));
+    const response = await app.request('/v1/volumes/vol_01LIX/restore', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ commit_id: 'c1' }),
+    });
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ code: 'lix_partial_replica_write_limit', retryable: false, recoverable: false });
+    // Nothing in the wording may suggest deleting files gets the volume back.
+    expect(body.error).toContain('deleting files does not recover it');
   });
 });

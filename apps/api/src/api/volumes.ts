@@ -328,10 +328,15 @@ function lixError(c: any, error: unknown): Response | null {
     return c.json({ error: error.message, code: error.code, reason: error.reason }, 400);
   }
   if (error instanceof LixPartialReplicaWriteLimitError) {
-    // TERMINAL. 409, not a 5xx, precisely so no client retry loop treats an
-    // exhausted read-interest budget as a transient blip: on the live rig every
-    // subsequent write failed the same way, and an immediate retry failed too.
-    return c.json({ error: error.message, code: error.code, retryable: false, reason: error.reason }, 409);
+    // TERMINAL and UNRECOVERABLE. 409 keeps a client retry loop away, but 409
+    // is also the status a caller reads as "you are out of room, free some and
+    // try again" — which is precisely wrong here: on the rig the wedged replica
+    // failed writes, deletes AND reads, so there is nothing the tenant can
+    // delete to get out of it. `recoverable: false` says so in the body.
+    return c.json({
+      error: error.message, code: error.code,
+      retryable: false, recoverable: false, reason: error.reason,
+    }, 409);
   }
   if (error instanceof LixCommitOutcomeUnknownError) {
     // The write MAY have applied. Saying either "it worked" or "it failed"
@@ -2341,7 +2346,18 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await recordSharedUsage(shared.volume.id, shared.store);
       if (reservationId) await releaseSharedVolumeReservation(reservationId);
       await audit(c.get('auth'), 'shared_volume.file_move', shared.volume.id, c, body, shared.volume.orgId);
-      // Move is copy + delete and is explicitly non-atomic across paths.
+      // Atomicity is a property of the backend, so stop asserting one answer
+      // for both. The object backend's move is copy + delete and is genuinely
+      // non-atomic across paths — unchanged. A Lix move is one
+      // `UPDATE lix_file SET path` applied as a single commit: the file is
+      // never absent from both paths and never present at both, and the daemon
+      // asserts exactly one row was affected. There is no non-atomic Lix move
+      // to distinguish it from, because the daemon refuses a DIRECTORY move
+      // outright (409 `lix_unsupported_operation`, operation `move_directory`)
+      // rather than walking it file by file.
+      if (reservationDriver(shared.volume) === 'lix') {
+        return c.json({ ...body, atomic: true, atomicity: 'single_statement_rename' }, 200);
+      }
       return c.json({ ...body, atomic: false }, 200);
     } catch (error) {
       return sharedFileError(c, error);
