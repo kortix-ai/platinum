@@ -224,3 +224,49 @@ Detach is now synchronous and the volume is genuinely released — proven by a
 different sandbox taking it and reading the same bytes.
 
 **D2, D3 and D4 remain open** and are unfixed; see their entries above.
+
+---
+
+# D2 — FIXED (2026-09-19)
+
+**Root cause.** `apps/api/src/api/hosts.ts:3448`, the synthetic CH-death handler.
+When the agent reports the `cloud-hypervisor` process gone it releases the Local
+Volume's **projection**:
+
+```ts
+await db.update(volumes).set({ attachedTo: null, state: 'available' })
+  .where(eq(volumes.attachedTo, u.sandboxId)).catch(() => {});
+```
+
+It never touches `volume_attachments`. That single write is the whole of D2:
+`state: available` alongside `attachment_count: 1`. The delete path
+(`hosts.ts:4081`) settles both, which is why deleting the sandbox cleared it.
+
+**Fix.** `reconcileOrphanedVolumeAttachments()` settles such a row on durable
+evidence only — a terminally deleted sandbox, or one whose lease the control
+plane has **already** published as free. Where the lease is still held it matches
+nothing, which is what keeps stop→start (case 1) working. It reads no heartbeat,
+so absence is never its input; it takes the attach path's own lock order so a
+concurrent attach serialises rather than deadlocks; and it enqueues no host
+command, because the VM is gone. JuiceFS rows are excluded: the host still holds
+their export and `dispatchDeletedSandboxJuicefsDetaches` drives their real detach.
+
+10/10 tests, including one that holds a `FOR UPDATE` on the volume in a second
+connection and proves the reconcile blocks on it, and that a rival attach raises
+`23505` **before** the pass and succeeds **after** it.
+
+## Two things this uncovered, left deliberately unchanged
+
+**A second bug at the same line.** `hosts.ts:3448` releases the Local Volume lease
+of a sandbox the API still treats as *recoverable* (`failed-start` is restartable
+via `/start` and `/resize`), which directly contradicts
+`reconcileTerminalLocalVolumeLeases`'s stated rule that such a sandbox keeps its
+image. Reversing it would strand volumes and is well outside the matrix's scope.
+**Reported, not fixed.**
+
+**A user-visible behaviour change.** After the reconcile settles a `failed-start`
+sandbox's attachment, a later `/start` boots that sandbox **without** the volume.
+Before this change it would have booted *with* the disk while the control plane
+advertised the volume as `available` — the double-writer window D2 describes. The
+new outcome is the consistent one, but recovering that sandbox's data now means
+re-attaching the volume explicitly. This belongs in the docs before it ships.
