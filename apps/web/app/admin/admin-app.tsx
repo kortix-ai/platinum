@@ -1680,6 +1680,44 @@ const cacheHitRate = (hits, misses) => {
 const CACHE_HIT_TEXT = { none: 'text-zinc-600', unproven: 'text-zinc-400', low: 'text-amber-400', healthy: 'text-emerald-400' };
 const CACHE_HIT_BAR  = { none: 'bg-zinc-700', unproven: 'bg-zinc-500', low: 'bg-amber-500', healthy: 'bg-emerald-500' };
 
+const CacheNodeUpdate = ({ node, token }) => {
+  const [receipt, setReceipt] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const { data: status, err: progressError } = useFetch(
+    receipt ? `/v1/admin/cache-nodes/${encodeURIComponent(node.id)}/rolls/${receipt.correlation}` : null,
+    token, receipt ? 10000 : 0,
+  );
+  const update = async () => {
+    if (!(await uiConfirm({
+      title: 'Update this cache node?', subtitle: node.label,
+      body: 'Installs the latest build from this environment’s release branch. Cached data stays on disk. While the service restarts and rebuilds its index, reads may fall back to S3 and resumes may be slower.',
+      confirmLabel: 'Update cache node', tone: 'warn',
+    }))) return;
+    setBusy(true); setError('');
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}/roll`, token, { method: 'POST' });
+      const result = await r.json();
+      if (!r.ok) {
+        if (result.correlation) setReceipt(result); // Unknown dispatch outcome: track before allowing a retry.
+        throw new Error(result.error || 'Cache update failed');
+      }
+      setReceipt(result);
+    } catch (e) { setError(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  const running = receipt && status?.state !== 'completed';
+  return html`<span class="inline-flex flex-wrap items-center gap-2 text-xs">
+    <button class="badge b-stop disabled:opacity-50" onClick=${update} disabled=${busy || running || node.state !== 'ready'}
+      title=${node.state !== 'ready' ? 'Only ready cache nodes can be updated' : 'Update cache-agent for this environment'}>
+      ${busy ? 'Starting…' : running ? 'Update in progress…' : 'Update'}
+    </button>
+    ${receipt && html`<a href=${status?.runs_url || receipt.runs_url} target="_blank" rel="noopener noreferrer" class="underline">View deployment</a>`}
+    ${status?.state === 'completed' && html`<span role="status">${status.conclusion === 'success' ? 'Deployment succeeded' : `Deployment ${status.conclusion || 'finished without success'}`}</span>`}
+    ${(error || progressError) && html`<span role="alert" class="text-red-400">${error || progressError}</span>`}
+  </span>`;
+};
+
 const CacheNodeActions = ({ node, token, onChanged, onEdit }) => {
   const [busy, setBusy] = useState('');
   const mutate = async (path, opts, success) => {
@@ -1734,7 +1772,8 @@ const CacheNodeActions = ({ node, token, onChanged, onEdit }) => {
     await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, { method: 'DELETE' }, 'deleted');
   };
   return html`
-    <span class="inline-flex items-center justify-end whitespace-nowrap">
+    <span class="inline-flex flex-wrap items-center justify-end gap-2">
+      <${CacheNodeUpdate} node=${node} token=${token} />
       ${node.state !== 'disabled' && html`<${IconBtn} icon=${SlidersHorizontal} label="edit cache-node label and placement weight" onClick=${() => onEdit?.(node)} disabled=${!!busy} />`}
       ${node.state === 'draining' && html`<${IconBtn} icon=${Play} label="return cache node to service" tone="success" onClick=${enable} disabled=${!!busy} loading=${busy === 'ready'} />`}
       ${node.state === 'ready' && html`<${IconBtn} icon=${Pause} label="drain cache node" onClick=${drain} disabled=${!!busy} loading=${busy === 'draining'} />`}
