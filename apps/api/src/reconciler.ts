@@ -5238,15 +5238,8 @@ async function cycle(): Promise<void> {
   // forever. Drive from the terminal cmd. Verified case: kortix-class archive
   // pull > 60s → /start returns 500, row stuck 'unarchiving'.
   await reconcileStuckArchive();
-  // (f) Drifted-tombstone / archive-state guard. Converges two drift classes that
-  // a lost/raced host completion can mint (both observed on prod), so a drifted
-  // row can never be picked up by auto-stop / edge auto-resume with wrong bytes:
-  //   - deleted_at set + a live state  → 'deleted' (+ re-enqueue delete to purge
-  //     host disk). A stop completion that raced a DELETE wrote 'stopped' onto the
-  //     tombstone (now guarded at the write in hosts.ts too; this heals the backlog).
-  //   - archive_s3_key set + 'failed-start' → 'archived'. A prior unarchive→start
-  //     that failed leaves the box's only good copy in S3; 'archived' is what it
-  //     functionally is, and a later /start re-unarchives from S3 (see sandboxes.ts).
+  // (f) Converge deleted tombstones after lost/raced completions. Failed starts
+  // retain their local recovery files even when an older archive exists in S3.
   await reconcileDriftedTombstones();
 
   // (f2) ORPHANED WARM REPLICAS. A sandbox_replicas row pins a multi-GB jaildir
@@ -8646,7 +8639,7 @@ export async function reconcileOrphanedReplicas(): Promise<void> {
   }
 }
 
-async function reconcileDriftedTombstones(): Promise<void> {
+export async function reconcileDriftedTombstones(): Promise<void> {
   // deleted_at set but state is still a live/transitional one → finalize to
   // 'deleted' and re-enqueue the host delete so on-disk homes are purged. A
   // deleted tombstone should NEVER sit in any non-'deleted' state, so we sweep
@@ -8689,23 +8682,9 @@ async function reconcileDriftedTombstones(): Promise<void> {
     }
     console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
   }
-  // archive_s3_key set + failed-start → 'archived'. The box's only recoverable
-  // copy is in S3 (the local unarchive→start failed with no usable stop-snap), so
-  // 'archived' is the truthful state; a later /start re-unarchives from S3. Never
-  // touch a row already deleted (handled above) — hence deleted_at IS NULL.
-  const arch = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'archived'
-     WHERE s.archive_s3_key IS NOT NULL
-       AND s.state = 'failed-start'
-       AND s.deleted_at IS NULL
-       AND (s.host_id IS NULL OR EXISTS (
-             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-    RETURNING s.id
-  `) as any[];
-  if (arch.length) {
-    console.log(`[reconciler] drift: archive_s3_key + failed-start → archived (${arch.length} row(s))`);
-  }
+  // A failed resume may have run and written its disk before readiness failed.
+  // An old archive key does not make that local disk disposable. Keep failed-start
+  // so the heartbeat retains the jaildir and /start can cold-boot its kept disk.
 }
 
 // Retry-or-terminate handler for sandboxes stuck in state='restoring' after
