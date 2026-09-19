@@ -3266,35 +3266,37 @@ func handle(ctx context.Context, c hostCommand) {
 			S3Key     string `json:"s3Key,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
-		defer unlockSnapshotLifecycle()
-		// Gate the S3 download + tar extract — the failover unarchive storm vector.
-		acquireHeavyOp()
-		defer releaseHeavyOp()
-		archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
-		if _, err := os.Stat(archPath); err != nil {
-			if s3Client == nil || p.S3Key == "" {
-				errMsg = fmt.Sprintf("archive not found locally and no s3 key: %s", archPath)
-				break
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
+			// Gate the S3 download + tar extract — the failover unarchive storm vector.
+			acquireHeavyOp()
+			defer releaseHeavyOp()
+			archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
+			if _, err := os.Stat(archPath); err != nil {
+				if s3Client == nil || p.S3Key == "" {
+					return fmt.Errorf("archive not found locally and no s3 key: %s", archPath)
+				}
+				t0 := time.Now()
+				s3Ctx, s3Cancel := s3RestoreCtx(ctx)
+				n, derr := s3Client.Download(s3Ctx, p.S3Key, archPath)
+				s3Cancel()
+				if derr != nil {
+					return fmt.Errorf("archive s3 download: %w", derr)
+				}
+				log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
+					p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 			}
-			t0 := time.Now()
-			s3Ctx, s3Cancel := s3RestoreCtx(ctx)
-			n, derr := s3Client.Download(s3Ctx, p.S3Key, archPath)
-			s3Cancel()
-			if derr != nil {
-				errMsg = fmt.Sprintf("archive s3 download: %v", derr)
-				break
+			_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
+			out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
-			log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
-				p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
-		}
-		_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+			return nil
+		})
 		if err != nil {
-			errMsg = fmt.Sprintf("unarchive tar: %v: %s", err, string(out))
+			errMsg = err.Error()
 			break
 		}
-		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		if !reserveStoppedIPFromJail(p.SandboxID, jailDir) {
 			// Expected when this address is already live/in-flight. The later
 			// sandbox.start refuses rather than double-allocating, and the CP can
@@ -3304,7 +3306,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Keep the local copy as a hot cache — next archive cycle can re-use
 		// it if nothing changed. S3 is the master, this is just convenience.
 		result = map[string]any{"ok": true}
-		log.Printf("[host-agent] sandbox %s unarchived from %s", p.SandboxID, archPath)
+		log.Printf("[host-agent] sandbox %s unarchive complete (kept local snapshot=%t)", p.SandboxID, keptLocal)
 
 	case "sandbox.backup":
 		// Continuous filesystem backup of a *running* sandbox.
