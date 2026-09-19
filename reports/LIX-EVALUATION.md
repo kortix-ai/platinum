@@ -8,12 +8,15 @@ Date: 2026-09-19. Branch `codex/unified-volumes-lix`. Pinned: `@lix-js/sdk@0.17.
 >
 > This is not a judgement about polish. Six measured results make it a verdict:
 >
-> 0. **A repository is unusable past ~64 MiB of total file content, and is then
->    permanently unopenable.** Measured twice with different file shapes, on a disk with
->    879 GB free: 63 x 1 MiB, and 511 x 128 KiB (63.9 MiB). The write past the wall fails
->    with "the storage commit outcome is unknown", and every subsequent attempt to open
->    that repository fails with `LIX_READ_RESOURCE_EXHAUSTED`. The data is not readable
->    again. This alone ends the discussion for a volume product.
+ 0. **A volume holds about 60 MiB of total content, and past that every write fails —
+>    including a four-byte one.** Measured on a disk with 879 GB free, across four file
+>    shapes that all hit the same cumulative wall: 63 x 1 MiB, 511 x 128 KiB, 16 x 4 MiB
+>    and 4 x 16 MiB. Deleting content makes the volume writable again, so it is a capacity
+>    cliff rather than a brick — but the configured quota (8 GiB in the demo) is fiction.
+>    **Worse, a single object above ~48 MiB destroys the repository permanently**: the row
+>    commits, its sync fails, and the repository can never be opened again
+>    (`failed to open Lix repository: buffered read result exceeds its byte or row budget`),
+>    surviving a daemon restart. This alone ends the discussion for a volume product.
 > 1. **A locally acknowledged write was absent from the server in 5 of 5 SIGKILL runs.**
 >    The JuiceFS backend's acknowledged write is synchronously S3-durable. Lix's is not,
 >    and nothing in the acknowledgement tells the caller which state they are in.
@@ -154,8 +157,9 @@ an `npm install`, or a build tree is thousands of small files.
 
 | Limit | Result |
 |---|---|
-| **Total repository content ceiling** | **~64 MiB, after which the repository cannot be opened again.** Measured on a filesystem with 879 GB free, twice, with different file shapes: writes failed at 63 x 1 MiB and at 511 x 128 KiB (63.9 MiB), both with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED`. Reopening either repository then failed with `LIX_READ_RESOURCE_EXHAUSTED` — the content is unrecoverable through the SDK. A repository of 48 x 1 MiB reopened cleanly, so the wall sits between 48 and 64 MiB. **This is a property of `FilesystemStorage`, the only durable storage backend the JS SDK can use**; an in-memory repository accepted a single 140 MiB value without complaint. |
-| **Maximum single file size** | 48 MiB succeeds (93 ms write+read). **64 MiB, 96 MiB and 128 MiB all fail** with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"* — carrying `retryable: false` and the hint *"Do not automatically retry this request; a mutation may still have completed."* |
+| **Total volume content ceiling** | **~60 MiB of cumulative content, after which every write fails — including a 4-byte one.** Measured on a filesystem with 879 GB free, across four shapes that all hit the same cumulative wall: 63 x 1 MiB; 511 x 128 KiB (63.9 MiB); 16 x 4 MiB (first failure at the write that would take the volume to 64 MiB, last good total 60 MiB); 4 x 16 MiB (fails on the 4th). Always `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"*. **Deleting content restores writability**, verified both at the daemon and through the FUSE mount, so it is a capacity cliff, not a brick. The configured quota is therefore fiction: `ptlixfs` now clamps `statfs` to the real capacity and reports **ENOSPC** rather than promising the configured size. **This is a property of `FilesystemStorage`, the only durable storage backend the JS SDK can use**; an in-memory repository accepted a single 140 MiB value without complaint. |
+| **A single oversize object destroys the repository permanently** | Writing one object above ~48 MiB commits the row and then fails its sync, after which the repository **cannot be opened again at all** — `failed to open Lix repository: buffered read result exceeds its byte or row budget` — and it survives a daemon restart. One acceptance run destroyed a volume exactly this way. `ptlixfs` now refuses any single file above 48 MiB with **EFBIG before a byte is sent**, so a guest cannot reach it; that guard is ours, not Lix's. |
+| **Maximum single file size** | 48 MiB succeeds (93 ms write+read); one 48 MiB object followed by a dozen 16-byte writes is fine. **64 MiB, 96 MiB and 128 MiB all fail** with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"* — carrying `retryable: false` and the hint *"Do not automatically retry this request; a mutation may still have completed."* |
 | **Partial-replica write ceiling** | After **383** consecutive 512 B inserts, every subsequent write failed with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_PARTIAL_READ_INTEREST_LIMIT` — *"retained logical read interests exceed configured count or byte budget"*. An immediate retry failed identically. The same 5,000-file workload against a **local-only** repository completed without error, so this ceiling belongs to the replicated mode specifically. |
 | **lix-server open-repository cap** | The server logs `max_open_lixes=32` at boot, with a 60 s idle eviction and one SlateDB runtime per open repository. Not exceeded in testing; **NOT MEASURED** under load. |
 
@@ -203,7 +207,39 @@ volume is that two sandboxes can both write it. On this backend the second write
 discarded, and the only thing either writer observes is an error whose own message says the
 outcome is unknown.
 
-### 3.9 POSIX behaviour through the FUSE layer
+### 3.9 POSIX behaviour and latency through the FUSE layer
+
+Measured against the **real** `lixvold` daemon and a real Lix repository on the Linux host
+(local-only mode), `n = 120`:
+
+| Operation through the mount | p50 | p95 | p99 |
+|---|---|---|---|
+| 512 B create + write + close | 23.0 ms | 32.5 ms | 35.0 ms |
+| 4 KiB create + write + close | 30.4 ms | 38.9 ms | 46.5 ms |
+| open + read of a recently written file | 0.6 ms | | |
+| the same 512 B PUT straight at the daemon, no FUSE | 11.4 ms | | |
+| bulk: 800 files | 31 s total (~39 ms/file) | | |
+
+The mount costs roughly 2x the raw daemon operation because a create-write-close is **two**
+whole-file PUTs, one at `create(2)` and one at `close(2)`. Collapsing them would make a
+freshly created file invisible to another process until close, so the round trip was kept.
+
+The full POSIX acceptance suite against the real daemon: **PASS 44, FAIL 0, NOTE 13.**
+
+Four assumptions the stand-in could not settle, now answered against the real daemon:
+`list` entries are `{name, path, type, sizeBytes, lastModified}` with null size and mtime
+for directories and **no per-entry etag**; `GET /files` returns **no etag** (so the read
+cache now takes its validator from `stat`, which computes a sha256); `mkdir` **does**
+create a real, listable empty directory, because Lix 0.17.1 has a genuine `lix_directory`
+table; and the quota field is `limitBytes`, not `sizeBytes`.
+
+One gap the stand-in could never have shown: **`lixvold` cannot rename a directory** —
+Lix 0.17.1 rejects a multi-row DML predicate other than equality or LIKE on `lix_file`, so
+`mv somedir otherdir` is a walk of one atomic single-file move per file. It is **not
+atomic**, a reader can observe the tree split across both names, and a failure partway
+leaves it split with no rollback.
+
+#### Earlier POSIX results, against an in-process stand-in
 
 Through `ptlixfs`, against an in-process stand-in for the daemon (see §5 — the mount was
 never driven by a real Lix repository):
