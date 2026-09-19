@@ -709,3 +709,98 @@ describe('the wedged-replica answer cannot be read as a quota', () => {
     expect(body.error).toContain('deleting files does not recover it');
   });
 });
+
+// ── re-uploading a file over itself ─────────────────────────────────────────
+// PUT is idempotent everywhere else in this product, and the route's own quota
+// arithmetic (`usage - old.size + contentLength`, `objectCount: old ? 0 : 1`)
+// already expects replacement. The staged rename is create-only, so the second
+// upload of the same path used to surface as 502 lix_daemon_error/409.
+
+describe('PUT /v1/volumes/:id/files twice on the same path', () => {
+  const BODY = 'the replacement bytes';
+
+  /** A lixvold with just enough memory to tell a first upload from a second. */
+  function statefulDaemon() {
+    const files = new Map<string, number>();
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: any, init: any = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      const method = init.method ?? 'GET';
+      const path = url.searchParams.get('path');
+      calls.push(`${method} ${url.pathname.split('/volumes/vol_01LIX')[1] || ''}${path ? `?path=${path}` : ''}`);
+
+      if (url.pathname.endsWith('/files/stat')) {
+        const size = files.get(path!);
+        return size === undefined
+          ? json({ error: 'not found', code: 'lix_not_found' }, 404)
+          : json({ path, type: 'file', sizeBytes: size, etag: 'e', lastModified: '2026-09-19T00:00:00Z' });
+      }
+      if (url.pathname.endsWith('/files/move')) {
+        const body = JSON.parse(init.body as string);
+        if (files.has(body.destinationPath)) {
+          return json({ error: `${body.destinationPath} already exists`, code: 'lix_destination_exists' }, 409);
+        }
+        const size = files.get(body.sourcePath) ?? 0;
+        files.delete(body.sourcePath);
+        files.set(body.destinationPath, size);
+        return json({ commitId: 'c_move' });
+      }
+      if (url.pathname.endsWith('/files') && method === 'PUT') {
+        files.set(path!, BODY.length);
+        return json({ path, sizeBytes: BODY.length, commitId: 'c_put' });
+      }
+      if (url.pathname.endsWith('/files') && method === 'GET') return new Response(BODY);
+      if (url.pathname.endsWith('/files') && method === 'DELETE') {
+        files.delete(JSON.parse(init.body as string).path);
+        return json({ deleted: 1 });
+      }
+      // GET /volumes/<id> — usage. Only tenant-visible files count.
+      const visible = [...files.entries()].filter(([key]) => !key.startsWith('/.pt'));
+      return json({ usageBytes: visible.reduce((sum, [, size]) => sum + size, 0), objectCount: visible.length });
+    }) as typeof fetch;
+    return { files, calls };
+  }
+
+  async function upload() {
+    return await app.request('/v1/volumes/vol_01LIX/files?path=data.json', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'content-length': String(BODY.length) },
+      body: BODY,
+    });
+  }
+
+  test('the second upload succeeds and does not add an object', async () => {
+    row = lixRow();
+    const daemon = statefulDaemon();
+
+    const first = await upload();
+    expect(first.status).toBe(201);
+    const firstBody = await first.json() as any;
+    expect(firstBody).toMatchObject({ path: 'data.json', size_bytes: BODY.length, object_count: 1 });
+
+    const second = await upload();
+    expect(second.status).toBe(201);
+    const secondBody = await second.json() as any;
+    expect(secondBody).toMatchObject({ path: 'data.json', size_bytes: BODY.length });
+    // The whole point: a replacement, not a second object.
+    expect(secondBody.object_count).toBe(1);
+    expect(firstBody.object_count).toBe(1);
+
+    // One live file, and no staged leftovers.
+    expect([...daemon.files.keys()]).toEqual(['/data.json']);
+    // The first upload took the atomic rename; the second fell back.
+    expect(daemon.calls.filter((call) => call.startsWith('PUT /files?path=/data.json'))).toHaveLength(1);
+  });
+
+  test('a genuine conflict surfaces as 409, never as 502', async () => {
+    row = lixRow();
+    stubDaemon((url) => url.pathname.endsWith('/files/stat')
+      ? json({ error: 'not found', code: 'lix_not_found' }, 404)
+      : json({ error: '/data.json is a directory', code: 'lix_is_a_directory' }, 409));
+    const response = await upload();
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body.code).toBe('lix_conflict');
+    expect(body.daemon_code).toBe('lix_is_a_directory');
+  });
+});

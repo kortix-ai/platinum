@@ -16,6 +16,7 @@ import type { AuthCtx } from '../auth';
 import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath, type VolumeObjectStorage } from '../sharedVolumeStorage';
 import {
   LixCommitOutcomeUnknownError,
+  LixConflictError,
   LixDaemonError,
   LixDurabilityUnprovenError,
   LixInvalidRequestError,
@@ -319,6 +320,11 @@ function lixError(c: any, error: unknown): Response | null {
   }
   if (error instanceof LixNoRemoteConfiguredError) {
     return c.json({ error: error.message, code: error.code }, 409);
+  }
+  if (error instanceof LixConflictError) {
+    // A conflict is the caller's request meeting existing state, so it is a
+    // 409 they can act on — never a 502 that reports the backend as broken.
+    return c.json({ error: error.message, code: error.code, daemon_code: error.daemonCode, reason: error.reason }, 409);
   }
   if (error instanceof LixInvalidRequestError) {
     // The caller's request, not the backend's fault: 400, never a 502. lixvold

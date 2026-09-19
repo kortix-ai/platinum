@@ -160,6 +160,22 @@ export class LixInvalidRequestError extends Error {
   }
 }
 
+/**
+ * The request conflicted with repository state.
+ *
+ * lixvold's 409s are all tenant-visible conflicts — `lix_destination_exists`,
+ * `lix_is_a_directory`, `lix_volume_exists`. They were falling through to the
+ * generic backend mapping and reaching callers as 502, which says "the server
+ * is broken" about a request that merely collided with existing state.
+ */
+export class LixConflictError extends Error {
+  readonly code = 'lix_conflict';
+  constructor(readonly daemonCode: string | null, readonly reason: string) {
+    super('the request conflicts with the current state of the Lix volume');
+    this.name = 'LixConflictError';
+  }
+}
+
 export type LixSyncStatus = {
   mode: 'partial_replica' | 'remote' | 'local_only' | string;
   state: string;
@@ -333,6 +349,12 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     // mapping, so it never degrades into "lix daemon returned 500".
     const writeFailure = classifyLixWriteFailure(payload);
     if (writeFailure) throw writeFailure;
+    // Every remaining daemon 409 is a state conflict the CALLER can act on, so
+    // it must reach them as a 409. Falling through to the generic mapping told
+    // them the backend had failed when their request had simply collided.
+    if (response.status === 409) {
+      throw new LixConflictError(daemonCode, typeof payload.error === 'string' ? payload.error : 'the request conflicts with the current state of the volume');
+    }
     // Only a call INSIDE a repository can legitimately 404 "no such object". A
     // 404 on a control call means we addressed the daemon wrongly; surfacing
     // that as a tenant-facing not-found made a misrouted create escape as an
@@ -513,11 +535,54 @@ export class LixVolumeStorage implements VolumeObjectStorage {
     await this.call('DELETE', '/files', { json: { path: this.stagingPath(uploadId), recursive: false }, allow404: true, fileScoped: true });
   }
 
+  /**
+   * Publish a staged upload at its final path.
+   *
+   * The fast path is the daemon's atomic rename: one `UPDATE lix_file SET
+   * path`, the file never absent from both paths nor present at both.
+   *
+   * That rename is CREATE-ONLY, though — it answers 409 `lix_destination_exists`
+   * — so re-uploading a file over itself failed, even though PUT is idempotent
+   * everywhere else in this product and the route's own quota arithmetic
+   * (`usage - old.size + contentLength`) plainly expects replacement.
+   *
+   * The replacement path relays the staged bytes onto the destination with the
+   * daemon's own PUT, which upserts. Two properties make this safe, and both
+   * were checked against the daemon rather than assumed:
+   *
+   *  - It does NOT weaken the reason staging exists. The caller verifies the
+   *    staged length BEFORE calling this, so the destination is only ever
+   *    touched by a body already proven to be exactly the declared size. A
+   *    truncated upload still cannot overwrite anything.
+   *  - It cannot half-replace. `putFile` materialises the whole body before it
+   *    issues a single `UPDATE lix_file SET content`, so an interrupted relay
+   *    fails during the read and never commits a partial row.
+   *
+   * The alternative — delete the destination, then rename — is rejected on
+   * purpose: those are two commits, and a delete that succeeds before a rename
+   * that fails leaves the tenant with neither the old file nor the new one.
+   */
   async commitStaged(uploadId: string, path: string, guard: SharedVolumeMutationGuard = async () => {}): Promise<void> {
     const staging = this.stagingPath(uploadId);
     const destination = this.daemonPath(path);
     await guard();
-    await this.json('POST', '/files/move', { json: { sourcePath: staging, destinationPath: destination }, fileScoped: true });
+    try {
+      await this.json('POST', '/files/move', { json: { sourcePath: staging, destinationPath: destination }, fileScoped: true });
+      return;
+    } catch (error) {
+      if (!(error instanceof LixConflictError) || error.daemonCode !== 'lix_destination_exists') throw error;
+    }
+    // Stream it through rather than buffering: an upload is bounded only by the
+    // control plane's request limit, and this relay must not put that in memory.
+    const staged = await this.call('GET', '/files', { query: { path: staging }, fileScoped: true });
+    const body = staged!.body;
+    if (!body) throw new SharedVolumeNotFoundError('the staged upload is no longer present');
+    await this.json('PUT', '/files', {
+      query: { path: destination }, body, contentType: 'application/octet-stream', fileScoped: true,
+    });
+    // Best-effort: a surviving staged object is reaped by `reapStaleUploads`,
+    // and is never reachable through the public file API.
+    await this.discardStaged(uploadId).catch(() => undefined);
   }
 
   /** Reap abandoned staged uploads for THIS volume. The object backend reaps a

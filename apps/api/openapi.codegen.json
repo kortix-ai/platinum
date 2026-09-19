@@ -2664,6 +2664,36 @@
         ],
         "additionalProperties": false
       },
+      "LixConflict": {
+        "type": "object",
+        "description": "HTTP 409. The request conflicted with the volume's current state — for example a move onto a path that already exists, or a write to a path that is a directory. `daemon_code` names the specific conflict. The request did nothing; it is the caller's to resolve, and is never reported as a backend failure.",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "lix_conflict"
+            ]
+          },
+          "daemon_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For example lix_destination_exists, lix_is_a_directory, lix_volume_exists."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
       "LixInvalidRequest": {
         "type": "object",
         "description": "HTTP 400. The request was malformed for the Lix backend — for example a path beyond 4096 bytes, a path segment beyond 255 bytes, or a path inside the reserved /.lix repository namespace. `reason` names the rule. This is the caller's to fix; it is never reported as a backend failure.",

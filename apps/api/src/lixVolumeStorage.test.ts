@@ -7,6 +7,7 @@ import {
 } from './config';
 import {
   LixCommitOutcomeUnknownError,
+  LixConflictError,
   LixDaemonError,
   LixInvalidRequestError,
   LixDurabilityUnprovenError,
@@ -596,5 +597,79 @@ describe('history hides the reserved namespaces', () => {
     ] }));
     const entries = await store().history({ limit: 100 });
     expect(entries[0]).toMatchObject({ path: null, previousPath: 'gone.txt' });
+  });
+});
+
+// ── re-uploading a file over itself ─────────────────────────────────────────
+// The staged rename is CREATE-ONLY (`lix_destination_exists`), so publishing a
+// staged upload onto an existing path failed — even though PUT is idempotent
+// everywhere else in this product.
+
+describe('commitStaged replaces an existing destination', () => {
+  test('a new path takes the atomic rename and nothing else', async () => {
+    stubDaemon(() => json({ commitId: 'c1' }));
+    await store().commitStaged('vup_01ABC', 'data.json');
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.path).toContain('/files/move');
+    expect(JSON.parse(seen[0]!.body!)).toMatchObject({
+      sourcePath: '/.ptstaging/vup_01ABC', destinationPath: '/data.json',
+    });
+  });
+
+  test('an existing path falls back to the daemon overwrite, then clears staging', async () => {
+    stubDaemon((url, init) => {
+      if (url.pathname.endsWith('/files/move')) {
+        return json({ error: '/data.json already exists', code: 'lix_destination_exists' }, 409);
+      }
+      if (url.pathname.endsWith('/files') && (init.method ?? 'GET') === 'GET') {
+        return new Response('the replacement bytes');
+      }
+      return json({ path: '/data.json', sizeBytes: 21, commitId: 'c2' });
+    });
+    await store().commitStaged('vup_01ABC', 'data.json');
+
+    const calls = seen.map((call) => `${call.method} ${new URL(`http://x${call.path}`).pathname}`);
+    expect(calls).toEqual([
+      'POST /lixvol/v1/orgs/org_alice/volumes/vol_01LIX/files/move',
+      'GET /lixvol/v1/orgs/org_alice/volumes/vol_01LIX/files',
+      'PUT /lixvol/v1/orgs/org_alice/volumes/vol_01LIX/files',
+      'DELETE /lixvol/v1/orgs/org_alice/volumes/vol_01LIX/files',
+    ]);
+    // The overwrite lands on the real path; staging is the one discarded.
+    expect(new URL(`http://x${seen[2]!.path}`).searchParams.get('path')).toBe('/data.json');
+    expect(JSON.parse(seen[3]!.body!)).toMatchObject({ path: '/.ptstaging/vup_01ABC' });
+  });
+
+  test('the destination is never deleted first, so a failure cannot lose both copies', async () => {
+    // Delete-then-rename is two commits; a delete that lands before a rename
+    // that does not leaves the tenant with neither file.
+    stubDaemon((url, init) => {
+      if (url.pathname.endsWith('/files/move')) return json({ code: 'lix_destination_exists' }, 409);
+      if ((init.method ?? 'GET') === 'GET') return new Response('bytes');
+      return json({ sizeBytes: 5, commitId: 'c2' });
+    });
+    await store().commitStaged('vup_01ABC', 'data.json');
+    const deletesBeforeThePut = seen
+      .slice(0, seen.findIndex((call) => call.method === 'PUT'))
+      .filter((call) => call.method === 'DELETE');
+    expect(deletesBeforeThePut).toEqual([]);
+  });
+
+  test('a conflict that is NOT a destination collision still propagates', async () => {
+    stubDaemon(() => json({ error: '/data.json is a directory', code: 'lix_is_a_directory' }, 409));
+    const error = await store().commitStaged('vup_01ABC', 'data.json').then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixConflictError);
+    expect(error.daemonCode).toBe('lix_is_a_directory');
+  });
+});
+
+describe('a daemon conflict is a conflict, not a backend failure', () => {
+  test('any unmodelled daemon 409 becomes a typed conflict', async () => {
+    stubDaemon(() => json({ error: 'volume vol_x already exists', code: 'lix_volume_exists' }, 409));
+    const error = await store().createRepository({ sizeBytes: 1 }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(LixConflictError);
+    expect(error.code).toBe('lix_conflict');
+    expect(error.daemonCode).toBe('lix_volume_exists');
+    expect(error).not.toBeInstanceOf(LixDaemonError);
   });
 });
