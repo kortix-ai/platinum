@@ -98,11 +98,36 @@ else
 fi
 
 # --- files -------------------------------------------------------------------
-( cd "$LIXD_HERE/fixtures/files" && find . -type f -print ) | sed 's|^\./||' | while read -r rel; do
-  code="$(auth -o /dev/null -w '%{http_code}' -X PUT "$API/v1/volumes/$VOLUME_ID/files?path=$rel" \
+upload_failures=0
+while read -r rel; do
+  code="$(auth -o /tmp/lixd-put.$$ -w '%{http_code}' -X PUT "$API/v1/volumes/$VOLUME_ID/files?path=$rel" \
     -H 'content-type: application/octet-stream' --data-binary @"$LIXD_HERE/fixtures/files/$rel")"
-  case "$code" in 200|201) echo "  uploaded $rel";; *) echo "  FAILED $rel (HTTP $code)" >&2;; esac
-done
+  case "$code" in
+    200|201) echo "  uploaded $rel";;
+    *) echo "  FAILED $rel (HTTP $code): $(cat /tmp/lixd-put.$$ 2>/dev/null)" >&2; upload_failures=$((upload_failures + 1));;
+  esac
+done < <( cd "$LIXD_HERE/fixtures/files" && find . -type f -print | sed 's|^\./||' )
+rm -f /tmp/lixd-put.$$
+
+# Verify what was uploaded, by reading it back. A seed that cannot read its own
+# files back has not seeded anything, and says so instead of printing a summary.
+if [ "$upload_failures" -eq 0 ]; then
+  while read -r rel; do
+    if auth "$API/v1/volumes/$VOLUME_ID/files/download?path=$rel" | cmp -s - "$LIXD_HERE/fixtures/files/$rel"; then
+      echo "  verified $rel (downloaded bytes match the fixture)"
+    else
+      echo "  MISMATCH $rel: what the API returned is not the fixture that was uploaded" >&2
+      upload_failures=$((upload_failures + 1))
+    fi
+  done < <( cd "$LIXD_HERE/fixtures/files" && find . -type f -print | sed 's|^\./||' )
+  echo "  listing: $(auth "$API/v1/volumes/$VOLUME_ID/files" | head -c 400)"
+fi
+if [ "$upload_failures" -gt 0 ]; then
+  echo >&2
+  echo "SEED INCOMPLETE: $upload_failures file operation(s) failed. The org, the key, the flags and the" >&2
+  echo "volume exist; the files do not. Do not treat this rig as seeded." >&2
+  exit 1
+fi
 
 cat <<EOF
 

@@ -762,3 +762,46 @@ func TestMountTruncateBeyondCeilingRefused(t *testing.T) {
 		t.Errorf("ftruncate past the ceiling = %v, want EFBIG", err)
 	}
 }
+
+// TestMountWedgedVolumeReportsEIONotENOSPC pins the distinction the live
+// backend forced. The engine returns one code for two very different states:
+//
+//   - a local_only volume at its ~64 MiB content cliff, where deleting files
+//     genuinely clears it -> ENOSPC, which is both true and actionable;
+//   - a partial replica past LIX_PARTIAL_READ_INTEREST_LIMIT (~350 small
+//     files), where writes, deletes AND reads all fail forever -> ENOSPC would
+//     be a lie, because it tells the caller to free space and freeing is
+//     exactly what cannot be done.
+//
+// ptlixfs cannot tell them apart up front, so it reports ENOSPC until a DELETE
+// fails with the same code. That is proof of the second state, and everything
+// after it is EIO.
+func TestMountWedgedVolumeReportsEIONotENOSPC(t *testing.T) {
+	dir, srv, _ := mountForTest(t)
+
+	if err := os.WriteFile(filepath.Join(dir, "victim.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	engineFailure := `{"code":"lix_engine_error","lix_code":"LIX_PARTIAL_READ_INTEREST_LIMIT"}`
+	srv.FailWith("PUT /files", engineFailure, 500)
+
+	// Before any delete has failed, the honest answer is "full".
+	err := os.WriteFile(filepath.Join(dir, "next.txt"), []byte("y"), 0o644)
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("write at the cliff = %v, want ENOSPC", err)
+	}
+
+	// A failing delete proves space cannot be freed.
+	srv.FailWith("DELETE /files", engineFailure, 500)
+	if err := os.Remove(filepath.Join(dir, "victim.txt")); !errors.Is(err, syscall.EIO) {
+		t.Errorf("delete on a wedged volume = %v, want EIO", err)
+	}
+
+	// And from here on every write is EIO, not ENOSPC: the volume is broken,
+	// not full, and telling the caller to delete things would be useless advice.
+	err = os.WriteFile(filepath.Join(dir, "after.txt"), []byte("z"), 0o644)
+	if !errors.Is(err, syscall.EIO) {
+		t.Errorf("write after the volume is proven wedged = %v, want EIO", err)
+	}
+}

@@ -21,20 +21,30 @@ repository (`@lix-js/sdk` 0.17.1), not inferred and not measured against a fake.
 
 | Limit | Measured | What the guest sees |
 |---|---|---|
-| **Usable capacity of a volume** | **~60 MiB of total content.** 60 MiB of objects: writes fine. The write that takes the total to 64 MiB fails, and so does every write after it, including a four-byte one. Reproduced identically with one 64 MiB object and with sixteen 4 MiB objects, so the cliff is on the volume's total content, not on any one file. | `ENOSPC`. Deleting files makes the volume writable again, so it behaves as a full filesystem — which is why ptlixfs reports it as one, and why `statfs` reports 60 MiB rather than the configured quota. |
-| Engine error at the cliff | `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED`, "buffered read result exceeds its byte or row budget" | mapped to `ENOSPC`, logged once with the real cause |
+| **Usable capacity, `local_only`** | **~60 MiB of total content.** 60 MiB of objects: fine. The write taking the total to 64 MiB fails, and so does every write after it, including a four-byte one. Reproduced identically with one 64 MiB object and with sixteen 4 MiB objects, so the cliff is on the volume's total content, not on any one file. | `ENOSPC`. **Deleting files clears it**, so it genuinely is a full filesystem — which is why `statfs` reports 60 MiB rather than the configured quota. |
+| **Usable capacity, `partial_replica`** | **~350 objects, whatever their size.** 16-byte files through the mount failed at **file #350** — 87 KB of content in total, nowhere near the byte budget. This is a retained-read-interest count limit, not a size limit. | `ENOSPC` at first, then `EIO` — see the next row. **This one does NOT recover.** |
+| Engine error at the `local_only` cliff | `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED`, "buffered read result exceeds its byte or row budget" | `ENOSPC` |
+| Engine error at the `partial_replica` cliff | `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping **`LIX_PARTIAL_READ_INTEREST_LIMIT`**, "retained logical read interests exceed configured count or byte budget" | `ENOSPC`, then `EIO` once a delete has failed too |
+| **A wedged partial replica is not recoverable** | past the limit, **writes, deletes AND reads all fail** — `rm` returns ENOSPC, and even `head` on an existing file returns ENOSPC. `sync` reports `state: running` with no failures, so the uploader is not the problem; the repository itself is wedged. | ptlixfs reports `ENOSPC` until a **delete** fails with the same code. That is proof that freeing space is impossible, so from that point everything is **`EIO`** with a loud one-time log. ENOSPC would be a lie: it tells the caller to free space, and freeing is exactly what cannot be done. Recreate the volume. |
+| **Directory rename is not atomic** | lixvold refuses a directory move outright (Lix 0.17.1 cannot repath a subtree in one statement), so ptlixfs walks the tree and issues one atomic single-file move per file | the directory is **not at exactly one name throughout**: a concurrent reader can see the tree split across both names, a failure partway leaves it permanently split with no rollback, and it costs O(files) round trips. Every such rename logs it. `-strict-rename` returns `EOPNOTSUPP` instead |
 | **A single file bigger than the volume** | cannot be stored at any time | `EFBIG`, refused by ptlixfs **before a byte is sent** (`-max-file-bytes`, default 48 MiB) |
 | **Committing an oversized object is unrecoverable** | a 64 MiB object written directly at the daemon commits the row, fails its storage sync, and then the repository **cannot be reopened at all** — `failed to open Lix repository: buffered read result exceeds its byte or row budget`, surviving a daemon restart. The volume is destroyed. | ptlixfs's pre-flight refusal exists to make this unreachable from inside the mount. Do not disable it. |
-| Latency, 512 B create+write+close | p50 **23.0 ms**, p95 32.5 ms (n=120) | — |
-| Latency, 4 KiB create+write+close | p50 **30.4 ms**, p95 38.9 ms (n=120) | — |
+| Latency, 512 B create+write+close, `local_only` | p50 **23.0 ms**, p95 32.5 ms (n=120) | — |
+| Latency, 4 KiB create+write+close, `local_only` | p50 **30.4 ms**, p95 38.9 ms (n=120) | — |
+| Latency, 512 B create+write+close, `partial_replica` | p50 **228.8 ms**, p95 320.1 ms (n=120) | **~10x the local-only cost.** |
+| Latency, 4 KiB create+write+close, `partial_replica` | p50 **242.3 ms**, p95 **987.2 ms**, p99 1064 ms (n=120) | the p95 is 25x the local-only p95; replica write latency is not just higher, it is far less predictable |
 | Same 512 B write straight at the daemon, no FUSE | p50 11.4 ms | ptlixfs costs ~2x because a create-write-close is **two** whole-file PUTs: one to create the file at `create(2)` and one to write the content at `close(2)`. Collapsing them would make a freshly created file invisible to another process until close, so the round trip is kept. |
 | Open+read of a recently written file | p50 0.6 ms | served from the buffer or the etag-validated cache |
 | Bulk create | 800 files in 31 s (~39 ms/file) | |
 
-**What this backend is therefore good for:** a volume holding tens of megabytes
-of whole files that are written once and read often, where the Lix history is
-the point. **What it is not usable for:** anything that needs more than ~60 MiB,
-a database, a build tree, or a log.
+**What this backend is therefore good for:** a `local_only` volume holding tens
+of megabytes of whole files that are written once and read often, where the Lix
+history is the point.
+
+**What it is not usable for:** anything needing more than ~60 MiB; a database, a
+build tree or a log; and — today — **any `partial_replica` workload with more
+than a couple of hundred files**, because crossing that limit destroys the
+volume irreversibly rather than merely filling it.
 
 ## The one fact everything else follows from
 
@@ -245,39 +255,45 @@ Ubuntu 24.04 / kernel 6.8, `@lix-js/sdk` 0.17.1, local-only mode:
 PASS 44   FAIL 0   NOTE 13
 ```
 
-**Partial-replica mode is currently untestable end to end.** `lixvold` creates a
-server-backed volume with `createLix({ server })`, and under Bun 1.2.21 that call
-throws `DataCloneError: The object can not be cloned.` from inside
-`@lix-js/sdk/dist/worker/entry.node.js`'s `postMessage`. The identical call
-succeeds under Node 22.14, so it is a Bun/SDK worker incompatibility rather than
-anything in lixvold's own logic — but it means no volume can be created against a
-lix-server, and therefore ptlixfs has never been mounted on a partial replica. The
-`LIX_PARTIAL_READ_INTEREST_LIMIT` that is reported to stop small-file writes after
-a few hundred files on a partial replica is consequently **unverified through the
-mount**: ptlixfs would surface it as `EIO` today, and it is an open question
-whether `ENOSPC` would be the more honest answer.
+### Against a partial replica (server-backed)
 
-### End-to-end acceptance against a real mount
+Also done, against a real `lix-server`. Volume creation reports
+`mode: "partial_replica"`, sync reaches `state: running` with no failures, and
+`POST /sync/barrier` returns a genuine `proven: true` by remote read-back in
+~118 ms.
 
-```bash
-go build -o /tmp/ptlixfs . && go build -o /tmp/fake-lixvold ./cmd/fake-lixvold
-head -c 32 /dev/urandom | base64 > /tmp/tok && chmod 600 /tmp/tok
-
-/tmp/fake-lixvold -addr 127.0.0.1:13094 -token-file /tmp/tok \
-                  -org org_test -volume vol_test -quota-bytes $((8<<30)) &
-mkdir -p /tmp/mnt
-/tmp/ptlixfs -mountpoint /tmp/mnt -daemon-url http://127.0.0.1:13094 \
-             -token-file /tmp/tok -org org_test -volume vol_test &
-
-test/posix-acceptance.sh /tmp/mnt
+```
+SKIP_VOLUME_FILL=1 MANY_FILES=150 test/posix-acceptance.sh /mnt/lix
+PASS 42   FAIL 0   NOTE 13
 ```
 
-The script exercises create/read/write, pwrite, sparse writes, append-by-rewrite,
-truncate, rename, mkdir/rmdir, symlink, hard link, chmod/utimes, xattrs, a 64 MiB file,
-2000 small files, concurrent writers to different files and to the same file, `flock`,
-`fcntl`, `O_DIRECT` and `mmap`. It reports `PASS` / `FAIL` / `NOTE`, where a `NOTE` is a
-behaviour Lix cannot provide and the script records what actually happened instead. It
-exits non-zero only on a `FAIL`.
+Every POSIX behaviour that works on a local-only volume works identically on a
+replica. What differs is not correctness but cost and capacity: writes are
+**~10x slower** (see the latency rows above), and the volume holds only about
+**350 objects** before it is destroyed.
+
+`SKIP_VOLUME_FILL=1` matters: the volume-capacity section of the acceptance
+script is **destructive on a replica**. On a local-only volume it fills to the
+cliff and then deletes its way back out; on a replica nothing can be deleted
+afterwards, so it wedges the volume and every later section fails as a
+consequence. That run scores `PASS 39 FAIL 4` and the four failures are all
+that one cause.
+
+### Minimum Bun version
+
+**lixvold requires Bun >= 1.4.2.** Under Bun 1.2.21, `createLix({ server })`
+throws `DataCloneError: The object can not be cloned.` from inside
+`@lix-js/sdk/dist/worker/entry.node.js`'s `postMessage`, so **no server-backed
+volume can be created at all**; the identical call succeeds under Bun 1.4.2 and
+under Node 22.14. If partial-replica mode appears completely broken, check the
+Bun version before anything else.
+
+One further caveat, observed once and not yet reduced to a minimal case: after a
+volume had been wedged by `LIX_PARTIAL_READ_INTEREST_LIMIT` and kept returning
+the error, the lixvold process itself **crashed** under Bun 1.4.2 (a Bun panic,
+`workers_spawned(3) workers_terminated(3)`) during subsequent load on a
+different volume in the same daemon. Treat a wedged volume as something to
+delete promptly rather than leave mounted.
 
 ## Flags
 

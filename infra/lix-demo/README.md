@@ -92,7 +92,7 @@ are a fixed, non-secret coordinate.
 Other `PT_LIX_*` knobs `lixvold` accepts, all optional: `PT_LIX_MAX_OPEN_REPOS`,
 `PT_LIX_REPO_IDLE_CLOSE_MS`, `PT_LIX_MAX_FILE_BYTES`, `PT_LIX_BARRIER_TIMEOUT_MS`.
 
-## The gate: four terms, all required
+## The gate: four terms, plus an allowance
 
 A `driver: 'lix'` volume is admitted only when **all four** hold
 (`apps/api/src/config.ts`):
@@ -102,10 +102,23 @@ A `driver: 'lix'` volume is admitted only when **all four** hold
 3. `limits.org_overrides[<orgId>].lixVolumes === true`
 4. a valid `PT_LIX_*` backend configuration
 
-`seed.sh` writes 1 to 3 into `app_config`; `start.sh` writes 4 into `.run/cp.env`.
-The control plane re-reads `app_config` on a 20 s timer, so `seed.sh` retries the
-create for one refresh interval and then prints the control plane's own refusal
-verbatim rather than guessing.
+**And then the size still has to fit.** A Lix volume is admitted through the same
+`sharedVolumeLimits()` ceilings as any other Shared Volume, and the default
+free-tier allowance is **0 GiB** — so the grant alone gets you
+`409 lix_volume_limit`. `fixtures/flags.sql` therefore writes
+`sharedVolumeMaxCount`, `sharedVolumeMaxSizeGiB` and `sharedVolumeMaxTotalGiB`
+into the same org override alongside `lixVolumes: true`. Those numbers are a demo
+allowance, not a recommendation.
+
+`seed.sh` writes 1 to 3 (and the allowance) into `app_config`; `start.sh` writes 4
+into `.run/cp.env`. The control plane re-reads `app_config` on a 20 s timer, so
+`seed.sh` retries a `404` create for one refresh interval and then prints the
+control plane's own refusal verbatim rather than guessing.
+
+`seed.sh` does not stop at "uploaded": it downloads each file back and compares
+it with the fixture byte for byte, and **exits non-zero** if any upload or
+read-back fails, saying the rig is not seeded. A partial seed is never reported
+as a seeded rig.
 
 ## The barrier refuses here, on purpose
 
@@ -133,6 +146,18 @@ Applying only lane 1 leaves the schema subtly incomplete.
 `bauth_cutover.sql` is skipped: it is a historical one-time cutover that
 truncates auth tables, and a fresh database has nothing to cut over.
 
+## Looking at the dashboard without typing a password
+
+The dashboard is cookie-session only. To drive it, seed a session directly in the
+scratch database instead of signing up: insert a `bauth_user`, a `bauth_member`
+in the seeded org, and a `bauth_session` with a known token, then sign the cookie
+the way better-auth does — `encodeURIComponent(token + "." +
+base64(HMAC-SHA256(PT_BAUTH_SECRET, token)))` — and set it as `pt.session_token`.
+A browser extension cannot write that cookie from page script, so hand it over
+from the server side (a temporary Next route that 302s to `/dashboard` with a
+`Set-Cookie` header works; delete it afterwards). `PT_BAUTH_SECRET` is in
+`.run/cp.env`. Everything here lives in `pt_uv_lix` and dies with `./reset.sh`.
+
 ## Troubleshooting
 
 | Symptom | Cause |
@@ -141,5 +166,8 @@ truncates auth tables, and a fresh database has nothing to cut over.
 | `lix_backend_unavailable` on create | `lixvold` is not running, or a `PT_LIX_*` coordinate is missing/invalid |
 | create refused after 45 s | the org grant has not been re-read yet, or one of the four gate terms is false |
 | `lix_no_remote_configured` from the barrier | expected: no `PT_LIX_SERVER_URL` is set |
+| `409 lix_volume_limit` on create | the org override has no `sharedVolumeMaxSizeGiB`; the free-tier allowance is 0 GiB |
+| `409 lix_unsupported_operation` from resize | by design: `lixvold` registers a repository size at creation and exposes no quota mutation, so a Lix volume cannot be resized in place. The `reason` field carries the limitation verbatim. |
+| an uploaded file is missing from `GET /history` | known defect at the time of writing: a direct upload is staged under the reserved `.ptstaging/` prefix and renamed into place, so the history row carries a reserved `previous_path` and the reserved-namespace filter drops the whole row. The file itself is fine; only its history row is suppressed. |
 | `check.sh` reports 2 listeners | a second control plane co-bound the port (`SO_REUSEPORT`); results would be split between them |
 | schema looks incomplete | lane 2 was not applied; run `./reset.sh` |

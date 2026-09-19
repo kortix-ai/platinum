@@ -22,6 +22,11 @@ import (
 	"time"
 )
 
+type forcedError struct {
+	body   string
+	status int
+}
+
 type object struct {
 	data     []byte
 	isDir    bool
@@ -47,6 +52,10 @@ type Server struct {
 	// client's retry path can be exercised.
 	failRemaining map[string]int
 
+	// forced returns a fixed body+status for every matching request, so a
+	// test can reproduce an engine failure the fake cannot produce itself.
+	forced map[string]forcedError
+
 	hs *httptest.Server
 }
 
@@ -60,6 +69,7 @@ func NewHandler(token, org, volume string) *Server {
 		volume:        volume,
 		Unsupported:   map[string]string{},
 		failRemaining: map[string]int{},
+		forced:        map[string]forcedError{},
 	}
 }
 
@@ -72,6 +82,7 @@ func New(token, org, volume string) *Server {
 		volume:        volume,
 		Unsupported:   map[string]string{},
 		failRemaining: map[string]int{},
+		forced:        map[string]forcedError{},
 	}
 	s.hs = httptest.NewServer(s)
 	return s
@@ -88,6 +99,18 @@ func (s *Server) SetQuota(bytes, inodes int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.quotaBytes, s.quotaInode = bytes, inodes
+}
+
+// FailWith makes every request matching `key` (e.g. "PUT /files") return the
+// given JSON body and status, until cleared with an empty body.
+func (s *Server) FailWith(key, body string, status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if body == "" {
+		delete(s.forced, key)
+		return
+	}
+	s.forced[key] = forcedError{body: body, status: status}
 }
 
 // InjectFailures makes the next n requests whose method+suffix matches `key`
@@ -160,6 +183,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.failRemaining[key] = n - 1
 		s.mu.Unlock()
 		s.fail(w, http.StatusServiceUnavailable, "lix_transient", "", "injected failure", "")
+		return
+	}
+	if fe, ok := s.forced[key]; ok {
+		s.mu.Unlock()
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(fe.status)
+		_, _ = w.Write([]byte(fe.body))
 		return
 	}
 	if reason, ok := s.Unsupported[key]; ok {

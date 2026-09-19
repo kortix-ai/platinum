@@ -305,6 +305,15 @@ rm -f "$ROOT/ceiling.bin" "$ROOT/large.bin"
 # including a four-byte one, and deleting content makes it writable again.
 # ptlixfs reports that as ENOSPC, which is what it is.
 hdr "10b. volume capacity cliff (fill until writes fail)"
+# DESTRUCTIVE ON A PARTIAL REPLICA. On a local_only volume the cliff clears as
+# soon as the fill files are deleted. On a partial replica it does not: past the
+# limit, writes, deletes AND reads all fail permanently, so this section leaves
+# the volume unusable and everything after it fails as a consequence. Set
+# SKIP_VOLUME_FILL=1 to skip it when running against a replica you want to keep.
+if [[ "${SKIP_VOLUME_FILL:-0}" == "1" ]]; then
+    info "volume-capacity fill test SKIPPED (SKIP_VOLUME_FILL=1); it permanently \
+wedges a partial-replica volume"
+else
 mkdir -p "$ROOT/fill"
 filled=0
 fill_err=""
@@ -333,6 +342,7 @@ if echo probe > "$ROOT/after-fill.txt" 2>/dev/null && \
     ok "deleting content makes the volume writable again (the cliff is a full volume, not a brick)"
 else
     bad "the volume is STILL unwritable after deleting the fill files"
+fi
 fi
 
 hdr "11. many small files (${MANY_FILES})"

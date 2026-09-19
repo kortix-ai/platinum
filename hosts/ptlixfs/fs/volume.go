@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -163,6 +164,18 @@ type Volume struct {
 	quotaOnce sync.Once
 	limitOnce sync.Once
 	spaceOnce sync.Once
+
+	// wedged latches once we have PROOF that the volume cannot be recovered
+	// from inside the mount: a delete failed with the engine's terminal code,
+	// so freeing space is impossible. Until then the same code is reported as
+	// ENOSPC, which is both honest and actionable.
+	wedged    atomic.Bool
+	wedgeOnce sync.Once
+}
+
+// deleteOps are the operations whose failure proves space cannot be freed.
+var deleteOps = map[string]bool{
+	"unlink": true, "rmdir": true, "rename/delete-dest": true, "rename/cleanup": true,
 }
 
 // NewVolume builds the filesystem (it does not mount).
@@ -337,13 +350,30 @@ func (v *Volume) errno(op, path string, err error) syscall.Errno {
 			// ENOSPC is the errno a caller can actually act on. EIO would
 			// suggest corruption, and EFBIG would blame a file that is not the
 			// problem.
-			if ae.LixCode == "LIX_READ_RESOURCE_EXHAUSTED" ||
-				ae.LixCode == "LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN" {
+			if ae.TerminalEngineError() {
+				// A DELETE that fails this way is proof that space cannot be
+				// freed, so the volume is not "full", it is unusable. Measured
+				// on a partial replica: past the limit, writes, deletes AND
+				// reads all fail, and no amount of deleting helps.
+				if deleteOps[op] {
+					v.wedged.Store(true)
+					v.wedgeOnce.Do(func() {
+						v.logf("%s %s: a DELETE failed with %s, so space cannot be "+
+							"freed and this volume cannot be recovered from inside the "+
+							"mount. Reporting EIO from here on: it is not a full "+
+							"filesystem, it is a broken one. Recreate the volume.",
+							op, path, ae.LixCode)
+					})
+					return syscall.EIO
+				}
+				if v.wedged.Load() {
+					return syscall.EIO
+				}
 				v.spaceOnce.Do(func() {
-					v.logf("%s %s: the Lix engine is refusing commits because this "+
-						"volume's total content has reached its byte/row budget "+
-						"(~64 MiB on @lix-js/sdk 0.17.1). Reporting ENOSPC. Delete "+
-						"files to make the volume writable again.", op, path)
+					v.logf("%s %s: the Lix engine is refusing commits (%s). Reporting "+
+						"ENOSPC: on a local_only volume this is a genuine capacity cliff "+
+						"(~64 MiB of content) and deleting files clears it. If a delete "+
+						"also fails, ptlixfs switches to EIO.", op, path, ae.LixCode)
 				})
 				return syscall.ENOSPC
 			}
