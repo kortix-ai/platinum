@@ -185,7 +185,28 @@ sandbox then took the volume and read identical bytes (`255d2a90f2b151bf`).
 `409` as every other conflict on that route; the local, shared and create-time
 paths already did, the JuiceFS attach did not.
 
-**D2 and D4 remain open** — see §9.
+**D2 — an attachment row orphaned after an abrupt VM death.** Root cause is one
+line: `hosts.ts:3448`, the synthetic CH-death handler, releases the volume's
+projection but never its attachment row, so a volume read `available` while
+carrying a live attachment and the next attach hit the index instead of the
+volume. `reconcileOrphanedVolumeAttachments()` now settles such a row on durable
+evidence only — a terminally deleted sandbox, or one whose lease the control
+plane has ALREADY published as free. It reads no heartbeat, so absence is never
+its input; it takes the attach path's own lock order; and it enqueues no host
+command, because the VM is gone. JuiceFS rows are excluded: the host still holds
+their export. 10/10 tests.
+
+**D4 — a delete parked for recovery was invisible and unrecoverable.** It parked
+with no error the owner could see, no retry that worked and no operator route,
+while still holding an organization volume slot; three had to be cleared by hand.
+The volume now reports that it is awaiting operator attention in product words
+that name no engine, and an operator resolves it by stating which outcome they
+assert — the namespace is gone, or it is still there — because guessing between
+those two orphans a live namespace. The slot stays held deliberately: a park
+means the outcome is unknown, so freeing it would let a replacement be created
+alongside a namespace that may still hold bytes. The cap bounds capacity, not
+intent — so the cap error now says how many slots are held and that retrying
+cannot free them. 13/13 tests.
 
 ## 8c. Test isolation
 
@@ -206,6 +227,15 @@ are recorded.
   per-node object-store credential issuance**.
 - **Horizontal scalability is unproven** — add/drain/kill/recover never demonstrated,
   therefore never claimed.
+- **A second bug at `hosts.ts:3448`, reported not fixed**: it releases the Local
+  Volume lease of a sandbox the API still treats as restartable, contradicting
+  the rule `reconcileTerminalLocalVolumeLeases` states. Reversing it would strand
+  volumes.
+- **A user-visible behaviour change from the D2 fix**: a recovered `failed-start`
+  sandbox now boots WITHOUT its volume, where before it booted with a disk the
+  control plane had already advertised as free. The new outcome is the consistent
+  one; recovering that data now means re-attaching explicitly. Needs a doc line
+  before it ships.
 - **Scaleway RDB backup/PITR unverified.** Metadata RPO is 6 h on dumps alone.
 - **35.5% write loss on contended append** is inherent to virtio-fs dropping
   advisory locks. Documented, not fixed.
