@@ -17,7 +17,7 @@
  *   PT_API_URL, PT_TOKEN          benchmark organization credentials (never logged)
  *   UVBENCH_RUNID                 required; every resource is named uvbench-<runid>-*
  *   UVBENCH_CONFIG                configs/<id>.json
- *   UVBENCH_WORKLOAD              api-lifecycle | api-files | api-sync | api-checkpoint
+ *   UVBENCH_WORKLOAD              api-lifecycle | api-files | api-sync | api-checkpoint | api-read
  *   UVBENCH_RESULTS               directory for the run JSON
  *   UVBENCH_READER_SANDBOX        optional sandbox id on another host, for V1
  */
@@ -94,12 +94,24 @@ function req(method, path, body, params) {
 
 export function setup() {
   if (!TOKEN) fatal('PT_TOKEN is required');
+  // A read ladder must not create a volume per step: the per-organization
+  // volume cap would end the run and read as saturation. Reuse one volume.
+  if (__ENV.UVBENCH_VOLUME_ID) return { volumeId: __ENV.UVBENCH_VOLUME_ID, volumeName: null, reused: true };
   const name = `${PREFIX}-vol-${WORKLOAD}`;
-  const res = req('POST', '/v1/volumes', JSON.stringify({
+  const body = {
     name,
     type: CONFIG.volume_type || 'shared',
     size_gb: Number(__ENV.UVBENCH_VOLUME_GB || 5),
-  }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  // A config that does not name its driver resolves to the legacy object path,
+  // which is a different storage engine from the one it claims to measure.
+  if (CONFIG.volume_driver) body.driver = CONFIG.volume_driver;
+  if (CONFIG.volume_inode_quota) body.inode_quota = CONFIG.volume_inode_quota;
+  const res = req('POST', '/v1/volumes', JSON.stringify(body), {
+    // Required by the JuiceFS lifecycle: it is what makes a retried create
+    // resolve to one volume instead of two.
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `${PREFIX}-create-${WORKLOAD}` },
+  });
   if (res.status !== 200 && res.status !== 201 && res.status !== 202) {
     fatal(`volume create failed with status ${res.status}`);
   }
@@ -161,11 +173,26 @@ function opApiFiles(data) {
   }
 }
 
+// The read path a dashboard and an SDK actually exercise. It is deliberately
+// separate from the lifecycle workload because create/attach are governed by a
+// per-organization rate limiter: a create-heavy ladder measures the limiter,
+// not the storage. No durability rung is involved in a read, so this workload
+// records latency and throughput only and claims no rung.
+function opApiRead(data) {
+  req('GET', `/v1/volumes/${data.volumeId}`, null, {});
+  req('GET', '/v1/volumes?limit=50', null, {});
+  req('GET', `/v1/volumes/${data.volumeId}/attachments`, null, {});
+  req('GET', '/v1/volumes/limits', null, {});
+}
+
 function opApiLifecycle(data) {
   const vu = exec.vu.idInTest;
   const name = `${PREFIX}-lc-${vu}-${exec.vu.iterationInInstance}`;
-  const create = req('POST', '/v1/volumes', JSON.stringify({ name, type: CONFIG.volume_type || 'shared', size_gb: 1 }),
-    { headers: { 'Content-Type': 'application/json' } });
+  const lcBody = { name, type: CONFIG.volume_type || 'shared', size_gb: 1 };
+  if (CONFIG.volume_driver) lcBody.driver = CONFIG.volume_driver;
+  if (CONFIG.volume_inode_quota) lcBody.inode_quota = CONFIG.volume_inode_quota;
+  const create = req('POST', '/v1/volumes', JSON.stringify(lcBody),
+    { headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `${name}` } });
   check(create, { 'volume created': (r) => r.status < 300 });
   if (create.status >= 300) return;
   const id = create.json().id;
@@ -227,6 +254,7 @@ export default function (data) {
     // Warm-up traffic still runs, but its samples are not recorded on any rung.
     switch (WORKLOAD) {
       case 'api-lifecycle': opApiLifecycle(data); break;
+      case 'api-read': opApiRead(data); break;
       default: req('GET', `/v1/volumes/${data.volumeId}`, null, {}); break;
     }
     return;
@@ -236,6 +264,7 @@ export default function (data) {
     case 'api-files': opApiFiles(data); break;
     case 'api-sync': opApiSync(data); break;
     case 'api-checkpoint': opApiCheckpoint(data); break;
+    case 'api-read': opApiRead(data); break;
     default: fatal(`unknown workload ${WORKLOAD}`);
   }
 }

@@ -7,20 +7,20 @@
       "role": "compute",
       "ssh": "ubuntu@100.85.91.114",
       "tailnet": "100.85.91.114",
-      "enabled": false,
-      "disabled_reason": "currently serving another rig; do not point load at it",
+      "enabled": true,
       "bench_fs": null,
-      "failure_domain": "scaleway-fr-par-em"
+      "failure_domain": "scaleway-fr-par-em",
+      "note": "repointed to the unified-volumes control plane on :3082 (2026-09-19); verified ready, RPC-reachable, and holding zero running VMs at the moment of the switch"
     },
     {
       "id": "pt-jfs-b",
       "role": "compute",
       "ssh": "ubuntu@100.84.113.65",
       "tailnet": "100.84.113.65",
-      "enabled": false,
-      "disabled_reason": "em-trusting-jang currently serving another rig; do not point load at it",
+      "enabled": true,
       "bench_fs": null,
-      "failure_domain": "scaleway-fr-par-em"
+      "failure_domain": "scaleway-fr-par-em",
+      "note": "repointed to the unified-volumes control plane on :3082 (2026-09-19); verified ready, RPC-reachable, and holding zero running VMs at the moment of the switch"
     },
     {
       "id": "midday-hot-storage",
