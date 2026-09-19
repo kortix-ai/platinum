@@ -12,7 +12,7 @@ Adds a Lix-backed volume backend behind the existing Volumes API, SDK and CLI co
 selected by `flags.lix_volumes_enabled`, which defaults to off. The JuiceFS backend and
 every other driver are unchanged.
 
-## Why experimental, in four measured results
+## Why experimental, in five measured results
 
 - A locally acknowledged write was **absent from the server in 5 of 5 runs** when the
   process was killed immediately afterwards. A JuiceFS acknowledged write is synchronously
@@ -23,6 +23,8 @@ every other driver are unchanged.
   unknown", flagged not-retryable. 48 MiB works.
 - **`syncHealth()` reported `running` with no failures while the server was completely
   down.** The only health signal the SDK offers is not one.
+- Two replicas writing the same file concurrently: **one side's bytes were discarded** and
+  neither client was told which. That is the core promise of a shared volume.
 
 Plus: 66 ms median to write a 512-byte file, 122× on-disk amplification for a tree of small
 files, an 8 MiB file costing 32 MiB of disk for eight one-byte edits, and no release tag for
@@ -75,8 +77,10 @@ The head-to-head latency table against JuiceFS is **NOT MEASURED**: the harness 
 because the two backends acknowledge at different durability rungs (Lix `D0`, JuiceFS
 `D3`), and the refusal was not bypassed. Also not measured: sandboxes on the two compute
 hosts (blocked — both currently poll another control plane and were deliberately not
-repointed), cross-host visibility, disk exhaustion, sustained CPU and RAM, and behaviour
-against a real remote bucket rather than the local object store used here.
+repointed), cross-host visibility through two live FUSE mounts, disk exhaustion, sustained
+CPU and RAM, and behaviour against a real remote bucket rather than the local object store
+used here. Cross-replica visibility and conflict resolution *were* measured, between two
+independent replicas in separate processes.
 
 The guest-facing filesystem has been exercised only against an in-process stand-in for the
 daemon. It has never been driven by a real Lix repository. That is the largest untested

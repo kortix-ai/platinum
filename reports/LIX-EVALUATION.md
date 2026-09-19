@@ -6,7 +6,7 @@ Date: 2026-09-19. Branch `codex/unified-volumes-lix`. Pinned: `@lix-js/sdk@0.17.
 
 > ## Verdict: EXPERIMENTAL EVALUATION ONLY. Not a production-ready alternative.
 >
-> This is not a judgement about polish. Four measured results make it a verdict:
+> This is not a judgement about polish. Five measured results make it a verdict:
 >
 > 1. **A locally acknowledged write was absent from the server in 5 of 5 SIGKILL runs.**
 >    The JuiceFS backend's acknowledged write is synchronously S3-durable. Lix's is not,
@@ -18,6 +18,8 @@ Date: 2026-09-19. Branch `codex/unified-volumes-lix`. Pinned: `@lix-js/sdk@0.17.
 >    outcome is unknown", explicitly flagged not-retryable. 48 MiB works.
 > 4. **`syncHealth()` reported `state:"running"` with zero failures while the server was
 >    completely down.** The only health signal the SDK offers is not one.
+> 5. **Two replicas writing the same file: one side's bytes were discarded**, and neither
+>    client was told which. That is the core promise of a shared volume.
 >
 > What Lix *is* good at — a real commit log per volume, with branches, merges,
 > checkpoints and restore-to-a-commit — is genuinely better than anything the JuiceFS
@@ -175,7 +177,25 @@ outcome a `502` that says the outcome is unknown.
 | **lix-server killed and restarted** | It did **not** self-heal: the restart failed with *"SlateDB cache root /tmp/lix-server-slatedb-cache is already owned by another lix-server process; configure a distinct SLATEDB_CACHE_DIR"*, then sat in an unbounded `object_store` retry loop, alive but never binding its port, until the stale cache root was removed by hand. |
 | Repository restart recovery | A clean close and reopen restored every file (5,001 files, 286 ms). After an outage, reopening the repository showed all files including the ones written during the outage. |
 
-### 3.8 Concurrency and POSIX behaviour
+### 3.8 Conflict semantics and cross-replica behaviour — measured
+
+Two independent partial replicas of the same hosted repository, in **two separate OS
+processes** on the same Linux host (the realistic two-host topology; each replica has its
+own storage path and its own exclusive lock):
+
+| Test | Result |
+|---|---|
+| **Cross-replica visibility of a new file** | **Works.** Replica B read the file replica A had created, through the server. |
+| **Concurrent overwrite of the same file from both replicas** | Both writes committed **locally** and both returned a commit id. The server converged on **replica A's bytes**. **Replica B's write is gone** — no merge, no conflict record, no event. This is the documented last-write-wins in server acceptance order, and it is destructive at whole-file granularity for any file without a plugin. |
+| What the losing client was told | **Not that it lost.** Both clients' *next* operation failed with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` — "the storage commit outcome is unknown" — rather than any signal that a write had been superseded. |
+| **Two partial replicas of one repository inside a single process** | **Fails outright and reproducibly.** The first write after the second replica attaches raises `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_DEADLINE_EXCEEDED`, flagged not-retryable. Two replicas must be two processes. |
+
+The third row is the one that matters for a shared volume. The product promise of a shared
+volume is that two sandboxes can both write it. On this backend the second writer's data is
+discarded, and the only thing either writer observes is an error whose own message says the
+outcome is unknown.
+
+### 3.9 POSIX behaviour through the FUSE layer
 
 Through `ptlixfs`, against an in-process stand-in for the daemon (see §5 — the mount was
 never driven by a real Lix repository):
@@ -191,7 +211,7 @@ never driven by a real Lix repository):
 - Mode bits, ownership, times, symlinks, hard-link groups, xattrs and empty directories
   survived an unmount/remount — all via the sidecar, none of it visible to Lix itself.
 
-### 3.9 Not measured
+### 3.10 Not measured
 
 Printed literally, as required:
 
@@ -199,7 +219,7 @@ Printed literally, as required:
 |---|---|
 | Head-to-head latency table against the JuiceFS backend | **NOT MEASURED** — see §4 |
 | Sandboxes on `allen-metal` and `pt-jfs-b` | **NOT MEASURED** — blocked, see §6 |
-| Cross-host visibility with two live mounts | **NOT MEASURED** |
+| Cross-host visibility with two live *mounts* (two replicas were proven; two FUSE mounts were not) | **NOT MEASURED** |
 | Disk exhaustion behaviour | **NOT MEASURED** |
 | Compute-host CPU and RAM under sustained load | **NOT MEASURED** |
 | lix-server behaviour at its 32-open-repository cap | **NOT MEASURED** |
