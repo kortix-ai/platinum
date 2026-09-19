@@ -95,6 +95,8 @@ errno or error code; **none is silently faked.**
 | **Truncate as a storage operation** | Emulated only. | Implemented as a whole-file rewrite from the buffer. |
 | **Multi-process / multi-host access to one repository** | **Not provided by Lix.** | `LIX_STORAGE_IN_USE` is process-exclusive. We work around it with a single owning daemon, which means *the daemon is a single point of failure per volume and a serialization point per volume*. |
 | **`O_DIRECT`** | **Not provided.** | No block layer. |
+| **Atomic directory rename** | **Not provided.** Emulated as a walk of single-file moves. | Lix 0.17.1 rejects a multi-row DML predicate other than equality or LIKE on `lix_file`, so there is no one-statement subtree move. A reader can observe the tree split across both names, and a failure partway leaves it split with no rollback. `-strict-rename` restores an honest `EOPNOTSUPP`. |
+| **A volume larger than about 60 MiB** | **Not provided.** | The only durable storage backend the JS SDK can use refuses every write past roughly 60 MiB of cumulative content, including a four-byte one. Deleting content restores writability. A single object above ~48 MiB leaves a repository that can never be opened again; `ptlixfs` refuses those with `EFBIG` before a byte is sent, which is our guard, not Lix's. |
 | **Ownership / modes / xattrs / symlinks / hard links enforced by the store** | **Not provided.** | Our sidecar records them, and Lix will happily diff, merge, branch and restore file content while ignoring every one of them. A restore that changes a file's content will not restore its mode unless our sidecar happens to be consistent at that commit. |
 
 **Relative to JuiceFS, this is a strict reduction**: JuiceFS is a POSIX filesystem with real
@@ -121,6 +123,11 @@ stale bytes on its own.
 
 ### What CANNOT be made safe
 
+- **Proven destructive, not merely theoretical.** Two independent replicas in separate
+  processes overwrote the same file concurrently; both commits were acknowledged locally,
+  the server converged on one, and **the other replica's bytes are gone** with no merge, no
+  conflict record and no event. Neither client was told it had lost; both saw only an error
+  whose own message says the commit outcome is unknown.
 - **An incoming remote change to a file that is currently open for write will still be lost or
   will lose the remote side.** Lix resolves overlapping values **last-write-wins in server
   acceptance order**; client timestamps and change ids do not decide the winner. Our daemon can
@@ -161,7 +168,7 @@ our own write reaching the server.
 
 | Piece | Our component | Owner | Test |
 |---|---|---|---|
-| The barrier itself | `hosts/lix-volume-daemon/src/durability.ts` | lixvold | daemon durability tests (proven / unproven / no-server) |
+| The barrier itself | `hosts/lix-volume-daemon/src/durability.ts` | lixvold | daemon durability tests (proven / unproven / no-server), now exercised against a real `lix-server`: proven on the first attempt in 904–1089 ms across five runs, each independently confirmed by a separate remote handle |
 | Public route + 504 on failure | `apps/api/src/api/volumes.ts` (`POST /v1/volumes/:id/sync/barrier`) | control plane | `apps/api` barrier route test |
 | SDK + CLI surfacing an unproven result as a **thrown error / non-zero exit**, never a success | `packages/sdk-ts`, `packages/sdk-py`, `packages/cli` | clients | SDK + CLI tests |
 
