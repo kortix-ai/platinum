@@ -238,6 +238,7 @@ for H in "${HOSTS[@]}"; do
     set -e
     volume_carrier='$remote_volume_env'
     volume_mode='$VOLUME_ENV_MODE'
+    cas_codec='${PT_CAS_CODEC:-raw}'
     juicefs_carrier='$remote_juicefs_env'
     # Interpolate the caller-selected lane once, outside the remote shell's
     # environment. Every JuiceFS mutation below is then explicitly confined to
@@ -302,6 +303,17 @@ for H in "${HOSTS[@]}"; do
     else
       echo \"    Shared Volume config: preserved (optional capability is outside this roll)\"
     fi
+    # CAS chunk codec. Written explicitly on every roll so the value can never
+    # be ambient: codec.go treats anything it does not recognise as raw, so an
+    # absent or misspelled key is a silent no-op rather than a visible error.
+    # Default stays raw; the rollout flips PT_CAS_CODEC per lane.
+    sudo /opt/platinum/infra/scripts/apply-host-cas-env.sh \"\$cas_codec\" /etc/platinum/host.env
+    codec_now=\$(sudo sed -n 's/^PT_CAS_COMPRESS=//p' /etc/platinum/host.env | tail -1)
+    mode=\$(sudo stat -c '%a' /etc/platinum/host.env)
+    [ \"\$codec_now\" = \"\$cas_codec\" ] && [ \"\$mode\" = 600 ] || {
+      echo \"    GATE FAIL: PT_CAS_COMPRESS is '\$codec_now', wanted '\$cas_codec'\"; exit 29;
+    }
+    echo \"    CAS codec gate: PT_CAS_COMPRESS=\$codec_now; host.env mode 0600\"
     if [ \"\$volume_mode\" = configure ]; then
       # Optional runtime mutation belongs only to an explicit configure roll.
       # A normal agent update must not acquire a new apt/rclone failure mode.
