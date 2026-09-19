@@ -1,0 +1,292 @@
+# Lix-backed volume backend — evaluation
+
+Date: 2026-09-19. Branch `codex/unified-volumes-lix`. Pinned: `@lix-js/sdk@0.17.1`,
+`@lix-js/storage-filesystem@0.17.1`, `ghcr.io/opral/lix-server` image `main`
+(built 2026-09-18T19:59Z — see finding V-1: the server publishes **no release tag**).
+
+> ## Verdict: EXPERIMENTAL EVALUATION ONLY. Not a production-ready alternative.
+>
+> This is not a judgement about polish. Four measured results make it a verdict:
+>
+> 1. **A locally acknowledged write was absent from the server in 5 of 5 SIGKILL runs.**
+>    The JuiceFS backend's acknowledged write is synchronously S3-durable. Lix's is not,
+>    and nothing in the acknowledgement tells the caller which state they are in.
+> 2. **A partial replica stopped accepting writes after 383 small files**, permanently,
+>    with a non-retryable error. That is not a scale ceiling in the distance; it is
+>    inside a single ordinary workload.
+> 3. **A 64 MiB file cannot be written at all** — it fails with "the storage commit
+>    outcome is unknown", explicitly flagged not-retryable. 48 MiB works.
+> 4. **`syncHealth()` reported `state:"running"` with zero failures while the server was
+>    completely down.** The only health signal the SDK offers is not one.
+>
+> What Lix *is* good at — a real commit log per volume, with branches, merges,
+> checkpoints and restore-to-a-commit — is genuinely better than anything the JuiceFS
+> backend offers, and it works. That is the reason to keep this branch alive as an
+> experiment rather than delete it.
+
+Companion documents: `reports/lix-gap-analysis.md` (what Lix does not provide and who
+owns each piece), `docs/internal/lix-volume-backend-protocol.md` (component contract),
+`hosts/ptlixfs/README.md` (the POSIX matrix), `hosts/lix-volume-daemon/README.md`.
+
+---
+
+## 1. What was built
+
+Behind the **existing** Platinum volume contracts, selected by configuration, defaulting
+to off (`flags.lix_volumes_enabled = false`). The JuiceFS backend is untouched.
+
+```
+guest /mnt/data ──FUSE──> ptlixfs (Go) ──HTTP──┐
+                                                ├─> lixvold (Bun/TS, sole repository owner)
+control plane :3092 ──HTTP /lixvol/v1──────────┘        ├─ FilesystemStorage (RocksDB) on the host
+                                                        └─ partial_replica ─> lix-server ─> S3
+```
+
+| Component | Path | What it is |
+|---|---|---|
+| `lixvold` | `hosts/lix-volume-daemon/` | The single owning process per repository (the RocksDB lock is cross-process exclusive). Serves file operations, the durability barrier, history, checkpoints, branches, merge, restore. Supplies tenancy, authorization and quota, none of which Lix or the Lix server provide. |
+| `ptlixfs` | `hosts/ptlixfs/` | A FUSE server mapping POSIX onto whole-file rows, with a sidecar for modes, ownership, times, symlinks, hard-link groups and xattrs. Refuses what the model cannot express. |
+| Control plane | `apps/api/` | `driver='lix'` on a `type='shared'` volume, behind the same routes and the same response projections. Adds `/sync`, `/sync/barrier`, `/history`, `/branches`, `/branches/:id/merge`, `/restore`. Migration `0103`. |
+| Clients | `packages/sdk-ts`, `packages/sdk-py`, `packages/cli`, `apps/web` | Same method names, same commands. An unproven barrier throws, exits non-zero, and renders red. |
+| Demo rig | `infra/lix-demo/` | CP on **3092**, dashboard on **3093**, database `pt_uv_lix`, own generated secrets, start/stop/reset/seed/check. |
+| Benchmark | `verify/unified-volumes-bench/` | Imported from `codex/uv-bench`, rung-mismatch refusal intact. |
+
+Isolation held throughout: database `pt_uv_lix`, ports 3092/3093/3094, object prefix
+`uvlix/`, host data under a dedicated root. Configuration **refuses to admit a volume**
+if the bucket is `platinum-local-storage` or the prefix does not begin `uvlix/`. No
+JuiceFS mount, host agent, or sandbox that this work did not create was touched.
+
+---
+
+## 2. How the measurements were taken
+
+**The lix-server does not publish a release tag.** `ghcr.io/opral/lix-server:latest`
+returns HTTP 404; the tag list holds only `main` and per-commit `sha-…`/`content-…`
+tags, linux/amd64 only. The `main` image was pulled by digest, its layers extracted, and
+the `lix-server` binary run natively on `midday-hot-storage` (Ubuntu 24.04, kernel 6.8,
+16 vCPU, 60 GB RAM). Nothing was installed system-wide on that host and no service was
+started or stopped.
+
+**Object store.** The Scaleway disposable bucket returned `AccessDenied` for the
+credentials available to this session, from the Mac *and* from the Linux host, **including
+at the pre-existing known-good prefix** — a pre-existing credential/bucket-policy
+condition, not something this work introduced (cf. the known IP-scoped bucket-policy
+behaviour on Scaleway). The lix-server was therefore backed by a single-node **Garage
+v1.1.0** object store on the same Linux host. Every S3-related number below is against
+that local store and is **optimistic relative to a real remote bucket**; it is labelled so.
+
+Two client positions were measured:
+
+- **co-located** — client, lix-server and object store all on the Linux host, RTT ≈ 0.
+  This is the number that isolates Lix's own cost.
+- **cross-continent** — client on the Mac, server on the Linux host over Tailscale,
+  measured RTT **≈ 270 ms**. Context only.
+
+---
+
+## 3. Measured results
+
+### 3.1 Latency, co-located (client + server + object store on one Linux host)
+
+| Operation | p50 | p95 | p99 | n |
+|---|---|---|---|---|
+| Local 4 KiB write, commit acknowledged | 22.5 ms | 26.6 ms | 27.8 ms | 50 |
+| **Time to remote proof** after that write (read-back of the exact commit id) | 22.7 ms | 29.1 ms | 67.8 ms | 50 |
+| Warm read, 4 KiB, through the partial replica | 11.0 ms | 11.8 ms | 20.1 ms | 50 |
+| Read, 4 KiB, remote mode (a server round trip) | **1.1 ms** | 4.1 ms | 4.1 ms | 20 |
+| `lix_create_checkpoint()` | 10.1 ms | 16.0 ms | 16.0 ms | 10 |
+| Partial-replica open | 527 ms (single sample) | | | 1 |
+
+**The third and fourth rows are the surprise.** Reading a 4 KiB file through the *local*
+partial replica is ten times slower than asking the server over the network. The local
+replica is not a cache in the sense that word usually implies; it carries a fixed
+per-query overhead that dominates at small sizes. This matches the maintainers' own
+published QA finding and is a property of the design, not of our adapter.
+
+### 3.2 Latency, cross-continent (client on the Mac, ~270 ms RTT) — context only
+
+| Operation | p50 | p95 | p99 |
+|---|---|---|---|
+| Local 4 KiB write | 12.6 ms | 29.1 ms | 94.9 ms |
+| Time to remote proof | 603.7 ms | 1000.4 ms | 1364.4 ms |
+| Warm local read | 7.2 ms | 9.0 ms | 45.6 ms |
+| Remote-mode read | 154.2 ms | 309.1 ms | 309.1 ms |
+| Partial-replica open | 4.0–4.5 s | | |
+
+Time-to-proof is roughly two round trips. In this topology the barrier is a
+several-hundred-millisecond operation, so it is a checkpoint primitive, not a per-write one.
+
+### 3.3 Write amplification — the cost of a model with no partial writes
+
+Local-only repository, one byte changed in an existing file, eight times:
+
+| File size | Insert | Rewrite p50 | Rewrite p95 | Disk growth for 8 one-byte edits |
+|---|---|---|---|---|
+| 64 KiB | 5.6 ms | 5.5 ms | 7.5 ms | 0.5 MiB |
+| 1 MiB | 9.4 ms | 8.4 ms | 11.1 ms | 8.0 MiB |
+| 8 MiB | 26.7 ms | 32.5 ms | 34.4 ms | 32.0 MiB |
+
+Disk growth is linear in file size × number of edits. Eight one-byte edits to an 8 MiB
+file cost **32 MiB on disk**. There is no partial write to express; the model is
+whole-file-per-row, so this is structural.
+
+### 3.4 Small-file scaling and on-disk footprint
+
+Local-only repository, 5,000 files of 512 B:
+
+- Completed all 5,000. **Total 363.7 s.** Per insert: p50 **66.3 ms**, p95 151.8 ms, p99 159.3 ms.
+- Logical bytes **2,561,308** → on disk **313,852,381** = **122.5× amplification**.
+- A checkpoint did **not** compact it: 313,852,381 → 313,853,775 bytes.
+- Reopen after a clean close: **286 ms**, all 5,001 files intact.
+
+A 66 ms median for writing a 512-byte file is the number to hold on to. A `git clone`,
+an `npm install`, or a build tree is thousands of small files.
+
+### 3.5 Hard limits reached
+
+| Limit | Result |
+|---|---|
+| **Maximum writable file size** | 48 MiB succeeds (93 ms write+read). **64 MiB, 96 MiB and 128 MiB all fail** with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_READ_RESOURCE_EXHAUSTED` — *"buffered read result exceeds its byte or row budget"* — carrying `retryable: false` and the hint *"Do not automatically retry this request; a mutation may still have completed."* |
+| **Partial-replica write ceiling** | After **383** consecutive 512 B inserts, every subsequent write failed with `LIX_STORAGE_COMMIT_OUTCOME_UNKNOWN` wrapping `LIX_PARTIAL_READ_INTEREST_LIMIT` — *"retained logical read interests exceed configured count or byte budget"*. An immediate retry failed identically. The same 5,000-file workload against a **local-only** repository completed without error, so this ceiling belongs to the replicated mode specifically. |
+| **lix-server open-repository cap** | The server logs `max_open_lixes=32` at boot, with a 60 s idle eviction and one SlateDB runtime per open repository. Not exceeded in testing; **NOT MEASURED** under load. |
+
+Both failures arrive as *"the storage commit outcome is unknown"*, i.e. the client is told
+the write may or may not have applied. The control plane classifies both rather than
+guessing: the interest limit becomes a `409` marked not-retryable, the bare unknown
+outcome a `502` that says the outcome is unknown.
+
+### 3.6 Durability and crash behaviour
+
+| Scenario | Result |
+|---|---|
+| **Process SIGKILLed immediately after a locally acknowledged write** | The commit was **absent from the server in 5 of 5 runs.** |
+| The same data directory reopened by a fresh process afterwards | The replica uploaded the pending commit and the barrier then honestly proved it. The bytes are not destroyed; the exposure is the window in which they exist only on that one host, and **nothing in the local acknowledgement signals that you are in it.** |
+| `close()` immediately after a write | Returned in 382 ms; the commit happened to become visible on the server 336 ms later. A race, not a guarantee — the documented contract is that close does not wait for delivery. |
+| Barrier on a healthy system | **Proven in 87 ms** (co-located baseline). Independently: proven in 998 ms and 1066 ms on first attempt through the cross-continent tunnel. |
+
+### 3.7 Outage, recovery and storage-node loss
+
+| Scenario | Result |
+|---|---|
+| lix-server killed; write attempted | The local write **succeeded**. The barrier **honestly failed** with a transport error. Correct behaviour, and the reason the barrier exists. |
+| **`syncHealth()` during that outage** | Reported **`state: "running"`, `failures: {}`** while the server was completely down. In a later run it did report `stalled` with transport failures. It is not a reliable signal in either direction. |
+| Object store killed underneath the server | Local writes still succeeded; the barrier failed honestly. |
+| **Already-open partial replica after the server returned** | The during-outage commit was **still unproven after 60 s**, with `syncHealth` stuck at `stalled` and a persistent `push sync commits` transport failure that never cleared. An outage can strand every write made during it until the owning process is restarted, and neither the local acknowledgement nor the health signal says so. (The daemon now treats a persistent upload failure as a reason to re-open and surfaces it in `GET /sync`.) |
+| **lix-server killed and restarted** | It did **not** self-heal: the restart failed with *"SlateDB cache root /tmp/lix-server-slatedb-cache is already owned by another lix-server process; configure a distinct SLATEDB_CACHE_DIR"*, then sat in an unbounded `object_store` retry loop, alive but never binding its port, until the stale cache root was removed by hand. |
+| Repository restart recovery | A clean close and reopen restored every file (5,001 files, 286 ms). After an outage, reopening the repository showed all files including the ones written during the outage. |
+
+### 3.8 Concurrency and POSIX behaviour
+
+Through `ptlixfs`, against an in-process stand-in for the daemon (see §5 — the mount was
+never driven by a real Lix repository):
+
+- 16 concurrent writers to **different** files: correct.
+- Concurrent writers to the **same** file within one mount: interleaved correctly, but
+  only because they shared one in-memory buffer inside one process — an artefact, not a
+  property of the store. Across two hosts each side PUTs the whole file and **the loser's
+  bytes are gone.**
+- `flock` and `fcntl(F_SETLK)` fail cleanly with ENOSYS rather than hanging; `O_DIRECT`
+  returns EINVAL; `mkfifo`/`mknod`/`RENAME_EXCHANGE` are refused.
+- 64 MiB whole-file flush: 83.6 ms. 2,000 small files: completed.
+- Mode bits, ownership, times, symlinks, hard-link groups, xattrs and empty directories
+  survived an unmount/remount — all via the sidecar, none of it visible to Lix itself.
+
+### 3.9 Not measured
+
+Printed literally, as required:
+
+| Item | Status |
+|---|---|
+| Head-to-head latency table against the JuiceFS backend | **NOT MEASURED** — see §4 |
+| Sandboxes on `allen-metal` and `pt-jfs-b` | **NOT MEASURED** — blocked, see §6 |
+| Cross-host visibility with two live mounts | **NOT MEASURED** |
+| Disk exhaustion behaviour | **NOT MEASURED** |
+| Compute-host CPU and RAM under sustained load | **NOT MEASURED** |
+| lix-server behaviour at its 32-open-repository cap | **NOT MEASURED** |
+| Throughput in MB/s at any size | **NOT MEASURED** |
+| Behaviour against a real remote bucket rather than a local object store | **NOT MEASURED** |
+
+---
+
+## 4. The comparison against JuiceFS — refused, on purpose
+
+`verify/unified-volumes-bench/` enforces matched durability rungs
+(`D0 guest-cached → D1 node-durable → D2 replica-durable → D3 s3-durable →
+V1 visible-cross-sandbox → V2 visible-api`) and refuses a head-to-head table unless every
+configuration shares `close_implies` and the compared rung is `measured` in all of them.
+
+**A Lix volume can honestly claim only `close_implies: D0`, unverified.** `lixvold`
+acknowledges once the Lix SDK has committed locally; nothing establishes that the commit
+was fsynced before the acknowledgement, so claiming D1 would be an assumption. The
+JuiceFS backend acknowledges at **D3** — `--writeback` is off, so a returned `close()`
+implies S3 acceptance.
+
+The refusal fires, and was verified firing:
+
+```
+lix (D0) vs juicefs-s3-writethrough (D3): REFUSED
+  refusing to build a head-to-head latency table across configurations that
+  acknowledge at different durability rungs
+lix (D0) vs local-xfs (D1): REFUSED
+same rung, one config without the measurement: REFUSED
+```
+
+It was not bypassed. **The head-to-head latency table is `NOT MEASURED`.** Publishing one
+would require equalising the rungs — either measuring JuiceFS with `--writeback` on (D0/D1)
+or measuring Lix per-write-barriered (D3-equivalent), the latter costing a server round
+trip on every write. Both are legitimate follow-ups; neither was run.
+
+What *can* be said without a table: at D3-equivalent, Lix pays a full barrier round trip
+per write (22.7 ms p50 co-located against a local object store, 604 ms p50
+cross-continent) where JuiceFS pays nothing extra because its `close()` already was that.
+
+---
+
+## 5. What is and is not verified
+
+**Verified by execution against a real lix-server and the pinned SDK:** the repository and
+file model; the exclusive storage lock; checkpoints, history, `lix_as_of`, undo, branches;
+partial-replica attach; the barrier proving a named commit end to end; every latency,
+amplification and limit number in §3; every crash and outage result in §3.6 and §3.7.
+
+**Verified only against a stand-in:** the FUSE layer. `ptlixfs`'s mount tests and its
+41-case POSIX acceptance run used an in-memory fake daemon that reproduces the protocol
+shape and the model's limits but is not Lix. **The guest-facing filesystem has never been
+driven by a real Lix repository.** That integration is the single largest untested seam.
+
+**Not verified at all:** anything involving two hosts, a sandbox, a real remote bucket, or
+sustained load.
+
+---
+
+## 6. Blocked
+
+Step 3 asked for sandbox tests on `allen-metal` and `pt-jfs-b`. Both compute hosts
+currently poll another control plane, and the instruction was explicit: do not repoint
+them. **This work is blocked on that repoint** for: in-guest mounts, cross-host
+visibility, persistence across a sandbox shutdown, and anything that needs a real virtio-fs
+path. Everything that could be done without them — local, and on the Linux storage host —
+was done.
+
+---
+
+## 7. What would have to change for a production verdict
+
+Not a wish list; the specific blockers, in order.
+
+1. **A write acknowledgement API.** Until a partial replica can await server confirmation,
+   every durable write costs an out-of-band round trip and every un-barriered write sits in
+   a window the caller cannot see. This is upstream's to fix.
+2. **A released, pinnable server.** No tag exists that corresponds to SDK 0.17.1, while the
+   protocol version is a mandatory header and the docs require upgrading clients and servers
+   together.
+3. **The partial-replica write ceiling** (383 files here) must not exist.
+4. **A usable maximum file size.** 48 MiB is not enough for a general volume.
+5. **Small-file cost.** 66 ms per 512-byte file and 122× on-disk amplification rule out
+   the ordinary workloads a sandbox volume sees.
+6. **A health signal that reflects reality**, and self-healing after an outage.
+7. **Conflict semantics better than whole-file last-write-wins**, which today deletes the
+   loser's bytes with no event a tenant can observe.
+
+Items 1, 2, 3, 4 and 6 are upstream. None can be worked around from our side without
+weakening a guarantee, which is exactly what this evaluation was told not to do.
