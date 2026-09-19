@@ -387,26 +387,30 @@ was done.
 
 Not a wish list; the specific blockers, in order.
 
-1. **A volume must hold more than 60 MiB.** Everything else is secondary to this. It is a
-   limit of `FilesystemStorage`, the only durable backend the JS SDK can use, and it is not
-   configurable from our side.
-2. **One oversize object must not be able to destroy a repository.** Today a single write
+1. **A server-backed volume must not be destroyed by its 350th file.** The single hardest
+   blocker: replicated mode is the only mode with any remote durability at all, and crossing
+   the limit is irreversible rather than merely full.
+2. **A volume must hold more than 60 MiB.** A limit of `FilesystemStorage`, the only durable
+   backend the JS SDK can use, and not configurable from our side.
+3. **One oversize object must not be able to destroy a repository.** Today a single write
    above ~48 MiB leaves a repository that can never be opened again.
-3. **A write acknowledgement API.** Until a partial replica can await server confirmation,
+4. **A write acknowledgement API.** Until a partial replica can await server confirmation,
    every durable write costs an out-of-band round trip and every un-barriered write sits in
    a window the caller cannot see.
-4. **A released, pinnable server.** No tag corresponds to SDK 0.17.1, while the protocol
+5. **A released, pinnable server.** No tag corresponds to SDK 0.17.1, while the protocol
    version is a mandatory header and the docs require upgrading clients and servers
    together.
-5. **The partial-replica write ceiling** (383 files here) must not exist.
-6. **Small-file cost.** 66 ms per 512-byte file at the daemon, 23 ms through the mount, and
-   122x on-disk amplification rule out the ordinary workloads a sandbox volume sees.
-7. **A health signal that reflects reality.** It reported healthy while the server was down.
+6. **Small-file cost.** 66 ms per 512-byte file at the daemon, 23 ms through the mount and
+   229 ms through a replica-backed mount, with 122x on-disk amplification and 0.11 MiB/s
+   sustained — ruling out the ordinary workloads a sandbox volume sees.
+7. **A health signal that reflects reality.** It reported healthy while the server was down,
+   and healthy again on a volume that was permanently wedged.
 8. **Conflict semantics better than whole-file last-write-wins**, which today deletes the
    loser's bytes with no event a tenant can observe.
 
-Items 1 through 5, 7 and 8 are upstream. None can be worked around from our side without
-weakening a guarantee, which is exactly what this evaluation was told not to do. Item 2 we
-have *contained* rather than fixed: `ptlixfs` refuses an oversize file with EFBIG before a
-byte is sent, so a guest cannot reach it — but a write placed directly into the repository
-by anything else still destroys it.
+All eight are upstream. None can be worked around from our side without weakening a
+guarantee, which is exactly what this evaluation was told not to do. Two we have
+*contained* rather than fixed: `ptlixfs` refuses an oversize file with `EFBIG` before a byte
+is sent, and latches a wedged volume so it reports `EIO` rather than inviting a caller to
+free space that cannot be freed. Containment keeps a guest from reaching the cliff; it does
+not move the cliff.
