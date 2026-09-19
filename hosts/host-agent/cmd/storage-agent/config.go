@@ -51,8 +51,15 @@ type config struct {
 
 	upstreamEndpoint string
 	upstreamRegion   string
-	upstream         credential
-	local            credential
+	// The one bucket and the one prefix this node was enrolled to serve. The
+	// proxy refuses every request outside them BEFORE re-signing it with the
+	// provider credential, so the authority a caller gets here is the
+	// intersection of the credential and this pin rather than the credential
+	// alone. See proxy.outOfScope.
+	upstreamBucket string
+	upstreamPrefix string
+	upstream       credential
+	local          credential
 
 	controlPlaneURL string
 	nodeID          string
@@ -111,6 +118,17 @@ func loadConfig() (*config, error) {
 	c.upstreamRegion = strings.TrimSpace(os.Getenv("PT_STORAGE_UPSTREAM_REGION"))
 	if c.upstreamEndpoint == "" || c.upstreamRegion == "" {
 		return nil, errors.New("PT_STORAGE_UPSTREAM_ENDPOINT and PT_STORAGE_UPSTREAM_REGION are required")
+	}
+	c.upstreamBucket = strings.Trim(strings.TrimSpace(os.Getenv("PT_STORAGE_UPSTREAM_BUCKET")), "/")
+	c.upstreamPrefix = strings.Trim(strings.TrimSpace(os.Getenv("PT_STORAGE_UPSTREAM_PREFIX")), "/")
+	// Required, not optional. An unpinned node re-signs anything a caller asks
+	// for with the provider credential, so "no bucket configured" is not a
+	// lenient default — it is the node's whole blast radius, silently.
+	if c.upstreamBucket == "" {
+		return nil, errors.New("PT_STORAGE_UPSTREAM_BUCKET is required: this node must be pinned to the bucket it was enrolled for")
+	}
+	if strings.ContainsAny(c.upstreamBucket, "/ ") {
+		return nil, errors.New("PT_STORAGE_UPSTREAM_BUCKET must be one bucket name")
 	}
 	if c.upstream, err = readCredentialFile(envOr("PT_STORAGE_UPSTREAM_CREDENTIAL_FILE", defaultUpstreamCredsFile)); err != nil {
 		return nil, fmt.Errorf("upstream credential: %w", err)

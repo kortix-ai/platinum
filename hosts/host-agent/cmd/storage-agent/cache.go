@@ -215,7 +215,28 @@ func (s *store) SetGeneration(generation int64) (changed bool, previous int64) {
 	s.mu.Unlock()
 
 	if stale > 0 {
-		s.purgeDir(s.generationDir(stale))
+		// RENAMED before it is purged, and renamed synchronously.
+		//
+		// The purge is asynchronous — nothing in a retired generation is
+		// authoritative, so its removal must never sit on a request path — and
+		// that left a window in which the directory still existed under its
+		// own name. A generation that rolls back N -> M -> N inside that
+		// window found gN still on disk and RE-INDEXED it, serving bodies from
+		// a generation that had been explicitly retired, as fresh hits, with
+		// no revalidation. The whole point of the counter is that a retirement
+		// is final.
+		//
+		// The rename is atomic and costs one syscall; after it, loadGeneration
+		// cannot find the directory under any generation number, and
+		// purgeOtherGenerations still sweeps the renamed copy because it too
+		// begins with "g".
+		dir := s.generationDir(stale)
+		retired := fmt.Sprintf("%s.retired-%d", dir, s.now().UnixNano())
+		if err := os.Rename(dir, retired); err == nil {
+			s.purgeDir(retired)
+		} else {
+			s.purgeDir(dir)
+		}
 	}
 	if generation > 0 {
 		if err := os.MkdirAll(filepath.Join(s.generationDir(generation), "tmp"), 0o700); err != nil {

@@ -88,10 +88,12 @@ func TestLoadConfigRefusesAPublicListenAddress(t *testing.T) {
 		"PT_STORAGE_ROOT":                       filepath.Join(dir, "objects"),
 		"PT_STORAGE_UPSTREAM_ENDPOINT":          "https://s3.fr-par.scw.cloud",
 		"PT_STORAGE_UPSTREAM_REGION":            "fr-par",
+		"PT_STORAGE_UPSTREAM_BUCKET":            "platinum-storage-bench-disposable",
+		"PT_STORAGE_UPSTREAM_PREFIX":            "unified-volumes/cas",
 		"PT_STORAGE_UPSTREAM_CREDENTIAL_FILE":   filepath.Join(dir, "upstream"),
 		"PT_STORAGE_LOCAL_CREDENTIAL_FILE":      filepath.Join(dir, "local"),
 		"PT_STORAGE_CONTROL_PLANE_URL":          "https://api.platinum.dev",
-		"PT_STORAGE_NODE_ID":                    "stor_abcdefgh12",
+		"PT_STORAGE_NODE_ID":                    "snode_abcdefgh12",
 		"PT_STORAGE_CONTROL_PLANE_API_KEY_FILE": filepath.Join(dir, "nodekey"),
 		"PT_STORAGE_LISTEN":                     "51.159.203.248:18055",
 	}
@@ -125,10 +127,12 @@ func TestLoadConfigRefusesASharedCredential(t *testing.T) {
 		"PT_STORAGE_ROOT":                       filepath.Join(dir, "objects"),
 		"PT_STORAGE_UPSTREAM_ENDPOINT":          "https://s3.fr-par.scw.cloud",
 		"PT_STORAGE_UPSTREAM_REGION":            "fr-par",
+		"PT_STORAGE_UPSTREAM_BUCKET":            "platinum-storage-bench-disposable",
+		"PT_STORAGE_UPSTREAM_PREFIX":            "unified-volumes/cas",
 		"PT_STORAGE_UPSTREAM_CREDENTIAL_FILE":   filepath.Join(dir, "upstream"),
 		"PT_STORAGE_LOCAL_CREDENTIAL_FILE":      filepath.Join(dir, "local"),
 		"PT_STORAGE_CONTROL_PLANE_URL":          "https://api.platinum.dev",
-		"PT_STORAGE_NODE_ID":                    "stor_abcdefgh12",
+		"PT_STORAGE_NODE_ID":                    "snode_abcdefgh12",
 		"PT_STORAGE_CONTROL_PLANE_API_KEY_FILE": filepath.Join(dir, "nodekey"),
 		"PT_STORAGE_LISTEN":                     "127.0.0.1:18055",
 	} {
@@ -273,7 +277,7 @@ func TestHeartbeatPostsToTheStorageNodeEndpointAndKeepsBeatingWhileDegraded(t *t
 	if err := cp.heartbeat(context.Background()); err != nil {
 		t.Fatalf("heartbeat: %v", err)
 	}
-	if seen.path != "/internal/storage-nodes/stor_testnode01/heartbeat" {
+	if seen.path != "/internal/storage-nodes/snode_testnode01/heartbeat" {
 		t.Fatalf("posted to %s", seen.path)
 	}
 	if seen.auth != "Bearer htok_secret" {
@@ -387,7 +391,7 @@ func TestStorageGuardDetectsDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(mount, storageMarkerName)
-	if err := os.WriteFile(marker, []byte("stor_abcdefgh12\n"), storageMarkerMode); err != nil {
+	if err := os.WriteFile(marker, []byte("snode_abcdefgh12\n"), storageMarkerMode); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(marker, storageMarkerMode); err != nil {
@@ -421,10 +425,10 @@ func TestStorageGuardDetectsDrift(t *testing.T) {
 		return g
 	}
 
-	if err := newGuard("stor_abcdefgh12").verify(); err != nil {
+	if err := newGuard("snode_abcdefgh12").verify(); err != nil {
 		t.Fatalf("a correctly enrolled filesystem failed the guard: %v", err)
 	}
-	if err := newGuard("stor_someoneelse").verify(); err == nil {
+	if err := newGuard("snode_someoneelse").verify(); err == nil {
 		t.Fatal("a marker naming another node passed the guard")
 	}
 
@@ -432,7 +436,7 @@ func TestStorageGuardDetectsDrift(t *testing.T) {
 	if err := os.WriteFile(marker, []byte(storageMarkerUnenrolled+"\n"), storageMarkerMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := newGuard("stor_abcdefgh12").verify(); err == nil {
+	if err := newGuard("snode_abcdefgh12").verify(); err == nil {
 		t.Fatal("an unenrolled marker passed the guard")
 	}
 
@@ -440,12 +444,12 @@ func TestStorageGuardDetectsDrift(t *testing.T) {
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
-	if err := newGuard("stor_abcdefgh12").verify(); err == nil {
+	if err := newGuard("snode_abcdefgh12").verify(); err == nil {
 		t.Fatal("a filesystem with no marker passed the guard")
 	}
 
 	// A guard with no mount is a shared-directory node and always passes.
-	if err := newStorageGuard("", dataRoot, "stor_abcdefgh12").verify(); err != nil {
+	if err := newStorageGuard("", dataRoot, "snode_abcdefgh12").verify(); err != nil {
 		t.Fatalf("an unarmed guard failed: %v", err)
 	}
 	if newStorageGuard("", dataRoot, "x").armed() {
@@ -488,12 +492,15 @@ func TestFailedStorageGuardDisablesCachingButNotServing(t *testing.T) {
 }
 
 func TestStorageNodeIDPattern(t *testing.T) {
-	for _, ok := range []string{"stor_abcdefgh", "stor_A1b2C3d4-_x"} {
+	// A real one, as the control plane mints it.
+	for _, ok := range []string{"snode_01M2W777FGKXES1D3TR94YS933", "snode_abcdefgh", "snode_A1b2C3d4-_x"} {
 		if !storageNodeIDPattern.MatchString(ok) {
 			t.Errorf("%q was rejected", ok)
 		}
 	}
-	for _, bad := range []string{"cache_abcdefgh", "stor_short", "stor_has space", "stor_../etc", ""} {
+	// `stor_` is the shape this agent and the installer both invented and
+	// neither control plane ever minted. It is not a node id.
+	for _, bad := range []string{"stor_abcdefgh", "cache_abcdefgh", "snode_short", "snode_has space", "snode_../etc", ""} {
 		if storageNodeIDPattern.MatchString(bad) {
 			t.Errorf("%q was accepted", bad)
 		}
@@ -517,10 +524,12 @@ func tlsEnv(t *testing.T, dir, listen string) {
 		"PT_STORAGE_ROOT":                       filepath.Join(dir, "objects"),
 		"PT_STORAGE_UPSTREAM_ENDPOINT":          "https://s3.fr-par.scw.cloud",
 		"PT_STORAGE_UPSTREAM_REGION":            "fr-par",
+		"PT_STORAGE_UPSTREAM_BUCKET":            "platinum-storage-bench-disposable",
+		"PT_STORAGE_UPSTREAM_PREFIX":            "unified-volumes/cas",
 		"PT_STORAGE_UPSTREAM_CREDENTIAL_FILE":   filepath.Join(dir, "upstream"),
 		"PT_STORAGE_LOCAL_CREDENTIAL_FILE":      filepath.Join(dir, "local"),
 		"PT_STORAGE_CONTROL_PLANE_URL":          "https://api.platinum.dev",
-		"PT_STORAGE_NODE_ID":                    "stor_abcdefgh12",
+		"PT_STORAGE_NODE_ID":                    "snode_abcdefgh12",
 		"PT_STORAGE_CONTROL_PLANE_API_KEY_FILE": filepath.Join(dir, "nodekey"),
 		"PT_STORAGE_LISTEN":                     listen,
 	} {
@@ -708,7 +717,7 @@ func TestControlPlaneHeartbeatResponseIsUnderstood(t *testing.T) {
 
 	r := newRig(t)
 	guard := &storageGuard{}
-	cfg := &config{controlPlaneURL: "https://cp.invalid", nodeID: "stor_abcdefgh12", nodeKey: "pt_live_x"}
+	cfg := &config{controlPlaneURL: "https://cp.invalid", nodeID: "snode_abcdefgh12", nodeKey: "pt_live_x"}
 	cp, err := newControlPlane(cfg, r.proxy, r.store, guard)
 	if err != nil {
 		t.Fatal(err)
@@ -782,7 +791,7 @@ func TestADirectiveWithNoGenerationStillDrainsAndResizes(t *testing.T) {
 	r.total.Store(1 << 50)
 	r.store.refreshFilesystem()
 	guard := &storageGuard{}
-	cfg := &config{controlPlaneURL: "https://cp.invalid", nodeID: "stor_abcdefgh12", nodeKey: "pt_live_x"}
+	cfg := &config{controlPlaneURL: "https://cp.invalid", nodeID: "snode_abcdefgh12", nodeKey: "pt_live_x"}
 	cp, err := newControlPlane(cfg, r.proxy, r.store, guard)
 	if err != nil {
 		t.Fatal(err)
@@ -800,5 +809,21 @@ func TestADirectiveWithNoGenerationStillDrainsAndResizes(t *testing.T) {
 	}
 	if got := r.store.Generation(); got != 0 {
 		t.Fatalf("generation %d, want 0 — an unvouched cache must be bypassed", got)
+	}
+}
+
+// A node that is not pinned to a bucket re-signs anything a caller asks for
+// with the provider credential. That is not a lenient default, it is the
+// node's whole blast radius, so it is refused at startup.
+func TestLoadConfigRequiresABucketPin(t *testing.T) {
+	dir := t.TempDir()
+	tlsEnv(t, dir, "127.0.0.1:18450")
+	t.Setenv("PT_STORAGE_UPSTREAM_BUCKET", "")
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "PT_STORAGE_UPSTREAM_BUCKET is required") {
+		t.Fatalf("loadConfig accepted an unpinned node: %v", err)
+	}
+	t.Setenv("PT_STORAGE_UPSTREAM_BUCKET", "two/segments")
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "one bucket name") {
+		t.Fatalf("loadConfig accepted a bucket with a path in it: %v", err)
 	}
 }

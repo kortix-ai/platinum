@@ -767,3 +767,214 @@ func TestADigestlessEntryIsNotAdoptedAcrossARestart(t *testing.T) {
 		t.Fatal("an entry with no content digest was adopted at index time")
 	}
 }
+
+// ── A Range is answered as a Range, or not by this node at all ──────────────
+//
+// The revalidation deliberately carries no Range, so when the ETag has moved
+// the provider's answer is the WHOLE object. That response used to be copied
+// straight to a client that had asked for four bytes: status 200, sixteen
+// bytes, no Content-Range. JuiceFS's s3client.Get does not check 206 against
+// 200, so it accepts the body and reads at the offset it asked for — which is
+// silent corruption of a tenant's data, not a cache miss.
+func TestARangeIsNeverAnsweredWithAFullBody200(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("range-after-etag-change")
+	r.upstream.put(key, []byte("0123456789abcdef"))
+	r.get(key)
+	r.waitAdmitted(1)
+
+	// The object moves under us and the entry goes stale.
+	r.upstream.put(key, []byte("ABCDEFGHIJKLMNOP"))
+	r.cfg.revalidateTTL = 1
+	r.advance(time.Hour)
+
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+key, nil)
+	req.Header.Set("Range", "bytes=4-7")
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status %d with %d bytes, want a 206 — a client that assumes 206 semantics reads the wrong offset", resp.StatusCode, len(body))
+	}
+	if string(body) != "EFGH" {
+		t.Fatalf("range body %q, want \"EFGH\"", body)
+	}
+	if got := resp.Header.Get("Content-Range"); got != "bytes 4-7/16" {
+		t.Fatalf("Content-Range %q", got)
+	}
+}
+
+// A multi-range is a legitimate request shape this node does not reproduce. It
+// must go to the provider WITH its Range, and it must not cost the entry.
+func TestAMultiRangeIsProxiedAndKeepsTheEntry(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("multi-range")
+	r.upstream.put(key, []byte("0123456789abcdef"))
+	r.get(key)
+	r.waitAdmitted(1)
+	r.cfg.revalidateTTL = 1
+	r.advance(time.Hour)
+
+	before := len(r.cachedBodies())
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+key, nil)
+	req.Header.Set("Range", "bytes=0-1,4-5")
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if after := len(r.cachedBodies()); after < before {
+		t.Fatalf("a multi-range evicted a just-revalidated body (%d -> %d)", before, after)
+	}
+}
+
+// ── A caller must not be able to make this node lie to itself ──────────────
+//
+// The revalidation used to forward the caller's own conditional headers
+// alongside the node's If-None-Match. Under S3's precedence rule a future
+// If-Modified-Since turns the node's "is this still my ETag?" into a 304 for
+// an object that has changed, and the node then serves the pre-change body as
+// a confirmed hit.
+func TestAClientConditionalNeverReachesTheRevalidation(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("conditional-spoof")
+	r.upstream.put(key, []byte("the old bytes"))
+	r.get(key)
+	r.waitAdmitted(1)
+	r.upstream.put(key, []byte("the new bytes"))
+	r.cfg.revalidateTTL = 1
+	r.advance(time.Hour)
+
+	future := time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat)
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+key, nil)
+	req.Header.Set("If-Modified-Since", future)
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) == "the old bytes" {
+		t.Fatal("a client-supplied If-Modified-Since made the node serve the pre-change body")
+	}
+	// The caller's own request is forwarded untouched — that IS the design, so
+	// the provider does see its precondition on the pass-through. What must
+	// never happen is a REVALIDATION (a request this node built, carrying this
+	// node's own If-None-Match) that also carries the caller's precondition:
+	// that is the combination S3's precedence rule turns into a false 304.
+	for _, seen := range r.upstream.requests {
+		if seen.Header.Get("If-None-Match") == "" {
+			continue
+		}
+		for _, name := range []string{"If-Modified-Since", "If-Unmodified-Since", "If-Match", "If-Range"} {
+			if seen.Header.Get(name) != "" {
+				t.Fatalf("a revalidation carried the caller's %s", name)
+			}
+		}
+	}
+}
+
+// A response that did NOT come from cache must not carry a cached entry's
+// headers. serveFromCache used to write them before discovering it could not
+// serve the request.
+func TestAProxiedAnswerCarriesNoCacheHeaders(t *testing.T) {
+	r := newRig(t)
+	r.store.SetGeneration(1)
+	key := chunkKey("header-leak")
+	r.upstream.put(key, []byte("0123456789abcdef"))
+	r.get(key)
+	r.waitAdmitted(1)
+
+	req, _ := http.NewRequest(http.MethodGet, r.server.URL+key, nil)
+	req.Header.Set("Range", "bytes=0-1,4-5") // a shape this node does not serve
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signed := signer.SignV4(*req, r.cfg.local.AccessKey, r.cfg.local.SecretKey, "", r.cfg.upstreamRegion)
+	resp, err := http.DefaultClient.Do(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("X-Platinum-Storage-Cache"); got == "hit" {
+		t.Fatal("a response the provider answered was labelled a cache hit")
+	}
+}
+
+// ── A retired generation never comes back ──────────────────────────────────
+func TestARolledBackGenerationDoesNotResurrectItsEntries(t *testing.T) {
+	r := newRig(t)
+	// Model the real thing: the purge is asynchronous, so the directory is
+	// still on disk when the rollback arrives.
+	r.store.purgeDir = func(string) {}
+	r.store.SetGeneration(5)
+	key := chunkKey("rollback")
+	r.upstream.put(key, []byte("bytes under generation five"))
+	r.get(key)
+	r.waitAdmitted(1)
+
+	r.store.SetGeneration(6)
+	// The world changed while the node was on 6. That is what a bump is for.
+	r.upstream.putWithETag(key, []byte("bytes that replaced them"), "same-etag-as-before")
+	r.store.SetGeneration(5)
+
+	status, body, header := r.get(key)
+	if status != http.StatusOK {
+		t.Fatalf("status %d", status)
+	}
+	if string(body) == "bytes under generation five" && header.Get("X-Platinum-Storage-Cache") == "hit" {
+		t.Fatal("a generation that had been retired was re-adopted and served as a hit")
+	}
+}
+
+// ── The scope pin ──────────────────────────────────────────────────────────
+//
+// forward() re-signs with the provider credential, so without this a caller
+// that reaches this port has whatever that credential can reach. The node is
+// pinned to the bucket and prefix it was enrolled for, and the refusal happens
+// before a provider-signed request exists.
+func TestTheNodeRefusesAnythingOutsideItsBucketAndPrefix(t *testing.T) {
+	r := newRig(t)
+	r.cfg.upstreamBucket = "pt-bucket"
+	r.cfg.upstreamPrefix = "vol/cas"
+	r.store.SetGeneration(1)
+
+	refused := []string{
+		"/other-bucket/vol/cas/chunks/0/0/1_0_16",
+		"/pt-bucket/elsewhere/chunks/0/0/1_0_16",
+		"/pt-bucket/vol/cas-evil/chunks/0/0/1_0_16",
+		"/pt-bucket",
+	}
+	for _, path := range refused {
+		status, _, _ := r.get(path)
+		if status != http.StatusForbidden {
+			t.Errorf("%s returned %d, want 403", path, status)
+		}
+	}
+	if r.upstream.gets.Load() != 0 {
+		t.Fatal("a refused request still reached the provider")
+	}
+
+	allowed := "/pt-bucket/vol/cas/chunks/0/0/1_0_16"
+	r.upstream.put(allowed, []byte("0123456789abcdef"))
+	if status, body, _ := r.get(allowed); status != http.StatusOK || string(body) != "0123456789abcdef" {
+		t.Fatalf("the node refused its own prefix: %d %q", status, body)
+	}
+	// A bucket-level listing must name the prefix it is scoped to.
+	if status, _, _ := r.get("/pt-bucket?list-type=2"); status != http.StatusForbidden {
+		t.Fatalf("an unscoped listing returned %d, want 403", status)
+	}
+	if status, _, _ := r.get("/pt-bucket?list-type=2&prefix=vol%2Fcas%2Fchunks"); status == http.StatusForbidden {
+		t.Fatal("a listing scoped to this node's own prefix was refused")
+	}
+}

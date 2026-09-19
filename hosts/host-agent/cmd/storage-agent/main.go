@@ -212,6 +212,8 @@ platinum_storage_node_upstream_failures_total %d
 platinum_storage_node_not_immutable_total %d
 platinum_storage_node_invalidations_total %d
 platinum_storage_node_integrity_failures_total %d
+platinum_storage_node_conditional_total %d
+platinum_storage_node_out_of_scope_total %d
 platinum_storage_node_evictions_total %d
 platinum_storage_node_generation %d
 platinum_storage_node_capacity_bytes %d
@@ -222,7 +224,8 @@ platinum_storage_node_draining %d
 `, m.hits.Load(), m.misses.Load(), m.bypass.Load(), m.passThrough.Load(),
 			m.revalidations.Load(), m.admitted.Load(), m.admitRefused.Load(),
 			m.unauthorized.Load(), m.upstreamFail.Load(),
-			m.notImmutable.Load(), m.invalidations.Load(), st.IntegrityFailures, st.Evictions,
+			m.notImmutable.Load(), m.invalidations.Load(), st.IntegrityFailures,
+			m.conditional.Load(), m.outOfScope.Load(), st.Evictions,
 			st.Generation, st.CapacityBytes, st.UsedBytes, st.FreeBytes, st.Entries,
 			boolToInt(p.Draining()))
 	})

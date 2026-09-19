@@ -51,6 +51,12 @@ type counters struct {
 	invalidations atomic.Uint64
 	// A read refused admission because the key is not an immutable object.
 	notImmutable atomic.Uint64
+	// A request carrying a client conditional header, which this node never
+	// interprets and always forwards.
+	conditional atomic.Uint64
+	// A request refused because its path is outside the bucket and prefix this
+	// node is pinned to.
+	outOfScope atomic.Uint64
 }
 
 type proxy struct {
@@ -99,6 +105,13 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := p.verifySigV4(r); err != nil {
 		p.metrics.unauthorized.Add(1)
 		s3Error(w, http.StatusForbidden, "SignatureDoesNotMatch", "the request signature does not match")
+		return
+	}
+	// The scope pin. A caller that authenticates here may reach exactly the
+	// bucket and prefix this node was enrolled for, and nothing else.
+	if refusal := p.outOfScope(r); refusal != "" {
+		p.metrics.outOfScope.Add(1)
+		s3Error(w, http.StatusForbidden, "AccessDenied", refusal)
 		return
 	}
 	switch r.Method {
@@ -262,6 +275,83 @@ func allHex(s string) bool {
 	return true
 }
 
+// outOfScope names why this request must not be re-signed with the provider
+// credential, or "" when it may be.
+//
+// WHY THIS EXISTS. forward() drops the caller's own Authorization header and
+// re-signs with the provider credential, so the authority a caller gets here is
+// the authority of that credential — which, on a fleet that has not yet cut a
+// prefix-scoped key, is the whole bucket and every other bucket the key can
+// reach. Custody is not a boundary: a path-traversal bug, a signature-check
+// mistake, or a leaked local credential would turn one node into fleet-wide
+// object access.
+//
+// So the node pins itself. PT_STORAGE_UPSTREAM_BUCKET and
+// PT_STORAGE_UPSTREAM_PREFIX come from the enrollment plan and are what this
+// node was approved to serve; anything outside them is refused HERE, before a
+// provider-signed request exists, whatever the credential could have done.
+//
+// This is defence in depth and NOT a substitute for the scoped key. The
+// deployment concern is stated in docs/internal/storage-nodes.md: production
+// issues a prefix-scoped, delete-less credential, and this check is what holds
+// when that has not happened yet or when the scoping is wrong.
+func (p *proxy) outOfScope(r *http.Request) string {
+	if p.cfg.upstreamBucket == "" {
+		return ""
+	}
+	segments := strings.Split(strings.Trim(r.URL.EscapedPath(), "/"), "/")
+	if segments[0] != p.cfg.upstreamBucket {
+		return "this node serves one bucket and that is not it"
+	}
+	if p.cfg.upstreamPrefix == "" {
+		return ""
+	}
+	if len(segments) == 1 {
+		// A bucket-level operation (a listing, a multipart enumeration). It
+		// carries no object path, so the only thing that can be scoped is the
+		// prefix it asks for — and an unscoped listing would enumerate keys
+		// this node has no business knowing about.
+		asked := r.URL.Query().Get("prefix")
+		if asked == "" || !strings.HasPrefix(asked, p.cfg.upstreamPrefix) {
+			return "this node serves one prefix and a bucket-level request must name it"
+		}
+		return ""
+	}
+	if strings.Join(segments[1:], "/")+"/" == p.cfg.upstreamPrefix+"/" {
+		return ""
+	}
+	if !strings.HasPrefix(strings.Join(segments[1:], "/"), p.cfg.upstreamPrefix+"/") {
+		return "this node serves one prefix and that key is outside it"
+	}
+	return ""
+}
+
+// hasClientConditional reports whether the caller supplied a precondition.
+//
+// A request that carries one is NEVER answered from this cache and never
+// revalidated against it; it is forwarded to the provider untouched, and the
+// provider's answer is returned verbatim. Two reasons, and the first is a bug
+// this replaced:
+//
+//  1. The revalidation used to forward the caller's headers alongside the
+//     node's own If-None-Match. Under S3's precedence rule (If-None-Match
+//     false AND If-Modified-Since true => 304) a caller could hand the node a
+//     future If-Modified-Since and make the provider vouch for an ETag it no
+//     longer held — after which the node "confirmed" the entry and served the
+//     pre-change body. A caller could make this node lie to itself.
+//  2. Interpreting preconditions correctly means reimplementing RFC 9110's
+//     precedence and S3's own deviations from it. The provider already does
+//     that, exactly, and a conditional GET of an immutable chunk is rare
+//     enough that the round trip is not worth a second implementation.
+func hasClientConditional(r *http.Request) bool {
+	for _, name := range []string{"If-None-Match", "If-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range"} {
+		if r.Header.Get(name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // forward re-signs the caller's request with the provider credential. The
 // caller's own Authorization header is dropped here and nowhere else: this is
 // the single point at which the local identity stops and the provider identity
@@ -326,17 +416,33 @@ func (p *proxy) serveRead(w http.ResponseWriter, r *http.Request) {
 		p.passThrough(w, r)
 		return
 	}
+	// A precondition is the provider's to evaluate. See hasClientConditional.
+	if hasClientConditional(r) {
+		p.metrics.conditional.Add(1)
+		p.passThrough(w, r)
+		return
+	}
 
 	entry, found := p.store.Lookup(key, generation)
 	rangeHeader := r.Header.Get("Range")
 
 	if found && p.store.Fresh(entry, p.cfg.revalidateTTL) {
-		if p.serveFromCache(w, r, entry, rangeHeader) {
-			p.metrics.hits.Add(1)
+		switch p.serveFromCache(w, r, entry, rangeHeader) {
+		case servedFromCache:
 			return
+		case cacheRangeNotReproduced:
+			// The entry is fine; this range shape is not one this node
+			// reproduces. The provider implements the whole of RFC 9110 range
+			// handling correctly, so the ORIGINAL request goes there — Range
+			// header and all — and its answer is copied verbatim.
+			p.metrics.bypass.Add(1)
+			p.passThrough(w, r)
+			return
+		default:
+			// The body went missing or failed its digest between lookup and
+			// open, and has already been dropped. Fall through.
+			found = false
 		}
-		// The body went missing between lookup and open. Fall through.
-		found = false
 	}
 
 	if found {
@@ -345,7 +451,7 @@ func (p *proxy) serveRead(w http.ResponseWriter, r *http.Request) {
 		// stating that this exact ETag is still the object's; anything else is
 		// a body this node has not confirmed and will not serve from disk.
 		p.metrics.revalidations.Add(1)
-		resp, err := p.forward(r, map[string]string{"If-None-Match": `"` + entry.ETag + `"`, "Range": ""})
+		resp, err := p.forward(r, revalidationOverrides(entry))
 		if err != nil {
 			p.metrics.upstreamFail.Add(1)
 			s3Error(w, http.StatusBadGateway, "InternalError", "upstream request failed")
@@ -355,23 +461,61 @@ func (p *proxy) serveRead(w http.ResponseWriter, r *http.Request) {
 			resp.Body.Close()
 			p.store.Confirm(entry.hash, generation)
 			entry.ConfirmedAt = p.now().Unix()
-			if p.serveFromCache(w, r, entry, rangeHeader) {
-				p.metrics.hits.Add(1)
+			switch p.serveFromCache(w, r, entry, rangeHeader) {
+			case servedFromCache:
+				return
+			case cacheRangeNotReproduced:
+				// NOT a reason to drop a just-confirmed entry. This used to
+				// delete it, so any client that asked for a multi-range — a
+				// legitimate request shape — evicted a good body and forced a
+				// refill for every later reader of that key.
+				p.metrics.bypass.Add(1)
+				p.passThrough(w, r)
+				return
+			default:
+				// Revalidated but unreadable: go get it again rather than
+				// error. OpenVerified has already dropped it.
+				p.store.Drop(entry.hash)
+				p.metrics.misses.Add(1)
+				p.fetchAndMaybeAdmit(w, r, key, generation, rangeHeader)
 				return
 			}
-			// Revalidated but unreadable: go get it again rather than error.
-			p.store.Drop(entry.hash)
-			p.metrics.misses.Add(1)
-			p.fetchAndMaybeAdmit(w, r, key, generation, rangeHeader)
-			return
 		}
 		p.metrics.misses.Add(1)
+		if rangeHeader != "" {
+			// The revalidation deliberately carried no Range, so this response
+			// is the WHOLE object. Copying it to a caller that asked for bytes
+			// 4-7 answers a Range request with a 200 and a full body — and a
+			// client that assumes 206 semantics then reads at the wrong
+			// offset, which is silent corruption rather than a cache miss.
+			// Discard it and re-ask with the caller's own request.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			p.passThrough(w, r)
+			return
+		}
 		p.streamAndMaybeAdmit(w, r, resp, key, generation, rangeHeader)
 		return
 	}
 
 	p.metrics.misses.Add(1)
 	p.fetchAndMaybeAdmit(w, r, key, generation, rangeHeader)
+}
+
+// revalidationOverrides is what a revalidation sends INSTEAD of the caller's
+// own conditional and range headers. An empty value deletes the header, and
+// deleting is the point: sending `Range:` with an empty value is a different
+// request from sending none at all, and forwarding a caller's precondition
+// lets the caller decide what the provider says about this node's entry.
+func revalidationOverrides(entry *cacheEntry) map[string]string {
+	return map[string]string{
+		"If-None-Match":       `"` + entry.ETag + `"`,
+		"Range":               "",
+		"If-Match":            "",
+		"If-Modified-Since":   "",
+		"If-Unmodified-Since": "",
+		"If-Range":            "",
+	}
 }
 
 func (p *proxy) fetchAndMaybeAdmit(w http.ResponseWriter, r *http.Request, key string, generation int64, rangeHeader string) {
@@ -424,44 +568,86 @@ func (p *proxy) streamAndMaybeAdmit(w http.ResponseWriter, r *http.Request, resp
 	}
 }
 
-// serveFromCache answers from disk. It returns false without having written a
-// single header when the body cannot be produced, so the caller is always free
-// to fall back to the provider.
-func (p *proxy) serveFromCache(w http.ResponseWriter, r *http.Request, entry *cacheEntry, rangeHeader string) bool {
+// cacheServeResult says what happened, and the three answers are NOT
+// interchangeable: one of them means "drop this entry" and one very much does
+// not. Collapsing them into a bool is what made a multi-range request evict a
+// perfectly good body.
+type cacheServeResult int
+
+const (
+	servedFromCache cacheServeResult = iota
+	// The body is gone, truncated, or failed its content digest. OpenVerified
+	// has already dropped it.
+	cacheBodyUnusable
+	// The entry is intact; this request shape is not one this node reproduces.
+	// The caller re-asks the provider with the ORIGINAL request.
+	cacheRangeNotReproduced
+)
+
+// serveFromCache answers from disk.
+//
+// The hit is counted HERE, at the moment this function commits to serving, and
+// not by the caller once it returns. The caller's increment happened after the
+// last byte had already reached the client, so a client could read a complete
+// cached response and observe a counter that had not moved yet — which is a
+// flake in a test and a lie on a dashboard.
+//
+// It writes NO header until it is certain it will produce the body. That
+// ordering is load-bearing and it used to be the other way round: the cached
+// ETag and `X-Platinum-Storage-Cache: hit` were written before the range parse
+// decided it could not serve the request, so a response that came from the
+// provider went out carrying a cached entry's headers and claiming to be a
+// cache hit.
+func (p *proxy) serveFromCache(w http.ResponseWriter, r *http.Request, entry *cacheEntry, rangeHeader string) cacheServeResult {
 	if r.Method == http.MethodHead {
+		if rangeHeader != "" {
+			// A ranged HEAD answers with the range's Content-Range and length.
+			// Reproducing that here buys nothing — there is no body to save —
+			// and getting it wrong is a client reading the wrong length.
+			return cacheRangeNotReproduced
+		}
+		p.metrics.hits.Add(1)
 		writeCachedHeaders(w, entry)
 		w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 		w.WriteHeader(http.StatusOK)
-		return true
+		return servedFromCache
+	}
+
+	// Decide, then open, then write. In that order.
+	var start, length int64
+	if rangeHeader != "" {
+		var ok bool
+		start, length, ok = parseSingleRange(rangeHeader, entry.Size)
+		if !ok {
+			// An unsatisfiable or multi-part range is not worth reproducing
+			// here; the provider implements the whole of RFC 9110 correctly.
+			return cacheRangeNotReproduced
+		}
 	}
 	file, ok := p.store.OpenVerified(entry)
 	if !ok {
-		return false
+		return cacheBodyUnusable
 	}
 	defer file.Close()
+	if rangeHeader != "" {
+		if _, err := file.Seek(start, io.SeekStart); err != nil {
+			return cacheBodyUnusable
+		}
+		p.metrics.hits.Add(1)
+		writeCachedHeaders(w, entry)
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, entry.Size))
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.CopyN(w, file, length)
+		return servedFromCache
+	}
+	p.metrics.hits.Add(1)
 	writeCachedHeaders(w, entry)
-	if rangeHeader == "" {
-		w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.Copy(w, file)
-		return true
-	}
-	start, length, ok := parseSingleRange(rangeHeader, entry.Size)
-	if !ok {
-		// An unsatisfiable or multi-part range is not worth reproducing here.
-		// Returning false sends it to the provider, which implements the whole
-		// of RFC 7233 correctly.
-		return false
-	}
-	if _, err := file.Seek(start, io.SeekStart); err != nil {
-		return false
-	}
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, entry.Size))
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.WriteHeader(http.StatusPartialContent)
-	_, _ = io.CopyN(w, file, length)
-	return true
+	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, file)
+	return servedFromCache
 }
 
 func writeCachedHeaders(w http.ResponseWriter, entry *cacheEntry) {

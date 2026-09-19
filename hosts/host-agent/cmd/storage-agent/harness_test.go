@@ -66,6 +66,37 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
+			// If-Match and Range, because a real provider implements both and
+			// the node's whole design for them is "the provider decides". A
+			// fake that ignored them made every such request look like a plain
+			// 200 with a full body, which is precisely the answer a broken
+			// proxy would give — so the tests could not tell the two apart.
+			if match := r.Header.Get("If-Match"); match != "" && normalizeETag(match) != object.etag {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if spec := r.Header.Get("Range"); spec != "" {
+				start, length, ok := parseSingleRange(spec, int64(len(object.body)))
+				if !ok {
+					// A multi-range is answered with the whole object here, as
+					// S3 itself does; anything unsatisfiable is a 416.
+					if strings.HasPrefix(spec, "bytes=") && !strings.Contains(spec, ",") {
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(object.body)))
+						w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+						return
+					}
+				} else {
+					w.Header().Set("ETag", `"`+object.etag+`"`)
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, len(object.body)))
+					w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+					w.WriteHeader(http.StatusPartialContent)
+					if r.Method == http.MethodGet {
+						_, _ = w.Write(object.body[start : start+length])
+					}
+					return
+				}
+			}
 			w.Header().Set("ETag", `"`+object.etag+`"`)
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Length", strconv.Itoa(len(object.body)))
@@ -152,7 +183,7 @@ func newRig(t *testing.T) *rig {
 		upstreamRegion:   "fr-par",
 		upstream:         credential{AccessKey: "UPSTREAMKEY", SecretKey: "upstream-secret-value"},
 		local:            credential{AccessKey: "LOCALKEY", SecretKey: "local-secret-value"},
-		nodeID:           "stor_testnode01",
+		nodeID:           "snode_testnode01",
 	}
 	s, err := newStore(cfg)
 	if err != nil {

@@ -16,7 +16,16 @@ import (
 	"time"
 )
 
-var storageNodeIDPattern = regexp.MustCompile(`^stor_[A-Za-z0-9_-]{8,80}$`)
+// The shape the CONTROL PLANE mints, which is the only shape that exists: a
+// node id is `snode_` + a ULID, allocated when the enrollment token is minted
+// and stamped into the URL of every heartbeat. This agent and the installer
+// both spelled it `stor_` and neither had ever seen a real one — the installer
+// refused the id in the register response, AFTER register had consumed the
+// one-time token and created the node row, which is the single worst place in
+// the flow to disagree about a name.
+//
+// Validated at all because it goes straight into a URL path.
+var storageNodeIDPattern = regexp.MustCompile(`^snode_[A-Za-z0-9_-]{8,80}$`)
 
 var (
 	errHeartbeatInvalid   = errors.New("authenticated control-plane heartbeat is invalid")
@@ -59,9 +68,27 @@ func validateControlPlaneURL(raw string) (*url.URL, error) {
 		return nil, errors.New("PT_STORAGE_CONTROL_PLANE_URL must be an http(s) origin without credentials, path, query, or fragment")
 	}
 	if u.Scheme == "http" {
+		// The SAME rule the installer's validate_control_plane_url applies, and
+		// the same one this agent applies to its own listen address: plaintext
+		// is allowed exactly where the traffic cannot leave a private path —
+		// loopback, RFC1918, the 100.64.0.0/10 range the tailnet uses, or a
+		// ULA. Anything routable on the public internet must be https.
+		//
+		// This used to be loopback-only, which is stricter than the installer
+		// that writes the value. The result was an install that completed,
+		// registered, wrote its unit and then crash-looped on the first line
+		// of the agent it had just installed, because a tailnet control plane
+		// is exactly what this fleet has.
+		//
+		// PRODUCTION GAP, unchanged and worth restating: http over a tailnet is
+		// encrypted in transit by WireGuard but does not AUTHENTICATE the
+		// control plane to this node. A production control plane serves https.
 		ip := net.ParseIP(strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")))
-		if ip == nil || !ip.IsLoopback() {
-			return nil, errors.New("plain HTTP control plane must use a literal loopback IP; use HTTPS for every remote control plane")
+		if ip == nil || !isPrivateListenIP(ip) {
+			return nil, errors.New("plain HTTP control plane must name a literal private address (loopback, RFC1918, 100.64.0.0/10 or a ULA); use HTTPS for every routable control plane")
+		}
+		if !ip.IsLoopback() {
+			log.Printf("storage-agent WARNING: control plane %s is plain HTTP over a private network; it is encrypted by the tailnet but NOT authenticated to this node", u.Host)
 		}
 	}
 	return u, nil
