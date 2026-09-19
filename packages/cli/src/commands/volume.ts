@@ -294,6 +294,69 @@ const usageReconcile = defineCommand({
 });
 const usage = defineCommand({ meta: { name: 'usage', description: 'Inspect or reconcile JuiceFS logical usage.' }, subCommands: { reconcile: usageReconcile } });
 
+// Durability. A barrier VERIFIES, it does not flush: an acknowledged
+// close()/fsync() is already accepted by the durable store, so the receipt
+// names exactly what it covers and says whether that coverage could be
+// confirmed. It blocks no writer.
+const syncStatus = defineCommand({
+  meta: { name: 'status', description: 'Durability class, per-attachment write state, and the last receipt that proved anything.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/sync`), ctx.output)),
+});
+const syncBarrier = defineCommand({
+  meta: { name: 'barrier', description: 'Take a durability barrier and print its receipt. Requires --idempotency-key; reuse it to recover the same receipt.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    'idempotency-key': { type: 'string', description: 'Required. Keep it: a retry must recover THIS receipt, not take a second one' },
+    wait: { type: 'boolean', description: 'Poll until the receipt settles or the local timeout elapses' },
+    'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
+  },
+  run: handler(async (ctx, args) => {
+    if (!args['idempotency-key']?.trim()) {
+      throw new Error('--idempotency-key is required for a durability barrier; keep it and resend it to recover the same receipt');
+    }
+    const receipt = await ctx.client.request('POST', `/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers`, {
+      body: {}, headers: lifecycleHeaders(args['idempotency-key'], true),
+    }) as Record<string, unknown>;
+    if (args.wait !== true || receipt.state !== 'pending') return render(receipt, ctx.output);
+    render(await waitForVolumeBarrier(ctx, args.id, String(receipt.barrier_id), args['timeout-ms'] ? Number(args['timeout-ms']) : 60_000), ctx.output);
+  }),
+});
+const syncReceipt = defineCommand({
+  meta: { name: 'receipt', description: 'Read one barrier receipt; --wait-ms blocks server-side for at most 5000 ms.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, barrier: { type: 'positional', required: true }, 'wait-ms': { type: 'string', description: '0 through 5000' } },
+  run: handler(async (ctx, args) => {
+    const waitMs = args['wait-ms'] === undefined ? 0 : Number(args['wait-ms']);
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000) throw new Error('--wait-ms must be an integer from 0 through 5000');
+    render(await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers/${resourceIdSegment(args.barrier, 'barrier id')}`, { wait_ms: waitMs }), ctx.output);
+  }),
+});
+const sync = defineCommand({
+  meta: { name: 'sync', description: 'Read durability status and take verifiable barriers.' },
+  subCommands: { status: syncStatus, barrier: syncBarrier, receipt: syncReceipt },
+});
+
+/** Poll one receipt until it settles. A `pending` receipt is not a failure and
+ *  an `uncertain` one is not a retry signal: both are returned as they are,
+ *  because taking a second barrier answers a different question. */
+async function waitForVolumeBarrier(ctx: any, volumeId: string, barrierId: string, timeoutMs: number): Promise<Record<string, unknown>> {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
+    throw new Error('--timeout-ms must be an integer from 1 through 3600000');
+  }
+  const deadline = Date.now() + timeoutMs;
+  let receipt: Record<string, unknown> = {};
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    receipt = await ctx.client.get(`/v1/volumes/${resourceIdSegment(volumeId, 'volume id')}/barriers/${resourceIdSegment(barrierId, 'barrier id')}`,
+      { wait_ms: Math.min(5_000, Math.max(0, remaining)) }) as Record<string, unknown>;
+    if (receipt.state !== 'pending') return receipt;
+  }
+  // The local wait ran out. Say so, and hand back the receipt as it stands —
+  // never a state it has not reached.
+  throw new Error(`barrier ${barrierId} was still pending after ${timeoutMs}ms; poll it with \`pt volume sync receipt ${volumeId} ${barrierId}\``);
+}
+
 const operationsGet = defineCommand({
   meta: { name: 'get', description: 'Get one durable JuiceFS operation; --wait-ms blocks server-side for at most 5000 ms.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'wait-ms': { type: 'string', description: '0 through 5000' } },
@@ -441,5 +504,5 @@ const files = defineCommand({
 
 export const volumeCommand = defineCommand({
   meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, 'get-by-name': getByName, limits, create, rename, resize, attach, detach, attachments, snapshots, checkpoints: snapshots, usage, operations, git, files, rm, delete: rm },
+  subCommands: { list, ls: list, get, 'get-by-name': getByName, limits, create, rename, resize, attach, detach, attachments, snapshots, checkpoints: snapshots, sync, usage, operations, git, files, rm, delete: rm },
 });

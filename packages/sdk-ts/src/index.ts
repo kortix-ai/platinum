@@ -315,6 +315,122 @@ export interface VolumeCapacityErrorBody {
   unit: 'GiB';
 }
 
+/**
+ * WHERE AN ACKNOWLEDGED WRITE HAS ACTUALLY LANDED — and what is NOT true of it.
+ *
+ * Three words, used identically everywhere this SDK reports a durability
+ * state, so one cannot be taken for another:
+ *
+ *   buffered    bytes written but not yet closed or fsynced. `not-observable`:
+ *               nothing in the API can see a sandbox's page cache, so these are
+ *               never counted, never covered by a barrier, and never reported
+ *               as zero.
+ *   durable     a closed/fsynced write the storage accepted.
+ *   replicated  `unavailable`. One region, one bucket, one copy. Reported as a
+ *               state rather than as 0 or by omission, because an omitted field
+ *               reads as "fine" and a 0 reads as a counter that might move.
+ */
+export interface VolumeDurability {
+  class: 'remote-object-store' | 'single-machine-disk' | string;
+  /** What is true the moment close()/fsync() returns. */
+  acknowledged_writes: string;
+  replicated: 'unavailable' | string;
+  scope: 'single-region-single-bucket' | 'single-machine' | string;
+  buffered_writes: 'not-observable' | string;
+  /** Always false. No barrier, checkpoint or restore point captures every file
+   *  of a volume at one instant. */
+  atomic_multi_file_snapshot: boolean;
+  /** False when there is no remote durable store to verify against; a barrier
+   *  is then refused with `volume_barrier_unsupported` rather than issued. */
+  barrier_supported: boolean;
+  verification: 'barrier' | 'unavailable' | string;
+}
+
+/** One covered attachment, frozen into a receipt at the instant it was taken. */
+export interface VolumeBarrierAttachment {
+  attachment_id: string;
+  sandbox_id: string;
+  host_id?: string | null;
+  mount_path: string;
+  mode: string;
+  state_at_barrier: string;
+  /** Filled in when the receipt settles: whether the machine serving this
+   *  attachment still reports the storage binding the control plane holds. */
+  verification?: 'confirmed' | 'unconfirmed' | string;
+  reason?: string | null;
+}
+
+/**
+ * A DURABILITY BARRIER RECEIPT.
+ *
+ * It is not a flush. An acknowledged close()/fsync() is already accepted by
+ * the durable store, so there is nothing to drain: the receipt IDENTIFIES what
+ * is covered — one volume, one generation, and the read-write attachments live
+ * at the instant it was accepted — and records whether that coverage could be
+ * confirmed. It takes no lock and blocks no writer, and it is never widened to
+ * cover writes made afterwards.
+ *
+ * `state` is never optimistic. `uncertain` means the check could not be
+ * completed (an unreachable machine, a timeout); it is neither success nor
+ * failure, and it must not be retried as though it were either.
+ */
+export interface VolumeBarrier {
+  barrier_id: string;
+  volume_id: string;
+  /** A restore moves the volume generation and supersedes this receipt. */
+  generation: number;
+  state: 'pending' | 'settled' | 'failed' | 'uncertain' | string;
+  /** The verbatim coverage statement: `accepted_at`, the buffered/durable/
+   *  replicated states, what is excluded, and what is not implied. */
+  covers: Record<string, unknown>;
+  attachments_at_barrier: VolumeBarrierAttachment[];
+  /** A stable code, never prose. Null once settled. */
+  reason?: string | null;
+  created_at: string;
+  settled_at?: string | null;
+  poll_after_ms?: number | null;
+}
+
+/** One live read-write attachment's write state. */
+export interface VolumeSyncAttachment {
+  attachment_id: string;
+  sandbox_id: string;
+  host_id?: string | null;
+  mount_path: string;
+  mode: string;
+  state: string;
+  writes: { buffered: string; durable: string; replicated: string };
+  verification: 'confirmed' | 'unconfirmed' | string;
+  reason?: string | null;
+}
+
+/**
+ * Durability status for a volume.
+ *
+ * `state` is `verified` if and ONLY if a SETTLED barrier receipt of the
+ * volume's CURRENT generation proves it. A healthy attachment is not proof; a
+ * receipt from before a restore is not proof either, and is reported as
+ * `last_settled_barrier.current: false`. `unverifiable` means the volume has
+ * no remote durable store to verify against.
+ */
+export interface VolumeSyncStatus {
+  volume_id: string;
+  generation: number;
+  durability: VolumeDurability;
+  state: 'verified' | 'verifying' | 'unverified' | 'uncertain' | 'unverifiable' | string;
+  /** The instant a current-generation receipt proved coverage through. Null
+   *  whenever `state` is not `verified`. */
+  verified_through?: string | null;
+  last_settled_barrier?: {
+    barrier_id: string; generation: number; settled_at: string | null;
+    covers_through: string | null; current: boolean;
+  } | null;
+  pending_barrier_id?: string | null;
+  attachments: VolumeSyncAttachment[];
+  error?: { code: string; barrier_id: string; state: string } | null;
+  caveat?: string;
+}
+
 export interface Volume {
   id: string;
   name: string;
@@ -337,6 +453,8 @@ export interface Volume {
   capacity?: { gib: number; bytes: number };
   /** What this volume guarantees once mounted. Present for every driver. */
   consistency?: VolumeConsistency;
+  /** Where an acknowledged write has actually landed. Present for every driver. */
+  durability?: VolumeDurability;
   /**
    * Declared capacity in GiB (2^30 bytes), despite the `gb` in this frozen wire
    * name. Identical to `capacity.gib`. Use {@link volumeSizeGiB} to read it
@@ -1628,6 +1746,47 @@ export class Platinum {
         this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
       delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
         this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+    },
+    /**
+     * Durability: what is safe, and how you would know.
+     *
+     * A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
+     * is already accepted by the durable store, so there is nothing to drain:
+     * the receipt names exactly what it covers and records whether that
+     * coverage could be confirmed. It blocks no writer.
+     */
+    sync: {
+      /** Per-attachment write state, the volume's durability class, and the
+       *  last receipt that proved anything. Reports `verified` only when a
+       *  settled receipt of the CURRENT generation says so. */
+      status: async (id: string): Promise<VolumeSyncStatus> =>
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/sync`),
+      /**
+       * Take a barrier. The idempotency key is REQUIRED and this SDK never
+       * mints one: a receipt is something you keep and quote later, so a lost
+       * response has to recover the SAME receipt rather than take a second one
+       * covering a different instant.
+       *
+       * A `pending` receipt is not a failure — poll it with
+       * {@link barrierStatus}. An `uncertain` one means the check could not be
+       * completed; it is neither success nor failure, and taking another
+       * barrier will not make it either.
+       */
+      barrier: async (id: string, opts: { idempotencyKey: string }): Promise<VolumeBarrier> => {
+        const headers = volumeIdempotencyHeaders(opts);
+        if (!headers['idempotency-key']) {
+          throw new ValidationError(0, undefined, 'idempotencyKey is required for a durability barrier; keep it and resend it to recover the same receipt', 'idempotency_key_required');
+        }
+        return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers`, {}, { headers });
+      },
+      /** Read one receipt. `waitMs` long-polls server-side for at most 5000 ms. */
+      barrierStatus: async (id: string, barrierId: string, opts?: { waitMs?: number }): Promise<VolumeBarrier> => {
+        const waitMs = opts?.waitMs;
+        if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
+          throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
+        }
+        return this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers/${resourceIdSegment(barrierId, 'barrier id')}`, undefined, { query: { wait_ms: waitMs } });
+      },
     },
     /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
     usage: {

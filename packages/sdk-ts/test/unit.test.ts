@@ -1052,3 +1052,50 @@ test('sandboxes.create({ runtime }) sends runtime in the body, and omits it when
   await dn.sandboxes.create({ template: 'pt-base' });
   expect('runtime' in JSON.parse(String(calls[1].body))).toBe(false);
 });
+
+describe('durability barriers', () => {
+  const receipt = {
+    barrier_id: 'vbar_1', volume_id: 'vol_1', generation: 1, state: 'settled',
+    covers: { writes: 'closed-or-fsynced-before-accepted-at', accepted_at: '2026-09-19T00:00:00.000Z' },
+    attachments_at_barrier: [], reason: null, created_at: '2026-09-19T00:00:00.000Z',
+    settled_at: '2026-09-19T00:00:00.000Z',
+  };
+
+  test('a barrier refuses to be taken without a caller-retained key', async () => {
+    const { dn, calls } = client(() => json(201, receipt));
+    // A receipt is something you keep and quote. Minting a key here would let
+    // a lost response take a SECOND barrier covering a different instant, and
+    // the caller would have no way to tell which one it had already acted on.
+    await expect(dn.volumes.sync.barrier('vol_1', { idempotencyKey: '  ' }))
+      .rejects.toMatchObject({ name: 'ValidationError' });
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a barrier sends the key as a header and returns the receipt', async () => {
+    const { dn, calls } = client(() => json(201, receipt));
+    const got = await dn.volumes.sync.barrier('vol_1', { idempotencyKey: 'keep-this-key-01' });
+    expect(got.barrier_id).toBe('vbar_1');
+    expect(calls[0]!.method).toBe('POST');
+    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers');
+    expect(calls[0]!.headers?.get('idempotency-key')).toBe('keep-this-key-01');
+  });
+
+  test('a receipt poll is capped at the server long-poll limit', async () => {
+    const { dn, calls } = client(() => json(200, { ...receipt, state: 'pending', settled_at: null }));
+    await expect(dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 9_000 }))
+      .rejects.toMatchObject({ code: 'invalid_wait_ms' });
+    const pending = await dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 2_000 });
+    // `pending` is not a failure and must not be thrown: the caller polls.
+    expect(pending.state).toBe('pending');
+    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers/vbar_1');
+    expect(calls[0]!.url.searchParams.get('wait_ms')).toBe('2000');
+  });
+
+  test('sync status is a plain read', async () => {
+    const { dn, calls } = client(() => json(200, { volume_id: 'vol_1', generation: 1, state: 'unverified', attachments: [], durability: {} }));
+    const status = await dn.volumes.sync.status('vol_1');
+    expect(status.state).toBe('unverified');
+    expect(calls[0]!.method).toBe('GET');
+    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/sync');
+  });
+});
