@@ -6,29 +6,40 @@ Date: 2026-09-19. Branch `codex/unified-volumes-lix`. Pinned: `@lix-js/sdk@0.17.
 
 > ## Verdict: EXPERIMENTAL EVALUATION ONLY. Not a production-ready alternative.
 >
-> This is not a judgement about polish. Six measured results make it a verdict:
+> This is not a judgement about polish. Six measured results make it a verdict.
 >
- 0. **A volume holds about 60 MiB of total content, and past that every write fails —
->    including a four-byte one.** Measured on a disk with 879 GB free, across four file
->    shapes that all hit the same cumulative wall: 63 x 1 MiB, 511 x 128 KiB, 16 x 4 MiB
->    and 4 x 16 MiB. Deleting content makes the volume writable again, so it is a capacity
->    cliff rather than a brick — but the configured quota (8 GiB in the demo) is fiction.
->    **Worse, a single object above ~48 MiB destroys the repository permanently**: the row
->    commits, its sync fails, and the repository can never be opened again
->    (`failed to open Lix repository: buffered read result exceeds its byte or row budget`),
->    surviving a daemon restart. This alone ends the discussion for a volume product.
-> 1. **A locally acknowledged write was absent from the server in 5 of 5 SIGKILL runs.**
->    The JuiceFS backend's acknowledged write is synchronously S3-durable. Lix's is not,
->    and nothing in the acknowledgement tells the caller which state they are in.
-> 2. **A partial replica stopped accepting writes after 383 small files**, permanently,
->    with a non-retryable error. That is not a scale ceiling in the distance; it is
->    inside a single ordinary workload.
-> 3. **A 64 MiB file cannot be written at all** — it fails with "the storage commit
->    outcome is unknown", explicitly flagged not-retryable. 48 MiB works.
-> 4. **`syncHealth()` reported `state:"running"` with zero failures while the server was
->    completely down.** The only health signal the SDK offers is not one.
-> 5. **Two replicas writing the same file: one side's bytes were discarded**, and neither
->    client was told which. That is the core promise of a shared volume.
+> **1. A volume holds about 60 MiB of total content.** Past that, every write fails —
+> including a four-byte one. Measured on a disk with 879 GB free, across four file shapes
+> that all hit the same cumulative wall: 63 x 1 MiB, 511 x 128 KiB, 16 x 4 MiB, 4 x 16 MiB.
+> Deleting content restores writability, so it is a capacity cliff rather than a brick, but
+> the configured quota (8 GiB on the demo rig) is fiction. **Worse, one object above
+> ~48 MiB destroys the repository permanently**: the row commits, its sync fails, and the
+> repository can never be opened again, surviving a daemon restart. One acceptance run
+> destroyed a volume exactly this way. This alone ends the discussion for a volume product.
+>
+> **2. A locally acknowledged write was absent from the server in 5 of 5 SIGKILL runs.**
+> The JuiceFS backend's acknowledged write is synchronously S3-durable. Lix's is not, and
+> nothing in the acknowledgement tells the caller which state they are in.
+>
+> **3. Two replicas writing the same file: one side's bytes were discarded**, and neither
+> client was told which — both saw only an error whose own message says the commit outcome
+> is unknown. Concurrent writers are the core promise of a shared volume.
+>
+> **4. A partial replica stopped accepting writes after 383 small files**, with a
+> non-retryable error, and an immediate retry failed identically. That is not a scale
+> ceiling in the distance; it is inside a single ordinary workload.
+>
+> **5. `syncHealth()` reported `state:"running"` with zero failures while the server was
+> completely down.** The only health signal the SDK offers is not one.
+>
+> **6. Small files cost 66 ms each at the daemon and 23 ms through the mount, with 122x
+> on-disk amplification.** A build tree, a `git clone` or a log directory is exactly the
+> shape this backend is worst at.
+>
+> Two things the evidence does **not** support, and which earlier drafts of this report got
+> wrong: a replica held open across a server outage *does* reconnect and converge (proven
+> 9 ms after the server returned), and the capacity cliff is *recoverable* by deleting
+> content. Both corrections are in §3.
 >
 > What Lix *is* good at — a real commit log per volume, with branches, merges,
 > checkpoints and restore-to-a-commit — is genuinely better than anything the JuiceFS
@@ -345,19 +356,26 @@ was done.
 
 Not a wish list; the specific blockers, in order.
 
-1. **A write acknowledgement API.** Until a partial replica can await server confirmation,
+1. **A volume must hold more than 60 MiB.** Everything else is secondary to this. It is a
+   limit of `FilesystemStorage`, the only durable backend the JS SDK can use, and it is not
+   configurable from our side.
+2. **One oversize object must not be able to destroy a repository.** Today a single write
+   above ~48 MiB leaves a repository that can never be opened again.
+3. **A write acknowledgement API.** Until a partial replica can await server confirmation,
    every durable write costs an out-of-band round trip and every un-barriered write sits in
-   a window the caller cannot see. This is upstream's to fix.
-2. **A released, pinnable server.** No tag exists that corresponds to SDK 0.17.1, while the
-   protocol version is a mandatory header and the docs require upgrading clients and servers
+   a window the caller cannot see.
+4. **A released, pinnable server.** No tag corresponds to SDK 0.17.1, while the protocol
+   version is a mandatory header and the docs require upgrading clients and servers
    together.
-3. **The partial-replica write ceiling** (383 files here) must not exist.
-4. **A usable maximum file size.** 48 MiB is not enough for a general volume.
-5. **Small-file cost.** 66 ms per 512-byte file and 122× on-disk amplification rule out
-   the ordinary workloads a sandbox volume sees.
-6. **A health signal that reflects reality**, and self-healing after an outage.
-7. **Conflict semantics better than whole-file last-write-wins**, which today deletes the
+5. **The partial-replica write ceiling** (383 files here) must not exist.
+6. **Small-file cost.** 66 ms per 512-byte file at the daemon, 23 ms through the mount, and
+   122x on-disk amplification rule out the ordinary workloads a sandbox volume sees.
+7. **A health signal that reflects reality.** It reported healthy while the server was down.
+8. **Conflict semantics better than whole-file last-write-wins**, which today deletes the
    loser's bytes with no event a tenant can observe.
 
-Items 1, 2, 3, 4 and 6 are upstream. None can be worked around from our side without
-weakening a guarantee, which is exactly what this evaluation was told not to do.
+Items 1 through 5, 7 and 8 are upstream. None can be worked around from our side without
+weakening a guarantee, which is exactly what this evaluation was told not to do. Item 2 we
+have *contained* rather than fixed: `ptlixfs` refuses an oversize file with EFBIG before a
+byte is sent, so a guest cannot reach it — but a write placed directly into the repository
+by anything else still destroys it.
