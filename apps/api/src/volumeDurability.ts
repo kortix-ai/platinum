@@ -423,8 +423,14 @@ export async function settleVolumeBarrier(barrierId: string): Promise<BarrierRow
 
     // Positive evidence that the claim can never be made: state it as failed,
     // which is a different thing from "we could not check".
-    if (!volume || volume.deletedAt) return finish('failed', 'volume_deleted', recorded);
-    if (Number(volume.generation ?? 1) !== Number(row.generation)) {
+    //
+    // Re-read the volume INSIDE the transaction rather than trusting the read
+    // above. A restore that commits between the two would otherwise let a
+    // receipt settle against a generation that had already been replaced —
+    // which is exactly the false `verified` this whole surface exists to stop.
+    const [current] = await tx.select().from(volumes).where(eq(volumes.id, row.volumeId)).limit(1) as VolumeRow[];
+    if (!current || current.deletedAt) return finish('failed', 'volume_deleted', recorded);
+    if (Number(current.generation ?? 1) !== Number(row.generation)) {
       return finish('failed', 'generation_advanced', recorded);
     }
 

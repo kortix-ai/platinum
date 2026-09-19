@@ -341,6 +341,42 @@ dbTest('a restore under a pending receipt fails it — what it would have covere
   expect(after.body.reason).toBe('generation_advanced');
 });
 
+dbTest('a fleet-wide storage recovery makes coverage unattestable, not failed', async () => {
+  const volumeId = await makeVolume();
+  await attach(volumeId);
+  // Every machine is healthy and bound. The reason the claim cannot be made is
+  // that the filesystem as a whole is mid-incident, and a receipt issued now
+  // would be a statement about a state nobody can vouch for.
+  await pg`INSERT INTO juicefs_filesystem_recovery_epochs (namespace, incident_id, source_host_id, lease_id, state)
+           VALUES ('development', ${unique('inc')}, ${hostId}, ${unique('lease')}, 'repairing')`;
+  try {
+    const taken = await json(await post(orgId, `/v1/volumes/${volumeId}/barriers`, 'recovery-key-0001'));
+    expect(taken.body.state).toBe('pending');
+    await pg`UPDATE volume_barriers SET settle_deadline_at = now() - interval '1 second' WHERE id = ${taken.body.barrier_id}`;
+    await reconcileVolumeBarriers();
+    const after = await json(await get(orgId, `/v1/volumes/${volumeId}/barriers/${taken.body.barrier_id}`));
+    expect(after.body.state).toBe('uncertain');
+    expect(after.body.reason).toBe('storage_recovery_in_progress');
+  } finally {
+    await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
+  }
+});
+
+dbTest('a volume deleted under a pending receipt fails it', async () => {
+  const volumeId = await makeVolume();
+  await attach(volumeId, { host: staleHostId });
+  const taken = await json(await post(orgId, `/v1/volumes/${volumeId}/barriers`, 'deleted-key-0001'));
+  expect(taken.body.state).toBe('pending');
+
+  await pg`UPDATE volumes SET deleted_at = now(), state = 'deleted' WHERE id = ${volumeId}`;
+  await reconcileVolumeBarriers();
+
+  const [row] = await pg`SELECT state, reason FROM volume_barriers WHERE id = ${taken.body.barrier_id}`;
+  // There is no longer anything the receipt could describe. That is positive
+  // evidence, so it is `failed` — not `uncertain`, which would invite a retry.
+  expect(row).toMatchObject({ state: 'failed', reason: 'volume_deleted' });
+});
+
 dbTest('a poll may long-poll, and says when to come back', async () => {
   const volumeId = await makeVolume();
   await attach(volumeId, { host: staleHostId });
