@@ -1696,7 +1696,10 @@ func juicefsGitProjectRead(p juicefsGitRequest, mode string) (map[string]any, er
 	case "log":
 		args = []string{"log", "--format=%H%x09%ct%x09%s", "-n", "50", "refs/heads/" + p.Branch}
 	case "branches":
-		args = []string{"for-each-ref", "--format=%(refname:short)%x09%(objectname)", "refs/heads"}
+		// `for-each-ref` has its own format language, and %x09 is not part of
+		// it: the branch listing carried the four characters "%x09" where every
+		// caller expects the separator `log` above really does produce.
+		args = []string{"for-each-ref", "--format=%(refname:short)\t%(objectname)", "refs/heads"}
 	default:
 		return nil, errors.New("invalid canonical Git read mode")
 	}
