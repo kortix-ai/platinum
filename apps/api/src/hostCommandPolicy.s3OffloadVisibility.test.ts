@@ -31,6 +31,7 @@ import {
   s3OffloadVisibilityTimeoutS,
   backupUploadBudgetS,
   BACKUP_STAGING_HEADROOM_S,
+  OFFLOAD_COMPLETION_MARGIN_S,
   S3_OFFLOAD_OPS,
 } from './hostCommandPolicy';
 
@@ -42,6 +43,7 @@ const POLICY_TS = join(import.meta.dir, 'hostCommandPolicy.ts');
 const BACKUP_FLAT_VISIBILITY_S = 1800;
 
 const S3_GO = join(import.meta.dir, '../../../hosts/host-agent/internal/s3/s3.go');
+const OFFLOAD_DEADLINE_GO = join(import.meta.dir, '../../../hosts/host-agent/cmd/host-agent/offload_deadline.go');
 
 const GiB = 1024 * 1024 * 1024;
 
@@ -86,7 +88,7 @@ describe('backup visibility timeout vs the host upload budget', () => {
       expect(
         cp - host,
         `${name}: only ${cp - host}s of slack over the host budget, less than the ${BACKUP_STAGING_HEADROOM_S}s staging takes`,
-      ).toBeGreaterThanOrEqual(BACKUP_STAGING_HEADROOM_S);
+      ).toBeGreaterThanOrEqual(BACKUP_STAGING_HEADROOM_S + OFFLOAD_COMPLETION_MARGIN_S);
     }
   });
 
@@ -123,15 +125,54 @@ describe('backup visibility timeout vs the host upload budget', () => {
     expect(s3OffloadVisibilityTimeoutS(null, 100_000)).toBeLessThan(DEFAULT_BACKUP_INTERVAL_S);
   });
 
-  test('the measured backup size wins over the disk when both are present', () => {
-    // The upload moves the COMPRESSED tarball. Sizing a 9.07 GiB backup as if it
-    // were its 50 GiB rootfs would mint a deadline for bytes nobody sends.
-    const measured = s3OffloadVisibilityTimeoutS(9736955620, 50);
-    expect(measured).toBe(Math.max(
-      BACKUP_FLAT_VISIBILITY_S,
-      BACKUP_STAGING_HEADROOM_S + backupUploadBudgetS(9736955620),
-    ));
-    expect(measured).toBeLessThan(s3OffloadVisibilityTimeoutS(null, 50));
+  test('a sandbox that grew since its last backup is sized for the new object, not the old one', () => {
+    // The regression: a 9.07 GiB backup on a 20 GiB rootfs grows to 20 GiB. The
+    // CP used to size from the LAST object (1800 s) while the host sizes its
+    // upload from the object it is about to send (2048 s for the upload alone),
+    // so the reaper called a healthy upload dead mid-flight. The rootfs bounds
+    // the tarball, so the deadline must cover a full-disk object.
+    const lastBackup = 9736955620;
+    const grownTo = 20 * GiB;
+    const cp = s3OffloadVisibilityTimeoutS(lastBackup, 20);
+    const host = hostUploadBudgetS(grownTo);
+    expect(host, 'the host upload budget for the grown object').toBeGreaterThan(1800);
+    expect(
+      cp - host,
+      `${cp}s leaves ${cp - host}s over the host's ${host}s upload for staging and reporting`,
+    ).toBeGreaterThanOrEqual(BACKUP_STAGING_HEADROOM_S + OFFLOAD_COMPLETION_MARGIN_S);
+  });
+
+  test('the measured size still wins when it is larger than the rootfs ceiling', () => {
+    // An archive carries a memory image and any quarantined candidates, so an
+    // object larger than disk_gb is real and must not be sized down to it.
+    const bigger = 30 * GiB;
+    expect(s3OffloadVisibilityTimeoutS(bigger, 20)).toBe(s3OffloadVisibilityTimeoutS(bigger, null));
+    expect(s3OffloadVisibilityTimeoutS(bigger, 20)).toBeGreaterThan(s3OffloadVisibilityTimeoutS(null, 20));
+  });
+
+  test('an archive ceiling includes the memory image', () => {
+    const diskOnly = s3OffloadVisibilityTimeoutS(null, 14);
+    const withRam = s3OffloadVisibilityTimeoutS(null, 14, 16 * 1024);
+    expect(withRam).toBeGreaterThan(diskOnly);
+    expect(withRam - hostUploadBudgetS(30 * GiB)).toBeGreaterThanOrEqual(BACKUP_STAGING_HEADROOM_S + OFFLOAD_COMPLETION_MARGIN_S);
+  });
+
+  test('every object no larger than the rootfs ceiling fits, staging and reporting included', () => {
+    for (const diskGb of [1, 5, 10, 20, 40, 80, 200]) {
+      const cp = s3OffloadVisibilityTimeoutS(null, diskGb);
+      for (const frac of [0.1, 0.5, 0.9, 1.0]) {
+        const bytes = diskGb * GiB * frac;
+        const host = hostUploadBudgetS(bytes);
+        expect(cp - host, `${diskGb} GiB disk, object at ${frac * 100}%`)
+          .toBeGreaterThanOrEqual(BACKUP_STAGING_HEADROOM_S + OFFLOAD_COMPLETION_MARGIN_S);
+        // And the same holds whatever the last measured object was.
+        for (const lastFrac of [0.01, 0.5, 1.0]) {
+          const cpWithHistory = s3OffloadVisibilityTimeoutS(diskGb * GiB * lastFrac, diskGb);
+          expect(cpWithHistory - host, `${diskGb} GiB disk, last ${lastFrac * 100}%, now ${frac * 100}%`)
+            .toBeGreaterThanOrEqual(BACKUP_STAGING_HEADROOM_S + OFFLOAD_COMPLETION_MARGIN_S);
+        }
+      }
+    }
   });
 
   test('bigger backups never get less time than smaller ones', () => {
@@ -157,6 +198,13 @@ describe('the host constants this test transcribes', () => {
     const src = readFileSync(POLICY_TS, 'utf8');
     expect(src, `sandbox.backup's flat visibility timeout is no longer ${BACKUP_FLAT_VISIBILITY_S}`)
       .toContain(`'sandbox.backup':               { visibilityTimeoutS: ${BACKUP_FLAT_VISIBILITY_S},`);
+  });
+
+  test('the host reserves the same completion margin and bounds both uploads by the deadline', () => {
+    expect(existsSync(OFFLOAD_DEADLINE_GO), `${OFFLOAD_DEADLINE_GO} not found`).toBe(true);
+    const src = readFileSync(OFFLOAD_DEADLINE_GO, 'utf8');
+    expect(OFFLOAD_COMPLETION_MARGIN_S).toBe(180);
+    expect(src, 'offloadCompletionMargin changed in offload_deadline.go').toContain('const offloadCompletionMargin = 3 * time.Minute');
   });
 
   test('UploadBudget still uses the rate and bounds transcribed here', () => {
