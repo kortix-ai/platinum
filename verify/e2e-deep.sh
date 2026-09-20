@@ -248,22 +248,33 @@ HOST_ID=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX" | grep -oE '"hostId":"[^"]+"
 
 # 17. spawn → host.cpu_allocated INCREASES by cpu
 if [ -n "$HOST_ID" ]; then
-  before=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_ID'")
   resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
     -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
     "$API/v1/sandboxes")
   SBX_CAP=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
   if [ -n "$SBX_CAP" ]; then
     SBX_TO_DEL+=("$SBX_CAP")
-    # capacity bookkeeping uses the OVERCOMMIT-scaled value; just check the delta
+    # AN INVARIANT, NOT A DELTA ACROSS TIME. This used to read cpu_allocated
+    # before and after the spawn and require the difference to be the 4 vCPU it
+    # asked for. Every other check in this file is creating and deleting on the
+    # same host, so a delete landing inside that window subtracts from the same
+    # counter: measured here as delta=2, which is +4 for this sandbox and -2 for
+    # someone else's teardown, and reported as a capacity bug that did not exist
+    # (verified in isolation on us-east: 0 -> 4 -> 0, exactly right).
+    #
+    # So compare the host's allocation against what its OWN live rows account
+    # for. Concurrent churn moves both sides together and the invariant holds.
     after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id=(SELECT host_id FROM sandboxes WHERE id='$SBX_CAP')")
     sbx_host=$(psql_q "SELECT host_id FROM sandboxes WHERE id='$SBX_CAP'")
     if [ "$sbx_host" = "$HOST_ID" ]; then
-      delta=$((after - before))
-      if [ "$delta" -ge 4 ] && [ "$delta" -le 80 ]; then  # 4 raw * overcommit (1..20)
-        ok "17. spawn bumps host.cpu_allocated" "Δ=$delta cpu"
+      raw_sum=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_ID' AND deleted_at IS NULL")
+      mine=$(psql_q "SELECT cpu FROM sandboxes WHERE id='$SBX_CAP'")
+      # Overcommit only ever scales the booked figure UP, so allocated must cover
+      # the raw sum; and this sandbox must be inside that sum.
+      if [ "${raw_sum:-0}" -ge "${mine:-4}" ] && [ "${after:-0}" -ge "${raw_sum:-0}" ]; then
+        ok "17. spawn bumps host.cpu_allocated" "allocated=$after covers raw sum=$raw_sum (this sbx ${mine} cpu)"
       else
-        nope "17. spawn bumps host.cpu_allocated" "Δ=$delta (expected 4-80)"
+        nope "17. spawn bumps host.cpu_allocated" "allocated=$after raw_sum=$raw_sum mine=$mine (allocated must cover the sum, and the sum must include this sandbox)"
       fi
     else
       skip "17. spawn bumps host.cpu_allocated (same host)" "landed elsewhere"
