@@ -428,14 +428,20 @@ else
 fi
 rm -f /tmp/big-$RUN.bin /tmp/back-$RUN.bin
 
-# Shared volumes are a fleet-wide flag living in the GLOBAL config table — the
-# same row every region reads. With it off there is no share mount to test, and
-# scoring checks 24/43/44 as failures says "this region is broken" when the
-# feature is simply not turned on anywhere. Ask the control plane, then skip
-# with the reason instead of guessing from a 404.
-SHARES_ON=$(curl -sS --max-time 10 -H "$H" "$API/internal/admin/config.json" 2>/dev/null \
-  | tr '}' '\n' | grep 'flags.shared_volumes_enabled' | grep -c '"value":true')
-[ "${SHARES_ON:-0}" = "0" ] && SHARE_WHY="flags.shared_volumes_enabled=false (fleet-wide)"
+# ASK THE ENDPOINT, NOT A FLAG. These three exercise the virtio-fs per-sandbox
+# share, whose routes are commented out in apps/api/src/api/sandboxes.ts
+# ("DISABLED 2026-07-15 ... NOT registered"). This used to be gated on
+# flags.shared_volumes_enabled, which is a DIFFERENT feature — JuiceFS shared
+# volumes — and when that flag was turned on fleet-wide these three started
+# running against a feature that does not exist and reported the region broken.
+# A capability check asks the deployment what it actually serves, and starts
+# passing by itself the day someone uncomments the routes.
+SHARE_PROBE=$(curl -sS -o /dev/null -w '%{http_code}' -H "$H" "$API/v1/sandboxes/$SBX/share/info" 2>/dev/null || echo 000)
+if [ "$SHARE_PROBE" = "404" ] || [ "$SHARE_PROBE" = "000" ]; then
+  SHARES_ON=0; SHARE_WHY="virtio-fs share routes are not registered in this build (share/info -> $SHARE_PROBE)"
+else
+  SHARES_ON=1
+fi
 
 # 24. share PUT 10 MB to virtio-fs, GET back, bytewise equal
 if [ "${SHARES_ON:-0}" = "0" ]; then
