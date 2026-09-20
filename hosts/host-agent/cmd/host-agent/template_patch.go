@@ -313,10 +313,12 @@ func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, err
 // clones. The caller additionally holds backupPauseGate, serialising backups
 // with each other but never their tar/S3 work.
 func repairBackupRootfs(ext4Path string) (fsckOutcome, error) {
-	if !reflinkGate.acquireWithin(true, reflinkMaxWait) {
+	// Background class, so it takes the background deadline. It used to wait
+	// reflinkMaxWait — a foreground number — behind a bgCap of 1 shared with
+	// staging clones measured at p90 125 s and observed at 490 s.
+	if !reflinkGate.acquireWithin(true, reflinkBgMaxWait) {
 		inUse, bgInUse, fgWaiting := reflinkGate.stats()
-		return fsckOutcome{}, fmt.Errorf("backup rootfs integrity check waited %s for one of the host's %d disk slots (%d in flight, %d background, %d foreground queued): %w",
-			reflinkMaxWait, reflinkGate.cap, inUse, bgInUse, fgWaiting, errReflinkBusy)
+		return fsckOutcome{}, reflinkBusyErr("backup rootfs integrity check", reflinkBgMaxWait, inUse, bgInUse, fgWaiting)
 	}
 	defer reflinkGate.release(true)
 	return repairBackupRootfsWith(ext4Path, fsckExt4Idle)

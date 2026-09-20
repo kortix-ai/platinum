@@ -685,13 +685,37 @@ type snapshotMeta struct {
 // /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
 // the source sandbox is deleted). Source VM is killed afterwards.
-func snapshotTemplate(sandboxID, templateName string) (any, error) {
+func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID)
 	}
+
+	// EVERY exit from here on must actually release the VM, because the caller
+	// reports `state: "deleted"` for this sandbox whether we return an error or
+	// not (template.snapshot in main.go). Until 2026-09-07 no failure path did.
+	//
+	// Prod 2026-09-07 10:45:41 is what that costs. A warm-capture reflink was
+	// refused at its 60 s deadline, this function returned at the copy below,
+	// and the guest was left PAUSED with its IP, TAP, jail and rootfs still
+	// held — while the control plane recorded the sandbox as deleted and free to
+	// forget. No reaper collects it either: sweepOrphanCH only kills CH
+	// processes that are NOT in vms[], and this one still is, precisely because
+	// stopVM never ran. It survives until the host-agent restarts.
+	//
+	// The pause and CH-snapshot failures have the same shape and are worse —
+	// there the guest is left RUNNING under a row that says deleted, which is
+	// how one address ends up with two VMs on it (reaper.go). One defer covers
+	// all of them: the source sandbox is consumed by this operation on failure
+	// exactly as it is on success, which is what the caller has always told the
+	// control plane.
+	defer func() {
+		if err != nil {
+			stopVM(sandboxID)
+		}
+	}()
 
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	if err := os.RemoveAll(snapDir); err != nil {
@@ -707,12 +731,15 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	prepGuestForSnapshot(sandboxID)
 
 	start := time.Now()
-	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("pause: %w: %s", err, out)
+	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
+		return nil, fmt.Errorf("pause: %w: %s", perr, out)
 	}
-	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "snapshot", "file://"+snapDir).CombinedOutput(); err != nil {
-		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort
-		return nil, fmt.Errorf("snapshot: %w: %s", err, out)
+	if out, serr := exec.Command("ch-remote", "--api-socket", v.apiSock, "snapshot", "file://"+snapDir).CombinedOutput(); serr != nil {
+		// No resume here any more. Putting the guest back on its feet reads as
+		// kindness and is not: the caller reports this sandbox as deleted
+		// regardless, so a resumed guest is a VM serving traffic under a row
+		// that says it is gone. The defer above stops it instead.
+		return nil, fmt.Errorf("snapshot: %w: %s", serr, out)
 	}
 	snapMs := time.Since(start).Milliseconds()
 
@@ -721,8 +748,8 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	tplRootfs := filepath.Join(snapDir, "rootfs-template.ext4")
 	// Background: the source VM is killed immediately below, so nobody is waiting
 	// on this one.
-	if out, _, _, err := runReflink("warm-capture "+sandboxID, true, "cp", "--reflink=auto", srcRootfs, tplRootfs); err != nil {
-		return nil, fmt.Errorf("copy rootfs to template: %w: %s", err, out)
+	if out, _, _, cerr := runReflink("warm-capture "+sandboxID, true, "cp", "--reflink=auto", srcRootfs, tplRootfs); cerr != nil {
+		return nil, fmt.Errorf("copy rootfs to template: %w: %s", cerr, out)
 	}
 
 	// Write meta so future restores know the snapshot's guest IP/MAC.
