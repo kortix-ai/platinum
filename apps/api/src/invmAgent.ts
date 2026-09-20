@@ -1309,7 +1309,7 @@ export async function readWriteFileProxyAck(response: Response): Promise<{ ok: b
   } finally { finalize(); }
 }
 
-async function sendWriteFileSession(sess: Session, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
+async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
   const reader = body.getReader();
   let remaining = size;
   // A source that stops producing must not outlive the session: its deadline,
@@ -1317,7 +1317,7 @@ async function sendWriteFileSession(sess: Session, path: string, body: ReadableS
   const sessionEnded = sess.closed.then((e) => { throw e; });
   sessionEnded.catch(() => {});
   try {
-    await sess.send(jsonHeader({ op: 'write_file', path, size, mode }));
+    await sess.send(jsonHeader({ op, path, size, mode }));
     for (;;) {
       const next = await Promise.race([reader.read(), sessionEnded]);
       if (next.done) break;
@@ -1398,6 +1398,23 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
 // body, or a session write completing), so a slow link that keeps moving is
 // never cut before the ceiling. Buffered writes (writeFile) keep one absolute
 // deadline: they are small, and there is no progress to observe.
+/**
+ * Which guest verb carries a write.
+ *
+ * `replace_file` streams the bytes into a sibling temp file, fsyncs it and
+ * renames it over the destination, so a reader on a shared volume sees either
+ * the old file or the new one and never the zero-length window `write_file`
+ * opens with O_TRUNC. It is a SEPARATE verb, not a flag, so a guest agent that
+ * predates it answers `unknown op: replace_file` and the caller fails closed
+ * instead of silently getting the in-place write it asked not to have.
+ *
+ * Everything else about the exchange — the header shape, the payload framing,
+ * the ack, the size cap and the deadlines — is identical.
+ */
+export type WriteOp = 'write_file' | 'replace_file';
+export type WriteFileMode = { atomic?: boolean };
+const writeOp = (opts: WriteFileMode | undefined): WriteOp => (opts?.atomic ? 'replace_file' : 'write_file');
+
 export const WRITE_FILE_IDLE_MS = 120_000;
 export const WRITE_FILE_CEILING_MS = 300_000;
 export type WriteFileLimits = { idleMs?: number; ceilingMs?: number };
@@ -1504,8 +1521,15 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
  * `body` must yield exactly `size` bytes; it is consumed or cancelled on every
  * path, and `signal` aborts the upload. `timeoutMs` bounds the connect and the
  * ack wait; the payload is bounded by the idle and ceiling limits above.
+ *
+ * `opts.atomic` sends `replace_file` instead (see WriteOp): the destination is
+ * never opened in place, so a concurrent reader — on a shared volume, another
+ * sandbox, possibly on another host — never sees a truncated or half-written
+ * file. The spool above is still what guarantees the guest receives a complete
+ * body; atomicity is about what OTHER readers observe while it arrives.
  */
-export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}): Promise<void> {
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<void> {
+  const op = writeOp(opts);
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) {
     body.cancel().catch(() => {});
     throw new Error(`invalid write_file size ${size}`);
@@ -1518,7 +1542,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     try { assertWriteFitsTransport(size); }
     catch (error) { body.cancel(error).catch(() => {}); throw error; }
     const deadline = streamedWriteDeadline(size, timeoutMs, limits);
-    const upload = prefixedStream(jsonHeader({ op: 'write_file', path, size, mode }), body, size, {
+    const upload = prefixedStream(jsonHeader({ op, path, size, mode }), body, size, {
       onBytes: (n) => deadline.progress(n),
       onEnd: () => deadline.payloadSent(),
     });
@@ -1535,7 +1559,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
   sess.clearDeadline();
   const deadline = streamedWriteDeadline(size, timeoutMs, limits);
   deadline.start(() => sess.close());
-  try { await sendWriteFileSession(sess, path, body, size, mode, deadline); }
+  try { await sendWriteFileSession(sess, op, path, body, size, mode, deadline); }
   finally { deadline.stop(); sess.close(); }
 }
 

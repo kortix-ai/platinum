@@ -16,6 +16,7 @@ import pytest
 import platinum
 from platinum import (
     AsyncPlatinum,
+    AtomicReplaceUnsupportedError,
     AsyncProcess,
     AsyncSandbox,
     AuthenticationError,
@@ -607,6 +608,107 @@ def test_files_delete_recurse_param():
     assert seen[0].get("recurse") == "true"
     sbx.files.delete("/tmp/f")
     assert "recurse" not in seen[1]
+
+
+def test_files_write_atomic_uses_its_own_route():
+    seen = []
+    def handler(req):
+        seen.append((req.url.path, dict(req.url.params), req.read()))
+        return httpx.Response(200, json={"ok": True})
+    dn = make_client(handler)
+    sbx = Sandbox(dn, "sbx_1")
+    sbx.files.write("/tmp/f", b"hi")
+    sbx.files.write("/tmp/f", b"hi", atomic=False)
+    sbx.files.write("/tmp/f", b"hi", atomic=True)
+    sbx.files.replace_file("/tmp/f", b"hi")
+    # A DIFFERENT path, not a query flag: an old control plane would ignore the
+    # flag and answer a plain in-place write with 200.
+    assert seen[0][0] == "/v1/sandboxes/sbx_1/files"
+    assert seen[1][0] == "/v1/sandboxes/sbx_1/files"
+    assert seen[2][0] == "/v1/sandboxes/sbx_1/files/atomic"
+    # And neither path grows a new query key.
+    assert "atomic" not in seen[0][1]
+    assert "atomic" not in seen[2][1]
+    # replace_file IS write(atomic=True) — same route, params and body.
+    assert seen[3] == seen[2]
+
+
+def test_files_replace_file_raises_on_a_control_plane_without_the_route():
+    # Exactly what a CP that predates atomic replace does: /files answers 200,
+    # /files/atomic does not exist at all.
+    seen = []
+    def handler(req):
+        seen.append(req.url.path)
+        if req.url.path.endswith("/files/atomic"):
+            return httpx.Response(404, json={"error": "no such route", "code": "not_found"})
+        return httpx.Response(200, json={"ok": True})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    with pytest.raises(AtomicReplaceUnsupportedError) as e:
+        sbx.files.replace_file("/tmp/f", b"hi")
+    assert e.value.status == 404 and e.value.code == "atomic_replace_unsupported"
+    with pytest.raises(AtomicReplaceUnsupportedError):
+        sbx.files.write("/tmp/f", b"hi", atomic=True)
+    # The point of the design: nothing was written in place behind the caller's
+    # back, because the request could not be mistaken for a plain one.
+    assert all(p.endswith("/files/atomic") for p in seen)
+    # The plain write still works against that same old control plane.
+    sbx.files.write("/tmp/f", b"hi")
+    assert seen[-1] == "/v1/sandboxes/sbx_1/files"
+
+
+def test_files_atomic_keeps_a_missing_sandbox_a_not_found():
+    def handler(req):
+        return httpx.Response(404, json={"error": "sandbox not found", "code": "sandbox_not_found"})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    with pytest.raises(NotFoundError) as e:
+        sbx.files.replace_file("/tmp/f", b"hi")
+    assert not isinstance(e.value, AtomicReplaceUnsupportedError)
+
+
+def test_files_replace_file_surfaces_the_old_agent_conflict():
+    def handler(req):
+        return httpx.Response(409, json={
+            "error": "this sandbox's in-VM agent predates atomic replace",
+            "code": "atomic_write_unsupported",
+            "agent_error": "unknown op: replace_file",
+        })
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    with pytest.raises(ConflictError) as e:
+        sbx.files.replace_file("/tmp/f", b"hi")
+    assert e.value.code == "atomic_write_unsupported"
+
+
+def test_async_files_write_atomic_uses_its_own_route():
+    async def main():
+        seen = []
+        def handler(req):
+            seen.append((req.url.path, dict(req.url.params), req.read()))
+            return httpx.Response(200, json={"ok": True})
+        async with make_async_client(handler) as dn:
+            sbx = AsyncSandbox(dn, "sbx_1")
+            await sbx.files.write("/tmp/f", b"hi")
+            await sbx.files.write("/tmp/f", b"hi", atomic=True)
+            await sbx.files.replace_file("/tmp/f", b"hi")
+        assert seen[0][0] == "/v1/sandboxes/sbx_1/files"
+        assert seen[1][0] == "/v1/sandboxes/sbx_1/files/atomic"
+        assert "atomic" not in seen[1][1]
+        assert seen[2] == seen[1]
+    run(main())
+
+
+def test_async_files_replace_file_raises_on_a_control_plane_without_the_route():
+    async def main():
+        def handler(req):
+            if req.url.path.endswith("/files/atomic"):
+                return httpx.Response(404, json={"error": "no such route", "code": "not_found"})
+            return httpx.Response(200, json={"ok": True})
+        async with make_async_client(handler) as dn:
+            sbx = AsyncSandbox(dn, "sbx_1")
+            with pytest.raises(AtomicReplaceUnsupportedError):
+                await sbx.files.replace_file("/tmp/f", b"hi")
+            # The plain write is unaffected by the missing route.
+            await sbx.files.write("/tmp/f", b"hi")
+    run(main())
 
 
 def test_files_exists():
