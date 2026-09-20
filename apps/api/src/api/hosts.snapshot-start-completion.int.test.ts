@@ -101,8 +101,10 @@ const running = (sandboxId: string, commandId: string, result?: unknown) => comp
   sandboxStateUpdate: { sandboxId, state: 'running', internalIp: '10.42.7.9' },
 });
 
+// A staging host agent (the only kind the control plane replays a failed fetch
+// for) marks the completion; these cases exercise the fences behind that gate.
 const failed = (sandboxId: string, commandId: string, errorMessage: string) => complete(hostId, {
-  commandId, status: 'failed', errorMessage,
+  commandId, status: 'failed', errorMessage, result: { snapshotRestoreStaged: true },
   sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage },
 });
 

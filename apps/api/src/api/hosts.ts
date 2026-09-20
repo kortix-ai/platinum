@@ -976,13 +976,26 @@ function snapshotStartRefs(op: string | undefined, payload: unknown): SnapshotSt
 const PERMANENT_SNAPSHOT_FETCH_FAILURE =
   /NoSuchKey|not found|does not exist|no such key|invalid immutable|immutable resume|descriptor ETag mismatch|descriptor exceeds|descriptor decode|sidecar (?:size|sha256) mismatch|sidecar exceeds|sidecar tar missing|staged snapshot validation/i;
 
+// ONLY A HOST THAT STAGES ITS RESTORE MAY BE ASKED TO RETRY IT. An agent that
+// predates staged publication untars the sidecar (stop-meta.json) straight into
+// the live stop-snap directory before rootfs and memory materialize, and never
+// removes it on failure. Its next start sees stop-meta.json, skips the fetch and
+// resumes over whatever partial rootfs.ext4 / memory-ranges the failed fetch
+// left. A staging agent says so on the failed completion; an agent that does
+// not keeps the one-shot behaviour (failed-start) it has always had.
+function hostStagesSnapshotRestore(result: unknown): boolean {
+  return (result as any)?.snapshotRestoreStaged === true;
+}
+
 export function retryableSnapshotStartRefs(
   op: string | undefined,
   errorMessage: string | undefined,
   payload: unknown,
+  result?: unknown,
 ): SnapshotStartRetryRefs | null {
   if (!(errorMessage?.startsWith('snap fetch before start:') ||
         errorMessage?.startsWith('recover interrupted stop snapshot restore:'))) return null;
+  if (!hostStagesSnapshotRestore(result)) return null;
   if (PERMANENT_SNAPSHOT_FETCH_FAILURE.test(errorMessage)) return null;
   return snapshotStartRefs(op, payload);
 }
@@ -3509,7 +3522,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
-      ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload)
+      ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload, body.result)
       : null;
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
       : snapshotStartRetryRefs ? 2
