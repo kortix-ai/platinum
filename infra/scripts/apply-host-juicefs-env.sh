@@ -24,9 +24,17 @@ required=(PT_JUICEFS_VOLUMES_ENABLED PT_JUICEFS_ENVIRONMENT PT_JUICEFS_BOOTSTRAP
 # of the object-data prefix. They are allowed here so that enabling the backup,
 # nominating its owner host, or moving it to a separate bucket is configuration
 # rather than a code change.
+# The storage-node read-through keys are OPTIONAL and ALL-OR-NONE: a host with
+# none of them mounts exactly as it does today, and a host with all four sends
+# this mount's object traffic through a storage node on the tailnet. They are
+# per-host rather than fleet-wide because `--bucket` is fixed at mount time —
+# only some hosts have a node near them, and changing the answer costs a
+# remount. See infra/scripts/juicefs-mount.sh for the blast radius.
 allowed=("${required[@]}" PT_JUICEFS_FILESYSTEM_UUID PT_JUICEFS_GIT_WORKSPACES_ENABLED PT_JUICEFS_TRASH_DAYS PT_JUICEFS_TRASH_DAYS_APPLY \
   PT_JUICEFS_META_BACKUP_ENABLED PT_JUICEFS_META_BACKUP_OWNER PT_JUICEFS_META_BACKUP_BUCKET PT_JUICEFS_META_BACKUP_PREFIX \
-  PT_JUICEFS_META_BACKUP_RETENTION_DAYS PT_JUICEFS_META_BACKUP_RETENTION_MIN)
+  PT_JUICEFS_META_BACKUP_RETENTION_DAYS PT_JUICEFS_META_BACKUP_RETENTION_MIN \
+  PT_JUICEFS_S3_READ_VIA PT_JUICEFS_S3_READ_VIA_ACCESS_KEY PT_JUICEFS_S3_READ_VIA_SECRET_KEY PT_JUICEFS_S3_READ_VIA_CA_FILE)
+read_via_keys=(PT_JUICEFS_S3_READ_VIA PT_JUICEFS_S3_READ_VIA_ACCESS_KEY PT_JUICEFS_S3_READ_VIA_SECRET_KEY PT_JUICEFS_S3_READ_VIA_CA_FILE)
 meta_backup_keys=(PT_JUICEFS_META_BACKUP_ENABLED PT_JUICEFS_META_BACKUP_OWNER PT_JUICEFS_META_BACKUP_BUCKET PT_JUICEFS_META_BACKUP_PREFIX \
   PT_JUICEFS_META_BACKUP_RETENTION_DAYS PT_JUICEFS_META_BACKUP_RETENTION_MIN)
 
@@ -58,6 +66,17 @@ validate_systemd_value() {
     PT_JUICEFS_S3_BUCKET) [[ "$val" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{1,253}$ ]] ;;
     PT_JUICEFS_S3_PREFIX) [[ "$val" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$val" != /* ]] && [[ "$val" != */ ]] && [[ "$val" != *//* ]] ;;
     PT_JUICEFS_S3_ACCESS_KEY|PT_JUICEFS_S3_SECRET_KEY) [[ "$val" =~ ^[A-Za-z0-9+/=_-]+$ ]] ;;
+    # Tailnet-only, TLS-only, explicit port. A storage node terminates an S3
+    # endpoint for other machines on a self-signed leaf; `http://` would make
+    # the pinned CA meaningless, and an address outside 100.64.0.0/10 is one
+    # this fleet has no private path to. The port is explicit because the agent
+    # runs unprivileged and cannot bind 443.
+    PT_JUICEFS_S3_READ_VIA) [[ "$val" =~ ^https://100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+:[0-9]{4,5}$ ]] ;;
+    PT_JUICEFS_S3_READ_VIA_ACCESS_KEY|PT_JUICEFS_S3_READ_VIA_SECRET_KEY) [[ "$val" =~ ^[A-Za-z0-9+/=_-]+$ ]] ;;
+    # Absolute, no `//`, no trailing slash: the mount helper hands it to the Go
+    # client as SSL_CERT_FILE and a relative path would resolve against
+    # whatever directory systemd happened to start the unit in.
+    PT_JUICEFS_S3_READ_VIA_CA_FILE) [[ "$val" =~ ^(/[A-Za-z0-9._-]+)+$ ]] ;;
     PT_JUICEFS_MOUNT_ROOT) [[ "$val" =~ ^/var/lib/platinum/juicefs/(dev|staging|prod)$ ]] ;;
     PT_JUICEFS_CACHE_DIR) [[ "$val" =~ ^/var/lib/platinum/juicefs/cache/[A-Za-z0-9._-]+$ ]] ;;
     PT_JUICEFS_LOG_DIR) [[ "$val" =~ ^/var/lib/platinum/juicefs/log/[A-Za-z0-9._-]+$ ]] ;;
@@ -153,6 +172,12 @@ elif [ "$enabled" = 1 ]; then
   # prefix. A bucket URL suffix is ignored by the driver, so accept only the
   # explicit one-to-one representation of that real namespace.
   [ "$(value_of PT_JUICEFS_S3_PREFIX)" = "$(value_of PT_JUICEFS_FILESYSTEM_NAME)" ] || { echo 'PT_JUICEFS_S3_PREFIX must equal PT_JUICEFS_FILESYSTEM_NAME for JuiceFS CE' >&2; exit 2; }
+  read_via_present=0
+  for key in "${read_via_keys[@]}"; do if has_key "$key"; then read_via_present=$((read_via_present + 1)); fi; done
+  if [ "$read_via_present" -ne 0 ] && [ "$read_via_present" -ne "${#read_via_keys[@]}" ]; then
+    echo "PT_JUICEFS_S3_READ_VIA_* is all-or-none: supply ${read_via_keys[*]} together, or none of them" >&2
+    exit 2
+  fi
   filesystem_name=$(value_of PT_JUICEFS_FILESYSTEM_NAME)
   [[ "$filesystem_name" =~ ^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$ ]] || {
     echo 'PT_JUICEFS_FILESYSTEM_NAME must be 3-63 lowercase letters, digits, or hyphens' >&2; exit 2;
@@ -237,7 +262,7 @@ else
     # `if`, not `has_key ... && printf`: this is the LAST statement in the
     # redirected group, and an AND-OR list whose final iteration finds no key
     # would make the whole group exit non-zero under `set -e`.
-    for key in "${meta_backup_keys[@]}"; do
+    for key in "${meta_backup_keys[@]}" "${read_via_keys[@]}"; do
       if has_key "$key"; then printf '%s=%s\n' "$key" "$(value_of "$key")"; fi
     done
   } >"$dest.tmp"

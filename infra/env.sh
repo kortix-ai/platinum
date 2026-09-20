@@ -296,6 +296,17 @@ if (new Set(volumeNamespaces).size !== volumeNamespaces.length) {
 // that representation where the decrypted lane profile is available,
 // and reject overlap with the CAS or object-FUSE namespace in the same store.
 const overlapsNamespace = (a, b) => !!a && !!b && (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
+// The optional per-host storage-node read-through. All four or none of them,
+// and the endpoint is tailnet-only and TLS-only: the node presents a
+// self-signed leaf pinned by _CA_FILE, so `http://` would silence the pin, and
+// an address outside 100.64.0.0/10 is one no compute host has a private path
+// to. See infra/scripts/juicefs-mount.sh for what the override actually does.
+const juicefsReadViaKeys = [
+  'PT_JUICEFS_S3_READ_VIA', 'PT_JUICEFS_S3_READ_VIA_ACCESS_KEY',
+  'PT_JUICEFS_S3_READ_VIA_SECRET_KEY', 'PT_JUICEFS_S3_READ_VIA_CA_FILE', // gitleaks:allow -- configuration key names only
+];
+const JUICEFS_READ_VIA_RE = /^https:\/\/100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+:[0-9]{4,5}$/;
+const JUICEFS_READ_VIA_CA_RE = /^(\/[A-Za-z0-9._-]+)+$/;
 const juicefsKeys = [
   'PT_JUICEFS_ENVIRONMENT', 'PT_JUICEFS_META_URL', 'PT_JUICEFS_META_PASSWORD',
   'PT_JUICEFS_META_TLS_CA_BASE64', 'PT_JUICEFS_META_TLS_CA_SHA256',
@@ -331,6 +342,17 @@ for (let i = 0; i < envs.length; i++) {
   if (!physicalPrefix || physicalPrefix !== filesystemName) {
     errors.push('dev.PT_JUICEFS_S3_PREFIX must equal PT_JUICEFS_FILESYSTEM_NAME because it is the CE physical object namespace');
     continue;
+  }
+  const readViaPresent = juicefsReadViaKeys.filter((key) => String(env[key] ?? '').trim());
+  if (readViaPresent.length && readViaPresent.length !== juicefsReadViaKeys.length) {
+    errors.push(`${name}.PT_JUICEFS_S3_READ_VIA_* is all-or-none: supply ${juicefsReadViaKeys.join(', ')} together, or none of them`);
+  } else if (readViaPresent.length) {
+    if (!JUICEFS_READ_VIA_RE.test(String(env.PT_JUICEFS_S3_READ_VIA).trim())) {
+      errors.push(`${name}.PT_JUICEFS_S3_READ_VIA must be an https tailnet (100.64.0.0/10) host:port`);
+    }
+    if (!JUICEFS_READ_VIA_CA_RE.test(String(env.PT_JUICEFS_S3_READ_VIA_CA_FILE).trim())) {
+      errors.push(`${name}.PT_JUICEFS_S3_READ_VIA_CA_FILE must be an absolute path`);
+    }
   }
   if (env.PT_JUICEFS_S3_BUCKET === env.PT_S3_BUCKET) {
     errors.push('dev.PT_JUICEFS_S3_BUCKET must differ from PT_S3_BUCKET');
@@ -645,6 +667,25 @@ if (!/^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$/.test(String(env.PT_JUICEFS_FILESYSTEM
 if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(env.PT_JUICEFS_S3_PROJECT_ID).trim())) {
   throw new Error('PT_JUICEFS_S3_PROJECT_ID must be a lowercase Scaleway project UUID');
 }
+// The per-host storage-node read-through: optional, all-or-none, tailnet-only.
+// Rendered into the carrier when present so pointing one host's mount at a node
+// is a configuration change rather than a hand-edit of /etc/platinum.
+const readViaKeys = [
+  'PT_JUICEFS_S3_READ_VIA', 'PT_JUICEFS_S3_READ_VIA_ACCESS_KEY',
+  'PT_JUICEFS_S3_READ_VIA_SECRET_KEY', 'PT_JUICEFS_S3_READ_VIA_CA_FILE', // gitleaks:allow -- configuration key names only
+];
+const readViaPresent = readViaKeys.filter((key) => String(env[key] ?? '').trim());
+if (readViaPresent.length && readViaPresent.length !== readViaKeys.length) {
+  throw new Error(`PT_JUICEFS_S3_READ_VIA_* is all-or-none: supply ${readViaKeys.join(', ')} together, or none of them`);
+}
+if (readViaPresent.length) {
+  if (!/^https:\/\/100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+:[0-9]{4,5}$/.test(String(env.PT_JUICEFS_S3_READ_VIA).trim())) {
+    throw new Error('PT_JUICEFS_S3_READ_VIA must be an https tailnet (100.64.0.0/10) host:port');
+  }
+  if (!/^(\/[A-Za-z0-9._-]+)+$/.test(String(env.PT_JUICEFS_S3_READ_VIA_CA_FILE).trim())) {
+    throw new Error('PT_JUICEFS_S3_READ_VIA_CA_FILE must be an absolute path');
+  }
+}
 const trimPrefix = (value) => String(value ?? '').trim().replace(/^\/+|\/+$/g, '');
 const namespacesOverlap = (a, b) => !!a && !!b && (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
 const jfsPrefix = trimPrefix(env.PT_JUICEFS_S3_PREFIX);
@@ -681,7 +722,7 @@ if (configuredVolume === volumeKeys.length && sameStore(env.PT_VOLUME_S3_ENDPOIN
   throw new Error('JuiceFS physical filesystem-name prefix overlaps the object-FUSE Shared Volume namespace');
 }
 const metaBackupKeys = ['PT_JUICEFS_META_BACKUP_ENABLED', 'PT_JUICEFS_META_BACKUP_BUCKET', 'PT_JUICEFS_META_BACKUP_PREFIX', 'PT_JUICEFS_META_BACKUP_RETENTION_DAYS', 'PT_JUICEFS_META_BACKUP_RETENTION_MIN'];
-for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID', 'PT_JUICEFS_TRASH_DAYS', ...metaBackupKeys]) {
+for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID', 'PT_JUICEFS_TRASH_DAYS', ...metaBackupKeys, ...readViaKeys]) {
   const value = String(env[key] ?? '');
   if (value && /[\r\n\0]/.test(value)) throw new Error(`${key} contains an unsafe control character`);
 }
@@ -691,6 +732,7 @@ if (String(env.PT_JUICEFS_FILESYSTEM_UUID ?? '')) lines.push(`PT_JUICEFS_FILESYS
 if (String(env.PT_JUICEFS_GIT_WORKSPACES_ENABLED ?? '')) lines.push(`PT_JUICEFS_GIT_WORKSPACES_ENABLED=${env.PT_JUICEFS_GIT_WORKSPACES_ENABLED}`);
 if (String(env.PT_JUICEFS_TRASH_DAYS ?? '')) lines.push(`PT_JUICEFS_TRASH_DAYS=${env.PT_JUICEFS_TRASH_DAYS}`);
 for (const key of metaBackupKeys) { if (String(env[key] ?? '')) lines.push(`${key}=${env[key]}`); }
+for (const key of readViaKeys) { if (String(env[key] ?? '')) lines.push(`${key}=${env[key]}`); }
 fs.writeFileSync(output, `${lines.join('\n')}\n`, { mode: 0o600 });
 fs.chmodSync(output, 0o600);
 NODE
