@@ -18,6 +18,21 @@ function numberOrZero(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
+/**
+ * HAS THIS VOLUME'S USAGE EVER BEEN MEASURED?
+ *
+ * The usage columns are NOT NULL with a default of 0, so a volume that has
+ * never been sampled is indistinguishable in the row from one that is empty.
+ * The timestamp is the only thing that tells them apart, and each engine
+ * stamps its own: a JuiceFS reading lands with `usage_reconciled_at` (the
+ * public "last COMPLETED reconciliation" stamp), and every other engine's
+ * observable accounting lands with `usage_updated_at`. No stamp means no
+ * reading has ever completed.
+ */
+function volumeUsageMeasured(row: any): boolean {
+  return (rowDriver(row) === 'juicefs' ? row.usageReconciledAt : row.usageUpdatedAt) != null;
+}
+
 /** 2^30 bytes. `size_gb` has always meant GiB; this is that multiplier. */
 export const VOLUME_GIB_BYTES = 1024 ** 3;
 
@@ -77,6 +92,12 @@ export function publicVolumePlacement(row: any): { pinned: boolean; reason?: str
 export function publicVolume(row: any) {
   const driver = rowDriver(row);
   const sizeGib = numberOrZero(row.sizeGb);
+  // "Never measured" is reported as null, never as 0. A 0 here is a number a
+  // customer can build on -- "my volume is empty", "0% of my quota" -- and it
+  // was being published for volumes holding gigabytes, for as long as nothing
+  // had sampled them. null cannot be mistaken for a reading.
+  const measured = volumeUsageMeasured(row);
+  const measuredNumber = (value: unknown) => (measured ? numberOrZero(value) : null);
   return {
     id: row.id,
     name: row.name,
@@ -109,11 +130,13 @@ export function publicVolume(row: any) {
     mount_path: row.mountPath ?? null,
     attachment_count: numberOrZero(row.activeAttachmentCount ?? row.attachmentCount),
     attachments: Array.isArray(row.attachments) ? row.attachments.map(publicVolumeAttachment) : [],
-    usage_bytes: numberOrZero(row.usageBytes),
+    usage_bytes: measuredNumber(row.usageBytes),
     inode_quota: row.inodeQuota == null ? null : numberOrZero(row.inodeQuota),
-    usage_inodes: numberOrZero(row.usageInodes),
-    usage_drift_bytes: numberOrZero(row.usageDriftBytes),
-    usage_drift_inodes: numberOrZero(row.usageDriftInodes),
+    usage_inodes: measuredNumber(row.usageInodes),
+    // Drift is the correction the last reading applied to the published
+    // number. With no reading there is no correction, so it is unknown too.
+    usage_drift_bytes: measuredNumber(row.usageDriftBytes),
+    usage_drift_inodes: measuredNumber(row.usageDriftInodes),
     usage_reconciled_at: iso(row.usageReconciledAt),
     generation: numberOrZero(row.generation) || 1,
     write_locked: row.writeLocked === true,

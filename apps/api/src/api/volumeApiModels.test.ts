@@ -147,3 +147,74 @@ test('the durability vocabulary never names a storage implementation', () => {
     for (const banned of ['juicefs', 'lix', 'virtiofs', 'object_fuse']) expect(text).not.toContain(banned);
   }
 });
+
+// A JuiceFS volume holding 1.5 GiB reported usage_bytes 0 with
+// usage_reconciled_at null, because the usage columns are NOT NULL DEFAULT 0
+// and nothing had ever sampled the volume. A customer asking "how full is my
+// volume?" read 0 for a full volume. Unknown is not zero.
+test('usage a volume has never had measured reads as null, never as 0', () => {
+  const body = publicVolume({
+    id: 'vol_never', name: 'unsampled', type: 'shared', driver: 'juicefs',
+    sizeGb: 10, state: 'available', inodeQuota: 100000,
+    // Exactly what the database hands back for a volume no reconciliation has
+    // ever completed for: the column defaults, and a null stamp.
+    usageBytes: 0, usageInodes: 0, usageDriftBytes: 0, usageDriftInodes: 0,
+    usageReconciledAt: null, usageUpdatedAt: null,
+    createdAt: new Date('2026-09-20T00:00:00Z'),
+  });
+  expect(body.usage_reconciled_at).toBeNull();
+  expect(body.usage_bytes).toBeNull();
+  expect(body.usage_inodes).toBeNull();
+  expect(body.usage_drift_bytes).toBeNull();
+  expect(body.usage_drift_inodes).toBeNull();
+  // The fields are still PRESENT. An omitted field reads as "this build does
+  // not have usage"; null says the reading has not happened yet.
+  for (const field of ['usage_bytes', 'usage_inodes', 'usage_drift_bytes', 'usage_drift_inodes']) {
+    expect(Object.keys(body)).toContain(field);
+  }
+  // Declared capacity is not a measurement and is unaffected.
+  expect(body.capacity).toEqual({ gib: 10, bytes: 10737418240 });
+  expect(body.inode_quota).toBe(100000);
+});
+
+test('a volume that HAS been reconciled reports its real numbers', () => {
+  const body = publicVolume({
+    id: 'vol_measured', name: 'sampled', type: 'shared', driver: 'juicefs',
+    sizeGb: 10, state: 'available', inodeQuota: 100000,
+    usageBytes: 1616117760, usageInodes: 4211,
+    usageDriftBytes: 1616117760, usageDriftInodes: 4211,
+    usageReconciledAt: new Date('2026-09-20T12:00:00Z'),
+    usageUpdatedAt: new Date('2026-09-20T12:00:00Z'),
+    createdAt: new Date('2026-09-20T00:00:00Z'),
+  });
+  expect(body.usage_bytes).toBe(1616117760);
+  expect(body.usage_inodes).toBe(4211);
+  expect(body.usage_reconciled_at).toBe('2026-09-20T12:00:00.000Z');
+  // An empty volume that HAS been measured still reports 0 -- that 0 is a
+  // reading, and it must stay distinguishable from the null above.
+  const empty = publicVolume({
+    id: 'vol_empty', name: 'empty', type: 'shared', driver: 'juicefs', sizeGb: 1,
+    state: 'available', usageBytes: 0, usageInodes: 0,
+    usageReconciledAt: new Date('2026-09-20T12:00:00Z'),
+  });
+  expect(empty.usage_bytes).toBe(0);
+  expect(empty.usage_inodes).toBe(0);
+});
+
+test('a volume whose usage is measured without a reconcile stamp keeps its reading', () => {
+  // Object-backed and Local rows never carry usage_reconciled_at: their
+  // observable accounting is stamped with usage_updated_at instead. Gating
+  // those on the JuiceFS stamp alone would blank a usage they really have.
+  const measured = publicVolume({
+    id: 'vol_obj', name: 'objects', type: 'shared', driver: 'object_fuse', sizeGb: 5,
+    state: 'available', usageBytes: 4096, objectCount: 3,
+    usageUpdatedAt: new Date('2026-09-20T12:00:00Z'), usageReconciledAt: null,
+  });
+  expect(measured.usage_bytes).toBe(4096);
+  // And one that has never been accounted at all is still unknown.
+  const never = publicVolume({
+    id: 'vol_obj_new', name: 'objects-new', type: 'shared', driver: 'object_fuse', sizeGb: 5,
+    state: 'available', usageBytes: 0, usageUpdatedAt: null, usageReconciledAt: null,
+  });
+  expect(never.usage_bytes).toBeNull();
+});
