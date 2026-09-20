@@ -1471,7 +1471,11 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{id}/files': [q('path'), q('cursor'), q('limit', 'integer')],
   'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
-  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
+  // atomic=true writes through a temp file + rename in the guest instead of
+  // truncating the destination in place — the difference a second reader of a
+  // shared volume can see. 409 atomic_write_unsupported if the guest agent
+  // predates it.
+  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode'), q('atomic', 'boolean')],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
   'GET /v1/sandboxes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/sandboxes/{id}/files/list': [q('path')],

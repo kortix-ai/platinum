@@ -2302,6 +2302,7 @@ export interface operations {
             query: {
                 path: string;
                 mode?: string;
+                atomic?: boolean;
             };
             header?: never;
             path: {

@@ -3519,6 +3519,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "atomic",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "security": [

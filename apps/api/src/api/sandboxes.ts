@@ -4927,6 +4927,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
     }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+    // atomic=true swaps the guest's in-place write for a temp-file-plus-rename
+    // (replace_file). It matters on a volume mounted by more than one sandbox:
+    // an in-place write is observable by every other reader as a zero-length or
+    // half-written file, and two writers to one path tear each other's bytes,
+    // with both writes returning success. Opt-in, because the replace brings
+    // real behavioural differences with it — see handleReplaceFile in the guest
+    // agent (a symlink becomes a regular file, hard links keep the old bytes,
+    // ownership is not inherited).
+    const atomic = c.req.query('atomic') === 'true';
     const signal = c.req.raw.signal;
     let spool: FileUploadSpool | undefined;
     let upload: ReadableStream<Uint8Array> | undefined;
@@ -4937,9 +4946,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // would corrupt an existing file.
       spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
       upload = await spool.openReadable();
-      await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal);
-      return c.json({ ok: true, size: spool.size, mode: mode.toString(8) });
+      await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal, {}, { atomic });
+      return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
     } catch (e: any) {
+      // A guest that predates replace_file answers `unknown op: replace_file`.
+      // Nothing is broken — the request reached a healthy agent that does not
+      // implement the verb — so this is a 409 the caller can act on, never a
+      // 500, and never a quiet fall back to the in-place write it refused.
+      if (atomic && isUnknownOpError({ ok: false, error: e?.message ?? String(e) })) {
+        return err(c, 409, 'atomic_write_unsupported',
+          "this sandbox's in-VM agent predates atomic replace, so atomic=true is not available on it — "
+          + 'rebuild the template (or upgrade the agent in this guest) to use it. A plain write is unaffected.',
+          { agent_error: (e?.message ?? String(e)).trim() });
+      }
       if (e instanceof WriteTooLargeForTransport) return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
       if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
       if (e instanceof FileUploadLengthMismatch) return c.json({ error: e.message, code: 'content_length_mismatch' }, 400);
