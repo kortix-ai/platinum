@@ -1462,9 +1462,12 @@
             }
           },
           "usage_bytes": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 0,
-            "description": "Observed data-root bytes. For JuiceFS this is the reconciled logical byte count."
+            "description": "Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero."
           },
           "inode_quota": {
             "type": [
@@ -1475,17 +1478,26 @@
             "description": "JuiceFS logical inode hard quota; null for Local and object-FUSE volumes."
           },
           "usage_inodes": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 0,
-            "description": "Reconciled JuiceFS logical inode count."
+            "description": "Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume."
           },
           "usage_drift_bytes": {
-            "type": "integer",
-            "description": "Latest JuiceFS logical-byte reconciliation drift."
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed."
           },
           "usage_drift_inodes": {
-            "type": "integer",
-            "description": "Latest JuiceFS logical-inode reconciliation drift."
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed."
           },
           "usage_reconciled_at": {
             "type": [

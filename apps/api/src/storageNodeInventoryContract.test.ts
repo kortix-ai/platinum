@@ -37,7 +37,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { InventoryBody, RegisterBody, directoryPlanIssue, normalizeStorageEndpoint } from './api/storageNodes';
+import { InventoryBody, RegisterBody, directoryCapacityMaxBytes, directoryCapacityProposals, directoryPlanIssue, normalizeStorageEndpoint } from './api/storageNodes';
 import { MIDDAY_HOT_STORAGE_PROBE, type StorageNodeProbeFixture } from './storageNodeInventoryContract.fixture';
 
 const REPO_ROOT = resolve(import.meta.dir, '..', '..', '..');
@@ -247,6 +247,24 @@ test('the root filesystem is an approvable directory target, sized by the box', 
   expect(root.usable_bytes).toBeGreaterThan(700 * 1024 ** 3);
   // Pseudo filesystems are never candidates.
   expect(filesystems.some((f) => f.fstype === 'tmpfs' || f.fstype === 'squashfs')).toBe(false);
+});
+
+test("the capacity 'max' would give this box is the one the box computed itself", () => {
+  const root = ((inventory as any).filesystems as any[]).find((f) => f.is_root);
+  // Both halves of the headroom rule, run over the same real numbers: the
+  // control plane's resolution of the sentinel against the reported inventory,
+  // and the box's own usable_bytes from the probe above. They are the same
+  // integer or a max-mode approval proposes a capacity the box then clamps.
+  expect(directoryCapacityMaxBytes(inventory, '/')).toBe(root.usable_bytes);
+  expect(directoryCapacityProposals(inventory)).toContainEqual({ mount: '/', capacity_bytes: root.usable_bytes });
+  // And it is more than the round number this box was actually enrolled with,
+  // which is the capacity that was being stranded.
+  expect(root.usable_bytes).toBeGreaterThan(700_000_000_000);
+  // An approval at that number is not refused by the ceiling check either.
+  expect(directoryPlanIssue(
+    { mount: '/', data_root: '/var/lib/platinum-storage/objects', capacity_bytes: root.usable_bytes },
+    inventory,
+  )).toBeNull();
 });
 
 test('the box identifies itself, and none of it is trusted for anything', () => {
