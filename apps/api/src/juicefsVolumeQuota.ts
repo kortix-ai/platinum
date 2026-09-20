@@ -13,6 +13,7 @@ import { juicefsVolumeLimits, type JuicefsVolumeLimits } from './config';
 import { assertVolumeCapacityWithinMax } from './volumeCapacity';
 import { heldJuicefsVolumeSlots } from './juicefsParkedRecovery';
 import {
+  existingJuicefsRwAttachmentsByVolume,
   incomingJuicefsRwAttachmentsByVolume,
   juicefsEffectiveRwAttachmentCap,
   juicefsRwAttachmentCapExceededVolume,
@@ -176,9 +177,13 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
   if (!limits.allowRwMount || limits.juicefsVolumeMaxRwAttachments <= 0) {
     throw new JuicefsVolumeLimitError('juicefs_rw_mount_disabled', 'read-write JuiceFS mounts are disabled for this organization', 503);
   }
+  // Read the live writers as rows rather than as a count: an entry that
+  // re-states an export the caller already holds is the same writer, and only
+  // its identity (volume, sandbox, mount path) can say so.
   const writers = await tx.select({
     volumeId: volumeAttachments.volumeId,
-    count: sql<number>`count(*)::int`,
+    sandboxId: volumeAttachments.sandboxId,
+    mountPath: volumeAttachments.mountPath,
   }).from(volumeAttachments)
     .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
     .where(and(
@@ -187,11 +192,14 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
       eq(volumeAttachments.mode, 'rw'),
       isNull(volumeAttachments.detachedAt),
       inArray(volumeAttachments.state, ['pending', 'attached', 'detaching']),
-    ))
-    .groupBy(volumeAttachments.volumeId);
-  const existingByVolume = new Map(writers.map((row) => [row.volumeId, Number(row.count ?? 0)]));
+    ));
+  const existingByVolume = existingJuicefsRwAttachmentsByVolume(writers, input.attachments);
   // Refuse a SECOND writer before the capacity number is consulted, and say so
-  // in its own code. Two sandboxes writing one file on a JuiceFS volume lose
+  // in its own code. A second writer is a DIFFERENT export: a retry of the
+  // attachment the caller already holds was subtracted above, so it reaches
+  // the mount-path fence and is answered as the already-attached path it is,
+  // instead of being reported as a concurrency problem the tenant does not
+  // have. Two sandboxes writing one file on a JuiceFS volume lose
   // 24-38% of their appends and tear lines at the byte level, with every write
   // returning success: the append offset is derived from each client's cached
   // i_size (never atomically, in the JuiceFS client across hosts or in the
@@ -222,6 +230,8 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
 
 export async function assertJuicefsAttachLimitsInTransaction(tx: Tx, input: {
   orgId: string; volumeId: string; sandboxId: string; mode: 'ro' | 'rw';
+  /** Pass it whenever the route knows it: it is what makes a retry a retry. */
+  mountPath?: string;
 }): Promise<void> {
   await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
   await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, { orgId: input.orgId, attachments: [input] });
