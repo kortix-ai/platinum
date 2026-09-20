@@ -291,6 +291,7 @@ refuse_plan 'a data_root that only shares a prefix with the mount' \
 setup_directory_case() {
   MOUNT="$1"; DATA_ROOT="$2"; CAPACITY_BYTES="${3:-700000000000}"
   TARGET_KIND=directory
+  CAPACITY_MODE="${4:-plan}"
   INSTALL_TEMP_DIR="$TMP/apply"; mkdir -p "$INSTALL_TEMP_DIR"
   export PT_TEST_MOUNT_TARGET="$MOUNT" PT_TEST_MOUNTPOINTS="$MOUNT"
   export PT_TEST_FS_SIZE=1001847554048 PT_TEST_FS_AVAIL=944892805120 PT_TEST_DU_BYTES=0
@@ -396,6 +397,63 @@ grep -Fq 'OS reserve' "$CLAMP_OUT" || fail 'the install output does not show the
 grep -Fq 'safety margin' "$CLAMP_OUT" || fail 'the install output does not show the safety margin'
 grep -Fq 'clamped to' "$CLAMP_OUT" || fail 'the clamp is not surfaced to the operator'
 ok 'a small overshoot is clamped, and the whole arithmetic is printed'
+
+# ── capacity_mode=max: size from the machine, under the same floor ──────────
+MAX_OUT="$TMP/max.out"
+(
+  setup_directory_case "$REALMOUNT" "$REALMOUNT/objects" 700000000000 max
+  export PT_TEST_FS_SIZE=$FS_SIZE PT_TEST_FS_AVAIL=$FS_AVAIL
+  validate_directory_target
+  printf 'CAPACITY_BYTES=%s\n' "$CAPACITY_BYTES"
+) > "$MAX_OUT" 2>&1 || fail "capacity_mode=max was refused: $(cat "$MAX_OUT")"
+grep -Fq "CAPACITY_BYTES=$EXPECT_USABLE" "$MAX_OUT" \
+  || fail "max did not land on the usable pool: $(cat "$MAX_OUT")"
+grep -Fq 'capacity_mode=max' "$MAX_OUT" || fail 'the max resolution is not surfaced to the operator'
+grep -Fq 'resolved from box' "$MAX_OUT" || fail 'the resolved capacity is not printed'
+# The whole point: the box claims the pool, not the 700 GB a human typed.
+[ "$EXPECT_USABLE" -gt 700000000000 ] || fail 'the fixture no longer strands capacity'
+ok "max claims the whole $EXPECT_USABLE byte pool instead of the plan's 700000000000"
+
+# Both reserves still come off the top. Max is the top of the POOL, never the
+# top of the filesystem — this is the assertion that would fail if a future
+# change reached for avail instead.
+MAX_CAPACITY="$(grep -o 'CAPACITY_BYTES=[0-9]*' "$MAX_OUT" | cut -d= -f2)"
+[ "$MAX_CAPACITY" -le "$((FS_AVAIL - 64 * GIB))" ] || fail 'max ignored the absolute OS reserve'
+[ "$MAX_CAPACITY" -le "$((FS_AVAIL - FS_SIZE / 10))" ] || fail 'max ignored the percentage safety margin'
+ok 'max still holds back both the absolute reserve and the percentage margin'
+
+# A filesystem with no pool to speak of refuses rather than enrolling a node
+# with a nonsense capacity.
+(
+  setup_directory_case "$REALMOUNT" "$REALMOUNT/objects" 700000000000 max
+  export PT_TEST_FS_SIZE=$((70 * GIB)) PT_TEST_FS_AVAIL=$((65 * GIB))
+  validate_directory_target
+) >/dev/null 2>&1 && fail 'max produced a capacity on a filesystem with no pool'
+ok 'max refuses a filesystem too small to satisfy the reserve and the margin'
+
+# Positive, but below the minimum a plan may name at all.
+(
+  setup_directory_case "$REALMOUNT" "$REALMOUNT/objects" 700000000000 max
+  export PT_TEST_FS_SIZE=$((70 * GIB)) PT_TEST_FS_AVAIL=$((64 * GIB + 7 * GIB + 500000))
+  validate_directory_target
+) >/dev/null 2>&1 && fail 'max enrolled a node on a pool below the minimum capacity'
+ok 'max refuses a pool below the minimum capacity a node may be enrolled with'
+
+# ── The plan gate: the sentinel, and where it does not apply ────────────────
+write_plan "$TMP/plan.json" target_kind=directory mount=/ data_root=/var/lib/platinum-storage capacity_mode=max
+FIELDS="$(extract_plan_fields "$TMP/plan.json")" || fail 'a directory plan with capacity_mode=max was refused'
+grep -Fqx 'CAPACITY_MODE=max' <<< "$FIELDS" || fail 'CAPACITY_MODE was not carried through'
+ok 'a directory plan may ask for capacity_mode=max'
+
+write_plan "$TMP/plan.json" target_kind=directory mount=/ data_root=/var/lib/platinum-storage
+FIELDS="$(extract_plan_fields "$TMP/plan.json")" || fail 'a plan with no capacity_mode was refused'
+grep -Fqx 'CAPACITY_MODE=plan' <<< "$FIELDS" || fail 'an absent capacity_mode did not default to plan'
+ok 'a plan that names no capacity_mode is a plan-mode plan'
+
+refuse_plan 'capacity_mode=max on a device target' \
+  target_kind=device device_path=/dev/disk/by-id/nvme-X device_serial=S1 capacity_mode=max
+refuse_plan 'an unknown capacity_mode' \
+  target_kind=directory mount=/ data_root=/var/lib/platinum-storage capacity_mode=whatever
 
 # A capacity inside the pool is passed through untouched.
 (
