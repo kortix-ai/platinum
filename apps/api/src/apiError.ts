@@ -69,7 +69,6 @@ export const ErrorCodes = {
   CREATION_DISABLED: 'creation_disabled',
   INSUFFICIENT_CREDITS: 'insufficient_credits',
   RUNTIME_NOT_IMPLEMENTED: 'runtime_not_implemented',
-  EXEC_TIMEOUT_TOO_LONG: 'exec_timeout_too_long',
   GPU_NOT_ENABLED: 'gpu_not_enabled',
   // templates
   TEMPLATE_NOT_FOUND: 'template_not_found',

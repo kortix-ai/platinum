@@ -87,7 +87,7 @@ import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { err, ErrorCodes } from '../apiError';
+import { err } from '../apiError';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -507,8 +507,8 @@ const ExecBody = z.object({
 });
 
 /**
- * The largest `timeout_ms` a synchronous exec can ask for and still have its
- * answer reach the caller.
+ * The longest a synchronous exec can actually run and still have its answer
+ * reach the caller.
  *
  * This is the EDGE's budget, not a product choice. api.platinum.dev is reached
  * through a reverse proxy whose `response_header_timeout` is 90s (the
@@ -518,29 +518,48 @@ const ExecBody = z.object({
  * markup and an undefined error code. Measured against the hosted API: `sleep
  * 30` returned in 30.2s, `sleep 110` died at 90.2s with an HTML 504.
  *
- * 75s rather than 90s because `timeout_ms` only bounds the command inside the
- * guest: the same request also pays for the sandbox lookup, the guest RPC hop,
- * and serializing the output. The 15s of headroom keeps a command that spends
- * its whole budget inside the edge's.
+ * 85s, not 90s, and not less. The same two measurements bound it from both
+ * sides: 30.2s for a 30s command puts end-to-end dispatch — sandbox lookup,
+ * guest RPC hop, serializing the output — at ~0.2s, and the cut landed at
+ * 90.2s. 5s of headroom is 25x that dispatch cost, and it also covers the one
+ * case that needs real room: execInvm gives the guest RPC `timeout_ms + 2000`,
+ * so a guest too wedged to answer its own deadline still lets this route return
+ * its typed `exec_timeout` 504 at 87s — inside the edge's 90s, not after it.
+ * Going lower would start killing commands that succeed today: a command that
+ * runs 85s returns at ~85.2s right now, and must keep doing so.
  *
- * Refusing up front is the point. The transport cannot be widened from this
- * repo, so the alternative is admitting a request we know will be answered by
- * the edge instead of by us. src/exec.timeoutcap.test.ts pins this number
- * against the Caddyfile so the two cannot drift apart unnoticed.
+ * An over-budget `timeout_ms` is CLAMPED to this, never refused — everything
+ * that works today keeps working, and a caller that asked for more is told what
+ * actually applied (`timeout_ms` + `timeout_ms_clamped` on the response). What
+ * changes is only the failure mode past the budget: the product's own
+ * `{ok:false, error:"timeout", timed_out:true}` result instead of an HTML page
+ * from the edge.
  *
- * Longer work belongs on POST /:id/processes, whose deadline is enforced in the
- * guest and needs no HTTP request held open.
+ * src/exec.timeoutcap.test.ts pins this number against the Caddyfile so the two
+ * cannot drift apart unnoticed.
+ *
+ * Work that genuinely needs longer belongs on POST /:id/processes, whose
+ * deadline is enforced in the guest and needs no HTTP request held open.
  */
-export const MAX_EXEC_TIMEOUT_MS = 75_000;
+export const MAX_EXEC_TIMEOUT_MS = 85_000;
 
-/** 400 for an exec deadline the edge would cut. Callers get a typed code
- *  instead of an HTML page ~90s later. */
-function execTimeoutTooLong(c: any, timeoutMs: number) {
-  return err(c, 400, ErrorCodes.EXEC_TIMEOUT_TOO_LONG,
-    `timeout_ms must be at most ${MAX_EXEC_TIMEOUT_MS}: the API edge ends a request that has not `
-    + `answered within ${MAX_EXEC_TIMEOUT_MS}ms and replaces the response with an error page. `
-    + 'Run longer work as a managed process (POST /v1/sandboxes/:id/processes) and poll it for output.',
-    { max_timeout_ms: MAX_EXEC_TIMEOUT_MS, requested_timeout_ms: timeoutMs });
+/**
+ * Bring an exec deadline inside the edge's budget.
+ *
+ * Reporting the clamp follows PUT /v1/billing/limits (`usage_alert_clamped`):
+ * echo the value that actually applied and say that it moved. The echo is
+ * absent entirely when nothing moved, so an in-budget response is byte-for-byte
+ * the one this route has always returned.
+ */
+function clampExecTimeout(requestedMs: number): { timeoutMs: number; clamped: boolean } {
+  return requestedMs > MAX_EXEC_TIMEOUT_MS
+    ? { timeoutMs: MAX_EXEC_TIMEOUT_MS, clamped: true }
+    : { timeoutMs: requestedMs, clamped: false };
+}
+
+/** The clamp echo, spread into a response body. `{}` when nothing was clamped. */
+function clampEcho(clamped: boolean, timeoutMs: number) {
+  return clamped ? { timeout_ms: timeoutMs, timeout_ms_clamped: true } : {};
 }
 
 // ── managed processes: request bodies ───────────────────────────────────────
@@ -4031,7 +4050,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/:id/exec', async (c) => {
     const body = ExecBody.parse(await c.req.json());
-    if (body.timeout_ms > MAX_EXEC_TIMEOUT_MS) return execTimeoutTooLong(c, body.timeout_ms);
+    // Accept whatever deadline the caller asked for and bring it inside the
+    // edge's budget, rather than refusing it. Past the budget the command is
+    // stopped by the guest and answered with the product's own timeout result;
+    // without the clamp the edge would answer instead, with an HTML page.
+    const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms);
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
@@ -4063,9 +4086,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // bump until completion, and the reaper kills the live sandbox mid-call.
       bumpActivity(id);   // throttled; covers the reaper's 90s window
       try {
-        const result = await execInvm(sbx.id, cmdToRun, body.timeout_ms);
+        const result = await execInvm(sbx.id, cmdToRun, timeoutMs);
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
-        return c.json({ result, error: result.ok ? undefined : result.error });
+        return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
       } catch (e: any) {
         // Fall through to the queued path ONLY on a real vsock failure (CH
         // crash, agent restart) — i.e. one where the request provably never
@@ -4079,8 +4102,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // which is why they are 100% failures.
         if (!isRetryableExecFailure(e)) {
           return c.json({
-            error: `exec timed out after ${body.timeout_ms}ms (the command may still be running in the sandbox)`,
+            error: `exec timed out after ${timeoutMs}ms (the command may still be running in the sandbox)`,
             code: 'exec_timeout',
+            ...clampEcho(clamped, timeoutMs),
           }, 504);
         }
         // Transport failed, so the queue is about to be tried. Re-run the two
@@ -4110,12 +4134,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.exec',
-      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: body.timeout_ms },
+      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs },
     });
-    const cmd = await waitForCommand(cmdId, body.timeout_ms + 5000, 25);
+    const cmd = await waitForCommand(cmdId, timeoutMs + 5000, 25);
     if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
     await audit(auth, 'sandbox.exec', id, c);
-    return c.json({ result: cmd.result, error: cmd.errorMessage });
+    return c.json({ result: cmd.result, error: cmd.errorMessage, ...clampEcho(clamped, timeoutMs) });
   })
 
   // ── guest logs ─────────────────────────────────────────────────────────
@@ -6973,7 +6997,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
-    if (body.timeout_ms > MAX_EXEC_TIMEOUT_MS) return execTimeoutTooLong(c, body.timeout_ms);
+    const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
@@ -7007,12 +7031,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
               :                     [...envArgs, 'bash', '-c', body.code];
     const t0 = Date.now();
-    const result = await execInvmRetry(sbx.id, cmd, body.timeout_ms);
+    const result = await execInvmRetry(sbx.id, cmd, timeoutMs);
     if (!result) {
       const duration_ms = Date.now() - t0;
       return c.json({
         stdout: '', stderr: '', exit_code: -1, duration_ms, lang,
         error: 'exec failed',
+        ...clampEcho(clamped, timeoutMs),
       }, 502);
     }
     const duration_ms = Date.now() - t0;
@@ -7026,6 +7051,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       exit_code: result.exit_code ?? (result.ok ? 0 : 1),
       duration_ms,
       lang,
+      ...clampEcho(clamped, timeoutMs),
     });
   })
 

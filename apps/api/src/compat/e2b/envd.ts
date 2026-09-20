@@ -455,7 +455,7 @@ async function legacyProcessStart(req: Request, auth: AuthCtx, sandboxId: string
     env: input.process!.envs,
     // /exec holds the HTTP request open for the whole command, so this path is
     // bounded by what the edge will wait for, not by the 300s a managed process
-    // gets. Asking for more is refused at the front door.
+    // gets. 300s here only ever produced an edge error page.
     timeoutMs: MAX_EXEC_TIMEOUT_MS,
   });
   const responses = [
