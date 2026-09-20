@@ -205,7 +205,21 @@ async function assertNothingWasSkipped(): Promise<void> {
   const missing = unapplied(entries, [...ledger]);
   if (missing.length === 0) return;
 
-  for (const m of missing) {
+  // Hash drift is NOT a skip and must not stop a deploy: the statements ran, the
+  // schema has them, and no re-run changes that. It is still worth saying once,
+  // because the file was edited after it was applied and the immutability job
+  // exists to stop that happening again.
+  const drifted = missing.filter((m) => m.reason === 'hash-drift');
+  const blocking = missing.filter((m) => m.reason !== 'hash-drift');
+  for (const m of drifted) {
+    console.error(
+      `[migrate] ${m.tag} is recorded at its own "when" (${m.when}) under a DIFFERENT hash: the .sql `
+      + 'file was edited after this database applied it. The statements ran; nothing re-runs. Not blocking.',
+    );
+  }
+  if (blocking.length === 0) return;
+
+  for (const m of blocking) {
     console.error(
       m.reason === 'below-watermark'
         ? `[migrate] ${m.tag} WAS SILENTLY SKIPPED: its "when" (${m.when}) is not above the ledger `
@@ -232,7 +246,7 @@ async function assertNothingWasSkipped(): Promise<void> {
   // code onto a schema that cannot serve it is not, and that is the trade this
   // check was actually making.
   console.error(
-    `[migrate] ${missing.length} of ${entries.length} migration(s) did not reach the ledger — `
+    `[migrate] ${blocking.length} of ${entries.length} migration(s) did not reach the ledger — `
     + `the schema is NOT what this tree describes. Fix the journal entries named above.`,
   );
   if (process.env.PT_MIGRATE_ALLOW_SKIPPED === '1') {
@@ -240,7 +254,7 @@ async function assertNothingWasSkipped(): Promise<void> {
     return;
   }
   throw new Error(
-    `${missing.length} migration(s) did not reach the ledger; refusing to let the deploy swap onto a `
+    `${blocking.length} migration(s) did not reach the ledger; refusing to let the deploy swap onto a `
     + 'schema this tree does not describe. Fix the journal, or set PT_MIGRATE_ALLOW_SKIPPED=1 to override.',
   );
 }

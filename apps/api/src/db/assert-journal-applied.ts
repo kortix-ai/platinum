@@ -62,8 +62,19 @@ export type LedgerRow = { hash: string; created_at: number };
 export function unapplied(
   entries: Entry[],
   ledger: LedgerRow[],
-): { tag: string; when: number; reason: 'below-watermark' | 'unapplied'; watermark: number | null }[] {
+): { tag: string; when: number; reason: 'below-watermark' | 'unapplied' | 'hash-drift'; watermark: number | null }[] {
   const applied = new Set(ledger.map((r) => r.hash));
+  // A migration IS recorded under its own `when` but with a different hash when
+  // the .sql file was edited after it ran. That is real — 0004_sandbox_name was
+  // rewritten by a comment sweep (a7af9a2d) long after every database had
+  // applied it — but it is not a skip: the statements ran, the schema has them,
+  // and no re-run will ever change that. Matching on hash alone reports it as
+  // never applied, forever, on every database that predates the edit.
+  //
+  // The ledger stores created_at = the entry's `when`, so the two cases are
+  // distinguishable: a row at this `when` means it ran (and the file drifted);
+  // no row at all means it did not.
+  const appliedWhen = new Set(ledger.map((r) => Number(r.created_at)));
   // The watermark drizzle reads is over the WHOLE ledger, not over this tree:
   // `order by created_at desc limit 1`. A row from a migration that is not in
   // this journal still raises it, which is exactly the cross-branch case.
@@ -73,7 +84,9 @@ export function unapplied(
     .map((e) => ({
       tag: e.tag,
       when: e.when,
-      reason: watermark !== null && watermark >= e.when ? ('below-watermark' as const) : ('unapplied' as const),
+      reason: appliedWhen.has(e.when)
+        ? ('hash-drift' as const)
+        : watermark !== null && watermark >= e.when ? ('below-watermark' as const) : ('unapplied' as const),
       watermark,
     }));
 }
