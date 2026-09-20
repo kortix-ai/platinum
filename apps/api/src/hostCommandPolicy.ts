@@ -524,7 +524,8 @@ export function startVisibilityTimeoutS(diskGb: number | null | undefined): numb
 // deadline longer than backup_interval_min lets one sandbox's stuck upload push
 // the host's other sandboxes past the staleBackups alert window
 // (PT_BACKUP_STALE_MULTIPLIER x interval). At the maximum this function returns
-// 3000 s, comfortably inside the 3600 s default interval.
+// 3180 s (staging 600 + completion margin 180 + upload cap 2400), inside the
+// 3600 s default interval.
 export const BACKUP_UPLOAD_BYTES_PER_S = 10 * 1024 * 1024;
 export const BACKUP_UPLOAD_BUDGET_MIN_S = 600;
 export const BACKUP_UPLOAD_BUDGET_MAX_S = 2400;
@@ -533,6 +534,15 @@ export const BACKUP_UPLOAD_BUDGET_MAX_S = 2400;
  *  (cloneMs 13 s on a 20 GiB-output sandbox, the rest tar+zstd); 600 s is ~4x
  *  that, and it is the term that keeps this strictly above the host's budget. */
 export const BACKUP_STAGING_HEADROOM_S = 600;
+/** Reserved AFTER the upload for the completion POST (4 attempts x 30 s plus
+ *  backoff, main.go) and the staging cleanup. The host stops its upload this far
+ *  short of the visibility timeout it was handed (offloadUploadDeadline,
+ *  hosts/host-agent/cmd/host-agent/offload_deadline.go), so the command reports
+ *  before the reaper can call it dead. Mirrors offloadCompletionMargin. */
+export const OFFLOAD_COMPLETION_MARGIN_S = 180;
+/** Slack over the raw ceiling, for the tar headers and zstd framing a stored
+ *  (incompressible) block still carries. Both are far below 1%. */
+const OFFLOAD_CEILING_SLACK = 1.01;
 
 /** The host's S3 upload budget for `bytes`, mirroring UploadBudget in
  *  hosts/host-agent/internal/s3/s3.go. Exported for the test that pins the two
@@ -545,32 +555,44 @@ export function backupUploadBudgetS(bytes: number): number {
 /** Visibility timeout for an op that ENDS IN AN S3 UPLOAD of a whole rootfs —
  *  sandbox.backup and sandbox.archive, the only two callers of the host's
  *  s3.Client.Upload — on a sandbox whose last such object weighed
- *  `uploadSizeBytes` on a `diskGb` rootfs. Strictly greater than the host's
- *  upload budget by construction, and never below the op table's flat value so
- *  this can only ever widen the window a backup already had.
+ *  `uploadSizeBytes` on a `diskGb` rootfs (plus `ramMb` of memory image, which
+ *  an archive of a stopped sandbox carries). Strictly greater than the host's
+ *  upload budget plus staging and the completion margin, and never below the
+ *  op table's flat value so this can only ever widen the window an upload had.
  *
- *  SIZED FROM THE LAST BACKUP, not the disk: the upload moves the COMPRESSED
- *  tarball, and backup sizes are stable enough between runs to predict it (the
- *  same sandbox measured 9,724,256,891 then 9,736,955,620 bytes an hour apart).
- *  A sandbox with no backup yet has no such number, and falls back to disk_gb —
- *  an over-estimate, since the tarball is compressed, and deliberately so: the
- *  first backup of a large sandbox is exactly the case with no history to be
- *  wrong about, and the direction of that error is the cheap one. Being late to
- *  call a dead agent dead costs an archiveGate slot; being early costs a full
- *  re-clone and re-upload of a rootfs, three times, and then a backoff. */
+ *  SIZED FROM THE LARGER OF THE LAST OBJECT AND THE ROOTFS CEILING. The host
+ *  sizes its upload budget from the object it is ABOUT to send, which does not
+ *  exist when this command is enqueued. The last object alone under-sizes a
+ *  sandbox that grew: a 9 GiB backup that grows to 20 GiB was handed 1800 s
+ *  here while the host allowed its upload alone 2048 s, so the reaper would call
+ *  a healthy upload dead. The tarball is a compressed copy of the rootfs, so
+ *  the rootfs size (with framing slack) bounds it; the measured size still wins
+ *  when it is larger (an archive also carries a memory image and any
+ *  quarantined candidates). Over-estimating costs crash-detection latency,
+ *  bounded by the cap below; under-estimating costs a re-clone and re-upload.
+ *
+ *  THE HOST ENFORCES THE OTHER HALF. Staging is not bounded by any size model,
+ *  so the host also refuses to let its upload run past this deadline less
+ *  OFFLOAD_COMPLETION_MARGIN_S, measured from when it received the command.
+ *  Together: the upload can never outlive this deadline, whatever staging took. */
 export function s3OffloadVisibilityTimeoutS(
   uploadSizeBytes: number | null | undefined,
   diskGb: number | null | undefined,
+  ramMb?: number | null | undefined,
 ): number {
   const measured = Number(uploadSizeBytes);
-  const fromDisk = Number(diskGb) * 1024 * 1024 * 1024;
-  const bytes = Number.isFinite(measured) && measured > 0
-    ? measured
-    : (Number.isFinite(fromDisk) && fromDisk > 0 ? fromDisk : 0);
+  const disk = Number(diskGb);
+  const ram = Number(ramMb);
+  const ceiling = (Number.isFinite(disk) && disk > 0 ? disk * 1024 * 1024 * 1024 : 0)
+    + (Number.isFinite(ram) && ram > 0 ? ram * 1024 * 1024 : 0);
+  const bytes = Math.max(
+    Number.isFinite(measured) && measured > 0 ? measured : 0,
+    ceiling > 0 ? Math.ceil(ceiling * OFFLOAD_CEILING_SLACK) : 0,
+  );
   if (bytes <= 0) return POLICIES['sandbox.backup'].visibilityTimeoutS;
   return Math.max(
     POLICIES['sandbox.backup'].visibilityTimeoutS,
-    BACKUP_STAGING_HEADROOM_S + backupUploadBudgetS(bytes),
+    BACKUP_STAGING_HEADROOM_S + OFFLOAD_COMPLETION_MARGIN_S + backupUploadBudgetS(bytes),
   );
 }
 
@@ -1054,8 +1076,11 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
       // Each op is sized by the object IT writes: a backup by the last backup
       // tarball, an archive by the last archive. They compress differently and
       // a sandbox can have one without the other.
+      // An archive of a stopped sandbox also carries its memory image, so its
+      // ceiling includes ram_mb; a live backup tars the rootfs alone.
       const measured = op === 'sandbox.archive' ? row?.archivedSizeBytes : row?.backupSizeBytes;
-      return s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb);
+      return s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb,
+        op === 'sandbox.archive' ? row?.ramMb : null);
     }
     return forStart ? startVisibilityTimeoutS(row?.diskGb) : stopVisibilityTimeoutS(row?.ramMb);
   } catch (e: any) {

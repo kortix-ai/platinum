@@ -27,6 +27,7 @@ package main
 //    time). The tail is a number.
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -502,5 +503,102 @@ func TestContentionStaysGreppable(t *testing.T) {
 		t.Fatalf("the contention threshold (%d ms) is not below the refusal bound (%v) — the log "+
 			"would never fire before the refusal did, so the approach to saturation would be invisible",
 			reflinkSlowQueueMs, reflinkMaxWait)
+	}
+}
+
+// ── 4. the deadline is per CLASS, and the refusal says which one bound ───────
+
+// The foreground deadline is derived from the foreground queue; applying it to
+// background work refuses ops that were never going to be admitted in time.
+//
+// bgCap is 1, so background serializes behind ONE slot shared by five callers
+// (stop-snap, warm-capture, backup, transfer, the backup fsck). Measured on
+// ams-3 over 24 h the WORK alone is p90 125,552 ms. A background waiter behind a
+// single p90 predecessor already exceeds 60 s; behind the full set it exceeds
+// four of them. Prod 2026-09-07 refused a warm-capture at 60 s with a slot free
+// and nothing queued, and the template.snapshot it failed took a customer's
+// paused sandbox with it.
+func TestTheBackgroundDeadlineCoversTheMeasuredBackgroundQueue(t *testing.T) {
+	const measuredBgP90 = 125552 * time.Millisecond
+	if reflinkBgMaxWait <= reflinkMaxWait {
+		t.Fatalf("background waits %v, no longer than the %v foreground deadline — the foreground "+
+			"derivation (4 clones deep at 4.4 s) is back on a path that queues behind 490-second "+
+			"staging clones", reflinkBgMaxWait, reflinkMaxWait)
+	}
+	if want := 4 * measuredBgP90; reflinkBgMaxWait < want {
+		t.Fatalf("background deadline %v is under %v — four p90 background reflinks (%v each), which "+
+			"is the queue one waiter can actually sit behind at bgCap=%d",
+			reflinkBgMaxWait, want, measuredBgP90, reflinkGate.bgCap)
+	}
+	// The ceiling: a refusal must still arrive inside sandbox.create's 2400 s
+	// visibility timeout, or the wait outlives the caller that would read it.
+	if reflinkBgMaxWait >= 2400*time.Second {
+		t.Fatalf("background deadline %v is at or past the 2400 s host-command visibility timeout — "+
+			"the wait would outlive the command it is blocking", reflinkBgMaxWait)
+	}
+	if reflinkSlowQueueMs >= int64(reflinkBgMaxWait/time.Millisecond) {
+		t.Fatalf("the contention log (%d ms) does not fire before the background refusal (%v), so the "+
+			"approach to saturation stays invisible on exactly the path that hit it",
+			reflinkSlowQueueMs, reflinkBgMaxWait)
+	}
+}
+
+// runReflinkAdmitted must pick the deadline from the CLASS. One constant for
+// both is the bug this pair of numbers exists to prevent.
+func TestTheReflinkDeadlineIsChosenByClass(t *testing.T) {
+	b, err := os.ReadFile("buildio.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	i := strings.Index(src, "func runReflinkAdmitted(")
+	if i < 0 {
+		t.Fatal("runReflinkAdmitted is gone")
+	}
+	body := src[i:]
+	if j := strings.Index(body, "\nfunc "); j > 0 {
+		body = body[:j]
+	}
+	if !strings.Contains(body, "reflinkBgMaxWait") {
+		t.Fatal("runReflinkAdmitted no longer reaches for the background deadline — background work " +
+			"is back on the foreground number, which is what refused the 2026-09-07 warm-capture")
+	}
+	if !strings.Contains(body, "acquireWithin(background, wait)") {
+		t.Fatal("the acquire no longer takes the class-selected deadline")
+	}
+}
+
+// The refusal must not tell an operator to drain a host that had a free slot.
+//
+// Both branches are reachable in production and they have OPPOSITE actions:
+// saturation means send work elsewhere, the reservation means look at what is
+// holding the one background slot here. The old message only ever said the
+// first, and said it on 2026-09-07 with 1 of 2 slots in use.
+func TestTheRefusalDistinguishesReservationFromSaturation(t *testing.T) {
+	// The exact prod shape: a slot free, nothing queued in front, refused anyway.
+	reservation := reflinkBusyErr("warm-capture sbx_x", reflinkBgMaxWait, 1, 1, 0).Error()
+	if !errors.Is(reflinkBusyErr("x", time.Second, 1, 1, 0), errReflinkBusy) {
+		t.Fatal("the refusal no longer wraps errReflinkBusy — callers cannot tell a saturated disk " +
+			"from a filesystem that cannot reflink at all")
+	}
+	if strings.Contains(reservation, "retry elsewhere") {
+		t.Fatalf("a refusal with a FREE slot still says 'retry elsewhere' — draining a healthy host "+
+			"is the action that message buys:\n%s", reservation)
+	}
+	if strings.Contains(reservation, "it is saturated") {
+		t.Fatalf("a refusal with a free slot still calls the disk saturated:\n%s", reservation)
+	}
+	if !strings.Contains(reservation, "RESERVATION") {
+		t.Fatalf("the refusal does not name the background reservation as the cause:\n%s", reservation)
+	}
+
+	// ...and a genuinely full disk must still say so, or the fix has traded one
+	// wrong diagnosis for another.
+	saturated := reflinkBusyErr("spawn sbx_y", reflinkMaxWait, reflinkGate.cap, 0, 3).Error()
+	if !strings.Contains(saturated, "retry elsewhere") {
+		t.Fatalf("a refusal with every slot in use no longer says the disk is saturated:\n%s", saturated)
+	}
+	if strings.Contains(saturated, "RESERVATION") {
+		t.Fatalf("a saturated disk is reported as a reservation problem:\n%s", saturated)
 	}
 }
