@@ -23,6 +23,7 @@ type checkpointRecoveryFixture struct {
 
 func newCheckpointRecoveryFixture(t *testing.T, phase string) *checkpointRecoveryFixture {
 	t.Helper()
+	withJuiceFSAbsentSandboxProcs(t)
 	oldAttachments, oldBarriers := juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot
 	juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot = t.TempDir(), t.TempDir()
 	t.Cleanup(func() { juicefsAttachmentRoot, juicefsCheckpointQuiesceStateRoot = oldAttachments, oldBarriers })

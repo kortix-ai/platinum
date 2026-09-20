@@ -60,6 +60,15 @@ func juicefsDetachRequestForMeta(meta juicefsAttachmentMeta) juicefsDetachReques
 	}
 }
 
+// juicefsDetachProcScan is the machine-wide hypervisor scan behind every
+// absence proof. It is a seam because the scan reads every process on the host
+// and fails closed on any cmdline it cannot read -- correct for an absence
+// proof, but it makes the answer depend on processes the caller does not own.
+// Production always reads /proc; a focused test supplies the process table it
+// is actually reasoning about. The fail-closed rule itself is covered directly
+// on scanCHProcsWith.
+var juicefsDetachProcScan = scanCHProcs
+
 func juicefsDetachSandboxAbsent(sandboxID string) bool {
 	vmsMu.Lock()
 	_, tracked := vms[sandboxID]
@@ -67,7 +76,7 @@ func juicefsDetachSandboxAbsent(sandboxID string) bool {
 	if tracked {
 		return false
 	}
-	processes, complete := scanCHProcs()
+	processes, complete := juicefsDetachProcScan()
 	return complete && processes[filepath.Join(dataRoot, "vms", sandboxID, "api.sock")] == 0
 }
 
