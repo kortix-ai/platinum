@@ -7,6 +7,7 @@ import {
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
   serializeVolumeCreateSpec, volumeGiBToBytes, volumeSizeGiB,
+  MAX_EXEC_TIMEOUT_MS,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -439,6 +440,55 @@ describe('cancellation (external AbortSignal)', () => {
     setTimeout(() => ac.abort(), 5);
     await expect(p).rejects.toBeInstanceOf(PlatinumConnectionError);
     expect(hits).toBe(1);
+  });
+});
+
+// A hosted exec is cut by the edge long before the SDK's own ceiling: measured
+// against the hosted API, `sleep 30` returned in 30.2s while `sleep 110` died at
+// 90.2s with an HTML 504 — no JSON, no `code`. Promising a deadline the
+// transport will not carry is worse than refusing it, so these calls refuse
+// client-side, before any request leaves.
+describe('exec deadlines the transport cannot carry are refused before any I/O', () => {
+  const over = MAX_EXEC_TIMEOUT_MS + 1;
+
+  test('the ceiling is the edge budget minus dispatch headroom', () => {
+    expect(MAX_EXEC_TIMEOUT_MS).toBe(75_000);
+    expect(MAX_EXEC_TIMEOUT_MS).toBeLessThan(90_000);   // measured cut
+  });
+
+  for (const [name, call] of [
+    ['exec',    (sbx: Sandbox) => sbx.exec(['sleep', '110'], { timeoutMs: over })],
+    ['sh',      (sbx: Sandbox) => sbx.sh('sleep 110', { timeoutMs: over })],
+    ['runCode', (sbx: Sandbox) => sbx.runCode('time.sleep(110)', { timeoutMs: over })],
+  ] as const) {
+    test(`${name} throws ValidationError and sends nothing`, async () => {
+      const { dn, calls } = client(() => json(200, { result: { exit_code: 0 } }));
+      await expect(call(new Sandbox(dn, 'sbx_1'))).rejects.toMatchObject({
+        name: 'ValidationError', code: 'exec_timeout_too_long', status: 0,
+      });
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  test('the message names the real ceiling and the way to run longer work', async () => {
+    const { dn } = client(() => json(200, { result: { exit_code: 0 } }));
+    let err: unknown;
+    try { await new Sandbox(dn, 'sbx_1').exec('sleep 110', { timeoutMs: 300_000 }); } catch (e) { err = e; }
+    expect(String((err as ValidationError).message)).toContain(String(MAX_EXEC_TIMEOUT_MS));
+    expect(String((err as ValidationError).message)).toContain('sbx.process.start');
+  });
+
+  test('a value inside the budget still runs, and still sends its own timeout_ms', async () => {
+    const { dn, calls } = client(() => json(200, { result: { stdout: 'ok', exit_code: 0 } }));
+    const r = await new Sandbox(dn, 'sbx_1').exec(['sleep', '60'], { timeoutMs: MAX_EXEC_TIMEOUT_MS });
+    expect(r.stdout).toBe('ok');
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+  });
+
+  test('the default is untouched', async () => {
+    const { dn, calls } = client(() => json(200, { result: { exit_code: 0 } }));
+    await new Sandbox(dn, 'sbx_1').exec('true');
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(30_000);
   });
 });
 

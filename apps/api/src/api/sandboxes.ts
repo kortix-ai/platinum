@@ -87,7 +87,7 @@ import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { err } from '../apiError';
+import { err, ErrorCodes } from '../apiError';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -505,6 +505,43 @@ const ExecBody = z.object({
   ),
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
+
+/**
+ * The largest `timeout_ms` a synchronous exec can ask for and still have its
+ * answer reach the caller.
+ *
+ * This is the EDGE's budget, not a product choice. api.platinum.dev is reached
+ * through a reverse proxy whose `response_header_timeout` is 90s (the
+ * `proxy_to_bun` snippet in infra/caddy/Caddyfile), itself under the CDN's
+ * ~100s origin ceiling. Past that the response the caller receives is not ours
+ * at all — the edge substitutes an HTML error page, so a typed client sees
+ * markup and an undefined error code. Measured against the hosted API: `sleep
+ * 30` returned in 30.2s, `sleep 110` died at 90.2s with an HTML 504.
+ *
+ * 75s rather than 90s because `timeout_ms` only bounds the command inside the
+ * guest: the same request also pays for the sandbox lookup, the guest RPC hop,
+ * and serializing the output. The 15s of headroom keeps a command that spends
+ * its whole budget inside the edge's.
+ *
+ * Refusing up front is the point. The transport cannot be widened from this
+ * repo, so the alternative is admitting a request we know will be answered by
+ * the edge instead of by us. src/exec.timeoutcap.test.ts pins this number
+ * against the Caddyfile so the two cannot drift apart unnoticed.
+ *
+ * Longer work belongs on POST /:id/processes, whose deadline is enforced in the
+ * guest and needs no HTTP request held open.
+ */
+export const MAX_EXEC_TIMEOUT_MS = 75_000;
+
+/** 400 for an exec deadline the edge would cut. Callers get a typed code
+ *  instead of an HTML page ~90s later. */
+function execTimeoutTooLong(c: any, timeoutMs: number) {
+  return err(c, 400, ErrorCodes.EXEC_TIMEOUT_TOO_LONG,
+    `timeout_ms must be at most ${MAX_EXEC_TIMEOUT_MS}: the API edge ends a request that has not `
+    + `answered within ${MAX_EXEC_TIMEOUT_MS}ms and replaces the response with an error page. `
+    + 'Run longer work as a managed process (POST /v1/sandboxes/:id/processes) and poll it for output.',
+    { max_timeout_ms: MAX_EXEC_TIMEOUT_MS, requested_timeout_ms: timeoutMs });
+}
 
 // ── managed processes: request bodies ───────────────────────────────────────
 //
@@ -3994,6 +4031,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/:id/exec', async (c) => {
     const body = ExecBody.parse(await c.req.json());
+    if (body.timeout_ms > MAX_EXEC_TIMEOUT_MS) return execTimeoutTooLong(c, body.timeout_ms);
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
@@ -6935,6 +6973,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
+    if (body.timeout_ms > MAX_EXEC_TIMEOUT_MS) return execTimeoutTooLong(c, body.timeout_ms);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);

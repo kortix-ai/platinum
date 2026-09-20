@@ -26,6 +26,13 @@
 // all, so long-lived connections are well within what the host-agent handles;
 // and 300 s is the number four other surfaces already promise.
 //
+// SINCE THEN, measured against the hosted API: `sleep 30` returned in 30.2s, but
+// `sleep 110` FAILED at 90.2s with an HTML error page and an undefined error
+// code — the reverse proxy's 90s response_header_timeout, which no change in
+// this repo can raise. So the route now refuses a timeout_ms it knows the edge
+// will cut (MAX_EXEC_TIMEOUT_MS), typed and in milliseconds, instead of letting
+// the caller wait 90s for markup.
+//
 // This file guards the invariant that made the bug possible — the transport
 // ceiling drifting below what the API admits. It is a source-level check on
 // purpose: the two numbers live in different languages, in different processes,
@@ -108,27 +115,23 @@ describe('#336 the advertised exec timeout must be one the transport can honour'
   // CP's structured `{code:"exec_timeout"}`. So for api.platinum.dev the ceiling
   // is 90s, not the 300s four other surfaces advertise.
   //
-  // This is deliberately a REPORTING test, not a failing gate: closing the gap
-  // is a config/product decision (the Caddyfile's own comment notes Cloudflare's
-  // ~100s origin ceiling sits above it, so raising Caddy alone does not get to
-  // 300s for CF-proxied traffic, and raising it globally would let ANY hung
-  // handler hold an edge connection far longer). What must not happen again is
-  // the gap being invisible — the previous version of this file compared only
-  // vsockrpc.go, ExecBody and docs/exec.md, all three of which agreed at 300s
-  // while the system delivered 60s.
-  test('CONTEXT: the hop that actually binds hosted exec today', () => {
+  // The gap is now closed by admission control rather than by config: the route
+  // refuses a timeout_ms it knows the edge will cut, so the caller gets a typed
+  // 400 in milliseconds instead of an HTML 504 ninety seconds later. Raising the
+  // edge is not an option from this repo (the Caddyfile's own comment notes the
+  // CDN's ~100s origin ceiling sits above it, and raising it globally would let
+  // ANY hung handler hold an edge connection far longer).
+  test('the admitted exec ceiling stays inside the edge budget', () => {
     const caddy = caddyResponseHeaderTimeoutMs();
-    const api = apiAdvertisedMaxMs();
-    const host = hostAgentVsockDeadlineMs();
-    const binding = Math.min(caddy, host);
     console.log(`[#336] caddy response_header_timeout = ${caddy} ms  (infra/caddy/Caddyfile)`);
-    console.log(`[#336] => hosted exec is bounded at ${binding} ms, while the API advertises ${api} ms`);
-    if (binding < api) {
-      console.log(`[#336] GAP: execs between ${binding} ms and ${api} ms are accepted and then cut by the edge.`);
-    }
-    // Pin the fact so a change to either number is a visible, reviewed diff.
-    expect(caddy).toBeGreaterThan(0);
-    expect(binding).toBe(Math.min(caddy, host));
+    console.log(`[#336] MAX_EXEC_TIMEOUT_MS          = ${MAX_EXEC_TIMEOUT_MS} ms  (api/sandboxes.ts)`);
+    // The Caddyfile owns the budget; MAX_EXEC_TIMEOUT_MS is derived from it and
+    // must never creep up to meet it — the request also pays for the sandbox
+    // lookup, the guest RPC hop and serializing the output.
+    expect(MAX_EXEC_TIMEOUT_MS).toBeLessThan(caddy);
+    expect(caddy - MAX_EXEC_TIMEOUT_MS).toBeGreaterThanOrEqual(10_000);
+    // And it is still bounded by the transport that actually carries the exec.
+    expect(MAX_EXEC_TIMEOUT_MS).toBeLessThanOrEqual(hostAgentVsockDeadlineMs());
   });
 
   test('the backstop still exists, and leaves headroom over the API cap', () => {
@@ -174,7 +177,7 @@ mock.module('./hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand:
 const actualHelpers = await import('./api/_helpers');
 mock.module('./api/_helpers', () => ({ ...actualHelpers, waitForCommand: async () => ({ result: { ok: true }, errorMessage: null }) }));
 
-const { sandboxesRoute } = await import('./api/sandboxes');
+const { sandboxesRoute, MAX_EXEC_TIMEOUT_MS } = await import('./api/sandboxes');
 
 const ORG = 'org_336';
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -211,13 +214,52 @@ describe('#336 POST /:id/exec timeout_ms admission control', () => {
     expect(body.code).toBe('bad_request');
   });
 
-  test("the issue's value (240000) is accepted — and is now one the transport can hold", async () => {
+  // Measured against the hosted API: `sleep 30` returned in 30.2s, `sleep 110`
+  // FAILED at 90.2s with an HTML error page and no error code at all, because
+  // the edge had already replaced our response. A request whose deadline we know
+  // the edge will cut is refused at the front door, typed, in milliseconds.
+  test("the issue's value (240000) is refused up front, with a code and a route out", async () => {
     execError = null;
     const res = await postExec(240_000);
-    console.log(`[#336] timeout_ms=240000 -> ${res.status}`);
+    const body = await res.json() as any;
+    console.log(`[#336] timeout_ms=240000 -> ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
+    expect(res.status).toBe(400);
+    expect(body.code).toBe('exec_timeout_too_long');
+    expect(body.max_timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(body.requested_timeout_ms).toBe(240_000);
+    expect(body.error).toContain('/processes');
+  });
+
+  test('the first value past the ceiling is refused; the ceiling itself runs', async () => {
+    execError = null;
+    const over = await postExec(MAX_EXEC_TIMEOUT_MS + 1);
+    expect(over.status).toBe(400);
+    expect((await over.json() as any).code).toBe('exec_timeout_too_long');
+
+    const at = await postExec(MAX_EXEC_TIMEOUT_MS);
+    expect(at.status).toBe(200);
+  });
+
+  test('an ordinary exec is completely unaffected', async () => {
+    execError = null;
+    const res = await postExec(30_000);
+    const body = await res.json() as any;
     expect(res.status).toBe(200);
-    // Accepting it is only correct because the transport can wait that long.
-    expect(hostAgentVsockDeadlineMs()).toBeGreaterThanOrEqual(240_000);
+    expect(body.result).toMatchObject({ ok: true, exit_code: 0 });
+    expect(body.code).toBeUndefined();
+  });
+
+  test('/run-code refuses the same over-budget deadline, before it touches the DB', async () => {
+    execError = null;
+    selectQueue = [[RUNNING_SBX]];
+    const res = await app.request('/sbx_336/run-code', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 'import time; time.sleep(110)', timeout_ms: 240_000 }),
+    });
+    const body = await res.json() as any;
+    console.log(`[#336] run-code timeout_ms=240000 -> ${res.status} ${JSON.stringify(body).slice(0, 120)}`);
+    expect(res.status).toBe(400);
+    expect(body.code).toBe('exec_timeout_too_long');
   });
 
   test('a genuine transport failure still surfaces as 504, not a hang or a 500', async () => {
@@ -226,7 +268,7 @@ describe('#336 POST /:id/exec timeout_ms admission control', () => {
     execError = new Error(
       'vsock-rpc proxy 502: vsock read header: read unix @->/var/platinum/data/vms/sbx_336/vsock.sock: i/o timeout',
     );
-    const res = await postExec(240_000);
+    const res = await postExec(60_000);
     const body = await res.json() as any;
     console.log(`[#336] transport failure -> ${res.status} ${JSON.stringify(body).slice(0, 160)}`);
     expect(res.status).toBe(504);

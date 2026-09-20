@@ -36,6 +36,7 @@ from platinum import (
     ServerError,
     Template,
     ValidationError,
+    MAX_EXEC_TIMEOUT_MS,
     # private, but the projections' fallback behavior (only alias, only
     # env_name, neither) is easiest to pin directly rather than through a
     # route that always sends both.
@@ -527,6 +528,73 @@ def test_run_code_lang_omitted_unless_set():
     assert r.duration_ms == 7 and r.lang == "python"
     sbx.run_code("console.log(1)", lang="node")
     assert bodies[1]["lang"] == "node"
+
+
+# A hosted exec is cut by the edge long before the API's own ceiling: measured
+# against the hosted API, ``sleep 30`` returned in 30.2s while ``sleep 110``
+# failed at 90.2s with an HTML error page and no error code. Promising a
+# deadline the transport will not carry is worse than refusing it, so these
+# calls refuse client-side, before any request leaves.
+
+def test_exec_timeout_ceiling_is_the_edge_budget_minus_headroom():
+    assert MAX_EXEC_TIMEOUT_MS == 75_000
+    assert MAX_EXEC_TIMEOUT_MS < 90_000   # measured cut
+
+
+@pytest.mark.parametrize("call", [
+    lambda sbx: sbx.exec(["sleep", "110"], timeout_ms=MAX_EXEC_TIMEOUT_MS + 1),
+    lambda sbx: sbx.sh("sleep 110", timeout_ms=240_000),
+    lambda sbx: sbx.run_code("time.sleep(110)", timeout_ms=300_000),
+])
+def test_over_budget_exec_timeout_refused_before_http(call):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200, json={"result": {"exit_code": 0}})
+
+    dn = make_client(handler)
+    with pytest.raises(ValidationError) as ei:
+        call(Sandbox(dn, "sbx_1"))
+    assert ei.value.code == "exec_timeout_too_long"
+    assert str(MAX_EXEC_TIMEOUT_MS) in str(ei.value)
+    assert "sbx.process.start" in str(ei.value)
+    assert calls == []
+
+
+def test_async_over_budget_exec_timeout_refused_before_http():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(200, json={"result": {"exit_code": 0}})
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(handler)) as dn:
+            sbx = AsyncSandbox(dn, "sbx_1")
+            with pytest.raises(ValidationError) as ei:
+                await sbx.exec(["sleep", "110"], timeout_ms=240_000)
+            assert ei.value.code == "exec_timeout_too_long"
+            with pytest.raises(ValidationError):
+                await sbx.run_code("time.sleep(110)", timeout_ms=240_000)
+    run(go())
+    assert calls == []
+
+
+def test_in_budget_exec_timeout_still_runs_and_is_sent_verbatim():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"result": {"stdout": "ok", "exit_code": 0}})
+
+    dn = make_client(handler)
+    r = Sandbox(dn, "sbx_1").exec(["sleep", "60"], timeout_ms=MAX_EXEC_TIMEOUT_MS)
+    assert r.stdout == "ok"
+    assert bodies[0]["timeout_ms"] == MAX_EXEC_TIMEOUT_MS
+    Sandbox(dn, "sbx_1").exec("true")
+    assert bodies[1]["timeout_ms"] == 30_000
 
 
 # ── waits ──────────────────────────────────────────────────────────────────

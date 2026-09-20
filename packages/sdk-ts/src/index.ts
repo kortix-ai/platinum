@@ -2098,6 +2098,39 @@ export interface SandboxInit {
   exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
 }
 
+/**
+ * The largest `timeoutMs` an `exec` / `sh` / `runCode` call can ask for.
+ *
+ * This is the EDGE's budget, not a product choice. The hosted API sits behind a
+ * reverse proxy whose `response_header_timeout` is 90 s (`infra/caddy/Caddyfile`),
+ * itself under the CDN's ~100 s origin ceiling. A request the origin has not
+ * answered by then has its response replaced with an HTML error page, so a typed
+ * client gets markup and no `code`. Measured against the hosted API: a 30 s
+ * command returned in 30.2 s, a 110 s command died at 90.2 s with an HTML 504.
+ *
+ * 75 s rather than 90 s because `timeoutMs` bounds the command inside the guest
+ * only: the same request also pays for the sandbox lookup, the guest RPC hop and
+ * serializing the output. The 15 s of headroom keeps a command that spends its
+ * whole budget inside the edge's.
+ *
+ * Work that needs longer belongs on `sbx.process.*` — a managed process is
+ * started in one short request, outlives it, and is polled for output.
+ */
+export const MAX_EXEC_TIMEOUT_MS = 75_000;
+
+/** Shared gate for every exec-shaped call: refuse client-side, before any I/O,
+ *  a deadline the transport cannot deliver. Mirrors the bounded-value checks
+ *  used elsewhere in this file (`waitMs`, `volumes.operations.wait`). */
+function assertExecTimeoutMs(timeoutMs: number): void {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > MAX_EXEC_TIMEOUT_MS) {
+    throw new ValidationError(0, undefined,
+      `timeoutMs must be an integer from 100 through ${MAX_EXEC_TIMEOUT_MS}: the API edge ends a request `
+      + `that has not answered within ${MAX_EXEC_TIMEOUT_MS}ms and returns an HTML error page instead. `
+      + 'Run longer work as a managed process (sbx.process.start) and poll it for output.',
+      'exec_timeout_too_long');
+  }
+}
+
 export class Sandbox {
   public readonly id: string;
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
@@ -2277,6 +2310,7 @@ export class Sandbox {
    *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
   async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
+    assertExecTimeoutMs(timeoutMs);
     const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string }>(
       'POST', `/v1/sandboxes/${this.id}/exec`,
       { cmd, timeout_ms: timeoutMs },
@@ -2297,6 +2331,7 @@ export class Sandbox {
    *  the sandbox's create-time `language` applies (server default: python). */
   async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
+    assertExecTimeoutMs(timeoutMs);
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
     const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string }>(
       'POST', `/v1/sandboxes/${this.id}/run-code`,

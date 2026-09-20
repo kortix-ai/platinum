@@ -46,6 +46,8 @@ __all__ = [
     "serialize_network",
     # volume capacity — GiB (2**30 bytes) everywhere
     "VOLUME_GIB_BYTES", "volume_gib_to_bytes", "volume_size_gib",
+    # exec
+    "MAX_EXEC_TIMEOUT_MS",
 ]
 
 # Default per-request timeout (seconds). Share/file bulk I/O overrides per call.
@@ -58,6 +60,26 @@ _Bytes = Union[bytes, bytearray, str]
 #: 2**30 bytes. The wire field is ``size_gb`` and the ``gb`` is a frozen legacy
 #: spelling: it has always meant gibibytes, never 10**9 bytes.
 VOLUME_GIB_BYTES = 1024 ** 3
+
+#: The largest ``timeout_ms`` an ``exec`` / ``sh`` / ``run_code`` call can ask
+#: for.
+#:
+#: This is the EDGE's budget, not a product choice. The hosted API sits behind a
+#: reverse proxy whose ``response_header_timeout`` is 90 s
+#: (``infra/caddy/Caddyfile``), itself under the CDN's ~100 s origin ceiling. A
+#: request the origin has not answered by then has its response replaced with an
+#: HTML error page, so a typed client gets markup and no ``code``. Measured
+#: against the hosted API: a 30 s command returned in 30.2 s, a 110 s command
+#: died at 90.2 s with an HTML 504.
+#:
+#: 75 s rather than 90 s because ``timeout_ms`` bounds the command inside the
+#: guest only: the same request also pays for the sandbox lookup, the guest RPC
+#: hop and serializing the output. The 15 s of headroom keeps a command that
+#: spends its whole budget inside the edge's.
+#:
+#: Work that needs longer belongs on ``sbx.process`` — a managed process is
+#: started in one short request, outlives it, and is polled for output.
+MAX_EXEC_TIMEOUT_MS = 75_000
 
 
 def volume_gib_to_bytes(gib: int) -> int:
@@ -1044,6 +1066,24 @@ def _port_segment(value: Any) -> str:
     return str(value)
 
 
+def _check_exec_timeout_ms(timeout_ms: Any) -> int:
+    """Refuse, before any I/O, an exec deadline the transport cannot deliver.
+
+    Same shape as the other bounded-value checks in this module
+    (``_port_segment``, ``_resource_id_segment``): a ``ValidationError`` with a
+    stable code, raised client-side."""
+    if (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int)
+            or not 100 <= timeout_ms <= MAX_EXEC_TIMEOUT_MS):
+        raise ValidationError(
+            0, {"field": "timeout_ms"},
+            f"timeout_ms must be an integer from 100 through {MAX_EXEC_TIMEOUT_MS}: the API edge "
+            f"ends a request that has not answered within {MAX_EXEC_TIMEOUT_MS}ms and returns an "
+            "HTML error page instead. Run longer work as a managed process "
+            "(sbx.process.start) and poll it for output.",
+            "exec_timeout_too_long")
+    return timeout_ms
+
+
 def _secret_path(secret_id: str) -> str:
     """Encode an id into one path segment. A malformed id then 404s instead of
     reaching a different route — and the scope gate refuses ``%`` outright, so
@@ -1551,6 +1591,7 @@ class Sandbox:
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
         """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
         plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        _check_exec_timeout_ms(timeout_ms)
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
         r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
@@ -1568,6 +1609,7 @@ class Sandbox:
     def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000) -> ExecResult:
         """Run a snippet. When ``lang`` is omitted the sandbox's create-time
         ``language`` applies (server default: python)."""
+        _check_exec_timeout_ms(timeout_ms)
         body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
         if lang is not None:
             body["lang"] = lang
