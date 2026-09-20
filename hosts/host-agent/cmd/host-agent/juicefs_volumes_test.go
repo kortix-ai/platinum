@@ -1567,6 +1567,20 @@ func TestJuiceFSRemoveStaleCHDeviceToleratesAlreadyAbsentReply(t *testing.T) {
 	}
 }
 
+// withJuiceFSAbsentSandboxProcs fixes the hypervisor process table a test is
+// reasoning about: the sandbox under test is gone, and nothing else is running.
+//
+// An absence proof otherwise answers from every process on the machine and
+// fails closed on any cmdline it cannot read, so a container init or another
+// package's test child -- neither of which the test knows about -- refuses the
+// detach. Tests that want the real scan call scanCHProcsWith directly.
+func withJuiceFSAbsentSandboxProcs(t *testing.T) {
+	t.Helper()
+	old := juicefsDetachProcScan
+	t.Cleanup(func() { juicefsDetachProcScan = old })
+	juicefsDetachProcScan = func() (map[string]int, bool) { return map[string]int{}, true }
+}
+
 func juicefsResumeDetachTestMeta(attachmentID string) juicefsAttachmentMeta {
 	return juicefsAttachmentMeta{
 		AttachmentID: attachmentID, VolumeID: "vol_resume", OrganizationID: "org_resume",
@@ -1638,6 +1652,7 @@ func TestJuiceFSResumeInterruptedDetachIsNoOpWithoutDurableEvidence(t *testing.T
 // Stub only these external observations so this also exercises the physical-
 // absence branch on Linux runners without a working systemd instance.
 func TestJuiceFSResumeInterruptedDetachPreservesRecoveryUntilFenceRetraction(t *testing.T) {
+	withJuiceFSAbsentSandboxProcs(t)
 	oldRoot := juicefsAttachmentRoot
 	juicefsAttachmentRoot = t.TempDir()
 	t.Cleanup(func() { juicefsAttachmentRoot = oldRoot })

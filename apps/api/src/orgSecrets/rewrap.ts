@@ -31,6 +31,7 @@
 // against a live fleet.
 import { and, asc, eq, gt, isNull, or, sql as sqlExpr } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { orgSecrets, orgSecretVersions } from './schema';
 import { loadKeyring, openSecret, sealSecret, type SecretCtx, type SecretEnvelopeV2 } from './crypto';
 
@@ -142,7 +143,8 @@ export async function rewrapBatch(opts: {
     // THE FENCE. `c` is the ciphertext we opened; if anything rewrote the row
     // since the read it differs and this matches zero rows. Counted, not
     // retried — the next pass sees the new bytes and does the right thing.
-    const updated = await db.update(orgSecretVersions)
+    // org_secret_versions is GLOBAL (db/ownership.ts).
+    const updated = await dbGlobal.update(orgSecretVersions)
       .set({ valueEnc: next })
       .where(and(
         eq(orgSecretVersions.secretId, r.secretId),

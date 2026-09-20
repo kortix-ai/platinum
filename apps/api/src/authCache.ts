@@ -167,7 +167,55 @@ export const authCacheKey = {
   member: (orgId: string, userId: string) => `member:${orgId}:${userId}`,
   /** Every entry belonging to one org's membership, for bulk removal. */
   memberOrgPrefix: (orgId: string) => `member:${orgId}:`,
+  /** The authoritative bauth_session row (active org, impersonation). */
+  session: (sessionId: string) => `session:${sessionId}`,
 };
+
+/** How long a session row may be served from memory. Short on purpose: an org
+ *  switch made on ANOTHER control plane becomes visible within this window, and
+ *  the process that made the switch evicts its own entry, so locally it is
+ *  immediate as before. Five seconds is one dashboard navigation, not one
+ *  session. */
+export const TTL_SESSION_MS = 5_000;
+
+/** The session cache is OPT-IN, per control plane (PT_SESSION_CACHE=1).
+ *
+ *  Off, authenticate() re-reads bauth_session on every dashboard request, so a
+ *  revoked session is refused on the very next request — the guarantee
+ *  auth.session-membership.test.ts pins, and the right default next to the
+ *  database (13 ms). On, a revocation made outside this process (better-auth's
+ *  sign-out-everywhere, an admin revoke) is honoured within TTL_SESSION_MS, and
+ *  org switches made HERE stay immediate because api/auth.ts evicts the key. That
+ *  trade is worth making only where the round trip is the problem: a control
+ *  plane ~90 ms from the database. Set it in that node's /etc/platinum/node.env. */
+export const SESSION_CACHE_ENABLED = process.env.PT_SESSION_CACHE === '1';
+
+/**
+ * Read through the cache, caching ONLY a non-null answer, at the caller's TTL.
+ *
+ * For rows where "absent" is a security verdict rather than a fact about the
+ * world: a missing bauth_session row means the session was REVOKED, and the
+ * caller fails closed on it. Caching that null — even for 3 s — would be a
+ * negative cache on a revocation check, which is the wrong direction; caching
+ * the positive row for a few seconds merely delays the next revocation check by
+ * that long, which is the same window the cookie cache already allows.
+ *
+ * A loader that throws is never cached, as in cached().
+ */
+export async function cachedPositive<T>(key: string, ttlMs: number, loader: () => Promise<T | null>): Promise<T | null> {
+  if (!ENABLED) return loader();
+  const hit = store.get(key);
+  if (hit && hit.expiresAt > now() && hit.value !== null) {
+    hits++;
+    return hit.value as T;
+  }
+  misses++;
+  const value = await loader();
+  if (value === null) return null;
+  if (store.size >= MAX_ENTRIES) evictOldest();
+  store.set(key, { value, expiresAt: now() + ttlMs });
+  return value;
+}
 
 export function authCacheStats(): {
   enabled: boolean; size: number; hits: number; misses: number; evictions: number; hitRate: number;

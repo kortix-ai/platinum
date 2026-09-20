@@ -21,14 +21,12 @@ import { Hono } from 'hono';
 import { hosts, apiKeys } from '../db/schema';
 import { bauthOrganization } from '../auth/schema';
 
-// The /vsock-cert cases below assert 503 to mean "the gate let the request
-// through and it reached the CA handling". That is only true while the CP has
-// no trust bundle configured — and `bun test` loads apps/api/.env, where a real
-// developer machine has PT_VSOCK_PROXY_CA pointing at a real file. With it set
-// the handler gets past the 503, parses the one-line fake PEM and answers 400,
-// so the assertions fail on a machine that happens to run a vsock proxy and
-// pass on one that does not. Unset here, same idiom as the S3 feed in
-// hosts.recovery.test.ts, so the file is hermetic either way.
+// The /vsock-cert cases below assert 400 to mean "the gate let the request
+// through and it reached the CA handling": the trust-bundle path always
+// resolves now (vsockCa.ts defaults it to /etc/platinum/vsock-ca.pem), so the
+// handler parses the one-line fake PEM and rejects it. PT_VSOCK_PROXY_CA is
+// still unset here so a developer machine's real bundle path never leaks in
+// (same idiom as the S3 feed in hosts.recovery.test.ts).
 delete process.env.PT_VSOCK_PROXY_CA;
 
 // The hosts row /register is aimed at. null = no such host yet.
@@ -281,11 +279,11 @@ describe('/vsock-cert', () => {
 
   test('the install-time POST (row still installing) gets past the gate', async () => {
     // setup-vsock-rpc.sh posts the cert at stage 5c, while the announce row is
-    // state='installing'. 503 = no PT_VSOCK_PROXY_CA configured in this test
-    // process, i.e. the request reached the CA handling — the gate let it by.
+    // state='installing'. 400 = the handler got past the gate and rejected the
+    // one-line fake PEM (the trust-bundle path always resolves now, vsockCa.ts).
     hostRow = { state: 'installing' };
     const res = await cert('host_NEW', BOOTSTRAP);
-    expect(res.status).toBe(503);
+    expect(res.status).toBe(400);
   });
 
   test("the host-agent's own self-heal republish is unaffected", async () => {
@@ -295,7 +293,7 @@ describe('/vsock-cert', () => {
     hostRow = { state: 'ready' };
     hostKeyRow = { id: 'key_self' };
     const res = await cert('h1', hostKey('h1'));
-    expect(res.status).toBe(503);
+    expect(res.status).toBe(400);
   });
 
   test('a host key still cannot post a cert for another host', async () => {

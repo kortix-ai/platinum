@@ -16,10 +16,13 @@ import { juicefsEnvironmentEnabled } from './juicefsEnvironment';
 // change propagates fleet-wide within REFRESH_MS.
 
 import { db } from './db/client';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { isHomeRegion, PT_HOME_REGION } from './cpRegion';
 import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
+import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
@@ -146,7 +149,7 @@ const TIER_NUMERIC_FIELDS = new Set([
   // deliberately DISABLED, never "unlimited"; the feature requires explicit deployment configuration
   // until its host fleet and filesystem bootstrap are proven compatible.
   'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
-  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
+  'juicefsVolumeMaxInodes', 'juicefsVolumeDefaultInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
   'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
   'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
   'juicefsVolumeCreatePerMinute', 'juicefsVolumeCreatePerHour',
@@ -217,7 +220,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // below check them against each other before anything is written.
   'juicefsVolumes',
   'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
-  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
+  'juicefsVolumeMaxInodes', 'juicefsVolumeDefaultInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
   'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
   'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
   'juicefsVolumeAllowRwMount', 'juicefsVolumeAllowConcurrentWriters',
@@ -281,6 +284,13 @@ function volumeCapacityBundleError(at: string, bundle: Record<string, unknown>):
   const preset = bundle.volumeCapacityDefaultGib;
   if (typeof maximum === 'number' && typeof preset === 'number' && preset > maximum) {
     return `${at}.volumeCapacityDefaultGib cannot exceed volumeCapacityMaxGib`;
+  }
+  // Same rule for the inode pre-fill: a create form offering more inodes than
+  // admission will accept is a form whose default value the next call refuses.
+  const inodeMaximum = bundle.juicefsVolumeMaxInodes;
+  const inodePreset = bundle.juicefsVolumeDefaultInodes;
+  if (typeof inodeMaximum === 'number' && typeof inodePreset === 'number' && inodePreset > inodeMaximum) {
+    return `${at}.juicefsVolumeDefaultInodes cannot exceed juicefsVolumeMaxInodes`;
   }
   return null;
 }
@@ -349,6 +359,7 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
       juicefsVolumeMaxSizeGiB: 8_192,
       juicefsVolumeMaxTotalGiB: 65_536,
       juicefsVolumeMaxInodes: 100_000_000,
+      juicefsVolumeDefaultInodes: 100_000_000,
       juicefsVolumeMaxSnapshotsPerVolume: 100,
       juicefsSnapshotMaxTotalGiB: 65_536,
       juicefsSnapshotMaxTotalInodes: 100_000_000,
@@ -551,7 +562,7 @@ export const SHARED_VOLUME_TIER_DEFAULTS = {
 export const JUICEFS_VOLUME_TIER_DEFAULTS = {
   free: {
     juicefsVolumeMaxCount: 0, juicefsVolumeMaxTotalGiB: 0, juicefsVolumeMaxSizeGiB: 0,
-    juicefsVolumeMaxInodes: 0, juicefsVolumeMaxSnapshotsPerVolume: 0,
+    juicefsVolumeMaxInodes: 0, juicefsVolumeDefaultInodes: 0, juicefsVolumeMaxSnapshotsPerVolume: 0,
     juicefsSnapshotMaxTotalGiB: 0, juicefsSnapshotMaxTotalInodes: 0, juicefsSnapshotRetentionDays: 0,
     juicefsVolumeMaxMountedPerSandbox: 0, juicefsVolumeMaxRwAttachments: 0,
     juicefsVolumeAllowRwMount: false,
@@ -923,6 +934,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   //
   // It has never run on a real Platinum host. Turn this on deliberately, per
   // environment, after it has.
+  'flags.region_picker_fanout': { type: 'boolean', default: false, category: 'flags', description: 'GET /v1/regions merges the regions its siblings report, instead of only the ones this control plane has placeable hosts for. OFF until a create can ROUTE cross-region: crossRegionProxy covers the per-sandbox routes under /v1/sandboxes/:id and not the create, so a caller who picks a region this control plane does not serve is refused for no capacity. Turning this on before then advertises a region nobody here can place into.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
@@ -1053,6 +1065,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // whichever refuses first refuses.
   'limits.volume_capacity_max_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Largest capacity (GiB, 2^30 bytes) a Volume may be CREATED at, or grown to by resize, for any storage engine. Lowering it never shrinks or breaks an existing volume: it is enforced only at create and at resize-up, so a larger volume keeps working, stays attachable, and may still be resized DOWN. Per-org raise or lower via limits.org_overrides[org].volumeCapacityMaxGib (or its tier bundle).' },
   'limits.volume_capacity_default_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Capacity (GiB, 2^30 bytes) a create form should pre-fill when the caller expresses no preference. ADVISORY ONLY: it is never substituted for a size the caller actually sent, and it does NOT change what POST /v1/volumes does when size_gb is omitted — that request-schema default is unchanged. It is clamped to the effective maximum on read, so a form can never open pre-filled with a value the next call would refuse. Per-org via limits.org_overrides[org].volumeCapacityDefaultGib (or its tier bundle).' },
+  'limits.volume_inode_default': { type: 'number', default: 1_000_000, min: 1, max: 100_000_000, category: 'limits', description: 'Inode hard quota a Shared Volume create form should pre-fill when the caller expresses no preference. ADVISORY ONLY: inode_quota stays REQUIRED on POST /v1/volumes for a JuiceFS volume and this value is never substituted for one the caller sent. It is clamped on read to the effective per-org maximum (limits.org_overrides[org].juicefsVolumeMaxInodes, or its tier bundle), so a form can never open pre-filled with a quota the next call would refuse with juicefs_volume_max_inodes. Per-org via limits.org_overrides[org].juicefsVolumeDefaultInodes (or its tier bundle).' },
   // A directory-mode storage node is a GUEST on a filesystem the OS owns, so
   // these two are the only thing standing between a cache filling up and a box
   // whose root disk is full. Both apply: the pool is the filesystem's free
@@ -1461,6 +1474,7 @@ export const K = {
   STORAGE_NODE_TELEMETRY_MAX_AGE_SECONDS: 'limits.storage_node_telemetry_max_age_seconds',
   VOLUME_CAPACITY_MAX_GIB:     'limits.volume_capacity_max_gib',
   VOLUME_CAPACITY_DEFAULT_GIB: 'limits.volume_capacity_default_gib',
+  VOLUME_INODE_DEFAULT:        'limits.volume_inode_default',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -1517,6 +1531,7 @@ export const K = {
   PURCHASE_INVOICES:     'flags.purchase_invoices',
   TOPUP_INVOICES:        'flags.topup_invoices',
   REGIONS:          'placement.regions',
+  REGION_PICKER_FANOUT: 'flags.region_picker_fanout',
 } as const;
 
 const REFRESH_MS = 20_000;
@@ -1978,6 +1993,37 @@ export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
 /** Raw organization grant, intentionally separate from global feature flags.
  * Admin must be able to show and revoke a durable grant while the product is
  * globally disabled; combining the two makes "not granted" ambiguous. */
+/** The non-home regions this org may see and place into.
+ *
+ *  A region is OPT-IN PER ORG, like every other dark-launched capability here
+ *  (limits.org_overrides[orgId].<feature>). A new region starts with one host
+ *  and no second control plane, so "reachable" and "ready for your traffic" are
+ *  different questions, and the second one is answered per customer.
+ *
+ *  Absent or malformed reads as an empty list — no grant — because the failure
+ *  a typo should cause is "this org keeps using the region it already had",
+ *  never "this org is silently moved to a region nobody has tested for it".
+ */
+export function grantedRegionsFrom(map: unknown, orgId: string | null | undefined): string[] {
+  if (!orgId || !map || typeof map !== 'object') return [];
+  const r = (map as any)?.[orgId]?.regions;
+  return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x) : [];
+}
+
+export function orgGrantedRegions(orgId: string | null | undefined): string[] {
+  try { return grantedRegionsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return []; }
+}
+
+/** True when this org may use `region`. The home region is always allowed: it is
+ *  what every existing caller already uses, and a grant must never be needed to
+ *  keep doing what you were doing before the second region existed. */
+export function orgMayUseRegion(orgId: string | null | undefined, region: string | null | undefined): boolean {
+  if (!region) return true;                       // no region asked for → placement decides
+  if (region === PT_HOME_REGION_FOR_GRANTS) return true;
+  return orgGrantedRegions(orgId).includes(region);
+}
+
 export function sharedVolumesGranted(orgId: string): boolean {
   try {
     const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
@@ -2033,6 +2079,8 @@ export type JuicefsVolumeLimits = {
   juicefsVolumeMaxSizeGiB: number;
   juicefsVolumeMaxTotalGiB: number;
   juicefsVolumeMaxInodes: number;
+  /** Advisory inode pre-fill; zero means "none configured". Never enforced. */
+  juicefsVolumeDefaultInodes: number;
   juicefsVolumeMaxSnapshotsPerVolume: number;
   juicefsSnapshotMaxTotalGiB: number;
   juicefsSnapshotMaxTotalInodes: number;
@@ -2094,6 +2142,7 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
     juicefsVolumeMaxSizeGiB: numeric('juicefsVolumeMaxSizeGiB'),
     juicefsVolumeMaxTotalGiB: numeric('juicefsVolumeMaxTotalGiB'),
     juicefsVolumeMaxInodes: numeric('juicefsVolumeMaxInodes'),
+    juicefsVolumeDefaultInodes: numeric('juicefsVolumeDefaultInodes'),
     juicefsVolumeMaxSnapshotsPerVolume: numeric('juicefsVolumeMaxSnapshotsPerVolume'),
     juicefsSnapshotMaxTotalGiB: numeric('juicefsSnapshotMaxTotalGiB'),
     juicefsSnapshotMaxTotalInodes: numeric('juicefsSnapshotMaxTotalInodes'),
@@ -2358,6 +2407,49 @@ export function effectiveVolumeCapacityLimits(orgId: string): VolumeCapacityLimi
 }
 
 
+/**
+ * THE VOLUME INODE POLICY, published by the same resolver that enforces it.
+ *
+ * `inode_quota` is REQUIRED on every JuiceFS volume create, and a request above
+ * the per-organization ceiling is refused with 413 `juicefs_volume_max_inodes`.
+ * The ceiling was published nowhere, so the only way a caller learned it was by
+ * failing a create. This is that number, read from `juicefsVolumeLimits` — the
+ * exact value admitJuicefsVolumeCreate compares against — so what GET
+ * /v1/volumes/limits publishes cannot drift from what admission enforces.
+ *
+ * `default` is a pre-fill only. Precedence matches capacity: an explicit
+ * org-override number, else its tier bundle, else the global
+ * limits.volume_inode_default key; and it is clamped to the resolved maximum so
+ * a form can never open on a quota the next call would refuse. Zero is not a
+ * small allowance, it is the disabled state the rest of the JuiceFS policy uses:
+ * a maximum of zero means this organization may not create at all, and the
+ * default follows it to zero rather than offering a value that cannot be used.
+ *
+ * Nothing here is ever substituted for an inode_quota the caller actually sent,
+ * and absence of inode_quota stays a 400 — publishing a default does not make
+ * the field optional.
+ */
+export type VolumeInodeLimits = {
+  /** Pre-fill for a create form. Advisory: never substituted for a real quota. */
+  default: number;
+  /** Largest inode_quota a create may ask for. Enforced at admission. */
+  max: number;
+};
+
+export function effectiveVolumeInodeLimits(orgId: string): VolumeInodeLimits {
+  const limits = juicefsVolumeLimits(orgId);
+  const max = limits.juicefsVolumeMaxInodes;
+  if (max <= 0) return { default: 0, max: 0 };
+  const preset = limits.juicefsVolumeDefaultInodes > 0
+    ? limits.juicefsVolumeDefaultInodes
+    : cfgNumber(K.VOLUME_INODE_DEFAULT);
+  const positive = Number.isSafeInteger(preset) && preset > 0
+    ? preset
+    : Number(REGISTRY[K.VOLUME_INODE_DEFAULT]?.default ?? 1);
+  return { default: Math.min(Math.max(1, Math.floor(positive)), max), max };
+}
+
+
 // Per-org live-app quota. Explicit override number wins, else the tier's, else
 // the global default. Same resolution shape as orgLimits(); never throws.
 export function orgMaxApps(orgId: string): number {
@@ -2561,9 +2653,19 @@ export async function lockBillingConfig(
   } else await tx.execute(lockMode === 'shared'
     ? sql`SELECT pg_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK}))`
     : sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
-  const rows = await tx.execute(sql`
-    SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
-  `) as unknown as Array<{ txt: string | null; updated_at: unknown }>;
+  // Both reads happen AFTER the lock is held (the awaits above), and they do
+  // not depend on each other, so they are issued together: on postgres.js
+  // they share one round trip on the transaction's connection. Same rows,
+  // same lock, one fewer wait on the critical path of every stop and delete.
+  const [rows, mrows] = await Promise.all([
+    tx.execute(sql`
+      SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
+    `) as unknown as Promise<Array<{ txt: string | null; updated_at: unknown }>>,
+    tx.execute(sql`
+      SELECT key, value #>> '{}' AS txt FROM app_config
+       WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
+    `) as unknown as Promise<Array<{ key: string; txt: string | null }>>,
+  ]);
   const r = rows[0];
   // `value` is jsonb and the extraction is bare or quoted depending on which
   // driver wrote the row -- drizzle binds the parameter as text, postgres.js
@@ -2576,10 +2678,6 @@ export async function lockBillingConfig(
   // the lock is held: a caller that re-reads one and trusts its cache for the
   // other is protected against interleaving and not against ORDERING, which is
   // the case that actually happens.
-  const mrows = await tx.execute(sql`
-    SELECT key, value #>> '{}' AS txt FROM app_config
-     WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
-  `) as unknown as Array<{ txt: string | null }>;
   const valueFor = (key: string) => String((mrows as any[]).find((x) => x.key === key)?.txt ?? '').trim();
   const mraw = valueFor(K.BILLING_WRITE_MODE);
   const mode = (mraw.length >= 2 && mraw.startsWith('"') && mraw.endsWith('"')
@@ -2793,6 +2891,7 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
   refuseFreeformCutover(key, updatedBy);
+  refuseCrossRegionPairedEdit(key);
   let old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
   // on must not bill that week. A persisted epoch floors each later settlement,
@@ -2824,13 +2923,47 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
         .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
     });
   } else {
-    await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+    // app_config is a GLOBAL table: the write goes to the global database, not
+    // to this region's read-only replica of it. Writing through `db` worked
+    // only in the home region — anywhere else the regional REVOKE (see
+    // scripts/regional-grants.ts) turned every config edit into a raw
+    // "permission denied for table app_config", so an operator on a regional
+    // admin could not change a flag, a limit or the region map at all.
+    // `dbGlobal` is `db` in a single-database deployment, so this is a no-op
+    // there.
+    await dbGlobal.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
       .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   }
   if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${value}): ` +
     `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
+  // loadConfig() reads this region's REPLICA of app_config. The row was just
+  // written to the global primary, so on a regional control plane it is one
+  // replication lag away — the admin's own next request would answer with the
+  // pre-edit value and read as "the write did nothing". The value was already
+  // validated above, so seed it: fleet-wide convergence still happens on the
+  // normal refresh, but the writing instance is instant, which is what the
+  // endpoint has always promised.
+  cache.set(key, value as any);
   return { old, value };
+}
+
+/**
+ * The two billing keys move a boundary that only the home region can move: the
+ * transition closes open segments and bumps open_ver in `billing_usage_segments`
+ * — a REGIONAL table — inside the same transaction as the config write, under
+ * the lock a settlement takes. From another region those two halves would land
+ * in two different databases and could not be one decision. Refuse in words
+ * instead of failing later on a permission error that names a table.
+ */
+function refuseCrossRegionPairedEdit(key: string): void {
+  if (!BILLING_PAIRED_KEYS.has(key)) return;
+  if (!GLOBAL_DB_IS_SEPARATE || isHomeRegion()) return;
+  throw new Error(
+    `${key} can only be changed from the home region (${PT_HOME_REGION}): the transition closes this `
+    + 'region\'s open billing segments in the same transaction as the config write, and a regional '
+    + 'control plane cannot hold both. Every other config key is editable from any region.',
+  );
 }
 
 /**
@@ -2853,7 +2986,7 @@ export async function mergeJsonConfig(
   if (!def || def.type !== 'json') throw new Error(`unknown JSON config key: ${key}`);
   let old: Record<string, unknown> = {};
   let value: Record<string, unknown> = {};
-  await db.transaction(async (tx) => {
+  await dbGlobal.transaction(async (tx) => {
     // `FOR UPDATE` cannot lock an absent override row. Serialize by the
     // immutable config key first so two first-tier/org edits merge against the
     // same post-default JSON instead of racing two last-writer-wins upserts.
@@ -2875,6 +3008,7 @@ export async function mergeJsonConfig(
       .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   });
   await loadConfig();
+  cache.set(key, value as any);   // see setConfig: the replica is one lag behind
   return { old, value };
 }
 
@@ -2887,6 +3021,7 @@ export async function mergeJsonConfig(
 export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
+  refuseCrossRegionPairedEdit(key);
   // A RESET IS A WRITE. It was not going through either refusal, so
   // `DELETE /internal/admin/config/billing.compact_read_from` -- the ordinary
   // "put billing config back to defaults" gesture -- unset the coverage boundary
@@ -2919,11 +3054,12 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
       await tx.delete(appConfig).where(eq(appConfig.key, key));
     });
   } else {
-    await db.delete(appConfig).where(eq(appConfig.key, key));
+    await dbGlobal.delete(appConfig).where(eq(appConfig.key, key));
   }
   if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${def.default}): ` +
     `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
+  cache.delete(key);   // the override is gone; the writer must read the default now
 }
 
 // ── the billing write mode, as a snapshot ──────────────────────────────────

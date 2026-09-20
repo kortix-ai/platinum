@@ -2915,6 +2915,52 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // POST /internal/admin/templates/:id/replicate?region=<public region> — copy a
+  // template's manifest + chunks into that region's bucket and record it in
+  // template_regions, so sandboxes can be placed there (templateResidency.ts).
+  // Runs IN this process against the two configured buckets (PT_S3_* and
+  // PT_S3_PEER_*), so call it on a control plane that has both; the 400 says
+  // which buckets this one can see. Synchronous: a template is a few GB and a
+  // few thousand chunks, and chunks already in the target are skipped, so a
+  // re-run after a failure resumes rather than restarts. GET the same path
+  // to read the row without copying.
+  .get('/templates/:id/replicate', async (c) => {
+    const id = c.req.param('id');
+    const rows = await db.execute(sql`
+      SELECT region, bucket, state, chunks_total, chunks_copied, bytes_copied, error, started_at, updated_at
+        FROM template_regions WHERE template_id = ${id} ORDER BY region
+    `);
+    return c.json({ template: id, regions: rows });
+  })
+  .post('/templates/:id/replicate', async (c) => {
+    const id = c.req.param('id');
+    const region = (c.req.query('region') ?? '').trim();
+    const { templates } = await import('../db/schema');
+    const { eq } = await import('drizzle-orm');
+    const { isPublicRegion, regionKeys, bucketForRegion } = await import('../regions');
+    const { replicateTemplate } = await import('../templateResidency');
+    if (!region || !isPublicRegion(region)) {
+      return c.json({ error: `region must be one of ${regionKeys().join(', ')}`, code: 'bad_request' }, 400);
+    }
+    if (!bucketForRegion(region)) {
+      return c.json({ error: `region '${region}' declares no bucket (RegionDef.bucket in placement.regions) — nothing to copy into`, code: 'region_has_no_bucket' }, 400);
+    }
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl)                  return c.json({ error: 'template not found' }, 404);
+    if (tpl.state !== 'ready') return c.json({ error: `template not ready (state=${tpl.state})` }, 409);
+    if (!tpl.manifestS3Key)    return c.json({ error: 'template is not chunked — POST .../chunkify first', code: 'template_not_chunked' }, 409);
+    try {
+      const r = await replicateTemplate({ id: tpl.id, manifestS3Key: tpl.manifestS3Key, manifestS3Bucket: tpl.manifestS3Bucket ?? null }, region);
+      await audit(c, 'template.replicated', { resourceType: 'template', resourceId: tpl.id,
+        metadata: { region, bucket: r.bucket, chunksCopied: r.chunksCopied, chunksSkipped: r.chunksSkipped, bytesCopied: r.bytesCopied, ms: r.ms } });
+      return c.json({ ok: true, ...r });
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      const status = /cannot copy|already lives|no bucket configured|has no home bucket/.test(msg) ? 400 : 500;
+      return c.json({ ok: false, error: msg, code: 'replicate_failed' }, status);
+    }
+  })
+
   // POST /internal/admin/templates/:id/chunkify — migrate a legacy template
   // to chunked CAS without rebuilding from the source image. Runs against the
   // host that currently holds rootfs.ext4 locally (either templates.host_id

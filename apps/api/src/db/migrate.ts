@@ -217,21 +217,31 @@ async function assertNothingWasSkipped(): Promise<void> {
           + `does not explain it — this tree was not applied.`,
     );
   }
-  // REPORT, do not block. An earlier version of this check threw here, which
-  // stopped a deploy outright — and the override it named could not be reached,
-  // because infra/deploy-bundle.sh builds the migrator's environment explicitly
-  // and forwards only DATABASE_URL and PT_MIGRATE_LOCK_TIMEOUT. A gate whose
-  // escape hatch the deploy path drops is a gate that wedges the environment.
+  // THIS BLOCKS THE DEPLOY. It used to report and continue, for a reason its own
+  // comment stated: the override it named could not be reached, because
+  // deploy-bundle.sh builds the migrator's environment explicitly and forwarded
+  // only DATABASE_URL and PT_MIGRATE_LOCK_TIMEOUT. A gate whose escape hatch the
+  // deploy path drops is a gate that wedges the environment, so it was defanged.
   //
-  // The value of this check was always the VISIBILITY: before it, drizzle
-  // reported "up to date" about entries it had silently skipped. That visibility
-  // is preserved above, per entry, with the journal fix spelled out. Losing a
-  // deploy is a worse failure than reading a warning, so this is loud and
-  // continues. A blocking form belongs in CI against a replayed database, where
-  // it cannot strand an environment.
+  // The escape hatch is now forwarded (PT_MIGRATE_ALLOW_SKIPPED, see
+  // deploy-bundle.sh), so the gate can do its job without being able to strand
+  // anyone. It had to: on 2026-09-18 a deploy to us-east printed exactly this
+  // warning about main's 0101 and 0102, swapped anyway, and every create on the
+  // region failed with `column "billable_since" of relation "sandboxes" does not
+  // exist`. Reading a warning is cheaper than losing a deploy — but shipping
+  // code onto a schema that cannot serve it is not, and that is the trade this
+  // check was actually making.
   console.error(
     `[migrate] ${missing.length} of ${entries.length} migration(s) did not reach the ledger — `
     + `the schema is NOT what this tree describes. Fix the journal entries named above.`,
+  );
+  if (process.env.PT_MIGRATE_ALLOW_SKIPPED === '1') {
+    console.error('[migrate] PT_MIGRATE_ALLOW_SKIPPED=1 — continuing anyway, as asked.');
+    return;
+  }
+  throw new Error(
+    `${missing.length} migration(s) did not reach the ledger; refusing to let the deploy swap onto a `
+    + 'schema this tree does not describe. Fix the journal, or set PT_MIGRATE_ALLOW_SKIPPED=1 to override.',
   );
 }
 

@@ -15,6 +15,7 @@ typed PlatinumError subclasses, PT_TOKEN/PT_API_URL env fallbacks.
 
 from __future__ import annotations
 
+import copy
 import asyncio
 import json as _json
 import os
@@ -93,6 +94,16 @@ class AsyncPlatinum:
         self.webhooks = _AsyncWebhooks(self)
         self.volumes = _AsyncVolumes(self)
         self.secrets = _AsyncSecrets(self)
+
+    def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
+        """This client, addressed at another API origin (see ``Platinum._for_origin``).
+        Sandbox handles pin themselves to the control plane that owns the sandbox."""
+        o = (origin or "").strip().rstrip("/")
+        if not o or o == self.api_url:
+            return self
+        pinned = copy.copy(self)
+        pinned.api_url = o
+        return pinned
 
     async def __aenter__(self) -> "AsyncPlatinum":
         return self
@@ -231,7 +242,7 @@ class _AsyncSandboxes:
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
         r = await self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
-        return AsyncSandbox(self._c, r["id"], state=r.get("state"), name=r.get("name"),
+        return AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
                             host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
 
     async def get(self, sandbox_id: str) -> dict[str, Any]:
@@ -240,7 +251,7 @@ class _AsyncSandboxes:
     async def connect(self, sandbox_id: str) -> "AsyncSandbox":
         """Fetch an existing sandbox by id and return a hydrated handle."""
         s = await self.get(sandbox_id)
-        return AsyncSandbox(self._c, s["id"], state=s.get("state"), name=s.get("name"),
+        return AsyncSandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                             host_id=s.get("hostId"))
 
     async def list(self, *, limit: int = 50, offset: int = 0,

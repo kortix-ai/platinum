@@ -44,7 +44,7 @@ apt-get install -y -q \
   clang llvm libbpf-dev linux-tools-common \
   podman buildah skopeo debootstrap \
   golang-go rustc cargo \
-  zstd kmod e2fsprogs \
+  zstd kmod e2fsprogs file \
   $PG_PKGS \
   bridge-utils iproute2 iputils-ping
 ok "core packages installed (role=$HOST_ROLE)"
@@ -339,9 +339,17 @@ fi
 # branch did to node-2 (pt-host-ams-2). Never skip it: install bun on every host.
 log "11/11 install Bun (control-plane + per-host edge-proxy runtime)"
 if ! command -v bun >/dev/null 2>&1; then
-  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || {
-    echo "[!] Bun install failed — install manually: https://bun.sh/install"; exit 4;
-  }
+  # Three attempts, and the failure is shown, not swallowed: the first US node
+  # hit a transient bun.sh error here, saw only this one line, and the stage
+  # exited 4 — which the wrapping installer did not surface as a failed install.
+  bun_ok=0
+  for attempt in 1 2 3; do
+    if curl -fsSL https://bun.sh/install | bash > /tmp/bun-install.log 2>&1; then bun_ok=1; break; fi
+    echo "[!] Bun install attempt $attempt/3 failed:"; tail -5 /tmp/bun-install.log | sed 's/^/    bun-install: /'; sleep 5
+  done
+  if [ "$bun_ok" != 1 ] || [ ! -x ~/.bun/bin/bun ]; then
+    echo "[!] Bun install failed three times — install manually: https://bun.sh/install (curl -fsSL https://bun.sh/install | bash; install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun)"; exit 4;
+  fi
   install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
   ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
 else

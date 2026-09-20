@@ -437,6 +437,22 @@ for H in "${HOSTS[@]}"; do
     if [ -s /tmp/pt-staging/dist/host-agent ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
     fi
+    # Hand Cloud Hypervisor an ELF vmlinux, not a bzImage. A bzImage makes the
+    # GUEST decompress ~15 MB into ~66 MB on its single vCPU at EVERY boot —
+    # measured 720 ms to guest-ready versus 552 ms for the identical kernel
+    # staged decompressed (us-east, 5 boots each). get-vmlinux.sh converts what
+    # is already staged, in place, keeping the bzImage beside it, so a roll is
+    # all an existing host needs. Idempotent, and never fatal: a host that
+    # cannot decompress keeps booting the bzImage exactly as before.
+    if [ -f /var/platinum/data/templates/_kernel/vmlinux ]; then
+      if sudo file -b /var/platinum/data/templates/_kernel/vmlinux | grep -q '^ELF'; then
+        echo \"    guest kernel: already an ELF vmlinux\"
+      else
+        echo \"    guest kernel: converting bzImage to ELF (~170 ms off every cold boot)\"
+        sudo bash /opt/platinum/infra/scripts/get-vmlinux.sh 2>&1 | sed 's/^/      /' \
+          || echo \"    WARN: guest-kernel conversion failed — still booting the bzImage\"
+      fi
+    fi
     # Loud assertion: the tmpfs fix is actually present in the template
     # build scripts. If count==0 this host will bake the old wrapper.
     tmpfs_a=\$(sudo grep -c 'mount -t tmpfs -o size=50' /opt/platinum/infra/scripts/template-from-docker.sh)

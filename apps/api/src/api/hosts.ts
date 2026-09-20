@@ -1,10 +1,14 @@
 // Internal host-agent endpoints.
 // The host agent uses these to register, heartbeat, and poll/complete commands.
 
+import { vsockCaPath } from '../vsockCa';
 import { Hono } from 'hono';
+import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
+import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, juicefsVolumeOperations, localVolumeQuotaReservations, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -976,13 +980,26 @@ function snapshotStartRefs(op: string | undefined, payload: unknown): SnapshotSt
 const PERMANENT_SNAPSHOT_FETCH_FAILURE =
   /NoSuchKey|not found|does not exist|no such key|invalid immutable|immutable resume|descriptor ETag mismatch|descriptor exceeds|descriptor decode|sidecar (?:size|sha256) mismatch|sidecar exceeds|sidecar tar missing|staged snapshot validation/i;
 
+// ONLY A HOST THAT STAGES ITS RESTORE MAY BE ASKED TO RETRY IT. An agent that
+// predates staged publication untars the sidecar (stop-meta.json) straight into
+// the live stop-snap directory before rootfs and memory materialize, and never
+// removes it on failure. Its next start sees stop-meta.json, skips the fetch and
+// resumes over whatever partial rootfs.ext4 / memory-ranges the failed fetch
+// left. A staging agent says so on the failed completion; an agent that does
+// not keeps the one-shot behaviour (failed-start) it has always had.
+function hostStagesSnapshotRestore(result: unknown): boolean {
+  return (result as any)?.snapshotRestoreStaged === true;
+}
+
 export function retryableSnapshotStartRefs(
   op: string | undefined,
   errorMessage: string | undefined,
   payload: unknown,
+  result?: unknown,
 ): SnapshotStartRetryRefs | null {
   if (!(errorMessage?.startsWith('snap fetch before start:') ||
         errorMessage?.startsWith('recover interrupted stop snapshot restore:'))) return null;
+  if (!hostStagesSnapshotRestore(result)) return null;
   if (PERMANENT_SNAPSHOT_FETCH_FAILURE.test(errorMessage)) return null;
   return snapshotStartRefs(op, payload);
 }
@@ -1927,7 +1944,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const token = `pt_live_${pub}_${sec}`;
       const prefix = `pt_live_${pub}`;
       const hash = await sha256Hex(token);
-      await db.insert(apiKeys).values({
+      await dbGlobal.insert(apiKeys).values({
         id: keyId,
         orgId: await getAdminOrgId(),
         userId: null,
@@ -1979,7 +1996,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: denied.error }, denied.status);
       }
     }
-    const caPath = process.env.PT_VSOCK_PROXY_CA;
+    const caPath = vsockCaPath();
     if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
     const pem = (await c.req.text()).trim();
     // Exactly one cert per request — a multi-cert payload would smuggle extra
@@ -3509,7 +3526,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
-      ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload)
+      ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload, body.result)
       : null;
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
       : snapshotStartRetryRefs ? 2
@@ -3672,6 +3689,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let duplicateRace = false;
     let sandboxStateUpdatePlacementOwned = false;
     let sandboxStateUpdateCausallyOwned = false;
+    // Set inside the transaction, read after it: the committed transition (for
+    // the waiters' event) and the row the completion locked (for the audit).
+    let appliedStateRow: { state: string } | undefined;
+    let lockedSandboxRow: typeof sandboxes.$inferSelect | undefined;
     const rebuildVolumeGraphOps = new Set([
       'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.start',
       'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
@@ -3681,17 +3702,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // concurrent duplicate completes could win past the early check above —
       // only the first finalizes; the loser sees 0 rows and skips all side
       // effects (capacity release, volume detach, webhooks).
-      const finalized = await tx.update(hostCommands).set({
-        status: body.status,
-        result: body.result,
-        errorMessage: body.errorMessage,
-        finishedAt: new Date(),
-        attempts: attemptsAfter,
-      }).where(and(
-        eq(hostCommands.id, body.commandId),
-        eq(hostCommands.hostId, hostId),
-        sql`${hostCommands.finishedAt} IS NULL`,
-      )).returning({ id: hostCommands.id });
+      // The command finalize and the sandbox row lock are independent and go
+      // out together — one round trip instead of two on every completion. The
+      // lock lands EARLIER in the transaction than before (ahead of the Local
+      // Volume capacity release below), which is the lifecycle order the
+      // comment at the lock's use site asks for: sandbox first, then
+      // attachment rows. A duplicate completion locks the row for a moment
+      // and returns; the transaction ends and releases it.
+      const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
+      const [finalized, lockedRows] = await Promise.all([
+        tx.update(hostCommands).set({
+          status: body.status,
+          result: body.result,
+          errorMessage: body.errorMessage,
+          finishedAt: new Date(),
+          attempts: attemptsAfter,
+        }).where(and(
+          eq(hostCommands.id, body.commandId),
+          eq(hostCommands.hostId, hostId),
+          sql`${hostCommands.finishedAt} IS NULL`,
+        )).returning({ id: hostCommands.id }),
+        lockSandboxId
+          ? tx.select().from(sandboxes).where(eq(sandboxes.id, lockSandboxId)).limit(1).for('update')
+          : Promise.resolve([] as Array<typeof sandboxes.$inferSelect>),
+      ]);
       if (!finalized.length && !lateStop) { duplicateRace = true; return; }
 
       // Local Volume capacity is released HERE, not when the delete was
@@ -3784,16 +3818,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // rows. Preserve that global order here too: completion used to update
       // create-time Local attachments first and then the sandbox, which could
       // deadlock against restore/clone admission (sandbox -> attachments).
+      let lockedSandbox: typeof sandboxes.$inferSelect | undefined;
       if (body.sandboxStateUpdate?.sandboxId) {
-        const [lockedSandbox] = await tx.select({
-          hostId: sandboxes.hostId, state: sandboxes.state,
-          deletedAt: sandboxes.deletedAt,
-          snapCaptureToken: sandboxes.snapCaptureToken,
-        })
-          .from(sandboxes)
-          .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
-          .limit(1)
-          .for('update');
+        // The whole row, not two columns: the terminal-state branch below used
+        // to SELECT this same locked row again for capacity release and the
+        // billing spec — one round trip per stop/delete/failed completion for
+        // data the lock already fetched. Nothing in this transaction writes
+        // the sandboxes row between here and that use (the state UPDATE comes
+        // after it), so the locked row is exactly what a re-read would return.
+        [lockedSandbox] = lockedRows;   // taken alongside the finalize above
+        lockedSandboxRow = lockedSandbox;
         // Finalize the old command, but never let its state payload cross a
         // placement generation. A late completion from source host A must not
         // mutate a sandbox now on B, release B's capacity, or alter B's mounts.
@@ -3938,23 +3972,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // running. Publish their attachment row and the legacy single-attach
           // projection together with that causal completion, never at request
           // admission time.
-          await tx.execute(sql`
-            UPDATE ${volumeAttachments} a
-               SET state = 'attached',
-                   attached_at = COALESCE(a.attached_at, NOW()),
-                   updated_at = NOW(),
-                   error = NULL
-              FROM ${volumes} v
-             WHERE a.volume_id = v.id
-               AND a.sandbox_id = ${u.sandboxId}
-               AND a.state = 'pending'
-               AND a.detached_at IS NULL
-               AND v.type = 'local'
-          `);
-          await tx.update(volumes).set({ state: 'attached', attachedAt: new Date() }).where(and(
-            eq(volumes.attachedTo, u.sandboxId),
-            eq(volumes.type, 'local'),
-          ));
+          // Two independent writes, one round trip: pipelined on the
+          // transaction's connection (postgres.js), same commit either way.
+          await Promise.all([
+            tx.execute(sql`
+              UPDATE ${volumeAttachments} a
+                 SET state = 'attached',
+                     attached_at = COALESCE(a.attached_at, NOW()),
+                     updated_at = NOW(),
+                     error = NULL
+                FROM ${volumes} v
+               WHERE a.volume_id = v.id
+                 AND a.sandbox_id = ${u.sandboxId}
+                 AND a.state = 'pending'
+                 AND a.detached_at IS NULL
+                 AND v.type = 'local'
+            `),
+            tx.update(volumes).set({ state: 'attached', attachedAt: new Date() }).where(and(
+              eq(volumes.attachedTo, u.sandboxId),
+              eq(volumes.type, 'local'),
+            )),
+          ]);
         }
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && u.snapCaptureToken) {
           // The async S3 publisher presents this exact command id. It is the
@@ -4042,7 +4080,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           upd.stoppedAt = u.state === 'failed-start'
             ? sql`COALESCE(${sandboxes.stoppedAt}, NOW())`
             : stoppedAt;
-          const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+          const sbx = lockedSandbox && lockedSandbox.id === u.sandboxId ? lockedSandbox : undefined;
           // RESIDUAL FLUSH. This is the single place every stop funnels through
           // (user /stop, /pause, auto-stop, the negative-balance reaper, drain), so
           // the interval is closed out here rather than at six separate claim sites.
@@ -4258,7 +4296,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id });
+          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state });
+        appliedStateRow = appliedState[0];
         // The command row is still finalized above, but every effect below
         // (capacity release, billing flush, attachment replay, webhooks) belongs
         // to the state transition.  A stale stop that lost the causal guard must
@@ -4315,11 +4354,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             error: null,
           });
         }
-        const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
-        webhookSbxRow = sbxRow as any;
+        // The transition UPDATE above returned the row; the webhook fan-out
+        // needs only its org. One round trip less between "host says running"
+        // and "state = running" — at 14 ms to Frankfurt that is the whole
+        // budget of a warm exec, and the same row was just locked and written.
+        webhookSbxRow = { orgId: appliedState[0].orgId };
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
+    // The transaction above is COMMITTED. Anyone holding a request open for
+    // this command (waitForCommand) or for this sandbox's state (maybeWait)
+    // can re-read now instead of on their next poll tick — sandboxEvents.ts.
+    notifyCommand(body.commandId);
+    const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
+    if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
 
     // The start was recorded above; this only makes a resumed capture that is
     // not the row's current stop epoch visible. Severity error: it means the
@@ -4476,12 +4524,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Audit + webhook fire AFTER tx commits — they're best-effort side
     // effects that must not roll the state change back.
     if (origCmd && origCmd.op?.startsWith('sandbox.')) {
-      const [sbx] = origCmd.sandboxId
-        ? await db.select().from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
-        : [null as any];
-      db.insert(auditEvents).values({
+      // The org for the audit row: from the row this completion already
+      // locked when it is the same sandbox (the common case), else one read.
+      const auditOrgId: string | null = !origCmd.sandboxId ? null
+        : lockedSandboxRow?.id === origCmd.sandboxId ? lockedSandboxRow.orgId
+        : (await db.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1))[0]?.orgId ?? null;
+      dbGlobal.insert(auditEvents).values({
         id: `aud_${ulid()}`,
-        orgId: sbx?.orgId ?? null,
+        orgId: auditOrgId,
         apiKeyId: null,
         action: `host.${origCmd.op}.${body.status}`,
         resourceType: 'sandbox',
@@ -4667,7 +4717,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // a "rootfs missing on this host (not built here)" that nothing could
         // have foreseen from the row. The completing host is the pin: the
         // scheduler places on it while manifest_s3_key is NULL (sandboxes.ts).
-        updateSet.hostId = hostId;
+        if (CAN_PIN_TEMPLATE_HOST) {
+          updateSet.hostId = hostId;
+        } else {
+          // A regional control plane cannot write that pin: the catalogue is
+          // global and this host is not in it (templateHostPin.ts). A ready
+          // template whose only copy sits on a host the catalogue cannot name
+          // is exactly the silent brick described above, so fail the build
+          // with the reason instead of publishing one.
+          updateSet.state = 'failed';
+          updateSet.buildLogs = `${updateSet.buildLogs ?? ''}\n[ratify] the rootfs never reached object storage, and this region cannot pin a template to host ${hostId} in the global catalogue — check PT_S3_* on the host, then rebuild`;
+        }
       }
       // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
       // soft-deletes a still-building row (no sandboxes reference it, so the
@@ -4679,7 +4739,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // state<>'deprecated' rather than state='building': template.chunkify
       // completes against a 'ready' row and relies on this same write to
       // persist its manifest fields.
-      const ratified = await db.update(templates).set(updateSet)
+      // `templates` is global (db/ownership.ts) — a build's outcome is written
+      // once, in the home database, and reaches every region by replication.
+      const ratified = await dbGlobal.update(templates).set(updateSet)
         .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
         .returning({ id: templates.id });
       // A build that reaches 'failed' here has already exhausted its transient-retry
@@ -4854,7 +4916,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // posts progress=false → isProgress always true → output_at tracks heartbeat_at
     // in lockstep) can never produce. Do NOT stamp output_at without also stamping
     // heartbeat_at, or you break the old-agent false-kill protection.
-    const updated = await db.execute(sql`
+    // `templates` is GLOBAL (db/ownership.ts) — build output belongs to the
+    // catalogue row, which a regional control plane can only write through
+    // dbGlobal. Without this a build in another region streams its logs into a
+    // 500 loop ("permission denied for table templates").
+    const updated = await dbGlobal.execute(sql`
       UPDATE ${templates}
          SET build_logs = RIGHT(COALESCE(build_logs, '') || ${body.chunk}, 32768),
              build_last_heartbeat_at = NOW(),
@@ -5405,7 +5471,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
     }
 
-    const caPath = process.env.PT_VSOCK_PROXY_CA;
+    const caPath = vsockCaPath();
     if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
     const fsp = await import('node:fs/promises');
     const bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');

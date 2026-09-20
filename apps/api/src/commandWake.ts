@@ -43,12 +43,43 @@ const waiters = new Map<string, Set<() => void>>();
  * is the backstop.
  */
 export function wakeHost(hostId: string): void {
+  if (wakeLocal(hostId)) return;
+  // No one here is waiting for this host. In a single-region CP that only means
+  // the host is between polls, and its next poll will find the row. In a
+  // multi-region CP it can also mean the host long-polls ANOTHER region's CP —
+  // by construction, since a host may only be dialled by its own region
+  // (invmAgent.ts) — and nothing in this process can shorten its wait. Hand the
+  // nudge to peerWake.ts, which knows whether that applies. Absent in tests and
+  // on a single-region CP, where behaviour is exactly as before.
+  if (remoteHook) { try { remoteHook(hostId); } catch { /* a nudge must never fail an enqueue */ } }
+}
+
+/**
+ * Wake only THIS process's waiters. Returns whether anyone was waiting.
+ *
+ * This is what a peer control plane's nudge (`POST /internal/wake/:hostId`) calls:
+ * it must resolve local waiters and stop — going through wakeHost() would hand a
+ * host it does not own straight back to the hook, and two control planes would
+ * nudge each other until one of them fell over.
+ */
+export function wakeLocal(hostId: string): boolean {
   const set = waiters.get(hostId);
-  if (!set || set.size === 0) return;
+  if (!set || set.size === 0) return false;
   // Copy before iterating: each resolver removes itself from the live Set.
   for (const resolve of [...set]) {
     try { resolve(); } catch { /* a dead waiter must not block the rest */ }
   }
+  return true;
+}
+
+// The cross-region hand-off. Kept as an injected hook so this module stays a leaf
+// (no db, no regions import — commandWake.test.ts runs it with no database at all)
+// and so a single-region CP never pays a lookup per wake.
+let remoteHook: ((hostId: string) => void) | null = null;
+
+/** Installed once at startup by peerWake.ts; null = no cross-region hand-off. */
+export function setRemoteWakeHook(fn: ((hostId: string) => void) | null): void {
+  remoteHook = fn;
 }
 
 /**

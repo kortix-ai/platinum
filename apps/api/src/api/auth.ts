@@ -447,6 +447,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await db.update(bauthSession).set({ activeOrganizationId: body.orgId })
       .where(eq(bauthSession.id, auth.sessionId));
+    // The session row is remembered for a few seconds by authenticate(); drop
+    // it so THIS control plane reflects the switch on the very next request.
+    evict(authCacheKey.session(auth.sessionId));
     await audit(c, 'auth.org_switched', { resourceType: 'org', resourceId: body.orgId,
       metadata: { from: auth.orgId } });
     return c.json({ ok: true, orgId: body.orgId });
@@ -727,6 +730,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.sessionId && activeOrgId) {
       await db.update(bauthSession).set({ activeOrganizationId: activeOrgId })
         .where(eq(bauthSession.id, auth.sessionId));
+      evict(authCacheKey.session(auth.sessionId));
     }
     // Audit against the org being LEFT — audit(c,…) would stamp auth.orgId,
     // which happens to be the same org here, but stating it explicitly keeps
@@ -1023,6 +1027,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.sessionId) {
       await db.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
         .where(eq(bauthSession.id, auth.sessionId));
+      evict(authCacheKey.session(auth.sessionId));
     }
     // Attribute to the JOINED org, not the accepter's previously-active org —
     // audit(c,...) would stamp auth.orgId, which is the wrong org here. Derive

@@ -159,33 +159,38 @@ export function startBillingSampler(): void {
         try { await sampleVolumeBilling(); } catch (e: any) { console.warn(`[billing] volume-metering err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
+      // Everything below is ACCOUNT work on global tables — top-ups, spend
+      // limits, balance notifications, order expiry (db/ownership.ts). The
+      // sampler runs in every region now; these run once, in the home region,
+      // where those tables are writable. The period tables they judge hold every
+      // region's accruals, landed there by the settlement outbox.
       // Auto top-up runs immediately after this cycle's debits and BEFORE the
       // notification sweep. Ordering is load-bearing: a balance that just crossed
       // its threshold should be recharged first, so the customer is not emailed
       // "you are low on credits" one second before we top them up. Off-session
       // charges are claimed through a partial unique index on topup_attempts, so a
       // cycle that overruns and overlaps the next one cannot double-charge.
-      try { await sweepAutoTopups(); } catch (e: any) { console.warn(`[billing] auto-topup err: ${e.message}`); }
+      if (isHomeRegion()) try { await sweepAutoTopups(); } catch (e: any) { console.warn(`[billing] auto-topup err: ${e.message}`); }
       // Spend-limit sweep runs AFTER uptime sampling so it sees this cycle's
       // fresh usage rows when deciding whether an org has crossed its limit.
       if (metering) {
         // Both of these aggregate billing_events over a month, per limited org.
         // With metering off there is nothing new to find, and running them is
         // the read amplification this whole effort exists to remove.
-        try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
-        try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
+        if (isHomeRegion()) try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
+        if (isHomeRegion()) try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
       }
       // Balance notifications last: they read the balance AFTER debits and after
       // any successful top-up, so the state they report is the state the customer
       // would see in the dashboard. Edge-triggered and deduped in
       // billing_notifications, so a persistently low balance mails once, not every
       // 60 seconds.
-      try { await sweepBalanceNotifications(); } catch (e: any) { console.warn(`[billing] balance-notify err: ${e.message}`); }
+      if (isHomeRegion()) try { await sweepBalanceNotifications(); } catch (e: any) { console.warn(`[billing] balance-notify err: ${e.message}`); }
       // Housekeeping: mark unpaid purchase quotes past their TTL as expired. One
       // indexed UPDATE, so it is cheap to run on the billing cadence even though
       // the TTL is measured in days. Keeps /orders honest and stops an abandoned
       // quote looking claimable forever.
-      try { await expireStaleOrders(); } catch (e: any) { console.warn(`[billing] order-expiry err: ${e.message}`); }
+      if (isHomeRegion()) try { await expireStaleOrders(); } catch (e: any) { console.warn(`[billing] order-expiry err: ${e.message}`); }
       await Bun.sleep(60_000);
     }
   })();
@@ -331,6 +336,8 @@ async function debitCredits(
 // under-bill, which is the same direction as the old flat-60 behavior and is
 // customer-favourable.
 export { MAX_SAMPLE_SECS, computeSampleSecs } from './billingMeter';
+import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
+import { isHomeRegion } from './cpRegion';
 import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZERO_DELTA,
          type SandboxDelta } from './billingAccumulator';
 import { planSegments, settlementsFromRows,
@@ -433,8 +440,10 @@ const SAMPLE_CURSOR_KEY = 'billing.sample_cursor';
 
 async function readSampleCursor(): Promise<string> {
   try {
+    // region_state, not app_config: the cursor is this REGION's rotation state,
+    // and app_config is a global table (a read-only copy outside home).
     const rows = await db.execute(sql`
-      SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${SAMPLE_CURSOR_KEY}`) as any[];
+      SELECT value #>> '{}' AS txt FROM region_state WHERE key = ${SAMPLE_CURSOR_KEY}`) as any[];
     const raw = String(rows[0]?.txt ?? '').trim();
     const v = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1) : raw;
     // Only ever a sandbox id. Anything else restarts the rotation from the head,
@@ -451,7 +460,7 @@ async function writeSampleCursor(cursor: string): Promise<void> {
     // row; taking it inside the claim would add a fleet-wide serialisation point
     // to the transaction that already holds credit_accounts.
     await db.execute(sql`
-      INSERT INTO app_config (key, value, updated_by, updated_at)
+      INSERT INTO region_state (key, value, updated_by, updated_at)
       VALUES (${SAMPLE_CURSOR_KEY}, to_jsonb(${cursor}::text), 'billing-sampler', now())
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`);
   } catch (e: any) {
@@ -1125,6 +1134,7 @@ export async function sampleUptime(
       const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number }>();
       let claimedIds: string[] = [];
       let batchDebited = 0;
+      let batchKeys: string[] = [];
       try {
         // CLAIM-THEN-WRITE-THEN-SETTLE, one transaction. The UPDATE only matches
         // rows whose watermark is still what we read, so a concurrent sampler (or
@@ -1374,81 +1384,44 @@ export async function sampleUptime(
           // there. ISO text with an explicit cast throughout: a Date bound
           // through this path is handed to the driver as a value it will not
           // serialise, and that failure only surfaces once enforcement is ON.
+          // The money side of this batch — period accrual per org/user and the
+          // per-org debit — is written to GLOBAL tables (db/ownership.ts) and
+          // cannot join this regional transaction. It is recorded here as
+          // settlement rows, committed with the claims, and shipped right after
+          // the commit below (billingSettlementShip). The debit keys are the
+          // cycle keys the pre-outbox code used, byte for byte.
+          const owedRows: SettlementRow[] = [];
           if (accWrite) {
             const winnerRefs = claims.filter((c) => winners.has(c.id)).map((c) => ({
               id: c.id, orgId: c.orgId,
               userId: (rowsBySandbox.get(c.id) ?? [])[0]?.userId ?? null,
             }));
-            // Split by the period each row's interval ends in. Derived from the
-            // rows this transaction just inserted, exactly like deltaById — the
-            // accumulator never meters independently of what it shadows.
             const periodDeltaById = new Map<string, Map<number, SandboxDelta>>();
             for (const w of winnerRefs) {
               periodDeltaById.set(w.id, deltasByPeriod(rowsBySandbox.get(w.id) ?? [], samplePeriodMs));
             }
             const { org: orgDeltas, user: userDeltas } = periodDeltas(winnerRefs, periodDeltaById);
-            if (orgDeltas.length > 0) {
-              const vals = orgDeltas.map((o) =>
-                `(${lit(o.orgId)},${lit(isoPeriod(o.periodMs))}::timestamptz,${numLit(o.micros, 'accrued_micros')},${numLit(o.settles, 'settle_count')})`).join(',');
-              await tx.execute(sql`
-                INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
-                VALUES ${sql.raw(vals)}
-                ON CONFLICT (org_id, period_start) DO UPDATE
-                  SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
-                      settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
-                      updated_at     = now()`);
+            const tag = `${sampledAt.toISOString()}:b${batches}`;
+            for (const o of orgDeltas) {
+              owedRows.push({ key: `acc:${tag}:${o.orgId}:${isoPeriod(o.periodMs)}`, kind: 'sampler', target: 'org',
+                orgId: o.orgId, periodStart: isoPeriod(o.periodMs), micros: o.micros, settles: o.settles });
             }
-            if (userDeltas.length > 0) {
-              const vals = userDeltas.map((u) =>
-                `(${lit(u.orgId)},${lit(u.userId)},${lit(isoPeriod(u.periodMs))}::timestamptz,${numLit(u.micros, 'accrued_micros')},${numLit(u.settles, 'settle_count')})`).join(',');
-              await tx.execute(sql`
-                INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
-                VALUES ${sql.raw(vals)}
-                ON CONFLICT (org_id, user_id, period_start) DO UPDATE
-                  SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
-                      settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,
-                      updated_at     = now()`);
+            for (const u of userDeltas) {
+              owedRows.push({ key: `accu:${tag}:${u.orgId}:${u.userId}:${isoPeriod(u.periodMs)}`, kind: 'sampler', target: 'user',
+                orgId: u.orgId, userId: u.userId, periodStart: isoPeriod(u.periodMs), micros: u.micros, settles: u.settles });
             }
           }
-
-          // Largest first, purely so the log reads in the order that matters;
-          // the transaction makes all of them all-or-nothing anyway. The key is
-          // the batch's own database-clock sample instant, so a replay of this
-          // exact batch collapses to one ledger row per period.
           for (const agg of [...batchOwed.values()].sort((a, b) => b.micros - a.micros)) {
             const orgId = agg.orgId;
             if (!enforced.get(orgId)) continue;
             const periodStart = isoPeriod(agg.periodMs);
-            // `period` carries the accrual period onto the debit itself, and it
-            // is the period of the usage — an interval clamped to 23:15 on the
-            // 31st is last month's charge however long after midnight it
-            // settles. created_at still records when the money actually moved.
-            //
-            // THE PERIOD IS PART OF THE IDEMPOTENCY KEY, and has to be: a batch
-            // that spans a month boundary makes two debits, and under one key
-            // the second would dedupe against the first and be silently
-            // forgiven. It cannot collide with the old shape either, since the
-            // sample instant differs every cycle.
-            const applied = await debitCredits(tx, orgId, agg.micros,
-              { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
-              `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}:p${periodStart}`);
-            // ZERO WHEN THE DEBIT DEDUPED. A replayed key applies nothing, so
-            // counting it here would report money that never moved and — via
-            // debited_micros below — permanently corrupt the column the
-            // reconciler compares against the ledger.
-            const debited = applied ? Math.round(agg.micros) : 0;
-            batchDebited += debited;
-            // The cash truth, accumulating the SAME integer given to useCredits,
-            // which is what makes reconciliation against credit_ledger an exact
-            // equality rather than a tolerance.
-            if (accWrite && debited > 0) {
-              await tx.execute(sql`
-                UPDATE billing_usage_period_org
-                   SET debited_micros = debited_micros + ${debited}, updated_at = now()
-                 WHERE org_id = ${orgId}
-                   AND period_start = ${periodStart}::timestamptz`);
-            }
+            owedRows.push({
+              key: `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}:p${periodStart}`,
+              kind: 'sampler', target: 'debit', orgId, periodStart, micros: agg.micros, bumpDebited: accWrite,
+              metadata: { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
+            });
           }
+          batchKeys = await recordSettlementRows(tx, owedRows);
         });
       } catch (e: any) {
         // The claim, the rows AND the debit rolled back together, so these
@@ -1461,6 +1434,11 @@ export async function sampleUptime(
       }
       metered += pending.length;
       if (sinks.rows) persisted += pending.length;
+      // Committed. Ship this batch's settlement rows now so the cycle's totals
+      // (and every reader of the ledger after a cycle) see the debits; anything
+      // that does not ship stays in the outbox for the shipper loop.
+      const shippedBatch = await shipKeys(batchKeys);
+      batchDebited = shippedBatch.debitedMicros;
       debited += batchDebited;   // committed, so it counts
       for (const agg of batchOwed.values()) {
         const cur = owed.get(agg.orgId) ?? { micros: 0, boxes: 0 };

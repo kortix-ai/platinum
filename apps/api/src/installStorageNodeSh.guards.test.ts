@@ -128,6 +128,29 @@ test('the installer and the control plane hold back the same headroom', () => {
   expect(shellConstant('STORAGE_NODE_MIN_FREE_PCT')).toBe(configDefault('limits.storage_node_min_free_pct'));
 });
 
+test('the installer and the control plane refuse the same too-small capacity', () => {
+  // Only load-bearing on the max path, where the number is computed from a
+  // filesystem rather than typed by an operator: a pool of a few kilobytes is
+  // positive and is not a storage node. Read as source for the same reason
+  // configDefault is — this file boots nothing.
+  const src = readFileSync(join(import.meta.dir, 'api', 'storageNodes.ts'), 'utf8');
+  const m = src.match(/STORAGE_NODE_MIN_CAPACITY_BYTES = (\d[\d_]*)/);
+  expect(m, 'storageNodes.ts does not define STORAGE_NODE_MIN_CAPACITY_BYTES').not.toBeNull();
+  expect(shellConstant('STORAGE_MIN_CAPACITY_BYTES')).toBe(Number(m![1].replace(/_/g, '')));
+});
+
+test('the max sentinel reaches the box as a plan field the box actually reads', () => {
+  const script = installerSource();
+  // The control plane emits capacity_mode only as 'max'; a plan that named a
+  // number says nothing, so the two sides can be deployed in either order.
+  expect(script).toContain("'CAPACITY_MODE': capacity_mode");
+  expect(script).toContain('CAPACITY_MODE=plan');
+  // The floor is the point of the whole feature: max resolves to the usable
+  // pool, which is what both reserves have already come off.
+  expect(script).toMatch(/if \[ "\$CAPACITY_MODE" = max \]; then/);
+  expect(script).not.toMatch(/STORAGE_NODE_MIN_FREE_(GIB|PCT)=0\b/);
+});
+
 test('directory mode adds no secret, no env interpolation and no new argv token', () => {
   const script = installerSource();
   // The credentials still arrive only in the register response, over TLS.

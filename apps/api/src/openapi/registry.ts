@@ -459,11 +459,11 @@ export const COMPONENTS: Record<string, JSON> = {
       size_gb: { type: 'integer', minimum: 1, maximum: 8192, description: 'Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed.' }, state: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
       attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
-      usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.' },
+      usage_bytes: { type: ['integer', 'null'], minimum: 0, description: 'Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero.' },
       inode_quota: { type: ['integer', 'null'], minimum: 1, description: 'JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.' },
-      usage_inodes: { type: 'integer', minimum: 0, description: 'Reconciled JuiceFS logical inode count.' },
-      usage_drift_bytes: { type: 'integer', description: 'Latest JuiceFS logical-byte reconciliation drift.' },
-      usage_drift_inodes: { type: 'integer', description: 'Latest JuiceFS logical-inode reconciliation drift.' },
+      usage_inodes: { type: ['integer', 'null'], minimum: 0, description: 'Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume.' },
+      usage_drift_bytes: { type: ['integer', 'null'], description: 'Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed.' },
+      usage_drift_inodes: { type: ['integer', 'null'], description: 'Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed.' },
       usage_reconciled_at: { type: ['string', 'null'], description: 'Timestamp of the last completed JuiceFS usage reconciliation.' },
       generation: { type: 'integer', minimum: 1, description: 'JuiceFS namespace generation. Checkpoints are valid only for their source generation.' },
       write_locked: { type: 'boolean', description: 'True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.' },
@@ -477,7 +477,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeLimits: {
     type: 'object',
-    description: 'The effective, organization-scoped capacity policy, resolved by the same function admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.',
+    description: 'The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.',
     properties: {
       capacity: {
         type: 'object',
@@ -492,6 +492,18 @@ export const COMPONENTS: Record<string, JSON> = {
         required: ['default_gib', 'max_gib', 'unit', 'default_bytes', 'max_bytes'],
         additionalProperties: false,
       },
+      inodes: {
+        type: 'object',
+        description: 'The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.',
+        properties: {
+          default: { type: 'integer', minimum: 0, description: 'What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`.' },
+          max: { type: 'integer', minimum: 0, description: 'Largest inode_quota a create may ask for. The same value admission enforces.' },
+          unit: { type: 'string', enum: ['inodes'] },
+          required: { type: 'boolean', description: 'Whether inode_quota must be supplied on a Shared Volume create. Always true today.' },
+        },
+        required: ['default', 'max', 'unit', 'required'],
+        additionalProperties: false,
+      },
       permitted: {
         type: 'object',
         description: 'What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.',
@@ -500,7 +512,7 @@ export const COMPONENTS: Record<string, JSON> = {
         additionalProperties: false,
       },
     },
-    required: ['capacity', 'permitted'],
+    required: ['capacity', 'inodes', 'permitted'],
     additionalProperties: false,
   },
   VolumeCapacityError: {

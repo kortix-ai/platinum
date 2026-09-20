@@ -195,8 +195,12 @@ export const DESTROY_SITES = {
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
   },
   'secret-delete': {
-    file: 'api/secrets.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'soft-deletes org_secrets rows.',
+    file: 'api/secrets.ts', sites: 2, safety: 'not-a-sandbox',
+    why: 'soft-deletes org_secrets rows. TWO sites for one deletion: org_secrets is a global '
+       + 'table and the bindings are regional (db/ownership.ts), so a control plane whose '
+       + 'catalogue lives elsewhere cannot erase inside the regional transaction. One site is '
+       + 'the single-database path, the other the global-database half that follows the '
+       + 'regional revoke.',
   },
 
   // ── UNSAFE TODAY — being fixed on sibling branches ────────────────────────

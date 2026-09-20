@@ -145,6 +145,34 @@ export const cacheNodes = pgTable('cache_nodes', {
 // only once the box has reported its real disks/NICs — see cacheNodes.ts's
 // POST .../plan. A token minted in legacy (both-supplied) mode still fills
 // them in at mint time and behaves exactly as before.
+// Where a template's bytes are RESIDENT, per public region.
+//
+// A template is built once, in one region, into that region's bucket
+// (templates.manifest_s3_bucket). A host materializes only from its own
+// region's bucket (one S3 client, one credential set — a US host never holds
+// EU keys). So before a sandbox can be placed in another region, the template's
+// manifest and chunks must have been copied into that region's bucket, and this
+// table is the record that says so. The create path refuses placement into a
+// region where the template is not `ready` here, instead of placing a sandbox
+// that will fail at materialize (templateResidency.ts). Rows are written only
+// by the replicate job; the home region needs no row.
+export const templateRegions = pgTable('template_regions', {
+  templateId:   text('template_id').notNull().references(() => templates.id, { onDelete: 'cascade' }),
+  region:       text('region').notNull(),               // public region key (regions.ts)
+  bucket:       text('bucket').notNull(),               // the bucket the copy lives in
+  manifestKey:  text('manifest_key').notNull(),         // same key as the home copy (CAS keyspace is global)
+  state:        text('state').notNull(),                // replicating | ready | failed
+  chunksTotal:  integer('chunks_total'),
+  chunksCopied: integer('chunks_copied'),
+  bytesCopied:  bigint('bytes_copied', { mode: 'number' }),
+  error:        text('error'),
+  startedAt:    timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt:    timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.templateId, t.region] }),
+  byRegionState: index('template_regions_region_state_idx').on(t.region, t.state),
+}));
+
 export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
   id:                text('id').primaryKey(),
   tokenHash:         text('token_hash').notNull().unique('cache_node_bootstrap_tokens_token_hash_key'),
@@ -3856,6 +3884,87 @@ export const billingUsageExportRollup = pgTable('billing_usage_export_rollup', {
   quantityCk:      check('billing_usage_export_rollup_quantity_ck', sql`${t.deliveredQuantity} > 0 and ${t.deliveredEvents} > 0`),
 }));
 
+// ── Settlement outbox: the regional half of a flush hands the global half over ──
+//
+// A flush (billingFinalize) advances the sandbox's watermark and writes its
+// usage rows in the REGION's database. What that interval is worth — the
+// period accrual and the credit debit — lives in the GLOBAL database
+// (db/ownership.ts) and cannot share the transaction. So the flush records
+// what it owes as one row here, keyed by the usage idempotency key (the same
+// key the ledger dedups on), and billingSettlementShip moves it: right after
+// the flush's own transaction commits when it owns one, otherwise the region's
+// shipper loop. Shipping is at-least-once; the claims table below makes the
+// global side apply exactly once.
+// AUDIT ROWS THIS REGION OWES THE GLOBAL DATABASE.
+//
+// audit_events is global (db/ownership.ts). Security-relevant actions commit
+// their audit row BEFORE the response — that guarantee is the point of the
+// sync path in audit.ts. On a regional control plane a synchronous write to
+// the home region is an ocean round trip on every create/stop/start/delete,
+// and when that link is down it is a 5 s stall per call (measured on us-east
+// 2026-09-17: create 50 s, stop 5.1 s with Frankfurt firewalled off).
+//
+// So the guarantee is kept where it is cheap: the row commits HERE, durably,
+// in the regional database, and auditOutboxShip.ts moves it to the global
+// audit_events under the region leader. The id is the audit event's own id,
+// so shipping is idempotent (ON CONFLICT DO NOTHING) and a row can never be
+// double-counted or lost by a retry.
+export const auditOutbox = pgTable('audit_outbox', {
+  /** The audit_events.id this row will become. */
+  id:        text('id').primaryKey(),
+  /** The full audit_events insert, as it will be written globally. */
+  payload:   jsonb('payload').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  attempts:  integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+}, (t) => ({
+  byCreated: index('audit_outbox_created_idx').on(t.createdAt),
+}));
+
+export const billingSettlementOutbox = pgTable('billing_settlement_outbox', {
+  /** Unique per row. A debit row's key IS the ledger idempotency key, unchanged from the pre-outbox code. */
+  key:         text('key').primaryKey(),
+  /** Which writer produced it: 'flush' | 'sampler' | 'requests'. */
+  kind:        text('kind').notNull(),
+  /** What the global side applies: 'org' (period_org accrual) | 'user' (period_user accrual) | 'debit' (credit_ledger). */
+  target:      text('target').notNull(),
+  orgId:       text('org_id').notNull(),
+  userId:      text('user_id'),
+  sandboxId:   text('sandbox_id'),
+  periodStart: timestamp('period_start', { withTimezone: true }).notNull(),
+  micros:      bigint('micros', { mode: 'number' }).notNull(),
+  settles:     integer('settles').notNull().default(1),
+  /** debit rows only: also advance billing_usage_period_org.debited_micros (the accumulators sink is on). */
+  bumpDebited: boolean('bump_debited').notNull().default(false),
+  metadata:    jsonb('metadata'),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  shippedAt:   timestamp('shipped_at', { withTimezone: true }),
+  attempts:    integer('attempts').notNull().default(0),
+  lastError:   text('last_error'),
+}, (t) => ({
+  pendingIdx: index('billing_settlement_outbox_pending_idx').on(t.createdAt).where(sql`${t.shippedAt} IS NULL`),
+}));
+
+// GLOBAL. One row per settlement key that has been applied to the period
+// tables and the ledger. The INSERT ... ON CONFLICT DO NOTHING RETURNING on
+// this table is the exactly-once gate for a shipment that is retried after a
+// lost acknowledgement.
+export const billingSettlementClaims = pgTable('billing_settlement_claims', {
+  key:       text('key').primaryKey(),
+  orgId:     text('org_id').notNull(),
+  appliedAt: timestamp('applied_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// REGIONAL scratch state: small named values a region's workers own (the
+// billing sampler's rotation cursor). app_config is a global table and a
+// read-only copy outside the home region, so per-region state cannot live
+// there.
+export const regionState = pgTable('region_state', {
+  key:       text('key').primaryKey(),
+  value:     jsonb('value').notNull(),
+  updatedBy: text('updated_by'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
 // ── Volume metering ──────────────────────────────────────────────────────────
 // See drizzle/migrations/0108_volume_metering.sql for the model. In short: one
 // customer-facing product, one rate, quantity is provisioned capacity. Rows are

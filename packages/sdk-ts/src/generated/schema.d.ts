@@ -1631,16 +1631,16 @@ export interface components {
             mount_path?: string | null;
             attachment_count?: number;
             attachments?: components["schemas"]["VolumeAttachment"][];
-            /** @description Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. */
-            usage_bytes?: number;
+            /** @description Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero. */
+            usage_bytes?: number | null;
             /** @description JuiceFS logical inode hard quota; null for Local and object-FUSE volumes. */
             inode_quota?: number | null;
-            /** @description Reconciled JuiceFS logical inode count. */
-            usage_inodes?: number;
-            /** @description Latest JuiceFS logical-byte reconciliation drift. */
-            usage_drift_bytes?: number;
-            /** @description Latest JuiceFS logical-inode reconciliation drift. */
-            usage_drift_inodes?: number;
+            /** @description Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume. */
+            usage_inodes?: number | null;
+            /** @description Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed. */
+            usage_drift_bytes?: number | null;
+            /** @description Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed. */
+            usage_drift_inodes?: number | null;
             /** @description Timestamp of the last completed JuiceFS usage reconciliation. */
             usage_reconciled_at?: string | null;
             /** @description JuiceFS namespace generation. Checkpoints are valid only for their source generation. */
@@ -1658,7 +1658,7 @@ export interface components {
             /** @description Sanitized last asynchronous deletion error; the reaper continues retrying. */
             deletion_error?: string | null;
         };
-        /** @description The effective, organization-scoped capacity policy, resolved by the same function admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control. */
+        /** @description The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control. */
         VolumeLimits: {
             /** @description GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself. */
             capacity: {
@@ -1670,6 +1670,17 @@ export interface components {
                 unit: "GiB";
                 default_bytes: number;
                 max_bytes: number;
+            };
+            /** @description The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all. */
+            inodes: {
+                /** @description What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`. */
+                default: number;
+                /** @description Largest inode_quota a create may ask for. The same value admission enforces. */
+                max: number;
+                /** @enum {string} */
+                unit: "inodes";
+                /** @description Whether inode_quota must be supplied on a Shared Volume create. Always true today. */
+                required: boolean;
             };
             /** @description What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`. */
             permitted: {
