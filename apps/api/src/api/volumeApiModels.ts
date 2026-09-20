@@ -8,6 +8,7 @@
  */
 
 import { juicefsVolumeLimits } from '../config';
+import { juicefsConcurrentRwWritersAdmissible } from '../juicefsAttachmentLimits';
 
 function iso(value: unknown): string | null {
   if (value == null) return null;
@@ -197,27 +198,38 @@ export function publicVolume(row: any) {
  *
  * `attachment_model` answers ONE question — whether a second live read-write
  * attachment can exist — so it has to be answered with the policy that
- * actually decides it. On the shared JuiceFS path that policy is per
- * organization, and it is resolved here through the very accessor the
- * admission guard uses, so the block and the refusal can never disagree.
+ * actually decides it, all of it. On the shared JuiceFS path that policy is
+ * per organization and has two parts, an explicit grant and a read-write
+ * attachment ceiling, and either one alone holds the volume at one writer. It
+ * is resolved here through the very predicate the admission guard composes its
+ * refusals from, so the block and the refusal can never disagree.
  */
 
 /**
  * Whether a SECOND live read-write attachment would actually be admitted.
  *
- * Read through `juicefsVolumeLimits(orgId).allowConcurrentWriters`, which is
- * the exact expression `assertJuicefsRwAttachmentCapsAfterOrgLock` tests
- * before it raises `juicefs_concurrent_writers_unsupported`. Sharing the
- * accessor rather than restating the rule is the whole point: a block that
- * advertised `multi-writer` while the attach path answered 409 is worse than
- * no block at all, and two copies of the rule drift the first time one moves.
+ * The grant is not the whole policy, and reading only the grant was the bug:
+ * `juicefsVolumeAllowConcurrentWriters` with `juicefsVolumeMaxRwAttachments`
+ * at 1 advertised `multi-writer` to an organization whose second attach is
+ * refused by the capacity ceiling. One predicate in
+ * `juicefsAttachmentLimits.ts` now answers the question, and
+ * `assertJuicefsRwAttachmentCapsAfterOrgLock` composes its refusals from the
+ * same pieces, so the block and the 409 cannot drift apart: sharing the
+ * accessor rather than restating the rule is the whole point.
+ *
+ * What is deliberately NOT folded in: a volume's transient state. A checkpoint
+ * or an emergency write lock stops every attachment while it runs, so the
+ * honest report for those seconds is neither model, and flapping a durable
+ * capability field through a checkpoint would make it useless for the decision
+ * it exists to inform — whether a workload can be designed around two writers.
+ * `write_locked`/`snapshotting` are already published on the volume itself.
  *
  * Without an organization there is no policy to read, and absence is never
  * consent: the honest answer is the deny-by-default one.
  */
 function juicefsConcurrentWritersAdmitted(orgId: string | null | undefined): boolean {
   if (!orgId) return false;
-  return juicefsVolumeLimits(orgId).allowConcurrentWriters === true;
+  return juicefsConcurrentRwWritersAdmissible(juicefsVolumeLimits(orgId));
 }
 
 export function volumeAttachmentConsistency(driver: string | null, orgId?: string | null) {
@@ -239,7 +251,8 @@ export function volumeAttachmentConsistency(driver: string | null, orgId?: strin
       extended_attributes: false,
       shared_file_writes: 'unsafe',
       // The default is one writer. A second is admitted only for an
-      // organization explicitly granted it, so that is what decides the value.
+      // organization explicitly granted it AND left room for it by the
+      // read-write attachment ceiling, so both decide the value.
       attachment_model: (juicefsConcurrentWritersAdmitted(orgId)
         ? 'multi-writer'
         : 'single-writer') as 'single-writer' | 'multi-writer',
