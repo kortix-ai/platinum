@@ -10,6 +10,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -958,6 +959,24 @@ func handleWriteFile(c net.Conn, r req) {
 	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode)})
 }
 
+// replaceTempName — the name replace_file writes into before the rename.
+//
+// FIXED WIDTH, 38 bytes, whatever the destination is called: ".pt-repl." + 8
+// hex of the base name's digest + "." + 16 hex of randomness + ".tmp". An
+// earlier shape embedded the base name itself, which made the temp name ~32
+// bytes longer than the destination's — so a perfectly legal 230-character
+// filename overran NAME_MAX (255) and the replace failed with ENAMETOOLONG on a
+// file the plain write path handles without complaint. The digest keeps the
+// hint (an orphan still points at what it was replacing, via the same hash) at
+// a length that cannot grow.
+//
+// The ".pt-repl." prefix and ".tmp" suffix are the recognisable part: a sweep
+// added later matches on those, not on the middle.
+func replaceTempName(dir, base, nonce string) string {
+	sum := sha256.Sum256([]byte(base))
+	return dir + "/.pt-repl." + hex.EncodeToString(sum[:4]) + "." + nonce + ".tmp"
+}
+
 // replaceTempNonce names the temp file's random suffix. A var so a test can pin
 // it and drive the O_EXCL collision path deterministically; nothing else should
 // replace it.
@@ -1004,7 +1023,7 @@ const replaceTempAttempts = 8
 //     but here we refuse before creating anything at all.
 //
 // Crash recovery: if the agent dies between creating the temp file and the
-// rename, the target is untouched and an orphan ".pt-replace.<base>.<hex>.tmp"
+// rename, the target is untouched and an orphan ".pt-repl.<hash>.<hex>.tmp"
 // stays in the directory. Cleaning those up is the CALLER's job in this
 // version; the naming convention is fixed precisely so a sweep can be added
 // later. No sweep is done here on purpose — a guest that deleted temp files it
@@ -1056,7 +1075,7 @@ func handleReplaceFile(c net.Conn, r req) {
 			fail(err)
 			return
 		}
-		candidate := dir + "/.pt-replace." + filepath.Base(r.Path) + "." + nonce + ".tmp"
+		candidate := replaceTempName(dir, filepath.Base(r.Path), nonce)
 		f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err == nil {
 			tmp, tmpPath = f, candidate

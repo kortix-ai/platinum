@@ -147,7 +147,7 @@ func orphans(t *testing.T, dir string) []string {
 	}
 	var out []string
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".pt-replace.") {
+		if strings.HasPrefix(e.Name(), ".pt-repl.") {
 			out = append(out, e.Name())
 		}
 	}
@@ -292,7 +292,7 @@ func TestReplaceFileRetriesACollidingTempNameAndGivesUpIfEveryNameIsTaken(t *tes
 	if err := os.WriteFile(path, []byte("OLD-CONTENT"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	taken := filepath.Join(dir, ".pt-replace.config.json.aaaaaaaaaaaaaaaa.tmp")
+	taken := replaceTempName(dir, "config.json", "aaaaaaaaaaaaaaaa")
 	if err := os.WriteFile(taken, []byte("SOMEONE-ELSES-UPLOAD"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -361,5 +361,49 @@ func TestReplaceFileRejectsABadRequestBeforeOpeningAnything(t *testing.T) {
 	}
 	if left := orphans(t, dir); len(left) != 0 {
 		t.Errorf("temp files left behind: %v", left)
+	}
+}
+
+func TestReplaceFileHandlesADestinationThatNearlyFillsNAMEMAX(t *testing.T) {
+	// The temp name used to carry the destination's own name plus ~32 bytes, so
+	// a legal 230-character filename overran NAME_MAX and replace_file answered
+	// ENAMETOOLONG on a file write_file handles without complaint.
+	dir := t.TempDir()
+	long := strings.Repeat("l", 230) + ".json"
+	path := filepath.Join(dir, long)
+	if err := os.WriteFile(path, []byte("OLD"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ack := replaceOnce(t, path, 0644, 3, []byte("NEW"), false)
+	if !ack.OK || ack.Error != "" {
+		t.Fatalf("a %d-character filename must replace like any other: %+v", len(long), ack)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "NEW" {
+		t.Errorf("file = %q, want NEW", string(got))
+	}
+	if left := orphans(t, dir); len(left) != 0 {
+		t.Errorf("temp files left behind: %v", left)
+	}
+}
+
+func TestReplaceTempNameIsFixedWidthAndFitsNAMEMAX(t *testing.T) {
+	const nameMax = 255
+	nonce := "0123456789abcdef"
+	short := filepath.Base(replaceTempName("/d", "a", nonce))
+	long := filepath.Base(replaceTempName("/d", strings.Repeat("l", 230)+".json", nonce))
+	if len(short) != len(long) {
+		t.Errorf("temp name width tracks the destination: %d vs %d", len(short), len(long))
+	}
+	if len(short) > nameMax {
+		t.Errorf("temp name is %d bytes, over NAME_MAX", len(short))
+	}
+	for _, name := range []string{short, long} {
+		if !strings.HasPrefix(name, ".pt-repl.") || !strings.HasSuffix(name, ".tmp") {
+			t.Errorf("temp name %q lost the prefix/suffix a sweep recognises", name)
+		}
+	}
+	// Same destination, same hint: an orphan can still be tied to its target.
+	if a, b := replaceTempName("/d", "x", "1111111111111111"), replaceTempName("/d", "x", "2222222222222222"); a[:len(a)-21] != b[:len(b)-21] {
+		t.Errorf("the hashed hint is not stable: %q vs %q", a, b)
 	}
 }
