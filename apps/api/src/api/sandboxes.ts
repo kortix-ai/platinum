@@ -67,7 +67,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks, orgMayUseRegion } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -2795,6 +2795,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `unknown region '${body.region}'`, valid_regions: regionKeys() }, 400);
     }
     const effectiveRegion = normalizeToPublicRegion(body.region) ?? normalizeToPublicRegion((tpl as any).region) ?? null;
+
+    // A REGION IS OPT-IN PER ORG. A new region has one host and no second
+    // control plane long before it is ready for anyone's production traffic, so
+    // "this control plane can place there" and "this customer should be placed
+    // there" are different questions. The home region needs no grant — every
+    // caller that existed before the second region must keep working untouched,
+    // and that includes a create that names no region at all.
+    //
+    // The bare ops token is exempt through isCrossOrgActor — the single
+    // definition of "may act outside one org", reused rather than re-inlined. It
+    // has no org whose grants could be consulted, and the suites that prove a
+    // region works run under it.
+    if (effectiveRegion && !isCrossOrgActor(auth) && !orgMayUseRegion(auth?.orgId, effectiveRegion)) {
+      return c.json({
+        error: `region '${effectiveRegion}' is not enabled for this organization`,
+        code: 'region_not_enabled',
+        region: effectiveRegion,
+        hint: 'regions are enabled per organization — ask support to enable it, or omit the region to use the default',
+      }, 403);
+    }
 
     // Can a host in that region READ this template? A host materializes only
     // from its own region's bucket, so a template built elsewhere is invisible

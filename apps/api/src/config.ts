@@ -22,6 +22,7 @@ import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
+import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
@@ -1982,6 +1983,37 @@ export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
 /** Raw organization grant, intentionally separate from global feature flags.
  * Admin must be able to show and revoke a durable grant while the product is
  * globally disabled; combining the two makes "not granted" ambiguous. */
+/** The non-home regions this org may see and place into.
+ *
+ *  A region is OPT-IN PER ORG, like every other dark-launched capability here
+ *  (limits.org_overrides[orgId].<feature>). A new region starts with one host
+ *  and no second control plane, so "reachable" and "ready for your traffic" are
+ *  different questions, and the second one is answered per customer.
+ *
+ *  Absent or malformed reads as an empty list — no grant — because the failure
+ *  a typo should cause is "this org keeps using the region it already had",
+ *  never "this org is silently moved to a region nobody has tested for it".
+ */
+export function grantedRegionsFrom(map: unknown, orgId: string | null | undefined): string[] {
+  if (!orgId || !map || typeof map !== 'object') return [];
+  const r = (map as any)?.[orgId]?.regions;
+  return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x) : [];
+}
+
+export function orgGrantedRegions(orgId: string | null | undefined): string[] {
+  try { return grantedRegionsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return []; }
+}
+
+/** True when this org may use `region`. The home region is always allowed: it is
+ *  what every existing caller already uses, and a grant must never be needed to
+ *  keep doing what you were doing before the second region existed. */
+export function orgMayUseRegion(orgId: string | null | undefined, region: string | null | undefined): boolean {
+  if (!region) return true;                       // no region asked for → placement decides
+  if (region === PT_HOME_REGION_FOR_GRANTS) return true;
+  return orgGrantedRegions(orgId).includes(region);
+}
+
 export function sharedVolumesGranted(orgId: string): boolean {
   try {
     const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};

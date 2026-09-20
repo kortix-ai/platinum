@@ -87,7 +87,8 @@ import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
-import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, orgMayUseRegion, K } from './config';
+import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
@@ -2159,7 +2160,20 @@ app.get('/v1/regions', async (c) => {
   // silently half the fleet is wrong by default, not on request. A sibling that
   // does not answer is simply absent — the same thing the caller saw before,
   // never an error on a cheap endpoint.
-  return c.json(await mergeSiblingRegions(c, out));
+  // A REGION THIS ORG HAS NOT BEEN GRANTED IS NOT OFFERED. The loop above says
+  // what this control plane could place; the grant says what this caller should
+  // be placed on. The home region needs no grant, so every caller that existed
+  // before the second region sees exactly what it saw before.
+  //
+  // This is the same list the create path enforces (orgMayUseRegion), so the
+  // picker cannot offer something the next call refuses — a picker that lies is
+  // worse than one that is short.
+  const rauth = c.get('auth');
+  const merged = await mergeSiblingRegions(c, out);
+  const visible = isCrossOrgActor(rauth)
+    ? merged
+    : merged.filter((r: any) => orgMayUseRegion(rauth?.orgId, r.region));
+  return c.json(visible);
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
