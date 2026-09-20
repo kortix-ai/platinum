@@ -356,12 +356,67 @@ echo "▶ applying DB migrations (expand-only) before swap"
 # the outgoing blue/green color and run migrations with stale, non-owner
 # credentials. Fall back to a live process only for legacy hand-managed boxes
 # whose env file does not contain DATABASE_URL.
-PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
+# RESOLVE IT THE WAY SYSTEMD DOES. The unit loads /etc/platinum.env, then
+# /etc/platinum/node.env, so the per-node file WINS — that is the whole point of
+# the per-node override: one lane profile running a control plane in a second
+# region. This resolver only ever read the lane profile, so on a node that
+# overrides the endpoint it migrated the lane's database while the control plane
+# served from the node's. That is not a hypothetical: us-cp's lane profile names
+# a local rig and its node.env names us-east-2.pg.psdb.cloud.
+#
+# PT_MIGRATE_DATABASE_URL wins over both, for the common case where the runtime
+# role is deliberately not migration-capable (a managed provider's scoped
+# credential cannot run DDL) and migrations need an owner role against the same
+# database.
+# /etc/platinum/migrate.env is deliberately NOT an EnvironmentFile on the
+# control-plane unit. The migration role owns the schema; the server has no use
+# for it, and putting it in node.env would hand every request handler a
+# credential that can DROP TABLE. Deploy-time only, 0600, root.
+PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum/migrate.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum/node.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^PT_MIGRATE_DATABASE_URL=' /etc/platinum.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum/node.env 2>/dev/null | cut -d= -f2- | tr -d '"')
+[ -z "\$PT_DBURL" ] && PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
 if [ -z "\$PT_DBURL" ]; then
   PT_PID=\$(pgrep -f 'src/server.ts' | head -1)
   PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
+
+# THE FILE AND THE PROCESS MUST NAME THE SAME DATABASE.
+#
+# The resolution above is file-first on purpose — the file is the source of
+# truth for THIS release and may intentionally change roles or endpoints. But
+# "intentionally different credentials for the same database" and "a different
+# database entirely" look identical here, and only the first is intended.
+#
+# On us-cp the file named the local netem rig (127.0.0.1/platinum) while the
+# control plane served from us-east-2.pg.psdb.cloud. Every deploy migrated the
+# rig and reported success; the database the region actually uses never saw a
+# migration, and it drifted two columns behind its own code until a deploy shipped
+# a SELECT for one of them and every create started failing.
+#
+# Compare host+database only, never the role — a deliberate role change must
+# still deploy. PT_ALLOW_DB_MISMATCH=1 overrides, for a genuine endpoint move.
+PT_LIVE_PID=\$(pgrep -f 'src/server.ts' | head -1 || true)
+if [ -n "\$PT_LIVE_PID" ] && [ "\${PT_ALLOW_DB_MISMATCH:-}" != "1" ]; then
+  PT_LIVEURL=\$(tr '\0' '\n' < /proc/\$PT_LIVE_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2- || true)
+  if [ -n "\$PT_LIVEURL" ]; then
+    pt_dbid() { DATABASE_URL="\$1" /root/.bun/bin/bun -e \
+      'const u=new URL(process.env.DATABASE_URL); console.log(u.hostname+"|"+decodeURIComponent(u.pathname.slice(1)))'; }
+    PT_FILE_ID=\$(pt_dbid "\$PT_DBURL"); PT_LIVE_ID=\$(pt_dbid "\$PT_LIVEURL")
+    if [ "\$PT_FILE_ID" != "\$PT_LIVE_ID" ]; then
+      echo "FATAL: the resolved migration target is a DIFFERENT database than the running control plane." >&2
+      echo "         migrate target: \$PT_FILE_ID" >&2
+      echo "         control plane:  \$PT_LIVE_ID" >&2
+      echo "       Migrating the first while the second serves traffic leaves the live database" >&2
+      echo "       behind its own code, silently. Fix /etc/platinum.env, or set" >&2
+      echo "       PT_ALLOW_DB_MISMATCH=1 if this deploy really is moving the endpoint." >&2
+      exit 1
+    fi
+    echo "▶ migrate target confirmed: \$PT_FILE_ID (matches the running control plane)"
+  fi
+fi
 
 # The original single-box installs use PostgreSQL on loopback. Some historical
 # tables on those boxes were created by the postgres OS role before
@@ -399,7 +454,19 @@ esac
 # aborting the deploy (before the swap, with the batch rolled back). Raise it for
 # a known-heavy migration without editing this script:
 #   PT_MIGRATE_LOCK_TIMEOUT=60s bash infra/deploy-bundle.sh …
-( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" /root/.bun/bin/bun src/db/migrate.ts )
+# PT_MIGRATE_ALLOW_SKIPPED is forwarded so the migrator's silent-skip gate has a
+# reachable override. It blocks the deploy without one, which is the point: a
+# deploy that swaps onto a schema the tree does not describe is how us-east came
+# to answer every create with \`column "billable_since" ... does not exist\`.
+# psql and the JS driver disagree about one parameter. A managed provider hands
+# out \`?sslmode=verify-full&sslrootcert=system\`; psql needs the sslrootcert to
+# find a trust store at all, and postgres.js does not know the key, forwards it
+# as a server setting, and the connection dies with
+#   unrecognized configuration parameter "sslrootcert"
+# So strip it for the driver only. Dropping it does not weaken anything: the
+# mode stays verify-full and Bun verifies against the system store by default.
+PT_DBURL_JS=\$(printf '%s' "\$PT_DBURL" | sed -E 's/[?&]sslrootcert=[^&]*//')
+( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL_JS" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" PT_MIGRATE_ALLOW_SKIPPED="${PT_MIGRATE_ALLOW_SKIPPED:-}" /root/.bun/bin/bun src/db/migrate.ts )
 
 echo "▶ applying operational DB migrations (idempotent, non-transactional)"
 for migration in /opt/platinum/apps/api/migrations/*.sql; do

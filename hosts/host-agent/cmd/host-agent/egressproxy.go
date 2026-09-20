@@ -749,6 +749,13 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	// is between them. This is the branch a sandbox holding a credential now
 	// reaches for every host that is not a destination for it.
 	if !mustTerminate && (len(headers) == 0 || ent.ca == nil) {
+		// Worth a line when this sandbox HAS headers for this destination and we
+		// are nevertheless not terminating: the armed set and the policy
+		// disagree, and the only other symptom is a request that quietly
+		// carries no credential.
+		if len(headers) > 0 {
+			proxyLog(ent, "splice-with-headers", sni, dst, fmt.Sprintf("%d header(s), armed=%v ca=%v", len(headers), armed, ent.ca != nil))
+		}
 		// Through the same seam pumpHTTP uses. It defaults to dialUpstream and
 		// only a test reassigns it; the splice branch calling the function
 		// directly meant this path — the one the whole invariant above is about
@@ -768,6 +775,10 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// deadline; splice arms its own below, but this write precedes it.
 		_ = up.SetWriteDeadline(time.Now().Add(dialTimeout))
 		if _, err := up.Write(hello); err != nil {
+			// Logged, because a silent return here is indistinguishable from a hung
+			// destination: the guest sees a TCP close with no bytes ("Empty reply
+			// from server", curl 52) and nothing on the host says why.
+			proxyLog(ent, "splice-hello-write-fail", sni, dst, err.Error())
 			return
 		}
 		proxyLog(ent, "splice", sni, dst, "")
@@ -1228,6 +1239,14 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		}
 		if err := req.Write(up); err != nil {
 			closeUp()
+			// Say so. A silent return here looks exactly like a hung origin from
+			// inside the guest — TLS completes, the request goes out, the
+			// connection closes with no bytes (curl 52) — and nothing on the
+			// host explains it. The error is scrubbed for the same reason the
+			// response-read failure below is: it can quote bytes we just put a
+			// credential into.
+			detail, _, _ := sticky.scrubString(err.Error())
+			proxyLog(ent, "upstream-write-fail", host, dst, detail)
 			return
 		}
 		resp, err := readFinalResponse(bw, upBr, req, hygiene)
@@ -1293,10 +1312,17 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		}
 		if err := resp.Write(bw); err != nil {
 			resp.Body.Close()
+			// The guest gets nothing and sees a bare close; without this line the
+			// host says nothing either. Scrubbed: the error can quote response
+			// bytes, and on an armed exchange those can carry the credential.
+			detail, _, _ := sticky.scrubString(err.Error())
+			proxyLog(ent, "guest-write-fail", host, dst, detail)
 			return
 		}
 		if err := bw.Flush(); err != nil {
 			resp.Body.Close()
+			detail, _, _ := sticky.scrubString(err.Error())
+			proxyLog(ent, "guest-flush-fail", host, dst, detail)
 			return
 		}
 		resp.Body.Close()

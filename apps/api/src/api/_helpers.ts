@@ -14,6 +14,7 @@
 //   3. lets us change the policy in one diff if it shifts
 
 import { eq, sql as sqlExpr } from 'drizzle-orm';
+import { waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hostCommands } from '../db/schema';
@@ -107,10 +108,15 @@ export async function waitForCommand(
   handle: { select: typeof db.select } = db,
 ): Promise<typeof hostCommands.$inferSelect | null> {
   const deadline = Date.now() + timeoutMs;
+  // `pollMs` is now the FLOOR of the backstop, not the tick: the wait parks on
+  // the in-process completion event (sandboxEvents.ts) and re-reads once when
+  // it fires; the backstop re-read only runs if no event arrives. A missed
+  // event costs one backstop interval, never a lost completion.
+  const backstop = Math.max(pollMs, COMMAND_BACKSTOP_MS);
   while (Date.now() < deadline) {
     const [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
     if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
-    await Bun.sleep(pollMs);
+    await waitForCommandEvent(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
   }
   return null;
 }

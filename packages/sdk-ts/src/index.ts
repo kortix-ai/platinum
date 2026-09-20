@@ -318,6 +318,22 @@ export interface VolumeLimits {
     default_bytes: number;
     max_bytes: number;
   };
+  /**
+   * The inode hard quota policy. `inode_quota` is required on every Shared
+   * Volume create and is refused above `max` with 413
+   * `juicefs_volume_max_inodes`, so read the ceiling here rather than
+   * discovering it from a failed create. Zero in both fields means this
+   * organization may not create Shared Volumes at all.
+   */
+  inodes: {
+    /** What a create form should pre-fill. Advisory, and clamped to `max`. */
+    default: number;
+    /** Largest inode_quota a create may ask for. What admission enforces. */
+    max: number;
+    unit: 'inodes';
+    /** Whether inode_quota must be supplied on a Shared Volume create. */
+    required: boolean;
+  };
   /** What this organization is granted, by storage implementation. */
   permitted: { local: boolean; shared: boolean; juicefs: boolean };
   [key: string]: unknown;
@@ -483,11 +499,18 @@ export interface Volume {
   mount_path?: string | null;
   attachment_count?: number;
   attachments?: VolumeAttachment[];
-  usage_bytes?: number;
+  /**
+   * Observed bytes, or `null` when usage has never been measured for this
+   * volume. `null` is UNKNOWN, not empty: a volume holding gigabytes reads
+   * `null` until its first reading completes, and only `0` means empty.
+   */
+  usage_bytes?: number | null;
   inode_quota?: number | null;
-  usage_inodes?: number;
-  usage_drift_bytes?: number;
-  usage_drift_inodes?: number;
+  /** Observed inodes, or `null` when usage has never been measured. */
+  usage_inodes?: number | null;
+  /** Correction the last reading applied; `null` until one has completed. */
+  usage_drift_bytes?: number | null;
+  usage_drift_inodes?: number | null;
   usage_reconciled_at?: string | null;
   generation?: number;
   write_locked?: boolean;
@@ -1224,6 +1247,11 @@ export interface SandboxState {
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   type?: SandboxType;
   region: string | null;
+  /** The API origin that owns this sandbox (its region's control plane), e.g.
+   *  `https://us-east.api.platinum.dev`. Handles returned by `create()` and
+   *  `connect()` pin themselves to it so a per-sandbox call never crosses regions.
+   *  Absent or equal to the client's URL on a single-region deployment. */
+  api_url?: string;
   /** Execution backend — one of GET /v1/runtimes. Every sandbox created before runtimes existed is 'microvm'. */
   runtime?: string;
   /** A cell's Worker folder under the org prefix; null/absent = the org root. */
@@ -1409,6 +1437,22 @@ export class Platinum {
     this.token = token;
     this._fetch = opts.fetch ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
+  }
+
+  /**
+   * This client, addressed at another API origin. Same token, same fetch, same
+   * timeouts; only `apiUrl` differs. Sandbox handles use it to pin themselves to
+   * the control plane that owns the sandbox (`api_url` on the sandbox object), so
+   * exec, files, processes and the terminal never take the cross-region hop.
+   * Returns `this` unchanged for a missing or identical origin, which is every
+   * single-region deployment — no behaviour change there.
+   */
+  forOrigin(origin?: string | null): Platinum {
+    const o = (origin ?? '').trim().replace(/\/+$/, '');
+    if (!o || o === this.apiUrl) return this;
+    const pinned: Platinum = Object.create(this);
+    Object.defineProperty(pinned, 'apiUrl', { value: o, enumerable: true });
+    return pinned;
   }
 
   // ──────────── low-level request ────────────
@@ -1601,11 +1645,14 @@ export class Platinum {
       const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
       const created = await this.request<{
         id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
+        api_url?: string;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
         'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
       );
-      return new Sandbox(this, created.id, {
+      // The handle talks to the control plane that OWNS the sandbox (its region);
+      // the client object itself keeps talking to the global endpoint.
+      return new Sandbox(this.forOrigin(created.api_url), created.id, {
         state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
         exposed: created.exposed,
       });
@@ -1615,7 +1662,7 @@ export class Platinum {
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
       const s = await this.sandboxes.get(id);
-      return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
+      return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
     list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {

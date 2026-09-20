@@ -1,6 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { capabilityLost } from './capabilityLoss';
+import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
@@ -12,7 +13,8 @@ import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
-import { drainWaiters } from './commandWake';
+import { drainWaiters, wakeLocal } from './commandWake';
+import { installPeerWake } from './peerWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { storageConfinementDenial } from './storageConfinement';
@@ -38,6 +40,7 @@ import {
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
+import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute, JuicefsHeartbeatMetrics } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
@@ -84,7 +87,8 @@ import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
-import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, orgMayUseRegion, K } from './config';
+import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { readBillingHealth } from './billingHealth';
@@ -98,8 +102,11 @@ import { startJuicefsMetaBackupWatch } from './juicefsMetaBackupFreshness';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
+import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
+import { startSettlementShipper } from './billingSettlementShip';
+import { startAuditOutboxShipper } from './auditOutboxShip';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError, isDatabaseUnavailableError } from './dbErrors';
@@ -803,6 +810,13 @@ PT_VSOCK_RPC_TOKEN=${vsockToken}
   // transaction pooler while the CP keeps its own connection; it falls back to
   // DATABASE_URL. Both secrets are read AFTER the bootstrap gate above.
   const edgeHmac = process.env.EDGE_HMAC_SECRET ?? '';
+  // The hint secret lets the host edge trust the CP gateway's signed route
+  // hint and skip its own database lookup. It was not written to
+  // edge-proxy.env by this installer (host-install.sh writes it), so a host
+  // whose edge could not reach the database answered every preview with
+  // 404 no-such-sandbox — the first US node, where the CP's DATABASE_URL was
+  // a loopback address the host could not follow.
+  const edgeHint = process.env.EDGE_HINT_SECRET ?? '';
   const edgeDbUrl = process.env.PT_EDGE_DATABASE_URL ?? process.env.DATABASE_URL ?? '';
   const edgeEnabled = !!edgeHmac && !!edgeDbUrl;
   if (!edgeEnabled) {
@@ -834,7 +848,7 @@ umask 077
 cat > /etc/platinum/edge-proxy.env <<EOF
 DATABASE_URL=${heredocLiteral(edgeDbUrl)}
 EDGE_HMAC_SECRET=${heredocLiteral(edgeHmac)}
-EDGE_PORT=80
+${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}EDGE_PORT=80
 ${onFailureUrl ? `PT_ONFAILURE_URL=${heredocLiteral(onFailureUrl)}\n` : ''}EOF
 chmod 0600 /etc/platinum/edge-proxy.env
 umask 022
@@ -1161,7 +1175,11 @@ ${[
   // placed warm-pool sandboxes on the new host, every one failed-start
   // with "template kernel missing on this host" because there was no
   // way to pull the rootfs across regions.
-  ['PT_S3_ENDPOINT',   process.env.PT_S3_ENDPOINT],
+  // Host side is minio-go, which wants host[:port] with NO scheme ("Endpoint
+  // url cannot have fully qualified paths" and the host runs with S3 off,
+  // archive local-only). The CP's own client normalises either form, so an
+  // operator who wrote https:// here never saw a problem on the CP.
+  ['PT_S3_ENDPOINT',   process.env.PT_S3_ENDPOINT?.replace(/^https?:\/\//, '').replace(/\/+$/, '')],
   ['PT_S3_REGION',     process.env.PT_S3_REGION],
   ['PT_S3_BUCKET',     process.env.PT_S3_BUCKET],
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
@@ -2131,7 +2149,31 @@ app.get('/v1/regions', async (c) => {
     if (available <= 0) return []; // no placeable host right now → hide the region
     return [{ region: reg.key, label: reg.label, gpuAvailable: gpuTotal > 0 }];
   });
-  return c.json(out);
+  // `hosts` is a REGIONAL table, so the loop above can only see THIS region's
+  // capacity and hides every other region as "no placeable host". A caller on
+  // us-east was offered us-east and nothing else, and a caller on EU the
+  // reverse — the picker showed whichever control plane the client happened to
+  // reach, which is precisely the abstraction a caller should never see. Ask
+  // the siblings for their own answer and merge.
+  //
+  // Unlike the list endpoints this is NOT opt-in: a region picker that is
+  // silently half the fleet is wrong by default, not on request. A sibling that
+  // does not answer is simply absent — the same thing the caller saw before,
+  // never an error on a cheap endpoint.
+  // A REGION THIS ORG HAS NOT BEEN GRANTED IS NOT OFFERED. The loop above says
+  // what this control plane could place; the grant says what this caller should
+  // be placed on. The home region needs no grant, so every caller that existed
+  // before the second region sees exactly what it saw before.
+  //
+  // This is the same list the create path enforces (orgMayUseRegion), so the
+  // picker cannot offer something the next call refuses — a picker that lies is
+  // worse than one that is short.
+  const rauth = c.get('auth');
+  const merged = await mergeSiblingRegions(c, out);
+  const visible = isCrossOrgActor(rauth)
+    ? merged
+    : merged.filter((r: any) => orgMayUseRegion(rauth?.orgId, r.region));
+  return c.json(visible);
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
@@ -2356,6 +2398,7 @@ app.get('/metrics', async (c) => {
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
   // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
+  const regionLines = await regionHealthLines();
   const perHost = await db.execute(sqlExpr`
     SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb, metadata,
            COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
@@ -3106,6 +3149,7 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_memory_peak_persist_failed 1 = the high-water mark cannot be written, so the next restart will lose it.`,
     `# TYPE platinum_cp_memory_peak_persist_failed gauge`,
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
+    ...regionLines,
     ...hostLines,
     ...memLines,
     ...allocLines,
@@ -3173,6 +3217,19 @@ app.post('/internal/gc/cas-sweep', async (c) => {
   const dryRun = ['1', 'true', 'yes'].includes((c.req.query('dryRun') ?? '').toLowerCase());
   const res = await runCasChunkGc({ dryRun });
   return c.json(res, res.ran ? 200 : 409);
+});
+// A peer control plane enqueued a command for a host that long-polls HERE and is
+// asking us to release that host's open poll (peerWake.ts). wakeLocal, never
+// wakeHost: this process owns the host, so there is nobody further to hand it to,
+// and going through the hook again would let two control planes nudge each other
+// forever. Idempotent and harmless when nobody is waiting — the row is already
+// durable and the host's next poll finds it — so a stale or duplicate nudge costs
+// nothing. Admin credential only: the host and cache confinement allow-lists do
+// not include this path.
+app.post('/internal/wake/:hostId', async (c) => {
+  const auth = c.get('auth') as AuthCtx;
+  if (auth?.role !== 'admin') return c.json({ error: 'admin credential required' }, 403);
+  return c.json({ woken: wakeLocal(c.req.param('hostId')) });
 });
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
@@ -3401,15 +3458,9 @@ if (import.meta.main) { guardBillingEnforcement(); void assertLedgerDedupIndex()
 // In a single-region deploy regionLeader === globalLeader, so all seven run on the
 // one elected CP exactly as before.
 globalLeader.runAsLeader(() => {
-  startBillingSampler();
-  startStatusSampler();
+  // Global tables only (db/ownership.ts): webhook deliveries live in the home
+  // database, so their retry loop runs where they are writable.
   startWebhookRetryLoop();
-  startCasChunkGc();
-  // Shadow usage delivery. Leader-gated because two exporters delivering the
-  // same rows is wasted work, not because correctness depends on it: claims
-  // are lease-based and acknowledgements are conditional, so the brief overlap
-  // a blue-green swap creates is already safe.
-  startUsageExport(db, `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`);
 });
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
@@ -3432,6 +3483,23 @@ regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
   startHostReachabilityProbe();
+  // Metering is regional: the sampler reads this region's sandboxes and
+  // hosts, the status sampler this region's components, CAS GC this region's
+  // bucket, the usage exporter this region's outbox. Each region runs its own;
+  // the money side they produce reaches the global database through the
+  // settlement outbox (billingSettlementShip), whose shipper runs here too.
+  startBillingSampler();
+  startStatusSampler();
+  startCasChunkGc();
+  // Shadow usage delivery. Leader-gated because two exporters delivering the
+  // same rows is wasted work, not because correctness depends on it: claims
+  // are lease-based and acknowledgements are conditional, so the brief overlap
+  // a blue-green swap creates is already safe.
+  startUsageExport(db, `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`);
+  startSettlementShipper();
+  // Same shape, for audit: rows this region committed locally before answering
+  // are carried to the global audit_events (audit.ts, auditOutboxShip.ts).
+  startAuditOutboxShipper();
   // Keeps `deletion_error` truthful about deletes parked for manual recovery.
   // Leader-only: it is a fleet-wide sweep over one table, not per-process work.
   startJuicefsParkedVolumeNotices();
@@ -3444,6 +3512,13 @@ regionLeader.runAsLeader(() => {
 // its cause belong in one place (see MAX_INFLIGHT).
 registerInFlightProbe(() => ({ now: inFlight, peak: inFlightPeak }));
 startMemoryWatch();
+// NOT a leader singleton: every process that serves a create enqueues commands,
+// so every process must be able to nudge the region that owns the host. A no-op
+// when PT_REGION is unset.
+installPeerWake();
+// The vsock trust bundle must exist before the first host publishes its cert
+// (vsockCa.ts) — a fresh control plane without it left every host unschedulable.
+ensureVsockCaFile();
 // NOT a leader singleton, deliberately. The spend-limit gate is read from an
 // in-process cache, so every process that serves requests has to maintain its
 // own copy or it fails open on limits the leader is enforcing. This pass writes

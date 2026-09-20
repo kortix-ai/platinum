@@ -26,6 +26,27 @@ export function s3Cfg(): S3Cfg | null {
   };
 }
 
+/**
+ * A SECOND bucket this control plane may read from or write to — the other
+ * region's, for template copies and for reaping objects whose rows name it.
+ * PT_S3_PEER_{BUCKET,ENDPOINT,ACCESS_KEY,SECRET_KEY,REGION,PREFIX}. Null when
+ * unset, which is every single-region deployment.
+ */
+export function peerS3Cfg(): S3Cfg | null {
+  const bucket = process.env.PT_S3_PEER_BUCKET;
+  const endpoint = process.env.PT_S3_PEER_ENDPOINT;
+  const access = process.env.PT_S3_PEER_ACCESS_KEY;
+  const secret = process.env.PT_S3_PEER_SECRET_KEY;
+  if (!bucket || !endpoint || !access || !secret) return null;
+  return {
+    bucket,
+    endpoint: endpoint.startsWith('http') ? endpoint : `https://${endpoint}`,
+    access, secret,
+    region: process.env.PT_S3_PEER_REGION ?? 'us-east-1',
+    prefix: (process.env.PT_S3_PEER_PREFIX ?? '').replace(/\/+$/, ''),
+  };
+}
+
 export function makeClient(cfg: S3Cfg): any {
   return new (Bun as any).S3Client({
     bucket: cfg.bucket,

@@ -2418,7 +2418,9 @@ func pollLoop(ctx context.Context) {
 		//     (our ack got lost instead) must not execute twice.
 		ids := make([]string, 0, len(cmds))
 		fresh := cmds[:0]
+		receivedAt := time.Now()
 		for _, c := range cmds {
+			c.receivedAt = receivedAt
 			ids = append(ids, c.ID)
 			if _, dup := inflightCmds.LoadOrStore(c.ID, struct{}{}); dup {
 				continue
@@ -2498,6 +2500,12 @@ type hostCommand struct {
 	SandboxID *string         `json:"sandbox_id"`
 	Op        string          `json:"op"`
 	Payload   json.RawMessage `json:"payload"`
+	// The control plane's reaper deadline for this command, counted from when
+	// it was picked. Absent from an older control plane; see offload_deadline.go.
+	VisibilityTimeoutS *int64 `json:"visibility_timeout_s,omitempty"`
+	// When this agent first received the command (monotonic). Set by the poll
+	// loop; zero for a command that did not arrive through it.
+	receivedAt time.Time
 }
 
 type templateMaterializeFn func(
@@ -3211,7 +3219,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if s3Client != nil {
 			s3Key = s3Client.Key("archives", p.SandboxID+".tar.zst")
 			t0 := time.Now()
-			etag, n, uerr := s3Client.Upload(context.Background(), archPath, s3Key)
+			uctx, ucancel, derr := offloadUploadContext(c, time.Now())
+			if derr != nil {
+				errMsg = fmt.Sprintf("archive s3 upload: %v", derr)
+				break
+			}
+			etag, n, uerr := s3Client.Upload(uctx, archPath, s3Key)
+			ucancel()
 			if uerr != nil {
 				errMsg = fmt.Sprintf("archive s3 upload: %v", uerr)
 				break
@@ -3665,7 +3679,13 @@ func handle(ctx context.Context, c hostCommand) {
 
 		s3Key := s3Client.Key("backups", p.SandboxID+".tar.zst")
 		uploadStart := time.Now()
-		etag, n, uerr := s3Client.Upload(context.Background(), bkPath, s3Key)
+		uctx, ucancel, derr := offloadUploadContext(c, uploadStart)
+		if derr != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", derr)
+			break
+		}
+		etag, n, uerr := s3Client.Upload(uctx, bkPath, s3Key)
+		ucancel()
 		uploadMs := time.Since(uploadStart).Milliseconds()
 		if uerr != nil {
 			errMsg = fmt.Sprintf("backup s3 upload: %v", uerr)
@@ -4233,6 +4253,10 @@ func handle(ctx context.Context, c hostCommand) {
 		defer startLifecycle.releaseLifecycle()
 		if err != nil {
 			errMsg = err.Error()
+			// A failed fetch never reaches the live stop-snap directory (it is
+			// staged and validated first), so the control plane may replay it.
+			// Older agents omit this and keep their one-shot failure.
+			result = map[string]any{"snapshotRestoreStaged": true}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if startLifecycle.AlreadyRunning {
 			startLifecycle.releaseLifecycle()
@@ -5960,21 +5984,38 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			if out, err := exec.Command("truncate", "-s", target, overlayPath).CombinedOutput(); err != nil {
 				return "", fmt.Errorf("grow rootfs truncate %s: %w: %s", target, err, out)
 			}
-			// resize2fs refuses an unchecked fs; the cloned template is clean but
-			// e2fsck -fy is cheap insurance (non-zero exit just means it tidied).
-			// TIMED SEPARATELY: fsck cost scales with INODE count, not extents or
-			// bytes, so on an image with a large node_modules it can dominate a
-			// stage that reads as "clone". Measured 2026-08-09, this branch fires
-			// on only ~22% of clones and almost always grows to 4G — so it is
-			// probably NOT the 20-40 s, but "probably" is why it gets its own number.
-			tF := time.Now()
-			_ = exec.Command("e2fsck", "-fy", overlayPath).Run()
-			msFsck = time.Since(tF).Milliseconds()
+			// resize2fs is its OWN gate: it refuses a filesystem that needs
+			// checking ("Please run 'e2fsck -f' first") and changes nothing. So
+			// try the grow first and pay for a check only when it says to. The
+			// image being grown is a fresh reflink clone of a template that was
+			// never mounted read-write here, so the check virtually always found
+			// nothing — and it is not free: 26 ms on a 1 GiB template, 41 ms on
+			// the US stack's default, on EVERY create that grows (measured
+			// 2026-09-17, 3 rounds each: 45 ms with the check, 19 ms without).
+			//
+			// TIMED SEPARATELY, because fsck cost scales with INODE count, not
+			// bytes: on an image with a large node_modules a fallback check can
+			// dominate a stage that reads as "clone".
 			tR := time.Now()
-			if out, err := exec.Command("resize2fs", overlayPath).CombinedOutput(); err != nil {
-				return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err, out)
-			}
+			out, err := exec.Command("resize2fs", overlayPath).CombinedOutput()
 			msResize = time.Since(tR).Milliseconds()
+			if err != nil {
+				// Only now: check, then grow again. A second failure is real.
+				tF := time.Now()
+				fsckOut, fsckErr := exec.Command("e2fsck", "-fy", overlayPath).CombinedOutput()
+				msFsck = time.Since(tF).Milliseconds()
+				// e2fsck exits non-zero when it CORRECTED something (1) or wants a
+				// reboot (2) — on a fresh clone of a template that is a finding
+				// about the template, so say so with what it printed.
+				log.Printf("[host-agent] %s resize2fs asked for a check (%s) — e2fsck %dms corrected=%v: %s",
+					sandboxID, strings.TrimSpace(lastLine(string(out))), msFsck, fsckErr != nil,
+					strings.TrimSpace(lastLine(string(fsckOut))))
+				tR2 := time.Now()
+				if out2, err2 := exec.Command("resize2fs", overlayPath).CombinedOutput(); err2 != nil {
+					return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err2, out2)
+				}
+				msResize += time.Since(tR2).Milliseconds()
+			}
 			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
 		}
 	}
@@ -6197,7 +6238,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline+guestCmdlineExtra(),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -7760,6 +7801,18 @@ func lastSSHProbe() (ok bool, known bool) {
 // a measured 100ms+ of every boot); full output when PT_SERIAL_LOG=1 is set,
 // because that is the flag an operator flips precisely to read the boot log.
 // Returns a trailing space so it concatenates cleanly, or "" when verbose.
+// PT_GUEST_CMDLINE_EXTRA: operator-supplied kernel parameters appended to
+// every cold boot's command line, for measuring boot-time knobs on one host
+// (e.g. "pci=lastbus=0 i8042.nokbd") without a rebuild per experiment. Empty
+// in production; a value is a deliberate, per-host choice.
+func guestCmdlineExtra() string {
+	v := strings.TrimSpace(os.Getenv("PT_GUEST_CMDLINE_EXTRA"))
+	if v == "" {
+		return ""
+	}
+	return " " + v
+}
+
 func guestQuietArg() string {
 	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		return ""

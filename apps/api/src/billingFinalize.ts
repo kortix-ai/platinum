@@ -41,7 +41,7 @@ import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
-import { useCredits } from './credits';
+import { shipKeys, recordSettlementRows, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
@@ -337,11 +337,18 @@ export type FinalizeResult = {
    * lost race and a closed-out sandbox return: those have nothing left to bill.
    */
   deferred: boolean;
+  /**
+   * The settlement rows this flush owes to the global database (period
+   * accrual per org/user, the debit), by outbox key. shipped=false means the
+   * rows are committed in the regional outbox and the shipper will move them;
+   * debitedMicros is then 0 until it does. null when nothing was owed.
+   */
+  settlement: { keys: string[]; shipped: boolean } | null;
 };
 
 const NONE: FinalizeResult = {
   billed: false, micros: 0, computeSecs: 0, storageSecs: 0,
-  debitedMicros: 0, debited: false, idempotencyKey: null, deferred: false,
+  debitedMicros: 0, debited: false, idempotencyKey: null, deferred: false, settlement: null,
 };
 
 const DEFERRED: FinalizeResult = { ...NONE, deferred: true };
@@ -449,6 +456,14 @@ export async function finalizeInterval(args: {
   prices?: SamplePrices;
   tx?: TxLike;
   flags?: GateFlags;
+  /**
+   * Leave the global half (period accrual, debit) to the region's shipper
+   * instead of shipping before returning. For callers whose response does
+   * not depend on the settled state — the delete route answers 'stopping'
+   * either way — this keeps a round trip to the home database off the
+   * request. The rows are committed with the claim regardless.
+   */
+  shipLater?: boolean;
 }): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const prices = args.prices ?? livePrices();
@@ -494,7 +509,27 @@ export async function finalizeInterval(args: {
     // transition takes its exclusive counterpart first, so an old generation
     // cannot claim after the transition commits and the two paths cannot invert
     // their lock order.
-    const generation = await lockBillingConfig(tx, 'try-shared');
+    // Three reads that used to be four sequential round trips: the advisory
+    // lock (inside lockBillingConfig, awaited first there), the watermark row
+    // under FOR UPDATE, and the liveness check. Started together they are
+    // pipelined on the transaction's connection in exactly this send order —
+    // lock first, then the two row reads, then lockBillingConfig's config
+    // reads once the lock resolves — so every read still executes after the
+    // lock is held. If the lock is not granted the two row reads were wasted
+    // and the transaction ends; nothing was written.
+    const [generation, wmRows, aliveRows] = await Promise.all([
+      lockBillingConfig(tx, 'try-shared'),
+      tx.execute(sql`
+        SELECT billed_through, storage_billed_through, finalized_at, open_ver,
+               billed_through::text         AS billed_txt,
+               storage_billed_through::text AS storage_txt
+          FROM sandbox_billing_watermark
+         WHERE sandbox_id = ${spec.sandboxId}
+         FOR UPDATE
+      `) as Promise<any[]>,
+      tx.execute(sql`
+        SELECT 1 AS ok, billable_since FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
+    ]);
     if (!generation) return DEFERRED;
     // A lifecycle flush can replan from the authoritative mode because it has
     // not yet read an anchor. Do not discard a stop interval merely because a
@@ -529,14 +564,7 @@ export async function finalizeInterval(args: {
     // while a JS Date truncates to milliseconds, so comparing a round-tripped Date
     // back to the column silently never matches and every interval is dropped as a
     // lost race. Comparing the DB's own text to itself is exact by construction.
-    const [wm] = await tx.execute(sql`
-      SELECT billed_through, storage_billed_through, finalized_at, open_ver,
-             billed_through::text         AS billed_txt,
-             storage_billed_through::text AS storage_txt
-        FROM sandbox_billing_watermark
-       WHERE sandbox_id = ${spec.sandboxId}
-       FOR UPDATE
-    `) as any[];
+    const [wm] = wmRows;
 
     // The open segments, read AFTER the FOR UPDATE above and therefore behind the
     // same row lock. The sampler needs open_ver in its compare-and-swap to fence
@@ -581,8 +609,7 @@ export async function finalizeInterval(args: {
     // legitimately disappeared (a delete flush that throws wedges the delete).
     // Logged at error level because a ghost flush means something upstream is
     // still holding an id past its row, and that is worth finding.
-    const [alive] = await tx.execute(sql`
-      SELECT 1 AS ok, billable_since FROM sandboxes WHERE id = ${spec.sandboxId}`) as any[];
+    const [alive] = aliveRows;
     if (!alive) {
       console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the sandboxes row is GONE `
         + '(hard-purged), so this flush would debit an org for a sandbox that no longer exists. Nothing is '
@@ -850,111 +877,64 @@ export async function finalizeInterval(args: {
       }
     }
 
-    // Period accrual, same transaction, winners only (we hold the claim).
-    if (accWrite && micros > 0) {
-      // One period, and it is `endAt`'s.
-      //
-      // KNOWN RESIDUAL, stated rather than left to be rediscovered. This used to
-      // read "every row this flush writes is stamped with endAt, so there is
-      // nothing to split" — which was true only because the storage row was
-      // MIS-stamped. A capped stop defers storage to `newStorageMs`, and the row
-      // and the segment now both say so, so when `newStorageMs` and `endAt` fall
-      // in different UTC months this accrual (and the debit below) files the
-      // storage µ$ under endAt's month while the SEGMENT files it under
-      // newStorageMs' month. billing_usage_period_org is the exact enforcement
-      // key, so the two disagree about which month a spend limit should count it
-      // in. The money total is unaffected — it is charged exactly once, under one
-      // key — and reaching it requires a sandbox already >MAX_SAMPLE_SECS behind
-      // that then stops within (arrears - 900)s of a month boundary, i.e. it is
-      // conditional on settlement ALREADY being broken.
-      //
-      // Splitting it properly means one accrual and one debit per period, which
-      // is what the sampler does (billing.ts:1405) — but the sampler's key
-      // carries its own sample instant, while this key is derived from the
-      // observed watermark pair and is therefore stable across replays. Changing
-      // its shape would stop an in-flight retry from deduping against a ledger
-      // row written by the old shape, i.e. it would double-charge exactly once
-      // per interval in flight at deploy. Do that deliberately, with the
-      // single-period case keeping the current key byte-for-byte.
-      const { org, user } = periodDeltas(
-        [{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
-        new Map([[spec.sandboxId, new Map([[periodStartMs(endAt.getTime()), d]])]]));
-      // ISO text + an explicit cast: a Date bound through this path is handed to
-      // the driver as a raw value it will not serialise.
-      for (const o of org) {
-        await tx.execute(sql`
-          INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
-          VALUES (${o.orgId}, ${period}::timestamptz, ${o.micros}, ${o.settles})
-          ON CONFLICT (org_id, period_start) DO UPDATE
-            SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
-                settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
-                updated_at     = now()`);
-      }
-      for (const u of user) {
-        await tx.execute(sql`
-          INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
-          VALUES (${u.orgId}, ${u.userId}, ${period}::timestamptz, ${u.micros}, ${u.settles})
-          ON CONFLICT (org_id, user_id, period_start) DO UPDATE
-            SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
-                settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,
-                updated_at     = now()`);
-      }
-    }
-
-    // Settle, in this transaction. The claim above is the promise that these
-    // seconds are paid for; if the debit cannot be written, the claim must not
-    // survive either, or the interval is lost. A later explicit flush can still
-    // retry it, but the sampler will not pick it up after a restart.
+    // WHAT THIS FLUSH OWES, handed over rather than written here. The period
+    // accrual (billing_usage_period_org/user) and the credit debit are writes
+    // to GLOBAL tables (db/ownership.ts) and cannot join this regional
+    // transaction. They used to be here, "same transaction, winners only". The
+    // claim above is still the promise that these seconds are paid for; the
+    // promise is now kept by ONE outbox row committed with the claim, keyed by
+    // the usage idempotency key — the same key the ledger dedups on — and
+    // shipped to the global database by billingSettlementShip: right after
+    // this transaction commits when finalizeInterval owns it, otherwise by the
+    // region's shipper loop within seconds. At-least-once shipping, exactly-
+    // once application (billing_settlement_claims). Nothing about the key or
+    // the ledger row's shape changes, so an interval in flight at deploy still
+    // dedups against a row the old code wrote.
+    //
+    // The single-period residual noted in the old accrual code stands: this
+    // files everything under endAt's month.
     const key = usageIdempotencyKey(spec.sandboxId, String(wm.billed_txt), String(wm.storage_txt ?? wm.billed_txt));
-    let debitedMicros = 0;
-    if (enforced && Math.round(micros) > 0) {
-      const res = await useCredits({
-        orgId: spec.orgId,
-        amountMicros: micros,
-        idempotencyKey: key,
-        description: 'sandbox usage',
-        // `period` is the accrual period this debit pays for, which is derived
-        // from endAt and NOT from when the row is written: a sandbox that stops
-        // at 23:59 on the last day of a month can be finalized after midnight,
-        // so created_at would put the debit in the wrong period. The reconciler
-        // matches on this key; without it, correct billing across a month
-        // boundary reads as `ledger_mismatch`.
-        metadata: { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush', period },
-        tx,
-      });
-      // ONLY WHAT ACTUALLY MOVED. A replay of this interval's key applies
-      // nothing, so reporting it as debited would both overstate the charge to
-      // the caller and — through debited_micros below — leave the column
-      // permanently ahead of the ledger it is supposed to equal.
-      if (!res.applied) {
-        console.warn(`[billing] debit already applied, not charging again sandbox=${spec.sandboxId} key=${key} ` +
-                     `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
-      }
-      debitedMicros = res.applied ? Math.round(micros) : 0;
-      // The cash column, in the SAME transaction as the debit it records.
-      //
-      // Without this the flush charged real money and left debited_micros
-      // untouched, so the column documented as the exact-equality anchor against
-      // credit_ledger would have been short by every stop and every delete from
-      // the first one onward — and the reconciler that gates the cutover would
-      // have been comparing against a number that was wrong by construction.
-      // The sampler has always done this; only the flush was missing it.
-      if (accWrite && debitedMicros > 0) {
-        await tx.execute(sql`
-          UPDATE billing_usage_period_org
-             SET debited_micros = debited_micros + ${debitedMicros}, updated_at = now()
-           WHERE org_id = ${spec.orgId}
-             AND period_start = ${period}::timestamptz`);
-      }
-    }
+    const microsInt = Math.round(micros);
+    const settles = accWrite && microsInt > 0
+      ? (periodDeltas([{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
+          new Map([[spec.sandboxId, new Map([[periodStartMs(endAt.getTime()), d]])]])).org[0]?.settles ?? 1)
+      : 1;
+    const meta = { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush', period };
+    const owedRows = microsInt > 0 ? [
+      ...(accWrite ? [{ key: `${key}#org`, kind: 'flush' as const, target: 'org' as const, orgId: spec.orgId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, settles, metadata: meta }] : []),
+      ...(accWrite && spec.userId ? [{ key: `${key}#user`, kind: 'flush' as const, target: 'user' as const, orgId: spec.orgId, userId: spec.userId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, settles, metadata: meta }] : []),
+      ...(enforced ? [{ key, kind: 'flush' as const, target: 'debit' as const, orgId: spec.orgId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, bumpDebited: accWrite, metadata: meta }] : []),
+    ] : [];
+    const keys = await recordSettlementRows(tx, owedRows);
     return {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
-      debitedMicros, debited: debitedMicros > 0,
+      debitedMicros: 0, debited: false,
       idempotencyKey: micros > 0 ? key : null,
       deferred: false,
+      settlement: keys.length ? { keys, shipped: false } : null,
     };
   };
 
   // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
-  return args.tx ? args.tx.transaction(run) : db.transaction(run);
+  const result = await (args.tx ? args.tx.transaction(run) : db.transaction(run));
+  if (!result.settlement) return result;
+  if (args.tx || args.shipLater) {
+    // Inside a caller's transaction the outbox row is not visible until that
+    // commits; a caller that asked to ship later does not wait either way.
+    // The shipper picks it up on its next pass; nudge it so the pass is soon
+    // rather than at the next tick.
+    nudgeSettlementShipper();
+    return result;
+  }
+  // Our own transaction has committed: ship now, so the caller (and every
+  // test that reads the ledger right after a flush) sees the settled state.
+  // A failure here is not a lost settlement — the row stays in the outbox and
+  // the shipper retries it — it is reported as unshipped.
+  const shipped = await shipKeys(result.settlement.keys);
+  return {
+    ...result,
+    debitedMicros: shipped.debitedMicros,
+    debited: shipped.debitedMicros > 0,
+    settlement: { keys: result.settlement.keys, shipped: shipped.allShipped },
+  };
 }

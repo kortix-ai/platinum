@@ -32,6 +32,7 @@ package main
 //     changes required.
 
 import (
+	"bytes"
 	"fmt"
 	"log"
 	"os"
@@ -45,19 +46,77 @@ import (
 // authority template-from-docker.sh and get-vmlinux.sh key off — never uname -r,
 // which is the host kernel and the whole source of the drift bug.
 func guestKverFromVmlinux(vmlinuxPath string) (string, error) {
-	out, err := exec.Command("file", "-b", vmlinuxPath).Output()
-	if err != nil {
-		return "", fmt.Errorf("read guest kver: file %s: %w", vmlinuxPath, err)
-	}
-	// "... version 6.8.0-88-generic (buildd@...) ..." — take the token after
-	// the first " version ".
-	fields := strings.Fields(string(out))
-	for i, f := range fields {
-		if f == "version" && i+1 < len(fields) {
-			return fields[i+1], nil
+	// bzImage: `file -b` reports "… version 6.8.0-88-generic (buildd@…) …".
+	if out, err := exec.Command("file", "-b", vmlinuxPath).Output(); err == nil {
+		fields := strings.Fields(string(out))
+		for i, f := range fields {
+			if f == "version" && i+1 < len(fields) && plausibleKver(fields[i+1]) {
+				return fields[i+1], nil
+			}
 		}
 	}
-	return "", fmt.Errorf("no version token in `file %s` output: %q", vmlinuxPath, strings.TrimSpace(string(out)))
+	// ELF vmlinux — what get-vmlinux.sh now stages, because a bzImage costs the
+	// guest ~170 ms of in-VM decompression at EVERY boot. `file` describes an
+	// ELF as "… version 1 (SYSV) …", so the token scan above deliberately
+	// rejects it (plausibleKver) rather than returning "1" and staging modules
+	// for a kernel that does not exist. The kernel's own banner is in the image.
+	kver, err := kverFromBanner(vmlinuxPath)
+	if err != nil {
+		return "", fmt.Errorf("read guest kver from %s: %w", vmlinuxPath, err)
+	}
+	return kver, nil
+}
+
+// plausibleKver: a kernel version starts with digits and has a dot ("6.8.0-88
+// -generic"). ELF's "version 1" does not.
+func plausibleKver(s string) bool {
+	if len(s) == 0 || s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	return strings.Contains(s, ".")
+}
+
+// kverFromBanner scans the image for the kernel's own "Linux version <kver> …"
+// banner. Read in windowed chunks so a 70 MB vmlinux never lands in memory
+// whole, with an overlap so the banner cannot straddle two reads.
+func kverFromBanner(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	const (
+		chunk   = 1 << 20
+		overlap = 256
+	)
+	needle := []byte("Linux version ")
+	buf := make([]byte, chunk+overlap)
+	var carry int
+	for {
+		n, err := f.Read(buf[carry:])
+		if n > 0 {
+			window := buf[:carry+n]
+			if i := bytes.Index(window, needle); i >= 0 {
+				rest := window[i+len(needle):]
+				end := bytes.IndexAny(rest, " \t\n\x00")
+				if end < 0 {
+					end = len(rest)
+				}
+				kver := string(rest[:end])
+				if plausibleKver(kver) {
+					return kver, nil
+				}
+			}
+			if len(window) > overlap {
+				carry = copy(buf, window[len(window)-overlap:])
+			} else {
+				carry = copy(buf, window)
+			}
+		}
+		if err != nil {
+			return "", fmt.Errorf("no Linux version banner found")
+		}
+	}
 }
 
 // guestReqMods is the FULL set of genuinely-loadable modules the guest needs —

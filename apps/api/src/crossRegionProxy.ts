@@ -63,10 +63,26 @@ export type ProxyDecision =
  * a 404 into a confusing round trip, and the dial guard downstream is the thing
  * that actually enforces correctness.
  */
-export async function decideProxy(sandboxId: string, alreadyProxied: boolean): Promise<ProxyDecision> {
-  const dcs = myDatacenters();
-  if (!dcs) return { kind: 'local' };            // single-region: never proxy
+// sandbox → the datacenter of the host that runs it, remembered briefly.
+//
+// This decision runs in FRONT of every /v1/sandboxes/:id/* request on a
+// multi-region control plane, and from a US control plane the query behind it
+// is a ~90 ms transatlantic round trip — paid before auth, before the handler,
+// on every call. A sandbox never changes region (migration.ts refuses it), and
+// a wrong "local" answer is not a security hole but a legible
+// cross_region_dial error from invmAgent.ts, so a short memory is safe:
+//   - placed sandbox → its host's region, held PLACED_TTL_MS;
+//   - unplaced (pending, no host yet) → null, held UNPLACED_TTL_MS, because the
+//     next call is likely the one right after placement.
+// Bounded like every other in-process cache here.
+const PLACED_TTL_MS = 30_000;
+const UNPLACED_TTL_MS = 1_000;
+const REGION_CACHE_CAP = 10_000;
+const regionOf = new Map<string, { region: string | null; expires: number }>();
 
+async function hostRegionOf(sandboxId: string): Promise<string | null> {
+  const hit = regionOf.get(sandboxId);
+  if (hit && hit.expires > Date.now()) return hit.region;
   const rows = await db.execute(sql`
     SELECT h.region AS host_region
       FROM ${sandboxes} s
@@ -74,8 +90,24 @@ export async function decideProxy(sandboxId: string, alreadyProxied: boolean): P
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<{ host_region: string | null }>;
+  const region = rows[0]?.host_region ?? null;
+  if (regionOf.size >= REGION_CACHE_CAP) {
+    const now = Date.now();
+    for (const [k, v] of regionOf) { if (v.expires < now) regionOf.delete(k); if (regionOf.size < REGION_CACHE_CAP / 2) break; }
+    if (regionOf.size >= REGION_CACHE_CAP) regionOf.clear();
+  }
+  regionOf.set(sandboxId, { region, expires: Date.now() + (region ? PLACED_TTL_MS : UNPLACED_TTL_MS) });
+  return region;
+}
 
-  const hostRegion = rows[0]?.host_region ?? null;
+/** Test-only. */
+export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); }
+
+export async function decideProxy(sandboxId: string, alreadyProxied: boolean): Promise<ProxyDecision> {
+  const dcs = myDatacenters();
+  if (!dcs) return { kind: 'local' };            // single-region: never proxy
+
+  const hostRegion = await hostRegionOf(sandboxId);
   if (!hostRegion) return { kind: 'local' };     // unplaced or unknown → serve here
   if (dcs.includes(hostRegion)) return { kind: 'local' };
 

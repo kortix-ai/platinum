@@ -23,6 +23,7 @@ a 429 or a failed create is surfaced to the caller, never silently retried.
 
 from __future__ import annotations
 
+import copy
 import base64
 import codecs
 import json as _json
@@ -310,6 +311,20 @@ class Platinum:
         self.volumes = _Volumes(self)
         self.secrets = _Secrets(self)
 
+    def _for_origin(self, origin: Optional[str]) -> "Platinum":
+        """This client, addressed at another API origin. Same token, same HTTP
+        session, same timeouts; only ``api_url`` differs. Sandbox handles use it
+        to pin themselves to the control plane that owns the sandbox (``api_url``
+        on the sandbox object) so exec/files/processes never cross regions.
+        Returns ``self`` for a missing or identical origin — every single-region
+        deployment — so nothing changes there."""
+        o = (origin or "").strip().rstrip("/")
+        if not o or o == self.api_url:
+            return self
+        pinned = copy.copy(self)
+        pinned.api_url = o
+        return pinned
+
     def __enter__(self) -> "Platinum":
         return self
 
@@ -490,7 +505,9 @@ class _Sandboxes:
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
         r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
-        return Sandbox(self._c, r["id"], state=r.get("state"), name=r.get("name"),
+        # The handle talks to the control plane that OWNS the sandbox (its
+        # region); the client object keeps talking to the global endpoint.
+        return Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
                        host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
@@ -500,7 +517,7 @@ class _Sandboxes:
         """Fetch an existing sandbox by id and return a hydrated handle
         (name/host_id populated; verifies existence — 404 → NotFoundError)."""
         s = self.get(sandbox_id)
-        return Sandbox(self._c, s["id"], state=s.get("state"), name=s.get("name"),
+        return Sandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                        host_id=s.get("hostId"))
 
     def list(self, *, limit: int = 50, offset: int = 0,

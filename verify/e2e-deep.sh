@@ -48,8 +48,8 @@ declare -a SBX_TO_DEL=()
 declare -a VOL_TO_DEL=()
 cleanup() {
   hr "cleanup"
-  for s in "${SBX_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
-  for v in "${VOL_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
+  for s in "${SBX_TO_DEL[@]:-}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
+  for v in "${VOL_TO_DEL[@]:-}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
 }
 trap cleanup EXIT
 
@@ -72,12 +72,29 @@ http_body_code() {
   local code; code=$(curl -sSL -o "$f" -w '%{http_code}' "$@")
   cat "$f"; echo "|||CODE=$code"; rm -f "$f"
 }
-PGPW="${PT_DB_PW:-}"
+# ASK THE DATABASE THE CONTROL PLANE IS ACTUALLY USING.
+#
+# This used to assume a local Postgres on the CP box (-h 127.0.0.1 -d platinum).
+# In a region whose database is managed and remote, that address still answers —
+# it is whatever else happens to run there — so every check below would have been
+# reading the wrong database and passing. Read the CP's own DATABASE_URL instead,
+# from the per-node file first (a regional control plane keeps it there), and
+# fall back to the legacy local shape only if no URL is configured at all.
+PT_DB_URL="${PT_DB_URL:-}"
 psql_q() {
-  if [ -z "$PGPW" ]; then
-    PGPW=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
+  if [ -z "$PT_DB_URL" ]; then
+    PT_DB_URL=$(ssh "$CP_SSH" "sudo grep -h -m1 '^DATABASE_URL=' /etc/platinum/node.env /etc/platinum.env 2>/dev/null | head -1 | cut -d= -f2-")
   fi
-  ssh "$CP_SSH" "PGPASSWORD=$PGPW psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
+  if [ -n "$PT_DB_URL" ]; then
+    # A managed endpoint needs the system trust store, and the URL usually
+    # already carries a query string.
+    local url="$PT_DB_URL"
+    case "$url" in *sslrootcert=*) : ;; *\?*) url="$url&sslrootcert=system" ;; *) url="$url?sslrootcert=system" ;; esac
+    ssh "$CP_SSH" "PGSSLMODE=require psql '$url' -A -t -F '|' -c \"$1\""
+  else
+    local pw; pw=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
+    ssh "$CP_SSH" "PGPASSWORD=$pw psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
+  fi
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -231,22 +248,33 @@ HOST_ID=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX" | grep -oE '"hostId":"[^"]+"
 
 # 17. spawn → host.cpu_allocated INCREASES by cpu
 if [ -n "$HOST_ID" ]; then
-  before=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_ID'")
   resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
     -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
     "$API/v1/sandboxes")
   SBX_CAP=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
   if [ -n "$SBX_CAP" ]; then
     SBX_TO_DEL+=("$SBX_CAP")
-    # capacity bookkeeping uses the OVERCOMMIT-scaled value; just check the delta
+    # AN INVARIANT, NOT A DELTA ACROSS TIME. This used to read cpu_allocated
+    # before and after the spawn and require the difference to be the 4 vCPU it
+    # asked for. Every other check in this file is creating and deleting on the
+    # same host, so a delete landing inside that window subtracts from the same
+    # counter: measured here as delta=2, which is +4 for this sandbox and -2 for
+    # someone else's teardown, and reported as a capacity bug that did not exist
+    # (verified in isolation on us-east: 0 -> 4 -> 0, exactly right).
+    #
+    # So compare the host's allocation against what its OWN live rows account
+    # for. Concurrent churn moves both sides together and the invariant holds.
     after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id=(SELECT host_id FROM sandboxes WHERE id='$SBX_CAP')")
     sbx_host=$(psql_q "SELECT host_id FROM sandboxes WHERE id='$SBX_CAP'")
     if [ "$sbx_host" = "$HOST_ID" ]; then
-      delta=$((after - before))
-      if [ "$delta" -ge 4 ] && [ "$delta" -le 80 ]; then  # 4 raw * overcommit (1..20)
-        ok "17. spawn bumps host.cpu_allocated" "Δ=$delta cpu"
+      raw_sum=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_ID' AND deleted_at IS NULL")
+      mine=$(psql_q "SELECT cpu FROM sandboxes WHERE id='$SBX_CAP'")
+      # Overcommit only ever scales the booked figure UP, so allocated must cover
+      # the raw sum; and this sandbox must be inside that sum.
+      if [ "${raw_sum:-0}" -ge "${mine:-4}" ] && [ "${after:-0}" -ge "${raw_sum:-0}" ]; then
+        ok "17. spawn bumps host.cpu_allocated" "allocated=$after covers raw sum=$raw_sum (this sbx ${mine} cpu)"
       else
-        nope "17. spawn bumps host.cpu_allocated" "Δ=$delta (expected 4-80)"
+        nope "17. spawn bumps host.cpu_allocated" "allocated=$after raw_sum=$raw_sum mine=$mine (allocated must cover the sum, and the sum must include this sandbox)"
       fi
     else
       skip "17. spawn bumps host.cpu_allocated (same host)" "landed elsewhere"
@@ -411,7 +439,25 @@ else
 fi
 rm -f /tmp/big-$RUN.bin /tmp/back-$RUN.bin
 
+# ASK THE ENDPOINT, NOT A FLAG. These three exercise the virtio-fs per-sandbox
+# share, whose routes are commented out in apps/api/src/api/sandboxes.ts
+# ("DISABLED 2026-07-15 ... NOT registered"). This used to be gated on
+# flags.shared_volumes_enabled, which is a DIFFERENT feature — JuiceFS shared
+# volumes — and when that flag was turned on fleet-wide these three started
+# running against a feature that does not exist and reported the region broken.
+# A capability check asks the deployment what it actually serves, and starts
+# passing by itself the day someone uncomments the routes.
+SHARE_PROBE=$(curl -sS -o /dev/null -w '%{http_code}' -H "$H" "$API/v1/sandboxes/$SBX/share/info" 2>/dev/null || echo 000)
+if [ "$SHARE_PROBE" = "404" ] || [ "$SHARE_PROBE" = "000" ]; then
+  SHARES_ON=0; SHARE_WHY="virtio-fs share routes are not registered in this build (share/info -> $SHARE_PROBE)"
+else
+  SHARES_ON=1
+fi
+
 # 24. share PUT 10 MB to virtio-fs, GET back, bytewise equal
+if [ "${SHARES_ON:-0}" = "0" ]; then
+  skip "24. share PUT/GET ${SIZE_MB}MB roundtrip" "$SHARE_WHY"
+else
 dd if=/dev/urandom of=/tmp/share-$RUN.bin bs=1M count=$SIZE_MB 2>/dev/null
 orig_hash=$(shasum -a 256 /tmp/share-$RUN.bin | awk '{print $1}')
 http_code -X POST -H "$H" --data-binary @/tmp/share-$RUN.bin "$API/v1/sandboxes/$SBX/share/put?path=big-$RUN.bin" > /tmp/scode.tmp
@@ -424,6 +470,7 @@ else
   nope "24. share PUT/GET ${SIZE_MB}MB roundtrip" "s=$scode orig=${orig_hash:0:12} back=${back_hash:0:12}"
 fi
 rm -f /tmp/share-$RUN.bin /tmp/share-back-$RUN.bin
+fi
 
 # 25. NUL in files path → 400 (real injection vector unlike `..` which just
 #     resolves to a guest absolute path; the guest IS the security boundary).
@@ -519,7 +566,10 @@ wait_for_state "$SBX" running 60 || true
 
 # 34. snapshot → modify file → restore → file at snapshot version
 MARKER_A="marker-A-${RUN}-snap"; MARKER_B="marker-B-${RUN}-after"
-http_code -X PUT -H "$H" --data-binary "$MARKER_A" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" >/dev/null
+# /root, not /tmp: the guest's /tmp is a tmpfs (pt-init), and a disk snapshot
+# cannot revert what was never on the disk. The old path made this check and
+# the fork-isolation one below unpassable on every deployment.
+http_code -X PUT -H "$H" --data-binary "$MARKER_A" "$API/v1/sandboxes/$SBX/files?path=/root/persist-$RUN.txt" >/dev/null
 snap_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{}' "$API/v1/sandboxes/$SBX/snapshot")
 SNAP=$(printf '%s' "$snap_resp" | grep -oE 'snap_[A-Z0-9]+' | head -1)
 if [ -n "$SNAP" ]; then
@@ -536,7 +586,7 @@ if [ -n "$SNAP" ]; then
     printf '%s' "$snaps" | grep -q "\"$SNAP\"" && break
     sleep 2
   done
-  http_code -X PUT -H "$H" --data-binary "$MARKER_B" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" >/dev/null
+  http_code -X PUT -H "$H" --data-binary "$MARKER_B" "$API/v1/sandboxes/$SBX/files?path=/root/persist-$RUN.txt" >/dev/null
   # restore brings the snapshot's FS back
   http_code -X POST -H "$H" -H "$JSON" -d "{\"snapshot_id\":\"$SNAP\"}" "$API/v1/sandboxes/$SBX/restore" >/dev/null
   # 8 GiB CH --restore (memory image read + reload) clocks 30-60 s on a
@@ -546,7 +596,7 @@ if [ -n "$SNAP" ]; then
   # picking 600 s here keeps the test within the host's max-attempt
   # window while covering observed worst-case durations.
   wait_for_state "$SBX" running 600 || true
-  back=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" 2>/dev/null)
+  back=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/root/persist-$RUN.txt" 2>/dev/null)
   if [ "$back" = "$MARKER_A" ]; then
     ok "34. snapshot+restore reverts file to snapshot version" "got '$back'"
   else
@@ -656,7 +706,10 @@ wait_for_state "$SBX" running 60 || true
 
 # 40. fork FS isolation — parent writes A, fork writes B, parent NOT
 #     modified by child's write.
-PARENT_FILE="/tmp/fork-isolation-$RUN.txt"
+# NOT /tmp: pt-init mounts a tmpfs there in every Platinum guest, so a
+# snapshot — which is a DISK snapshot — cannot contain it and a fork cannot
+# inherit it. Written to /root, which is on the rootfs the snapshot captures.
+PARENT_FILE="/root/fork-isolation-$RUN.txt"
 http_code -X PUT -H "$H" --data-binary "parent-version" "$API/v1/sandboxes/$SBX/files?path=$PARENT_FILE" >/dev/null
 fork_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{}' "$API/v1/sandboxes/$SBX/fork")
 FORK=$(printf '%s' "$fork_resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
@@ -681,10 +734,24 @@ fi
 
 # 41. exposed port — the URL minted should ACTUALLY 200/3xx (most other test
 #     suites just check that a URL string is returned; this hits it).
-#     Use a simple HTTP server inside the guest if /kortix/health isn't up.
+#     NO pre-kill. It used to run `pkill -f e2e-http`, which matched THIS
+#     command line too — the shell killed its own process group and the exec
+#     came back as a timeout with nothing started, reading as a broken preview.
+#     Bracketing the pattern does not save it either: any pattern that matches
+#     the server matches the shell that contains the server's command. The
+#     sandbox is fresh, so there is nothing to kill.
+#
+#     A STRING cmd, not an argv array, and the server's stdio goes to a file.
+#     With an argv array the exec waits on the backgrounded server and times out
+#     without ever confirming it — which reads as a broken preview when the
+#     preview is fine. Verified both ways on us-east before choosing this one.
+#     The server is whatever the guest has: busybox on the minimal images,
+#     python3 on the fuller ones. Hardcoding busybox made this check report a
+#     broken preview on any template without it — the URL was fine and nothing
+#     was listening behind it.
 sleep 1
 ex=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d '{"cmd":["sh","-c","pkill -f e2e-http; (busybox httpd -p 9991 -f -h /tmp &) >/dev/null 2>&1; echo READY"],"timeout_ms":5000}' \
+  -d '{"cmd":"if command -v busybox >/dev/null 2>&1; then setsid busybox httpd -p 9991 -f -h /tmp </dev/null >/tmp/pt-preview.log 2>&1 & elif command -v python3 >/dev/null 2>&1; then cd /tmp && setsid python3 -m http.server 9991 </dev/null >/tmp/pt-preview.log 2>&1 & else echo NO_SERVER; exit 0; fi; sleep 1; echo READY","timeout_ms":20000}' \
   "$API/v1/sandboxes/$SBX/exec")
 sleep 1
 exp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"port":9991}' "$API/v1/sandboxes/$SBX/expose")
@@ -692,15 +759,21 @@ URL=$(printf '%s' "$exp" | grep -oE '"url":"[^"]+"' | cut -d'"' -f4)
 if [ -n "$URL" ]; then
   # Make a guest file the http server will serve
   http_code -X PUT -H "$H" --data-binary "hello-from-exposed" "$API/v1/sandboxes/$SBX/files?path=/tmp/index.html" >/dev/null
+  # The minted URL carries its auth token in the query string. Appending the
+  # path to it directly ("$URL/index.html") puts the path INSIDE the token —
+  # the edge rejects the token and answers its own 404, which reads as a broken
+  # preview when the preview is fine. Splice the path in before the query.
+  base=${URL%%\?*}
+  if [ "$base" = "$URL" ]; then hit="${base%/}/index.html"; else hit="${base%/}/index.html?${URL#*\?}"; fi
   # Hit it externally
   sleep 1
-  ext=$(curl -sSk --max-time 10 "$URL/index.html")
+  ext=$(curl -sSk --max-time 10 "$hit")
   if [ "$ext" = "hello-from-exposed" ]; then
     ok "41. exposed URL externally reachable" "got expected body"
   elif printf '%s' "$ext" | grep -q "hello-from-exposed"; then
     ok "41. exposed URL externally reachable" "body contains marker"
   else
-    nope "41. exposed URL externally reachable" "URL=$URL got=$(echo $ext | head -c80)"
+    nope "41. exposed URL externally reachable" "hit=$hit got=$(echo $ext | head -c80)"
   fi
 else
   skip "41. exposed URL externally reachable" "no URL minted"
@@ -728,6 +801,9 @@ else
 fi
 
 # 43. share — host PUT immediately visible inside guest via exec
+if [ "${SHARES_ON:-0}" = "0" ]; then
+  skip "43. share host->guest visibility (virtio-fs)" "$SHARE_WHY"
+else
 SH_KEY="visible-from-guest-$RUN"
 http_code -X POST -H "$H" --data-binary "$SH_KEY" "$API/v1/sandboxes/$SBX/share/put?path=visibility-test.txt" >/dev/null
 sleep 1
@@ -739,8 +815,12 @@ if printf '%s' "$guest_read" | grep -q "$SH_KEY"; then
 else
   nope "43. share host→guest visibility" "guest=$(echo $guest_read | head -c100)"
 fi
+fi
 
 # 44. share — guest writes via exec, host reads via /share/get
+if [ "${SHARES_ON:-0}" = "0" ]; then
+  skip "44. share guest->host visibility (virtio-fs)" "$SHARE_WHY"
+else
 GUEST_KEY="written-by-guest-$RUN"
 curl -sS -X POST -H "$H" -H "$JSON" \
   -d "{\"cmd\":[\"sh\",\"-c\",\"echo -n '$GUEST_KEY' > /mnt/pt-share/from-guest.txt\"],\"timeout_ms\":5000}" \
@@ -751,6 +831,7 @@ if [ "$host_read" = "$GUEST_KEY" ]; then
   ok "44. share guest→host visibility (virtio-fs)" "host reads what guest wrote"
 else
   nope "44. share guest→host visibility" "host=$host_read"
+fi
 fi
 
 # 45. metadata round-trip with special chars (emoji, quotes, slashes)

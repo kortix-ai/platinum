@@ -169,6 +169,60 @@ bootstrap installer. Both paths leave
 `PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0`; storage readiness never enables
 RW admission. A watched, explicit canary rollout remains required for that.
 
+## Per-node values (a second region)
+
+One lane profile renders onto **every** node in `CP_HOSTS`, so it can only hold
+what is true for all of them. A control plane in another region differs in a
+handful of keys, and those live in a second file that the unit reads *after*
+the profile:
+
+```
+/etc/platinum.env          rendered from the lane profile, identical on every node
+/etc/platinum/node.env     hand-managed on the box, only what differs on THIS node
+/etc/platinum/cp-<color>.env   per colour (PT_HEALTH_PORT)
+```
+
+`node.env` is optional. An EU node has none and nothing changes. `env.sh` never
+reads or writes it, so `render`, `diff` and the no-silent-removal guard are
+unaffected. Keys that belong there, and only these:
+
+| Key | US control plane | Why per node |
+| --- | --- | --- |
+| `PT_REGION` | `us-east` | which hosts this CP owns, which lease it holds |
+| `PT_S3_ENDPOINT` `PT_S3_REGION` `PT_S3_BUCKET` `PT_S3_ACCESS_KEY` `PT_S3_SECRET_KEY` | the US object store | templates and snapshots must not cross the Atlantic |
+| `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
+| `PT_CP_PEER_ORIGINS` | `eu-west=https://eu-west.api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent (same value on every node) |
+| `PT_SENTRY_ENV` | `production-us-east` | tells the two regions' errors apart |
+
+Everything else — `DATABASE_URL`, `ADMIN_TOKEN`, the auth and secrets keys,
+`EDGE_HMAC_SECRET`, `PT_SBX_DOMAIN` — is shared on purpose: both regions read
+the same database and must reach the same verdicts, and `PT_CP_PEER_TOKEN`
+falls back to the shared `ADMIN_TOKEN` for exactly that reason.
+
+Write it once, by hand, before the first deploy to that node:
+
+```bash
+umask 077
+mkdir -p /etc/platinum
+cat > /etc/platinum/node.env <<'EOF'
+PT_REGION=us-east
+PT_PUBLIC_API_URL=https://us-east.api.platinum.dev
+PT_S3_ENDPOINT=...
+PT_S3_REGION=...
+PT_S3_BUCKET=...
+PT_S3_ACCESS_KEY=...
+PT_S3_SECRET_KEY=...
+PT_CP_PEER_ORIGINS=eu-west=https://eu-west.api.platinum.dev,us-east=https://us-east.api.platinum.dev
+PT_SENTRY_ENV=production-us-east
+EOF
+```
+
+Then add the node to the lane's `CP_HOSTS` with an alias the profile mapping
+recognises (`pt-cp-us=root@<ip>` for prod) and its host key to
+`CP_KNOWN_HOSTS`; the normal deploy rolls it with the same bundle and the same
+migrations as the EU node. The SHA gate proves the build on every node; the
+region a node serves is visible as its `region:<x>` row in `leader_lease`.
+
 ## Check a box for drift
 
 ```bash

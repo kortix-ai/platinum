@@ -2088,7 +2088,14 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 	}
 	guestSyncClock(sandboxID)
-	startGuestNetKeepalive(sandboxID)
+	// Off the critical path. This is a best-effort keepalive against the CH-v52
+	// post-restore virtio-net RX stall: it dials and launches immediately either
+	// way, and the only thing waiting for it bought was the guest-side settle
+	// echo. That echo cost 500 ms of every /start — the whole resume took 739 ms
+	// on us-east, of which 627 ms was this phase and ~40 ms the actual guest
+	// readiness. Launch it and let the resume return (same shape as the sweep at
+	// the bottom of snapshot.go, which has always started it in a goroutine).
+	go startGuestNetKeepalive(sandboxID)
 	// Re-attach the virtio-fs share we dropped from the restore config. Async +
 	// best-effort (attachShareHotplug self-waits for guest readiness); the
 	// sandbox is already fully usable — a hot-plug against a broken backend

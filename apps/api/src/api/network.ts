@@ -1159,8 +1159,16 @@ export async function effectivePolicyForApply(
  */
 export async function egressPayload(
   sandboxId: string, sbx: { metadata?: unknown } | null | undefined, dbOrTx: any,
+  opts: { /** The caller already proved the row has no live secret bindings. */ noLiveBindings?: boolean } = {},
 ): Promise<{ egress?: ReturnType<typeof toHostPayload> }> {
-  const derived = await derivedForSandbox(dbOrTx, sandboxId);
+  // Derived rules come from the sandbox's live secret bindings and nowhere
+  // else (derivedForSandbox → bindingRows). withEgressReplay reads an EXISTS
+  // over those bindings in the same statement as the metadata; when it is
+  // false the bindings read here can only return nothing, so it is skipped —
+  // one round trip less on every create, start, fork and restore.
+  const derived = opts.noLiveBindings
+    ? { rules: [] as TransformRule[], bindings: [] as BindingRuleRow[], secrets: [] as SecretRuleRow[] }
+    : await derivedForSandbox(dbOrTx, sandboxId);
   const stored = storedPolicy(sbx);
   const p = withDerivedRules(stored, derived.rules, boundSecretHosts(derived));
   return p ? { egress: toHostPayload(sandboxId, p) } : {};

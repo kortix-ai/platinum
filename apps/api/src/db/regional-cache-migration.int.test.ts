@@ -541,7 +541,7 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789843756955);
+  expect(finalMigration.folderMillis).toBe(1789921793038);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

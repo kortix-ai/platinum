@@ -15,7 +15,7 @@
 // and stays SYNCHRONOUS — the scheduler hot path is unchanged.
 import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
 import { cfgJson, K } from './config';
-import { PT_REGION } from './cpRegion';
+import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 
 export type { RegionDef };
 
@@ -88,6 +88,23 @@ export function normalizeToPublicRegion(input: string | null | undefined): strin
 export const listRegions = () =>
   Object.entries(getRegions()).map(([key, d]) => ({ key, label: d.label, datacenters: d.datacenters }));
 
+/** The bucket a public region's hosts materialize from, or null when the map
+ *  does not say (single-bucket deployment, or an unknown region). See
+ *  RegionDef.bucket and templateResidency.ts. */
+export function bucketForRegion(publicRegion: string | null | undefined): string | null {
+  if (!publicRegion) return null;
+  const b = getRegions()[publicRegion]?.bucket?.trim();
+  if (b) return b;
+  // A control plane knows its OWN region's bucket without being told: it is
+  // the bucket it writes to (PT_S3_BUCKET). The map only has to name buckets
+  // for the OTHER regions, and a single-region deployment names none.
+  if (publicRegion === publicRegionForDatacenter(PT_REGION)) return (process.env.PT_S3_BUCKET ?? '').trim() || null;
+  // Likewise the HOME region's bucket, on a control plane outside it: that is
+  // the peer store it replicates templates FROM (PT_S3_PEER_BUCKET).
+  if (!isHomeRegion() && publicRegion === PT_HOME_REGION) return (process.env.PT_S3_PEER_BUCKET ?? '').trim() || null;
+  return null;
+}
+
 /**
  * The API origin a client should use for a sandbox in `publicRegion`.
  *
@@ -113,10 +130,47 @@ export const listRegions = () =>
  * for a regional hostname actually exists. Turning it on before that would hand
  * clients an origin that does not resolve.
  */
+// Every region key and datacenter name whose bucket this control plane can
+// resolve, with that bucket. The SQL twin of bucketForRegion(publicRegionFor
+// Datacenter(dc)) for selectors that must resolve a template's home bucket in
+// the query (templateResidency.residencySql).
+export function datacenterBuckets(): Array<{ dc: string; bucket: string }> {
+  const out: Array<{ dc: string; bucket: string }> = [];
+  for (const [pub, def] of Object.entries(getRegions())) {
+    const bucket = bucketForRegion(pub);
+    if (!bucket) continue;
+    for (const dc of new Set([pub, ...def.datacenters])) out.push({ dc, bucket });
+  }
+  return out;
+}
+
+/** THE REGION A CREATE WILL ACTUALLY LAND IN.
+ *
+ *  `requested` is what the caller asked for, or what the template implies. When
+ *  it is absent the sandbox does not land nowhere — it lands wherever the
+ *  control plane serving the request places, which on a REGIONAL control plane
+ *  is that control plane's own region. Anything deciding "may this caller be
+ *  placed here" has to reason about that, not about the field, or omitting the
+ *  field becomes the way around it.
+ *
+ *  Returns null only for a deployment with no region configured at all, which is
+ *  every single-region install: there is nothing to gate and nothing changes.
+ */
+export function landingRegionFor(requested: string | null | undefined, cpRegion: string | null | undefined): string | null {
+  if (requested) return requested;
+  if (!cpRegion) return null;
+  return publicRegionForDatacenter(cpRegion) ?? cpRegion;
+}
+
 export function apiOriginForRegion(publicRegion: string | null | undefined): string {
   const apex = (process.env.PT_API_HOST ?? 'api.platinum.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const scheme = process.env.PT_API_SCHEME ?? 'https';
   if (process.env.PT_REGIONAL_API !== '1') return `${scheme}://${apex}`;
-  if (!publicRegion || !getRegions()[publicRegion]) return `${scheme}://${apex}`;
+  const def = publicRegion ? getRegions()[publicRegion] : undefined;
+  if (!publicRegion || !def) return `${scheme}://${apex}`;
+  // An explicit origin on the region wins over the derived hostname, so a
+  // region can live on any hostname an operator chooses without a deploy.
+  const explicit = def.api_origin?.trim().replace(/\/+$/, '');
+  if (explicit) return explicit;
   return `${scheme}://${publicRegion}.${apex}`;
 }

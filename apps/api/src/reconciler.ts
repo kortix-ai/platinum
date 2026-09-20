@@ -31,6 +31,9 @@ import { juicefsNamespace } from './juicefsEnvironment';
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
+import { dbGlobal } from './db/global';
+import { isHomeRegion } from './cpRegion';
+import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { dispatchDeletedSandboxJuicefsDetaches, JuicefsOperationRecoveryError, resumeJuicefsHostJoin } from './juicefsOperationRecovery';
 import { hasUnmaterializedCreateDependencies, safeUnmaterializedCreateResult } from './juicefsUnmaterializedCreate';
@@ -615,24 +618,48 @@ let lastCasTierPurgeAt = 0;
 // configured (dev) this is a no-op. Errors are logged, never thrown — the
 // reconciler must not crash because S3 had a hiccup; an operator can re-run
 // infra/scripts/cleanup-orphan-s3.sh against any objects we miss.
-async function reapS3Keys(keys: string[]): Promise<void> {
-  const bucket   = process.env.PT_S3_BUCKET;
-  const endpoint = process.env.PT_S3_ENDPOINT;
-  const access   = process.env.PT_S3_ACCESS_KEY;
-  const secret   = process.env.PT_S3_SECRET_KEY;
-  if (!bucket || !endpoint || !access || !secret) return;
-  // Bun.S3Client is the built-in. Avoids pulling @aws-sdk for a single op.
-  const s3 = new (Bun as any).S3Client({
-    bucket, endpoint: `https://${endpoint}`,
-    region: process.env.PT_S3_REGION ?? 'us-east-1',
-    accessKeyId: access, secretAccessKey: secret,
-  });
-  let ok = 0, fail = 0;
-  for (const key of keys) {
-    try { await s3.delete(key); ok++; }
-    catch (e: any) { fail++; console.warn(`[reconciler] s3-reap ${key}: ${e?.message ?? e}`); }
+export type S3Ref = { key: string; bucket: string | null };
+
+/**
+ * Group objects by the bucket their row named and delete each group with a
+ * client for THAT bucket. `bucket: null` is a row written before the columns
+ * existed and means this control plane's own bucket, as before. A bucket this
+ * control plane has no credentials for is logged and left alone — never
+ * "deleted" against the wrong bucket, which is a 404 that reads as success and
+ * a leak nobody sees. Exported so the grouping is testable without S3.
+ */
+export function groupS3RefsByBucket(refs: S3Ref[], ownBucket: string | null): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const r of refs) {
+    const b = r.bucket ?? ownBucket;
+    if (!b) continue;
+    const list = out.get(b) ?? [];
+    list.push(r.key);
+    out.set(b, list);
   }
-  if (ok || fail) console.log(`[reconciler] s3-reap: ${ok} ok, ${fail} failed`);
+  return out;
+}
+
+async function reapS3Objects(refs: S3Ref[]): Promise<void> {
+  const own = s3Cfg();
+  const peer = peerS3Cfg();
+  if (!own && !peer) return;                       // dev: no object storage, nothing to reap
+  const groups = groupS3RefsByBucket(refs, own?.bucket ?? null);
+  for (const [bucket, keys] of groups) {
+    const cfg = [own, peer].find((c) => c && c.bucket === bucket);
+    if (!cfg) {
+      console.warn(`[reconciler] s3-reap: ${keys.length} object(s) live in bucket ${bucket}, which this control plane has no credentials for — left in place (the region that owns that bucket reaps them)`);
+      continue;
+    }
+    // Bun.S3Client is the built-in. Avoids pulling @aws-sdk for a single op.
+    const s3 = makeClient(cfg);
+    let ok = 0, fail = 0;
+    for (const key of keys) {
+      try { await s3.delete(key); ok++; }
+      catch (e: any) { fail++; console.warn(`[reconciler] s3-reap ${bucket}/${key}: ${e?.message ?? e}`); }
+    }
+    if (ok || fail) console.log(`[reconciler] s3-reap ${bucket}: ${ok} ok, ${fail} failed`);
+  }
 }
 
 // ── The purge must not outrun recovery ───────────────────────────────────────
@@ -733,8 +760,9 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
                                       THEN make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
                                       ELSE make_interval(days => ${PURGE_DAYS}) END)
      RETURNING id,
-               archive_s3_key, backup_s3_key,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key
+               archive_s3_key, archive_s3_bucket,
+               backup_s3_key, backup_s3_bucket,
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket
   `);
   if ((reapedSbxs as any[]).length > 100) {
     console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
@@ -752,21 +780,26 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     console.log(`[reconciler] purge: holding back ${heldN} system-destroyed sandbox(es) past ${PURGE_DAYS}d (${gb} GB) — `
       + `restorable via POST /v1/sandboxes/:id/restore-from-backup until ${PURGE_DAYS_SYSTEM_DESTROYED}d, then purged for good`);
   }
-  const s3Keys: string[] = [];
+  // Each key travels with the bucket its row says it was written to. The
+  // columns were write-only until now: with one bucket that was harmless, with
+  // a second region it is the difference between reaping a US archive and
+  // trying to delete its key out of the EU bucket (a silent 404, and a leak).
+  const s3Objects: S3Ref[] = [];
   for (const r of (reapedSbxs as any[])) {
-    if (r.archive_s3_key) s3Keys.push(r.archive_s3_key as string);
-    if (r.backup_s3_key)  s3Keys.push(r.backup_s3_key as string);
+    if (r.archive_s3_key) s3Objects.push({ key: r.archive_s3_key as string, bucket: (r.archive_s3_bucket as string | null) ?? null });
+    if (r.backup_s3_key)  s3Objects.push({ key: r.backup_s3_key  as string, bucket: (r.backup_s3_bucket  as string | null) ?? null });
     // Cross-host fast-resume snap pointers. The MANIFESTS are per-sandbox and
     // orphan immediately when the sandbox row is hard-deleted. The CHUNKS they
     // reference are shared across sandboxes (CAS keyed by content hash), so
     // deleting them here would silently break other sandboxes' snap restores —
     // that's why we only reap the manifests + sidecar. Chunk-level GC is a
     // separate sweeper (refcount walk).
-    if (r.snap_refs_rootfs_key)  s3Keys.push(r.snap_refs_rootfs_key  as string);
-    if (r.snap_refs_mem_key)     s3Keys.push(r.snap_refs_mem_key     as string);
-    if (r.snap_refs_sidecar_key) s3Keys.push(r.snap_refs_sidecar_key as string);
+    const snapBucket = (r.snap_refs_bucket as string | null) ?? null;
+    if (r.snap_refs_rootfs_key)  s3Objects.push({ key: r.snap_refs_rootfs_key  as string, bucket: snapBucket });
+    if (r.snap_refs_mem_key)     s3Objects.push({ key: r.snap_refs_mem_key     as string, bucket: snapBucket });
+    if (r.snap_refs_sidecar_key) s3Objects.push({ key: r.snap_refs_sidecar_key as string, bucket: snapBucket });
   }
-  if (s3Keys.length) void reapS3Keys(s3Keys);
+  if (s3Objects.length) void reapS3Objects(s3Objects);
   return { purged: (reapedSbxs as any[]).length, held: heldN };
 }
 
@@ -5580,7 +5613,7 @@ async function cycle(): Promise<void> {
   // instant it reaches ready/failed, so a stale created_at can never re-fire.
   // Scoped UPDATE + host_event mirrors the other reaper steps; ne(deprecated)
   // guards a mid-build DELETE. build_logs preserves any partial logs.
-  const wedgedTpls = await db.execute(sql`
+  const wedgedTpls = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'failed',
            build_logs = COALESCE(NULLIF(t.build_logs, ''), '')
@@ -5832,7 +5865,8 @@ async function cycle(): Promise<void> {
     // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
     // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
     // the 30s statement_timeout. Rides audit_org_time_idx.
-    try {
+    // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
+    if (isHomeRegion()) try {
       const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
       const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
       const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
@@ -5985,7 +6019,7 @@ async function cycle(): Promise<void> {
     // rootfs.ext4 files stay until an operator runs the cleanup script;
     // we don't auto-rm them from a reconciler because the wrong delete is
     // unrecoverable.
-    const reapedTpls = await db.execute(sql`
+    const reapedTpls = await dbGlobal.execute(sql`
       DELETE FROM templates t
        WHERE t.state = 'deprecated'
          AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = t.id)
@@ -8254,7 +8288,7 @@ export async function enforceAutoDelete(): Promise<void> {
 // retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
 // while never handing the hosts more eviction than they can absorb.
 export async function reapNeverUsedTemplates(): Promise<void> {
-  const rows = await db.execute(sql`
+  const rows = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'deprecated',
            name  = t.name || '__unused_' || substr(t.id, 5, 8)
@@ -9267,7 +9301,12 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
       await db.transaction(async (tx) => {
         const claimed = await claimStuckCmd(tx as any);
         if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
-        const moved = await tx.execute(sql`
+        // templates is a GLOBAL table (db/ownership.ts) and cannot join this
+        // regional transaction. The host-pin move goes through dbGlobal, gated
+        // on state='building' as before. If the regional work after it fails,
+        // the move stands and the old command stays pending; the next cycle
+        // re-claims it and repeats the (idempotent) move before re-enqueueing.
+        const moved = await dbGlobal.execute(sql`
           UPDATE templates SET host_id = ${host.id}
            WHERE id = ${templateId} AND state = 'building'
            RETURNING id
@@ -9332,7 +9371,10 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     await db.transaction(async (tx) => {
       const claimed = await claimStuckCmd(tx as any);
       if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
-      const failedTpl = await tx.execute(sql`
+      // Global table, written through dbGlobal outside this regional
+      // transaction: if the claim fails to commit afterwards, the template is
+      // already failed and the next cycle's claim finds nothing left to fail.
+      const failedTpl = await dbGlobal.execute(sql`
         UPDATE templates
            SET state = 'failed',
                build_logs = COALESCE(NULLIF(build_logs, ''), '')
@@ -9628,7 +9670,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // shape of failure it would from a host-reported build error. Guard on
     // state='building' so a template that raced to ready/failed/deprecated
     // via some other path in the meantime is never clobbered.
-    const failedTpl = await db.execute(sql`
+    const failedTpl = await dbGlobal.execute(sql`
       UPDATE templates
          SET state = 'failed',
              build_logs = COALESCE(NULLIF(build_logs, ''), '')

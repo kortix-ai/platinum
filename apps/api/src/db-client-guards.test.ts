@@ -117,7 +117,7 @@ test('db/migrate.ts keeps the migration transaction lock-bounded', () => {
 
 test('db/client.ts keeps a reserved control-loop pool the request path cannot starve', () => {
   expect(
-    /export const sqlControl = withReadOnlyRetry\(postgres\(/.test(SRC) && /export const dbControl = drizzle\(sqlControl/.test(SRC),
+    /export const sqlControl = withReadOnlyRetry\((?:withPreparedStatements\()?postgres\(/.test(SRC) && /export const dbControl = drizzle\(sqlControl/.test(SRC),
     'db/client.ts must export sqlControl/dbControl — the timer-driven control loops (reconciler, ' +
       'leader lease, host probe) need connections that a request flood cannot queue behind, or a ' +
       'flood delays heartbeat processing until hosts are marked lost.',
@@ -134,7 +134,8 @@ test('EVERY pool db/client.ts exports goes through the read-only retry', () => {
   // opt in. The retry now lives on the client, so the thing to protect is that
   // no pool is constructed AROUND it — a third pool, or an unwrapped one, is
   // silently unprotected and looks completely normal in review.
-  const pools = [...SRC.matchAll(/export const (\w+) = ([\s\S]{0,24}?)postgres\(/g)];
+  // The window admits withReadOnlyRetry(withPreparedStatements( — db/prepare.ts sits INSIDE the retry.
+  const pools = [...SRC.matchAll(/export const (\w+) = ([\s\S]{0,64}?)postgres\(/g)];
   expect(pools.length, 'no exported postgres() pools found in db/client.ts — has it been restructured?')
     .toBeGreaterThan(0);
   for (const [, name, between] of pools) {
@@ -147,12 +148,17 @@ test('EVERY pool db/client.ts exports goes through the read-only retry', () => {
   }
 });
 
-test('db/client.ts keeps prepare:false (the pooler cannot reuse prepared statements)', () => {
-  expect(
-    /prepare:\s*false/.test(SRC),
-    'db/client.ts must set prepare:false — PgBouncer transaction pooling cannot reuse server-side ' +
-      'prepared statements across checkouts, so postgres-js default prepared protocol errors mid-query.',
-  ).toBe(true);
+test('db/client.ts decides prepared statements per endpoint: on for a direct endpoint, off behind PgBouncer', async () => {
+  // prepare:false used to be unconditional "for the pooler". It cost a Describe
+  // round trip on EVERY parameterized statement (db/prepare.ts has the
+  // measurement). The rule now lives in dbPrepareFor and the client must use it
+  // for the pool options AND forward it into drizzle's unsafe() calls, which
+  // postgres.js otherwise runs unprepared whatever the client option says.
+  expect(/prepare:\s*dbPrepare\b/.test(SRC), 'db/client.ts must set prepare: dbPrepare (db/prepare.ts)').toBe(true);
+  expect(/withPreparedStatements\(postgres\(/.test(SRC), 'every pool must be wrapped in withPreparedStatements(...) so drizzle\'s unsafe() calls are prepared too').toBe(true);
+  const { dbPrepareFor } = await import('./db/prepare');
+  expect(dbPrepareFor('postgres://u:p@h:6432/db', undefined), 'PgBouncer (6432) must never prepare').toBe(false);
+  expect(dbPrepareFor('postgres://u:p@h:5432/db', undefined), 'a direct endpoint prepares').toBe(true);
 });
 
 test('db/client.ts exposes a fail-loud boot preflight', () => {

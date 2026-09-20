@@ -823,7 +823,16 @@ const ssh = defineCommand({
     }
 
     const { default: WebSocket } = await import('ws');
-    const wsUrl = ctx.apiUrl.replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+    // A WebSocket cannot be proxied between control planes, so open it at the
+    // origin that OWNS the sandbox (its region's control plane, `api_url` on the
+    // sandbox object). One GET first; on a single-region deployment the answer
+    // is the same origin we were going to use anyway.
+    let origin = ctx.apiUrl;
+    try {
+      const s = await ctx.client.get(`/v1/sandboxes/${id}`);
+      if (typeof s?.api_url === 'string' && s.api_url) origin = s.api_url;
+    } catch { /* fall back to the configured origin; the server will say why */ }
+    const wsUrl = origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
     const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
     const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };

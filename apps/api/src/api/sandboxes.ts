@@ -2,6 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { Hono } from 'hono';
+import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
@@ -13,7 +14,9 @@ import {
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
+import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 // Every `insert(volumeAttachments)` below is wrapped in the classifier, not
 // only the ones whose route catch maps a 409. A live-attachment index name is
@@ -64,12 +67,15 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, localVolumeLimits, juicefsVolumesEnabled, juicefsVolumeLimits, billingSinks, orgMayUseRegion } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
-import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
+import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
+import { PT_REGION } from '../cpRegion';
+import { residencyFor } from '../templateResidency';
+import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -1086,18 +1092,47 @@ const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
 // a blocking create, but only `?wait_for_state=` was honored, so they silently
 // got `provisioning` back and had to poll anyway. Body wait == wait for running.
-async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean): Promise<string> {
+// `since`: when the caller's own write of `currentState` BEGAN (Date.now()).
+// With it, the first read is skipped unless the sandbox has been notified
+// since then — the caller just wrote that state, so nothing this process
+// knows of can have moved it. Without it the loop reads first, as before.
+async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: { since?: number } = {}): Promise<string> {
   const target = c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined);
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
   const deadline = Date.now() + timeoutMs;
   let state = currentState;
+  let skipRead = opts.since !== undefined && !sandboxNotifiedSince(sbxId, opts.since);
+  // One sleep, shared by both branches. A completion that commits a state
+  // hands it over on the event (sandboxEvents.notifySandbox), so the common
+  // case never touches the database here at all: the value was just written
+  // by the process we are running in. An event without a payload, or the
+  // backstop, falls through to a read, exactly as before.
+  const sleep = async (): Promise<boolean> => {
+    const ev = await waitForSandboxState(sbxId, Math.min(SANDBOX_STATE_BACKSTOP_MS, Math.max(1, deadline - Date.now())));
+    if (ev.woken && ev.payload?.state) { state = ev.payload.state; return true; }
+    return false;
+  };
   while (Date.now() < deadline) {
+    if (skipRead) {
+      skipRead = false;
+      if (await sleep()) {
+        if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
+        skipRead = true;   // we know the state; keep waiting on events, not reads
+      }
+      continue;
+    }
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
     if (!s) return state;
     state = s.state;
     if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
-    await Bun.sleep(50);
+    // Sleep until the host's completion handler says this row changed, or the
+    // backstop passes — then re-read. One create used to spend 18 of its ~35
+    // database round trips in this loop (sandboxEvents.ts).
+    if (await sleep()) {
+      if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
+      skipRead = true;
+    }
   }
   return state;
 }
@@ -1236,22 +1271,36 @@ function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifest
 type LiveVolumeAttachment = VolumeAttachmentManifestEntry & { state: string; error: string | null };
 
 async function currentVolumeAttachmentManifest(sandboxId: string): Promise<LiveVolumeAttachment[]> {
-  const rows = await db.select({
-    volumeId: volumes.id,
-    type: volumes.type,
-    driver: volumes.driver,
-    mountPath: volumeAttachments.mountPath,
-    subpath: volumeAttachments.subpath,
-    mode: volumeAttachments.mode,
-    state: volumeAttachments.state,
-    error: volumeAttachments.error,
-  }).from(volumeAttachments)
-    .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
-    .where(and(
-      eq(volumeAttachments.sandboxId, sandboxId),
-      isNull(volumeAttachments.detachedAt),
+  // The two reads are independent (live attachments; legacy `attached_to`
+  // volumes), so they go out together: one round-trip latency, not two. GET
+  // /:id runs this on every call.
+  const [rows, legacy] = await Promise.all([
+    db.select({
+      volumeId: volumes.id,
+      type: volumes.type,
+      driver: volumes.driver,
+      mountPath: volumeAttachments.mountPath,
+      subpath: volumeAttachments.subpath,
+      mode: volumeAttachments.mode,
+      state: volumeAttachments.state,
+      error: volumeAttachments.error,
+    }).from(volumeAttachments)
+      .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
+      .where(and(
+        eq(volumeAttachments.sandboxId, sandboxId),
+        isNull(volumeAttachments.detachedAt),
+        isNull(volumes.deletedAt),
+      )),
+    db.select({
+      volumeId: volumes.id,
+      type: volumes.type,
+      mountPath: volumes.mountPath,
+    }).from(volumes).where(and(
+      eq(volumes.attachedTo, sandboxId),
+      eq(volumes.type, 'local'),
       isNull(volumes.deletedAt),
-    ));
+    )),
+  ]);
   const raw = rows.map((r) => ({
     volumeId: r.volumeId,
     type: r.type,
@@ -1267,15 +1316,6 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<LiveV
     rows.map((r) => [`${r.volumeId}\u0000${r.mountPath}`, { state: r.state, error: r.error ?? null }]),
   );
   const seen = new Set(raw.map((a) => `${a.volumeId}\u0000${a.mountPath}`));
-  const legacy = await db.select({
-    volumeId: volumes.id,
-    type: volumes.type,
-    mountPath: volumes.mountPath,
-  }).from(volumes).where(and(
-    eq(volumes.attachedTo, sandboxId),
-    eq(volumes.type, 'local'),
-    isNull(volumes.deletedAt),
-  ));
   for (const row of legacy) {
     const entry = {
       volumeId: row.volumeId, type: row.type, driver: 'local', mountPath: row.mountPath ?? '/mnt/data', subpath: '', mode: 'rw',
@@ -2244,6 +2284,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     // Operator kill-switch (admin config flags.sandbox_creation_enabled).
     // When off, refuse new customer creation fleet-wide — admins still pass,
     // so warm-pool refills / recovery / testing keep working. Lets an operator
@@ -2654,7 +2695,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // row write instead of N row-lock contentions — the baker only needs
     // minute-granularity recency, not per-spawn precision.
     fireForget('bump-last-used',
-      db.update(templates).set({ lastUsedAt: new Date() })
+      dbGlobal.update(templates).set({ lastUsedAt: new Date() })
         .where(sqlExpr`${templates.id} = ${tpl.id} AND (${templates.lastUsedAt} IS NULL OR ${templates.lastUsedAt} < now() - interval '2 minutes')`)
         .then(() => undefined)
         .catch((e: any) => console.warn(`[spawn] last_used bump ${tpl.id}: ${e?.message ?? e}`)));
@@ -2755,6 +2796,64 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `unknown region '${body.region}'`, valid_regions: regionKeys() }, 400);
     }
     const effectiveRegion = normalizeToPublicRegion(body.region) ?? normalizeToPublicRegion((tpl as any).region) ?? null;
+
+    // A REGION IS OPT-IN PER ORG. A new region has one host and no second
+    // control plane long before it is ready for anyone's production traffic, so
+    // "this control plane can place there" and "this customer should be placed
+    // there" are different questions. The home region needs no grant — every
+    // caller that existed before the second region must keep working untouched,
+    // and that includes a create that names no region at all.
+    //
+    // The bare ops token is exempt through isCrossOrgActor — the single
+    // definition of "may act outside one org", reused rather than re-inlined. It
+    // has no org whose grants could be consulted, and the suites that prove a
+    // region works run under it.
+    // CHECK WHERE IT WILL LAND, NOT WHAT WAS ASKED FOR. A create that names no
+    // region lands in the region of the control plane serving it, so on a
+    // REGIONAL control plane an ungranted org could simply omit the field and be
+    // placed there anyway — and the regional endpoint is exactly the one an
+    // ungranted org would find. Resolve the landing region first.
+    //
+    // On a single-region deployment PT_REGION is unset, this resolves to null,
+    // and the check does not run at all: nothing changes for anyone who has only
+    // ever had one region.
+    const landingRegion = landingRegionFor(effectiveRegion, PT_REGION);
+    if (landingRegion && !isCrossOrgActor(auth) && !orgMayUseRegion(auth?.orgId, landingRegion)) {
+      return c.json({
+        error: `region '${landingRegion}' is not enabled for this organization`,
+        code: 'region_not_enabled',
+        region: landingRegion,
+        hint: 'regions are enabled per organization — ask support to enable it, or omit the region to use the default',
+      }, 403);
+    }
+
+    // Can a host in that region READ this template? A host materializes only
+    // from its own region's bucket, so a template built elsewhere is invisible
+    // there until it has been copied (templateResidency.ts). Refuse here with
+    // the fix in the message, rather than place a sandbox that dies at
+    // materialize. Inert until a region declares its own bucket.
+    const residency = await residencyFor(
+      { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null },
+      effectiveRegion,
+    );
+    if (!residency.resident) {
+      return c.json({
+        error: residency.state === 'replicating'
+          ? `template ${tpl.id} is being copied to region '${residency.region}' — retry shortly`
+          : residency.state === 'failed'
+            ? `template ${tpl.id} failed to copy to region '${residency.region}': ${residency.error ?? 'unknown error'}`
+            : `template ${tpl.id} is not available in region '${residency.region}' yet`,
+        code: 'template_not_resident',
+        template: tpl.id,
+        region: residency.region,
+        state: residency.state,
+        hint: `POST /internal/admin/templates/${tpl.id}/replicate?region=${residency.region} on that region's control plane, or create in the template's home region`,
+      }, 409);
+    }
+    // The bucket the spawn payload names: the home bucket at home, the regional
+    // copy's bucket elsewhere. Falls back to the column (possibly NULL → the
+    // host's own bucket) exactly as before on a single-bucket deployment.
+    const manifestBucketForPlacement = residency.bucket ?? tpl.manifestS3Bucket ?? null;
 
     // Everything below — cap check, warm-claim attempt, cold-boot placement +
     // INSERTs — happens inside ONE transaction with a per-org advisory lock.
@@ -2902,19 +3001,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // MIN floor — an arbitrary count was redundant and could contradict the pool.
         // We still bound the CREATE burst rate (inflight) and the resource pool.
         const { inflight: inflightCap } = orgLimits(auth.orgId);
-        const [{ inflight }] = await tx.execute(sqlExpr`
-          SELECT count(*)::int AS inflight FROM sandboxes
-           WHERE org_id = ${auth.orgId}
-             AND deleted_at IS NULL
-             AND state IN ('provisioning', 'starting')
-        `) as any;
-        if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
-
+        // Both admission reads go out together on the transaction's connection
+        // (postgres-js pipelines them), and are then judged in the same order as
+        // before: inflight first, pool second. Same lock, same snapshot, one
+        // round-trip latency instead of two — this transaction is held for the
+        // whole org (the advisory lock above), so every round trip in it is
+        // time no other create for that org can start.
+        //
         // Per-org AGGREGATE resource pool (Daytona model): the TOTAL vCPU / RAM this org
         // may hold RUNNING at once. 0 = unlimited (enterprise/default → skipped, so Kortix
         // is never gated). Race-safe: inside the same per-org advisory lock as the count /
         // inflight gates, so SUM+INSERT is atomic.
-        const pv = await poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
+        const [inflightRows, pv] = await Promise.all([
+          tx.execute(sqlExpr`
+            SELECT count(*)::int AS inflight FROM sandboxes
+             WHERE org_id = ${auth.orgId}
+               AND deleted_at IS NULL
+               AND state IN ('provisioning', 'starting')
+          `) as any,
+          poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb),
+        ]);
+        const inflight = inflightRows[0].inflight as number;
+        if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
         if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
         // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
         // the transaction on transient query errors; see the gate's comment.)
@@ -3107,8 +3215,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
-      const [hostRow] = await tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV })
-        .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
+      // The placed host's row and the name-collision check are independent, so
+      // they go out together on the transaction's connection (pipelined): one
+      // round-trip latency instead of two, inside the per-org spawn lock.
+      const [[hostRow], [dupe]] = await Promise.all([
+        tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV })
+          .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1),
+        body.name
+          ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+              eq(sandboxes.orgId, auth.orgId),
+              eq(sandboxes.name, body.name),
+              sqlExpr`deleted_at IS NULL`,
+            )).limit(1)
+          : Promise.resolve([undefined] as Array<{ id: string } | undefined>),
+      ]);
       const sbxRegion = hostRow?.region ?? null;
 
       // FAIL CLOSED on a host with no credential substitution layer.
@@ -3152,16 +3272,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // serializes same-org spawns, so this read-then-insert can't race within
       // an org. The partial unique index is the hard backstop (and covers the
       // admin path, which skips the lock) — a 23505 there is caught post-tx.
-      if (body.name) {
-        const [dupe] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
-          eq(sandboxes.orgId, auth.orgId),
-          eq(sandboxes.name, body.name),
-          sqlExpr`deleted_at IS NULL`,
-        )).limit(1);
-        if (dupe) { outcome = { kind: 'name_taken', name: body.name }; return; }
-      }
+      // (the collision read itself ran alongside the host row above)
+      if (body.name && dupe) { outcome = { kind: 'name_taken', name: body.name }; return; }
 
-      await tx.insert(sandboxes).values({
+      const sandboxInsert = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
         orgId: auth.orgId,
@@ -3205,6 +3319,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           } : {}),
         },
       });
+      // The billing anchor, in the SAME transaction as the sandbox row (a
+      // sandbox without a watermark is invisible to billing and accrues $0
+      // forever — the note that used to sit at its old position below).
+      // Awaited together with the sandbox INSERT so the two travel as one
+      // round trip on the transaction's connection. There is no foreign key
+      // between them, so their order on the wire does not matter; if the
+      // INSERT fails (name collision) that is the error that surfaces, and the
+      // transaction rolls the watermark back with it. The early catch only
+      // avoids an unhandled rejection.
+      const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
+      watermarkWrite.catch(() => {});
+      await Promise.all([sandboxInsert, watermarkWrite]);
 
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
       //
@@ -3263,7 +3389,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // blip in that window minted a permanently free sandbox that the
       // reconciler could only adopt later at now(), forfeiting everything it had
       // already run. A sandbox row and its meter are now one write.
-      await ensureWatermark(sbxId, new Date(), tx);
 
       // Idempotency record, in the SAME transaction as the sandbox row and in
       // the success arm ONLY. Every soft-failure outcome above returns before
@@ -3293,7 +3418,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (sharedVolumePlans.length > 0) {
         for (const attachment of sharedVolumePlans) {
           if (attachment.driver === 'juicefs') {
-            await assertJuicefsAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
+            await assertJuicefsAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode, mountPath: attachment.mountPath });
           } else {
             await assertSharedAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
           }
@@ -3454,7 +3579,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // PT_S3_BUCKET — today's behaviour, unchanged. Once a second
               // region exists this is what stops a US host resolving an
               // EU-built key against the wrong bucket.
-              manifestS3Bucket: tpl.manifestS3Bucket ?? undefined,
+              manifestS3Bucket: manifestBucketForPlacement ?? undefined,
               totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
 
@@ -3706,7 +3831,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
         via: useRestore ? 'restore' : 'cold-boot',
       })));
-    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait);
+    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince });
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init
@@ -3742,7 +3867,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.expose && body.expose.length && finalState === 'running') {
       exposed = await exposePorts(sbxId, body.expose);
     }
-    const created = { id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' };
+    // The create response carries the sandbox's region and the API origin that
+    // owns it, like every other sandbox object (withPublicRegion). SDK handles
+    // pin themselves on create from exactly this field; without it a us-east
+    // sandbox's handle silently talked to the apex. `effectiveRegion` is the
+    // public region when the caller or template named one; otherwise the placed
+    // host says where it landed.
+    const placedRegion = effectiveRegion ?? await (async () => {
+      const rows = await db.execute(sqlExpr`SELECT region FROM hosts WHERE id = ${placement.hostId} LIMIT 1`) as Array<{ region: string | null }>;
+      return publicRegionForDatacenter(rows[0]?.region ?? null);
+    })();
+    const created = {
+      id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot',
+      region: placedRegion, api_url: apiOriginForRegion(placedRegion),
+    };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns
     // URLs (re-call POST /:id/expose, which is idempotent). Fire-and-forget —
@@ -3846,6 +3984,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     const out = (rows as any[]).map(withPublicRegion);
+
+    // ?regions=all — the whole fleet from one endpoint. The index is regional
+    // (db/ownership.ts), so a list served here is a list of what is HERE: the
+    // dashboard, which hits one origin, saw zero US sandboxes while the US
+    // region was running them. With this, the other regions are asked the same
+    // question in parallel and their rows are merged (regionFanout.ts).
+    //
+    // Opt-in, because the default shape is an SDK contract and because a caller
+    // that only wants its own region should not pay a cross-ocean round trip.
+    // `unavailable` is always reported rather than swallowed: a fleet view that
+    // silently drops a region looks exactly like a region with nothing in it.
+    if (wantsAllRegions(c) && fanoutPossible()) {
+      const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
+      const merged = mergeRows(out as any[], replies, { limit, sortKey: 'created_at' });
+      if (!paginated) return c.json(merged.rows);
+      const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
+      const localTotal = Number(count ?? 0);
+      const remote = replies.reduce((n, r) => n + r.rows.length, 0);
+      return c.json({
+        rows: merged.rows, total: localTotal + remote, offset, limit,
+        has_more: merged.rows.length >= limit,
+        regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
+      });
+    }
+
     if (!paginated) return c.json(out);
     const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
     return c.json({ rows: out, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
@@ -3906,17 +4069,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
-    if (sbx.templateId) {
-      const [t] = await db.select({ name: templates.name })
-        .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-      if (t) (sbx as any).templateName = t.name;
-    }
-    // Ask the guest directly when readiness is still pending and the sandbox is
-    // young — otherwise this answers from a cache the host only refreshes every
-    // 30s, which is what made a 6s-ready sandbox report not-ready for 30s.
-    // Single-sandbox GET only: the LIST endpoint must never fan out guest RPCs.
-    const fresh = await freshenReadinessIfPending(sbx as any);
-    const volumeAttachments = await currentVolumeAttachmentManifest(sbx.id);
+    // Three independent lookups, ONE round-trip latency instead of three. This
+    // route was six sequential database reads (150 ms on prod at 14 ms each;
+    // ~550 ms from a US control plane on the Frankfurt database), and nothing
+    // after the row load depends on anything else after it.
+    //   - the template's name (the list endpoint adds the same field), through
+    //     the 5 s by-id cache in templateNames.ts
+    //   - the guest readiness probe, only while readiness is pending and the
+    //     sandbox is young — otherwise this answers from a cache the host only
+    //     refreshes every 30 s, which is what made a 6 s-ready sandbox report
+    //     not-ready for 30 s. Single-sandbox GET only: LIST must never fan out
+    //     guest RPCs.
+    //   - the volume attachment manifest
+    const [tpl, fresh, volumeAttachments] = await Promise.all([
+      sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
+      freshenReadinessIfPending(sbx as any),
+      currentVolumeAttachmentManifest(sbx.id),
+    ]);
+    if (tpl !== null) (fresh as any).templateName = tpl;
     return c.json({
       ...withPublicRegion(fresh),
       // `state` and `error` are here because without them a hung mount was
@@ -5491,6 +5661,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── stop / start lifecycle (identity preserved) ──
   .post('/:id/stop', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -5512,11 +5683,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ?wait_for_state=stopped holds the response until the host confirms
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
-    const finalState = await maybeWait(c, id, 'stopping');
+    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
     return c.json({ id, state: finalState });
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -6055,7 +6227,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
     await audit(auth, 'sandbox.start', id, c);
-    const finalState = await maybeWait(c, id, 'starting');
+    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
     return c.json({ id, state: finalState, host_id: fresh!.hostId });
   })
 
@@ -7011,6 +7183,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST /:id/resume — alias for /start. E2B SDK calls this.
   .post('/:id/resume', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     // THE HOST EDGE MAY WAKE WHAT IT HOSTS. A host key is confined to
     // /internal/hosts/<itself>/… everywhere else (hostConfinement.ts); here it
@@ -7492,7 +7665,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
-    const finalState = await maybeWait(c, id, 'starting');
+    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
     return c.json({ id, state: finalState, host_id: fresh!.hostId });
   })
 
@@ -7713,7 +7886,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (payload.s !== id) return c.json({ error: 'token does not belong to sandbox' }, 403);
     } catch { return c.json({ error: 'malformed token' }, 400); }
     const { tokenRevocations } = await import('../db/schema');
-    await db.insert(tokenRevocations)
+    await dbGlobal.insert(tokenRevocations)
       .values({ token: body.token, reason: body.reason ?? null })
       .onConflictDoNothing();
     // Push the revocation to every edge proxy via NOTIFY — no more
@@ -7884,6 +8057,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
         computeUntil: isPoolVm ? false : wasCompute,
         terminal: true,
+        shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
       });
       // A deferral does not stamp finalized_at either, so the watermark is left
       // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing

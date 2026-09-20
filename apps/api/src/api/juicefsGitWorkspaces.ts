@@ -352,6 +352,7 @@ export const juicefsGitWorkspacesRoute = new Hono<RouteEnv>()
         if (!ownedSandbox) throw new Error('sandbox_not_available');
         await assertJuicefsAttachLimitsInTransaction(tx, {
           orgId: volume.orgId, volumeId: volume.id, sandboxId: ownedSandbox.id, mode: 'rw',
+          mountPath: body.mount_path,
         });
         if (await sandboxVolumeMountPathCollision(tx, ownedSandbox.id, body.mount_path)) {
           throw new JuicefsVolumeLimitError('juicefs_mount_path_collision', 'mount path is already attached on this sandbox');

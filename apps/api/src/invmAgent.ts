@@ -10,6 +10,7 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
+import { vsockCaPath, ensureVsockCaFile } from './vsockCa';
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -1829,7 +1830,11 @@ const VSOCK_PROXY_URL         = process.env.PT_VSOCK_PROXY_URL ?? '';
 export const VSOCK_PROXY_TOKEN_EXPORT = process.env.PT_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
 export const VSOCK_PROXY_PORT_EXPORT  = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? '18048');
 const VSOCK_PROXY_TOKEN       = process.env.PT_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
-const VSOCK_PROXY_CA          = process.env.PT_VSOCK_PROXY_CA ?? '';
+// The trust bundle path always resolves (vsockCa.ts): PT_VSOCK_PROXY_CA when
+// set, else /etc/platinum/vsock-ca.pem. An empty or absent bundle means "no
+// host trusted yet" and dials proceed without a pinned CA exactly as when the
+// variable was unset, rather than failing to read a file.
+const VSOCK_PROXY_CA          = vsockCaPath();
 // mTLS client cert/key — when the host-agent runs with PT_VSOCK_RPC_CLIENT_CA
 // set, the proxy refuses connections that don't present a cert signed by that
 // CA. Set the matching cert+key here so the CP can authenticate as itself.
@@ -1845,7 +1850,11 @@ export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
   const gen = _vsockProxyTLSGen;
   const fs = await import('node:fs/promises');
   const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
-  if (VSOCK_PROXY_CA)          opts.ca   = await fs.readFile(VSOCK_PROXY_CA);
+  if (VSOCK_PROXY_CA) {
+    // An empty or missing bundle is "no host trusted yet", not an error.
+    const ca = await fs.readFile(VSOCK_PROXY_CA).catch(() => Buffer.alloc(0));
+    if (ca.length > 0) opts.ca = ca;
+  }
   if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT);
   if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY);
   const val: VsockProxyTLS = Object.keys(opts).length ? opts : undefined;

@@ -18,6 +18,8 @@
 
 set -euo pipefail
 
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kernel-lib.sh"
+
 # Stage the guest kernel's loadable modules NEXT TO the vmlinux at
 # <_kernel>/modules/<kver>, so template-from-docker.sh always finds vsock +
 # virtio for the kernel the GUEST actually boots — INDEPENDENT of whatever
@@ -205,7 +207,22 @@ if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 
   # drifted since the vmlinux was installed, and re-running this script is exactly
   # how a fleet re-stages after a guest-kernel pin bump. Derive the kver from the
   # vmlinux ITSELF (not uname -r), so we always match the kernel the guest boots.
-  EXKVER="$(file -b "$DEST" 2>/dev/null | grep -oE 'version [^ ]+' | awk '{print $2}' || true)"
+  # An EXISTING host staged a bzImage (that was the old default). Convert it in
+  # place: the fleet gets the ~170 ms/boot back by re-running this script, with
+  # no re-fetch and no change of kernel. Keep the bzImage beside it.
+  if [ "$(head -c4 "$DEST" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
+    BZ="$DEST.bzimage"
+    [ -f "$BZ" ] || cp -p "$DEST" "$BZ"
+    if pt_vmlinux_to_elf "$BZ" "$DEST.elf.new" && \
+       [ "$(pt_guest_kver "$DEST.elf.new" || echo x)" = "$(pt_guest_kver "$BZ" || echo y)" ]; then
+      mv "$DEST.elf.new" "$DEST"
+      echo "✓ converted the staged bzImage to an ELF vmlinux ($(stat -c%s "$BZ") → $(stat -c%s "$DEST") bytes); bzImage kept at $BZ"
+    else
+      rm -f "$DEST.elf.new"
+      echo "WARNING: could not decompress $BZ — leaving the bzImage in place (guest decompresses each boot)" >&2
+    fi
+  fi
+  EXKVER="$(pt_guest_kver "$DEST" || true)"
   if [ -n "$EXKVER" ]; then
     ensure_guest_modules "$EXKVER" "$(dirname "$DEST")/modules"
   else
@@ -250,12 +267,31 @@ if [ -n "${PT_VMLINUX_SHA256:-}" ]; then
 fi
 mv "$TMP" "$DEST"; trap - EXIT
 
+# Hand Cloud Hypervisor an ELF vmlinux, not a bzImage. A bzImage makes the GUEST
+# decompress 15 MB → 66 MB on its single vCPU at every boot; measured on us-east
+# (5 boots each) that is 720 ms to guest-ready versus 552 ms for the identical
+# kernel pre-decompressed here, once. Same kernel, same version, same modules.
+# If decompression is not possible on this host the bzImage stays in place and
+# everything works exactly as before, 168 ms slower.
+if [ "$(head -c4 "$DEST" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
+  BZ="$DEST.bzimage"
+  cp -p "$DEST" "$BZ"
+  if pt_vmlinux_to_elf "$BZ" "$DEST.elf.new" && \
+     [ "$(pt_guest_kver "$DEST.elf.new" || echo x)" = "$(pt_guest_kver "$BZ" || echo y)" ]; then
+    mv "$DEST.elf.new" "$DEST"
+    echo "✓ decompressed to ELF vmlinux ($(stat -c%s "$BZ") → $(stat -c%s "$DEST") bytes); bzImage kept at $BZ"
+  else
+    rm -f "$DEST.elf.new"
+    echo "WARNING: could not decompress $BZ to an ELF vmlinux — booting the bzImage (guest decompresses each boot, ~170 ms slower)" >&2
+  fi
+fi
+
 # Stage this guest kernel's modules into the canonical dir so the template
 # builder never depends on the host still running it (see ensure_guest_modules).
 # Derive the kver from the vmlinux ITSELF via `file` (exactly as
 # template-from-docker.sh does) — with KERNEL_URL the fetched kernel can differ
 # from $(uname -r), so trusting uname -r here would stage the wrong modules.
-VMKVER="$(file -b "$DEST" 2>/dev/null | grep -oE 'version [^ ]+' | awk '{print $2}' || true)"
+VMKVER="$(pt_guest_kver "$DEST" || true)"
 [ -n "$VMKVER" ] || VMKVER="$KVER"
 ensure_guest_modules "$VMKVER" "$(dirname "$DEST")/modules"
 
