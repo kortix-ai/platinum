@@ -1,6 +1,6 @@
 {
-  "id": "3f483656-d0f1-4c94-8287-e97fa31674f8",
-  "prevId": "b571e664-587f-4989-8e2d-d957e1eb86a9",
+  "id": "1bfba6ce-4a6f-49fd-94ac-ed3623df2332",
+  "prevId": "d73f78a1-88ad-4e6c-b2ce-e0165694455c",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -58,6 +58,12 @@
         },
         "cache_node_id": {
           "name": "cache_node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "storage_node_id": {
+          "name": "storage_node_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -120,6 +126,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "api_keys_storage_node_id_idx": {
+          "name": "api_keys_storage_node_id_idx",
+          "columns": [
+            {
+              "expression": "storage_node_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"api_keys\".\"storage_node_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -164,7 +186,7 @@
       "checkConstraints": {
         "api_keys_one_machine_binding_ck": {
           "name": "api_keys_one_machine_binding_ck",
-          "value": "not (\"api_keys\".\"host_id\" is not null and \"api_keys\".\"cache_node_id\" is not null)"
+          "value": "(\"api_keys\".\"host_id\" is not null)::int + (\"api_keys\".\"cache_node_id\" is not null)::int + (\"api_keys\".\"storage_node_id\" is not null)::int <= 1"
         }
       },
       "isRLSEnabled": false
@@ -644,67 +666,6 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.audit_outbox": {
-      "name": "audit_outbox",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "payload": {
-          "name": "payload",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "attempts": {
-          "name": "attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "last_error": {
-          "name": "last_error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "audit_outbox_created_idx": {
-          "name": "audit_outbox_created_idx",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -2120,162 +2081,6 @@
           "value": "\"billing_request_watermarks\".\"quantity\" >= 0"
         }
       },
-      "isRLSEnabled": false
-    },
-    "public.billing_settlement_claims": {
-      "name": "billing_settlement_claims",
-      "schema": "",
-      "columns": {
-        "key": {
-          "name": "key",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "applied_at": {
-          "name": "applied_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.billing_settlement_outbox": {
-      "name": "billing_settlement_outbox",
-      "schema": "",
-      "columns": {
-        "key": {
-          "name": "key",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "kind": {
-          "name": "kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "target": {
-          "name": "target",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "org_id": {
-          "name": "org_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "sandbox_id": {
-          "name": "sandbox_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "period_start": {
-          "name": "period_start",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "micros": {
-          "name": "micros",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "settles": {
-          "name": "settles",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "bump_debited": {
-          "name": "bump_debited",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "metadata": {
-          "name": "metadata",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "shipped_at": {
-          "name": "shipped_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "attempts": {
-          "name": "attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "last_error": {
-          "name": "last_error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {
-        "billing_settlement_outbox_pending_idx": {
-          "name": "billing_settlement_outbox_pending_idx",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"billing_settlement_outbox\".\"shipped_at\" IS NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.billing_tier_grants": {
@@ -3826,6 +3631,13 @@
           "notNull": true,
           "default": 0
         },
+        "cache_generation": {
+          "name": "cache_generation",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
         "weight": {
           "name": "weight",
           "type": "integer",
@@ -4393,6 +4205,332 @@
           ]
         }
       },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.host_cas_tier_cursor": {
+      "name": "host_cas_tier_cursor",
+      "schema": "",
+      "columns": {
+        "host_id": {
+          "name": "host_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "agent_instance_id": {
+          "name": "agent_instance_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "materializes": {
+          "name": "materializes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l1": {
+          "name": "l1",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2": {
+          "name": "l2",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3": {
+          "name": "s3",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "trash": {
+          "name": "trash",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "zeroed": {
+          "name": "zeroed",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_attempts": {
+          "name": "l2_attempts",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_misses": {
+          "name": "l2_misses",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_timeouts": {
+          "name": "l2_timeouts",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_errors": {
+          "name": "l2_errors",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_attempts": {
+          "name": "s3_attempts",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_errors": {
+          "name": "s3_errors",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "bytes_l2": {
+          "name": "bytes_l2",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "bytes_s3": {
+          "name": "bytes_s3",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "bytes_trash": {
+          "name": "bytes_trash",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "host_cas_tier_cursor_host_id_hosts_id_fk": {
+          "name": "host_cas_tier_cursor_host_id_hosts_id_fk",
+          "tableFrom": "host_cas_tier_cursor",
+          "tableTo": "hosts",
+          "columnsFrom": [
+            "host_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.host_cas_tier_hourly": {
+      "name": "host_cas_tier_hourly",
+      "schema": "",
+      "columns": {
+        "host_id": {
+          "name": "host_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "hour": {
+          "name": "hour",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "materializes": {
+          "name": "materializes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l1": {
+          "name": "l1",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2": {
+          "name": "l2",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3": {
+          "name": "s3",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "trash": {
+          "name": "trash",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "zeroed": {
+          "name": "zeroed",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_attempts": {
+          "name": "l2_attempts",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_misses": {
+          "name": "l2_misses",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_timeouts": {
+          "name": "l2_timeouts",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_errors": {
+          "name": "l2_errors",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_attempts": {
+          "name": "s3_attempts",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_errors": {
+          "name": "s3_errors",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "bytes_l2": {
+          "name": "bytes_l2",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "bytes_s3": {
+          "name": "bytes_s3",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "bytes_trash": {
+          "name": "bytes_trash",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "host_cas_tier_hourly_hour_idx": {
+          "name": "host_cas_tier_hourly_hour_idx",
+          "columns": [
+            {
+              "expression": "hour",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "host_cas_tier_hourly_host_id_hosts_id_fk": {
+          "name": "host_cas_tier_hourly_host_id_hosts_id_fk",
+          "tableFrom": "host_cas_tier_hourly",
+          "tableTo": "hosts",
+          "columnsFrom": [
+            "host_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "host_cas_tier_hourly_host_id_hour_pk": {
+          "name": "host_cas_tier_hourly_host_id_hour_pk",
+          "columns": [
+            "host_id",
+            "hour"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -5326,7 +5464,7 @@
       "checkConstraints": {
         "juicefs_filesystem_bootstraps_namespace_ck": {
           "name": "juicefs_filesystem_bootstraps_namespace_ck",
-          "value": "\"juicefs_filesystem_bootstraps\".\"namespace\" = 'development'"
+          "value": "\"juicefs_filesystem_bootstraps\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_filesystem_bootstraps_fingerprint_ck": {
           "name": "juicefs_filesystem_bootstraps_fingerprint_ck",
@@ -5578,7 +5716,7 @@
       "checkConstraints": {
         "juicefs_filesystem_recovery_epochs_namespace_ck": {
           "name": "juicefs_filesystem_recovery_epochs_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_epochs\".\"namespace\" = 'development'"
+          "value": "\"juicefs_filesystem_recovery_epochs\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_filesystem_recovery_epochs_state_ck": {
           "name": "juicefs_filesystem_recovery_epochs_state_ck",
@@ -5836,7 +5974,7 @@
       "checkConstraints": {
         "juicefs_recovery_evidence_attempts_namespace_ck": {
           "name": "juicefs_recovery_evidence_attempts_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_evidence_attempts\".\"namespace\" = 'development'"
+          "value": "\"juicefs_filesystem_recovery_evidence_attempts\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_recovery_evidence_attempts_request_hash_ck": {
           "name": "juicefs_recovery_evidence_attempts_request_hash_ck",
@@ -6493,7 +6631,7 @@
       "checkConstraints": {
         "juicefs_filesystem_recovery_participants_namespace_ck": {
           "name": "juicefs_filesystem_recovery_participants_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_participants\".\"namespace\" = 'development'"
+          "value": "\"juicefs_filesystem_recovery_participants\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_filesystem_recovery_participants_manifest_ck": {
           "name": "juicefs_filesystem_recovery_participants_manifest_ck",
@@ -6700,7 +6838,7 @@
       "checkConstraints": {
         "juicefs_filesystem_recovery_resource_obligations_namespace_ck": {
           "name": "juicefs_filesystem_recovery_resource_obligations_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_resource_obligations\".\"namespace\" = 'development'"
+          "value": "\"juicefs_filesystem_recovery_resource_obligations\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_filesystem_recovery_resource_obligations_kind_ck": {
           "name": "juicefs_filesystem_recovery_resource_obligations_kind_ck",
@@ -6971,7 +7109,7 @@
       "checkConstraints": {
         "juicefs_filesystem_recovery_rounds_namespace_ck": {
           "name": "juicefs_filesystem_recovery_rounds_namespace_ck",
-          "value": "\"juicefs_filesystem_recovery_rounds\".\"namespace\" = 'development'"
+          "value": "\"juicefs_filesystem_recovery_rounds\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_filesystem_recovery_rounds_state_ck": {
           "name": "juicefs_filesystem_recovery_rounds_state_ck",
@@ -8618,7 +8756,7 @@
       "checkConstraints": {
         "juicefs_host_enrollments_namespace_ck": {
           "name": "juicefs_host_enrollments_namespace_ck",
-          "value": "\"juicefs_host_enrollments\".\"namespace\" = 'development'"
+          "value": "\"juicefs_host_enrollments\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_host_enrollments_state_ck": {
           "name": "juicefs_host_enrollments_state_ck",
@@ -9064,7 +9202,7 @@
       "checkConstraints": {
         "juicefs_transport_closures_namespace_ck": {
           "name": "juicefs_transport_closures_namespace_ck",
-          "value": "\"juicefs_transport_closures\".\"namespace\" = 'development'"
+          "value": "\"juicefs_transport_closures\".\"namespace\" IN ('development', 'staging', 'production')"
         },
         "juicefs_transport_closures_digest_ck": {
           "name": "juicefs_transport_closures_digest_ck",
@@ -10811,44 +10949,6 @@
           "with": {}
         }
       },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.region_state": {
-      "name": "region_state",
-      "schema": "",
-      "columns": {
-        "key": {
-          "name": "key",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "value": {
-          "name": "value",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "updated_by": {
-          "name": "updated_by",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
@@ -13497,6 +13597,426 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.storage_node_bootstrap_tokens": {
+      "name": "storage_node_bootstrap_tokens",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "token_hash": {
+          "name": "token_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "node_id": {
+          "name": "node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "label": {
+          "name": "label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "endpoint": {
+          "name": "endpoint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "capacity_bytes": {
+          "name": "capacity_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "weight": {
+          "name": "weight",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 100
+        },
+        "created_by": {
+          "name": "created_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "used_at": {
+          "name": "used_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "used_by_storage_node_id": {
+          "name": "used_by_storage_node_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "inventory": {
+          "name": "inventory",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "inventory_reported_at": {
+          "name": "inventory_reported_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "inventory_source_ip": {
+          "name": "inventory_source_ip",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "install_stage": {
+          "name": "install_stage",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "install_stage_at": {
+          "name": "install_stage_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "install_failed": {
+          "name": "install_failed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "plan": {
+          "name": "plan",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "plan_approved_at": {
+          "name": "plan_approved_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "plan_approved_by": {
+          "name": "plan_approved_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "storage_node_bootstrap_tokens_unused_idx": {
+          "name": "storage_node_bootstrap_tokens_unused_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"storage_node_bootstrap_tokens\".\"used_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "storage_node_bootstrap_tokens_node_id_idx": {
+          "name": "storage_node_bootstrap_tokens_node_id_idx",
+          "columns": [
+            {
+              "expression": "node_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "storage_node_bootstrap_tokens_token_hash_key": {
+          "name": "storage_node_bootstrap_tokens_token_hash_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "token_hash"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "storage_node_bootstrap_capacity_range_ck": {
+          "name": "storage_node_bootstrap_capacity_range_ck",
+          "value": "\"storage_node_bootstrap_tokens\".\"capacity_bytes\" between 1 and 1000000000000000"
+        },
+        "storage_node_bootstrap_weight_range_ck": {
+          "name": "storage_node_bootstrap_weight_range_ck",
+          "value": "\"storage_node_bootstrap_tokens\".\"weight\" between 1 and 10000"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.storage_nodes": {
+      "name": "storage_nodes",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "label": {
+          "name": "label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "zone": {
+          "name": "zone",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "endpoint": {
+          "name": "endpoint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'registering'"
+        },
+        "capacity_bytes": {
+          "name": "capacity_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reserved_bytes": {
+          "name": "reserved_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "used_bytes": {
+          "name": "used_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "cache_generation": {
+          "name": "cache_generation",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "weight": {
+          "name": "weight",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 100
+        },
+        "service_kind": {
+          "name": "service_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "service_version": {
+          "name": "service_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agent_version": {
+          "name": "agent_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_heartbeat": {
+          "name": "last_heartbeat",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "failure_domain": {
+          "name": "failure_domain",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "storage_nodes_region_state_idx": {
+          "name": "storage_nodes_region_state_idx",
+          "columns": [
+            {
+              "expression": "region",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "storage_nodes_failure_domain_idx": {
+          "name": "storage_nodes_failure_domain_idx",
+          "columns": [
+            {
+              "expression": "region",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "failure_domain",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"storage_nodes\".\"failure_domain\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "storage_nodes_endpoint_key": {
+          "name": "storage_nodes_endpoint_key",
+          "columns": [
+            {
+              "expression": "endpoint",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "storage_nodes_capacity_range_ck": {
+          "name": "storage_nodes_capacity_range_ck",
+          "value": "\"storage_nodes\".\"capacity_bytes\" between 1 and 1000000000000000"
+        },
+        "storage_nodes_used_nonnegative_ck": {
+          "name": "storage_nodes_used_nonnegative_ck",
+          "value": "\"storage_nodes\".\"used_bytes\" >= 0"
+        },
+        "storage_nodes_reserved_nonnegative_ck": {
+          "name": "storage_nodes_reserved_nonnegative_ck",
+          "value": "\"storage_nodes\".\"reserved_bytes\" >= 0"
+        },
+        "storage_nodes_used_within_capacity_ck": {
+          "name": "storage_nodes_used_within_capacity_ck",
+          "value": "\"storage_nodes\".\"used_bytes\" <= \"storage_nodes\".\"capacity_bytes\""
+        },
+        "storage_nodes_reserved_within_capacity_ck": {
+          "name": "storage_nodes_reserved_within_capacity_ck",
+          "value": "\"storage_nodes\".\"reserved_bytes\" < \"storage_nodes\".\"capacity_bytes\""
+        },
+        "storage_nodes_weight_range_ck": {
+          "name": "storage_nodes_weight_range_ck",
+          "value": "\"storage_nodes\".\"weight\" between 1 and 10000"
+        },
+        "storage_nodes_state_ck": {
+          "name": "storage_nodes_state_ck",
+          "value": "\"storage_nodes\".\"state\" in ('registering','joining','ready','degraded','draining','offline','disabled','removed')"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.stripe_webhook_events": {
       "name": "stripe_webhook_events",
       "schema": "",
@@ -13524,131 +14044,6 @@
       "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.template_regions": {
-      "name": "template_regions",
-      "schema": "",
-      "columns": {
-        "template_id": {
-          "name": "template_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "region": {
-          "name": "region",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "bucket": {
-          "name": "bucket",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "manifest_key": {
-          "name": "manifest_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "chunks_total": {
-          "name": "chunks_total",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "chunks_copied": {
-          "name": "chunks_copied",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "bytes_copied": {
-          "name": "bytes_copied",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "error": {
-          "name": "error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "started_at": {
-          "name": "started_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "template_regions_region_state_idx": {
-          "name": "template_regions_region_state_idx",
-          "columns": [
-            {
-              "expression": "region",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "state",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "template_regions_template_id_templates_id_fk": {
-          "name": "template_regions_template_id_templates_id_fk",
-          "tableFrom": "template_regions",
-          "tableTo": "templates",
-          "columnsFrom": [
-            "template_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "template_regions_template_id_region_pk": {
-          "name": "template_regions_template_id_region_pk",
-          "columns": [
-            "template_id",
-            "region"
-          ]
-        }
-      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -14639,6 +15034,582 @@
       },
       "isRLSEnabled": false
     },
+    "public.volume_barriers": {
+      "name": "volume_barriers",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "volume_id": {
+          "name": "volume_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "generation": {
+          "name": "generation",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "idempotency_key": {
+          "name": "idempotency_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_hash": {
+          "name": "request_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "covers": {
+          "name": "covers",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "attachments": {
+          "name": "attachments",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "accepted_at": {
+          "name": "accepted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "settle_deadline_at": {
+          "name": "settle_deadline_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settled_at": {
+          "name": "settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "volume_barriers_idempotency_uq": {
+          "name": "volume_barriers_idempotency_uq",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "idempotency_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_barriers_pending_idx": {
+          "name": "volume_barriers_pending_idx",
+          "columns": [
+            {
+              "expression": "state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "settle_deadline_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_barriers\".\"state\" = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_barriers_volume_idx": {
+          "name": "volume_barriers_volume_idx",
+          "columns": [
+            {
+              "expression": "volume_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "volume_barriers_org_id_bauth_organization_id_fk": {
+          "name": "volume_barriers_org_id_bauth_organization_id_fk",
+          "tableFrom": "volume_barriers",
+          "tableTo": "bauth_organization",
+          "columnsFrom": [
+            "org_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "volume_barriers_volume_id_volumes_id_fk": {
+          "name": "volume_barriers_volume_id_volumes_id_fk",
+          "tableFrom": "volume_barriers",
+          "tableTo": "volumes",
+          "columnsFrom": [
+            "volume_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "volume_barriers_state_ck": {
+          "name": "volume_barriers_state_ck",
+          "value": "\"volume_barriers\".\"state\" in ('pending', 'settled', 'failed', 'uncertain')"
+        },
+        "volume_barriers_settled_ck": {
+          "name": "volume_barriers_settled_ck",
+          "value": "(\"volume_barriers\".\"state\" = 'settled') = (\"volume_barriers\".\"settled_at\" is not null)"
+        },
+        "volume_barriers_hash_ck": {
+          "name": "volume_barriers_hash_ck",
+          "value": "\"volume_barriers\".\"request_hash\" ~ '^[0-9a-f]{64}$'"
+        },
+        "volume_barriers_generation_ck": {
+          "name": "volume_barriers_generation_ck",
+          "value": "\"volume_barriers\".\"generation\" > 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.volume_billing_config_epochs": {
+      "name": "volume_billing_config_epochs",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "effective_at": {
+          "name": "effective_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settings": {
+          "name": "settings",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "volume_billing_config_epochs_time_idx": {
+          "name": "volume_billing_config_epochs_time_idx",
+          "columns": [
+            {
+              "expression": "effective_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.volume_billing_intervals": {
+      "name": "volume_billing_intervals",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resource_id": {
+          "name": "resource_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resource_kind": {
+          "name": "resource_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_kind": {
+          "name": "source_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "billable_bytes": {
+          "name": "billable_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "started_at": {
+          "name": "started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ended_at": {
+          "name": "ended_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "settled_through": {
+          "name": "settled_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_attempt_at": {
+          "name": "last_attempt_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "volume_billing_intervals_open_uq": {
+          "name": "volume_billing_intervals_open_uq",
+          "columns": [
+            {
+              "expression": "source_kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "resource_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"volume_billing_intervals\".\"ended_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_billing_intervals_pending_idx": {
+          "name": "volume_billing_intervals_pending_idx",
+          "columns": [
+            {
+              "expression": "last_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "settled_through",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "volume_billing_intervals_org_id_bauth_organization_id_fk": {
+          "name": "volume_billing_intervals_org_id_bauth_organization_id_fk",
+          "tableFrom": "volume_billing_intervals",
+          "tableTo": "bauth_organization",
+          "columnsFrom": [
+            "org_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.volume_billing_usage": {
+      "name": "volume_billing_usage",
+      "schema": "",
+      "columns": {
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resource_id": {
+          "name": "resource_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resource_kind": {
+          "name": "resource_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "usage_day": {
+          "name": "usage_day",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cost_numerator": {
+          "name": "cost_numerator",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "chargeable_numerator": {
+          "name": "chargeable_numerator",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "gib_hours": {
+          "name": "gib_hours",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "exact_micros": {
+          "name": "exact_micros",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "chargeable_micros": {
+          "name": "chargeable_micros",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "amount_micros": {
+          "name": "amount_micros",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "debited_micros": {
+          "name": "debited_micros",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "uniform": {
+          "name": "uniform",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_bytes": {
+          "name": "last_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "last_rate": {
+          "name": "last_rate",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "started_at": {
+          "name": "started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settled_through": {
+          "name": "settled_through",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "volume_billing_usage_org_day_idx": {
+          "name": "volume_billing_usage_org_day_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "usage_day",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "volume_billing_usage_day_idx": {
+          "name": "volume_billing_usage_day_idx",
+          "columns": [
+            {
+              "expression": "usage_day",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "volume_billing_usage_org_id_bauth_organization_id_fk": {
+          "name": "volume_billing_usage_org_id_bauth_organization_id_fk",
+          "tableFrom": "volume_billing_usage",
+          "tableTo": "bauth_organization",
+          "columnsFrom": [
+            "org_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "volume_billing_usage_org_id_resource_kind_resource_id_usage_day_pk": {
+          "name": "volume_billing_usage_org_id_resource_kind_resource_id_usage_day_pk",
+          "columns": [
+            "org_id",
+            "resource_kind",
+            "resource_id",
+            "usage_day"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.volume_snapshots": {
       "name": "volume_snapshots",
       "schema": "",
@@ -15003,6 +15974,12 @@
         },
         "driver": {
           "name": "driver",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "kind": {
+          "name": "kind",
           "type": "text",
           "primaryKey": false,
           "notNull": false

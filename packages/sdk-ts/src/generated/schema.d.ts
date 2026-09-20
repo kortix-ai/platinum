@@ -612,6 +612,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesLimits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/attachments": {
         parameters: {
             query?: never;
@@ -620,6 +636,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1VolumesIdAttachments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/barriers/{barrierId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdBarriersBarrierId"];
         put?: never;
         post?: never;
         delete?: never;
@@ -670,6 +702,22 @@ export interface paths {
         get: operations["getV1VolumesIdSnapshots"];
         put?: never;
         post: operations["postV1VolumesIdSnapshots"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdSync"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -974,6 +1022,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1VolumesIdAttach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/barriers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdBarriers"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1381,16 +1445,114 @@ export interface components {
             created_at: string;
             updated_at: string;
             consistency?: components["schemas"]["VolumeAttachmentConsistency"];
+            durability?: components["schemas"]["VolumeDurability"];
         };
-        /** @description What this mount actually guarantees. Present for driver=juicefs, where two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl do not reach the guest across virtio-fs. Absent for drivers that hold one live read-write attachment per volume. */
+        /** @description What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume. */
         VolumeAttachmentConsistency: {
             /** @enum {string} */
-            model: "close-to-open";
+            model: "close-to-open" | "whole-object-replace" | "posix";
             atomic_append: boolean;
             advisory_locks: boolean;
             /** @enum {string} */
-            shared_file_writes: "unsafe";
+            shared_file_writes: "unsafe" | "single-writer";
+            /**
+             * @description Whether more than one live read-write attachment can exist at once.
+             * @enum {string}
+             */
+            attachment_model: "single-writer" | "multi-writer";
             safe_pattern: string;
+        };
+        /** @description Where an acknowledged write to this volume has actually landed, and what is deliberately NOT true of it. Published on every volume: silence here was being read as "it is replicated somewhere". `replicated` is the state `unavailable` — one region, one bucket, one copy — reported as a state rather than as 0 or by omission, because an omitted field reads as fine and a 0 reads as a counter that might move. `buffered_writes` is `not-observable`: nothing in the API can see a sandbox’s page cache, so bytes written but not yet closed or fsynced are never counted, never covered, and never reported as zero. `atomic_multi_file_snapshot` is always false: no barrier, checkpoint or restore point captures every file of a volume at one instant, and none of them makes a database data directory on a shared volume crash-safe. */
+        VolumeDurability: {
+            /** @enum {string} */
+            class: "remote-object-store" | "single-machine-disk";
+            /**
+             * @description What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.
+             * @enum {string}
+             */
+            acknowledged_writes: "accepted-by-the-remote-object-store" | "written-to-one-machines-disk";
+            /** @enum {string} */
+            replicated: "unavailable";
+            /** @enum {string} */
+            scope: "single-region-single-bucket" | "single-machine";
+            /** @enum {string} */
+            buffered_writes: "not-observable";
+            /** @enum {boolean} */
+            atomic_multi_file_snapshot: false;
+            /** @description False when there is no remote durable store to verify against; POST /v1/volumes/{id}/barriers then returns 409 volume_barrier_unsupported rather than inventing a receipt. */
+            barrier_supported: boolean;
+            /** @enum {string} */
+            verification: "barrier" | "unavailable";
+        };
+        /** @description A durability barrier receipt. It is NOT a flush: an acknowledged close()/fsync() on this deployment has already been accepted by the durable store, so there is no staging queue to drain. It is a verification primitive that identifies exactly what it covers — one volume, one generation, and the live read-write attachments frozen at the instant it was accepted — and records whether that coverage could be confirmed. It covers writes CLOSED OR FSYNCED BEFORE `covers.accepted_at`; it never covers bytes still in a sandbox’s page cache, and it is never widened to cover writes other attachments made afterwards. It takes no lock and blocks no writer. A checkpoint or restore point receipt is a different thing and is not a capture of every write to the volume. */
+        VolumeBarrier: {
+            barrier_id: string;
+            volume_id: string;
+            /** @description The volume generation this receipt is bound to. A restore moves the generation and supersedes the receipt. */
+            generation: number;
+            /**
+             * @description `uncertain` is a first-class outcome: a check that could not be completed — including a timeout — is reported as uncertain, never as failed and never as success.
+             * @enum {string}
+             */
+            state: "pending" | "settled" | "failed" | "uncertain";
+            /** @description The verbatim coverage statement, stored on the receipt so an old receipt re-reads exactly as issued. Carries accepted_at, the buffered/durable/replicated states, what is excluded, and what is not implied. */
+            covers: Record<string, never>;
+            attachments_at_barrier: components["schemas"]["VolumeBarrierAttachment"][];
+            /**
+             * @description A stable code, never prose and never machine detail. Null once settled.
+             * @enum {string|null}
+             */
+            reason?: "storage_binding_unconfirmed" | "machine_unreachable" | "storage_recovery_in_progress" | "generation_advanced" | "volume_deleted" | "settle_window_elapsed" | null;
+            created_at: string;
+            settled_at: string | null;
+            poll_after_ms?: number | null;
+        };
+        /** @description One covered attachment, frozen at admission. `verification` is filled in when the receipt settles and says whether the machine serving it still reports the same storage binding the control plane holds — machine-reported evidence, not an assumption from configuration. */
+        VolumeBarrierAttachment: {
+            attachment_id: string;
+            sandbox_id: string;
+            host_id?: string | null;
+            mount_path: string;
+            mode: string;
+            state_at_barrier: string;
+            /** @enum {string} */
+            verification?: "confirmed" | "unconfirmed";
+            reason?: string | null;
+        };
+        /** @description Per-attachment write state and the volume’s durability class. `state` is `verified` if and ONLY if a SETTLED barrier receipt of the volume’s CURRENT generation proves it — no attachment state, machine health or elapsed time produces that word on its own, and a receipt taken before a restore replaced the volume’s contents is reported as superseded (`last_settled_barrier.current: false`) rather than as proof. `unverifiable` means this volume has no remote durable store to verify against. */
+        VolumeSyncStatus: {
+            volume_id: string;
+            generation: number;
+            durability: components["schemas"]["VolumeDurability"];
+            /** @enum {string} */
+            state: "verified" | "verifying" | "unverified" | "uncertain" | "unverifiable";
+            /** @description The instant a current-generation receipt proved coverage through. Null whenever state is not `verified`. */
+            verified_through?: string | null;
+            last_settled_barrier?: Record<string, never> | null;
+            pending_barrier_id?: string | null;
+            attachments: components["schemas"]["VolumeSyncAttachment"][];
+            error?: Record<string, never> | null;
+            caveat?: string;
+        };
+        /** @description One live read-write attachment. `writes` uses the same three words everywhere a durability state is reported, so one cannot be taken for another: buffered (not observable from here), durable (on-close when the machine confirms its binding, unconfirmed when it does not), replicated (unavailable). */
+        VolumeSyncAttachment: {
+            attachment_id: string;
+            sandbox_id: string;
+            host_id?: string | null;
+            mount_path: string;
+            mode: string;
+            state: string;
+            writes: {
+                /** @enum {string} */
+                buffered: "not-observable";
+                /** @enum {string} */
+                durable: "on-close" | "unconfirmed";
+                /** @enum {string} */
+                replicated: "unavailable";
+            };
+            /** @enum {string} */
+            verification: "confirmed" | "unconfirmed";
+            reason?: string | null;
         };
         /** @description Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot. */
         SandboxVolumeAttachment: {
@@ -1445,6 +1607,24 @@ export interface components {
             type: "local" | "shared";
             /** @enum {string} */
             driver?: "local" | "object_fuse" | "juicefs";
+            /**
+             * @description The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn.
+             * @enum {string}
+             */
+            kind?: "volume" | "local-legacy" | "shared-object-legacy";
+            /** @description Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume’s bytes live on one machine, so a sandbox that mounts it is scheduled there. */
+            placement?: {
+                pinned: boolean;
+                /** @enum {string} */
+                reason?: "single_host_backed";
+            };
+            /** @description Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself. */
+            capacity?: {
+                gib: number;
+                bytes: number;
+            };
+            consistency?: components["schemas"]["VolumeAttachmentConsistency"];
+            /** @description Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed. */
             size_gb: number;
             state: string;
             host_id?: string | null;
@@ -1477,6 +1657,36 @@ export interface components {
             deletion_completed_at?: string | null;
             /** @description Sanitized last asynchronous deletion error; the reaper continues retrying. */
             deletion_error?: string | null;
+        };
+        /** @description The effective, organization-scoped capacity policy, resolved by the same function admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control. */
+        VolumeLimits: {
+            /** @description GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself. */
+            capacity: {
+                /** @description What a create form should pre-fill. Advisory: never substituted for a size the caller actually sent. */
+                default_gib: number;
+                /** @description Largest capacity a create, or a resize that grows a volume, may ask for. */
+                max_gib: number;
+                /** @enum {string} */
+                unit: "GiB";
+                default_bytes: number;
+                max_bytes: number;
+            };
+            /** @description What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`. */
+            permitted: {
+                local: boolean;
+                shared: boolean;
+                juicefs: boolean;
+            };
+        };
+        /** @description A capacity refusal a caller can act on: what was asked for, what the ceiling is, and the unit both are in. */
+        VolumeCapacityError: {
+            error: string;
+            /** @enum {string} */
+            code: "volume_capacity_above_max";
+            requested_gib: number;
+            max_gib: number;
+            /** @enum {string} */
+            unit: "GiB";
         };
         /** @description Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now. */
         VolumeAvailability: {
@@ -3723,7 +3933,7 @@ export interface operations {
                      */
                     driver?: "local" | "object_fuse" | "juicefs";
                     /**
-                     * @description Shared Volume hard maximum is resolved from the organization policy; Local Volumes remain capped at 500 GiB.
+                     * @description Capacity in GiB (2^30 bytes) — the `gb` in this frozen wire name has always meant gibibytes. The effective maximum is server policy, identical for every storage implementation, and is readable at GET /v1/volumes/limits; exceeding it returns 413 volume_capacity_above_max. Per-implementation organization caps still apply on top.
                      * @default 1
                      */
                     size_gb?: number;
@@ -3787,6 +3997,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeCapacityError"];
+                };
+            };
         };
     };
     getV1VolumesAvailability: {
@@ -3845,6 +4064,33 @@ export interface operations {
             };
         };
     };
+    getV1VolumesLimits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeLimits"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1VolumesIdAttachments: {
         parameters: {
             query?: never;
@@ -3863,6 +4109,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolumeAttachment"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdBarriersBarrierId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                barrierId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeBarrier"];
                 };
             };
             /** @description Unauthorized */
@@ -4006,6 +4282,35 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolumeSnapshot"] | components["schemas"]["JuicefsCheckpointResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdSync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSyncStatus"];
                 };
             };
             /** @description Unauthorized */
@@ -4846,6 +5151,44 @@ export interface operations {
             };
         };
     };
+    postV1VolumesIdBarriers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeBarrier"];
+                };
+            };
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeBarrier"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1VolumesIdDetach: {
         parameters: {
             query?: never;
@@ -5123,6 +5466,7 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description New capacity in GiB (2^30 bytes). The capacity maximum is enforced only when GROWING: a volume already larger than the current maximum keeps working and may still be resized DOWN to any legal value. */
                     size_gb: number;
                 };
             };
@@ -5155,6 +5499,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeCapacityError"];
+                };
             };
         };
     };

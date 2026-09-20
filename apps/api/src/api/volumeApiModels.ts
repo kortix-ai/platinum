@@ -18,15 +18,92 @@ function numberOrZero(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
+/** 2^30 bytes. `size_gb` has always meant GiB; this is that multiplier. */
+export const VOLUME_GIB_BYTES = 1024 ** 3;
+
+/** The three kinds a customer can be shown. */
+export type PublicVolumeKind = 'volume' | 'local-legacy' | 'shared-object-legacy';
+
+/** Storage engine, resolved the way every reader here resolves it. */
+function rowDriver(row: any): string {
+  return row.driver ?? (row.type === 'shared' ? 'object_fuse' : 'local');
+}
+
+/**
+ * ONE customer-facing kind.
+ *
+ * `volume` is the product. It is what every row written since the unification
+ * carries in its own `kind` column, whichever engine is behind it — so a
+ * tenant learns one noun, not three, and never an engine name.
+ *
+ * The two legacy values exist because two older shapes behave differently in
+ * ways a UI must be able to show: a legacy local row pins its sandbox to one
+ * machine, and a legacy object-backed row is not a POSIX filesystem. They are
+ * derived from the driver ONLY for rows whose `kind` is null, which is exactly
+ * the set written before the column existed. A JuiceFS row without a kind is
+ * not legacy — that engine arrived after the product was unified — so it reads
+ * as the plain product rather than being badged for a history it never had.
+ */
+export function publicVolumeKind(row: any): PublicVolumeKind {
+  if (row.kind === 'volume' || row.kind === 'local-legacy' || row.kind === 'shared-object-legacy') {
+    return row.kind;
+  }
+  const driver = rowDriver(row);
+  if (driver === 'object_fuse') return 'shared-object-legacy';
+  if (driver === 'juicefs') return 'volume';
+  return 'local-legacy';
+}
+
+/**
+ * Whether this volume constrains WHERE its sandbox can run, and why.
+ *
+ * A host-local volume is a sparse file on one machine's disk. A sandbox that
+ * mounts it therefore has to be scheduled on that machine, and a customer who
+ * does not know that reads the resulting placement failure as a capacity
+ * problem. The reason is a stable CODE, never prose: the dashboard owns the
+ * words a user reads, and a sentence shipped from here could not be translated
+ * or reworded without a control-plane deploy.
+ *
+ * `single_host_backed` is the only reason today. It names a property of the
+ * storage — its bytes live on one machine — rather than the engine that
+ * provides it, so it stays true if the engine behind it is ever replaced.
+ */
+export function publicVolumePlacement(row: any): { pinned: boolean; reason?: string } {
+  return rowDriver(row) === 'local'
+    ? { pinned: true, reason: 'single_host_backed' }
+    : { pinned: false };
+}
+
 export function publicVolume(row: any) {
+  const driver = rowDriver(row);
+  const sizeGib = numberOrZero(row.sizeGb);
   return {
     id: row.id,
     name: row.name,
     type: row.type,
     // Legacy rows keep a null database driver; expose their established
     // semantics without silently treating either product as JuiceFS.
-    driver: row.driver ?? (row.type === 'shared' ? 'object_fuse' : 'local'),
+    driver,
+    // ADDITIVE, every one of them. `type`, `driver` and `size_gb` keep their
+    // exact meaning and are never removed: an existing client reading them
+    // sees no change at all.
+    kind: publicVolumeKind(row),
+    placement: publicVolumePlacement(row),
+    // The same number as `size_gb`, with its unit in the name, plus the byte
+    // count so no client performs the 2^30 multiplication itself and gets
+    // 10^9 by accident.
+    capacity: { gib: sizeGib, bytes: sizeGib * VOLUME_GIB_BYTES },
+    // Frozen wire name. It has always carried GiB (2^30 bytes), never decimal
+    // gigabytes; `capacity` above says so out loud.
     size_gb: row.sizeGb,
+    // What a mounted volume actually guarantees, for EVERY engine.
+    consistency: volumeAttachmentConsistency(driver),
+    // Where an acknowledged write has actually landed, and what is NOT true
+    // of it. Published on every volume because silence here was being read as
+    // "it is replicated somewhere", which is the most expensive thing a
+    // customer can wrongly believe about storage. `replicated: 'unavailable'`
+    // is a state, not a zero and not an omission.
+    durability: volumeDurability(row),
     state: row.state,
     host_id: row.hostId ?? null,
     mount_path: row.mountPath ?? null,
@@ -51,33 +128,116 @@ export function publicVolume(row: any) {
 }
 
 /**
- * What a caller may actually rely on from a mounted volume.
+ * What a caller may actually rely on from a MOUNTED volume — for every engine.
  *
- * A JuiceFS attachment looks like a POSIX filesystem to the guest and is not
- * one in two specific, measured ways, both of which fail silently — the write
- * returns success and no error counter moves:
+ * Emitted for all drivers, because the question "can two of my sandboxes write
+ * the same file" has a real answer on each of them and silence was being read
+ * as "yes". Each answer below is a measured property, not a design intention;
+ * where a guarantee is absent it is absent SILENTLY (the write returns success
+ * and no counter moves), which is precisely why it has to be published.
  *
- *  - `atomic_append`: appending to one file from two sandboxes loses and tears
- *    writes. The append offset comes from each client's cached `i_size`, and
- *    nothing serialises that: not the JuiceFS client between hosts, and not the
- *    guest kernel between two guests on ONE host over virtio-fs (virtio-fs
- *    carries an explicit-offset write, never an append).
- *  - `advisory_locks`: `flock`/`fcntl` ARE correct on the host JuiceFS mount and
- *    across hosts, and are dropped at the virtio-fs re-export into the guest.
- *    So the workaround for the first item is unavailable from inside a sandbox.
+ * `advisory_locks` is false on both shared paths and for the same reason on
+ * each: `flock`/`fcntl` are correct on the HOST mount, and the virtio-fs
+ * re-export into a guest never negotiates the FUSE lock operations, so the
+ * locks are dropped on the way in. There is no daemon flag that turns this on.
+ * The consequence matters more than the mechanism: the ordinary workaround for
+ * a missing atomic append — take a lock first — is not available from inside a
+ * sandbox either.
  *
- * Emitted only for `juicefs`: the local and object-FUSE drivers hold one live
- * RW attachment per volume by database constraint, so the question does not
- * arise for them and inventing an answer here would be a claim, not a fact.
+ * `local` is NOT overstated. Inside its one guest it is an ordinary ext4
+ * filesystem on a virtio-blk disk, so O_APPEND and advisory locks behave
+ * exactly as POSIX says. The cross-sandbox question does not arise for it at
+ * all: the database permits one live read-write attachment, so there is never
+ * a second writer to be consistent with. That is reported as
+ * `attachment_model: 'single-writer'` rather than as a sharing guarantee it
+ * does not offer.
  */
 export function volumeAttachmentConsistency(driver: string | null) {
-  if (driver !== 'juicefs') return undefined;
+  if (driver === 'juicefs') {
+    return {
+      model: 'close-to-open',
+      // Appending to one file from two sandboxes loses and tears writes: the
+      // append offset comes from each client's cached i_size and nothing
+      // serialises that — not the JuiceFS client between hosts, and not the
+      // guest kernel between two guests on ONE host, because virtio-fs carries
+      // an explicit-offset write and never an append.
+      atomic_append: false,
+      // Correct on the host mount and across hosts; dropped at the virtio-fs
+      // re-export, so unavailable from inside a sandbox.
+      advisory_locks: false,
+      shared_file_writes: 'unsafe',
+      attachment_model: 'multi-writer',
+      safe_pattern: 'give each concurrent writer its own file',
+    };
+  }
+  if (driver === 'object_fuse') {
+    return {
+      // Objects are replaced whole. A reader sees the previous object until a
+      // write completes; there is no partial-write visibility and no byte-range
+      // update, so "close-to-open" would overstate what a partial write does.
+      model: 'whole-object-replace',
+      atomic_append: false,
+      // Same virtio-fs re-export, same outcome.
+      advisory_locks: false,
+      // One live read-write attachment at a time, enforced by the control
+      // plane rather than by the storage, so concurrent writers never exist.
+      shared_file_writes: 'single-writer',
+      attachment_model: 'single-writer',
+      safe_pattern: 'write whole files; one read-write attachment at a time',
+    };
+  }
+  // local — and any row whose driver is still null, which is the same product.
   return {
-    model: 'close-to-open',
-    atomic_append: false,
-    advisory_locks: false,
-    shared_file_writes: 'unsafe',
-    safe_pattern: 'give each concurrent writer its own file',
+    // An ext4 filesystem on a virtio-blk disk, presented to exactly one guest.
+    model: 'posix',
+    atomic_append: true,
+    advisory_locks: true,
+    // Not a sharing guarantee: there is only ever one writer, because there is
+    // only ever one live attachment.
+    shared_file_writes: 'single-writer',
+    attachment_model: 'single-writer',
+    safe_pattern: 'one sandbox at a time; the volume follows it to its host',
+  };
+}
+
+export type VolumeDurabilityClass = 'remote-object-store' | 'single-machine-disk';
+
+/**
+ * WHERE AN ACKNOWLEDGED WRITE HAS ACTUALLY LANDED.
+ *
+ * Pure, and deliberately kept beside volumeAttachmentConsistency: the two
+ * answer the two questions a customer actually has about storage — what two
+ * writers do to each other, and what survives. It reads only `type`/`driver`,
+ * so it can be asserted without a database.
+ *
+ * THE VOCABULARY, used identically everywhere a durability state is reported
+ * so one cannot be taken for another:
+ *
+ *   buffered    bytes written but not yet closed or fsynced. Not observable
+ *               from the API — nothing here can see a sandbox's page cache —
+ *               and never covered by a barrier.
+ *   durable     a closed/fsynced write the storage accepted.
+ *   replicated  UNAVAILABLE. One region, one bucket, one copy. Reported as
+ *               unavailable rather than as 0 or by omission, because a missing
+ *               field reads as "fine" and a 0 reads as a counter.
+ */
+export function volumeDurability(row: { type?: string | null; driver?: string | null }) {
+  const remote = rowDriver(row) !== 'local';
+  return {
+    class: (remote ? 'remote-object-store' : 'single-machine-disk') as VolumeDurabilityClass,
+    // What is true the moment close()/fsync() returns. No write-back tier runs
+    // on this deployment, so an acknowledged write is already accepted by the
+    // remote store rather than queued on a machine.
+    acknowledged_writes: remote ? 'accepted-by-the-remote-object-store' : 'written-to-one-machines-disk',
+    replicated: 'unavailable' as const,
+    scope: remote ? 'single-region-single-bucket' : 'single-machine',
+    buffered_writes: 'not-observable' as const,
+    // No barrier, checkpoint or restore point captures every file of a volume
+    // at one instant. Saying so here stops a client inferring it.
+    atomic_multi_file_snapshot: false as const,
+    // A receipt can only attest to a remote store that accepted the bytes.
+    barrier_supported: remote,
+    verification: (remote ? 'barrier' : 'unavailable') as 'barrier' | 'unavailable',
   };
 }
 
@@ -91,7 +251,8 @@ export function publicVolumeAttachment(row: any) {
     subpath: row.subpath,
     mode: row.mode,
     driver: row.driver ?? null,
-    // Absent for drivers whose single-writer fence makes the question moot.
+    // Emitted for EVERY driver. A missing field was being read as "this one is
+    // safe"; see volumeAttachmentConsistency.
     consistency: volumeAttachmentConsistency(row.driver ?? null),
     // A checkpoint recovery must preserve this durable session fence. It is an
     // opaque integer, never a host path or capability, and lets callers prove

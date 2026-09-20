@@ -23,6 +23,8 @@ import { sha256Hex, b32 } from '../crypto';
 import { canonicalJson, sha256hex } from '../idempotency';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
+import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats';
+import { volumeAttachmentConflictError } from './volumeAttachmentConflicts';
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
@@ -805,6 +807,10 @@ const HeartbeatBody = z.object({
   // same answer every host gives today. There is no path from a bad heartbeat to
   // a host that stops receiving work.
   runnerKinds: z.array(z.enum(RUNNER_KINDS)).min(1).max(8).optional(),
+  // Cumulative CAS chunk-source totals (L1/L2/S3/trash + L2 request outcomes)
+  // since the agent started, on the 30 s branch. Absent = an agent that
+  // predates it or has S3 off: no data, never zero. See hostCasTierStats.ts.
+  casTierTotals: CasTierTotalsBody.optional(),
 });
 
 // The one block whose absence already means "unavailable".
@@ -818,7 +824,9 @@ const HeartbeatBody = z.object({
 // juicefsMetrics is the other way round; its own comment above says absent is
 // handled "as unavailable, never a stale last-known-good metric", so dropping
 // it loses nothing that was not already lost.
-const HEARTBEAT_TELEMETRY_KEYS = ['juicefsMetrics'] as const;
+// casTierTotals is pure telemetry too: a malformed block skips that beat's
+// sample, and the next well-formed cumulative beat carries everything it had.
+const HEARTBEAT_TELEMETRY_KEYS = ['juicefsMetrics', 'casTierTotals'] as const;
 
 /** One warning per key per host per interval — a 5s beat would otherwise log
  * 720 identical lines an hour, and the point is to be noticed, not buried. */
@@ -972,13 +980,26 @@ function snapshotStartRefs(op: string | undefined, payload: unknown): SnapshotSt
 const PERMANENT_SNAPSHOT_FETCH_FAILURE =
   /NoSuchKey|not found|does not exist|no such key|invalid immutable|immutable resume|descriptor ETag mismatch|descriptor exceeds|descriptor decode|sidecar (?:size|sha256) mismatch|sidecar exceeds|sidecar tar missing|staged snapshot validation/i;
 
+// ONLY A HOST THAT STAGES ITS RESTORE MAY BE ASKED TO RETRY IT. An agent that
+// predates staged publication untars the sidecar (stop-meta.json) straight into
+// the live stop-snap directory before rootfs and memory materialize, and never
+// removes it on failure. Its next start sees stop-meta.json, skips the fetch and
+// resumes over whatever partial rootfs.ext4 / memory-ranges the failed fetch
+// left. A staging agent says so on the failed completion; an agent that does
+// not keeps the one-shot behaviour (failed-start) it has always had.
+function hostStagesSnapshotRestore(result: unknown): boolean {
+  return (result as any)?.snapshotRestoreStaged === true;
+}
+
 export function retryableSnapshotStartRefs(
   op: string | undefined,
   errorMessage: string | undefined,
   payload: unknown,
+  result?: unknown,
 ): SnapshotStartRetryRefs | null {
   if (!(errorMessage?.startsWith('snap fetch before start:') ||
         errorMessage?.startsWith('recover interrupted stop snapshot restore:'))) return null;
+  if (!hostStagesSnapshotRestore(result)) return null;
   if (PERMANENT_SNAPSHOT_FETCH_FAILURE.test(errorMessage)) return null;
   return snapshotStartRefs(op, payload);
 }
@@ -1264,16 +1285,30 @@ async function replaySharedAttachmentsFromManifest(
         )).limit(1);
       if (!volume) throw new Error(`Shared Volume ${entry.volumeId} is no longer available for restore`);
       const replayId = `vatt_${ulid()}`;
-      await tx.insert(volumeAttachments).values({
-        id: replayId,
-        volumeId: entry.volumeId,
-        sandboxId,
-        hostId,
-        mountPath: entry.mountPath,
-        subpath: entry.subpath,
-        mode: entry.mode,
-        state: 'pending',
-      });
+      try {
+        await tx.insert(volumeAttachments).values({
+          id: replayId,
+          volumeId: entry.volumeId,
+          sandboxId,
+          hostId,
+          mountPath: entry.mountPath,
+          subpath: entry.subpath,
+          mode: entry.mode,
+          state: 'pending',
+        });
+      } catch (error) {
+        // A live-attachment index collision here is a conflict with a row the
+        // SELECT above could not see — most plainly an attachment at the same
+        // mount path whose volume is soft-deleted, which the `v.deleted_at IS
+        // NULL` join excludes while the index still counts it. Named as that
+        // conflict rather than left as the driver's `duplicate key value
+        // violates unique constraint "volume_attachments_…"`, which is an
+        // internal schema identifier wherever it is rendered — the caller logs
+        // `error.message` verbatim, and this function's other failure modes are
+        // already plain sentences. The replay stays failed and retryable either
+        // way; only what it says about itself changes.
+        throw volumeAttachmentConflictError(error) ?? error;
+      }
       replayIds.push(replayId);
     }
     return replayIds;
@@ -2359,6 +2394,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       || ${JSON.stringify({ juicefsRootRecoveryObservation: rootObservation, juicefsQuotaHandoffV: body.juicefsQuotaHandoffV ?? 0,
         juicefsRecoveryIntake: { token: juicefsFilesystemRecoveryHeartbeatIntakeToken(recoveryIntake), completedToken: null } })}::jsonb`;
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+    // Telemetry only: a failed tier-stats write must never fail the beat.
+    if (body.casTierTotals && body.agentInstanceId) {
+      await ingestHostCasTierTotals(id, body.agentInstanceId, body.casTierTotals)
+        .catch((error: unknown) => console.warn(`[hosts] cas tier stats ingest failed for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
+    }
     // Persist only the strict per-volume incident tuple. This runs after the
     // heartbeat itself commits its v0 capability, so the CP can never schedule
     // a newly-fenced host between signal receipt and writer admission lock.
@@ -3486,7 +3526,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
-      ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload)
+      ? retryableSnapshotStartRefs(origCmd?.op, body.errorMessage, origCmd?.payload, body.result)
       : null;
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
       : snapshotStartRetryRefs ? 2

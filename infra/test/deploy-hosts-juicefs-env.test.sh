@@ -7,10 +7,10 @@ WORKFLOW="$ROOT/.github/workflows/deploy-hosts.yml"
 INSTALL="$ROOT/infra/scripts/host-install.sh"
 
 bash -n "$DEPLOY" "$INSTALL"
-grep -Fq 'PT_HOST_JUICEFS_ENV_FILE is permitted only for a Development/main host roll' "$DEPLOY"
+grep -Fq 'JuiceFS carrier environment/release branch mismatch' "$DEPLOY"
 grep -Fq 'PT_HOST_DEPLOY_ENVIRONMENT: ${{ github.event_name == '\''push'\'' && '\''Development'\'' || inputs.environment }}' "$WORKFLOW"
-grep -Fq 'Development JuiceFS host rolls must run from main' "$WORKFLOW"
-grep -Fq 'infra/env.sh host-juicefs dev' "$WORKFLOW"
+grep -Fq 'JuiceFS environment/release branch mismatch' "$WORKFLOW"
+grep -Fq 'infra/env.sh host-juicefs "$profile"' "$WORKFLOW"
 grep -Fq "'infra/scripts/juicefs-safe-log.sh'" "$WORKFLOW"
 
 # The optional capability follows the Shared Volume mode contract. Rendering,
@@ -24,13 +24,13 @@ printf '%s\n' "$juicefs_step_gate" | grep -Fq "inputs.shared_volume_mode == 'con
 grep -Fq 'PT_HOST_JUICEFS_ENV_FILE is valid only in configure mode' "$DEPLOY"
 grep -Fq 'a configure carrier must enable JuiceFS; retraction belongs to disable mode' "$DEPLOY"
 grep -Fq 'JuiceFS config: preserved (optional capability is outside this roll)' "$DEPLOY"
-grep -Fq 'if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then' "$DEPLOY"
+grep -Fq 'if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then' "$DEPLOY"
 
 # The whole remote script is one double-quoted argument to ssh, so an inner
 # quote must be escaped or it closes that argument locally and the remote
 # receives an unquoted `[ $var = Development ]` -- which prints
 # "unary operator expected" on every host outside the Development lane.
-if grep -n 'juicefs_development_roll' "$DEPLOY" | grep -v "juicefs_development_roll='" | grep -qv '\\"\\$juicefs_development_roll\\"'; then
+if grep -n 'juicefs_deployment_roll' "$DEPLOY" | grep -v "juicefs_deployment_roll='" | grep -qv '\\"\\$juicefs_deployment_roll\\"'; then
   echo 'a Development roll gate is not quote-escaped for the remote shell' >&2
   exit 1
 fi
@@ -72,7 +72,7 @@ grep -Fq 'juicefs-safe-log.sh' "$INSTALL"
 grep -Fq 'juicefs-safe-log.sh' "$ROOT/infra/scripts/own-root-juicefs-scripts.sh"
 grep -Fq 'configure-fusermount-apparmor.sh' "$INSTALL"
 grep -Fq 'configure-fusermount-apparmor.sh' "$DEPLOY"
-grep -Fq 'PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=development' "$DEPLOY"
+grep -Fq 'PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=${juicefs_expected_environment:-}' "$DEPLOY"
 grep -Fq 'desired_juicefs_enabled' "$DEPLOY"
 
 # Retraction is `disable` mode's job, and it is fail-closed: no attachment
@@ -188,4 +188,26 @@ grep -Eq "sudo rm -f -- '/tmp/platinum-host-juicefs-env-[^']+'; test ! -e '/tmp/
   echo 'failed JuiceFS carrier transfer did not trigger exact remote cleanup proof' >&2; exit 1;
 }
 
+# Each matching release lane reaches the transfer, while crossed markers are
+# rejected before ssh. The ssh fixture deliberately fails transfer above.
+for spec in 'Staging staging staging' 'Production prod production'; do
+  read -r environment branch marker <<< "$spec"
+  sed "s/development/$marker/g; s/juicefs_dev/juicefs_$branch/g; s@juicefs/dev@juicefs/$branch@g" "$carrier" >"$fixture/lane.env"
+  if PT_HOST_JUICEFS_ENV_FILE="$fixture/lane.env" PT_HOST_DEPLOY_ENVIRONMENT="$environment" PT_HOST_DEPLOY_BRANCH="$branch" \
+    PT_HOST_VOLUME_ENV_MODE=configure PT_HOST_VOLUME_ENV_FILE="$volume_carrier" \
+    PT_DEPLOY_TEST_SSH_LOG="$fixture/lane-ssh.log" PATH="$fixture/bin:$PATH" \
+    "$fixture/repo/infra/deploy-hosts.sh" host-failure >"$fixture/lane.out" 2>&1; then
+    echo 'failed transfer unexpectedly succeeded' >&2; exit 1
+  fi
+  grep -Fq "cat > '/tmp/platinum-host-juicefs-env" "$fixture/lane-ssh.log"
+  rm "$fixture/lane-ssh.log"
+  if PT_HOST_JUICEFS_ENV_FILE="$carrier" PT_HOST_DEPLOY_ENVIRONMENT="$environment" PT_HOST_DEPLOY_BRANCH="$branch" \
+    PT_HOST_VOLUME_ENV_MODE=configure PT_HOST_VOLUME_ENV_FILE="$volume_carrier" \
+    PT_DEPLOY_TEST_SSH_LOG="$fixture/crossed-ssh.log" PATH="$fixture/bin:$PATH" \
+    "$fixture/repo/infra/deploy-hosts.sh" host-crossed >"$fixture/crossed.out" 2>&1; then
+    echo 'cross-lane carrier accepted' >&2; exit 1
+  fi
+  grep -Fq 'JuiceFS carrier lane mismatch' "$fixture/crossed.out"
+  test ! -s "$fixture/crossed-ssh.log"
+done
 printf 'deploy-hosts-juicefs-env: pass\n'

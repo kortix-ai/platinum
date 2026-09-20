@@ -186,6 +186,10 @@ export const DESTROY_SITES = {
     file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'A verified host receipt tombstones a JuiceFS volume row only after its canonical namespace absence proof; it is not a sandbox lifecycle write.',
   },
+  'juicefs-volume-delete-manual-resolution': {
+    file: 'juicefsParkedResolution.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'Tombstones a JuiceFS volume row when a super-admin states the namespace is gone on a delete whose bounded retries were spent and whose outcome the control plane could not prove. It never changes a sandbox row, it is fenced on the exact volume generation the original delete was dispatched against plus state=deleting, and the assertion is audited synchronously with the operator. The alternative it replaces is hand-written SQL on the rig database, which is what an operator actually did for three volumes on 2026-09-19.',
+  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',

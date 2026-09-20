@@ -72,11 +72,12 @@ test.skipIf(!GO_WIRE_EMITTER_AVAILABLE)('Go and CP closure wire contract rejects
   expect(() => parseHostHeartbeatBody(extra)).toThrow();
 
   // Every value comes from addJuiceFSVolumeCapability in the Go artifact.
-  // A disabled, non-Development, or invalid local carrier retracts only this
-  // capability; it must not make an ordinary host heartbeat unparsable.
+  // A disabled carrier, invalid deployment environment, or invalid local
+  // carrier retracts only this capability; it must not make an ordinary host
+  // heartbeat unparsable.
   for (const [name, raw] of Object.entries(artifact.capabilities as Record<string, any>)) {
     const parsed = parseHostHeartbeatBody(raw);
-    if (['disabled', 'nonDevelopment', 'invalid'].includes(name)) {
+    if (['disabled', 'invalidEnvironment', 'invalid'].includes(name)) {
       expect(parsed.juicefsTransportClosureV).toBe(0);
       expect(parsed.juicefsTransportClosure).toBeNull();
       continue;

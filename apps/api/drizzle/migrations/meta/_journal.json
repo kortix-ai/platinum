@@ -663,8 +663,57 @@
     {
       "idx": 103,
       "version": "7",
-      "when": 1789725264833,
-      "tag": "0103_multiregion_tables",
+      "when": 1789749600589,
+      "tag": "0103_storage_nodes",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1789772291873,
+      "tag": "0104_volume_product_kind",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1789787193267,
+      "tag": "0105_volume_barriers",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1789800007221,
+      "tag": "0106_node_cache_generation",
+      "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1789812743498,
+      "tag": "0107_host_cas_tier_stats",
+      "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1789825084011,
+      "tag": "0108_volume_metering",
+      "breakpoints": true
+    },
+    {
+      "idx": 109,
+      "version": "7",
+      "when": 1789843756955,
+      "tag": "0109_juicefs_environment_namespaces",
+      "breakpoints": true
+    },
+    {
+      "idx": 110,
+      "version": "7",
+      "when": 1789921793038,
+      "tag": "0110_multiregion_tables",
       "breakpoints": true
     }
   ]

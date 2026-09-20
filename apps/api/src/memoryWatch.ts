@@ -64,6 +64,7 @@
 
 import { capabilityLost } from './capabilityLoss';
 import { shedBrakeCounters } from './sheddingBrake';
+import { updateMemoryShedLatch, memoryAdmissionCounters } from './memoryAdmission';
 import { responseStreamDiagnostics } from './responseStream';
 import {
   announceHandover,
@@ -878,6 +879,24 @@ export function startMemoryWatch(): void {
         }
       }
 
+      // Fold this sample into the memory-admission valve (memoryAdmission.ts).
+      // Single writer: the request path only reads the latched boolean. One
+      // journal line per engage/release transition, never per sample — the
+      // per-request refusals are counted, not logged, so a flood cannot turn
+      // the mitigation into the log storm this whole file exists to avoid.
+      const shedTransition = updateMemoryShedLatch({ usedBytes: m.usedBytes, limitBytes: m.limitBytes, excursion }, now);
+      if (shedTransition === 'engaged') {
+        const c = memoryAdmissionCounters();
+        console.warn(`[mem] ADMISSION VALVE ENGAGED at rss=${gb(m.usedBytes)} of ${gb(m.limitBytes)} ` +
+          `(${((m.usedBytes / m.limitBytes) * 100).toFixed(0)}%) — shedding customer writes (POST/PUT/PATCH /v1/*) ` +
+          `with a braked 503 + Connection: close until rss falls, so the armed handover can complete before the ` +
+          `cgroup kill. episode #${c.engagements}. /health and /internal fleet control stay served.`);
+      } else if (shedTransition === 'released') {
+        const c = memoryAdmissionCounters();
+        console.warn(`[mem] admission valve RELEASED at rss=${gb(m.usedBytes)} of ${gb(m.limitBytes)} ` +
+          `(${((m.usedBytes / m.limitBytes) * 100).toFixed(0)}%) — customer writes flowing again; ` +
+          `${c.sheds} write(s) shed across ${c.engagements} episode(s) this process.`);
+      }
       const { level, announce } = decideMemoryLevel({ ...m, prevLevel });
       const fc = shouldForceCollection({ externalBytes: heap.external, now, lastAt: lastForcedGcAt });
       if (fc.force) {

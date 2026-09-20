@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
@@ -155,9 +156,9 @@ async function assertNoQuotaStages(tx: Tx, identity: Identity): Promise<void> {
 }
 
 async function fleet(tx: Tx, identity: Pick<Identity, 'namespaceFingerprint' | 'previousSourceHostId' | 'nextSourceHostId' | 'attachments'>): Promise<string[]> {
-  const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+  const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
   if (!bootstrap || bootstrap.state !== 'ready' || bootstrap.configFingerprint !== identity.namespaceFingerprint) fail('juicefs_handoff_namespace_changed');
-  const enrollments = await tx.select().from(juicefsHostEnrollments).where(eq(juicefsHostEnrollments.namespace, 'development')).orderBy(juicefsHostEnrollments.hostId);
+  const enrollments = await tx.select().from(juicefsHostEnrollments).where(eq(juicefsHostEnrollments.namespace, juicefsNamespace())).orderBy(juicefsHostEnrollments.hostId);
   if (!enrollments.length || enrollments.length > 100 || enrollments.some(enrollment => enrollment.state !== 'succeeded')) fail('juicefs_handoff_fleet_unproven');
   const hostIds = enrollments.map(enrollment => enrollment.hostId).sort();
   if ([identity.previousSourceHostId, identity.nextSourceHostId, ...identity.attachments.map(a => a.hostId)].some(id => !hostIds.includes(id))) fail('juicefs_handoff_fleet_unproven');
@@ -211,7 +212,7 @@ function assertOldRoot(identity: Identity, root: Awaited<ReturnType<typeof lockR
 
 export async function requestJuicefsQuotaRecoveryHandoff(input: { volumeId: string; previousOperationId: string; incidentId: string; sourceHostId: string; leaseId: string }) {
   return db.transaction(async tx => {
-    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     const [existing] = await tx.select().from(juicefsRecoveryHandoffs).where(eq(juicefsRecoveryHandoffs.previousOperationId, input.previousOperationId)).limit(1).for('update');
     if (existing) {
       const identity = existing.identity as Identity;
@@ -313,7 +314,7 @@ export async function advanceJuicefsQuotaRecoveryHandoffs(limit = 20): Promise<n
     const wake: string[] = [];
     try {
       const changed = await db.transaction(async tx => {
-        const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+        const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
         const root = await lockRoot(tx, candidate.volumeId);
         const [journal] = await tx.select().from(juicefsRecoveryHandoffs).where(eq(juicefsRecoveryHandoffs.id, candidate.id)).limit(1).for('update');
         if (!journal || !['draining', 'retiring'].includes(journal.state)) return false;

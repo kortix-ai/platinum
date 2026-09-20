@@ -1,0 +1,5 @@
+Personalities : [raid1]
+md0 : active raid1 nvme0n1p3[0]
+      1874716672 blocks super 1.2 [2/1] [U_]
+
+unused devices: <none>

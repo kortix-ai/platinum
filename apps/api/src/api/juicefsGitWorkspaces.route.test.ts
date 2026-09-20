@@ -45,9 +45,19 @@ mock.module('../config', () => ({
   sharedVolumesEnabled: () => false,
   sharedVolumeLimits: () => ({}),
   localVolumesEnabled: () => false,
+  // The engine-independent capacity ceiling. juicefsVolumeQuota imports it at
+  // module load, so it has to exist here even though this dark-gate request
+  // never reaches an admission that consults it.
+  effectiveVolumeCapacityLimits: () => ({ defaultGib: 5, maxGib: 5, source: 'default' }),
 }));
 mock.module('../juicefsHostCapability', () => ({
   readyJuicefsConfigFingerprint: async () => 'a'.repeat(64), hostSupportsJuicefsGit: () => false, juicefsGitHostSqlGate: () => ({}),
+  // The rest of the module's surface. A mock that lists only what the route
+  // imports directly breaks the moment anything in the import graph reaches
+  // for a sibling export, and it breaks at module load with a SyntaxError
+  // rather than at an assertion — which reads like the route is gone.
+  hostSupportsJuicefs: () => false, hostSupportsJuicefsSnapshots: () => false,
+  juicefsHostSqlGate: () => ({}), juicefsRecoveryHostSqlGate: () => ({}), juicefsSnapshotHostSqlGate: () => ({}),
 }));
 mock.module('../juicefsVolumeOperations', () => ({
   getOrCreateJuicefsOperation: async () => { throw new Error('must not create for an invisible resource'); },

@@ -52,6 +52,16 @@ const (
 	// proof.  After the window, an unprovable operation is fenced as
 	// manual_required rather than spun forever by status polling.
 	juicefsManualResolutionGrace = 3 * time.Minute
+	// `systemctl start` on the Type=simple mount unit returns once the client
+	// process is forked, not once the FUSE mount is in /proc/mounts. Judging
+	// health at that instant reported a perfectly good bootstrap as uncertain
+	// one to two seconds in, which burned the CP's whole retry budget while the
+	// filesystem was already formatted and mounted. Wait for the mount the unit
+	// was just asked to produce, and only then decide. The deadline exceeds the
+	// 45 s object-probe negative cache so a probe taken during start cannot be
+	// the answer, and stays well inside every CP command visibility timeout.
+	juicefsMountReadyDeadline     = 60 * time.Second
+	juicefsMountReadyPollInterval = 250 * time.Millisecond
 	// A root JuiceFS FUSE client can die while another client still has dirty
 	// directory-quota deltas.  This root-only state is the durable write fence
 	// between that failure and a CP-leased, all-writers-quiesced quota repair.
@@ -702,7 +712,7 @@ func juicefsMetadataIdentity(value string) (string, error) {
 		return "", errors.New("invalid JuiceFS metadata role identity")
 	}
 	database := strings.Trim(u.EscapedPath(), "/")
-	if database != "juicefs_dev" || strings.ContainsAny(database, "\r\n\x00") {
+	if (database != "juicefs_dev" && database != "juicefs_staging" && database != "juicefs_prod") || strings.ContainsAny(database, "\r\n\x00") {
 		return "", errors.New("invalid dedicated JuiceFS metadata database")
 	}
 	query := u.Query()
@@ -763,9 +773,23 @@ func juicefsMetadataIdentity(value string) (string, error) {
 	return strings.ToLower(u.Scheme) + "://" + username + "@" + host + "/" + database + "?sslmode=" + sslmode + "&sslrootcert=" + rootCert + "&max_open_conns=" + strconv.FormatInt(maxOpen, 10) + "&max_idle_conns=" + strconv.FormatInt(maxIdle, 10) + "&max_life_time=" + strconv.FormatInt(maxLife, 10), nil
 }
 
+func juicefsDeploymentLane() string {
+	switch os.Getenv("PT_JUICEFS_ENVIRONMENT") {
+	case "development":
+		return "dev"
+	case "staging":
+		return "staging"
+	case "production":
+		return "prod"
+	default:
+		return ""
+	}
+}
+
 func juicefsConfigFromEnv() (juicefsConfig, error) {
-	if os.Getenv("PT_JUICEFS_ENVIRONMENT") != "development" {
-		return juicefsConfig{}, errors.New("JuiceFS host backend is Development-only")
+	lane := juicefsDeploymentLane()
+	if lane == "" {
+		return juicefsConfig{}, errors.New("JuiceFS host backend requires an explicit deployment environment")
 	}
 	c := juicefsConfig{
 		MetaURL: strings.TrimSpace(os.Getenv("PT_JUICEFS_META_URL")), MetaPasswordFile: strings.TrimSpace(os.Getenv("PT_JUICEFS_META_PASSWORD_FILE")), MetaTLSCAHash: strings.TrimSpace(os.Getenv("PT_JUICEFS_META_TLS_CA_SHA256")),
@@ -808,7 +832,7 @@ func juicefsConfigFromEnv() (juicefsConfig, error) {
 	if !filepath.IsAbs(c.MountRoot) || !filepath.IsAbs(c.CacheDir) || !filepath.IsAbs(c.LogDir) || !filepath.IsAbs(c.MetaPasswordFile) || c.MountRoot == "/" {
 		return juicefsConfig{}, errors.New("JuiceFS paths must be absolute and mount root must not be /")
 	}
-	if c.MountRoot != "/var/lib/platinum/juicefs/dev" || !juicefsPathBelowRoot(c.CacheDir) || !juicefsPathBelowRoot(c.LogDir) || juicefsPathsOverlap(c.MountRoot, c.CacheDir) || juicefsPathsOverlap(c.MountRoot, c.LogDir) || juicefsPathsOverlap(c.CacheDir, c.LogDir) {
+	if c.MountRoot != "/var/lib/platinum/juicefs/"+lane || !juicefsPathBelowRoot(c.CacheDir) || !juicefsPathBelowRoot(c.LogDir) || juicefsPathsOverlap(c.MountRoot, c.CacheDir) || juicefsPathsOverlap(c.MountRoot, c.LogDir) || juicefsPathsOverlap(c.CacheDir, c.LogDir) {
 		return juicefsConfig{}, errors.New("JuiceFS root, cache, and logs must stay under the dedicated Platinum root")
 	}
 	for _, path := range []string{c.MountRoot, c.CacheDir, c.LogDir, c.MetaPasswordFile} {
@@ -820,8 +844,8 @@ func juicefsConfigFromEnv() (juicefsConfig, error) {
 	if err != nil || (metaURL.Scheme != "postgres" && metaURL.Scheme != "postgresql") || metaURL.Host == "" {
 		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must be a PostgreSQL URL")
 	}
-	if strings.Trim(metaURL.Path, "/") != "juicefs_dev" {
-		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must target the dedicated juicefs_dev logical database")
+	if strings.Trim(metaURL.Path, "/") != "juicefs_"+lane {
+		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must target the dedicated deployment-lane logical database")
 	}
 	if metaURL.User == nil || metaURL.User.Username() == "" {
 		return juicefsConfig{}, errors.New("PT_JUICEFS_META_URL must name the dedicated least-privilege JuiceFS role")
@@ -1060,6 +1084,36 @@ var juicefsSystemctl = func(ctx context.Context, args ...string) error {
 	return exec.CommandContext(ctx, "systemctl", args...).Run()
 }
 var juicefsLookPath = exec.LookPath
+
+// juicefsMountReadyProbe is the one seam that lets a focused test script a
+// mount that becomes healthy late, or never. Production always answers with
+// the real fenced health check.
+var juicefsMountReadyProbe = juicefsRuntimeHealthy
+
+// juicefsAwaitMountReady polls the real health check until the mount the unit
+// was just started has actually appeared, or the deadline passes.
+//
+// It deliberately takes no caller context. Both call sites hand it a context
+// that is already partly consumed by the bootstrap script and then cancelled,
+// so inheriting one would collapse the wait to nothing -- which is the bug
+// this function exists to fix. juicefsRuntimeHealthy bounds each individual
+// probe with its own short context.
+//
+// A genuine failure still reports as one: the returned error names the
+// deadline, and the callers wrap it at the same post-effect boundary as
+// before, so a mount that never arrives is never mistaken for a fast success.
+func juicefsAwaitMountReady(c juicefsConfig, deadline, interval time.Duration) error {
+	until := time.Now().Add(deadline)
+	for {
+		if juicefsMountReadyProbe(c) {
+			return nil
+		}
+		if !time.Now().Before(until) {
+			return fmt.Errorf("JuiceFS mount did not become healthy within %s after start", deadline)
+		}
+		time.Sleep(interval)
+	}
+}
 
 // These narrow recovery seams isolate only external observations in focused
 // tests; retained join journal and receipt replay always use production code.
@@ -3627,6 +3681,17 @@ type juicefsAttachmentMeta struct {
 	// never affect a newer reattach with the same attachment ID.
 	AttachEpoch int64  `json:"attachEpoch,omitempty"`
 	OperationID string `json:"operationId"`
+	// GitWorkspaceID names the CP-minted Git workspace this attachment exports.
+	//
+	// A Git worktree is an ordinary RW JuiceFS attachment whose subpath is
+	// `workspaces/<id>`, but nothing else creates that directory: the host-side
+	// workspace bootstrap only runs once the CP has proof of a live guest
+	// export, so an attach that merely opens the subpath can never succeed on a
+	// first create. When this field is set, and only then, the attach creates
+	// exactly that one CP-derived directory before exporting it. The subpath
+	// still has to match, and the directory is still made and opened beneath the
+	// authorized volume with openat2 — this widens nothing the guest controls.
+	GitWorkspaceID string `json:"gitWorkspaceId,omitempty"`
 }
 
 // juicefsAttachmentIdentityMatches deliberately excludes the live directory
@@ -3646,7 +3711,8 @@ func juicefsAttachmentIdentityMatches(a, b juicefsAttachmentMeta) bool {
 		a.Mode == b.Mode &&
 		a.NamespaceFingerprint == b.NamespaceFingerprint &&
 		a.VolumeGeneration == b.VolumeGeneration &&
-		a.AttachEpoch == b.AttachEpoch
+		a.AttachEpoch == b.AttachEpoch &&
+		a.GitWorkspaceID == b.GitWorkspaceID
 }
 
 // The control-plane DB stores generations numerically, while persisted host
@@ -3655,13 +3721,17 @@ func juicefsAttachmentIdentityMatches(a, b juicefsAttachmentMeta) bool {
 func (m *juicefsAttachmentMeta) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		AttachmentID, VolumeID, OrganizationID, SandboxID, MountPath, Subpath, Mode, NamespaceFingerprint, OperationID string
+		GitWorkspaceID                                                                                                 string
 		QuotaBytes, InodeQuota, AttachEpoch                                                                            int64
 		VolumeGeneration                                                                                               json.RawMessage `json:"volumeGeneration"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	*m = juicefsAttachmentMeta{AttachmentID: raw.AttachmentID, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, NamespaceFingerprint: raw.NamespaceFingerprint, QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota, AttachEpoch: raw.AttachEpoch, OperationID: raw.OperationID}
+	// This decoder rebuilds the struct field by field, so anything left out of
+	// it is silently dropped rather than rejected. Every field the attachment
+	// carries has to be listed here as well as on the struct.
+	*m = juicefsAttachmentMeta{AttachmentID: raw.AttachmentID, VolumeID: raw.VolumeID, OrganizationID: raw.OrganizationID, SandboxID: raw.SandboxID, MountPath: raw.MountPath, Subpath: raw.Subpath, Mode: raw.Mode, NamespaceFingerprint: raw.NamespaceFingerprint, QuotaBytes: raw.QuotaBytes, InodeQuota: raw.InodeQuota, AttachEpoch: raw.AttachEpoch, OperationID: raw.OperationID, GitWorkspaceID: raw.GitWorkspaceID}
 	generation, err := juicefsCanonicalDecimal(raw.VolumeGeneration)
 	if err != nil {
 		return err
@@ -5318,6 +5388,27 @@ func juicefsSummaryLogicalUsage(row []string) (logicalBytes, inodes int64, err e
 	return logicalBytes, inodes, nil
 }
 
+// validateJuiceFSGitWorkspaceAttachment fails closed on any attachment that
+// claims a Git workspace identity without being one. The declaration is only
+// ever honoured for the exact `workspaces/<id>` subpath the control plane
+// derives from the workspace ID, and only for a writable export: nothing else
+// may reach the workspace-creating attach branch.
+func validateJuiceFSGitWorkspaceAttachment(meta juicefsAttachmentMeta) error {
+	if meta.GitWorkspaceID == "" {
+		return nil
+	}
+	if err := validateSharedID("git_workspace_id", meta.GitWorkspaceID); err != nil {
+		return err
+	}
+	if meta.Subpath != "workspaces/"+meta.GitWorkspaceID {
+		return errors.New("JuiceFS Git workspace attachment subpath does not match its workspace identity")
+	}
+	if meta.Mode != "rw" {
+		return errors.New("JuiceFS Git workspace attachment must be writable")
+	}
+	return nil
+}
+
 func validateJuiceFSIDs(values map[string]string) error {
 	for label, v := range values {
 		if err := validateSharedID(label, v); err != nil {
@@ -5557,8 +5648,11 @@ func bootstrapJuiceFS(operationID, leaseID, expectedFingerprint string) (map[str
 	// Re-read configuration so an initially UUID-less carrier adopts the
 	// verified root-only bootstrap identity before capability v1 is emitted.
 	c, err = juicefsConfigFromEnv()
-	if err != nil || !juicefsRuntimeHealthy(c) {
-		return nil, juicefsPostEffectUncertain("bootstrap mount health", errors.New("JuiceFS mount is not healthy after bootstrap"))
+	if err != nil {
+		return nil, juicefsPostEffectUncertain("bootstrap configuration readback", err)
+	}
+	if err := juicefsAwaitMountReady(c, juicefsMountReadyDeadline, juicefsMountReadyPollInterval); err != nil {
+		return nil, juicefsPostEffectUncertain("bootstrap mount health", err)
 	}
 	intent.State, intent.UUID, intent.UpdatedAt = "ready", c.FilesystemUUID, time.Now().UTC()
 	if err := writeJuiceFSJSON(juicefsBootstrapCommandPath(), intent); err != nil {
@@ -5682,8 +5776,11 @@ func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigF
 	if err != nil || c.FilesystemUUID != expectedUUID {
 		return nil, juicefsPostEffectUncertain("join filesystem identity readback", errors.New("JuiceFS join discovered filesystem identity differs from CP bootstrap"))
 	}
-	if err := juicefsSystemctl(ctx, "start", "platinum-juicefs-mount.service"); err != nil || !juicefsRuntimeHealthy(c) {
-		return nil, juicefsPostEffectUncertain("join mount start", errors.New("JuiceFS join mount did not become healthy"))
+	if err := juicefsSystemctl(ctx, "start", "platinum-juicefs-mount.service"); err != nil {
+		return nil, juicefsPostEffectUncertain("join mount start", err)
+	}
+	if err := juicefsAwaitMountReady(c, juicefsMountReadyDeadline, juicefsMountReadyPollInterval); err != nil {
+		return nil, juicefsPostEffectUncertain("join mount health", err)
 	}
 	configFingerprint, err := juicefsConfigFingerprint(c)
 	if err != nil || configFingerprint != expectedConfigFingerprint {
@@ -6555,6 +6652,9 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 	if meta.Mode != "ro" && meta.Mode != "rw" {
 		return nil, errors.New("mode must be ro or rw")
 	}
+	if err := validateJuiceFSGitWorkspaceAttachment(meta); err != nil {
+		return nil, err
+	}
 	if meta.AttachEpoch < 1 || meta.AttachEpoch > int64(juicefsMetricsMaxCounter) {
 		return nil, errors.New("JuiceFS attach epoch is required and must be a safe positive integer")
 	}
@@ -6644,6 +6744,22 @@ func attachJuiceFSVolumeWithRootRecovery(meta juicefsAttachmentMeta, allowRootRe
 	}
 	removeAttachmentFence := func() error {
 		return juicefsRemoveRWAttachmentMarker(c, meta.OrganizationID, meta.VolumeID, meta.AttachmentID)
+	}
+	// A Git worktree's subpath is created here, under the same cross-host write
+	// fence as the export itself, because no earlier operation can have made it:
+	// the workspace bootstrap deliberately waits for a proven guest export. The
+	// directory is derived entirely from CP-fenced identity and made with the
+	// same confined openat2 walk the bootstrap uses, so this is the ordering fix
+	// and not a relaxation of the subpath boundary.
+	if meta.GitWorkspaceID != "" {
+		if !juicefsGitRuntimeHealthy(c) {
+			return nil, errors.Join(errors.New("Development JuiceFS Git capability is unavailable"), removeAttachmentFence())
+		}
+		workspace, wErr := ensureJuiceFSGitWorkspace(c, meta.OrganizationID, meta.VolumeID, meta.GitWorkspaceID)
+		if wErr != nil {
+			return nil, errors.Join(wErr, removeAttachmentFence())
+		}
+		workspace.Close()
 	}
 	source, err := openJuiceFSConfinedExport(c, meta)
 	if err != nil {

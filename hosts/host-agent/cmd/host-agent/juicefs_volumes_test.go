@@ -2271,3 +2271,30 @@ func TestJuiceFSGuestUnmountLeavesAnUnwritableBarrierAndAttachRemovesIt(t *testi
 		t.Fatalf("the placeholder is treated as a foreign managed mount: %v", collision)
 	}
 }
+
+// Separate lane databases must never collapse to one bootstrap identity.
+func TestJuiceFSDeploymentLaneIdentity(t *testing.T) {
+	identities := map[string]bool{}
+	for environment, lane := range map[string]string{"development": "dev", "staging": "staging", "production": "prod"} {
+		t.Run(environment, func(t *testing.T) {
+			t.Setenv("PT_JUICEFS_ENVIRONMENT", environment)
+			if juicefsDeploymentLane() != lane {
+				t.Fatal("wrong deployment lane")
+			}
+			identity, err := juicefsMetadataIdentity("postgres://role@metadata/juicefs_" + lane + "?sslmode=verify-full&sslrootcert=/etc/platinum/juicefs-meta-ca.pem&max_open_conns=4&max_idle_conns=1&max_life_time=3600")
+			if err != nil || identities[identity] {
+				t.Fatalf("lane identity lost: %v", err)
+			}
+			identities[identity] = true
+		})
+	}
+	for _, environment := range []string{"", "prod", "Production", "unknown"} {
+		t.Setenv("PT_JUICEFS_ENVIRONMENT", environment)
+		if juicefsDeploymentLane() != "" {
+			t.Fatal("invalid environment accepted")
+		}
+		if _, err := juicefsConfigFromEnv(); err == nil {
+			t.Fatal("invalid environment configured")
+		}
+	}
+}

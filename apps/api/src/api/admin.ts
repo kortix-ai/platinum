@@ -1,3 +1,4 @@
+import { juicefsNamespace, juicefsEnvironmentEnabled } from '../juicefsEnvironment';
 // Admin endpoints under /internal/admin/. All routes return JSON — the React
 // dashboard in apps/web/index.html consumes the .json variants exclusively.
 // The earlier htmx-style HTML fragment endpoints (/hosts, /sandboxes, /billing,
@@ -21,13 +22,14 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, volumesEnabled, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, VOLUME_CAPACITY_HARD_CEILINGS, K } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
 import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
 import { JuicefsHeartbeatMetrics } from './hosts';
 import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
+import { juicefsMetaBackupFreshness } from '../juicefsMetaBackupFreshness';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
@@ -366,13 +368,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
-  // Development-only JuiceFS operator projection. This endpoint intentionally
+  // Lane-specific JuiceFS operator projection. This endpoint intentionally
   // has no metadata URL, database role/credentials, object storage coordinate,
   // host filesystem root, cache directory or tenant file/path. The browser
   // receives only admission state and bounded aggregate health.
   .get('/juicefs.json', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) {
-      return c.json({ development_only: true, state: 'unavailable', reason: 'development_environment_required' });
+    if (!juicefsEnvironmentEnabled()) {
+      return c.json({ environment: null, state: 'unavailable', reason: 'juicefs_environment_required' });
     }
     const [bootstrap] = await db.select({
       state: juicefsFilesystemBootstraps.state,
@@ -385,7 +387,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       updatedAt: juicefsFilesystemBootstraps.updatedAt,
       completedAt: juicefsFilesystemBootstraps.completedAt,
     }).from(juicefsFilesystemBootstraps)
-      .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+      .where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
     const expectedFingerprint = await readyJuicefsConfigFingerprint();
     const expectedBootstrapFingerprint = juicefsBootstrapConfigFingerprint();
     const expectedStorageIdentityHash = bootstrap?.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap.storageIdentityHash)
@@ -671,6 +673,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         (SELECT max(observed_at) FROM juicefs_git_usage_evidence_samples) AS git_billing_evidence_last_observed_at,
         (SELECT count(*)::int FROM juicefs_git_usage_evidence_watermarks WHERE cleanup_confirmed_at IS NOT NULL) AS git_billing_evidence_cleanup_confirmed`);
     const summary = summaryRows?.[0] ?? {};
+    // Read live, on every request, from the backup prefix itself. There is no
+    // stored verdict to go stale and nothing to clear after a fix: a dump that
+    // lands one second before this call is already reported as healthy.
+    const metadataBackup = await juicefsMetaBackupFreshness();
     const uncertain: any = await db.execute(sql`
       SELECT id, kind, state, volume_id, target_volume_id, attachment_id, snapshot_id,
              host_id, attempt, manual_required_at, manual_resolution, created_at, updated_at
@@ -679,7 +685,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ORDER BY updated_at DESC
        LIMIT 50`);
     return c.json({
-      development_only: true,
+      environment: juicefsNamespace(),
       flags: {
         juicefs_volumes_enabled: cfgBool(K.JUICEFS_VOLUMES_ENABLED),
         juicefs_multi_rw_enabled: cfgBool(K.JUICEFS_MULTI_RW_ENABLED),
@@ -702,6 +708,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // host-global health/age—not a URL, database role, bucket or endpoint.
       metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
       object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
+      // Whether this filesystem could be rebuilt at all. The two probes above
+      // answer "are the halves reachable right now"; this answers "if the
+      // metadata half were lost, is there anything to restore it from". A
+      // healthy metadata_database with a missing metadata_backup is object data
+      // that is present and not recoverable.
+      metadata_backup: metadataBackup,
       trash: filesystemTrash,
       expected_fingerprint_recorded: Boolean(expectedFingerprint),
       // The value each host's own fingerprint above is compared against: what
@@ -744,7 +756,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/flags', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     let body: z.infer<typeof JuicefsFlagsBody>;
     try { body = JuicefsFlagsBody.parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
     const auth = c.get('auth'); const actor = auth?.apiKeyId ?? auth?.role ?? 'admin';
@@ -764,7 +776,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/emergency-write-lock', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     let body: { enabled: boolean };
     try { body = z.object({ enabled: z.boolean() }).strict().parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
     const auth = c.get('auth');
@@ -776,7 +788,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/tiers/:tier', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     const tier = c.req.param('tier');
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(tier)) return c.json({ error: 'invalid tier' }, 400);
     let patch: JuicefsLimitPatch;
@@ -790,7 +802,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/orgs/:orgId', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     const orgId = c.req.param('orgId');
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid organization id' }, 400);
     let body: z.infer<typeof JuicefsOrgBody>;
@@ -2676,6 +2688,46 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         remaining_count: usage.remainingCount,
         remaining_gb: usage.remainingGb,
         over_limit: usage.overLimit,
+      },
+    });
+  })
+
+  // The engine-independent capacity policy for one organization, resolved by
+  // the SAME function admission calls, plus what that organization is holding.
+  //
+  // The panel exists so an operator can see the consequence of lowering the
+  // maximum BEFORE a customer does. `over_limit_count` is that consequence:
+  // volumes already larger than the new ceiling. They are untouched — they keep
+  // working, stay attachable, and can still be resized down — but no new volume
+  // may be created at their size, and an operator who cannot see the number
+  // finds that out from a support ticket.
+  //
+  // Read-only, and deliberately no write path of its own: changes go through
+  // the audited generic PUT /internal/admin/config/:key, which records old and
+  // new, so this surface can never become a second, unaudited way to move the
+  // same number.
+  .get('/volume-capacity.json', async (c) => {
+    const orgId = c.req.query('org_id')?.trim();
+    if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
+    const { volumeCapacityUsage } = await import('../volumeCapacity');
+    const usage = await volumeCapacityUsage(orgId);
+    return c.json({
+      org_id: orgId,
+      granted: volumesEnabled(orgId, false),
+      effective: {
+        default_gib: usage.limits.defaultGib,
+        max_gib: usage.limits.maxGib,
+        unit: 'GiB',
+        // Operator-only: which layer supplied max_gib. Never published to a
+        // tenant, who has no action to take on the answer.
+        source: usage.limits.source,
+      },
+      hard_ceilings: VOLUME_CAPACITY_HARD_CEILINGS,
+      usage: {
+        volume_count: usage.volumeCount,
+        total_declared_gib: usage.totalDeclaredGib,
+        largest_gib: usage.largestGib,
+        over_limit_count: usage.overLimitCount,
       },
     });
   })

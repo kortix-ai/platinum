@@ -197,8 +197,10 @@ export function setAuditShipperNudge(fn: () => void) { nudgeAuditShipper = fn; }
 
 export function actorTypeOf(auth: AuthCtx): ActorType {
   if (auth.sessionId) return 'user';
-  if (auth.apiKeyId?.startsWith('bootstrap:') || auth.apiKeyId?.startsWith('bootstrap-cache:')) return 'system';
-  if (auth.hostId || auth.cacheNodeId) return 'system';
+  if (auth.apiKeyId?.startsWith('bootstrap:')
+    || auth.apiKeyId?.startsWith('bootstrap-cache:')
+    || auth.apiKeyId?.startsWith('bootstrap-storage:')) return 'system';
+  if (auth.hostId || auth.cacheNodeId || auth.storageNodeId) return 'system';
   if (auth.apiKeyId) return 'api_key';
   if (auth.role === 'admin') return 'admin_token';
   return 'system';

@@ -336,7 +336,7 @@ validate_capacity() {
     || die "--capacity-bytes exceeds supported maximum ($MAX_CACHE_CAPACITY_BYTES)"
 }
 
-derive_memory_limits() {
+host_total_memory_bytes() {
   local total_bytes=''
   if [ -r /proc/meminfo ]; then
     local total_kib
@@ -348,6 +348,12 @@ derive_memory_limits() {
     total_bytes="$(sysctl -n hw.memsize 2>/dev/null || true)"
   fi
   [[ "$total_bytes" =~ ^[1-9][0-9]*$ ]] || die 'could not inspect host memory'
+  printf '%s\n' "$total_bytes"
+}
+
+derive_memory_limits() {
+  local total_bytes
+  total_bytes="$(host_total_memory_bytes)"
   [ "$total_bytes" -ge 1073741824 ] || die 'cache nodes require at least 1 GiB of RAM'
 
   INDEX_MEMORY_BYTES=$((total_bytes / 4))
@@ -371,10 +377,26 @@ derive_memory_limits() {
   # heartbeat state, and the Go runtime in addition to the index estimate.
   local overhead_bytes=1073741824 upper_bytes=$((total_bytes * 3 / 4))
   [ "$total_bytes" -ge 4294967296 ] || overhead_bytes=$((total_bytes / 4))
-  PROCESS_MEMORY_MAX_BYTES=$((INDEX_MEMORY_BYTES + overhead_bytes))
+
+  # The Go heap only ever holds the index plus request-sized scratch, so the Go
+  # limit stays tied to the index estimate and its clamp. Raising it would just
+  # defer GC on a heap that is nowhere near it.
+  local heap_envelope=$((INDEX_MEMORY_BYTES + overhead_bytes))
+  [ "$heap_envelope" -le "$upper_bytes" ] || heap_envelope=$upper_bytes
+  GO_MEMORY_LIMIT_BYTES=$((heap_envelope * 17 / 20))
+
+  # The cgroup ceiling is a different quantity and must not be derived from the
+  # heap. cgroup v2 charges the PAGE CACHE to this unit, and serving a chunk is
+  # a file read, so the cache is the whole point of the box. Deriving the
+  # ceiling from the index estimate alone capped a 125 GB node at 8.3 GB and
+  # left it reclaiming ~33 times a second against its own memory.high while
+  # ~109 GB sat unused — and because reclaim happens in the allocating task's
+  # context, that lands on the write path. Give the page cache an explicit
+  # share of the box, still under the three-quarters guard.
+  local page_cache_bytes=$((total_bytes / 2))
+  PROCESS_MEMORY_MAX_BYTES=$((heap_envelope + page_cache_bytes))
   [ "$PROCESS_MEMORY_MAX_BYTES" -le "$upper_bytes" ] || PROCESS_MEMORY_MAX_BYTES=$upper_bytes
   PROCESS_MEMORY_HIGH_BYTES=$((PROCESS_MEMORY_MAX_BYTES * 9 / 10))
-  GO_MEMORY_LIMIT_BYTES=$((PROCESS_MEMORY_MAX_BYTES * 17 / 20))
 }
 
 validate_control_plane_url() {

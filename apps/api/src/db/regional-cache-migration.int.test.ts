@@ -512,23 +512,36 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // took that branch first. 1789467736487 > 1789224051632, so that holds.
   // Moved again for 0101 (sandboxes.snap_refs_capture_token): 1789584138742.
   // Moved again for 0102 (sandboxes.billable_since + its state trigger):
-  // 1789663200589. Moved again for 0103, the five multi-region tables
-  // (template_regions, billing_settlement_outbox, billing_settlement_claims,
-  // audit_outbox, region_state): 1789725264833.
+  // 1789663200589.
+  // Moved for 0103 (storage_nodes, storage_node_bootstrap_tokens, and the
+  // api_keys machine binding widened to three columns): 1789749600589.
   //
-  // Those five arrived as five separate migrations on the stacked branches,
-  // numbered 0101-0105 from a base that main has since overtaken twice. They
-  // were REGENERATED as one entry on top of main's head rather than renumbered:
-  // a hand-renumbered snapshot still describes the schema before main's 0101
-  // and 0102, so the next db:gen would read their columns as missing and emit a
-  // DROP. Collapsing is safe because the three settlement migrations were an
-  // iterative create/alter/drop of tables no deployed database outside us-east
-  // had yet, and every statement in the regenerated file is IF NOT EXISTS or a
-  // guarded DO block, so it re-applies as a no-op where they already exist.
+  // Moved again for 0104 (volumes.kind, the customer-facing product word):
+  // 1789772291873. 0103 and 0104 were authored on separate branches from the
+  // same base; the numbers are cosmetic, but the one that lands SECOND must
+  // carry the higher `when`, or drizzle reads it as below the watermark and
+  // skips it in silence.
+  //
+  // Moved for 0105 (volume_barriers, the durability barrier receipt):
+  // 1789787193267, which sits above 0104's.
+  //
+  // Moved for 0106 (cache_generation on storage_nodes, and the same column on
+  // cache_nodes, which schema.ts has declared since the regional cache landed
+  // and no migration ever created): 1789800007221.
+  //
+  // Moved for 0107 (host_cas_tier_hourly + host_cas_tier_cursor, the per-host
+  // CAS chunk-source rollup): 1789812743498.
+  //
+  // Moved for 0108 (volume_billing_intervals / _config_epochs / _usage, the
+  // Volume meter): 1789825084011. Its first draft was
+  // hand-numbered 0101, which now sits far below this watermark and would have
+  // been skipped with exit 0 — the exact silence this pin exists to catch.
+  //
+  // Moved for 0109 (JuiceFS deployment namespace constraints): 1789843756955.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789725264833);
+  expect(finalMigration.folderMillis).toBe(1789921793038);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

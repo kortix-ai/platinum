@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 import { and, asc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemRecoveryEpochs, juicefsHostEnrollments, juicefsVolumeOperations, sandboxes, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
@@ -230,7 +231,7 @@ async function resumeConservativeJuicefsInit(operationId: string) {
   if (!fingerprint) return refuse('juicefs_storage_mismatch', 'JuiceFS storage configuration is unavailable');
   return db.transaction(async (tx) => {
     const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+      .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     if (!epoch || !epoch.rootsFencedAt || !['quiescing', 'repairing', 'reattaching', 'manual_required'].includes(epoch.state)
       || !(await juicefsRecoveryRoundAllowsWork(tx, epoch))) {
       return refuse('juicefs_operation_fence_changed', 'the active filesystem recovery epoch is not eligible');
@@ -352,9 +353,9 @@ async function resumeConservativeJuicefsInit(operationId: string) {
 export async function resumeJuicefsHostJoin(hostId: string, operationId: string) {
   return db.transaction(async (tx) => {
     const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps)
-      .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+      .where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
     const [enrollment] = await tx.select().from(juicefsHostEnrollments).where(and(
-      eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, hostId),
+      eq(juicefsHostEnrollments.namespace, juicefsNamespace()), eq(juicefsHostEnrollments.hostId, hostId),
       eq(juicefsHostEnrollments.operationId, operationId),
     )).limit(1).for('update');
     const [host] = await tx.select().from(hosts).where(and(eq(hosts.id, hostId), eq(hosts.state, 'ready'),
@@ -420,7 +421,7 @@ export async function resumeJuicefsHostJoin(hostId: string, operationId: string)
       .where(and(eq(hostCommands.id, original.id), eq(hostCommands.status, original.status))).returning({ id: hostCommands.id });
     if (!rearmed) return refuse('juicefs_join_recovery_changed', 'original join receipt changed during recovery admission');
     const [updated] = await tx.update(juicefsHostEnrollments).set({ state: 'dispatched', commandId: original.id, attempt: enrollment.attempt + 1, error: null, updatedAt: new Date() })
-      .where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, hostId), eq(juicefsHostEnrollments.operationId, operationId), eq(juicefsHostEnrollments.state, enrollment.state))).returning();
+      .where(and(eq(juicefsHostEnrollments.namespace, juicefsNamespace()), eq(juicefsHostEnrollments.hostId, hostId), eq(juicefsHostEnrollments.operationId, operationId), eq(juicefsHostEnrollments.state, enrollment.state))).returning();
     if (!updated) return refuse('juicefs_join_recovery_changed', 'enrollment changed during recovery admission');
     return { hostId, operationId, commandId: original.id, replayed: false };
   }).then(result => { wakeHost(result.hostId); return result; });

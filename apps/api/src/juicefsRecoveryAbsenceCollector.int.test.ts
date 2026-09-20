@@ -7,6 +7,14 @@ import type { JuicefsRecoveryAbsenceReceipt, JuicefsRecoveryAbsenceRequest } fro
 import { DB_READY, intPg, isDisposableTestDatabaseUrl } from './test/integration';
 import { makeHost } from './test/factories';
 
+// Recovery fixtures below belong to Development; never rely on an ambient lane.
+const priorDeploymentEnvironment = process.env.PT_JUICEFS_ENVIRONMENT;
+beforeAll(() => { process.env.PT_JUICEFS_ENVIRONMENT = 'development'; });
+afterAll(() => {
+  if (priorDeploymentEnvironment === undefined) delete process.env.PT_JUICEFS_ENVIRONMENT;
+  else process.env.PT_JUICEFS_ENVIRONMENT = priorDeploymentEnvironment;
+});
+
 let pg: ReturnType<typeof postgres>;
 let hostA = '', hostB = '', sequence = 0;
 const suffix = `${process.pid}_${Date.now().toString(36)}`;

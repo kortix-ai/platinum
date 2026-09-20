@@ -1078,6 +1078,9 @@ func main() {
 	// A host roll can interrupt the two-path rootfs + stop-snap publication.
 	// Recover or roll it back before command polling can expose a mixed generation.
 	sweepInterruptedSnapshotRestores()
+	// 1.57. Deletes reaped jaildirs off the heartbeat goroutine (see jail_trash.go).
+	// vms-trash is the queue; the loop's boot kick clears what a crash left behind.
+	go func() { defer guard("jailTrash"); jailTrashLoop(ctx) }()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
@@ -1862,6 +1865,16 @@ func heartbeatLoop(ctx context.Context) {
 				// any candidate, causing failed-start when the snapshot
 				// isn't there. Cheap: stat + readdir of one shallow dir.
 				body["snapshotTemplates"] = scanSnapshotTemplates()
+				// Where this host's CAS chunks came from (L1 / L2 / S3 / trash)
+				// plus L2 request outcomes, cumulative since the agent started.
+				// The CP diffs consecutive beats into hourly rows, using
+				// agentInstanceId to spot a restart, so a dropped beat loses
+				// nothing. Separate from `regionalCache` above: that is the L2
+				// client's own view (no L1/S3 split, no timeout split).
+				// Absent when S3 is off — no data, never zero.
+				if casMat != nil {
+					body["casTierTotals"] = cas.TierTotalsSnapshot()
+				}
 			}
 			// Per-host storage breakdown (macOS-style storage panel).
 			// Decoupled from the 30 s tick above because the recursive
@@ -2110,16 +2123,18 @@ func heartbeatLoop(ctx context.Context) {
 					log.Printf("[host-agent] heartbeat: NOT reaping %s — a command is in flight on it", sid)
 					continue
 				}
-				dir := filepath.Join(dataRoot, "vms", sid)
-				if err := os.RemoveAll(dir); err != nil {
+				moved, err := trashJailDir(sid)
+				if err != nil {
 					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
 					continue
 				}
-				releaseStoppedIPHold(sid) // no jaildir, no resume, no claim on the address
-				reaped++
+				releaseStoppedIPHold(sid) // the jaildir has left vms/ (or was already gone): no resume, no claim on the address
+				if moved {
+					reaped++
+				}
 			}
 			if reaped > 0 {
-				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", reaped)
+				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs (moved to vms-trash, deleting in background)", reaped)
 			}
 			for _, name := range resp.ReapTemplates {
 				if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
@@ -2403,7 +2418,9 @@ func pollLoop(ctx context.Context) {
 		//     (our ack got lost instead) must not execute twice.
 		ids := make([]string, 0, len(cmds))
 		fresh := cmds[:0]
+		receivedAt := time.Now()
 		for _, c := range cmds {
+			c.receivedAt = receivedAt
 			ids = append(ids, c.ID)
 			if _, dup := inflightCmds.LoadOrStore(c.ID, struct{}{}); dup {
 				continue
@@ -2483,6 +2500,12 @@ type hostCommand struct {
 	SandboxID *string         `json:"sandbox_id"`
 	Op        string          `json:"op"`
 	Payload   json.RawMessage `json:"payload"`
+	// The control plane's reaper deadline for this command, counted from when
+	// it was picked. Absent from an older control plane; see offload_deadline.go.
+	VisibilityTimeoutS *int64 `json:"visibility_timeout_s,omitempty"`
+	// When this agent first received the command (monotonic). Set by the poll
+	// loop; zero for a command that did not arrive through it.
+	receivedAt time.Time
 }
 
 type templateMaterializeFn func(
@@ -3196,7 +3219,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if s3Client != nil {
 			s3Key = s3Client.Key("archives", p.SandboxID+".tar.zst")
 			t0 := time.Now()
-			etag, n, uerr := s3Client.Upload(context.Background(), archPath, s3Key)
+			uctx, ucancel, derr := offloadUploadContext(c, time.Now())
+			if derr != nil {
+				errMsg = fmt.Sprintf("archive s3 upload: %v", derr)
+				break
+			}
+			etag, n, uerr := s3Client.Upload(uctx, archPath, s3Key)
+			ucancel()
 			if uerr != nil {
 				errMsg = fmt.Sprintf("archive s3 upload: %v", uerr)
 				break
@@ -3247,35 +3276,37 @@ func handle(ctx context.Context, c hostCommand) {
 			S3Key     string `json:"s3Key,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
-		defer unlockSnapshotLifecycle()
-		// Gate the S3 download + tar extract — the failover unarchive storm vector.
-		acquireHeavyOp()
-		defer releaseHeavyOp()
-		archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
-		if _, err := os.Stat(archPath); err != nil {
-			if s3Client == nil || p.S3Key == "" {
-				errMsg = fmt.Sprintf("archive not found locally and no s3 key: %s", archPath)
-				break
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
+			// Gate the S3 download + tar extract — the failover unarchive storm vector.
+			acquireHeavyOp()
+			defer releaseHeavyOp()
+			archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
+			if _, err := os.Stat(archPath); err != nil {
+				if s3Client == nil || p.S3Key == "" {
+					return fmt.Errorf("archive not found locally and no s3 key: %s", archPath)
+				}
+				t0 := time.Now()
+				s3Ctx, s3Cancel := s3RestoreCtx(ctx)
+				n, derr := s3Client.Download(s3Ctx, p.S3Key, archPath)
+				s3Cancel()
+				if derr != nil {
+					return fmt.Errorf("archive s3 download: %w", derr)
+				}
+				log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
+					p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 			}
-			t0 := time.Now()
-			s3Ctx, s3Cancel := s3RestoreCtx(ctx)
-			n, derr := s3Client.Download(s3Ctx, p.S3Key, archPath)
-			s3Cancel()
-			if derr != nil {
-				errMsg = fmt.Sprintf("archive s3 download: %v", derr)
-				break
+			_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
+			out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
-			log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
-				p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
-		}
-		_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+			return nil
+		})
 		if err != nil {
-			errMsg = fmt.Sprintf("unarchive tar: %v: %s", err, string(out))
+			errMsg = err.Error()
 			break
 		}
-		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		if !reserveStoppedIPFromJail(p.SandboxID, jailDir) {
 			// Expected when this address is already live/in-flight. The later
 			// sandbox.start refuses rather than double-allocating, and the CP can
@@ -3285,7 +3316,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Keep the local copy as a hot cache — next archive cycle can re-use
 		// it if nothing changed. S3 is the master, this is just convenience.
 		result = map[string]any{"ok": true}
-		log.Printf("[host-agent] sandbox %s unarchived from %s", p.SandboxID, archPath)
+		log.Printf("[host-agent] sandbox %s unarchive complete (kept local snapshot=%t)", p.SandboxID, keptLocal)
 
 	case "sandbox.backup":
 		// Continuous filesystem backup of a *running* sandbox.
@@ -3648,7 +3679,13 @@ func handle(ctx context.Context, c hostCommand) {
 
 		s3Key := s3Client.Key("backups", p.SandboxID+".tar.zst")
 		uploadStart := time.Now()
-		etag, n, uerr := s3Client.Upload(context.Background(), bkPath, s3Key)
+		uctx, ucancel, derr := offloadUploadContext(c, uploadStart)
+		if derr != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", derr)
+			break
+		}
+		etag, n, uerr := s3Client.Upload(uctx, bkPath, s3Key)
+		ucancel()
 		uploadMs := time.Since(uploadStart).Milliseconds()
 		if uerr != nil {
 			errMsg = fmt.Sprintf("backup s3 upload: %v", uerr)
@@ -4216,6 +4253,10 @@ func handle(ctx context.Context, c hostCommand) {
 		defer startLifecycle.releaseLifecycle()
 		if err != nil {
 			errMsg = err.Error()
+			// A failed fetch never reaches the live stop-snap directory (it is
+			// staged and validated first), so the control plane may replay it.
+			// Older agents omit this and keep their one-shot failure.
+			result = map[string]any{"snapshotRestoreStaged": true}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if startLifecycle.AlreadyRunning {
 			startLifecycle.releaseLifecycle()
@@ -6120,9 +6161,35 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	diskSpec := func(path string) string {
 		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
 	}
+	// A volume disk MUST carry the same device id the hot-attach path sets
+	// (`vol_<volumeID>`, attachVolume in volumes.go), because detachVolume
+	// removes it by exactly that id. Without it `ch-remote remove-device`
+	// answers "Failed to find device corresponding to the given identifier",
+	// the guest unmounts but the device stays plugged, and the control plane
+	// holds the volume `attached` for ever — no other sandbox can have it and
+	// the only way out is deleting the sandbox. The rootfs deliberately keeps
+	// no id: nothing ever detaches it.
+	// And its path is the DERIVED one, checked against what the control plane
+	// supplied, exactly as the hot-attach path does (localVolumeBackingFile in
+	// volumes.go). Cold boot used to plug `v.BackingPath` in verbatim, so a
+	// volume booted with the sandbox was the one case where the file Cloud
+	// Hypervisor wrote through and the file detach fsyncs could differ. A
+	// mismatch refuses the boot rather than handing the guest an unvalidated
+	// path whose pages nothing would ever flush.
+	validatedBacking := make(map[string]string, len(vols))
+	for _, v := range vols {
+		backing, err := localVolumeBackingPath(v.ID, v.BackingPath)
+		if err != nil {
+			return "", fmt.Errorf("volume %s: %w", v.ID, err)
+		}
+		validatedBacking[v.ID] = backing
+	}
+	volumeDiskSpec := func(v volumeAttach) string {
+		return diskSpec(validatedBacking[v.ID]) + ",id=" + chVolumeDeviceID(v.ID)
+	}
 	diskArgs := []string{diskSpec(overlayPath)}
 	for _, v := range vols {
-		diskArgs = append(diskArgs, diskSpec(v.BackingPath))
+		diskArgs = append(diskArgs, volumeDiskSpec(v))
 	}
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)

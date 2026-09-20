@@ -1,0 +1,1 @@
+5	PASS	host-agent restarted and came back active; the attachment stayed/returned 'attached'; the guest mount survived with sha256 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 unchanged; every sandbox on that host kept its state

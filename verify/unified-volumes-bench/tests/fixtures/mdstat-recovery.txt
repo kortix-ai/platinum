@@ -1,0 +1,6 @@
+Personalities : [raid1]
+md0 : active raid1 nvme1n1p3[2] nvme0n1p3[0]
+      1874716672 blocks super 1.2 [2/1] [U_]
+      [>....................]  recovery =  0.9% (17920000/1874716672) finish=310.1min speed=99728K/sec
+
+unused devices: <none>
