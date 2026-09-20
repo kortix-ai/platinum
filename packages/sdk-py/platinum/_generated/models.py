@@ -1269,11 +1269,11 @@ class Volume(BaseModel):
     mount_path: str | None = None
     attachment_count: conint(ge=0) | None = None
     attachments: list[VolumeAttachment] | None = None
-    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.')
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero.')
     inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
-    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count.')
-    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift.')
-    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift.')
+    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume.')
+    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed.')
+    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed.')
     usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
     generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
     write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')
