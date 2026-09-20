@@ -75,6 +75,23 @@ const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
 // minted or consumed. It is NOT a fleet total — it is what one node may claim.
 export const STORAGE_NODE_MAX_CAPACITY_BYTES = 1_000_000_000_000_000;
 export const STORAGE_NODE_CAPACITY_SCHEMA = z.number().int().positive().max(STORAGE_NODE_MAX_CAPACITY_BYTES);
+/**
+ * The smallest capacity a node may be enrolled with. Mirrors the installer's
+ * STORAGE_MIN_CAPACITY_BYTES, which is the floor its plan-field gate already
+ * applies to a typed capacity_bytes; installStorageNodeSh.guards.test.ts pins
+ * the two together. It matters on the max path, where the number is computed
+ * rather than typed and a technically-positive pool of a few kilobytes must
+ * refuse rather than enroll.
+ */
+export const STORAGE_NODE_MIN_CAPACITY_BYTES = 1_000_000;
+/**
+ * The sentinel an approval sends in place of a number to mean "claim this
+ * machine's usable maximum". It is resolved to an integer HERE, from the
+ * inventory the box already reported, and the box resolves it again from live
+ * free space when it applies the plan — the two land on the same integer by
+ * construction (see usableDirectoryCapacityBytes).
+ */
+export const STORAGE_NODE_CAPACITY_MAX = 'max' as const;
 
 // A plan approved against a token about to expire strands a half-prepared
 // disk: the box re-verifies the fingerprint and formats, which can take longer
@@ -281,6 +298,10 @@ function planFieldsForBox(plan: Record<string, unknown>, endpoint: string): Reco
     target_kind: targetKind,
     service_kind: plan.service_kind,
     listen: listenFromEndpoint(endpoint),
+    // Only ever emitted as 'max'. A plan that named a number says nothing here,
+    // so an installer that predates the sentinel reads the same plan it always
+    // did rather than a field it would refuse.
+    ...(plan.capacity_mode === 'max' ? { capacity_mode: 'max' } : {}),
   };
   if (targetKind === 'directory') {
     return { ...common, mount: plan.mount, data_root: plan.data_root };
@@ -368,6 +389,128 @@ function deviceCarriesForeignSignature(device: any, expectedFilesystemLabel: str
   const label = String(device?.fs_label ?? '').trim();
   if (partitionTable === '' && fstype === 'ext4' && label !== '' && label === expectedFilesystemLabel) return false;
   return true;
+}
+
+/**
+ * THE headroom rule for a directory-mode storage node, on this side of the
+ * wire. One function, because there is only one rule.
+ *
+ *     usable = avail + ours - min_free_gib GiB - floor(size * min_free_pct/100)
+ *
+ * This is `usable_directory_capacity_bytes` in
+ * infra/scripts/install-storage-node.sh, restated in TypeScript, and it has to
+ * land on the SAME INTEGER for the same inputs: the box recomputes it from live
+ * free space when it applies the plan, and a control plane that rounds the
+ * other way either strands the last bytes of a pool or approves a capacity the
+ * box then clamps. The shell computes the margin as q*pct + floor(r*pct/100)
+ * over size = 100q + r purely to avoid overflowing a 64-bit intermediate; that
+ * is exactly floor(size*pct/100), which is what Math.floor gives here.
+ *
+ * `ours` — bytes the node's own data root already holds — is always 0 on this
+ * side: at approval time there is no node yet. The box credits it back so a
+ * re-run is idempotent rather than ratcheting the capacity down.
+ *
+ * May return zero or a negative number: a filesystem smaller than the reserve
+ * has no pool at all, and saying so is the caller's job, not a clamp to zero
+ * that would read as "nothing free right now".
+ */
+export function usableDirectoryCapacityBytes(
+  fsSizeBytes: number,
+  fsAvailBytes: number,
+  headroom: { minFreeGiB: number; minFreePct: number },
+  oursBytes = 0,
+): number {
+  const reserve = headroom.minFreeGiB * 1024 ** 3;
+  const margin = Math.floor((fsSizeBytes * headroom.minFreePct) / 100);
+  return fsAvailBytes + oursBytes - reserve - margin;
+}
+
+/**
+ * The headroom rule to apply to an inventory.
+ *
+ * The box REPORTS the rule it computed its own `usable_bytes` under, and that
+ * report wins: the installer's two constants are static in a file served
+ * byte-verbatim, so a control plane whose `limits.storage_node_min_free_*` have
+ * been tuned away from the defaults would otherwise compute a number the box
+ * will not reproduce — which is precisely the disagreement a max-mode approval
+ * cannot afford. The configured limits are the fallback for a box that predates
+ * the field, and installStorageNodeSh.guards.test.ts keeps the defaults and the
+ * script's constants pinned together.
+ */
+export function inventoryHeadroom(inventory: unknown): { minFreeGiB: number; minFreePct: number } {
+  const reported = (inventory as any)?.headroom;
+  const gib = reported?.min_free_gib;
+  const pct = reported?.min_free_pct;
+  if (typeof gib === 'number' && Number.isFinite(gib) && gib >= 0
+    && typeof pct === 'number' && Number.isFinite(pct) && pct >= 0 && pct < 100) {
+    return { minFreeGiB: gib, minFreePct: pct };
+  }
+  return {
+    minFreeGiB: cfgNumber(K.STORAGE_NODE_MIN_FREE_GIB),
+    minFreePct: cfgNumber(K.STORAGE_NODE_MIN_FREE_PCT),
+  };
+}
+
+/**
+ * What a capacity_bytes of "max" resolves to for one mount of one inventory:
+ * the most that filesystem can spare with BOTH reserves held back. Null when
+ * the mount was never reported, is read-only, or has no pool worth enrolling.
+ *
+ * Deliberately recomputed from the reported size and avail rather than read
+ * straight out of `filesystems[].usable_bytes`: the recompute is what PROVES
+ * the two sides agree, and it is the same arithmetic the box will run again on
+ * the hardware. When the box reported a usable_bytes at all, the two are equal.
+ */
+export function directoryCapacityMaxBytes(inventory: unknown, mount: string): number | null {
+  const filesystems = (inventory as any)?.filesystems;
+  const list = Array.isArray(filesystems) ? filesystems : [];
+  const fs = list.find((f: any) => f?.mount === mount);
+  if (!fs || fs.read_only) return null;
+  const size = Number(fs.size_bytes);
+  const avail = Number(fs.avail_bytes);
+  if (!Number.isFinite(size) || !Number.isFinite(avail)) return null;
+  const usable = usableDirectoryCapacityBytes(Math.floor(size), Math.floor(avail), inventoryHeadroom(inventory));
+  if (usable < STORAGE_NODE_MIN_CAPACITY_BYTES || usable > STORAGE_NODE_MAX_CAPACITY_BYTES) return null;
+  return usable;
+}
+
+/**
+ * The most a box may report at register, given the plan it was approved for.
+ *
+ * Ordinarily the approved capacity: the box measures a filesystem it just made
+ * and may land a little under, never over. For a max-mode directory plan the
+ * box resolves its own number, so the bound is the reported size of the
+ * filesystem the plan named instead — anything larger is not a measurement.
+ */
+export function registerCapacityCeiling(plan: unknown, inventory: unknown, approvedBytes: number): number {
+  const p = plan as Record<string, unknown> | null;
+  if (!p || p.capacity_mode !== 'max' || p.target_kind !== 'directory') return approvedBytes;
+  const filesystems = (inventory as any)?.filesystems;
+  const list = Array.isArray(filesystems) ? filesystems : [];
+  const fs = list.find((f: any) => f?.mount === p.mount);
+  const size = Number(fs?.size_bytes);
+  if (!Number.isFinite(size) || size <= 0) return approvedBytes;
+  return Math.max(approvedBytes, Math.floor(size));
+}
+
+/**
+ * Every mount of an inventory that could host a directory-mode node, with the
+ * capacity a max-mode approval would give it. This is what the panel prefills
+ * the capacity field from, so the DEFAULT an operator sees is the number the
+ * box will accept rather than a round number they had to invent — the stranded
+ * ~130 GB on a 933 GiB root was nothing but the gap between the two.
+ */
+export function directoryCapacityProposals(inventory: unknown): Array<{ mount: string; capacity_bytes: number }> {
+  const filesystems = (inventory as any)?.filesystems;
+  const list = Array.isArray(filesystems) ? filesystems : [];
+  const out: Array<{ mount: string; capacity_bytes: number }> = [];
+  for (const fs of list) {
+    const mount = typeof fs?.mount === 'string' ? fs.mount : null;
+    if (!mount) continue;
+    const capacity = directoryCapacityMaxBytes(inventory, mount);
+    if (capacity !== null) out.push({ mount, capacity_bytes: capacity });
+  }
+  return out;
 }
 
 /**
@@ -641,7 +784,12 @@ const TokenBody = z.object({
 // a service it does not.
 const PlanCommon = {
   endpoint: z.string().trim().min(1).max(512),
-  capacity_bytes: STORAGE_NODE_CAPACITY_SCHEMA,
+  // A number, or the literal 'max' — "claim this machine's usable maximum".
+  // The sentinel is only meaningful for a directory target (a device target is
+  // formatted whole and its capacity IS the disk), and it is resolved to an
+  // integer against the reported inventory before anything is stored, so a
+  // plan never carries the word into the database or onto the box.
+  capacity_bytes: z.union([STORAGE_NODE_CAPACITY_SCHEMA, z.literal(STORAGE_NODE_CAPACITY_MAX)]),
   // Headroom carved out of capacity that the placer will never spend. Defaults
   // to zero — a dedicated device has nothing to leave room for.
   reserved_bytes: z.number().int().nonnegative().max(STORAGE_NODE_MAX_CAPACITY_BYTES).default(0),
@@ -693,10 +841,18 @@ const PlanBody = z.discriminatedUnion('target_kind', [PlanDeviceBody, PlanDirect
   // it. Checked here as well as by the CHECK constraint because the constraint
   // fires at register, after the disk has been prepared, and this fires at
   // approval, before anything is touched.
-  if (body.reserved_bytes >= body.capacity_bytes) {
+  if (typeof body.capacity_bytes === 'number' && body.reserved_bytes >= body.capacity_bytes) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom, path: ['reserved_bytes'],
       message: 'reserved_bytes must be less than capacity_bytes — a node whose whole budget is headroom can never be placed on',
+    });
+  }
+  // The same check against a 'max' capacity needs the inventory to resolve the
+  // number, so it is re-applied in the route once that resolution has happened.
+  if (body.capacity_bytes === STORAGE_NODE_CAPACITY_MAX && body.target_kind !== 'directory') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom, path: ['capacity_bytes'],
+      message: "capacity_bytes 'max' applies to a directory target only — a device target is formatted whole and its capacity is the disk",
     });
   }
   if (body.target_kind === 'device') {
@@ -842,6 +998,12 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       install_stage: r.installStage,
       install_stage_at: r.installStageAt?.toISOString() ?? null,
       inventory: r.inventory,
+      // What a directory-mode approval should PREFILL its capacity field with,
+      // per reported mount: the most that filesystem can spare under both
+      // reserves, which is what an approval of 'max' resolves to. Offered so
+      // the default an operator sees is the box's own maximum rather than a
+      // round number they had to invent and that strands the difference.
+      capacity_proposals: directoryCapacityProposals(r.inventory),
       inventory_source_ip: r.inventorySourceIp,
       inventory_reported_at: r.inventoryReportedAt?.toISOString() ?? null,
       expires_at: r.expiresAt.toISOString(),
@@ -1004,9 +1166,11 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       | { kind: 'mount_not_reported' }
       | { kind: 'read_only_mount' }
       | { kind: 'capacity_exceeds_available' }
+      | { kind: 'capacity_max_unresolvable' }
+      | { kind: 'reserved_exceeds_capacity'; capacityBytes: number }
       | { kind: 'data_root_is_mount_point' }
       | { kind: 'conflict'; message: string }
-      | { kind: 'ok'; nodeId: string; supersedes: string | null; row: typeof storageNodeBootstrapTokens.$inferSelect };
+      | { kind: 'ok'; nodeId: string; supersedes: string | null; capacityBytes: number; capacityMode: 'plan' | 'max'; row: typeof storageNodeBootstrapTokens.$inferSelect };
 
     const outcome: PlanOutcome = await db.transaction(async (tx): Promise<PlanOutcome> => {
       const [tokenRow] = await tx.select().from(storageNodeBootstrapTokens)
@@ -1024,6 +1188,27 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       if (tokenRow.expiresAt.getTime() - now.getTime() < MIN_PLAN_TTL_MS) return { kind: 'expiring_soon' };
       if (tokenRow.plan) return { kind: 'already_planned' };
       if (!tokenRow.inventory) return { kind: 'no_inventory' };
+
+      // 'max' stops being a sentinel here. Every check below, the stored plan,
+      // the audit entry and the box all see one integer — the one this
+      // filesystem can spare, computed with the same rule the box will apply
+      // again on the hardware.
+      const capacityMode = body.capacity_bytes === STORAGE_NODE_CAPACITY_MAX ? 'max' as const : 'plan' as const;
+      let capacityBytes: number;
+      if (body.capacity_bytes === STORAGE_NODE_CAPACITY_MAX) {
+        // The union's refinement already refused 'max' on a device target.
+        const resolved = body.target_kind === 'directory'
+          ? directoryCapacityMaxBytes(tokenRow.inventory, body.mount)
+          : null;
+        if (resolved === null) return { kind: 'capacity_max_unresolvable' };
+        capacityBytes = resolved;
+      } else {
+        capacityBytes = body.capacity_bytes;
+      }
+      // Re-applied against the resolved number: the parse-time copy of this
+      // check can only see a capacity that was typed.
+      if (body.reserved_bytes >= capacityBytes) return { kind: 'reserved_exceeds_capacity', capacityBytes };
+
       if (body.target_kind === 'device') {
         const device = inventoryPlanDevice(tokenRow.inventory, body);
         if (!device) return { kind: 'device_not_in_inventory' };
@@ -1047,7 +1232,7 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       const effectivePort = effectiveEndpointPort(endpoint);
       if (effectivePort < MIN_UNPRIVILEGED_PORT) return { kind: 'endpoint_privileged_port', port: effectivePort };
       if (body.target_kind === 'directory') {
-        const issue = directoryPlanIssue(body, tokenRow.inventory);
+        const issue = directoryPlanIssue({ ...body, capacity_bytes: capacityBytes }, tokenRow.inventory);
         if (issue) return { kind: issue };
       }
 
@@ -1103,6 +1288,12 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
         // could see half of what it was approved for.
         service_kind: body.service_kind,
         reserved_bytes: body.reserved_bytes,
+        // How the capacity was decided, carried to the box verbatim. 'max'
+        // means the number beside it is this control plane's reading of the
+        // inventory and the box is to resolve its own from live free space;
+        // absent (every plan approved before the sentinel existed) means the
+        // number is the plan and the box may only clamp it down.
+        ...(capacityMode === 'max' ? { capacity_mode: 'max' as const } : {}),
         ...(body.zone ? { zone: body.zone } : {}),
         ...(body.failure_domain ? { failure_domain: body.failure_domain } : {}),
       };
@@ -1112,7 +1303,7 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       // already serializes concurrent approvals of the SAME node, so this is
       // defence in depth — the same shape as /register's claim UPDATE.
       const [updated] = await tx.update(storageNodeBootstrapTokens).set({
-        endpoint, capacityBytes: body.capacity_bytes, weight: body.weight,
+        endpoint, capacityBytes, weight: body.weight,
         plan, planApprovedAt: now, planApprovedBy: auth.userId ?? 'admin-token',
       }).where(and(
         eq(storageNodeBootstrapTokens.id, tokenId),
@@ -1121,7 +1312,7 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
         gt(storageNodeBootstrapTokens.expiresAt, now),
       )).returning();
       if (!updated) return { kind: 'already_planned' };
-      return { kind: 'ok', nodeId, supersedes, row: updated };
+      return { kind: 'ok', nodeId, supersedes, capacityBytes, capacityMode, row: updated };
     });
 
     switch (outcome.kind) {
@@ -1159,6 +1350,14 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       case 'mount_not_reported': return c.json({ error: 'the selected mount is not present in the reported filesystems' }, 400);
       case 'read_only_mount': return c.json({ error: 'the selected filesystem is read-only' }, 400);
       case 'capacity_exceeds_available': return c.json({ error: 'capacity_bytes exceeds 70% of the reported available bytes on that filesystem' }, 400);
+      case 'capacity_max_unresolvable': return c.json({
+        error: "capacity_bytes 'max' cannot be resolved for that mount",
+        detail: 'the mount is absent from the reported filesystems, is read-only, or can spare nothing once the absolute floor and the percentage margin are held back — approve a different mount, or a box with room on it',
+      }, 400);
+      case 'reserved_exceeds_capacity': return c.json({
+        error: 'reserved_bytes must be less than capacity_bytes — a node whose whole budget is headroom can never be placed on',
+        capacity_bytes: outcome.capacityBytes,
+      }, 400);
       case 'data_root_is_mount_point': return c.json({ error: 'data_root must be a dedicated subdirectory, not a mount point' }, 400);
       case 'conflict': return c.json({ error: outcome.message }, 409);
     }
@@ -1166,7 +1365,8 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
     await audit(c, 'storage_node.enrollment_plan_approved', {
       sync: true, resourceType: 'storage_node', resourceId: outcome.nodeId,
       metadata: {
-        token_id: tokenId, endpoint, capacity_bytes: body.capacity_bytes,
+        token_id: tokenId, endpoint, capacity_bytes: outcome.capacityBytes,
+        capacity_mode: outcome.capacityMode,
         reserved_bytes: body.reserved_bytes, weight: body.weight,
         service_kind: body.service_kind, target_kind: body.target_kind,
         ...(body.zone ? { zone: body.zone } : {}),
@@ -1191,7 +1391,10 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       // panel can say so on the approval it just took, rather than the operator
       // discovering the row is gone afterwards.
       supersedes: outcome.supersedes,
-      capacity_bytes: body.capacity_bytes,
+      capacity_bytes: outcome.capacityBytes,
+      // 'max' when the number above was resolved from the box's own inventory
+      // rather than typed by the operator.
+      capacity_mode: outcome.capacityMode,
       reserved_bytes: body.reserved_bytes,
       service_kind: body.service_kind,
       weight: body.weight,
@@ -1825,6 +2028,7 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
           endpoint: storageNodeBootstrapTokens.endpoint,
           capacityBytes: storageNodeBootstrapTokens.capacityBytes,
           plan: storageNodeBootstrapTokens.plan,
+          inventory: storageNodeBootstrapTokens.inventory,
         }).from(storageNodeBootstrapTokens).where(and(
           eq(storageNodeBootstrapTokens.id, tokenId),
           eq(storageNodeBootstrapTokens.nodeId, auth.storageNodeId!),
@@ -1848,11 +2052,24 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
         // exact equality would turn the panel's normal "whole device" default
         // into a token-consuming 409 after the array had already been formatted.
         // The box may report less than the approved ceiling, never more.
-        if (configured.endpoint !== attestedEndpoint || body.capacity_bytes > configured.capacityBytes) {
+        //
+        // A max-mode plan is the one case where MORE is the approved outcome:
+        // the admin approved "whatever this box can spare", the number stored
+        // beside it is only this control plane's reading of an inventory that
+        // is minutes old, and free space can legitimately have grown since.
+        // The ceiling is then the physical size of the filesystem the plan
+        // named — a box may resolve its own capacity, but it cannot invent a
+        // disk, and the reserve and the margin are enforced where they are
+        // measurable, on the box. Falls back to the stored number when the
+        // inventory cannot answer, which never widens the check.
+        const capacityCeiling = registerCapacityCeiling(configured.plan, configured.inventory, configured.capacityBytes);
+        if (configured.endpoint !== attestedEndpoint || body.capacity_bytes > capacityCeiling) {
           return {
             kind: 'topology-mismatch' as const,
             expectedEndpoint: configured.endpoint,
-            expectedCapacityBytes: configured.capacityBytes,
+            // The ceiling that was actually applied, which is the approved
+            // number on every plan but a max-mode one.
+            expectedCapacityBytes: capacityCeiling,
             expectedServiceKind: approvedServiceKind,
           };
         }
