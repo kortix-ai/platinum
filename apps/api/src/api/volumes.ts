@@ -994,7 +994,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const leaseId = `jflease_${ulid()}`;
       const ownerHostId = bootstrap!.bootstrapOwnerHostId ?? candidate.id;
       const commandId = await enqueueHostCommand({ hostId: ownerHostId, sandboxId: null, op: 'volume.juicefs_bootstrap', payload: { bootstrapNamespace: juicefsNamespace(), bootstrapFingerprint: bootstrapConfigFingerprint, leaseId, operationId: replay.row.id } }, tx);
-      const [operation] = await tx.update(juicefsVolumeOperations).set({ commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+      const [operation] = await tx.update(juicefsVolumeOperations).set({ hostId: ownerHostId, commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
       await tx.update(juicefsFilesystemBootstraps).set({ state: 'formatting', bootstrapOwnerHostId: ownerHostId, leaseId, leaseExpiresAt: new Date(Date.now() + 10 * 60_000), error: null, updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
       return { kind: 'ok' as const, operation: operation!, hostId: ownerHostId };
       });
