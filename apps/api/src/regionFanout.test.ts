@@ -16,9 +16,11 @@ process.env.PT_REGION = 'eu-west';
 
 const realConfig = await import('./config');
 let regionMap: Record<string, any> = {};
+let pickerFanout = true;
 mock.module('./config', () => ({
   ...realConfig,
   cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
+  cfgBool: (key: string) => (key === realConfig.K.REGION_PICKER_FANOUT ? pickerFanout : (realConfig.cfgBool as any)(key)),
 }));
 const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible, mergeSiblingRegions, __resetSiblingRegionsCacheForTests, SIBLING_REGIONS_FAIL_TTL_MS } = await import('./regionFanout');
 const { PROXY_HEADER } = await import('./crossRegionProxy');
@@ -125,7 +127,7 @@ describe('merging', () => {
 // and hides every other region as "nothing placeable". Left alone, GET
 // /v1/regions offers whichever region the client happened to reach.
 describe('the region picker shows the whole fleet', () => {
-  beforeEach(() => __resetSiblingRegionsCacheForTests());
+  beforeEach(() => { __resetSiblingRegionsCacheForTests(); pickerFanout = true; });
 
   const reply = (rows: any[], status = 200) => {
     globalThis.fetch = (async () => ({
@@ -180,6 +182,21 @@ describe('the region picker shows the whole fleet', () => {
     await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
     await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
     expect(calls).toBe(1);
+  });
+
+  test('OFF by default: a region this control plane cannot place into is not advertised', async () => {
+    // The picker's promise is "you can ask for this region", and create does NOT
+    // route cross-region — crossRegionProxy covers /v1/sandboxes/:id/* only. So
+    // advertising a merely-reachable region turns it into a no-capacity refusal
+    // for whoever picks it. Production already lists us-east in
+    // placement.regions; this gate is the only thing standing between that and
+    // a customer-visible 503 on the deploy that lands the merge.
+    pickerFanout = false;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; return { ok: true, status: 200, json: async () => [{ region: 'us-east' }] }; }) as any;
+    const out = await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
+    expect(calls).toBe(0);
+    expect(out.map((r: any) => r.region)).toEqual(['eu-west']);
   });
 
   test('the fan-out target answers for itself and never fans out again', async () => {
