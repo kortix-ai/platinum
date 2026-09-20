@@ -59,22 +59,35 @@ export type LedgerRow = { hash: string; created_at: number };
  * other absence is 'unapplied': the migrator did not run, or ran against a
  * different tree, and that needs a human rather than a timestamp.
  */
+/** MIGRATIONS WHOSE .sql FILE WAS EDITED AFTER IT HAD ALREADY RUN.
+ *
+ *  Such an entry can never match by hash again on any database that applied the
+ *  original, so it would be reported as never-applied forever — and once the
+ *  skip gate blocks, it refuses every deploy on every one of those databases.
+ *  The statements ran; nothing re-runs; there is nothing to fix in the schema.
+ *
+ *  This is a LIST, not a heuristic, on purpose. The obvious inference — "the
+ *  ledger has a row at this entry's own `when`, so it ran" — is wrong: two
+ *  migrations can share a `when`, and an entry that merely TIES the watermark
+ *  set by a different migration is a real skip (see the strict-`>` test). A
+ *  wrong inference here hands back a green deploy for a migration that never
+ *  ran, which is the exact failure this file was written for.
+ *
+ *  Adding a tag here is a deliberate, reviewable act. Nothing should ever be
+ *  added going forward: db-migrations' immutability job refuses a merged
+ *  migration that changes.
+ *
+ *    0004_sandbox_name — rewritten by a7af9a2d, the comment sweep that
+ *    de-anchored Platinum's internals from Daytona, long after every database
+ *    had applied it. Found when the blocking gate refused a dev deploy.
+ */
+export const KNOWN_HASH_DRIFT = new Set<string>(['0004_sandbox_name']);
+
 export function unapplied(
   entries: Entry[],
   ledger: LedgerRow[],
 ): { tag: string; when: number; reason: 'below-watermark' | 'unapplied' | 'hash-drift'; watermark: number | null }[] {
   const applied = new Set(ledger.map((r) => r.hash));
-  // A migration IS recorded under its own `when` but with a different hash when
-  // the .sql file was edited after it ran. That is real — 0004_sandbox_name was
-  // rewritten by a comment sweep (a7af9a2d) long after every database had
-  // applied it — but it is not a skip: the statements ran, the schema has them,
-  // and no re-run will ever change that. Matching on hash alone reports it as
-  // never applied, forever, on every database that predates the edit.
-  //
-  // The ledger stores created_at = the entry's `when`, so the two cases are
-  // distinguishable: a row at this `when` means it ran (and the file drifted);
-  // no row at all means it did not.
-  const appliedWhen = new Set(ledger.map((r) => Number(r.created_at)));
   // The watermark drizzle reads is over the WHOLE ledger, not over this tree:
   // `order by created_at desc limit 1`. A row from a migration that is not in
   // this journal still raises it, which is exactly the cross-branch case.
@@ -84,7 +97,7 @@ export function unapplied(
     .map((e) => ({
       tag: e.tag,
       when: e.when,
-      reason: appliedWhen.has(e.when)
+      reason: KNOWN_HASH_DRIFT.has(e.tag)
         ? ('hash-drift' as const)
         : watermark !== null && watermark >= e.when ? ('below-watermark' as const) : ('unapplied' as const),
       watermark,
