@@ -445,6 +445,32 @@ export const juicefsVolumeOperationsRoute = new Hono<{ Variables: { auth: AuthCt
     return c.json({ ...publicJuicefsOperation(row!), poll_after_ms: publicJuicefsOperationSettled(row!) ? null : 500 });
   });
 
+/**
+ * Does this `sandbox_id` name a row at all?
+ *
+ * Detach takes a sandbox id, and a name that resolves to nothing is a 404 here
+ * for the same reason the volume id one line into the handler is: every
+ * neighbouring route answers 404 for a resource that does not exist, and attach
+ * already answers 404 `sandbox not found` for this very field. Detach instead
+ * let the request fall through to body validation and answered 400, telling the
+ * caller their request was malformed when it was well formed and simply pointed
+ * at something that is not there.
+ *
+ * ABSENT, not soft-deleted. A sandbox that was deleted while a volume was still
+ * attached keeps its row, and detaching that leftover is the documented way a
+ * tenant frees the volume again — so a soft-deleted sandbox stays exactly as it
+ * was (409, with its state), and only a row that does not exist is a 404.
+ *
+ * This never relaxes validation: a missing, non-string or empty `sandbox_id`
+ * never reaches the lookup, and the full body schema still rejects everything
+ * else with 400.
+ */
+async function detachSandboxAbsent(auth: AuthCtx, sandboxId: string): Promise<boolean> {
+  const [row] = await db.select({ id: sandboxes.id }).from(sandboxes)
+    .where(and(eq(sandboxes.id, sandboxId), orgScope(auth, sandboxes))).limit(1);
+  return !row;
+}
+
 function volumeReadableForOrg(row: Pick<typeof volumes.$inferSelect, 'orgId' | 'type' | 'driver'>, isAdmin: boolean): boolean {
   const driver = volumeDriver(row);
   // Gates control new admission and discovery before a resource exists. Once
@@ -2654,6 +2680,16 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    // Resolve the sandbox the caller named before the rest of the body is
+    // validated, in the same order this handler already resolves the volume id.
+    // See detachSandboxAbsent: a well-formed id that names nothing is a 404,
+    // malformed input is still a 400, and a soft-deleted sandbox is untouched.
+    if (volumeDriver(v) === 'juicefs' || v.type === 'shared') {
+      const ref = z.object({ sandbox_id: z.string().min(1) }).safeParse(await c.req.json().catch(() => ({})));
+      if (ref.success && await detachSandboxAbsent(auth, ref.data.sandbox_id)) {
+        return c.json({ error: 'sandbox not found', sandbox_id: ref.data.sandbox_id }, 404);
+      }
+    }
     if (volumeDriver(v) === 'juicefs') {
       const body = z.object({ sandbox_id: z.string().min(1), mount_path: z.string().min(2) }).parse(await c.req.json().catch(() => ({})));
       let idempotencyKey: string;
