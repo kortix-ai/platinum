@@ -1,11 +1,16 @@
-// PUT /v1/sandboxes/:id/files?atomic=true — the atomic whole-file replace.
+// PUT /v1/sandboxes/:id/files/atomic — the atomic whole-file replace.
+//
+// Its OWN route, not a flag on PUT /:id/files, and that is the load-bearing
+// part: a query parameter is ignored by a control plane that predates it, so a
+// client asking an older CP for an atomic replace would get the in-place write
+// it was trying to avoid, and a 200. A route either exists or 404s.
 //
 // Three things have to hold, and only the first is about the happy path:
-//   1. atomic=true reaches the guest as the replace_file verb.
+//   1. the atomic route reaches the guest as the replace_file verb.
 //   2. an agent that predates the verb produces a 409 the caller can act on,
 //      never a 500 and never a quiet fall back to the in-place write.
-//   3. a request without the flag is EXACTLY the request it was before, down to
-//      the arguments writeFileStream is called with and the response body.
+//   3. PUT /:id/files is EXACTLY the request it was before, down to the
+//      arguments writeFileStream is called with and the response body.
 import { afterAll, beforeEach, expect, mock, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -65,14 +70,16 @@ beforeEach(() => {
   writeImpl = async () => {};
 });
 
-const put = (query: string, body: string) =>
-  app.request(`/sbx_s/files?${query}`, { method: 'PUT', body, headers: { 'content-length': String(body.length) } });
+const put = (route: string, query: string, body: string) =>
+  app.request(`/sbx_s/${route}?${query}`, { method: 'PUT', body, headers: { 'content-length': String(body.length) } });
+const putAtomic = (body: string) => put('files/atomic', 'path=/tmp/up', body);
+const putPlain = (body: string) => put('files', 'path=/tmp/up', body);
 
 /** The options object writeFileStream was called with (9th argument). */
 const optsOf = (call: WriteCall) => call.args[8];
 
-test('atomic=true asks for the replace, and the reply says so', async () => {
-  const res = await put('path=/tmp/up&atomic=true', 'hello world');
+test('the atomic route asks for the replace, and the reply says so', async () => {
+  const res = await putAtomic('hello world');
   expect(res.status).toBe(200);
   expect(await res.json()).toEqual({ ok: true, size: 11, mode: '644', atomic: true });
   expect(writeCalls).toHaveLength(1);
@@ -81,7 +88,7 @@ test('atomic=true asks for the replace, and the reply says so', async () => {
 });
 
 test('a plain PUT is byte-for-byte the request it always was', async () => {
-  const res = await put('path=/tmp/up', 'hello world');
+  const res = await putPlain('hello world');
   expect(res.status).toBe(200);
   // No `atomic` key at all — a client parsing this response strictly must not
   // start seeing a new field because the flag exists.
@@ -93,13 +100,36 @@ test('a plain PUT is byte-for-byte the request it always was', async () => {
   expect(opts).toEqual({ atomic: false });
 });
 
-test('anything other than the literal true is not an atomic write', async () => {
-  for (const value of ['1', 'True', 'yes', '']) {
+test('an atomic= query parameter on the plain route buys nothing', async () => {
+  // The flag is not the mechanism and never was: whatever it says, PUT /files
+  // is the in-place write. A client that wants the replace has to reach a route
+  // an older control plane does not have.
+  for (const value of ['true', '1', 'True']) {
     writeCalls.length = 0;
-    const res = await put(`path=/tmp/up&atomic=${value}`, 'hello world');
+    const res = await put('files', `path=/tmp/up&atomic=${value}`, 'hello world');
     expect(res.status).toBe(200);
     expect(optsOf(writeCalls[0])).toEqual({ atomic: false });
+    expect(await res.json()).toEqual({ ok: true, size: 11, mode: '644' });
   }
+});
+
+test('the atomic route keeps every guard the plain route has', async () => {
+  // One handler, two routes: the path checks, the Content-Length checks and the
+  // spool all have to be the same on both, not re-implemented for the new one.
+  const nul = await app.request('/sbx_s/files/atomic?path=/tmp/a%00b', { method: 'PUT', body: 'x' });
+  expect(nul.status).toBe(400);
+  const dots = await app.request('/sbx_s/files/atomic?path=/tmp/../etc/passwd', { method: 'PUT', body: 'x' });
+  expect(dots.status).toBe(400);
+  const nopath = await app.request('/sbx_s/files/atomic', { method: 'PUT', body: 'x' });
+  expect(nopath.status).toBe(400);
+  expect(writeCalls).toHaveLength(0);
+
+  // …including the sandbox guards: a gone sandbox 404s with its own code, which
+  // is what lets a client tell it apart from a control plane that lacks the route.
+  row = null;
+  const gone = await putAtomic('hello world');
+  expect(gone.status).toBe(404);
+  expect((await gone.json() as any).code).toBe('sandbox_not_found');
 });
 
 test('a guest agent that predates replace_file is a 409, not a 500', async () => {
@@ -107,11 +137,12 @@ test('a guest agent that predates replace_file is a 409, not a 500', async () =>
     await body.cancel('guest refused');
     throw new Error('unknown op: replace_file');
   };
-  const res = await put('path=/tmp/up&atomic=true', 'hello world');
+  const res = await putAtomic('hello world');
   expect(res.status).toBe(409);
   const body = await res.json() as any;
   expect(body.code).toBe('atomic_write_unsupported');
   expect(body.error).toContain('predates atomic replace');
+  expect(body.error).toContain('/files/atomic');
   expect(body.error).toContain('rebuild the template');
   expect(body.agent_error).toBe('unknown op: replace_file');
 });
@@ -124,7 +155,7 @@ test('an unknown-op reply on a plain write stays the 500 it was', async () => {
     await body.cancel('guest refused');
     throw new Error('unknown op: write_file');
   };
-  const res = await put('path=/tmp/up', 'hello world');
+  const res = await putPlain('hello world');
   expect(res.status).toBe(500);
   // No `code` here: this mini-app skips the ensureErrorCode middleware, which
   // is what stamps the status-derived code on a bare {error} in the real app.
@@ -136,7 +167,7 @@ test('any other guest failure on an atomic write is not mistaken for an old agen
     await body.cancel('guest refused');
     throw new Error('rename /tmp/.pt-replace.up.0123456789abcdef.tmp: read-only file system');
   };
-  const res = await put('path=/tmp/up&atomic=true', 'hello world');
+  const res = await putAtomic('hello world');
   expect(res.status).toBe(500);
   expect((await res.json() as any).error).toContain('read-only file system');
 });
