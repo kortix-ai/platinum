@@ -21,6 +21,7 @@ type juicefsDetachFixture struct {
 
 func newJuiceFSDetachFixture(t *testing.T) *juicefsDetachFixture {
 	t.Helper()
+	withJuiceFSAbsentSandboxProcs(t)
 	withAttachmentRoot(t, t.TempDir())
 	oldOperations := juicefsOperationStateRoot
 	juicefsOperationStateRoot = t.TempDir()
