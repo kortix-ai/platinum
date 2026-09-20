@@ -1060,9 +1060,36 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limitMicros = body.usage_limit_usd === undefined
       ? cur.usageLimitMicros
       : (body.usage_limit_usd === null ? null : Math.round(body.usage_limit_usd * 1_000_000));
-    const alertMicros = body.usage_alert_usd === undefined
+    let alertMicros = body.usage_alert_usd === undefined
       ? cur.usageAlertMicros
       : (body.usage_alert_usd === null ? null : Math.round(body.usage_alert_usd * 1_000_000));
+    // The soft alert has to sit BELOW the hard limit or it is dead config: the
+    // spend gate 402s every spend-increasing request once spend reaches the hard
+    // limit, so spend can never climb to an alert at or above it and the one
+    // informational alert email never fires. (The 50/80/90/100%-of-limit
+    // threshold emails are a separate mechanism and still fire — this is only
+    // about the soft alert.) A cleared limit (null) means no limit, so there is
+    // no invariant to hold.
+    let alertClamped = false;
+    if (limitMicros != null && alertMicros != null && alertMicros >= limitMicros) {
+      if (body.usage_alert_usd !== undefined) {
+        // The caller named this alert in THIS request: refuse, rather than
+        // accept a value that can never do anything and say nothing about it.
+        return err(c, 400, 'bad_request',
+          `usage_alert_usd ($${(alertMicros / 1_000_000).toFixed(2)}) must be below usage_limit_usd ` +
+          `($${(limitMicros / 1_000_000).toFixed(2)}) — spend-increasing requests are blocked at the hard ` +
+          'limit, so an alert at or above it can never fire');
+      }
+      // The caller changed only the limit; the offending alert is the STORED one
+      // they never mentioned (a limit moved either way can leave it stranded).
+      // Failing the limit change over it would block the more important edit, so
+      // clamp instead. 90% of the new limit is the highest
+      // of the existing 50/80/90/100% threshold steps that is still strictly
+      // below the limit, so the alert keeps firing ahead of the block and lands
+      // where the customer already gets a warning.
+      alertMicros = Math.floor(limitMicros * 0.9);
+      alertClamped = true;
+    }
     // Per-member caps are allocated against this org cap. Don't let the org cap
     // drop below what's already handed out — that would silently violate the
     // Σ(member caps) ≤ org cap invariant the per-user endpoint enforces.
@@ -1090,11 +1117,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: {
         usage_limit_usd: limitMicros == null ? null : limitMicros / 1_000_000,
         usage_alert_usd: alertMicros == null ? null : alertMicros / 1_000_000,
+        usage_alert_clamped: alertClamped,
       },
     });
+    // Echo what was PERSISTED, not what was asked for, and flag the clamp — a
+    // caller that lowered its limit has to be able to see that its stored alert
+    // moved.
     return c.json({
       usage_limit_usd: limitMicros == null ? null : limitMicros / 1_000_000,
       usage_alert_usd: alertMicros == null ? null : alertMicros / 1_000_000,
+      usage_alert_clamped: alertClamped,
       period_spend_usd: cur.periodSpendMicros / 1_000_000,
       period_start: cur.periodStart,
     });
