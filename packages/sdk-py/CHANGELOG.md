@@ -1,6 +1,23 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.4.0
+
+### Added
+- **Volumes** — `client.volumes`, sync and async. Lifecycle (`create`, `limits`, `list`,
+  `get`, `get_by_name`, `rename`, `resize`, `delete`), attachment (`attachments`,
+  `attach`, `detach`), snapshots (`create_snapshot`, `list_snapshots`,
+  `restore_snapshot`, `delete_snapshot`), durability (`sync_status`, `barrier`,
+  `get_barrier`), `reconcile_usage`, and file access (`upload`, `download`,
+  `download_stream`, `stat`, `list_files`, `mkdir`, `delete_file`, `copy`, `move`,
+  `presign`).
+  - JuiceFS lifecycle mutations are **durable asynchronous operations**: they return an
+    operation to poll with `wait_operation` / `get_operation` rather than completing
+    inline. The idempotency key is the caller's to persist and resend; this client never
+    mints a retry identity of its own.
+  - An operation fenced as `manual_required` raises
+    `JuicefsManualRecoveryRequiredError` instead of being polled forever.
+  - `limits()` reports the organization's effective capacity policy. Read it rather than
+    hardcoding a maximum, which drifts the moment an operator moves the limit.
 
 ### Added
 - **Managed processes** — `sandbox.process`, sync and async. A process started here is
