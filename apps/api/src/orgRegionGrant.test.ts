@@ -39,3 +39,34 @@ describe('per-org region grants', () => {
     expect(grantedRegionsFrom('nonsense', 'org_pilot')).toEqual([]);
   });
 });
+
+// ── the hole this closes ────────────────────────────────────────────────────
+// The grant was first written as `if (requestedRegion && !granted) refuse`. On a
+// REGIONAL control plane that is not a gate at all: an ungranted org omits the
+// region, the field is null, the check is skipped, and the sandbox lands in that
+// region anyway — and the regional endpoint is exactly the one an ungranted org
+// would find. What must be checked is where it LANDS.
+import { landingRegionFor } from './regions';
+
+describe('the region a create actually lands in', () => {
+  test('an explicit region is what it says', () => {
+    expect(landingRegionFor('us-east', 'eu-west')).toBe('us-east');
+  });
+
+  test('NO region on a regional control plane lands in that control plane', () => {
+    // The hole: this used to read as "no region asked for, nothing to check".
+    expect(landingRegionFor(null, 'us-east')).toBe('us-east');
+    expect(landingRegionFor(undefined, 'us-east')).toBe('us-east');
+  });
+
+  test('a raw datacenter resolves to its public region, so the grant matches', () => {
+    // A grant is written against 'eu-west', not against 'fr-par'.
+    expect(landingRegionFor(null, 'fr-par')).toBe('eu-west');
+  });
+
+  test('a single-region deployment has nothing to gate', () => {
+    // PT_REGION unset — every install that has only ever had one region.
+    expect(landingRegionFor(null, '')).toBeNull();
+    expect(landingRegionFor(null, null)).toBeNull();
+  });
+});

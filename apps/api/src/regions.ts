@@ -144,6 +144,24 @@ export function datacenterBuckets(): Array<{ dc: string; bucket: string }> {
   return out;
 }
 
+/** THE REGION A CREATE WILL ACTUALLY LAND IN.
+ *
+ *  `requested` is what the caller asked for, or what the template implies. When
+ *  it is absent the sandbox does not land nowhere — it lands wherever the
+ *  control plane serving the request places, which on a REGIONAL control plane
+ *  is that control plane's own region. Anything deciding "may this caller be
+ *  placed here" has to reason about that, not about the field, or omitting the
+ *  field becomes the way around it.
+ *
+ *  Returns null only for a deployment with no region configured at all, which is
+ *  every single-region install: there is nothing to gate and nothing changes.
+ */
+export function landingRegionFor(requested: string | null | undefined, cpRegion: string | null | undefined): string | null {
+  if (requested) return requested;
+  if (!cpRegion) return null;
+  return publicRegionForDatacenter(cpRegion) ?? cpRegion;
+}
+
 export function apiOriginForRegion(publicRegion: string | null | undefined): string {
   const apex = (process.env.PT_API_HOST ?? 'api.platinum.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const scheme = process.env.PT_API_SCHEME ?? 'https';

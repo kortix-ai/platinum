@@ -72,7 +72,8 @@ import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../ru
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
-import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
+import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
+import { PT_REGION } from '../cpRegion';
 import { residencyFor } from '../templateResidency';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -2807,11 +2808,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // definition of "may act outside one org", reused rather than re-inlined. It
     // has no org whose grants could be consulted, and the suites that prove a
     // region works run under it.
-    if (effectiveRegion && !isCrossOrgActor(auth) && !orgMayUseRegion(auth?.orgId, effectiveRegion)) {
+    // CHECK WHERE IT WILL LAND, NOT WHAT WAS ASKED FOR. A create that names no
+    // region lands in the region of the control plane serving it, so on a
+    // REGIONAL control plane an ungranted org could simply omit the field and be
+    // placed there anyway — and the regional endpoint is exactly the one an
+    // ungranted org would find. Resolve the landing region first.
+    //
+    // On a single-region deployment PT_REGION is unset, this resolves to null,
+    // and the check does not run at all: nothing changes for anyone who has only
+    // ever had one region.
+    const landingRegion = landingRegionFor(effectiveRegion, PT_REGION);
+    if (landingRegion && !isCrossOrgActor(auth) && !orgMayUseRegion(auth?.orgId, landingRegion)) {
       return c.json({
-        error: `region '${effectiveRegion}' is not enabled for this organization`,
+        error: `region '${landingRegion}' is not enabled for this organization`,
         code: 'region_not_enabled',
-        region: effectiveRegion,
+        region: landingRegion,
         hint: 'regions are enabled per organization — ask support to enable it, or omit the region to use the default',
       }, 403);
     }
