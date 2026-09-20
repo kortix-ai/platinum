@@ -2418,7 +2418,9 @@ func pollLoop(ctx context.Context) {
 		//     (our ack got lost instead) must not execute twice.
 		ids := make([]string, 0, len(cmds))
 		fresh := cmds[:0]
+		receivedAt := time.Now()
 		for _, c := range cmds {
+			c.receivedAt = receivedAt
 			ids = append(ids, c.ID)
 			if _, dup := inflightCmds.LoadOrStore(c.ID, struct{}{}); dup {
 				continue
@@ -2498,6 +2500,12 @@ type hostCommand struct {
 	SandboxID *string         `json:"sandbox_id"`
 	Op        string          `json:"op"`
 	Payload   json.RawMessage `json:"payload"`
+	// The control plane's reaper deadline for this command, counted from when
+	// it was picked. Absent from an older control plane; see offload_deadline.go.
+	VisibilityTimeoutS *int64 `json:"visibility_timeout_s,omitempty"`
+	// When this agent first received the command (monotonic). Set by the poll
+	// loop; zero for a command that did not arrive through it.
+	receivedAt time.Time
 }
 
 type templateMaterializeFn func(
@@ -3211,7 +3219,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if s3Client != nil {
 			s3Key = s3Client.Key("archives", p.SandboxID+".tar.zst")
 			t0 := time.Now()
-			etag, n, uerr := s3Client.Upload(context.Background(), archPath, s3Key)
+			uctx, ucancel, derr := offloadUploadContext(c, time.Now())
+			if derr != nil {
+				errMsg = fmt.Sprintf("archive s3 upload: %v", derr)
+				break
+			}
+			etag, n, uerr := s3Client.Upload(uctx, archPath, s3Key)
+			ucancel()
 			if uerr != nil {
 				errMsg = fmt.Sprintf("archive s3 upload: %v", uerr)
 				break
@@ -3665,7 +3679,13 @@ func handle(ctx context.Context, c hostCommand) {
 
 		s3Key := s3Client.Key("backups", p.SandboxID+".tar.zst")
 		uploadStart := time.Now()
-		etag, n, uerr := s3Client.Upload(context.Background(), bkPath, s3Key)
+		uctx, ucancel, derr := offloadUploadContext(c, uploadStart)
+		if derr != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", derr)
+			break
+		}
+		etag, n, uerr := s3Client.Upload(uctx, bkPath, s3Key)
+		ucancel()
 		uploadMs := time.Since(uploadStart).Milliseconds()
 		if uerr != nil {
 			errMsg = fmt.Sprintf("backup s3 upload: %v", uerr)
@@ -4233,6 +4253,10 @@ func handle(ctx context.Context, c hostCommand) {
 		defer startLifecycle.releaseLifecycle()
 		if err != nil {
 			errMsg = err.Error()
+			// A failed fetch never reaches the live stop-snap directory (it is
+			// staged and validated first), so the control plane may replay it.
+			// Older agents omit this and keep their one-shot failure.
+			result = map[string]any{"snapshotRestoreStaged": true}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if startLifecycle.AlreadyRunning {
 			startLifecycle.releaseLifecycle()

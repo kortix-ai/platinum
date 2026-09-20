@@ -1560,6 +1560,66 @@ var reflinkGate = newHeavyGate(2, 1)
 // less work sent to it, not a bigger number.
 const reflinkMaxWait = 60 * time.Second
 
+// reflinkBgMaxWait is the same refusal for the BACKGROUND class, and it is a
+// different number because it is derived from a different queue.
+//
+// The 60 s above is foreground arithmetic end to end — "cloneGate admits at most
+// 4 foreground clones and the slowest solo reflink is 4,384 ms, so a create can
+// honestly be 4 deep at 17.6 s". None of that describes background work, and
+// until 2026-09-07 the constant was applied to it anyway.
+//
+// What background actually queues against: bgCap is 1, so every background
+// reflink on this host serializes behind one slot — stop-snap staging clones,
+// warm-capture, backup, transfer, and the backup fsck in template_patch.go, five
+// callers deep. Measured on ams-3 over 24 h the WORK alone is p50 42,073 ms and
+// p90 125,552 ms, and staging clones have been observed at 490 s. So a
+// background reflink sitting behind ONE p90 predecessor blows a 60 s deadline
+// with room to spare, on a host that is otherwise idle.
+//
+// It did, on prod 2026-09-07 10:45:41: a warm-capture was refused after 60 s
+// with 1 of 2 slots in use and NOTHING queued in front of it. The disk was not
+// busy; the deadline was a foreground number on a background path, and the
+// template.snapshot it failed took a customer's paused sandbox down with it.
+//
+// 10 minutes = 4 x the measured p90, which covers a waiter behind every other
+// background caller on the host. The ceiling is the command's own deadline:
+// sandbox.create's visibility timeout is 2400 s (hostCommandPolicy.ts), so 600 s
+// of queue plus even a 490 s clone still finishes inside the window that decides
+// whether anyone is still listening. Foreground keeps its 60 s — a customer is
+// waiting on that one, and its derivation is unchanged.
+const reflinkBgMaxWait = 10 * time.Minute
+
+// reflinkBusyErr builds the refusal, and it exists as a function because the
+// message was WRONG and being wrong here costs an operator their first hour.
+//
+// The old text said one thing in every case: "it is saturated, not broken — this
+// host is taking more clone work than one XFS can serve, so retry elsewhere."
+// On 2026-09-07 that sentence went out over a host with a free slot and an empty
+// foreground queue. Nothing was saturated and there was nowhere better to retry;
+// the gate had refused a background op because background may hold only bgCap of
+// cap slots, which is rule 1 working exactly as designed. An operator who
+// believes the message drains a healthy host.
+//
+// So the two conditions get two messages, and the discriminator is whether the
+// disk was actually full of work at the moment we gave up.
+func reflinkBusyErr(what string, waited time.Duration, inUse, bgInUse, fgWaiting int) error {
+	cause := "The data root is reflink-capable; it is saturated, not broken — this host is taking " +
+		"more clone work than one XFS can serve, so retry elsewhere"
+	if inUse < reflinkGate.cap {
+		cause = fmt.Sprintf("At the moment of refusal a slot was FREE (%d of %d in use) and %d "+
+			"foreground ops were queued for it. This is the background RESERVATION, not disk "+
+			"saturation: background work may hold at most %d of the %d slots so a customer's create "+
+			"never queues behind a staging clone, and every background reflink on this host shares "+
+			"that reservation. Retrying elsewhere will not help — the queue is here, in front of one "+
+			"slot, and the thing to look at is what else is holding it",
+			inUse, reflinkGate.cap, fgWaiting, reflinkGate.bgCap, reflinkGate.cap)
+	}
+	return fmt.Errorf(
+		"%w: %s waited %s for one of the host's %d reflink slots (%d in flight, %d background, "+
+			"%d foreground queued). %s",
+		errReflinkBusy, what, waited, reflinkGate.cap, inUse, bgInUse, fgWaiting, cause)
+}
+
 // reflinkSlowQueueMs is the contention diagnostic's threshold. Contention on
 // this disk is only ever visible as QUEUE, and queue is only greppable if
 // something prints it — the 62-735 s reflinks of 2026-08-11 were found by
@@ -1598,13 +1658,14 @@ func runReflink(what string, background bool, argv ...string) (out []byte, queue
 // stays nil for every other caller and the gate logic has one implementation.
 func runReflinkAdmitted(what string, background bool, onAdmit func(), argv ...string) (out []byte, queuedMs, workMs int64, err error) {
 	tq := time.Now()
-	if !reflinkGate.acquireWithin(background, reflinkMaxWait) {
+	wait := reflinkMaxWait
+	if background {
+		wait = reflinkBgMaxWait
+	}
+	if !reflinkGate.acquireWithin(background, wait) {
 		inUse, bgInUse, fgWaiting := reflinkGate.stats()
-		return nil, time.Since(tq).Milliseconds(), 0, fmt.Errorf(
-			"%w: %s waited %s for one of the host's %d reflink slots (%d in flight, %d background, "+
-				"%d foreground queued). The data root is reflink-capable; it is saturated, not broken — "+
-				"this host is taking more clone work than one XFS can serve, so retry elsewhere",
-			errReflinkBusy, what, reflinkMaxWait, reflinkGate.cap, inUse, bgInUse, fgWaiting)
+		return nil, time.Since(tq).Milliseconds(), 0,
+			reflinkBusyErr(what, wait, inUse, bgInUse, fgWaiting)
 	}
 	defer reflinkGate.release(background)
 	queuedMs = time.Since(tq).Milliseconds()
