@@ -52,6 +52,16 @@ const (
 	// proof.  After the window, an unprovable operation is fenced as
 	// manual_required rather than spun forever by status polling.
 	juicefsManualResolutionGrace = 3 * time.Minute
+	// `systemctl start` on the Type=simple mount unit returns once the client
+	// process is forked, not once the FUSE mount is in /proc/mounts. Judging
+	// health at that instant reported a perfectly good bootstrap as uncertain
+	// one to two seconds in, which burned the CP's whole retry budget while the
+	// filesystem was already formatted and mounted. Wait for the mount the unit
+	// was just asked to produce, and only then decide. The deadline exceeds the
+	// 45 s object-probe negative cache so a probe taken during start cannot be
+	// the answer, and stays well inside every CP command visibility timeout.
+	juicefsMountReadyDeadline     = 60 * time.Second
+	juicefsMountReadyPollInterval = 250 * time.Millisecond
 	// A root JuiceFS FUSE client can die while another client still has dirty
 	// directory-quota deltas.  This root-only state is the durable write fence
 	// between that failure and a CP-leased, all-writers-quiesced quota repair.
@@ -1074,6 +1084,36 @@ var juicefsSystemctl = func(ctx context.Context, args ...string) error {
 	return exec.CommandContext(ctx, "systemctl", args...).Run()
 }
 var juicefsLookPath = exec.LookPath
+
+// juicefsMountReadyProbe is the one seam that lets a focused test script a
+// mount that becomes healthy late, or never. Production always answers with
+// the real fenced health check.
+var juicefsMountReadyProbe = juicefsRuntimeHealthy
+
+// juicefsAwaitMountReady polls the real health check until the mount the unit
+// was just started has actually appeared, or the deadline passes.
+//
+// It deliberately takes no caller context. Both call sites hand it a context
+// that is already partly consumed by the bootstrap script and then cancelled,
+// so inheriting one would collapse the wait to nothing -- which is the bug
+// this function exists to fix. juicefsRuntimeHealthy bounds each individual
+// probe with its own short context.
+//
+// A genuine failure still reports as one: the returned error names the
+// deadline, and the callers wrap it at the same post-effect boundary as
+// before, so a mount that never arrives is never mistaken for a fast success.
+func juicefsAwaitMountReady(c juicefsConfig, deadline, interval time.Duration) error {
+	until := time.Now().Add(deadline)
+	for {
+		if juicefsMountReadyProbe(c) {
+			return nil
+		}
+		if !time.Now().Before(until) {
+			return fmt.Errorf("JuiceFS mount did not become healthy within %s after start", deadline)
+		}
+		time.Sleep(interval)
+	}
+}
 
 // These narrow recovery seams isolate only external observations in focused
 // tests; retained join journal and receipt replay always use production code.
@@ -5608,8 +5648,11 @@ func bootstrapJuiceFS(operationID, leaseID, expectedFingerprint string) (map[str
 	// Re-read configuration so an initially UUID-less carrier adopts the
 	// verified root-only bootstrap identity before capability v1 is emitted.
 	c, err = juicefsConfigFromEnv()
-	if err != nil || !juicefsRuntimeHealthy(c) {
-		return nil, juicefsPostEffectUncertain("bootstrap mount health", errors.New("JuiceFS mount is not healthy after bootstrap"))
+	if err != nil {
+		return nil, juicefsPostEffectUncertain("bootstrap configuration readback", err)
+	}
+	if err := juicefsAwaitMountReady(c, juicefsMountReadyDeadline, juicefsMountReadyPollInterval); err != nil {
+		return nil, juicefsPostEffectUncertain("bootstrap mount health", err)
 	}
 	intent.State, intent.UUID, intent.UpdatedAt = "ready", c.FilesystemUUID, time.Now().UTC()
 	if err := writeJuiceFSJSON(juicefsBootstrapCommandPath(), intent); err != nil {
@@ -5733,8 +5776,11 @@ func joinJuiceFS(operationID, expectedUUID, expectedFingerprint, expectedConfigF
 	if err != nil || c.FilesystemUUID != expectedUUID {
 		return nil, juicefsPostEffectUncertain("join filesystem identity readback", errors.New("JuiceFS join discovered filesystem identity differs from CP bootstrap"))
 	}
-	if err := juicefsSystemctl(ctx, "start", "platinum-juicefs-mount.service"); err != nil || !juicefsRuntimeHealthy(c) {
-		return nil, juicefsPostEffectUncertain("join mount start", errors.New("JuiceFS join mount did not become healthy"))
+	if err := juicefsSystemctl(ctx, "start", "platinum-juicefs-mount.service"); err != nil {
+		return nil, juicefsPostEffectUncertain("join mount start", err)
+	}
+	if err := juicefsAwaitMountReady(c, juicefsMountReadyDeadline, juicefsMountReadyPollInterval); err != nil {
+		return nil, juicefsPostEffectUncertain("join mount health", err)
 	}
 	configFingerprint, err := juicefsConfigFingerprint(c)
 	if err != nil || configFingerprint != expectedConfigFingerprint {
