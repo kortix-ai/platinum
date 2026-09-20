@@ -2518,9 +2518,29 @@ export class Sandbox {
       const eof = eofHdr != null ? eofHdr === 'true' : opts.offset + data.byteLength >= totalBytes;
       return { data, totalBytes, eof };
     },
-    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+    /** PUT /:id/files — write `body` to `path`.
+     *
+     *  `atomic: true` asks the guest to stream the bytes into a sibling temp
+     *  file, fsync it and rename it over the destination. A concurrent reader —
+     *  another sandbox on the same shared volume, possibly on another host —
+     *  then sees the whole old file or the whole new one, never the zero-length
+     *  window a plain write opens, and two writers to one path cannot tear each
+     *  other's bytes. Throws 409 `atomic_write_unsupported` if this sandbox's
+     *  in-VM agent predates it.
+     *
+     *  It is not the default because it swaps the inode: a symlink at `path`
+     *  becomes a regular file, hard links keep the old bytes, and the old
+     *  file's ownership and mode are not inherited. */
+    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
       await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+        { query: { path, atomic: opts?.atomic ? 'true' : undefined }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+    },
+    /** `write(path, body, { atomic: true })`, named for what it guarantees.
+     *
+     *  Not to be confused with `replace(path, find, replace)` below, which is an
+     *  in-place `sed -E` find/replace across many files. */
+    replaceFile: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+      await this.files.write(path, body, { ...opts, atomic: true });
     },
     delete: async (path: string, opts?: { recurse?: boolean }): Promise<void> => {
       await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined,

@@ -1683,9 +1683,32 @@ class _SandboxFiles:
         return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                query={"path": path}, raw=True, timeout=timeout))
 
-    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
+    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None,
+              *, atomic: bool = False) -> None:
+        """PUT /:id/files — write ``body`` to ``path``.
+
+        ``atomic=True`` asks the guest to stream the bytes into a sibling temp
+        file, fsync it and rename it over the destination, so a concurrent
+        reader — another sandbox on the same shared volume, possibly on another
+        host — sees the whole old file or the whole new one and never the
+        zero-length window a plain write opens. Raises 409
+        ``atomic_write_unsupported`` if the sandbox's in-VM agent predates it.
+
+        It is not the default because it swaps the inode: a symlink at ``path``
+        becomes a regular file, hard links keep the old bytes, and the old
+        file's ownership and mode are not inherited.
+        """
         self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
-                        query={"path": path}, content=body, timeout=timeout)
+                        query={"path": path, "atomic": "true" if atomic else None},
+                        content=body, timeout=timeout)
+
+    def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
+        """``write(path, body, atomic=True)``, named for what it guarantees.
+
+        Not to be confused with :meth:`replace`, which is an in-place ``sed -E``
+        find/replace across many files.
+        """
+        self.write(path, body, timeout=timeout, atomic=True)
 
     def delete(self, path: str, recurse: bool = False) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",

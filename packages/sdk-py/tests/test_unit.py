@@ -609,6 +609,56 @@ def test_files_delete_recurse_param():
     assert "recurse" not in seen[1]
 
 
+def test_files_write_atomic_param_and_replace_file():
+    seen = []
+    def handler(req):
+        seen.append((dict(req.url.params), req.read()))
+        return httpx.Response(200, json={"ok": True})
+    dn = make_client(handler)
+    sbx = Sandbox(dn, "sbx_1")
+    sbx.files.write("/tmp/f", b"hi")
+    sbx.files.write("/tmp/f", b"hi", atomic=False)
+    sbx.files.write("/tmp/f", b"hi", atomic=True)
+    sbx.files.replace_file("/tmp/f", b"hi")
+    # Absent, not "false": the CP reads the literal "true", and an explicit
+    # atomic=false would be a new query key on the path that always worked.
+    assert "atomic" not in seen[0][0]
+    assert "atomic" not in seen[1][0]
+    assert seen[2][0].get("atomic") == "true"
+    # replace_file IS write(atomic=True) — same params, same body.
+    assert seen[3] == seen[2]
+
+
+def test_files_replace_file_surfaces_the_old_agent_conflict():
+    def handler(req):
+        return httpx.Response(409, json={
+            "error": "this sandbox's in-VM agent predates atomic replace",
+            "code": "atomic_write_unsupported",
+            "agent_error": "unknown op: replace_file",
+        })
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    with pytest.raises(ConflictError) as e:
+        sbx.files.replace_file("/tmp/f", b"hi")
+    assert e.value.code == "atomic_write_unsupported"
+
+
+def test_async_files_write_atomic_param_and_replace_file():
+    async def main():
+        seen = []
+        def handler(req):
+            seen.append((dict(req.url.params), req.read()))
+            return httpx.Response(200, json={"ok": True})
+        async with make_async_client(handler) as dn:
+            sbx = AsyncSandbox(dn, "sbx_1")
+            await sbx.files.write("/tmp/f", b"hi")
+            await sbx.files.write("/tmp/f", b"hi", atomic=True)
+            await sbx.files.replace_file("/tmp/f", b"hi")
+        assert "atomic" not in seen[0][0]
+        assert seen[1][0].get("atomic") == "true"
+        assert seen[2] == seen[1]
+    run(main())
+
+
 def test_files_exists():
     def handler(req):
         if req.url.params.get("path") == "/there":

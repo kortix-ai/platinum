@@ -586,6 +586,36 @@ describe('files / networking params', () => {
     expect(calls[0].url.searchParams.has('limit')).toBe(false);
   });
 
+  test('files.write sends atomic only when asked, and replaceFile is that write', async () => {
+    const { dn, calls } = client(() => json(200, { ok: true, size: 1, mode: '644' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.files.write('/x', 'hi');
+    await sbx.files.write('/x', 'hi', { atomic: false });
+    await sbx.files.write('/x', 'hi', { atomic: true });
+    await sbx.files.replaceFile('/x', 'hi');
+    // Absent, not 'false': the CP reads the literal 'true', and an explicit
+    // atomic=false on the wire would be a new query key on the old path.
+    expect(calls[0].url.searchParams.has('atomic')).toBe(false);
+    expect(calls[1].url.searchParams.has('atomic')).toBe(false);
+    expect(calls[2].url.searchParams.get('atomic')).toBe('true');
+    // replaceFile IS write(atomic:true) — same method, same URL, same body.
+    expect(calls[3].url.toString()).toBe(calls[2].url.toString());
+    expect(calls[3].method).toBe(calls[2].method);
+    expect(calls[3].body).toBe(calls[2].body);
+  });
+
+  test('a sandbox whose agent predates atomic replace surfaces the 409 code', async () => {
+    const { dn } = client(() => json(409, {
+      error: "this sandbox's in-VM agent predates atomic replace, so atomic=true is not available on it",
+      code: 'atomic_write_unsupported',
+      agent_error: 'unknown op: replace_file',
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await expect(sbx.files.replaceFile('/x', 'hi')).rejects.toMatchObject({
+      name: 'ConflictError', status: 409, code: 'atomic_write_unsupported',
+    });
+  });
+
   test('files.exists maps 404 → false and real errors rethrow', async () => {
     const { dn } = client((c) => c.url.searchParams.get('path') === '/there'
       ? json(200, { ok: true, size: 1, mode: 420 })
