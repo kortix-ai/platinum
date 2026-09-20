@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import {
+  existingJuicefsRwAttachmentsByVolume,
   incomingJuicefsRwAttachmentsByVolume,
   juicefsRwAttachmentCapExceededVolume,
 } from './juicefsAttachmentLimits';
@@ -89,4 +90,56 @@ test('both restore transactions take the JuiceFS organization fence before their
       restore.indexOf('from(sandboxes)'),
     );
   }
+});
+
+test('a re-stated export is the writer that already exists, not a second one', () => {
+  const live = [{ volumeId: 'vol_1', sandboxId: 'sbx_1', mountPath: '/mnt/data' }];
+  const identical = [{ volumeId: 'vol_1', mode: 'rw' as const, sandboxId: 'sbx_1', mountPath: '/mnt/data' }];
+  // The caller's own row drops out of the live count, so one writer plus a
+  // retry of that same writer is still one writer.
+  expect(existingJuicefsRwAttachmentsByVolume(live, identical).get('vol_1')).toBeUndefined();
+  expect(juicefsRwAttachmentCapExceededVolume(
+    existingJuicefsRwAttachmentsByVolume(live, identical),
+    incomingJuicefsRwAttachmentsByVolume(identical),
+    1,
+  )).toBeNull();
+});
+
+test('only an exact identity is forgiven: another sandbox or another path still counts', () => {
+  const live = [{ volumeId: 'vol_1', sandboxId: 'sbx_1', mountPath: '/mnt/data' }];
+  for (const incoming of [
+    [{ volumeId: 'vol_1', mode: 'rw' as const, sandboxId: 'sbx_2', mountPath: '/mnt/data' }],
+    [{ volumeId: 'vol_1', mode: 'rw' as const, sandboxId: 'sbx_1', mountPath: '/mnt/other' }],
+    // A batch that cannot name the export it will occupy (clone/fork mints its
+    // sandbox after admission) keeps the unchanged, conservative count.
+    [{ volumeId: 'vol_1', mode: 'rw' as const }],
+  ]) {
+    expect(existingJuicefsRwAttachmentsByVolume(live, incoming).get('vol_1')).toBe(1);
+    expect(juicefsRwAttachmentCapExceededVolume(
+      existingJuicefsRwAttachmentsByVolume(live, incoming),
+      incomingJuicefsRwAttachmentsByVolume(incoming),
+      1,
+    )).toBe('vol_1');
+  }
+  // An RO entry never claims a writer slot, so it forgives nothing either.
+  const readOnly = [{ volumeId: 'vol_1', mode: 'ro' as const, sandboxId: 'sbx_1', mountPath: '/mnt/data' }];
+  expect(existingJuicefsRwAttachmentsByVolume(live, readOnly).get('vol_1')).toBe(1);
+});
+
+test('exclusion is per volume: a re-stated export does not discount a different volume', () => {
+  const live = [
+    { volumeId: 'vol_1', sandboxId: 'sbx_1', mountPath: '/mnt/data' },
+    { volumeId: 'vol_2', sandboxId: 'sbx_1', mountPath: '/mnt/data' },
+  ];
+  const existing = existingJuicefsRwAttachmentsByVolume(live, [
+    { volumeId: 'vol_1', mode: 'rw', sandboxId: 'sbx_1', mountPath: '/mnt/data' },
+  ]);
+  expect(existing.get('vol_1')).toBeUndefined();
+  expect(existing.get('vol_2')).toBe(1);
+});
+
+test('the hot-attach route hands the guard the identity that makes a retry a retry', async () => {
+  const volumes = await Bun.file(new URL('./api/volumes.ts', import.meta.url)).text();
+  expect(volumes).toContain('sandboxId: body.sandbox_id, mode: body.mode, mountPath: body.mount_path');
+  expect(quota).toContain('existingJuicefsRwAttachmentsByVolume(writers, input.attachments)');
 });

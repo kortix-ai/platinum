@@ -53,7 +53,7 @@ import {
   publicVolumeSnapshot,
 } from './volumeApiModels';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
-import { volumeAttachmentConflict } from './volumeAttachmentConflicts';
+import { volumeAttachmentConflict, VOLUME_MOUNT_PATH_IN_USE } from './volumeAttachmentConflicts';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import {
   JUICEFS_GIB,
@@ -2384,7 +2384,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // exports.  A newly mounted reader during clone is still an attachment
         // state transition that would make the barrier non-deterministic.
         if (current.snapshotting_at || current.write_locked) reject('locked');
-        await assertJuicefsAttachLimitsInTransaction(tx, { orgId: v.orgId, volumeId: v.id, sandboxId: body.sandbox_id, mode: body.mode });
+        await assertJuicefsAttachLimitsInTransaction(tx, { orgId: v.orgId, volumeId: v.id, sandboxId: body.sandbox_id, mode: body.mode, mountPath: body.mount_path });
         if (await sandboxVolumeMountPathCollision(tx, body.sandbox_id, body.mount_path)) reject('collision');
         const replay = await getOrCreateJuicefsOperation(tx, {
           orgId: v.orgId, kind: 'attach', idempotencyKey,
@@ -2442,9 +2442,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
       if (admitted.kind === 'locked') return c.json({ error: 'JuiceFS checkpoint, restore, or emergency write lock blocks this attachment', code: 'juicefs_write_locked' }, 409);
       if (admitted.kind === 'lifecycle') return c.json({ error: 'wait for the active JuiceFS create, restore, or delete operation before attaching this volume', code: 'juicefs_volume_lifecycle_busy' }, 409);
+      // A re-attach of an export this sandbox already holds lands here, so the
+      // pre-check answers with the same stable code as the index race it is
+      // racing against rather than an untyped 409.
       if (admitted.kind === 'collision') return c.json((admitted as any).conflict
         ? { error: (admitted as any).conflict.message, code: (admitted as any).conflict.code }
-        : { error: 'mount path is already attached on this sandbox' }, 409);
+        : { error: 'mount path is already attached on this sandbox', code: VOLUME_MOUNT_PATH_IN_USE }, 409);
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.attach', v.id, c, { operation_id: admitted.operation.id, mode: body.mode });
       return c.json({ ...publicVolumeAttachment(admitted.attachment), operation_id: admitted.operation.id }, 202);

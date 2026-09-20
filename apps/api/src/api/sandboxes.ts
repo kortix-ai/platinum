@@ -3293,7 +3293,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (sharedVolumePlans.length > 0) {
         for (const attachment of sharedVolumePlans) {
           if (attachment.driver === 'juicefs') {
-            await assertJuicefsAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
+            await assertJuicefsAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode, mountPath: attachment.mountPath });
           } else {
             await assertSharedAttachLimitsInTransaction(tx, { orgId: auth.orgId, volumeId: attachment.volumeId, sandboxId: sbxId, mode: attachment.mode });
           }

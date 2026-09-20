@@ -45,7 +45,16 @@ afterAll(async () => {
   await pg.end();
 });
 
-async function fixture(cap: number, states: Array<'pending' | 'attached' | 'detaching'>) {
+async function fixture(
+  cap: number,
+  states: Array<'pending' | 'attached' | 'detaching'>,
+  // Default-granted because juicefsVolumeAllowConcurrentWriters is
+  // default-false and its refusal sits AHEAD of the capacity check -- so
+  // without it the capacity cases below are rejected by the gate and the
+  // helper they exist to cover is never reached. The gate's own cases pass
+  // false and address it directly.
+  opts: { concurrentWriters?: boolean } = {},
+) {
   const orgId = await makeOrg(pg!);
   const hostId = await makeHost(pg!, { state: 'ready' });
   const templateId = await makeTemplate(pg!, { id: `tpl_jf_quota_${orgId}` });
@@ -53,15 +62,10 @@ async function fixture(cap: number, states: Array<'pending' | 'attached' | 'deta
   const overrides = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
   await setConfig(K.ORG_OVERRIDES, {
     ...overrides,
-    // juicefsVolumeAllowConcurrentWriters is default-false, and its refusal
-    // sits AHEAD of the capacity check -- so without it every case below is
-    // rejected by the gate and the capacity helper these tests exist to cover
-    // is never reached. Granting it here keeps the subject of the test the
-    // numeric cap; the gate itself is covered separately.
     [orgId]: {
       tier: 't2',
       juicefsVolumeAllowRwMount: true,
-      juicefsVolumeAllowConcurrentWriters: true,
+      juicefsVolumeAllowConcurrentWriters: opts.concurrentWriters ?? true,
       juicefsVolumeMaxRwAttachments: cap,
     },
   }, 'juicefsVolumeQuota.int.test');
@@ -70,17 +74,25 @@ async function fixture(cap: number, states: Array<'pending' | 'attached' | 'deta
   const volumeId = `vol_jf_quota_${orgId}`;
   await pg!`INSERT INTO volumes (id, org_id, name, type, driver, size_gb, state, inode_quota, storage_config_fingerprint)
     VALUES (${volumeId}, ${orgId}, ${volumeId}, 'shared', 'juicefs', 1, 'available', 1024, ${'a'.repeat(64)})`;
+  const live: Array<{ sandboxId: string; mountPath: string }> = [];
   for (const [index, state] of states.entries()) {
     const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId });
+    const mountPath = `/mnt/jf-${index}`;
     await pg!`INSERT INTO volume_attachments
       (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, driver, state)
       VALUES (${`vatt_jf_quota_${orgId}_${index}`}, ${volumeId}, ${sandboxId}, ${hostId},
-              ${`/mnt/jf-${index}`}, '', 'rw', 'juicefs', ${state})`;
+              ${mountPath}, '', 'rw', 'juicefs', ${state})`;
+    live.push({ sandboxId, mountPath });
   }
-  return { orgId, volumeId };
+  const otherSandboxId = await makeSandbox(pg!, { orgId, templateId, hostId });
+  return { orgId, volumeId, live, otherSandboxId };
 }
 
-async function admit(input: { orgId: string; volumeId: string; attachments: Array<{ volumeId: string; mode: 'ro' | 'rw' }> }) {
+async function admit(input: {
+  orgId: string;
+  volumeId: string;
+  attachments: Array<{ volumeId: string; mode: 'ro' | 'rw'; sandboxId?: string; mountPath?: string }>;
+}) {
   return db.transaction(async (tx) => {
     // This is the clone/fork/restore order: org fence, volume resource, then
     // the shared batch helper's live pending/attached/detaching count.
@@ -110,4 +122,62 @@ dbTest('actual JuiceFS cap helper sums duplicate new RW manifest entries before 
     { volumeId: f.volumeId, mode: 'rw' },
     { volumeId: f.volumeId, mode: 'rw' },
   ] })).rejects.toMatchObject({ code: 'juicefs_rw_attachment_limit' });
+});
+
+// A retry of the same attach -- same volume, same sandbox, same mount path --
+// is what a dropped response, a client reconnect, or a restarted orchestrator
+// produces. It describes the export that already exists, so the writer gate
+// must not report it as a second concurrent writer to an organization that has
+// exactly one.
+dbTest('an identical re-attach is not charged as a second concurrent writer', async () => {
+  const f = await fixture(1, ['attached'], { concurrentWriters: false });
+  const held = f.live[0]!;
+  await expect(admit({
+    ...f,
+    attachments: [{ volumeId: f.volumeId, mode: 'rw', sandboxId: held.sandboxId, mountPath: held.mountPath }],
+  })).resolves.toBeUndefined();
+  // A pending or detaching row is just as much the caller's own export.
+  const draining = await fixture(1, ['detaching'], { concurrentWriters: false });
+  await expect(admit({
+    ...draining,
+    attachments: [{
+      volumeId: draining.volumeId, mode: 'rw',
+      sandboxId: draining.live[0]!.sandboxId, mountPath: draining.live[0]!.mountPath,
+    }],
+  })).resolves.toBeUndefined();
+});
+
+dbTest('a second sandbox writing the same volume is still refused as a concurrent writer', async () => {
+  const f = await fixture(8, ['attached'], { concurrentWriters: false });
+  // Same mount path, different sandbox: two guests, one volume, no way to
+  // serialise them. The capacity number is deliberately far above one.
+  await expect(admit({
+    ...f,
+    attachments: [{ volumeId: f.volumeId, mode: 'rw', sandboxId: f.otherSandboxId, mountPath: f.live[0]!.mountPath }],
+  })).rejects.toMatchObject({ code: 'juicefs_concurrent_writers_unsupported' });
+});
+
+dbTest('the same sandbox at a different mount path is still refused as a concurrent writer', async () => {
+  const f = await fixture(8, ['attached'], { concurrentWriters: false });
+  await expect(admit({
+    ...f,
+    attachments: [{ volumeId: f.volumeId, mode: 'rw', sandboxId: f.live[0]!.sandboxId, mountPath: '/mnt/jf-elsewhere' }],
+  })).rejects.toMatchObject({ code: 'juicefs_concurrent_writers_unsupported' });
+  // A caller that cannot name the export it is claiming is treated as new.
+  await expect(admit({ ...f, attachments: [{ volumeId: f.volumeId, mode: 'rw' }] }))
+    .rejects.toMatchObject({ code: 'juicefs_concurrent_writers_unsupported' });
+});
+
+dbTest('the concurrent-writer grant still admits a second sandbox up to capacity', async () => {
+  const granted = await fixture(2, ['attached'], { concurrentWriters: true });
+  await expect(admit({
+    ...granted,
+    attachments: [{ volumeId: granted.volumeId, mode: 'rw', sandboxId: granted.otherSandboxId, mountPath: '/mnt/jf-second' }],
+  })).resolves.toBeUndefined();
+  // And past capacity it is still the capacity refusal, not the writer gate.
+  const full = await fixture(1, ['attached'], { concurrentWriters: true });
+  await expect(admit({
+    ...full,
+    attachments: [{ volumeId: full.volumeId, mode: 'rw', sandboxId: full.otherSandboxId, mountPath: '/mnt/jf-second' }],
+  })).rejects.toMatchObject({ code: 'juicefs_rw_attachment_limit' });
 });

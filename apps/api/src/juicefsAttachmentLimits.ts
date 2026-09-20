@@ -2,7 +2,57 @@
 export type JuicefsAttachLimitInput = {
   volumeId: string;
   mode: 'ro' | 'rw';
+  /**
+   * The export identity this entry will occupy, when the caller already knows
+   * it. A batch that mints brand-new sandboxes (clone/fork) leaves these unset
+   * and nothing can match, so its accounting is unchanged.
+   */
+  sandboxId?: string;
+  mountPath?: string;
 };
+
+/** One live read-write export, addressed the way the unique index addresses it. */
+export type JuicefsLiveRwAttachment = {
+  volumeId: string;
+  sandboxId: string;
+  mountPath: string;
+};
+
+/** `volume_attachments_active_volume_sandbox_mount_uq`, as a map key. */
+function exportIdentity(volumeId: string, sandboxId: string, mountPath: string): string {
+  return `${volumeId}\u0000${sandboxId}\u0000${mountPath}`;
+}
+
+/**
+ * Live RW exports per volume, MINUS the ones this batch merely re-states.
+ *
+ * A retry of the same attach -- same volume, same sandbox, same mount path --
+ * is the commonest shape there is: a dropped response, a client reconnect, a
+ * restarted orchestrator. It describes the export that already exists, not an
+ * additional one, so counting the caller's own row against them reports a
+ * second concurrent writer to an organization that has exactly one. The
+ * restore path already declines to double-charge a re-stated export; this is
+ * the same accounting, for the identity the live unique index uses.
+ *
+ * Nothing else is forgiven: a different sandbox, or the same sandbox at a
+ * different mount path, is a genuinely new writer and still counts.
+ */
+export function existingJuicefsRwAttachmentsByVolume(
+  live: readonly JuicefsLiveRwAttachment[],
+  attachments: readonly JuicefsAttachLimitInput[],
+): ReadonlyMap<string, number> {
+  const restated = new Set<string>();
+  for (const attachment of attachments) {
+    if (attachment.mode !== 'rw' || !attachment.sandboxId || !attachment.mountPath) continue;
+    restated.add(exportIdentity(attachment.volumeId, attachment.sandboxId, attachment.mountPath));
+  }
+  const existingByVolume = new Map<string, number>();
+  for (const row of live) {
+    if (restated.has(exportIdentity(row.volumeId, row.sandboxId, row.mountPath))) continue;
+    existingByVolume.set(row.volumeId, (existingByVolume.get(row.volumeId) ?? 0) + 1);
+  }
+  return existingByVolume;
+}
 
 /** Count only new RW exports, preserving every entry for the same volume. */
 export function incomingJuicefsRwAttachmentsByVolume(
