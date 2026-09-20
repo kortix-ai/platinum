@@ -15,7 +15,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath } from '../sharedVolumeStorage';
-import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
+import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, juicefsVolumesEnabled, juicefsVolumeLimits, effectiveVolumeInodeLimits } from '../config';
 import {
   admitLocalVolumeCreate,
   assertLocalSnapshotAdmissionInTransaction,
@@ -503,6 +503,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const isAdmin = auth.role === 'admin';
     const capacity = effectiveVolumeCapacityLimits(auth.orgId);
+    const inodes = effectiveVolumeInodeLimits(auth.orgId);
     return c.json({
       capacity: {
         default_gib: capacity.defaultGib,
@@ -510,6 +511,19 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         unit: 'GiB' as const,
         default_bytes: volumeCapacityBytes(capacity.defaultGib),
         max_bytes: volumeCapacityBytes(capacity.maxGib),
+      },
+      // The OTHER number a create is forced to supply. `inode_quota` is
+      // required for every Shared Volume create and is refused above a per-org
+      // ceiling with 413 juicefs_volume_max_inodes, so a caller that could not
+      // read the ceiling could only discover it by failing. `max` here is the
+      // same juicefsVolumeLimits value admission compares against, and
+      // `default` is the advisory pre-fill, clamped to it. Zero in both means
+      // this organization may not create Shared Volumes at all.
+      inodes: {
+        default: inodes.default,
+        max: inodes.max,
+        unit: 'inodes' as const,
+        required: true as const,
       },
       // What this organization is permitted to create at all. Same booleans
       // GET /availability publishes as `enabled`, repeated here so a client

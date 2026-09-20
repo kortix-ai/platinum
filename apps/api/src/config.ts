@@ -146,7 +146,7 @@ const TIER_NUMERIC_FIELDS = new Set([
   // deliberately DISABLED, never "unlimited"; the feature requires explicit deployment configuration
   // until its host fleet and filesystem bootstrap are proven compatible.
   'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
-  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
+  'juicefsVolumeMaxInodes', 'juicefsVolumeDefaultInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
   'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
   'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
   'juicefsVolumeCreatePerMinute', 'juicefsVolumeCreatePerHour',
@@ -217,7 +217,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // below check them against each other before anything is written.
   'juicefsVolumes',
   'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
-  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
+  'juicefsVolumeMaxInodes', 'juicefsVolumeDefaultInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
   'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
   'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
   'juicefsVolumeAllowRwMount', 'juicefsVolumeAllowConcurrentWriters',
@@ -281,6 +281,13 @@ function volumeCapacityBundleError(at: string, bundle: Record<string, unknown>):
   const preset = bundle.volumeCapacityDefaultGib;
   if (typeof maximum === 'number' && typeof preset === 'number' && preset > maximum) {
     return `${at}.volumeCapacityDefaultGib cannot exceed volumeCapacityMaxGib`;
+  }
+  // Same rule for the inode pre-fill: a create form offering more inodes than
+  // admission will accept is a form whose default value the next call refuses.
+  const inodeMaximum = bundle.juicefsVolumeMaxInodes;
+  const inodePreset = bundle.juicefsVolumeDefaultInodes;
+  if (typeof inodeMaximum === 'number' && typeof inodePreset === 'number' && inodePreset > inodeMaximum) {
+    return `${at}.juicefsVolumeDefaultInodes cannot exceed juicefsVolumeMaxInodes`;
   }
   return null;
 }
@@ -349,6 +356,7 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
       juicefsVolumeMaxSizeGiB: 8_192,
       juicefsVolumeMaxTotalGiB: 65_536,
       juicefsVolumeMaxInodes: 100_000_000,
+      juicefsVolumeDefaultInodes: 100_000_000,
       juicefsVolumeMaxSnapshotsPerVolume: 100,
       juicefsSnapshotMaxTotalGiB: 65_536,
       juicefsSnapshotMaxTotalInodes: 100_000_000,
@@ -551,7 +559,7 @@ export const SHARED_VOLUME_TIER_DEFAULTS = {
 export const JUICEFS_VOLUME_TIER_DEFAULTS = {
   free: {
     juicefsVolumeMaxCount: 0, juicefsVolumeMaxTotalGiB: 0, juicefsVolumeMaxSizeGiB: 0,
-    juicefsVolumeMaxInodes: 0, juicefsVolumeMaxSnapshotsPerVolume: 0,
+    juicefsVolumeMaxInodes: 0, juicefsVolumeDefaultInodes: 0, juicefsVolumeMaxSnapshotsPerVolume: 0,
     juicefsSnapshotMaxTotalGiB: 0, juicefsSnapshotMaxTotalInodes: 0, juicefsSnapshotRetentionDays: 0,
     juicefsVolumeMaxMountedPerSandbox: 0, juicefsVolumeMaxRwAttachments: 0,
     juicefsVolumeAllowRwMount: false,
@@ -1053,6 +1061,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // whichever refuses first refuses.
   'limits.volume_capacity_max_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Largest capacity (GiB, 2^30 bytes) a Volume may be CREATED at, or grown to by resize, for any storage engine. Lowering it never shrinks or breaks an existing volume: it is enforced only at create and at resize-up, so a larger volume keeps working, stays attachable, and may still be resized DOWN. Per-org raise or lower via limits.org_overrides[org].volumeCapacityMaxGib (or its tier bundle).' },
   'limits.volume_capacity_default_gib': { type: 'number', default: 5, min: 1, max: 8_192, category: 'limits', description: 'Capacity (GiB, 2^30 bytes) a create form should pre-fill when the caller expresses no preference. ADVISORY ONLY: it is never substituted for a size the caller actually sent, and it does NOT change what POST /v1/volumes does when size_gb is omitted — that request-schema default is unchanged. It is clamped to the effective maximum on read, so a form can never open pre-filled with a value the next call would refuse. Per-org via limits.org_overrides[org].volumeCapacityDefaultGib (or its tier bundle).' },
+  'limits.volume_inode_default': { type: 'number', default: 1_000_000, min: 1, max: 100_000_000, category: 'limits', description: 'Inode hard quota a Shared Volume create form should pre-fill when the caller expresses no preference. ADVISORY ONLY: inode_quota stays REQUIRED on POST /v1/volumes for a JuiceFS volume and this value is never substituted for one the caller sent. It is clamped on read to the effective per-org maximum (limits.org_overrides[org].juicefsVolumeMaxInodes, or its tier bundle), so a form can never open pre-filled with a quota the next call would refuse with juicefs_volume_max_inodes. Per-org via limits.org_overrides[org].juicefsVolumeDefaultInodes (or its tier bundle).' },
   // A directory-mode storage node is a GUEST on a filesystem the OS owns, so
   // these two are the only thing standing between a cache filling up and a box
   // whose root disk is full. Both apply: the pool is the filesystem's free
@@ -1461,6 +1470,7 @@ export const K = {
   STORAGE_NODE_TELEMETRY_MAX_AGE_SECONDS: 'limits.storage_node_telemetry_max_age_seconds',
   VOLUME_CAPACITY_MAX_GIB:     'limits.volume_capacity_max_gib',
   VOLUME_CAPACITY_DEFAULT_GIB: 'limits.volume_capacity_default_gib',
+  VOLUME_INODE_DEFAULT:        'limits.volume_inode_default',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -2033,6 +2043,8 @@ export type JuicefsVolumeLimits = {
   juicefsVolumeMaxSizeGiB: number;
   juicefsVolumeMaxTotalGiB: number;
   juicefsVolumeMaxInodes: number;
+  /** Advisory inode pre-fill; zero means "none configured". Never enforced. */
+  juicefsVolumeDefaultInodes: number;
   juicefsVolumeMaxSnapshotsPerVolume: number;
   juicefsSnapshotMaxTotalGiB: number;
   juicefsSnapshotMaxTotalInodes: number;
@@ -2094,6 +2106,7 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
     juicefsVolumeMaxSizeGiB: numeric('juicefsVolumeMaxSizeGiB'),
     juicefsVolumeMaxTotalGiB: numeric('juicefsVolumeMaxTotalGiB'),
     juicefsVolumeMaxInodes: numeric('juicefsVolumeMaxInodes'),
+    juicefsVolumeDefaultInodes: numeric('juicefsVolumeDefaultInodes'),
     juicefsVolumeMaxSnapshotsPerVolume: numeric('juicefsVolumeMaxSnapshotsPerVolume'),
     juicefsSnapshotMaxTotalGiB: numeric('juicefsSnapshotMaxTotalGiB'),
     juicefsSnapshotMaxTotalInodes: numeric('juicefsSnapshotMaxTotalInodes'),
@@ -2355,6 +2368,49 @@ export function effectiveVolumeCapacityLimits(orgId: string): VolumeCapacityLimi
     const preset = clamp(Number(REGISTRY[K.VOLUME_CAPACITY_DEFAULT_GIB]?.default ?? 5), ceiling.volumeCapacityDefaultGib);
     return { defaultGib: Math.min(preset, fallback), maxGib: fallback, source: 'fallback' };
   }
+}
+
+
+/**
+ * THE VOLUME INODE POLICY, published by the same resolver that enforces it.
+ *
+ * `inode_quota` is REQUIRED on every JuiceFS volume create, and a request above
+ * the per-organization ceiling is refused with 413 `juicefs_volume_max_inodes`.
+ * The ceiling was published nowhere, so the only way a caller learned it was by
+ * failing a create. This is that number, read from `juicefsVolumeLimits` — the
+ * exact value admitJuicefsVolumeCreate compares against — so what GET
+ * /v1/volumes/limits publishes cannot drift from what admission enforces.
+ *
+ * `default` is a pre-fill only. Precedence matches capacity: an explicit
+ * org-override number, else its tier bundle, else the global
+ * limits.volume_inode_default key; and it is clamped to the resolved maximum so
+ * a form can never open on a quota the next call would refuse. Zero is not a
+ * small allowance, it is the disabled state the rest of the JuiceFS policy uses:
+ * a maximum of zero means this organization may not create at all, and the
+ * default follows it to zero rather than offering a value that cannot be used.
+ *
+ * Nothing here is ever substituted for an inode_quota the caller actually sent,
+ * and absence of inode_quota stays a 400 — publishing a default does not make
+ * the field optional.
+ */
+export type VolumeInodeLimits = {
+  /** Pre-fill for a create form. Advisory: never substituted for a real quota. */
+  default: number;
+  /** Largest inode_quota a create may ask for. Enforced at admission. */
+  max: number;
+};
+
+export function effectiveVolumeInodeLimits(orgId: string): VolumeInodeLimits {
+  const limits = juicefsVolumeLimits(orgId);
+  const max = limits.juicefsVolumeMaxInodes;
+  if (max <= 0) return { default: 0, max: 0 };
+  const preset = limits.juicefsVolumeDefaultInodes > 0
+    ? limits.juicefsVolumeDefaultInodes
+    : cfgNumber(K.VOLUME_INODE_DEFAULT);
+  const positive = Number.isSafeInteger(preset) && preset > 0
+    ? preset
+    : Number(REGISTRY[K.VOLUME_INODE_DEFAULT]?.default ?? 1);
+  return { default: Math.min(Math.max(1, Math.floor(positive)), max), max };
 }
 
 
