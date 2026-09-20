@@ -16,13 +16,17 @@ const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.route('/', hostsRoute);
 
-const complete = (sandboxId: string, commandId: string, errorMessage?: string, status: 'done' | 'failed' = 'failed') => {
+// A staging host agent marks a failed start's completion snapshotRestoreStaged;
+// `legacyHost` sends the completion an agent that predates staging sends.
+const complete = (sandboxId: string, commandId: string, errorMessage?: string, status: 'done' | 'failed' = 'failed',
+  legacyHost = false) => {
   currentAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId, scopes: ['host:*'] };
   return app.request(`/${hostId}/commands/complete`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       commandId, status, errorMessage,
+      ...(status === 'failed' && !legacyHost ? { result: { snapshotRestoreStaged: true } } : {}),
       sandboxStateUpdate: {
         sandboxId, state: status === 'done' ? 'running' : 'failed-start',
         ...(errorMessage ? { errorMessage } : {}),
@@ -31,6 +35,7 @@ const complete = (sandboxId: string, commandId: string, errorMessage?: string, s
   });
 };
 
+const staged = { snapshotRestoreStaged: true };
 const generation = '1786663000123-0123456789abcdef0123456789abcdef';
 const captureToken = 'cmd_capture_current';
 
@@ -237,11 +242,11 @@ dbTest('successful immutable snapshot start remains compatible with null stopped
 dbTest('unrelated errors and partial refs are not snapshot retries', () => {
   const sandboxId = 'sbx_retry_classifier';
   const refs = refsFor(sandboxId);
-  expect(retryableSnapshotStartRefs('sandbox.start', 'guest readiness timeout', { sandboxId, snapRefs: refs })).toBeNull();
+  expect(retryableSnapshotStartRefs('sandbox.start', 'guest readiness timeout', { sandboxId, snapRefs: refs }, staged)).toBeNull();
   expect(retryableSnapshotStartRefs('sandbox.start', 'snap fetch before start: timeout', {
     sandboxId, snapRefs: { ...refs, descriptorETag: '' },
-  })).toBeNull();
-  expect(retryableSnapshotStartRefs('sandbox.start', 'snap fetch before start: timeout', { sandboxId, snapRefs: refs }))
+  }, staged)).toBeNull();
+  expect(retryableSnapshotStartRefs('sandbox.start', 'snap fetch before start: timeout', { sandboxId, snapRefs: refs }, staged))
     .toEqual(refs);
 });
 
@@ -258,13 +263,34 @@ dbTest('permanent snapshot fetch failures are not retried; transport errors on t
     'snap fetch before start: staged snapshot validation: validate staged rootfs.ext4: size=1 want=2 regular=true',
     'snap fetch before start: chunk 3f/3fab not found',
   ]) {
-    expect(retryableSnapshotStartRefs('sandbox.start', permanent, payload)).toBeNull();
+    expect(retryableSnapshotStartRefs('sandbox.start', permanent, payload, staged)).toBeNull();
   }
   for (const transient of [
     'snap fetch before start: resume descriptor GET: connection reset by peer',
     'snap fetch before start: sidecar GET: i/o timeout',
     'recover interrupted stop snapshot restore: transient fsync error',
   ]) {
-    expect(retryableSnapshotStartRefs('sandbox.start', transient, payload)).toEqual(refs);
+    expect(retryableSnapshotStartRefs('sandbox.start', transient, payload, staged)).toEqual(refs);
+  }
+});
+
+// An agent that predates staged publication leaves the sidecar's stop-meta.json
+// in the live stop-snap directory when rootfs or memory fails to materialize,
+// and its next start skips the fetch because of it. Replaying the start onto
+// such a host resumes over partial files, so its failure stays one-shot.
+dbTest('a host that does not stage its restore is never asked to replay a failed fetch', async () => {
+  const { sandboxId, commandId } = await seedStart();
+  const response = await complete(sandboxId, commandId,
+    'snap fetch before start: rootfs materialize: connection reset', 'failed', true);
+  expect((await response.json() as any).retry).toBeUndefined();
+  const rows = await pg!`SELECT id, status, attempts FROM host_commands WHERE sandbox_id = ${sandboxId}` as any[];
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ id: commandId, status: 'failed', attempts: 1 });
+  expect((await pg!`SELECT state FROM sandboxes WHERE id = ${sandboxId}` as any[])[0].state).toBe('failed-start');
+
+  const refs = refsFor(sandboxId);
+  for (const result of [undefined, null, {}, { snapshotRestoreStaged: 'true' }, { snapshotRestoreStaged: 1 }]) {
+    expect(retryableSnapshotStartRefs('sandbox.start', 'snap fetch before start: sidecar GET: connection reset',
+      { sandboxId, snapRefs: refs }, result)).toBeNull();
   }
 });
