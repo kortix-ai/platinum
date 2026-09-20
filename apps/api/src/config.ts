@@ -925,7 +925,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   //
   // It has never run on a real Platinum host. Turn this on deliberately, per
   // environment, after it has.
-  'flags.region_picker_fanout': { type: 'boolean', default: false, category: 'flags', description: 'GET /v1/regions merges the regions its siblings report, instead of only the ones this control plane has placeable hosts for. OFF until a create can ROUTE cross-region: crossRegionProxy covers /v1/sandboxes/:id/* and not the create, so a caller who picks a region this control plane does not serve is refused for no capacity. Turning this on before then advertises a region nobody here can place into.' },
+  'flags.region_picker_fanout': { type: 'boolean', default: false, category: 'flags', description: 'GET /v1/regions merges the regions its siblings report, instead of only the ones this control plane has placeable hosts for. OFF until a create can ROUTE cross-region: crossRegionProxy covers the per-sandbox routes under /v1/sandboxes/:id and not the create, so a caller who picks a region this control plane does not serve is refused for no capacity. Turning this on before then advertises a region nobody here can place into.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.

@@ -55,6 +55,12 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'billing_usage_period_org', 'billing_usage_period_user',
   // exactly-once gate for shipped settlements (billingSettlementShip.ts)
   'billing_settlement_claims',
+  // A TRIGGER ON app_config WRITES THIS. volume_billing_capture_config() fires
+  // AFTER INSERT/UPDATE/DELETE ON app_config (migration 0108) and inserts the
+  // priced settings here, so it cannot live in another database than the table
+  // whose trigger fills it. It is also fleet-wide pricing: a region with its own
+  // epochs would price the same byte-hour differently.
+  'volume_billing_config_epochs',
 ]);
 
 /** Tables owned by each region's own database. Listed explicitly so the test can demand a decision for every table. */
@@ -96,6 +102,15 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'region_state',
   'billing_request_watermarks', 'billing_writer_fence_hits', 'status_samples',
   // coordination among this region's control planes
+  // Volume metering. Written by triggers on volumes / volume_snapshots
+  // (migration 0108), which are regional, so a trigger cannot place them
+  // anywhere else. The money they become reaches the global database the same
+  // way every other regional meter does — through the settlement outbox.
+  'volume_billing_intervals', 'volume_billing_usage', 'volume_barriers',
+  // Storage nodes are fleet hardware, like hosts and cache_nodes.
+  'storage_nodes', 'storage_node_bootstrap_tokens',
+  // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.
+  'host_cas_tier_hourly', 'host_cas_tier_cursor',
   'leader_lease',
 ]);
 
