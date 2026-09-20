@@ -45,7 +45,9 @@
 #               directory and sizes the node against the space that filesystem
 #               can spare. This is the only mode available on a box whose
 #               disks are all already RAID1 members backing `/`, and breaking
-#               that array for capacity is never the right trade.
+#               that array for capacity is never the right trade. A plan may
+#               also decline to name a number at all (capacity_mode=max), in
+#               which case the node claims exactly the pool this box computes.
 #
 # The safety assertions for a device plan are a subset of install-cache-node.sh's
 # device forensics: by-id addressing, OS-disk exclusion, mount/holder/PV/md-member
@@ -134,6 +136,20 @@ CERT_SHA256_HEX=''
 # target kind is absent: every plan written before directory mode existed is a
 # device plan, and defaulting the other way would format a disk nobody chose.
 TARGET_KIND=device
+# How CAPACITY_BYTES was decided.
+#
+#   plan  a number a human typed and an admin approved. The box may clamp it
+#         DOWN to what the filesystem can spare, and never raises it.
+#   max   the plan declined to name a number and deferred to this box:
+#         CAPACITY_BYTES is resolved here from usable_directory_capacity_bytes()
+#         for the target that has just been validated, which is the most the
+#         filesystem can spare with BOTH reserves already held back. It is a
+#         maximum under the floor, never "all of it" — see the headroom block
+#         above for what the floor protects.
+#
+# Absent means 'plan': every plan written before the sentinel existed names a
+# number, and defaulting the other way would silently resize those installs.
+CAPACITY_MODE=plan
 # The data service an admin approved this box to run. Read out of the plan,
 # never chosen here, and re-asserted at register so a box that came up running
 # something else is refused before a node row exists.
@@ -206,7 +222,10 @@ PSEUDO_FSTYPES=(
 #
 # Both apply — the pool is size minus BOTH, not the stricter of the two. The
 # property that buys: once the node is completely full at its approved
-# capacity, the filesystem still has (floor + margin) bytes free.
+# capacity, the filesystem still has (floor + margin) bytes free. That property
+# is what makes capacity_mode=max safe to offer: "maximum" is the top of this
+# pool, so a node sized from the machine still leaves the same bytes free as
+# one sized from a typed number, and neither reserve is negotiable.
 #
 # These two numbers are the control plane's `limits.storage_node_min_free_gib`
 # and `limits.storage_node_min_free_pct` (apps/api/src/config.ts). They are
@@ -216,6 +235,16 @@ PSEUDO_FSTYPES=(
 # the other follows.
 STORAGE_NODE_MIN_FREE_GIB=64
 STORAGE_NODE_MIN_FREE_PCT=10
+
+# The smallest capacity a node may be enrolled with, and the floor a
+# capacity_mode=max resolution has to clear. It is not a new policy: it is the
+# same floor extract_plan_fields already applies to a typed capacity_bytes (the
+# `[1-9][0-9]{6,15}` pattern accepts nothing below a million bytes), restated as
+# a number so the max path can refuse a pool that is technically positive and
+# practically nothing. The control plane's copy is
+# STORAGE_NODE_MIN_CAPACITY_BYTES in apps/api/src/api/storageNodes.ts, and
+# apps/api/src/installStorageNodeSh.guards.test.ts asserts the two agree.
+STORAGE_MIN_CAPACITY_BYTES=1000000
 
 # How much of an approved capacity a clamp to reality may silently cost before
 # the install refuses instead. A plan approved against an inventory minutes old
@@ -1192,6 +1221,16 @@ for gap in ('binary_unavailable', 'upstream_unavailable'):
 # still writes one with no target_kind at all.
 target_kind = need(d.get('target_kind') or 'device', r'device|directory', 'target_kind')
 
+# How the plan wants capacity decided. 'max' defers the number to the box,
+# which resolves it from the usable pool of the target it has just validated.
+# Absent means 'plan' — every plan written before the sentinel names a number.
+capacity_mode = need(d.get('capacity_mode') or 'plan', r'plan|max', 'capacity_mode')
+# Only a directory target has a pool to be the maximum OF. A device target is
+# formatted whole and its capacity is the disk, so 'max' there is not a mode
+# this installer can honour and must not be quietly read as 'plan'.
+if capacity_mode == 'max' and target_kind != 'directory':
+    raise SystemExit('plan asks for capacity_mode max on a %s target, which has no usable pool to size from' % target_kind)
+
 # The device fingerprint belongs to a device plan and to nothing else. A
 # directory plan carries none of it, so the fields are emitted empty rather
 # than charset-checked: requiring a by-id path of a plan that names no disk
@@ -1220,6 +1259,7 @@ else:
 
 fields = {
     'TARGET_KIND': target_kind,
+    'CAPACITY_MODE': capacity_mode,
     **device_fields,
     **path_fields,
     # Allowed to be empty so a plan written before this field existed still
@@ -1502,6 +1542,22 @@ validate_directory_target() {
   log "  OS reserve          -$((STORAGE_NODE_MIN_FREE_GIB * 1024 * 1024 * 1024)) bytes (${STORAGE_NODE_MIN_FREE_GIB} GiB absolute floor)"
   log "  safety margin       -$((fs_size / 100 * STORAGE_NODE_MIN_FREE_PCT + fs_size % 100 * STORAGE_NODE_MIN_FREE_PCT / 100)) bytes (${STORAGE_NODE_MIN_FREE_PCT}% of the filesystem)"
   log "  usable pool         $usable bytes"
+
+  # capacity_mode=max: the plan named no number, so the pool IS the capacity.
+  # Nothing above is skipped to get here — the reserve and the margin have
+  # already come off, and this claims what is left rather than what is there.
+  if [ "$CAPACITY_MODE" = max ]; then
+    log "  plan asked for      this machine's maximum (capacity_mode=max)"
+    [ "$usable" -ge "$STORAGE_MIN_CAPACITY_BYTES" ] \
+      || die "$mount can spare only $usable bytes once the OS reserve (${STORAGE_NODE_MIN_FREE_GIB} GiB) and the ${STORAGE_NODE_MIN_FREE_PCT}% safety margin are held back, which is below the ${STORAGE_MIN_CAPACITY_BYTES}-byte minimum a storage node may be enrolled with; this box cannot host a storage node"
+    log "  resolved from box   $usable bytes (the whole usable pool)"
+    if [ -s "$ENROLL_TOKEN_DEST" ]; then
+      post_stage "$ENROLL_TOKEN_DEST" "capacity resolved from the box to $usable bytes of usable space"
+    fi
+    CAPACITY_BYTES="$usable"
+    return 0
+  fi
+
   log "  plan asked for      $CAPACITY_BYTES bytes"
 
   local clamped
