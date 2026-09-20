@@ -193,6 +193,9 @@ mock.module('./db/client', () => ({
 // What the route actually handed the guest — the clamp is only real if THIS
 // moves, not just the number echoed back.
 let execTimeoutSeen: number | null = null;
+/** Read through a function so a test that resets the variable first doesn't get
+ *  it narrowed to `null` by the type checker. */
+const timeoutHandedToGuest = (): number | null => execTimeoutSeen;
 const OK_RESULT = { ok: true, stdout: 'hi\n', exit_code: 0 };
 let execResult: Record<string, unknown> = OK_RESULT;
 const stubExec = async (_id: string, _cmd: string[], timeoutMs: number) => {
@@ -265,7 +268,7 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     const body = await res.json() as any;
     console.log(`[#336] timeout_ms=240000 -> ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
     expect(res.status).toBe(200);
-    expect(execTimeoutSeen).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
     expect(body.result).toMatchObject({ ok: true, exit_code: 0 });
   });
 
@@ -285,13 +288,13 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     execTimeoutSeen = null;
     const over = await postExec(MAX_EXEC_TIMEOUT_MS + 1);
     expect(over.status).toBe(200);
-    expect(execTimeoutSeen).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
     expect((await over.json() as any).timeout_ms_clamped).toBe(true);
 
     execTimeoutSeen = null;
     const at = await postExec(MAX_EXEC_TIMEOUT_MS);
     expect(at.status).toBe(200);
-    expect(execTimeoutSeen).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
     expect((await at.json() as any).timeout_ms_clamped).toBeUndefined();
   });
 
@@ -303,7 +306,7 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     execTimeoutSeen = null;
     const res = await postExec(30_000);
     expect(res.status).toBe(200);
-    expect(execTimeoutSeen).toBe(30_000);
+    expect(timeoutHandedToGuest()).toBe(30_000);
     expect(await res.text()).toBe(JSON.stringify({ result: { ok: true, stdout: 'hi\n', exit_code: 0 } }));
   });
 
@@ -314,7 +317,7 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     const body = await res.json() as any;
     console.log(`[#336] run-code timeout_ms=240000 -> ${res.status} ${JSON.stringify(body).slice(0, 160)}`);
     expect(res.status).toBe(200);
-    expect(execTimeoutSeen).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
     expect(body.timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
     expect(body.timeout_ms_clamped).toBe(true);
   });
@@ -343,7 +346,7 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
       const body = await res.json() as any;
       console.log(`[#336] over-budget command -> ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
       expect(res.status).toBe(200);
-      expect(execTimeoutSeen).toBe(MAX_EXEC_TIMEOUT_MS);
+      expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
       expect(body.result).toMatchObject({ ok: false, error: 'timeout', timed_out: true });
       expect(body.error).toBe('timeout');
       expect(body.timeout_ms_clamped).toBe(true);
