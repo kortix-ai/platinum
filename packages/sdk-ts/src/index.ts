@@ -466,11 +466,18 @@ export interface Volume {
   mount_path?: string | null;
   attachment_count?: number;
   attachments?: VolumeAttachment[];
-  usage_bytes?: number;
+  /**
+   * Observed bytes, or `null` when usage has never been measured for this
+   * volume. `null` is UNKNOWN, not empty: a volume holding gigabytes reads
+   * `null` until its first reading completes, and only `0` means empty.
+   */
+  usage_bytes?: number | null;
   inode_quota?: number | null;
-  usage_inodes?: number;
-  usage_drift_bytes?: number;
-  usage_drift_inodes?: number;
+  /** Observed inodes, or `null` when usage has never been measured. */
+  usage_inodes?: number | null;
+  /** Correction the last reading applied; `null` until one has completed. */
+  usage_drift_bytes?: number | null;
+  usage_drift_inodes?: number | null;
   usage_reconciled_at?: string | null;
   generation?: number;
   write_locked?: boolean;
