@@ -31,6 +31,9 @@ test('Volume API models use canonical snake_case and never expose backing paths'
       model: 'whole-object-replace',
       atomic_append: false,
       advisory_locks: false,
+      // The shared export refuses a shared mapping and carries no xattrs.
+      shared_mmap: false,
+      extended_attributes: false,
       shared_file_writes: 'single-writer',
       attachment_model: 'single-writer',
       safe_pattern: 'write whole files; one read-write attachment at a time',

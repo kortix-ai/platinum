@@ -255,7 +255,7 @@ class SharedFileWrites(Enum):
 
 class AttachmentModel(Enum):
     """
-    Whether more than one live read-write attachment can exist at once.
+    Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.
     """
     single_writer = 'single-writer'
     multi_writer = 'multi-writer'
@@ -263,7 +263,7 @@ class AttachmentModel(Enum):
 
 class VolumeAttachmentConsistency(BaseModel):
     """
-    What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.
+    What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data file — most embedded databases do — belongs on a host-local volume. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -271,8 +271,10 @@ class VolumeAttachmentConsistency(BaseModel):
     model: Model
     atomic_append: bool
     advisory_locks: bool
+    shared_mmap: bool = Field(..., description='Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected.')
+    extended_attributes: bool = Field(..., description='Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP.')
     shared_file_writes: SharedFileWrites
-    attachment_model: AttachmentModel = Field(..., description='Whether more than one live read-write attachment can exist at once.')
+    attachment_model: AttachmentModel = Field(..., description='Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.')
     safe_pattern: str
 
 

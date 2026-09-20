@@ -7,6 +7,8 @@
  * canonical snake_case.
  */
 
+import { juicefsVolumeLimits } from '../config';
+
 function iso(value: unknown): string | null {
   if (value == null) return null;
   if (value instanceof Date) return value.toISOString();
@@ -97,7 +99,7 @@ export function publicVolume(row: any) {
     // gigabytes; `capacity` above says so out loud.
     size_gb: row.sizeGb,
     // What a mounted volume actually guarantees, for EVERY engine.
-    consistency: volumeAttachmentConsistency(driver),
+    consistency: volumeAttachmentConsistency(driver, row.orgId ?? null),
     // Where an acknowledged write has actually landed, and what is NOT true
     // of it. Published on every volume because silence here was being read as
     // "it is replicated somewhere", which is the most expensive thing a
@@ -108,7 +110,9 @@ export function publicVolume(row: any) {
     host_id: row.hostId ?? null,
     mount_path: row.mountPath ?? null,
     attachment_count: numberOrZero(row.activeAttachmentCount ?? row.attachmentCount),
-    attachments: Array.isArray(row.attachments) ? row.attachments.map(publicVolumeAttachment) : [],
+    attachments: Array.isArray(row.attachments)
+      ? row.attachments.map((attachment: any) => publicVolumeAttachment(attachment, row.orgId ?? null))
+      : [],
     usage_bytes: numberOrZero(row.usageBytes),
     inode_quota: row.inodeQuota == null ? null : numberOrZero(row.inodeQuota),
     usage_inodes: numberOrZero(row.usageInodes),
@@ -144,15 +148,56 @@ export function publicVolume(row: any) {
  * a missing atomic append — take a lock first — is not available from inside a
  * sandbox either.
  *
+ * `shared_mmap` is false on both shared paths. `mmap(MAP_SHARED)` returns
+ * ENODEV there, for reading as well as for writing; `MAP_PRIVATE` works. That
+ * is deliberate and permanent: the shared virtio-fs daemon runs `cache=never`
+ * and is never given `--allow-mmap`, because a mapping over a share is only
+ * sound while the filesystem has exclusive access to the directory — the one
+ * thing a shared volume never has — and the corruption it would buy is
+ * invisible (every write still returns success). A workload that mmaps its
+ * data file, which includes most embedded databases, cannot run on a shared
+ * volume and needs to be told that before it deploys, not by an ENODEV.
+ *
+ * `extended_attributes` is false on both shared paths for a plainer reason:
+ * the same daemon is started without `--xattr`, so `setxattr`/`getxattr`
+ * return ENOTSUP in the guest. Neither object semantics nor the shared export
+ * carries them.
+ *
  * `local` is NOT overstated. Inside its one guest it is an ordinary ext4
- * filesystem on a virtio-blk disk, so O_APPEND and advisory locks behave
- * exactly as POSIX says. The cross-sandbox question does not arise for it at
- * all: the database permits one live read-write attachment, so there is never
- * a second writer to be consistent with. That is reported as
+ * filesystem on a virtio-blk disk, so O_APPEND, advisory locks, shared
+ * mappings and extended attributes behave exactly as POSIX says — there is no
+ * virtio-fs re-export in that path at all. The cross-sandbox question does not
+ * arise for it either: the database permits one live read-write attachment, so
+ * there is never a second writer to be consistent with. That is reported as
  * `attachment_model: 'single-writer'` rather than as a sharing guarantee it
  * does not offer.
+ *
+ * `attachment_model` answers ONE question — whether a second live read-write
+ * attachment can exist — so it has to be answered with the policy that
+ * actually decides it. On the shared JuiceFS path that policy is per
+ * organization, and it is resolved here through the very accessor the
+ * admission guard uses, so the block and the refusal can never disagree.
  */
-export function volumeAttachmentConsistency(driver: string | null) {
+
+/**
+ * Whether a SECOND live read-write attachment would actually be admitted.
+ *
+ * Read through `juicefsVolumeLimits(orgId).allowConcurrentWriters`, which is
+ * the exact expression `assertJuicefsRwAttachmentCapsAfterOrgLock` tests
+ * before it raises `juicefs_concurrent_writers_unsupported`. Sharing the
+ * accessor rather than restating the rule is the whole point: a block that
+ * advertised `multi-writer` while the attach path answered 409 is worse than
+ * no block at all, and two copies of the rule drift the first time one moves.
+ *
+ * Without an organization there is no policy to read, and absence is never
+ * consent: the honest answer is the deny-by-default one.
+ */
+function juicefsConcurrentWritersAdmitted(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  return juicefsVolumeLimits(orgId).allowConcurrentWriters === true;
+}
+
+export function volumeAttachmentConsistency(driver: string | null, orgId?: string | null) {
   if (driver === 'juicefs') {
     return {
       model: 'close-to-open',
@@ -165,8 +210,16 @@ export function volumeAttachmentConsistency(driver: string | null) {
       // Correct on the host mount and across hosts; dropped at the virtio-fs
       // re-export, so unavailable from inside a sandbox.
       advisory_locks: false,
+      // ENODEV from inside a sandbox, for MAP_SHARED reads as well as writes.
+      shared_mmap: false,
+      // ENOTSUP: the shared export is started without xattr passthrough.
+      extended_attributes: false,
       shared_file_writes: 'unsafe',
-      attachment_model: 'multi-writer',
+      // The default is one writer. A second is admitted only for an
+      // organization explicitly granted it, so that is what decides the value.
+      attachment_model: (juicefsConcurrentWritersAdmitted(orgId)
+        ? 'multi-writer'
+        : 'single-writer') as 'single-writer' | 'multi-writer',
       safe_pattern: 'give each concurrent writer its own file',
     };
   }
@@ -179,10 +232,14 @@ export function volumeAttachmentConsistency(driver: string | null) {
       atomic_append: false,
       // Same virtio-fs re-export, same outcome.
       advisory_locks: false,
+      // Same shared export, same cache=never and same absent --allow-mmap.
+      shared_mmap: false,
+      // Same shared export, started without --xattr.
+      extended_attributes: false,
       // One live read-write attachment at a time, enforced by the control
       // plane rather than by the storage, so concurrent writers never exist.
       shared_file_writes: 'single-writer',
-      attachment_model: 'single-writer',
+      attachment_model: 'single-writer' as const,
       safe_pattern: 'write whole files; one read-write attachment at a time',
     };
   }
@@ -192,10 +249,14 @@ export function volumeAttachmentConsistency(driver: string | null) {
     model: 'posix',
     atomic_append: true,
     advisory_locks: true,
+    // A real block device and a real ext4 mount in the guest: nothing is
+    // re-exported, so both of these are the kernel's ordinary behaviour.
+    shared_mmap: true,
+    extended_attributes: true,
     // Not a sharing guarantee: there is only ever one writer, because there is
     // only ever one live attachment.
     shared_file_writes: 'single-writer',
-    attachment_model: 'single-writer',
+    attachment_model: 'single-writer' as const,
     safe_pattern: 'one sandbox at a time; the volume follows it to its host',
   };
 }
@@ -241,7 +302,13 @@ export function volumeDurability(row: { type?: string | null; driver?: string | 
   };
 }
 
-export function publicVolumeAttachment(row: any) {
+/**
+ * `orgId` is not a column on an attachment row. It is passed in because the
+ * consistency block below has to answer with the ORGANIZATION's effective
+ * concurrent-writer policy, and the caller already holds the parent volume.
+ * Omitting it reports the deny-by-default answer rather than guessing.
+ */
+export function publicVolumeAttachment(row: any, orgId?: string | null) {
   return {
     id: row.id,
     volume_id: row.volumeId,
@@ -253,7 +320,7 @@ export function publicVolumeAttachment(row: any) {
     driver: row.driver ?? null,
     // Emitted for EVERY driver. A missing field was being read as "this one is
     // safe"; see volumeAttachmentConsistency.
-    consistency: volumeAttachmentConsistency(row.driver ?? null),
+    consistency: volumeAttachmentConsistency(row.driver ?? null, orgId ?? row.orgId ?? null),
     // A checkpoint recovery must preserve this durable session fence. It is an
     // opaque integer, never a host path or capability, and lets callers prove
     // an automatic reattach did not silently mint a replacement attachment.

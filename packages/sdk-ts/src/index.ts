@@ -279,8 +279,25 @@ export interface VolumeConsistency {
   model: 'close-to-open' | 'whole-object-replace' | 'posix' | string;
   atomic_append: boolean;
   advisory_locks: boolean;
+  /**
+   * Whether `mmap(MAP_SHARED)` works on this mount. False on the shared
+   * drivers, where it fails with ENODEV for reads as well as writes;
+   * `MAP_PRIVATE` is unaffected. Most embedded databases memory-map their data
+   * file and therefore need a host-local volume.
+   */
+  shared_mmap: boolean;
+  /**
+   * Whether extended attributes are carried. False on the shared drivers,
+   * where `setxattr`/`getxattr` fail with ENOTSUP.
+   */
+  extended_attributes: boolean;
   shared_file_writes: 'unsafe' | 'single-writer' | string;
-  /** Whether more than one live read-write attachment can exist at once. */
+  /**
+   * Whether more than one live read-write attachment can exist at once. This
+   * is the organization's effective policy, not a property of the driver: a
+   * second concurrent read-write attachment is refused by default and is
+   * admitted only where an operator has granted it.
+   */
   attachment_model: 'single-writer' | 'multi-writer' | string;
   safe_pattern: string;
 }
