@@ -103,3 +103,57 @@ export function juicefsRwAttachmentCapExceededVolume(
   }
   return null;
 }
+
+/**
+ * The organization-wide policy that decides whether a JuiceFS read-write
+ * export can exist at all, and how many of them one volume may carry.
+ *
+ * Structural, not a copy of `JuicefsVolumeLimits`: anything that can answer
+ * these four fields can be asked the questions below, so the admission guard
+ * and the public consistency block ask the SAME function rather than each
+ * spelling the rule out for itself.
+ */
+export type JuicefsRwAdmissionLimits = {
+  juicefsVolumeMaxRwAttachments: number;
+  juicefsVolumeMaxMountedPerSandbox: number;
+  allowRwMount: boolean;
+  allowConcurrentWriters: boolean;
+};
+
+/**
+ * Whether ANY read-write export is admissible for this organization.
+ *
+ * `allowRwMount` already folds in the emergency write lock, the deployment
+ * flag and the tier/override grant (see juicefsVolumeLimits), so this is the
+ * whole of the `juicefs_rw_mount_disabled` precondition — including the
+ * capacity number, because a zero there disables the operation rather than
+ * meaning "unlimited".
+ */
+export function juicefsRwMountAdmissible(limits: Pick<JuicefsRwAdmissionLimits, 'allowRwMount' | 'juicefsVolumeMaxRwAttachments'>): boolean {
+  return limits.allowRwMount && limits.juicefsVolumeMaxRwAttachments > 0;
+}
+
+/** Whether a sandbox may hold a JuiceFS mount at all; zero is disabled. */
+export function juicefsSandboxMountsAdmissible(limits: Pick<JuicefsRwAdmissionLimits, 'juicefsVolumeMaxMountedPerSandbox'>): boolean {
+  return limits.juicefsVolumeMaxMountedPerSandbox > 0;
+}
+
+/**
+ * Whether a SECOND live read-write export of one volume could be admitted.
+ *
+ * The grant is necessary and NOT sufficient. `juicefsVolumeMaxRwAttachments`
+ * is an independent per-volume ceiling, and an organization that holds
+ * `juicefsVolumeAllowConcurrentWriters` with a ceiling of one still has its
+ * second attach refused — with `juicefs_rw_attachment_limit` rather than with
+ * `juicefs_concurrent_writers_unsupported`, but refused. Reading only the
+ * grant advertised `multi-writer` to exactly that organization.
+ *
+ * So the answer is the effective ceiling, which is where the grant and the
+ * capacity number are already combined, behind the two preconditions that
+ * disable read-write mounts outright.
+ */
+export function juicefsConcurrentRwWritersAdmissible(limits: JuicefsRwAdmissionLimits): boolean {
+  if (!juicefsRwMountAdmissible(limits)) return false;
+  if (!juicefsSandboxMountsAdmissible(limits)) return false;
+  return juicefsEffectiveRwAttachmentCap(limits) > 1;
+}
