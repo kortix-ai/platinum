@@ -775,7 +775,7 @@ class _AsyncVolumes:
                     except PlatinumError as e:
                         if attempt >= retries or not _multipart_retryable(e):
                             raise
-                        await asyncio.sleep(min(2 ** attempt, 15))
+                        await asyncio.sleep(min(2 ** (attempt + 1), 15))
 
             session: Optional[Dict[str, Any]] = None
             resumed = False

@@ -1761,7 +1761,7 @@ export class Platinum {
           return await fn();
         } catch (e) {
           if (attempt >= retries || !multipartRetryable(e) || opts.signal?.aborted) throw e;
-          await multipartSleep(Math.min(1000 * 2 ** attempt, 15_000), opts.signal);
+          await multipartSleep(Math.min(2000 * 2 ** attempt, 15_000), opts.signal);
         }
       }
     };
