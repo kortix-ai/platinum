@@ -220,26 +220,51 @@ describe('#336 the advertised exec timeout must be one the transport can honour'
       // THE DEFECT, in the shape it had: a second full allowance.
       expect(src).not.toMatch(/waitForCommand\(cmdId, timeoutMs \+ \d/);
       expect(src).toContain('remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS');
-      expect(src).toContain('waitForCommand(cmdId, queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS, 25)');
+      // …and the wait is re-read from the deadline AFTER the enqueue.
+      const exec = src.slice(src.indexOf(".post('/:id/exec',"));
+      expect(exec.indexOf('remainingMs() - EXEC_RESPONSE_RESERVE_MS'))
+        .toBeGreaterThan(exec.indexOf('await enqueueHostCommand({'));
+      expect(src).toContain('waitForCommand(cmdId, queuedWaitMs, 25)');
     });
 
     // THE INVARIANT THIS PR IS ABOUT: whatever the request already spent, the
     // sum of every stage's allowance that follows — plus the reserve for
     // writing the answer — is still inside the edge's cutoff. Modelled on the
     // route's own arithmetic; the handler itself is driven below.
-    test('spent + queued command + dispatch slack + reserve stays under the edge cutoff', () => {
+    test('spent + enqueue + queued wait + reserve stays under the edge cutoff', () => {
       const caddy = caddyResponseHeaderTimeoutMs();
-      // The list stops at `budget - reserve` because that is the most the
-      // direct attempt can leave spent: it is given `remaining - rpcSlack -
-      // reserve` and can be stuck for `+ rpcSlack`, which lands on the deadline
-      // minus the reserve. There is no path that reaches the queue later.
-      for (const spent of [0, 200, 1_000, 30_000, 60_000, 84_000, budget() - reserve()]) {
-        const commandMs = Math.min(300_000, budget() - spent - rpcSlack() - reserve());  // the clamp
-        const queuedMs  = Math.min(commandMs, budget() - spent - qSlack() - reserve());
-        // Under the floor the route answers 504 itself and enqueues nothing.
-        const total = spent + (queuedMs < qFloor() ? 0 : queuedMs + qSlack()) + reserve();
-        expect(total).toBeLessThanOrEqual(budget());
-        expect(total).toBeLessThan(caddy);
+      // `spent` stops at `budget - reserve` because that is the most the direct
+      // attempt can leave spent: it is given `remaining - rpcSlack - reserve`
+      // and can be stuck for `+ rpcSlack`, which lands on the deadline minus
+      // the reserve. There is no path that reaches the queue later.
+      //
+      // `enqueue` is the insert of the host_commands row, an awaited step with
+      // no deadline of its own. The wait is re-sized from what is left AFTER
+      // it, so the insert's latency comes out of the wait. The one thing the
+      // route cannot bound is an insert that itself outlives the deadline, so
+      // the sweep keeps `spent + enqueue` inside `budget - reserve`.
+      for (const requested of [500, 30_000, 300_000]) {
+        for (const spent of [0, 200, 1_000, 30_000, 60_000, 84_000, budget() - reserve()]) {
+          for (const enqueue of [0, 50, 1_000, 5_000, 20_000]) {
+            if (spent + enqueue > budget() - reserve()) continue;
+            const commandMs = Math.min(requested, budget() - spent - rpcSlack() - reserve());  // the clamp
+            const queueBudget = budget() - spent - qSlack() - reserve();
+            let total: number;
+            if (queueBudget < qFloor()) {
+              total = spent + reserve();            // 504 from the route, nothing enqueued
+            } else {
+              const queuedMs = Math.min(commandMs, queueBudget);
+              // The floor is on the budget, never on the command: a deadline
+              // that fits what is left is queued exactly as asked, however short.
+              if (requested <= queueBudget) expect(queuedMs).toBe(requested);
+              const afterEnqueue = spent + enqueue;
+              const waitMs = Math.max(0, Math.min(queuedMs + qSlack(), budget() - afterEnqueue - reserve()));
+              total = afterEnqueue + waitMs + reserve();
+            }
+            expect(total).toBeLessThanOrEqual(budget());
+            expect(total).toBeLessThan(caddy);
+          }
+        }
       }
     });
   });
@@ -311,6 +336,10 @@ mock.module('./invmAgent', () => ({ ...actualInvm, execInvm: stubExec, execInvmR
 let queuedPayloadTimeoutMs: number | null = null;
 let queuedWaitMs: number | null = null;
 let queuedAtElapsedMs: number | null = null;
+/** Budget already gone when the route STARTED waiting on the row. */
+let waitStartElapsedMs: number | null = null;
+/** How long inserting the host_commands row takes (a slow or contended DB). */
+let enqueueBurnMs = 0;
 let requestStartedAt = 0;
 const actualPolicy = await import('./hostCommandPolicy');
 mock.module('./hostCommandPolicy', () => ({
@@ -318,6 +347,7 @@ mock.module('./hostCommandPolicy', () => ({
   enqueueHostCommand: async (row: any) => {
     queuedPayloadTimeoutMs = row?.payload?.timeoutMs ?? null;
     queuedAtElapsedMs = Date.now() - requestStartedAt;
+    if (enqueueBurnMs) nowSkewMs += enqueueBurnMs;   // the insert took this long
     return 'cmd_stub';
   },
 }));
@@ -326,6 +356,7 @@ mock.module('./api/_helpers', () => ({
   ...actualHelpers,
   waitForCommand: async (_cmdId: string, timeoutMs: number) => {
     queuedWaitMs = timeoutMs;
+    waitStartElapsedMs = Date.now() - requestStartedAt;
     return { result: { ok: true }, errorMessage: null };
   },
 }));
@@ -368,7 +399,7 @@ const RUNNING_SBX = {
 const postExec = async (timeout_ms: number) => {
   // Two rows: the fallback re-reads the sandbox UNCACHED before it queues.
   selectQueue = [[RUNNING_SBX], [RUNNING_SBX]];
-  queuedPayloadTimeoutMs = null; queuedWaitMs = null; queuedAtElapsedMs = null;
+  queuedPayloadTimeoutMs = null; queuedWaitMs = null; queuedAtElapsedMs = null; waitStartElapsedMs = null;
   requestStartedAt = Date.now();
   return app.request('/sbx_336/exec', {
     method: 'POST', headers: { 'content-type': 'application/json' },
@@ -632,6 +663,40 @@ describe('#336 the queued fallback spends what is left of the budget, not a fres
       expect(Date.now() - requestStartedAt).toBeLessThan(CADDY);
     } finally {
       execBurnMs = 0;
+    }
+  });
+
+  // The 1 s floor is about the BUDGET, not the command. A short command with
+  // the whole budget ahead of it is exactly what the fallback is for; only a
+  // request that is nearly out of time has nothing worth queueing.
+  test('a short timeout_ms with the budget intact is queued, not refused', async () => {
+    execBurnMs = 0;
+    execError = CONNECT_FAILED();
+    const res = await postExec(500);
+    const body = await res.text();
+    console.log(`[#336] timeout_ms=500 via queue -> ${res.status} ${body.slice(0, 160)}`);
+    expect(res.status).toBe(200);
+    expect(queuedPayloadTimeoutMs).toBe(500);
+    expect(queuedWaitMs).toBe(500 + Q_SLACK);
+    expect(body).toBe(JSON.stringify({ result: { ok: true }, error: null }));
+  });
+
+  // Inserting the row is an awaited step that takes real time. The wait has to
+  // be sized from what is left AFTER it, or a slow insert pushes the end of the
+  // wait past the deadline by exactly as long as the insert took.
+  test('time spent enqueueing comes out of the wait, not on top of it', async () => {
+    execBurnMs = 0;
+    execError = CONNECT_FAILED();
+    enqueueBurnMs = 5_000;
+    try {
+      const res = await postExec(240_000);
+      expect(res.status).toBe(200);
+      const total = waitStartElapsedMs! + queuedWaitMs! + RESERVE;
+      console.log(`[#336] 5s enqueue -> wait=${queuedWaitMs}ms, total=${total}ms (budget ${BUDGET}, edge ${CADDY})`);
+      expect(total).toBeLessThanOrEqual(BUDGET + SAMPLING_SLOP_MS);
+      expect(total).toBeLessThan(CADDY);
+    } finally {
+      enqueueBurnMs = 0;
     }
   });
 

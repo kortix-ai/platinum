@@ -1016,9 +1016,11 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
     await new Promise(r => setTimeout(r, 250));
     let retryMs = timeoutMs;
     if (deadlineAt !== undefined) {
-      const { timeoutMs: left } = clampExecTimeout(timeoutMs, deadlineAt - Date.now());
-      if (left < MIN_QUEUED_EXEC_MS) return null;   // no budget left to retry inside
-      retryMs = left;
+      const remaining = deadlineAt - Date.now();
+      // The floor is on what is left of the budget, not on the command: a
+      // short command with plenty of budget ahead of it still gets its retry.
+      if (remaining - EXEC_RPC_SLACK_MS - EXEC_RESPONSE_RESERVE_MS < MIN_QUEUED_EXEC_MS) return null;
+      retryMs = clampExecTimeout(timeoutMs, remaining).timeoutMs;
     }
     try { return await execInvm(sandboxId, cmd, retryMs); }
     catch { return null; }
@@ -4485,11 +4487,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Re-dispatching a clamped 85s command and then waiting a fresh 85s + 5s
     // for it is how this path still handed the caller an edge error page with
     // no error code: the clamp bounded the command, nothing bounded the request.
-    const queuedTimeoutMs = Math.min(
-      timeoutMs,
-      remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS,
-    );
-    if (queuedTimeoutMs < MIN_QUEUED_EXEC_MS) {
+    //
+    // The floor is checked against the BUDGET, not the command: a 500 ms
+    // command with 80 s left is exactly what this path is for. Only a request
+    // too close to its deadline to wait for anything is refused here.
+    const queueBudgetMs = remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
+    if (queueBudgetMs < MIN_QUEUED_EXEC_MS) {
       // Too little left to be worth a second execution of the payload nobody
       // will be waiting for. Answer with the shape a timed-out exec has always
       // had, while the answer is still ours to give.
@@ -4499,6 +4502,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...clampEcho(clamped, timeoutMs),
       }, 504);
     }
+    const queuedTimeoutMs = Math.min(timeoutMs, queueBudgetMs);
     const queuedClamped = queuedTimeoutMs < body.timeout_ms;
     const cmdId = await enqueueHostCommand({
       hostId: sbx.hostId!,
@@ -4506,7 +4510,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'sandbox.exec',
       payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: queuedTimeoutMs },
     });
-    const cmd = await waitForCommand(cmdId, queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS, 25);
+    // The insert above is awaited and takes real time (a slow or contended
+    // pool), so the wait is sized from what is left NOW, not from the reading
+    // taken before it: whatever the enqueue cost comes out of the wait, and
+    // the wait still ends by the deadline minus the response reserve.
+    const queuedWaitMs = Math.max(0, Math.min(
+      queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS,
+      remainingMs() - EXEC_RESPONSE_RESERVE_MS,
+    ));
+    const cmd = await waitForCommand(cmdId, queuedWaitMs, 25);
     if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
     await audit(auth, 'sandbox.exec', id, c);
     return c.json({ result: cmd.result, error: cmd.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) });
