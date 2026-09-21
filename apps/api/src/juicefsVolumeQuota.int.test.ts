@@ -6,10 +6,12 @@ import { db } from './db/client';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import {
+  assertJuicefsAttachLimitsInTransaction,
   assertJuicefsRwAttachmentCapsAfterOrgLock,
   JuicefsVolumeLimitError,
   lockJuicefsVolumeOrgInTransaction,
 } from './juicefsVolumeQuota';
+import { volumeAttachmentConsistency } from './api/volumeApiModels';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let originalOverrides: Record<string, unknown> = {};
@@ -53,7 +55,7 @@ async function fixture(
   // without it the capacity cases below are rejected by the gate and the
   // helper they exist to cover is never reached. The gate's own cases pass
   // false and address it directly.
-  opts: { concurrentWriters?: boolean } = {},
+  opts: { concurrentWriters?: boolean; mountedPerSandbox?: number } = {},
 ) {
   const orgId = await makeOrg(pg!);
   const hostId = await makeHost(pg!, { state: 'ready' });
@@ -67,6 +69,9 @@ async function fixture(
       juicefsVolumeAllowRwMount: true,
       juicefsVolumeAllowConcurrentWriters: opts.concurrentWriters ?? true,
       juicefsVolumeMaxRwAttachments: cap,
+      // The tier fallback is 0, which disables every JuiceFS mount. Only the
+      // single-attach guard reads it, so the batch cases above are unaffected.
+      juicefsVolumeMaxMountedPerSandbox: opts.mountedPerSandbox ?? 4,
     },
   }, 'juicefsVolumeQuota.int.test');
   await loadConfig();
@@ -180,4 +185,46 @@ dbTest('the concurrent-writer grant still admits a second sandbox up to capacity
     ...full,
     attachments: [{ volumeId: full.volumeId, mode: 'rw', sandboxId: full.otherSandboxId, mountPath: '/mnt/jf-second' }],
   })).rejects.toMatchObject({ code: 'juicefs_rw_attachment_limit' });
+});
+
+/** The public attach path's own guard, for a second sandbox on a live volume. */
+async function secondSandboxAttachAdmitted(f: {
+  orgId: string; volumeId: string; otherSandboxId: string;
+}): Promise<boolean> {
+  try {
+    await db.transaction((tx) => assertJuicefsAttachLimitsInTransaction(tx, {
+      orgId: f.orgId, volumeId: f.volumeId, sandboxId: f.otherSandboxId,
+      mode: 'rw', mountPath: '/mnt/jf-second',
+    }));
+    return true;
+  } catch (error) {
+    if (error instanceof JuicefsVolumeLimitError) return false;
+    throw error;
+  }
+}
+
+// The published capability and the refusal are the SAME claim, so they are
+// pinned to each other here rather than each being asserted on its own. The
+// case that made this necessary is the second one: the concurrent-writer grant
+// is present and the read-write ceiling is one, so the attach is refused by
+// the ceiling while the block used to advertise multi-writer.
+dbTest('the advertised attachment model is what a second attach actually meets', async () => {
+  const cases: Array<{ cap: number; concurrentWriters: boolean; mountedPerSandbox?: number }> = [
+    { cap: 2, concurrentWriters: true },
+    { cap: 1, concurrentWriters: true },
+    { cap: 8, concurrentWriters: false },
+    { cap: 0, concurrentWriters: false },
+    { cap: 2, concurrentWriters: true, mountedPerSandbox: 0 },
+  ];
+  const admissions: boolean[] = [];
+  for (const policy of cases) {
+    const f = await fixture(policy.cap, ['attached'], policy);
+    const admitted = await secondSandboxAttachAdmitted(f);
+    admissions.push(admitted);
+    expect(volumeAttachmentConsistency('juicefs', f.orgId).attachment_model)
+      .toBe(admitted ? 'multi-writer' : 'single-writer');
+  }
+  // And the matrix is not vacuous: exactly the first case admits a second
+  // writer, so 'multi-writer' was genuinely reachable and genuinely withheld.
+  expect(admissions).toEqual([true, false, false, false, false]);
 });
