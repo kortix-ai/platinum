@@ -195,56 +195,41 @@ The feature is **OFF by default and reversible by configuration alone**.
 - `PT_STORAGE_NODE_ENABLED` in `/etc/platinum/storage-agent.env` is the switch.
   Anything but `1` and the agent logs one line and exits 0 without binding a
   socket. Flip it and `systemctl restart platinum-storage-agent`.
-- A compute host is pointed *at* a storage node separately, by **static host
-  configuration**, one host at a time. ADR-002 cancelled the automatic
-  data-plane change (`juicefs config --bucket` against the filesystem, the
-  forwarder, epochs) and that remains cancelled: nothing the control plane
-  sends can move a mount, and nothing here rewrites a fleet-wide setting.
+- A compute host is pointed *at* a storage node separately, and deliberately by
+  hand. ADR-002 cancelled the automatic data-plane change (`juicefs config
+  --bucket`, the forwarder, epochs), so there is **no code in this repo that
+  redirects a JuiceFS mount at a storage node** — not in the mount helper, not
+  in the host carrier, not in anything the control plane sends. Doing it is a
+  per-host, per-filesystem operator decision, and undoing it is the same
+  decision reversed; neither touches this agent.
 
-  What does exist is a per-mount endpoint override in
-  `infra/scripts/juicefs-mount.sh`, driven by four optional keys in the JuiceFS
-  host carrier (`/etc/platinum/juicefs.env`):
+Because the node holds nothing authoritative, "opting out" needs no
+coordination: stop it, and every reader goes to Scaleway as it did before.
 
-  | Key | What it is |
-  | --- | --- |
-  | `PT_JUICEFS_S3_READ_VIA` | the node's data endpoint, e.g. `https://100.110.106.21:18450`. Tailnet-only (`100.64.0.0/10`) and `https` only |
-  | `PT_JUICEFS_S3_READ_VIA_ACCESS_KEY` / `_SECRET_KEY` | the node's **local** SigV4 identity — never the provider's pair |
-  | `PT_JUICEFS_S3_READ_VIA_CA_FILE` | absolute path to the node's self-signed leaf, exported as `SSL_CERT_FILE` for this mount process only |
+### Why the mount is not pointed at a node by configuration
 
-  All four or none: `infra/scripts/apply-host-juicefs-env.sh` and
-  `infra/env.sh` both refuse a partial set, a plaintext endpoint, and any
-  address outside the tailnet. With them set the helper appends
-  `--bucket "$PT_JUICEFS_S3_READ_VIA/$PT_JUICEFS_S3_BUCKET" --check-storage`;
-  `PT_JUICEFS_S3_BUCKET` still names the **real** bucket, so the path-style key
-  the node sees is `/<bucket>/<filesystem-name>/chunks/…`. With them unset the
-  emitted command line is byte-identical to the one before this existed, which
-  is what lets a fleet adopt this one host at a time
-  (`infra/test/juicefs-mount-runtime-compat.test.sh` pins both halves).
+The obvious shortcut is to give the JuiceFS client the node's address as its
+object-store endpoint — `--bucket https://<node>:<port>/<bucket>` at mount time,
+or `juicefs config --bucket` against the filesystem. It was evaluated and not
+adopted. The reasoning is recorded here so it is not re-derived:
 
-### Blast radius of the override
+- **JuiceFS takes one object-store endpoint, not a read one and a write one.**
+  Naming the node there sends *every* object request through it — `GET`, `PUT`,
+  `DELETE` and listings alike. There is no way to express "reads via the node,
+  writes straight to the provider", so a read accelerator silently becomes part
+  of the write path.
+- **The client has no fallback.** It does not try the node and then the
+  provider. It retries the endpoint it was given and then gives up: a node
+  process that dies is `EIO` on reads **and** writes, for every volume attached
+  on that host.
+- **Rollback is a remount.** The endpoint is fixed for the life of the client,
+  so reverting means restarting it, which tears the FUSE mount out from under
+  every attached volume on that host. Adoption is a config line; reversal is a
+  host drain.
 
-Read this before setting the keys on a host that matters.
-
-- **`--bucket` is not a read hint.** *Every* object request of that mount
-  traverses the node — `GET`, `PUT`, `DELETE` and listings alike. §1's "writes
-  are forwarded unbuffered" is what keeps that safe, but the node is now in the
-  write path's *network* path.
-- **A dead node is not a slow mount, it is a broken one.** JuiceFS retries and
-  then returns `EIO`, on reads **and** writes, for every volume attached on that
-  host. Nothing fails over: the override is a fixed string on a mounted
-  filesystem.
-- **Rollback is a remount.** Blanking the keys changes nothing until the client
-  is restarted, and remounting tears the FUSE mount out from under every
-  attached volume on that host. Plan it like a host drain, not like a config
-  flip.
-
-That asymmetry — cheap to adopt, expensive to revert — is exactly why this is
-static host configuration and not something the control plane can hot-swap.
-
-Because the node holds nothing authoritative, "opting out" of the *node* still
-needs no coordination: stop it, and every reader goes to Scaleway as it did
-before — provided no mount is pointed at it. A mount that is pointed at it must
-be reverted first, and that is the remount above.
+The three together make the whole filesystem's availability depend on a cache,
+which is the opposite of the intent. A read path worth having has to be able to
+fall back per request, and the endpoint override cannot express that.
 
 ## 7. Enrollment
 
@@ -396,12 +381,12 @@ ordering constraint with anything else. That is the whole point of ADR-002.
   control plane keeps only the access key id
   (`metadata.local_access_key_id`), so an operator can see which identity a
   node enforces without the control plane holding the means to use it. The
-  consequence is that there is **no automatic distribution path to a compute
-  host**: pointing a JuiceFS mount at a node means capturing the pair from the
-  register output at enrollment time and putting it in that host's carrier as
-  `PT_JUICEFS_S3_READ_VIA_ACCESS_KEY`/`_SECRET_KEY` (§6). That is consistent
-  with §6 — a compute host is pointed at a node deliberately, by an operator —
-  and the control plane never holding those bytes is the point, not a gap.
+  consequence is that there is **no distribution path to a compute host yet**:
+  pointing a JuiceFS mount at a node means capturing the pair from the register
+  output at enrollment time and configuring the client by hand. That is
+  consistent with §6 — a compute host is pointed at a node deliberately, by an
+  operator — but it is the piece to build next, and §6 records which shape it
+  cannot take.
 - **The upstream coordinates come from the JuiceFS store, never from CAS.**
   `storageNodeUpstreamCoordinates()` resolves, in order: an explicit
   `PT_STORAGE_NODE_UPSTREAM_ENDPOINT`/`_REGION`/`_BUCKET` trio (with `_PREFIX`);
