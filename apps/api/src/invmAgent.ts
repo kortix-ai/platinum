@@ -138,6 +138,8 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
   body?: ReadableStream<Uint8Array> | null;
   contentLength?: number;
   timeoutMs: number;
+  /** Aborts the request too, e.g. an idle timer the caller renews. */
+  signal?: AbortSignal;
 }): Promise<Response> {
   assertHostDialableRegion(host.region, `volume ${opts.volumeId}`);
   const hostIp = host.internalIp || host.publicIp;
@@ -157,6 +159,8 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
   const tlsOpts = await vsockProxyTLSOpts();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), opts.timeoutMs);
+  const onAbort = () => ctl.abort();
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     return await fetch(`${base}/v1/volume-files/${encodeURIComponent(opts.volumeId)}/${opts.op}?${q}`, {
       method: opts.method,
@@ -172,7 +176,7 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
       // @ts-ignore Bun pin
       tls: tlsOpts,
     });
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); opts.signal?.removeEventListener('abort', onAbort); }
 }
 
 /** Was this sandbox's host heartbeating as of the lookup vsockProxyURLFor just

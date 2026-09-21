@@ -36,7 +36,14 @@ type AuditFn = (action: string, volumeId: string, metadata: Record<string, unkno
 // long as the request is alive; a crashed control plane's lease expires.
 const LEASE_MS = 30 * 60_000;
 const LEASE_REFRESH_MS = 5 * 60_000;
-const TRANSFER_TIMEOUT_MS = 610_000;
+// An upload is bounded by progress while its body streams (the host applies
+// the same 120 s idle rule), so a large file over a slow link completes; the
+// host's work after the last byte (an archive's extraction, a copy, a
+// recursive delete) is then bounded by this. Downloads resolve at the host's
+// headers and then stream.
+const TRANSFER_TIMEOUT_MS = 30 * 60_000;
+const UPLOAD_IDLE_MS = 130_000;
+const DOWNLOAD_TIMEOUT_MS = 130_000;
 const METADATA_TIMEOUT_MS = 60_000;
 
 class JuicefsGatewayUnavailableError extends Error {}
@@ -101,16 +108,22 @@ async function gatewayHosts(volumeId: string, fingerprint: string): Promise<Volu
 
 /** Streams `body`, erroring if it exceeds `limit`, and records whether the
  *  host ever pulled a byte (a request that was never read can be retried). */
-function boundedBody(body: ReadableStream<Uint8Array> | null, limit: number): { stream: ReadableStream<Uint8Array>; pulled: () => boolean } {
+function boundedBody(body: ReadableStream<Uint8Array> | null, limit: number): { stream: ReadableStream<Uint8Array>; pulled: () => boolean; idle: AbortSignal; done: () => void } {
   let pulled = false;
   let seen = 0;
   const reader = body?.getReader();
+  // Renewed on every pull; fires only when the upload stops moving.
+  const idleCtl = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const renew = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => idleCtl.abort(), UPLOAD_IDLE_MS); };
+  renew();
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       pulled = true;
+      renew();
       if (!reader) { controller.close(); return; }
       const next = await reader.read();
-      if (next.done) { controller.close(); return; }
+      if (next.done) { clearTimeout(idleTimer); controller.close(); return; }
       seen += next.value.byteLength;
       if (seen > limit) {
         await reader.cancel('declared Content-Length exceeded').catch(() => undefined);
@@ -121,7 +134,7 @@ function boundedBody(body: ReadableStream<Uint8Array> | null, limit: number): { 
     },
     async cancel(reason) { await reader?.cancel(reason).catch(() => undefined); },
   }, { highWaterMark: 0 }); // pull only when the host reads, never ahead of it
-  return { stream, pulled: () => pulled };
+  return { stream, pulled: () => pulled, idle: idleCtl.signal, done: () => clearTimeout(idleTimer) };
 }
 
 type GatewayCall = Omit<Parameters<typeof volumeFileRequest>[1], 'volumeId' | 'orgId' | 'namespace'>;
@@ -291,8 +304,8 @@ async function serve(c: any, route: JuicefsFileRoute, volume: Volume, fingerprin
       return withJuicefsWriteLease(volume, async () => {
         const body = boundedBody(c.req.raw.body, length);
         const res = await callGateway(volume, fingerprint, {
-          op: 'put', method: 'PUT', query: { path }, body: body.stream, contentLength: length, timeoutMs: TRANSFER_TIMEOUT_MS,
-        }, body.pulled);
+          op: 'put', method: 'PUT', query: { path }, body: body.stream, contentLength: length, timeoutMs: TRANSFER_TIMEOUT_MS, signal: body.idle,
+        }, body.pulled).finally(body.done);
         if (res.status !== 201) return hostError(c, res);
         await res.body?.cancel().catch(() => undefined);
         await audit('juicefs_volume.file_upload', volume.id, { path, size_bytes: length }, volume.orgId);
@@ -301,7 +314,7 @@ async function serve(c: any, route: JuicefsFileRoute, volume: Volume, fingerprin
     }
     case 'download': {
       const path = pathParam(c.req.query('path'), false);
-      const res = await callGateway(volume, fingerprint, { op: 'get', method: 'GET', query: { path }, timeoutMs: TRANSFER_TIMEOUT_MS });
+      const res = await callGateway(volume, fingerprint, { op: 'get', method: 'GET', query: { path }, timeoutMs: DOWNLOAD_TIMEOUT_MS });
       if (res.status !== 200) return hostError(c, res);
       const size = Number(res.headers.get('content-length') ?? NaN);
       if (!Number.isSafeInteger(size)) {
@@ -396,8 +409,8 @@ async function serve(c: any, route: JuicefsFileRoute, volume: Volume, fingerprin
       return withJuicefsWriteLease(volume, async () => {
         const body = boundedBody(c.req.raw.body, length);
         const res = await callGateway(volume, fingerprint, {
-          op: 'archive-put', method: 'PUT', query: { path }, body: body.stream, contentLength: length, timeoutMs: TRANSFER_TIMEOUT_MS,
-        }, body.pulled);
+          op: 'archive-put', method: 'PUT', query: { path }, body: body.stream, contentLength: length, timeoutMs: TRANSFER_TIMEOUT_MS, signal: body.idle,
+        }, body.pulled).finally(body.done);
         if (res.status !== 201) return hostError(c, res, { path });
         const out = await res.json() as { files: number; directories: number; bytes: number };
         await audit('juicefs_volume.archive_upload', volume.id, { path, files: out.files, directories: out.directories, bytes: out.bytes }, volume.orgId);
@@ -406,7 +419,7 @@ async function serve(c: any, route: JuicefsFileRoute, volume: Volume, fingerprin
     }
     case 'archive-get': {
       const path = pathParam(c.req.query('path'), true);
-      const res = await callGateway(volume, fingerprint, { op: 'archive-get', method: 'GET', query: { path }, timeoutMs: TRANSFER_TIMEOUT_MS });
+      const res = await callGateway(volume, fingerprint, { op: 'archive-get', method: 'GET', query: { path }, timeoutMs: DOWNLOAD_TIMEOUT_MS });
       if (res.status !== 200) return hostError(c, res);
       const name = (path.split('/').pop() || volume.name || volume.id) + '.tar';
       return new Response(res.body, {

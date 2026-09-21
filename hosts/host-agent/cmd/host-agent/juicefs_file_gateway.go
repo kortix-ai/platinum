@@ -22,6 +22,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -38,8 +39,10 @@ const (
 	// Abandoned temp files older than this are swept when their directory is
 	// listed; a live upload renames its temp away long before.
 	juicefsGatewayTempMaxAge = time.Hour
-	// Absolute per-request deadline for both directions of a transfer.
-	juicefsGatewayDeadline = 600 * time.Second
+	// Idle deadline for both directions of a transfer, renewed before every
+	// read and write: a large file over a slow link keeps going while bytes
+	// move, and a stalled peer is cut after this long.
+	juicefsGatewayIdle = 120 * time.Second
 	// Concurrent gateway requests per host. A request over the budget is
 	// refused with 503 so the control plane can try another host.
 	juicefsGatewayMaxInflight = 64
@@ -212,8 +215,10 @@ func juicefsFileGatewayHandler(expectedHeader []byte) http.HandlerFunc {
 			return
 		}
 		rc := http.NewResponseController(w)
-		_ = rc.SetReadDeadline(time.Now().Add(juicefsGatewayDeadline))
-		_ = rc.SetWriteDeadline(time.Now().Add(juicefsGatewayDeadline))
+		_ = rc.SetReadDeadline(time.Now().Add(juicefsGatewayIdle))
+		_ = rc.SetWriteDeadline(time.Now().Add(juicefsGatewayIdle))
+		r.Body = &juicefsGatewayIdleReader{ReadCloser: r.Body, rc: rc}
+		w = &juicefsGatewayIdleWriter{ResponseWriter: w, rc: rc}
 		c, err := juicefsConfigFromEnv()
 		if err != nil {
 			writeGatewayError(w, gatewayErr(http.StatusServiceUnavailable, "host_unavailable", "JuiceFS is not configured on this host"))
@@ -225,4 +230,28 @@ func juicefsFileGatewayHandler(expectedHeader []byte) http.HandlerFunc {
 		}
 		juicefsFileGatewayServe(w, r, c, orgID, volumeID, op)
 	}
+}
+
+// juicefsGatewayIdleReader renews the connection's read deadline before
+// every body read.
+type juicefsGatewayIdleReader struct {
+	io.ReadCloser
+	rc *http.ResponseController
+}
+
+func (r *juicefsGatewayIdleReader) Read(p []byte) (int, error) {
+	_ = r.rc.SetReadDeadline(time.Now().Add(juicefsGatewayIdle))
+	return r.ReadCloser.Read(p)
+}
+
+// juicefsGatewayIdleWriter renews the connection's write deadline before
+// every response write.
+type juicefsGatewayIdleWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (w *juicefsGatewayIdleWriter) Write(p []byte) (int, error) {
+	_ = w.rc.SetWriteDeadline(time.Now().Add(juicefsGatewayIdle))
+	return w.ResponseWriter.Write(p)
 }
