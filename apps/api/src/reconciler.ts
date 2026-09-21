@@ -4492,7 +4492,15 @@ export function startReconciler(): void {
  * than the one being evacuated — which is the failure it exists to prevent.
  */
 const SILENT_HOST = sql`
-  h.state != 'lost'
+  -- 'gone' belongs here beside 'lost'. A host an operator RETIRES is silent by
+  -- definition: it is switched off. Without this it satisfies every clause
+  -- below (state != 'lost', not installing/verifying, no heartbeat for 5
+  -- minutes) and the demotion drags it straight back to 'lost' on the next
+  -- cycle -- so a retirement never survives one, and status.ts, which counts
+  -- the fleet as state <> 'gone', can never stop counting it. Live on prod
+  -- 2026-09-21: 51.158.248.119 was set 'gone' and read 'lost' seconds later,
+  -- holding the Compute component at 'degraded' with nothing wrong.
+  h.state NOT IN ('lost', 'gone')
   -- A host mid-install has, by definition, not heartbeated yet: install.sh
   -- announces phase='installing' BEFORE apt + the cloud-hypervisor build +
   -- GRUB + a reboot, which is 5-8 minutes of work and then a bare-metal
@@ -4509,7 +4517,7 @@ const SILENT_HOST = sql`
 `;
 
 /** A host that is in service and therefore expected to be heartbeating now. */
-const EXPECTS_HEARTBEAT = sql`h.state NOT IN ('lost', 'installing', 'verifying')`;
+const EXPECTS_HEARTBEAT = sql`h.state NOT IN ('lost', 'gone', 'installing', 'verifying')`;
 
 /**
  * Is the fleet-wide silence more likely to be OUR blindness than THEIR death?
@@ -4549,7 +4557,7 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
   const survey = await db.execute(sql`
     SELECT (${SILENT_HOST}) AS silent, (${EXPECTS_HEARTBEAT}) AS expected
       FROM hosts h
-     WHERE h.state != 'lost'
+     WHERE h.state NOT IN ('lost', 'gone')
        AND ${regionScope(sql`h.region`)}
   `);
   const expected = (survey as any[]).filter((r) => r.expected).length;
