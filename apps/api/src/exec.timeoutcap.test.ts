@@ -92,6 +92,19 @@ function execInvmRpcSlackMs(): number {
 }
 
 /**
+ * One of the exec route's stage constants. They are module-private on purpose —
+ * nothing outside the route gets to spend the request's budget — so this reads
+ * them from source, the same way this file reads Caddy's number and the
+ * host-agent's.
+ */
+function execRouteConstMs(name: string): number {
+  const src = read('apps/api/src/api/sandboxes.ts');
+  const m = src.match(new RegExp(`const ${name} = ([0-9_]+);`));
+  expect(m, `sandboxes.ts must still declare ${name}`).toBeTruthy();
+  return Number(m![1].replace(/_/g, ''));
+}
+
+/**
  * The reverse proxy in front of the CP. `api.platinum.dev` imports the
  * `proxy_to_bun` snippet, whose `response_header_timeout` bounds how long the
  * edge will wait for the CP's response headers — so for hosted callers this,
@@ -157,6 +170,80 @@ describe('#336 the advertised exec timeout must be one the transport can honour'
     expect(MAX_EXEC_TIMEOUT_MS).toBeLessThanOrEqual(hostAgentVsockDeadlineMs());
   });
 
+  // ── the budget, shared by every stage of one request ────────────────────
+  //
+  // Clamping the COMMAND is only half of it. The request is what the edge is
+  // timing, and it has more than one wait in it: the direct vsock attempt, and
+  // — when that fails with a transport error — an enqueue plus a wait on the
+  // host_commands row. Each of those used to take its allowance from the
+  // caller's `timeout_ms` afresh: an 85s command, then `waitForCommand(cmdId,
+  // timeoutMs + 5000)` for another 90s, on top of everything the request had
+  // already spent. A clamp on the command cannot hold that down, so the caller
+  // still got the edge's HTML 504 with `code === undefined` — the exact failure
+  // the clamp exists to remove.
+  //
+  // So there is ONE deadline, stamped when the request is accepted, and every
+  // stage takes what is LEFT of it. These pin that the pieces still add up.
+  describe('one request, one budget', () => {
+    const budget   = () => execRouteConstMs('EXEC_REQUEST_BUDGET_MS');
+    const reserve  = () => execRouteConstMs('EXEC_RESPONSE_RESERVE_MS');
+    const rpcSlack = () => execRouteConstMs('EXEC_RPC_SLACK_MS');
+    const qSlack   = () => execRouteConstMs('QUEUED_DISPATCH_SLACK_MS');
+    const qFloor   = () => execRouteConstMs('MIN_QUEUED_EXEC_MS');
+
+    test('CONTEXT: the stages', () => {
+      console.log(`[#336] EXEC_REQUEST_BUDGET_MS    = ${budget()} ms`);
+      console.log(`[#336] EXEC_RPC_SLACK_MS         = ${rpcSlack()} ms`);
+      console.log(`[#336] QUEUED_DISPATCH_SLACK_MS  = ${qSlack()} ms`);
+      console.log(`[#336] EXEC_RESPONSE_RESERVE_MS  = ${reserve()} ms`);
+      console.log(`[#336] MAX_EXEC_TIMEOUT_MS       = ${MAX_EXEC_TIMEOUT_MS} ms (derived)`);
+    });
+
+    test('the whole request budget is inside the edge cutoff, reserve included', () => {
+      expect(budget()).toBeLessThan(caddyResponseHeaderTimeoutMs());
+    });
+
+    test('the command ceiling is the budget minus what comes after it', () => {
+      // MAX_EXEC_TIMEOUT_MS is derived, not chosen: the guest RPC slack and the
+      // response reserve are both spent AFTER the command's own deadline fires.
+      expect(MAX_EXEC_TIMEOUT_MS).toBe(budget() - rpcSlack() - reserve());
+    });
+
+    test('the RPC slack the route reserves is the one invmAgent actually adds', () => {
+      // If execInvm's `timeoutMs + 2000` ever changes, the budget must move
+      // with it — that slack is real time the route can be stuck for.
+      expect(rpcSlack()).toBe(execInvmRpcSlackMs());
+    });
+
+    test('the queued wait is derived from the remainder, never from timeout_ms again', () => {
+      const src = read('apps/api/src/api/sandboxes.ts');
+      // THE DEFECT, in the shape it had: a second full allowance.
+      expect(src).not.toMatch(/waitForCommand\(cmdId, timeoutMs \+ \d/);
+      expect(src).toContain('remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS');
+      expect(src).toContain('waitForCommand(cmdId, queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS, 25)');
+    });
+
+    // THE INVARIANT THIS PR IS ABOUT: whatever the request already spent, the
+    // sum of every stage's allowance that follows — plus the reserve for
+    // writing the answer — is still inside the edge's cutoff. Modelled on the
+    // route's own arithmetic; the handler itself is driven below.
+    test('spent + queued command + dispatch slack + reserve stays under the edge cutoff', () => {
+      const caddy = caddyResponseHeaderTimeoutMs();
+      // The list stops at `budget - reserve` because that is the most the
+      // direct attempt can leave spent: it is given `remaining - rpcSlack -
+      // reserve` and can be stuck for `+ rpcSlack`, which lands on the deadline
+      // minus the reserve. There is no path that reaches the queue later.
+      for (const spent of [0, 200, 1_000, 30_000, 60_000, 84_000, budget() - reserve()]) {
+        const commandMs = Math.min(300_000, budget() - spent - rpcSlack() - reserve());  // the clamp
+        const queuedMs  = Math.min(commandMs, budget() - spent - qSlack() - reserve());
+        // Under the floor the route answers 504 itself and enqueues nothing.
+        const total = spent + (queuedMs < qFloor() ? 0 : queuedMs + qSlack()) + reserve();
+        expect(total).toBeLessThanOrEqual(budget());
+        expect(total).toBeLessThan(caddy);
+      }
+    });
+  });
+
   test('the backstop still exists, and leaves headroom over the API cap', () => {
     // It is a backstop against a wedged guest, not the per-request deadline —
     // the CP owns that (it aborts at the caller's timeout_ms + 2 s). So it must
@@ -190,6 +277,17 @@ mock.module('./db/client', () => ({
   sql: {}, url: '',
 }));
 
+// A simulated wall clock. The queued fallback only misbehaves once the request
+// has ALREADY spent part of its budget, and no test can really sleep 30 s, so
+// the exec stub below burns budget by moving the clock forward mid-request.
+// The skew only ever INCREASES: a backwards jump would hand the route's own
+// token buckets (execFlood) time they never had, and start 429ing later tests.
+let nowSkewMs = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + nowSkewMs;
+/** Budget the vsock attempt burns before it answers or fails. */
+let execBurnMs = 0;
+
 // What the route actually handed the guest — the clamp is only real if THIS
 // moves, not just the number echoed back.
 let execTimeoutSeen: number | null = null;
@@ -200,17 +298,55 @@ const OK_RESULT = { ok: true, stdout: 'hi\n', exit_code: 0 };
 let execResult: Record<string, unknown> = OK_RESULT;
 const stubExec = async (_id: string, _cmd: string[], timeoutMs: number) => {
   execTimeoutSeen = timeoutMs;
+  if (execBurnMs) nowSkewMs += execBurnMs;   // the attempt took this long
   if (execError) throw execError;
   return execResult;
 };
 const actualInvm = await import('./invmAgent');
 mock.module('./invmAgent', () => ({ ...actualInvm, execInvm: stubExec, execInvmRetry: stubExec }));
+
+// What the QUEUED fallback asked for: the deadline it handed the host, how long
+// it then waited for the row, and how much of the budget was already gone when
+// it did. All three have to come out of the request's remainder.
+let queuedPayloadTimeoutMs: number | null = null;
+let queuedWaitMs: number | null = null;
+let queuedAtElapsedMs: number | null = null;
+let requestStartedAt = 0;
 const actualPolicy = await import('./hostCommandPolicy');
-mock.module('./hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => 'cmd_stub' }));
+mock.module('./hostCommandPolicy', () => ({
+  ...actualPolicy,
+  enqueueHostCommand: async (row: any) => {
+    queuedPayloadTimeoutMs = row?.payload?.timeoutMs ?? null;
+    queuedAtElapsedMs = Date.now() - requestStartedAt;
+    return 'cmd_stub';
+  },
+}));
 const actualHelpers = await import('./api/_helpers');
-mock.module('./api/_helpers', () => ({ ...actualHelpers, waitForCommand: async () => ({ result: { ok: true }, errorMessage: null }) }));
+mock.module('./api/_helpers', () => ({
+  ...actualHelpers,
+  waitForCommand: async (_cmdId: string, timeoutMs: number) => {
+    queuedWaitMs = timeoutMs;
+    return { result: { ok: true }, errorMessage: null };
+  },
+}));
 
 const { sandboxesRoute, MAX_EXEC_TIMEOUT_MS } = await import('./api/sandboxes');
+
+/**
+ * The clamped deadline, as the guest and the caller now see it.
+ *
+ * It is taken out of what is LEFT of the request budget, so it is
+ * MAX_EXEC_TIMEOUT_MS minus whatever the request had already spent — a
+ * millisecond or two on this stub rig, ~200 ms against the hosted API. That
+ * subtraction is the point: a stage that restates the ceiling instead of
+ * spending the remainder is how the total outgrew the edge. Pinned from both
+ * sides, so it can neither exceed the ceiling nor quietly collapse.
+ */
+const expectClampedToBudget = (ms: number | null | undefined) => {
+  expect(typeof ms).toBe('number');
+  expect(ms!).toBeLessThanOrEqual(MAX_EXEC_TIMEOUT_MS);
+  expect(ms!).toBeGreaterThan(MAX_EXEC_TIMEOUT_MS - 1_000);
+};
 
 const ORG = 'org_336';
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -230,7 +366,10 @@ const RUNNING_SBX = {
   state: 'running', deletedAt: null, internalIp: '10.0.0.2', vsockCid: 4242, envVars: null,
 };
 const postExec = async (timeout_ms: number) => {
-  selectQueue = [[RUNNING_SBX]];
+  // Two rows: the fallback re-reads the sandbox UNCACHED before it queues.
+  selectQueue = [[RUNNING_SBX], [RUNNING_SBX]];
+  queuedPayloadTimeoutMs = null; queuedWaitMs = null; queuedAtElapsedMs = null;
+  requestStartedAt = Date.now();
   return app.request('/sbx_336/exec', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ cmd: ['sh', '-c', 'sleep 200'], timeout_ms }),
@@ -238,7 +377,8 @@ const postExec = async (timeout_ms: number) => {
 };
 
 const postRunCode = async (timeout_ms: number) => {
-  selectQueue = [[RUNNING_SBX]];
+  selectQueue = [[RUNNING_SBX], [RUNNING_SBX]];
+  requestStartedAt = Date.now();
   return app.request('/sbx_336/run-code', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ code: 'import time; time.sleep(200)', timeout_ms }),
@@ -268,7 +408,7 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     const body = await res.json() as any;
     console.log(`[#336] timeout_ms=240000 -> ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
     expect(res.status).toBe(200);
-    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
+    expectClampedToBudget(timeoutHandedToGuest());
     expect(body.result).toMatchObject({ ok: true, exit_code: 0 });
   });
 
@@ -279,23 +419,33 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     execError = null;
     const res = await postExec(240_000);
     const body = await res.json() as any;
-    expect(body.timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+    expectClampedToBudget(body.timeout_ms);
     expect(body.timeout_ms_clamped).toBe(true);
   });
 
-  test('the first value past the budget is clamped; the budget itself is sent through', async () => {
+  test('a value past the budget is clamped; one inside it is handed over untouched', async () => {
     execError = null;
     execTimeoutSeen = null;
     const over = await postExec(MAX_EXEC_TIMEOUT_MS + 1);
     expect(over.status).toBe(200);
-    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
+    expectClampedToBudget(timeoutHandedToGuest());
     expect((await over.json() as any).timeout_ms_clamped).toBe(true);
 
+    // MAX_EXEC_TIMEOUT_MS is the ceiling for a request at its first
+    // millisecond; by the time the route reaches the command it has spent a
+    // little of the budget, so asking for exactly the ceiling is now (just)
+    // over it and is reported as clamped rather than silently shortened.
     execTimeoutSeen = null;
     const at = await postExec(MAX_EXEC_TIMEOUT_MS);
     expect(at.status).toBe(200);
-    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
-    expect((await at.json() as any).timeout_ms_clamped).toBeUndefined();
+    expectClampedToBudget(timeoutHandedToGuest());
+
+    // A deadline that fits is handed over exactly, with no echo at all.
+    execTimeoutSeen = null;
+    const under = await postExec(MAX_EXEC_TIMEOUT_MS - 5_000);
+    expect(under.status).toBe(200);
+    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS - 5_000);
+    expect((await under.json() as any).timeout_ms_clamped).toBeUndefined();
   });
 
   // The whole point of clamping rather than refusing: a request inside the
@@ -317,8 +467,8 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     const body = await res.json() as any;
     console.log(`[#336] run-code timeout_ms=240000 -> ${res.status} ${JSON.stringify(body).slice(0, 160)}`);
     expect(res.status).toBe(200);
-    expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
-    expect(body.timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+    expectClampedToBudget(timeoutHandedToGuest());
+    expectClampedToBudget(body.timeout_ms);
     expect(body.timeout_ms_clamped).toBe(true);
   });
 
@@ -346,7 +496,7 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
       const body = await res.json() as any;
       console.log(`[#336] over-budget command -> ${res.status} ${JSON.stringify(body).slice(0, 200)}`);
       expect(res.status).toBe(200);
-      expect(timeoutHandedToGuest()).toBe(MAX_EXEC_TIMEOUT_MS);
+      expectClampedToBudget(timeoutHandedToGuest());
       expect(body.result).toMatchObject({ ok: false, error: 'timeout', timed_out: true });
       expect(body.error).toBe('timeout');
       expect(body.timeout_ms_clamped).toBe(true);
@@ -372,7 +522,137 @@ describe('#336 POST /:id/exec clamps an over-budget timeout_ms instead of refusi
     const clampedRes = await postExec(240_000);
     const clampedBody = await clampedRes.json() as any;
     expect(clampedRes.status).toBe(504);
-    expect(clampedBody.error).toContain(`${MAX_EXEC_TIMEOUT_MS}ms`);
+    // …the deadline that was really waited for, which is the one echoed back.
+    expectClampedToBudget(clampedBody.timeout_ms);
+    expect(clampedBody.error).toContain(`${clampedBody.timeout_ms}ms`);
     expect(clampedBody.timeout_ms_clamped).toBe(true);
+  });
+});
+
+// ── the queued fallback, driven through the real handler ────────────────────
+//
+// The clamp bounded the COMMAND. It did not bound the REQUEST: a transport
+// failure on the vsock path drops into the host_commands queue, and that path
+// used to take a brand-new allowance out of the caller's `timeout_ms` —
+// `waitForCommand(cmdId, timeout_ms + 5000)` — with no memory of the time
+// already spent getting there. A clamped 85s command that failed at 84s then
+// waited another 90s: 174s against a 90s edge, answered by the edge, in HTML,
+// with `code === undefined`. Exactly the failure the clamp exists to remove.
+//
+// These drive the handler with a vsock failure that BURNS budget first (the
+// stub moves the clock), and assert against the real Caddy number.
+describe('#336 the queued fallback spends what is left of the budget, not a fresh one', () => {
+  const CADDY = caddyResponseHeaderTimeoutMs();
+  const BUDGET = execRouteConstMs('EXEC_REQUEST_BUDGET_MS');
+  const RESERVE = execRouteConstMs('EXEC_RESPONSE_RESERVE_MS');
+  const Q_SLACK = execRouteConstMs('QUEUED_DISPATCH_SLACK_MS');
+  // A never-delivered transport failure — the one case the fallback exists for
+  // (CH crash, agent restart, listener rebinding after a pause/resume). A
+  // timeout must NOT reach the queue, and doesn't: src/api/exec-no-requeue.
+  // `queuedAtElapsedMs` is sampled at the enqueue — a beat AFTER the route read
+  // the clock to size the wait — so a sum built from it can land a millisecond
+  // or two over the budget on a real machine. The property under test is the
+  // bound, not that beat; the edge cutoff below is asserted exactly.
+  const SAMPLING_SLOP_MS = 50;
+  const CONNECT_FAILED = () =>
+    Object.assign(new Error('connect ECONNREFUSED /var/platinum/data/vms/sbx_336/vsock.sock'), { code: 'ECONNREFUSED' });
+
+  test('an in-budget exec that falls through to the queue is unchanged', async () => {
+    execBurnMs = 0;
+    execError = CONNECT_FAILED();
+    const res = await postExec(30_000);
+    expect(res.status).toBe(200);
+    // Nothing of the budget was spent, so both stages are what they always were.
+    expect(queuedPayloadTimeoutMs).toBe(30_000);
+    expect(queuedWaitMs).toBe(30_000 + Q_SLACK);
+    expect(await res.text()).toBe(JSON.stringify({ result: { ok: true }, error: null }));
+  });
+
+  test('a vsock attempt that burned 30s leaves the queue 30s less, not the same again', async () => {
+    execError = CONNECT_FAILED();
+    execBurnMs = 30_000;
+    try {
+      const res = await postExec(240_000);
+      expect(res.status).toBe(200);
+      console.log(`[#336] queued after 30s spent -> payload=${queuedPayloadTimeoutMs}ms wait=${queuedWaitMs}ms`);
+      // THE REGRESSION: `timeout_ms + 5000` off the clamped command deadline.
+      expect(queuedWaitMs).not.toBe(MAX_EXEC_TIMEOUT_MS + Q_SLACK);
+      // The wait is the remainder, and the host's own deadline is the remainder
+      // less what the host needs to claim the row and answer.
+      expect(queuedWaitMs).toBe(queuedPayloadTimeoutMs! + Q_SLACK);
+      expect(queuedAtElapsedMs).toBeGreaterThanOrEqual(30_000);
+      // THE INVARIANT: spent + wait + reserve is inside the budget, and the
+      // budget is inside the edge cutoff. Before, this total was 120_000.
+      const total = queuedAtElapsedMs! + queuedWaitMs! + RESERVE;
+      console.log(`[#336] queued-path total = ${total} ms  (budget ${BUDGET}, edge ${CADDY})`);
+      expect(total).toBeLessThanOrEqual(BUDGET + SAMPLING_SLOP_MS);
+      expect(total).toBeLessThan(CADDY);
+      // …and the caller is told the deadline that really applied.
+      expect((await res.json() as any).timeout_ms).toBe(queuedPayloadTimeoutMs);
+    } finally {
+      execBurnMs = 0;
+    }
+  });
+
+  test('the same holds for an in-budget timeout_ms once the budget is nearly gone', async () => {
+    execError = CONNECT_FAILED();
+    execBurnMs = 60_000;
+    try {
+      const res = await postExec(30_000);
+      expect(res.status).toBe(200);
+      console.log(`[#336] 30s asked, 60s spent -> payload=${queuedPayloadTimeoutMs}ms wait=${queuedWaitMs}ms`);
+      // The caller's own 30s no longer fits: 60s gone + 30s + 5s + 1s = 96s.
+      expect(queuedPayloadTimeoutMs).toBeLessThan(30_000);
+      const total = queuedAtElapsedMs! + queuedWaitMs! + RESERVE;
+      expect(total).toBeLessThanOrEqual(BUDGET + SAMPLING_SLOP_MS);
+      expect(total).toBeLessThan(CADDY);
+      // Shortened, so it is reported — the same rule as the direct path.
+      const body = await res.json() as any;
+      expect(body.timeout_ms).toBe(queuedPayloadTimeoutMs);
+      expect(body.timeout_ms_clamped).toBe(true);
+    } finally {
+      execBurnMs = 0;
+    }
+  });
+
+  test('a vsock attempt that spends the budget answers 504 instead of queueing a doomed command', async () => {
+    execError = CONNECT_FAILED();
+    execBurnMs = 84_000;
+    try {
+      const res = await postExec(240_000);
+      const body = await res.json() as any;
+      console.log(`[#336] budget gone -> ${res.status} ${JSON.stringify(body).slice(0, 160)}`);
+      // Nothing left to dispatch into: the row would be a second execution of
+      // the payload with nobody waiting for the result.
+      expect(queuedPayloadTimeoutMs).toBeNull();
+      expect(queuedWaitMs).toBeNull();
+      // And the answer is still OURS — typed, inside the edge's window.
+      expect(res.status).toBe(504);
+      expect(body.code).toBe('exec_timeout');
+      expect(Date.now() - requestStartedAt).toBeLessThan(CADDY);
+    } finally {
+      execBurnMs = 0;
+    }
+  });
+
+  test('/run-code cannot buy a second full allowance by failing once', async () => {
+    // execInvmRetry retries a never-delivered attempt. The retry is a second
+    // stage of the same request, so it gets the remainder — not `timeout_ms`
+    // all over again, which on its own put this route past the edge.
+    execError = CONNECT_FAILED();
+    execBurnMs = 60_000;
+    execTimeoutSeen = null;
+    try {
+      const res = await postRunCode(240_000);
+      console.log(`[#336] run-code retry after 60s -> ${res.status}, guest got ${timeoutHandedToGuest()}ms`);
+      // The stub throws on both attempts, so the route answers 502; what is
+      // pinned here is the deadline the SECOND attempt was given.
+      expect(timeoutHandedToGuest()).toBeLessThanOrEqual(BUDGET - 60_000);
+      expect(60_000 + timeoutHandedToGuest()! + execInvmRpcSlackMs() + RESERVE).toBeLessThanOrEqual(BUDGET);
+      expect(res.status).toBe(502);
+    } finally {
+      execBurnMs = 0;
+      execError = null;
+    }
   });
 });
