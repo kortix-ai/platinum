@@ -1,16 +1,25 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type sharedVolumeProcessState struct {
 	start uint64
 	group int
 	state string
+}
+
+// sharedVolumeProcGone reports whether a /proc/<pid> read failed because the
+// process no longer exists. A task reaped between open and read makes the read
+// return ESRCH rather than ENOENT; both mean the process is gone.
+func sharedVolumeProcGone(err error) bool {
+	return os.IsNotExist(err) || errors.Is(err, syscall.ESRCH)
 }
 
 func (state sharedVolumeProcessState) exited() bool {
@@ -62,7 +71,7 @@ func sharedVolumeProcessGroupHasLiveMembers(group int) (bool, error) {
 			continue
 		}
 		state, err := sharedVolumeProcState(pid)
-		if os.IsNotExist(err) {
+		if sharedVolumeProcGone(err) {
 			continue
 		}
 		if err != nil {
