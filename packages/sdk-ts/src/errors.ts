@@ -142,6 +142,33 @@ export class AtomicReplaceUnsupportedError extends PlatinumError {
   }
 }
 
+/** One entry a batch upload could not confirm. `uncertain` is set for files
+ *  that travelled in an archive request that failed: the host may have written
+ *  some of them before it stopped. */
+export interface BatchUploadFailure {
+  path: string;
+  uncertain: boolean;
+  code?: string;
+  message: string;
+}
+
+/** A batch upload stopped part-way. Nothing is rolled back: `uploaded` are on
+ *  the volume, `failed` were in the request that failed, `remaining` were
+ *  never sent. `cause` is the error that stopped it. */
+export class BatchUploadError extends PlatinumError {
+  constructor(
+    message: string,
+    public readonly uploaded: string[],
+    public readonly failed: BatchUploadFailure[],
+    public readonly remaining: string[],
+    cause?: unknown,
+  ) {
+    super(cause instanceof PlatinumError ? cause.status : 0, cause instanceof PlatinumError ? cause.body : undefined, message, 'batch_upload_failed');
+    this.name = 'BatchUploadError';
+    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
+  }
+}
+
 /** Transport failure — DNS, refused connection, TLS, socket reset. status is
  *  always 0; `.cause` carries the underlying runtime error. */
 export class PlatinumConnectionError extends PlatinumError {

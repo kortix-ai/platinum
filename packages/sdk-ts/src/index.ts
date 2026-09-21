@@ -1556,8 +1556,16 @@ export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
-  AtomicReplaceUnsupportedError,
+  AtomicReplaceUnsupportedError, BatchUploadError,
 } from './errors.js';
+export type { BatchUploadFailure } from './errors.js';
+
+// Volume handles: name-addressed file operations and batch uploads.
+import { VolumeHandle, type VolumeFromNameOptions } from './volumeBatch.js';
+export { VolumeHandle, VolumeBatchUpload, normalizeVolumePath } from './volumeBatch.js';
+export type {
+  VolumeFileSource, VolumeFromNameOptions, BatchUploadOptions, BatchUploadProgress, BatchUploadResult,
+} from './volumeBatch.js';
 
 // Managed processes (`sbx.process.*`) — a process that outlives the call that
 // started it, with offset-addressed output that survives a dropped connection.
@@ -2040,6 +2048,13 @@ export class Platinum {
      */
     limits: async (): Promise<VolumeLimits> =>
       this.request('GET', '/v1/volumes/limits'),
+    /** A {@link VolumeHandle} for the volume with this name; `createIfMissing`
+     *  creates it (a JuiceFS Shared Volume by default). */
+    fromName: async (name: string, opts?: VolumeFromNameOptions): Promise<VolumeHandle> =>
+      VolumeHandle.fromName(this, name, opts),
+    /** A {@link VolumeHandle} for the volume with this id. */
+    fromId: async (id: string): Promise<VolumeHandle> =>
+      VolumeHandle.fromId(this, id),
     list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
       this.request('GET', '/v1/volumes', undefined, { query: {
         include_deleted: opts?.includeDeleted ? 'true' : undefined,

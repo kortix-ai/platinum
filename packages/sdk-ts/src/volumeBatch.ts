@@ -6,9 +6,14 @@
 // (what macOS file APIs often hand back) would land on the volume under a
 // spelling no later API call can reach.
 
-import { promises as fsp } from 'node:fs';
-import { join } from 'node:path';
-import { ValidationError } from './errors.js';
+import * as fs from 'node:fs';
+import { basename, join } from 'node:path';
+import { BatchUploadError, ConflictError, NotFoundError, PlatinumError, ValidationError, type BatchUploadFailure } from './errors.js';
+import type {
+  MultipartUploadOptions, Platinum, SharedVolumeFileEntry, Volume, VolumeCreateSpec, VolumeDriver,
+} from './index.js';
+
+const fsp = fs.promises;
 
 const BLOCK = 512;
 const READ_CHUNK = 1024 * 1024;
@@ -42,7 +47,7 @@ export function normalizeVolumePath(input: string, opts: { allowRoot?: boolean }
   if (/%[0-9a-f]{2}/i.test(p)) throw invalidPath(input, 'percent-encoded sequences are not allowed');
   if (p.includes('\\')) throw invalidPath(input, 'use forward slashes');
   if (/[\u0000-\u001f\u007f]/.test(p)) throw invalidPath(input, 'contains a control character');
-  if (p.includes('�') || new TextDecoder('utf-8', { fatal: true }).decode(encoder.encode(p)) !== p) {
+  if (p.includes('\uFFFD') || new TextDecoder('utf-8', { fatal: true }).decode(encoder.encode(p)) !== p) {
     throw invalidPath(input, 'contains malformed Unicode');
   }
   for (const part of p.split('/')) {
@@ -273,4 +278,524 @@ export async function planDirectory(root: string): Promise<DirectoryPlan> {
   };
   await walk(root, '');
   return plan;
+}
+
+// ───────────────────────── volume handle ─────────────────────────
+
+/** What a volume file can be uploaded from. A string is a local file path. A
+ *  ReadableStream is read into memory when the batch is sent, since the API
+ *  needs every length up front. */
+export type VolumeFileSource = string | Uint8Array | ArrayBuffer | Blob | ReadableStream<Uint8Array>;
+
+export interface BatchUploadProgress {
+  phase: 'archive' | 'file' | 'multipart';
+  /** The file being sent (file and multipart phases). */
+  path?: string;
+  /** 1-based archive request number (archive phase). */
+  batch?: number;
+  batches: number;
+  /** Files and bytes confirmed so far. */
+  files: number;
+  bytes: number;
+  totalFiles: number;
+  totalBytes: number;
+}
+
+export interface BatchUploadOptions {
+  onProgress?: (p: BatchUploadProgress) => void;
+  signal?: AbortSignal;
+  /** File data per archive request (default 64 MiB). Files this size or larger
+   *  are sent on their own, as multipart uploads when over 64 MiB. */
+  batchBytes?: number;
+  /** Options for the multipart uploads of large files (default 4 parts in flight). */
+  multipart?: Omit<MultipartUploadOptions, 'onProgress' | 'signal'>;
+}
+
+export interface BatchUploadResult {
+  files: number;
+  directories: number;
+  bytes: number;
+  /** Archive requests sent. */
+  batches: number;
+  /** Files sent as multipart uploads. */
+  multipart: number;
+  /** Symbolic links and special files left out of directory uploads. */
+  skipped: number;
+  /** `archive` on JuiceFS volumes; `files` where archives are unavailable (one request per entry). */
+  engine: 'archive' | 'files';
+}
+
+export interface VolumeFromNameOptions {
+  /** Create the volume when no volume has this name. */
+  createIfMissing?: boolean;
+  /** Spec for a created volume. Defaults to a JuiceFS Shared Volume sized by
+   *  the organization's defaults (`volumes.limits()`). */
+  create?: Omit<VolumeCreateSpec, 'name'>;
+  /** How long to wait for a JuiceFS create to finish (default 60 s). */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  idempotencyKey?: string;
+}
+
+const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+type ResolvedFile = { remote: string; size: number; source: TarSource; mode?: number; mtimeMs?: number };
+type PendingItem =
+  | { kind: 'file'; remote: string; source: VolumeFileSource }
+  | { kind: 'dir'; remote: string; localDir: string };
+
+function unsupported(volume: VolumeHandle): ValidationError {
+  return new ValidationError(0, undefined,
+    `volume ${volume.name || volume.id} is a Local Volume; its files are reachable only from the sandbox it is attached to`,
+    'volume_files_unsupported');
+}
+
+function checkLocalFile(path: string): void {
+  let st: fs.Stats;
+  try { st = fs.statSync(path); } catch {
+    throw new ValidationError(0, undefined, `local file not found: ${path}`, 'local_path_not_found');
+  }
+  if (!st.isFile()) throw new ValidationError(0, undefined, `not a regular file: ${path}`, 'local_path_not_file');
+}
+
+function checkLocalDir(path: string): void {
+  let st: fs.Stats;
+  try { st = fs.statSync(path); } catch {
+    throw new ValidationError(0, undefined, `local directory not found: ${path}`, 'local_path_not_found');
+  }
+  if (!st.isDirectory()) throw new ValidationError(0, undefined, `not a directory: ${path}`, 'local_path_not_directory');
+}
+
+/** A Blob over a local file that reads lazily where the runtime allows it. */
+async function localFileBlob(path: string): Promise<Blob> {
+  const bun = (globalThis as { Bun?: { file(p: string): Blob } }).Bun;
+  if (bun) return bun.file(path);
+  const openAsBlob = (fs as { openAsBlob?: (p: string) => Promise<Blob> }).openAsBlob;
+  if (openAsBlob) return openAsBlob(path);
+  return new Blob([await fsp.readFile(path)]);
+}
+
+async function resolveSource(remote: string, source: VolumeFileSource): Promise<ResolvedFile> {
+  if (typeof source === 'string') {
+    const st = await fsp.stat(source);
+    if (!st.isFile()) throw new ValidationError(0, undefined, `not a regular file: ${source}`, 'local_path_not_file');
+    return { remote, size: st.size, source: { localPath: source }, mode: st.mode, mtimeMs: st.mtimeMs };
+  }
+  if (source instanceof Uint8Array) return { remote, size: source.byteLength, source };
+  if (source instanceof ArrayBuffer) return { remote, size: source.byteLength, source: new Uint8Array(source) };
+  if (source instanceof Blob) return { remote, size: source.size, source };
+  const bytes = new Uint8Array(await new Response(source).arrayBuffer());
+  return { remote, size: bytes.byteLength, source: bytes };
+}
+
+async function uploadBody(file: ResolvedFile): Promise<Uint8Array | Blob> {
+  const src = file.source;
+  if (src instanceof Uint8Array || src instanceof Blob) return src;
+  const blob = await localFileBlob(src.localPath);
+  return blob.size === file.size ? blob : blob.slice(0, file.size);
+}
+
+function ancestors(path: string): string[] {
+  const parts = path.split('/');
+  const out: string[] = [];
+  for (let i = 1; i < parts.length; i++) out.push(parts.slice(0, i).join('/'));
+  return out;
+}
+
+function failureOf(path: string, e: unknown, uncertain: boolean): BatchUploadFailure {
+  return {
+    path, uncertain,
+    code: e instanceof PlatinumError ? e.code : undefined,
+    message: e instanceof Error ? e.message : String(e),
+  };
+}
+
+/**
+ * A group of uploads sent together when the batch is flushed. Nothing is sent
+ * while `putFile`/`putDirectory` are called; paths and local files are checked
+ * right away so a mistake fails before any request.
+ *
+ * On a JuiceFS volume small files travel as tar archives (up to 64 MiB of
+ * data or 5000 entries per request) and files of 64 MiB or more as resumable
+ * multipart uploads. Requests are sent one at a time: a JuiceFS volume admits
+ * one writer at a time. An existing file at the same path is replaced.
+ *
+ *     await vol.batchUpload(async (b) => {
+ *       b.putFile('./model.bin', '/models/model.bin');
+ *       b.putDirectory('./data', '/data');
+ *     });
+ *
+ * or, where `await using` is available, the batch flushes when it goes out of
+ * scope (call `discard()` first to cancel it):
+ *
+ *     await using b = vol.batchUpload();
+ *     b.putFile(bytes, 'a/b.txt');
+ */
+export class VolumeBatchUpload {
+  private readonly items: PendingItem[] = [];
+  private state: 'open' | 'flushing' | 'done' | 'discarded' = 'open';
+  private pending?: Promise<BatchUploadResult>;
+  private outcome?: { result?: BatchUploadResult; error?: unknown };
+
+  constructor(readonly volume: VolumeHandle, private readonly opts: BatchUploadOptions = {}) {}
+
+  /** The result once the batch has been flushed successfully. */
+  get result(): BatchUploadResult | undefined { return this.outcome?.result; }
+
+  private open(): void {
+    if (this.state !== 'open') {
+      throw new PlatinumError(0, undefined, `this batch upload was already ${this.state === 'discarded' ? 'discarded' : 'sent'}`, 'batch_closed');
+    }
+  }
+
+  /** Upload one file to `remotePath`. */
+  putFile(source: VolumeFileSource, remotePath: string): this {
+    this.open();
+    const remote = normalizeVolumePath(remotePath);
+    if (typeof source === 'string') checkLocalFile(source);
+    this.items.push({ kind: 'file', remote, source });
+    return this;
+  }
+
+  /** Upload a local directory tree below `remoteDir` (`'/'` = volume root).
+   *  Symbolic links and special files are skipped and counted. */
+  putDirectory(localDir: string, remoteDir: string): this {
+    this.open();
+    const remote = normalizeVolumePath(remoteDir, { allowRoot: true });
+    checkLocalDir(localDir);
+    this.items.push({ kind: 'dir', remote, localDir });
+    return this;
+  }
+
+  /** Send everything queued. Calling it again returns the same outcome. */
+  flush(): Promise<BatchUploadResult> {
+    if (this.outcome) return this.outcome.error !== undefined ? Promise.reject(this.outcome.error) : Promise.resolve(this.outcome.result!);
+    if (this.pending) return this.pending;
+    if (this.state === 'discarded') return Promise.reject(new PlatinumError(0, undefined, 'this batch upload was discarded', 'batch_discarded'));
+    this.state = 'flushing';
+    this.pending = this.run().then(
+      (result) => { this.outcome = { result }; this.state = 'done'; return result; },
+      (error) => { this.outcome = { error }; this.state = 'done'; throw error; },
+    );
+    return this.pending;
+  }
+
+  /** Drop everything queued without sending it. A no-op once flushed. */
+  discard(): void {
+    if (this.state === 'open') { this.state = 'discarded'; this.items.length = 0; }
+  }
+
+  /** `await using`: flush unless discarded or already sent. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    return this.dispose();
+  }
+
+  private async dispose(): Promise<void> {
+    if (this.state === 'open') await this.flush();
+    else if (this.pending) await this.pending;
+  }
+
+  private async plan(): Promise<{ dirs: string[]; files: ResolvedFile[]; skipped: number }> {
+    const dirs = new Set<string>();
+    const files = new Map<string, ResolvedFile>();
+    let skipped = 0;
+    const addFile = (file: ResolvedFile) => {
+      for (const d of ancestors(file.remote)) dirs.add(d);
+      files.delete(file.remote);
+      files.set(file.remote, file);
+    };
+    for (const item of this.items) {
+      if (item.kind === 'file') {
+        addFile(await resolveSource(item.remote, item.source));
+        continue;
+      }
+      const plan = await planDirectory(item.localDir);
+      skipped += plan.skipped.length;
+      if (item.remote) { for (const d of ancestors(item.remote)) dirs.add(d); dirs.add(item.remote); }
+      for (const d of plan.directories) dirs.add(normalizeVolumePath(joinVolumePath(item.remote, d)));
+      for (const f of plan.files) {
+        addFile({ remote: normalizeVolumePath(joinVolumePath(item.remote, f.rel)), size: f.size, source: { localPath: f.localPath }, mode: f.mode, mtimeMs: f.mtimeMs });
+      }
+    }
+    return { dirs: [...dirs].sort(), files: [...files.values()], skipped };
+  }
+
+  private async run(): Promise<BatchUploadResult> {
+    const vol = this.volume;
+    if (vol.driver === 'local') throw unsupported(vol);
+    const client = vol.client;
+    const signal = this.opts.signal;
+    const batchBytes = this.opts.batchBytes ?? VOLUME_BATCH_BYTES;
+    // Everything local is read and validated before the first request.
+    const { dirs, files, skipped } = await this.plan();
+    const small = files.filter((f) => f.size < batchBytes);
+    const large = files.filter((f) => f.size >= batchBytes);
+    const totalFiles = files.length;
+    const totalBytes = files.reduce((n, f) => n + f.size, 0);
+    const result: BatchUploadResult = { files: 0, directories: 0, bytes: 0, batches: 0, multipart: 0, skipped, engine: vol.driver === 'object_fuse' ? 'files' : 'archive' };
+    const uploaded: string[] = [];
+
+    type Batch = { entries: TarEntry[]; files: ResolvedFile[] };
+    const batches: Batch[] = [];
+    let current: Batch = { entries: [], files: [] };
+    let currentBytes = 0;
+    const push = () => { if (current.entries.length) batches.push(current); current = { entries: [], files: [] }; currentBytes = 0; };
+    for (const d of dirs) {
+      if (current.entries.length >= VOLUME_BATCH_MAX_ENTRIES) push();
+      current.entries.push({ name: d, type: 'directory', size: 0 });
+    }
+    for (const f of small) {
+      if (current.entries.length >= VOLUME_BATCH_MAX_ENTRIES || (currentBytes + f.size > batchBytes && current.files.length)) push();
+      current.entries.push({ name: f.remote, type: 'file', size: f.size, source: f.source, mode: f.mode, mtimeMs: f.mtimeMs });
+      current.files.push(f);
+      currentBytes += f.size;
+    }
+    push();
+
+    const report = (p: Partial<BatchUploadProgress> & Pick<BatchUploadProgress, 'phase'>) =>
+      this.opts.onProgress?.({ batches: batches.length, files: result.files, bytes: result.bytes, totalFiles, totalBytes, ...p });
+    const stop = (e: unknown, failed: BatchUploadFailure[], remaining: ResolvedFile[]): never => {
+      throw new BatchUploadError(
+        `batch upload to ${vol.name || vol.id} stopped after ${uploaded.length} of ${totalFiles} files: ${e instanceof Error ? e.message : String(e)}`,
+        [...uploaded], failed, remaining.map((f) => f.remote), e);
+    };
+
+    const sendFile = async (f: ResolvedFile, rest: ResolvedFile[]) => {
+      const multipart = vol.driver !== 'object_fuse' && f.size > MULTIPART_THRESHOLD;
+      report({ phase: multipart ? 'multipart' : 'file', path: f.remote });
+      try {
+        const out = await client.volumes.files.upload(vol.id, f.remote, await uploadBody(f), {
+          signal,
+          multipart: 'auto',
+          multipartOptions: {
+            concurrency: 4, ...this.opts.multipart,
+            onProgress: (p) => report({ phase: 'multipart', path: f.remote, bytes: result.bytes + p.uploadedBytes }),
+          },
+        });
+        if ((out as { upload_id?: unknown }).upload_id !== undefined) result.multipart++;
+      } catch (e) {
+        stop(e, [failureOf(f.remote, e, false)], rest);
+      }
+      uploaded.push(f.remote);
+      result.files++;
+      result.bytes += f.size;
+    };
+
+    const perEntry = async (fromBatch: number) => {
+      result.engine = 'files';
+      const pendingDirs = batches.slice(fromBatch).flatMap((b) => b.entries.filter((e) => e.type === 'directory').map((e) => e.name));
+      const pendingFiles = [...batches.slice(fromBatch).flatMap((b) => b.files), ...large];
+      for (const d of pendingDirs) {
+        try {
+          await client.volumes.files.mkdir(vol.id, d);
+        } catch (e) {
+          if (!(e instanceof ConflictError)) stop(e, [], pendingFiles);
+        }
+        result.directories++;
+      }
+      for (let i = 0; i < pendingFiles.length; i++) await sendFile(pendingFiles[i]!, pendingFiles.slice(i + 1));
+    };
+
+    if (result.engine === 'files') {
+      await perEntry(0);
+      return result;
+    }
+    for (let i = 0; i < batches.length; i++) {
+      const batch = batches[i]!;
+      report({ phase: 'archive', batch: i + 1 });
+      let out: { files: number; directories: number; bytes: number };
+      try {
+        out = await client.volumes.files.uploadArchive(vol.id, '', tarStream(batch.entries), { contentLength: tarLength(batch.entries), signal });
+      } catch (e) {
+        if (i === 0 && e instanceof ConflictError && e.code === 'shared_archive_unavailable') {
+          await perEntry(0);
+          return result;
+        }
+        const rest = [...batches.slice(i + 1).flatMap((b) => b.files), ...large];
+        return stop(e, batch.files.map((f) => failureOf(f.remote, e, true)), rest);
+      }
+      result.batches++;
+      result.files += out.files;
+      result.directories += out.directories;
+      result.bytes += out.bytes;
+      uploaded.push(...batch.files.map((f) => f.remote));
+    }
+    for (let i = 0; i < large.length; i++) await sendFile(large[i]!, large.slice(i + 1));
+    return result;
+  }
+}
+
+// Where Symbol.asyncDispose is missing (Node 18), TypeScript's `await using`
+// helper looks the method up under this registered symbol instead.
+if (typeof (Symbol as { asyncDispose?: symbol }).asyncDispose !== 'symbol') {
+  Object.defineProperty(VolumeBatchUpload.prototype, Symbol.for('Symbol.asyncDispose'), {
+    value(this: VolumeBatchUpload) { return (this as unknown as { dispose(): Promise<void> }).dispose(); },
+  });
+}
+
+const MULTIPART_THRESHOLD = 64 * 1024 * 1024;
+
+/**
+ * A volume addressed by name or id, with file operations that take plain
+ * paths. Paths are volume-relative; a leading `/` is accepted and ignored.
+ *
+ *     const vol = await VolumeHandle.fromName(pt, 'datasets', { createIfMissing: true });
+ *     await vol.putFile('./train.csv', '/raw/train.csv');
+ *     for (const e of await vol.listdir('/raw')) console.log(e.path, e.size_bytes);
+ */
+export class VolumeHandle {
+  readonly id: string;
+  readonly name: string;
+  readonly driver: VolumeDriver;
+
+  constructor(readonly client: Platinum, private row: Volume) {
+    this.id = row.id;
+    this.name = row.name;
+    this.driver = row.driver ?? (row.type === 'shared' ? 'object_fuse' : 'local');
+  }
+
+  /** The volume by name. With `createIfMissing`, a missing volume is created
+   *  (a JuiceFS Shared Volume sized by the organization's defaults unless
+   *  `create` says otherwise) and its create is waited on. */
+  static async fromName(client: Platinum, name: string, opts: VolumeFromNameOptions = {}): Promise<VolumeHandle> {
+    if (!opts.createIfMissing) return new VolumeHandle(client, await client.volumes.getByName(name));
+    try {
+      return new VolumeHandle(client, await client.volumes.getByName(name));
+    } catch (e) {
+      if (!(e instanceof NotFoundError)) throw e;
+    }
+    let spec: Omit<VolumeCreateSpec, 'name'> = opts.create ?? { type: 'shared', driver: 'juicefs' };
+    const needsDefaults = spec.type === 'shared' && (spec.size_gb === undefined && spec.sizeGiB === undefined
+      || spec.driver === 'juicefs' && spec.inode_quota === undefined);
+    if (needsDefaults) {
+      const limits = await client.volumes.limits();
+      spec = {
+        ...spec,
+        ...(spec.size_gb === undefined && spec.sizeGiB === undefined ? { sizeGiB: limits.capacity?.default_gib } : {}),
+        ...(spec.driver === 'juicefs' && spec.inode_quota === undefined ? { inode_quota: limits.inodes?.default } : {}),
+      };
+    }
+    return new VolumeHandle(client, await client.volumes.getOrCreate(name, spec, {
+      timeoutMs: opts.timeoutMs, signal: opts.signal, idempotencyKey: opts.idempotencyKey,
+    }));
+  }
+
+  static async fromId(client: Platinum, id: string): Promise<VolumeHandle> {
+    return new VolumeHandle(client, await client.volumes.get(id));
+  }
+
+  /** A `vol_…` id is looked up by id first (then by name if that misses);
+   *  anything else by name. */
+  static async lookup(client: Platinum, nameOrId: string): Promise<VolumeHandle> {
+    if (VOLUME_ID.test(nameOrId)) {
+      try {
+        return await VolumeHandle.fromId(client, nameOrId);
+      } catch (e) {
+        if (!(e instanceof NotFoundError)) throw e;
+      }
+    }
+    return VolumeHandle.fromName(client, nameOrId);
+  }
+
+  /** The volume row as last fetched. */
+  get volume(): Volume { return this.row; }
+
+  /** Fetch the volume row again. */
+  async info(): Promise<Volume> {
+    this.row = await this.client.volumes.get(this.id);
+    return this.row;
+  }
+
+  private files(): void {
+    if (this.driver === 'local') throw unsupported(this);
+  }
+
+  /** Upload one file, replacing any file already at `remotePath`. Files over
+   *  64 MiB go as resumable multipart uploads on JuiceFS volumes. */
+  async putFile(source: VolumeFileSource, remotePath: string, opts: { signal?: AbortSignal; multipart?: BatchUploadOptions['multipart'] } = {}): Promise<{ path: string; size_bytes: number }> {
+    this.files();
+    const remote = normalizeVolumePath(remotePath);
+    if (typeof source === 'string') checkLocalFile(source);
+    const file = await resolveSource(remote, source);
+    return this.client.volumes.files.upload(this.id, remote, await uploadBody(file), {
+      signal: opts.signal, multipart: 'auto', multipartOptions: { concurrency: 4, ...opts.multipart },
+    });
+  }
+
+  /** A batch to fill and flush yourself (or with `await using`). */
+  batchUpload(opts?: BatchUploadOptions): VolumeBatchUpload;
+  /** Fill a batch in `fn`; it is sent when `fn` resolves and discarded if it throws. */
+  batchUpload(fn: (batch: VolumeBatchUpload) => unknown, opts?: BatchUploadOptions): Promise<BatchUploadResult>;
+  batchUpload(fnOrOpts?: ((batch: VolumeBatchUpload) => unknown) | BatchUploadOptions, maybeOpts?: BatchUploadOptions): VolumeBatchUpload | Promise<BatchUploadResult> {
+    if (typeof fnOrOpts !== 'function') return new VolumeBatchUpload(this, fnOrOpts);
+    const batch = new VolumeBatchUpload(this, maybeOpts);
+    return (async () => {
+      try {
+        await fnOrOpts(batch);
+      } catch (e) {
+        batch.discard();
+        throw e;
+      }
+      return batch.flush();
+    })();
+  }
+
+  /** The file's bytes as a stream. */
+  async readFile(path: string, opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ReadableStream<Uint8Array>> {
+    this.files();
+    const res = await this.client.volumes.files.download(this.id, normalizeVolumePath(path), opts);
+    if (!res.body) throw new PlatinumError(0, undefined, `download of ${path} returned no body`, 'empty_response');
+    return res.body;
+  }
+
+  /** Entries of a directory (`'/'` = root). `recursive` walks subdirectories
+   *  too, one listing per directory. Entry paths are volume-relative. */
+  async listdir(path = '/', opts: { recursive?: boolean } = {}): Promise<SharedVolumeFileEntry[]> {
+    this.files();
+    const out: SharedVolumeFileEntry[] = [];
+    const queue = [normalizeVolumePath(path, { allowRoot: true })];
+    while (queue.length) {
+      const dir = queue.shift()!;
+      let cursor: string | undefined;
+      do {
+        const page = await this.client.volumes.files.list(this.id, { path: dir, cursor, limit: 1000 });
+        for (const e of page.entries) {
+          out.push(e);
+          if (opts.recursive && e.type === 'directory') queue.push(e.path);
+        }
+        cursor = page.next_cursor ?? undefined;
+      } while (cursor);
+    }
+    return out;
+  }
+
+  async stat(path: string): Promise<{ path: string; type?: string; size_bytes: number; last_modified: string; [key: string]: unknown }> {
+    this.files();
+    return this.client.volumes.files.stat(this.id, normalizeVolumePath(path));
+  }
+
+  /** Create a directory (and its parents on JuiceFS volumes). */
+  async mkdir(path: string): Promise<{ path: string; type: 'directory' }> {
+    this.files();
+    return this.client.volumes.files.mkdir(this.id, normalizeVolumePath(path));
+  }
+
+  /** Delete a file, or a directory with `recursive`. */
+  async removeFile(path: string, opts: { recursive?: boolean } = {}): Promise<{ path: string; deleted: number; recursive: boolean }> {
+    this.files();
+    return this.client.volumes.files.delete(this.id, normalizeVolumePath(path), opts);
+  }
+
+  /** Copy files into the directory `dstDir`, keeping their base names. One
+   *  copy at a time; directories are not copied. */
+  async copyFiles(srcPaths: string | string[], dstDir: string): Promise<Array<Record<string, unknown>>> {
+    this.files();
+    const dst = normalizeVolumePath(dstDir, { allowRoot: true });
+    const out: Array<Record<string, unknown>> = [];
+    for (const src of Array.isArray(srcPaths) ? srcPaths : [srcPaths]) {
+      const from = normalizeVolumePath(src);
+      out.push(await this.client.volumes.files.copy(this.id, from, joinVolumePath(dst, basename(from))));
+    }
+    return out;
+  }
 }
