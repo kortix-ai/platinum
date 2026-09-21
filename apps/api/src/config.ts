@@ -554,28 +554,137 @@ export const SHARED_VOLUME_TIER_DEFAULTS = {
 } as const;
 
 /**
- * Development JuiceFS policy. All zeros deliberately deny the operation: a
- * global flag alone cannot allocate a filesystem, let a sandbox write, or
- * create metadata clones. An operator must grant a specific organization and
- * configure a positive tier/override after host capability is healthy.
+ * Per-tier JuiceFS policy. Every tier carries a real, working bundle: a fresh
+ * organization with no override inherits `juicefsVolumes: true` from its tier
+ * (or from `free`, the fallback for an org with no tier at all), so it can
+ * create a volume and attach it read-write without an operator granting it.
+ * The deployment-wide switches (the JuiceFS environment, flags.volumes_enabled,
+ * flags.juicefs_volumes_enabled, flags.juicefs_multi_rw_enabled) still decide
+ * whether the product is live at all; this table only decides how much of it
+ * each organization gets. Zero still means DISABLED, never unlimited, so an
+ * operator can switch one organization off with an explicit override.
+ *
+ * How the numbers were chosen:
+ *   - Count, per-volume size and aggregate size step up with the compute tiers
+ *     alongside them (free 10 GiB of sandbox disk ... enterprise uncapped) and
+ *     with the Shared Volume table above. Aggregate = count x per-volume size on
+ *     the small tiers, so the ceilings never contradict each other; the larger
+ *     tiers get an aggregate below that product, since few tenants fill every
+ *     slot at maximum size. The engine-independent volumeCapacityMaxGib policy
+ *     still bounds what any single create may ask for.
+ *   - Inodes: 1M on free is well past a large source tree plus its build output;
+ *     paying tiers scale up to the 100M hard ceiling on enterprise. The advisory
+ *     pre-fill stays at the global 1M default, which every tier admits.
+ *   - Mounted-per-sandbox covers a realistic workspace (code + data + cache
+ *     volumes) on free and grows with sandbox size.
+ *   - Read-write attachments per volume are above 1 on EVERY tier so that
+ *     many-writer workloads become possible the moment concurrent writers are
+ *     safe to grant. Until then juicefsEffectiveRwAttachmentCap() holds the
+ *     effective cap at one writer whatever this number says.
+ *   - Snapshot counts, aggregate snapshot capacity/inodes and retention match
+ *     the volume allowance (retention capped at the 30-day safety ceiling).
+ *   - Rates are generous enough for scripted setup and low enough that a loop
+ *     cannot flood the metadata engine; per-minute <= per-hour and
+ *     per-ten-minutes <= per-day on every tier, as the bundle validator requires.
+ *   - Git project limits mirror the volume limits at roughly half scale; the
+ *     feature itself stays behind flags.juicefs_git_workspaces_enabled.
  */
+// juicefsVolumeAllowConcurrentWriters is DELIBERATELY FALSE ON EVERY TIER. Do not flip this without the atomic-replace
+// primitive being deployed and published to customers. Two sandboxes writing
+// one file on a JuiceFS volume silently lose and tear writes: neither the
+// JuiceFS client (cross-host) nor virtio-fs (same-host, guest-to-guest) makes
+// O_APPEND atomic, and the guest cannot fall back to flock/fcntl because those
+// do not cross the virtio-fs boundary. Measured: two sandboxes appending to one
+// file lose 24-38% of appends with every write returning success. Granting this
+// fleet-wide would be silent customer data loss. An individual organization may
+// still be granted it knowingly through an explicit override. It is spelled out
+// on every tier below, rather than inherited, so the refusal is visible where
+// the rest of each bundle is read.
+
 export const JUICEFS_VOLUME_TIER_DEFAULTS = {
   free: {
-    juicefsVolumeMaxCount: 0, juicefsVolumeMaxTotalGiB: 0, juicefsVolumeMaxSizeGiB: 0,
-    juicefsVolumeMaxInodes: 0, juicefsVolumeDefaultInodes: 0, juicefsVolumeMaxSnapshotsPerVolume: 0,
-    juicefsSnapshotMaxTotalGiB: 0, juicefsSnapshotMaxTotalInodes: 0, juicefsSnapshotRetentionDays: 0,
-    juicefsVolumeMaxMountedPerSandbox: 0, juicefsVolumeMaxRwAttachments: 0,
-    juicefsVolumeAllowRwMount: false,
-    // Two sandboxes writing one file on a Shared Volume silently lose and tear
-    // writes: neither the JuiceFS client (cross-host) nor virtio-fs (same-host,
-    // guest-to-guest) makes O_APPEND atomic, and the guest cannot fall back to
-    // flock/fcntl because those do not cross the virtio-fs boundary. Deny by
-    // default; an organization must be granted this knowingly.
-    juicefsVolumeAllowConcurrentWriters: false,
-    juicefsVolumeCreatePerMinute: 0, juicefsVolumeCreatePerHour: 0,
-    juicefsVolumeSnapshotPerTenMinutes: 0, juicefsVolumeSnapshotPerDay: 0,
-    juicefsGitProjectMaxCount: 0, juicefsGitProjectMaxSizeGiB: 0,
-    juicefsGitProjectMaxTotalGiB: 0, juicefsGitProjectMaxInodes: 0,
+    juicefsVolumes: true,
+    juicefsVolumeMaxCount: 3, juicefsVolumeMaxSizeGiB: 10, juicefsVolumeMaxTotalGiB: 30,
+    juicefsVolumeMaxInodes: 1_000_000, juicefsVolumeDefaultInodes: 1_000_000,
+    juicefsVolumeMaxSnapshotsPerVolume: 3,
+    juicefsSnapshotMaxTotalGiB: 30, juicefsSnapshotMaxTotalInodes: 1_000_000, juicefsSnapshotRetentionDays: 7,
+    juicefsVolumeMaxMountedPerSandbox: 4, juicefsVolumeMaxRwAttachments: 2,
+    juicefsVolumeAllowRwMount: true,
+    juicefsVolumeAllowConcurrentWriters: false, // unsafe until atomic replace ships; see the note above
+    juicefsVolumeCreatePerMinute: 2, juicefsVolumeCreatePerHour: 10,
+    juicefsVolumeSnapshotPerTenMinutes: 2, juicefsVolumeSnapshotPerDay: 20,
+    juicefsGitProjectMaxCount: 3, juicefsGitProjectMaxSizeGiB: 5,
+    juicefsGitProjectMaxTotalGiB: 15, juicefsGitProjectMaxInodes: 500_000,
+  },
+  t1: {
+    juicefsVolumes: true,
+    juicefsVolumeMaxCount: 5, juicefsVolumeMaxSizeGiB: 25, juicefsVolumeMaxTotalGiB: 100,
+    juicefsVolumeMaxInodes: 2_000_000, juicefsVolumeDefaultInodes: 1_000_000,
+    juicefsVolumeMaxSnapshotsPerVolume: 5,
+    juicefsSnapshotMaxTotalGiB: 100, juicefsSnapshotMaxTotalInodes: 2_000_000, juicefsSnapshotRetentionDays: 14,
+    juicefsVolumeMaxMountedPerSandbox: 6, juicefsVolumeMaxRwAttachments: 4,
+    juicefsVolumeAllowRwMount: true,
+    juicefsVolumeAllowConcurrentWriters: false, // unsafe until atomic replace ships; see the note above
+    juicefsVolumeCreatePerMinute: 3, juicefsVolumeCreatePerHour: 30,
+    juicefsVolumeSnapshotPerTenMinutes: 3, juicefsVolumeSnapshotPerDay: 50,
+    juicefsGitProjectMaxCount: 5, juicefsGitProjectMaxSizeGiB: 10,
+    juicefsGitProjectMaxTotalGiB: 50, juicefsGitProjectMaxInodes: 1_000_000,
+  },
+  t2: {
+    juicefsVolumes: true,
+    juicefsVolumeMaxCount: 10, juicefsVolumeMaxSizeGiB: 50, juicefsVolumeMaxTotalGiB: 500,
+    juicefsVolumeMaxInodes: 10_000_000, juicefsVolumeDefaultInodes: 1_000_000,
+    juicefsVolumeMaxSnapshotsPerVolume: 10,
+    juicefsSnapshotMaxTotalGiB: 500, juicefsSnapshotMaxTotalInodes: 10_000_000, juicefsSnapshotRetentionDays: 30,
+    juicefsVolumeMaxMountedPerSandbox: 8, juicefsVolumeMaxRwAttachments: 8,
+    juicefsVolumeAllowRwMount: true,
+    juicefsVolumeAllowConcurrentWriters: false, // unsafe until atomic replace ships; see the note above
+    juicefsVolumeCreatePerMinute: 5, juicefsVolumeCreatePerHour: 60,
+    juicefsVolumeSnapshotPerTenMinutes: 5, juicefsVolumeSnapshotPerDay: 100,
+    juicefsGitProjectMaxCount: 10, juicefsGitProjectMaxSizeGiB: 25,
+    juicefsGitProjectMaxTotalGiB: 200, juicefsGitProjectMaxInodes: 2_000_000,
+  },
+  t3: {
+    juicefsVolumes: true,
+    juicefsVolumeMaxCount: 25, juicefsVolumeMaxSizeGiB: 100, juicefsVolumeMaxTotalGiB: 2_000,
+    juicefsVolumeMaxInodes: 25_000_000, juicefsVolumeDefaultInodes: 1_000_000,
+    juicefsVolumeMaxSnapshotsPerVolume: 20,
+    juicefsSnapshotMaxTotalGiB: 2_000, juicefsSnapshotMaxTotalInodes: 25_000_000, juicefsSnapshotRetentionDays: 30,
+    juicefsVolumeMaxMountedPerSandbox: 12, juicefsVolumeMaxRwAttachments: 12,
+    juicefsVolumeAllowRwMount: true,
+    juicefsVolumeAllowConcurrentWriters: false, // unsafe until atomic replace ships; see the note above
+    juicefsVolumeCreatePerMinute: 10, juicefsVolumeCreatePerHour: 120,
+    juicefsVolumeSnapshotPerTenMinutes: 10, juicefsVolumeSnapshotPerDay: 200,
+    juicefsGitProjectMaxCount: 25, juicefsGitProjectMaxSizeGiB: 50,
+    juicefsGitProjectMaxTotalGiB: 500, juicefsGitProjectMaxInodes: 5_000_000,
+  },
+  t4: {
+    juicefsVolumes: true,
+    juicefsVolumeMaxCount: 50, juicefsVolumeMaxSizeGiB: 250, juicefsVolumeMaxTotalGiB: 8_000,
+    juicefsVolumeMaxInodes: 50_000_000, juicefsVolumeDefaultInodes: 1_000_000,
+    juicefsVolumeMaxSnapshotsPerVolume: 30,
+    juicefsSnapshotMaxTotalGiB: 8_000, juicefsSnapshotMaxTotalInodes: 50_000_000, juicefsSnapshotRetentionDays: 30,
+    juicefsVolumeMaxMountedPerSandbox: 16, juicefsVolumeMaxRwAttachments: 16,
+    juicefsVolumeAllowRwMount: true,
+    juicefsVolumeAllowConcurrentWriters: false, // unsafe until atomic replace ships; see the note above
+    juicefsVolumeCreatePerMinute: 20, juicefsVolumeCreatePerHour: 240,
+    juicefsVolumeSnapshotPerTenMinutes: 20, juicefsVolumeSnapshotPerDay: 400,
+    juicefsGitProjectMaxCount: 50, juicefsGitProjectMaxSizeGiB: 100,
+    juicefsGitProjectMaxTotalGiB: 1_000, juicefsGitProjectMaxInodes: 10_000_000,
+  },
+  enterprise: {
+    juicefsVolumes: true,
+    juicefsVolumeMaxCount: 100, juicefsVolumeMaxSizeGiB: 500, juicefsVolumeMaxTotalGiB: 20_000,
+    juicefsVolumeMaxInodes: 100_000_000, juicefsVolumeDefaultInodes: 1_000_000,
+    juicefsVolumeMaxSnapshotsPerVolume: 50,
+    juicefsSnapshotMaxTotalGiB: 20_000, juicefsSnapshotMaxTotalInodes: 100_000_000, juicefsSnapshotRetentionDays: 30,
+    juicefsVolumeMaxMountedPerSandbox: 32, juicefsVolumeMaxRwAttachments: 32,
+    juicefsVolumeAllowRwMount: true,
+    juicefsVolumeAllowConcurrentWriters: false, // unsafe until atomic replace ships; see the note above
+    juicefsVolumeCreatePerMinute: 30, juicefsVolumeCreatePerHour: 600,
+    juicefsVolumeSnapshotPerTenMinutes: 30, juicefsVolumeSnapshotPerDay: 600,
+    juicefsGitProjectMaxCount: 100, juicefsGitProjectMaxSizeGiB: 250,
+    juicefsGitProjectMaxTotalGiB: 4_000, juicefsGitProjectMaxInodes: 100_000_000,
   },
 } as const;
 
@@ -1202,12 +1311,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   // engine never touches an org sitting on a non-ladder tier.
   'limits.tiers':             { type: 'json',   default: {
     free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320, ...SHARED_VOLUME_TIER_DEFAULTS.free, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480, ...SHARED_VOLUME_TIER_DEFAULTS.t1, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000, ...SHARED_VOLUME_TIER_DEFAULTS.t3, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000, ...SHARED_VOLUME_TIER_DEFAULTS.t4, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0, ...SHARED_VOLUME_TIER_DEFAULTS.enterprise, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
+    t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480, ...SHARED_VOLUME_TIER_DEFAULTS.t1, ...JUICEFS_VOLUME_TIER_DEFAULTS.t1 },
+    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2, ...JUICEFS_VOLUME_TIER_DEFAULTS.t2 },
+    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000, ...SHARED_VOLUME_TIER_DEFAULTS.t3, ...JUICEFS_VOLUME_TIER_DEFAULTS.t3 },
+    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000, ...SHARED_VOLUME_TIER_DEFAULTS.t4, ...JUICEFS_VOLUME_TIER_DEFAULTS.t4 },
+    pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2, ...JUICEFS_VOLUME_TIER_DEFAULTS.t2 },
+    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0, ...SHARED_VOLUME_TIER_DEFAULTS.enterprise, ...JUICEFS_VOLUME_TIER_DEFAULTS.enterprise },
   }, validate: validateTiers, category: 'limits', description: 'Named resource tiers, including hard Shared Volume count, size, aggregate, snapshot, mount, and rate limits. Zero Shared Volume counts/sizes disable creation; no Shared Volume limit uses zero to mean unlimited.' },
   'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
@@ -2046,16 +2155,23 @@ export function sharedVolumeEnabledOrgIds(): string[] {
 
 /** Deployment-gated JuiceFS grant. Like the existing private-beta shared
  * gate, this is intentionally not admin-bypassed: durable host reconciliation
- * must obey the identical grant that admitted the original request. */
+ * must obey the identical grant that admitted the original request.
+ *
+ * The per-organization half resolves like every other JuiceFS limit:
+ * explicit org override > the org's tier bundle > the `free` bundle. It used to
+ * be a strict `org_overrides[orgId].juicefsVolumes === true`, which no tier
+ * could satisfy, so a new organization got nothing until an operator wrote an
+ * override for it. An explicit `juicefsVolumes: false` still switches one
+ * organization off. */
 export function juicefsVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!juicefsEnvironmentEnabled() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return false;
   void isAdmin;
-  try {
-    const map = cfgJson<Record<string, { juicefsVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return map?.[orgId]?.juicefsVolumes === true;
-  } catch { return false; }
+  return juicefsVolumesGranted(orgId);
 }
 
+/** Organizations with an EXPLICIT `juicefsVolumes: true` override. Since the
+ * grant can now come from a tier, this is not the set of organizations that
+ * can use JuiceFS; use juicefsVolumeGrantsActive() to ask whether any can. */
 export function juicefsVolumeEnabledOrgIds(): string[] {
   if (!juicefsEnvironmentEnabled() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return [];
   try {
@@ -2064,6 +2180,43 @@ export function juicefsVolumeEnabledOrgIds(): string[] {
       .filter(([, override]) => override?.juicefsVolumes === true)
       .map(([orgId]) => orgId);
   } catch { return []; }
+}
+
+function juicefsTierBundle(entry: Record<string, unknown> & { tier?: string }): { tier: string; base: Record<string, unknown> } {
+  const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
+  const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
+  const base = tiers[tier] && typeof tiers[tier] === 'object' ? tiers[tier]! : {};
+  return { tier, base };
+}
+
+function resolveJuicefsGrant(entry: Record<string, unknown>, base: Record<string, unknown>): boolean {
+  if (typeof entry.juicefsVolumes === 'boolean') return entry.juicefsVolumes;
+  if (typeof base.juicefsVolumes === 'boolean') return base.juicefsVolumes;
+  return JUICEFS_VOLUME_TIER_DEFAULTS.free.juicefsVolumes;
+}
+
+/** Raw organization grant, independent of the deployment-wide switches. */
+export function juicefsVolumesGranted(orgId: string): boolean {
+  try {
+    const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
+    return resolveJuicefsGrant(entry, juicefsTierBundle(entry).base);
+  } catch { return false; }
+}
+
+/** May ANY organization use JuiceFS right now? True when the deployment is
+ * switched on and either some tier (including the `free` fallback every
+ * untiered organization inherits) or some explicit override grants it. Host
+ * enrollment keys off this, so it cannot wait for a per-org override that a
+ * tier grant makes unnecessary. */
+export function juicefsVolumeGrantsActive(): boolean {
+  if (!juicefsEnvironmentEnabled() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return false;
+  try {
+    const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
+    const grants = (bundle: unknown): boolean => resolveJuicefsGrant({},
+      bundle && typeof bundle === 'object' ? bundle as Record<string, unknown> : {});
+    // An organization with no tier resolves against tiers.free, or nothing.
+    return grants(tiers.free) || Object.values(tiers).some(grants) || juicefsVolumeEnabledOrgIds().length > 0;
+  } catch { return false; }
 }
 
 /** Observe-only logical-storage evidence has its own default-off flag. It is
@@ -2075,6 +2228,9 @@ export function juicefsBillingEvidenceEnabled(orgId: string, isAdmin = false): b
 
 export type JuicefsVolumeLimits = {
   tier: string;
+  /** The organization grant, resolved override > tier > `free`. The feature
+   * is live for the org only when juicefsVolumesEnabled() also passes. */
+  juicefsVolumes: boolean;
   juicefsVolumeMaxCount: number;
   juicefsVolumeMaxSizeGiB: number;
   juicefsVolumeMaxTotalGiB: number;
@@ -2099,24 +2255,25 @@ export type JuicefsVolumeLimits = {
   juicefsGitProjectMaxInodes: number;
   allowCreate: boolean;
   allowRwMount: boolean;
-  /** More than ONE live RW export of the same volume. See the deny-by-default
-   * note on JUICEFS_VOLUME_TIER_DEFAULTS.free. */
+  /** More than ONE live RW export of the same volume. See the note on
+   * juicefsVolumeAllowConcurrentWriters above JUICEFS_VOLUME_TIER_DEFAULTS. */
   allowConcurrentWriters: boolean;
   allowSnapshots: boolean;
   allowGitWorkspaces: boolean;
   emergencyWriteLock: boolean;
 };
 
-/** Explicit override > tier bundle > deny-by-default. This does not borrow the
+type JuicefsNumericField = Exclude<keyof typeof JUICEFS_VOLUME_TIER_DEFAULTS.free,
+  'juicefsVolumes' | 'juicefsVolumeAllowRwMount' | 'juicefsVolumeAllowConcurrentWriters'>;
+
+/** Explicit override > tier bundle > the `free` bundle. This does not borrow the
  * object-FUSE policy: a nonzero legacy Shared Volume limit does not authorize
  * JuiceFS. Zero is disabled for every capacity/rate operation. */
 export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
   const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
-  const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
-  const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
-  const base = tiers[tier] && typeof tiers[tier] === 'object' ? tiers[tier] : {};
+  const { tier, base } = juicefsTierBundle(entry);
   const fallback = JUICEFS_VOLUME_TIER_DEFAULTS.free;
-  const numeric = (field: keyof typeof JUICEFS_VOLUME_TIER_DEFAULTS.free): number => {
+  const numeric = (field: JuicefsNumericField): number => {
     const direct = entry[field];
     if (typeof direct === 'number' && Number.isSafeInteger(direct) && direct >= 0) return direct;
     const inherited = base[field];
@@ -2129,7 +2286,7 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
       ? base.juicefsVolumeAllowRwMount
       : fallback.juicefsVolumeAllowRwMount;
   // Resolved exactly like tierAllowsRw: explicit org override, else the tier
-  // bundle, else the deny-by-default fallback. Absence is never consent.
+  // bundle, else the `free` bundle, which denies it. Absence is never consent.
   const tierAllowsConcurrentWriters = typeof entry.juicefsVolumeAllowConcurrentWriters === 'boolean'
     ? entry.juicefsVolumeAllowConcurrentWriters
     : typeof base.juicefsVolumeAllowConcurrentWriters === 'boolean'
@@ -2138,6 +2295,7 @@ export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
   const emergencyWriteLock = cfgBool(K.JUICEFS_EMERGENCY_WRITE_LOCK);
   return {
     tier,
+    juicefsVolumes: resolveJuicefsGrant(entry, base),
     juicefsVolumeMaxCount: numeric('juicefsVolumeMaxCount'),
     juicefsVolumeMaxSizeGiB: numeric('juicefsVolumeMaxSizeGiB'),
     juicefsVolumeMaxTotalGiB: numeric('juicefsVolumeMaxTotalGiB'),
