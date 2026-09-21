@@ -2043,7 +2043,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // probe -> quarantined). hostSelfGuard below pins it to its own id.
     if (auth.role !== 'admin' && auth.role !== 'host') return c.json({ error: 'admin only' }, 403);
     const id = c.req.param('id');
-    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    // A HOST may only name itself; an OPERATOR names the host it is acting on.
+    //
+    // hostSelfGuard compares auth.hostId to :id unconditionally, and an admin
+    // token has no hostId -- so applying it to both roles made the `admin`
+    // branch one line above DEAD CODE. Every operator call answered
+    // "host credential not authorized for this host id", which is why a host
+    // could not be drained, quarantined or retired through the API at all: the
+    // only way left was an UPDATE against the database by hand.
+    //
+    // Found retiring prod host 51.158.248.119 on 2026-09-21 -- cordoned, zero
+    // running sandboxes -- which the Compute status component had been counting
+    // as fleet ever since, because status.ts defines the fleet as state <> 'gone'.
+    //
+    // Deliberately scoped to THIS route. hostSelfGuard is the authentication
+    // boundary for ~25 host-agent endpoints (vsock certs, command poll/ack,
+    // shared-volume RW, build logs); widening it globally would let one
+    // credential act as any host across all of them. The self-promotion guard
+    // below is already keyed on role === 'host' and is untouched, so a host
+    // still cannot promote itself out of an operator-set state.
+    if (auth.role === 'host') { const guard = hostSelfGuard(c, id); if (guard) return guard; }
     const body = (await c.req.json()) as { state: string };
     if (!['ready', 'draining', 'quarantined', 'gone'].includes(body.state)) {
       return c.json({ error: 'invalid state' }, 400);

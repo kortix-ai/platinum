@@ -22,13 +22,49 @@ pct() {
 }
 mean() { printf "%s\n" "$@" | awk "{s+=\$1;c++}END{printf \"%.1f\",s/c}"; }
 
-echo "═══ warm-pool claim latency (pt-base, n=20) ═══"
+# PICK A TEMPLATE THAT ACTUALLY EXISTS HERE, AND USE ITS OWN MINIMUMS.
+#
+# This used to hardcode pt-base with ram_mb=256. Against prod on 2026-09-21 that
+# was 20 failures out of 20: pt-base does not exist there, and 256 is under the
+# 512 floor every template on that fleet declares. A "non-destructive snapshot"
+# that cannot spawn measures nothing, and the operator reading it has no idea
+# why -- the script swallowed each error and printed "(spawn N failed)".
+#
+# Region matters as much as existence. Most of prod's templates are resident in
+# us-east (left over from region bring-up), and naming one routes every create
+# to that region -- which answers `no capacity` from a single node while the
+# eu-west fleet sits idle. So prefer a template whose region matches the control
+# plane's, and fall back to a region-less one.
+TPL_JSON=$(curl -fsS "$API/v1/templates" -H "$H" 2>/dev/null)
+CP_REGION=$(curl -fsS "$API/v1/regions" -H "$H" 2>/dev/null | python3 -c 'import json,sys
+try:
+    r=json.load(sys.stdin)
+    print((r[0] or {}).get("region","") if isinstance(r,list) and r else "")
+except Exception: print("")' 2>/dev/null)
+read -r TPL TPL_CPU TPL_RAM TPL_DISK <<EOF
+$(printf '%s' "$TPL_JSON" | CP_REGION="$CP_REGION" python3 -c '
+import json,os,sys
+want=os.environ.get("CP_REGION") or ""
+d=json.load(sys.stdin); rows=d if isinstance(d,list) else d.get("templates") or d.get("data") or []
+ready=[t for t in rows if t.get("state")=="ready"]
+def score(t):
+    reg=t.get("region")
+    return (0 if reg==want else (1 if reg in (None,"") else 2), t.get("defaultRamMb") or t.get("default_ram_mb") or 0)
+ready.sort(key=score)
+if not ready: sys.exit(1)
+t=ready[0]
+print(t.get("name"), t.get("defaultCpu") or t.get("default_cpu") or 1,
+      t.get("defaultRamMb") or t.get("default_ram_mb") or 512,
+      t.get("defaultDiskGb") or t.get("default_disk_gb") or 2)' 2>/dev/null)
+EOF
+[ -n "${TPL:-}" ] || { echo "no ready template on $API - cannot measure"; exit 1; }
+echo "═══ warm-pool claim latency ($TPL ${TPL_CPU}cpu/${TPL_RAM}MiB, region=${CP_REGION:-any}, n=20) ═══"
 T=()
 SBX_TO_DEL=()
 for i in $(seq 1 20); do
   T1=$(python3 -c 'import time;print(int(time.time()*1000))')
   ID=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-         -d '{"template":"pt-base","type":"ephemeral","ram_mb":256,"cpu":1,"disk_gb":2}' \
+         -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"ram_mb\":$TPL_RAM,\"cpu\":$TPL_CPU,\"disk_gb\":$TPL_DISK}" \
          2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("id",""))' 2>/dev/null)
   T2=$(python3 -c 'import time;print(int(time.time()*1000))')
   if [ -n "$ID" ]; then
