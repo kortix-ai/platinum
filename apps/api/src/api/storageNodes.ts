@@ -65,6 +65,7 @@ import {
   storageNodeShouldServeData,
 } from '../storageNodeState';
 import { STORAGE_NODE_STALE_AFTER_MS } from '../storageNodeStaleWatch';
+import { juicefsEnvironmentEnabled } from '../juicefsEnvironment';
 
 const TOKEN_TTL_S = 24 * 60 * 60;
 const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
@@ -219,23 +220,61 @@ async function agentBinaryHandoff(c: any): Promise<{ binary_url: string; binary_
  * may be worth stealing. The access key and secret for the same bucket are
  * issued exactly once, in the register response — see
  * storageNodeUpstreamCredential.
+ *
+ * RESOLUTION ORDER, and why there is no PT_S3_* fallback any more.
+ *
+ *   1. An explicit PT_STORAGE_NODE_UPSTREAM_ENDPOINT/_REGION/_BUCKET trio wins,
+ *      with _PREFIX as its key namespace. Setting only part of it resolves to
+ *      nothing rather than silently completing itself from somewhere else.
+ *   2. Otherwise the JuiceFS object store, when this deployment has one:
+ *      PT_JUICEFS_S3_ENDPOINT/_REGION/_BUCKET, with the FILESYSTEM NAME as the
+ *      prefix — CE writes every object under the formatted filesystem name, so
+ *      that name, not PT_JUICEFS_S3_PREFIX's spelling of it, is the namespace.
+ *   3. Otherwise nothing.
+ *
+ * PT_S3_* is the CAS store and it used to be step 2. That was wrong in both
+ * halves: the bucket named a store the node would never be asked to serve, and
+ * the prefix pinned the node to a CAS namespace — so a node enrolled to front
+ * the JuiceFS store refused every request it was actually sent. CAS already has
+ * its own cross-host tier delivered over the heartbeat and does not want this
+ * one, so falling back to it can only ever produce a node pinned to the wrong
+ * bytes. A missing configuration must be visible, not approximated.
  */
 export function storageNodeUpstreamCoordinates(): { endpoint: string; region: string; bucket: string; prefix: string } | null {
-  const raw = (process.env.PT_STORAGE_NODE_UPSTREAM_ENDPOINT ?? process.env.PT_S3_ENDPOINT ?? '').trim();
-  const region = (process.env.PT_STORAGE_NODE_UPSTREAM_REGION ?? process.env.PT_S3_REGION ?? '').trim();
-  // The bucket and prefix the node PINS ITSELF to. The agent refuses every
-  // request outside them before re-signing it with the provider credential, so
-  // a node's reach is the intersection of its credential and this pin rather
-  // than whatever the credential happens to allow. It is defence in depth
-  // behind the scoped key, not a replacement for it.
-  const bucket = (process.env.PT_STORAGE_NODE_UPSTREAM_BUCKET ?? process.env.PT_S3_BUCKET ?? '').trim();
-  const prefix = (process.env.PT_STORAGE_NODE_UPSTREAM_PREFIX ?? process.env.PT_S3_PREFIX ?? '').trim().replace(/^\/+|\/+$/g, '');
-  if (!raw || !region || !bucket) return null;
-  // PT_S3_ENDPOINT is bare in prod (`s3.fr-par.scw.cloud`); s3.ts normalises it
-  // the same way. The node speaks TLS to the provider unconditionally.
-  const endpoint = raw.startsWith('http') ? raw : `https://${raw}`;
-  if (!endpoint.startsWith('https://')) return null;
-  return { endpoint, region, bucket, prefix };
+  const env = (key: string): string => (process.env[key] ?? '').trim();
+  const normalize = (raw: string, region: string, bucket: string, rawPrefix: string) => {
+    // A bare host is accepted because PT_S3_ENDPOINT is bare in prod
+    // (`s3.fr-par.scw.cloud`) and s3.ts normalises it the same way. The node
+    // speaks TLS to the provider unconditionally.
+    const endpoint = raw.startsWith('http') ? raw : `https://${raw}`;
+    if (!endpoint.startsWith('https://')) return null;
+    // The bucket and prefix the node PINS ITSELF to. The agent refuses every
+    // request outside them before re-signing it with the provider credential,
+    // so a node's reach is the intersection of its credential and this pin
+    // rather than whatever the credential happens to allow. It is defence in
+    // depth behind the scoped key, not a replacement for it.
+    return { endpoint, region, bucket, prefix: rawPrefix.replace(/^\/+|\/+$/g, '') };
+  };
+
+  const explicitEndpoint = env('PT_STORAGE_NODE_UPSTREAM_ENDPOINT');
+  const explicitRegion = env('PT_STORAGE_NODE_UPSTREAM_REGION');
+  const explicitBucket = env('PT_STORAGE_NODE_UPSTREAM_BUCKET');
+  const explicitPrefix = env('PT_STORAGE_NODE_UPSTREAM_PREFIX');
+  if (explicitEndpoint || explicitRegion || explicitBucket || explicitPrefix) {
+    if (!explicitEndpoint || !explicitRegion || !explicitBucket) return null;
+    return normalize(explicitEndpoint, explicitRegion, explicitBucket, explicitPrefix);
+  }
+
+  if (juicefsEnvironmentEnabled()) {
+    const endpoint = env('PT_JUICEFS_S3_ENDPOINT');
+    const region = env('PT_JUICEFS_S3_REGION');
+    const bucket = env('PT_JUICEFS_S3_BUCKET');
+    const filesystemName = env('PT_JUICEFS_FILESYSTEM_NAME');
+    if (endpoint && region && bucket && filesystemName) {
+      return normalize(endpoint, region, bucket, filesystemName);
+    }
+  }
+  return null;
 }
 
 /**
@@ -629,6 +668,57 @@ export function classifyEndpointHost(normalizedEndpoint: string): EndpointHostCl
 }
 
 /**
+ * Is this endpoint on the tailnet — the only network every compute host in the
+ * fleet is actually on?
+ *
+ * classifyEndpointHost answers "will the box bind it", which is a broader
+ * question: 10.x, 172.16-31.x, 192.168.x and ULA are all bindable and all get
+ * `private`. Reachability is the narrower one, and it is the one that has
+ * already been got wrong — a node was approved at a datacentre-private address
+ * that no other host had a route to, and the endpoint is NOT editable
+ * afterwards (PATCH refuses it, and the installer bakes the approved host into
+ * the TLS certificate's SAN), so the only repair was a full re-enrollment.
+ *
+ * Tailscale's ranges are 100.64.0.0/10 and fd7a:115c:a1e0::/48. Both are named
+ * here rather than inferred, because "private" does not imply "routable from
+ * anywhere else in this fleet".
+ */
+export function isTailnetEndpoint(normalizedEndpoint: string): boolean {
+  let host: string;
+  try { host = new URL(normalizedEndpoint).hostname.replace(/^\[|\]$/g, '').toLowerCase(); }
+  catch { return false; }
+  const version = isIP(host);
+  if (version === 4) {
+    const [a, b] = host.split('.').map(Number);
+    return a === 100 && b! >= 64 && b! <= 127;
+  }
+  if (version === 6) {
+    // WHATWG canonical form, so the first three hextets are written out
+    // whenever they are non-zero — which, for this /48, they always are.
+    const parts = host.split(':');
+    return parts[0] === 'fd7a' && parts[1] === '115c' && parts[2] === 'a1e0';
+  }
+  return false;
+}
+
+/** Why an approved plan endpoint is unusable, or null when it is fine. */
+export type EndpointPlanIssue = 'endpoint_loopback' | 'endpoint_not_private' | 'endpoint_not_tailnet' | null;
+
+/**
+ * The whole endpoint gate, as a pure function so every branch of it is
+ * reachable without a database. The order matters: the coarser "the box will
+ * never bind this" answers come first, so an admin who pasted a public address
+ * is told that rather than being pointed at an opt-in flag that would not help.
+ */
+export function endpointPlanIssue(normalizedEndpoint: string, allowLanEndpoint: boolean): EndpointPlanIssue {
+  const hostClass = classifyEndpointHost(normalizedEndpoint);
+  if (hostClass === 'loopback') return 'endpoint_loopback';
+  if (hostClass !== 'private') return 'endpoint_not_private';
+  if (!isTailnetEndpoint(normalizedEndpoint) && !allowLanEndpoint) return 'endpoint_not_tailnet';
+  return null;
+}
+
+/**
  * The port the box will actually bind, derived the way the installer derives it
  * when it splits the registered URL. An endpoint written without a port is a
  * 443 listener, not a "default" the agent is free to reinterpret.
@@ -806,6 +896,12 @@ const PlanCommon = {
     'service_kind must be a lowercase identifier (letters, digits, . _ -)'),
   zone: z.string().trim().min(1).max(64).optional(),
   failure_domain: z.string().trim().min(1).max(120).optional(),
+  // A deliberate, audited acknowledgement that this node lives on a LAN the
+  // rest of the fleet may not reach. Default false, because the endpoint is
+  // frozen at approval: it is in the TLS certificate's SAN and PATCH refuses
+  // to change it, so an unroutable pick costs a re-enrollment rather than an
+  // edit. Single-region, single-rack deployments set it and move on.
+  allow_lan_endpoint: z.boolean().default(false),
 };
 
 const PlanDeviceBody = z.object({
@@ -1162,6 +1258,7 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       | { kind: 'endpoint_not_reported' }
       | { kind: 'endpoint_loopback' }
       | { kind: 'endpoint_not_private' }
+      | { kind: 'endpoint_not_tailnet' }
       | { kind: 'endpoint_privileged_port'; port: number }
       | { kind: 'mount_not_reported' }
       | { kind: 'read_only_mount' }
@@ -1226,9 +1323,8 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
       }
       // Ordered AFTER the reported-by-box probe so the more fundamental "you
       // invented this address" answer still wins when both are true.
-      const hostClass = classifyEndpointHost(endpoint);
-      if (hostClass === 'loopback') return { kind: 'endpoint_loopback' };
-      if (hostClass !== 'private') return { kind: 'endpoint_not_private' };
+      const endpointIssue = endpointPlanIssue(endpoint, body.allow_lan_endpoint);
+      if (endpointIssue) return { kind: endpointIssue };
       const effectivePort = effectiveEndpointPort(endpoint);
       if (effectivePort < MIN_UNPRIVILEGED_PORT) return { kind: 'endpoint_privileged_port', port: effectivePort };
       if (body.target_kind === 'directory') {
@@ -1343,6 +1439,10 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
         error: 'endpoint host must be a private address (10.x, 172.16-31.x, 192.168.x, 100.64/10, or fc00::/7)',
         detail: 'the installer binds this address verbatim and accepts no other class, so a public address is refused on the box after the disk has already been prepared',
       }, 400);
+      case 'endpoint_not_tailnet': return c.json({
+        error: 'endpoint is outside the tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48) and no other host may be able to reach it',
+        detail: 'the endpoint is frozen at approval: the installer bakes it into the node certificate SAN and PATCH refuses to change it, so an unroutable pick costs a full re-enrollment. Pick the tailnet NIC the box reported, or re-send this plan with "allow_lan_endpoint": true if every host that will read from this node shares its LAN.',
+      }, 400);
       case 'endpoint_privileged_port': return c.json({
         error: `endpoint port ${outcome.port} is privileged and cannot be bound`,
         detail: 'the storage agent runs as an unprivileged service account with an empty CapabilityBoundingSet, so it cannot bind a port below 1024; an endpoint with no explicit port means 443 — choose an explicit port of 1024 or above',
@@ -1369,6 +1469,7 @@ export const storageNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>
         capacity_mode: outcome.capacityMode,
         reserved_bytes: body.reserved_bytes, weight: body.weight,
         service_kind: body.service_kind, target_kind: body.target_kind,
+        ...(body.allow_lan_endpoint ? { allow_lan_endpoint: true } : {}),
         ...(body.zone ? { zone: body.zone } : {}),
         ...(body.failure_domain ? { failure_domain: body.failure_domain } : {}),
         ...(outcome.supersedes ? { supersedes: outcome.supersedes } : {}),
@@ -2359,7 +2460,7 @@ export const storageNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx }
       // refused a plan it otherwise understood. Both of these are control-plane
       // configuration problems, not anything an operator can fix on the node.
       ...(binary ? {} : { binary_unavailable: 'dist/storage-agent is missing on the control plane' }),
-      ...(upstream ? {} : { upstream_unavailable: 'no object-store endpoint, region or bucket is configured on the control plane' }),
+      ...(upstream ? {} : { upstream_unavailable: 'no upstream object store is configured on the control plane: set PT_STORAGE_NODE_UPSTREAM_ENDPOINT/_REGION/_BUCKET (and _PREFIX), or configure the JuiceFS object store this node is meant to front' }),
     });
   })
 

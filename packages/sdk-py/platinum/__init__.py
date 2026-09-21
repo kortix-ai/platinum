@@ -43,6 +43,7 @@ __all__ = [
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
+    "AtomicReplaceUnsupportedError",
     "ALL_TRAFFIC",
     "serialize_network",
     # volume capacity — GiB (2**30 bytes) everywhere
@@ -221,6 +222,29 @@ class JuicefsManualRecoveryRequiredError(PlatinumError):
         self.operation = operation
 
 
+class AtomicReplaceUnsupportedError(PlatinumError):
+    """The CONTROL PLANE cannot do an atomic replace: it has no
+    ``PUT /v1/sandboxes/{id}/files/atomic`` route and answered the route itself
+    with a 404.
+
+    Deliberately not a silent downgrade. Asked for as a query flag on the
+    ordinary write, an atomic replace would have been IGNORED by an older
+    control plane, which would then have done the in-place write the caller was
+    trying to avoid and returned 200 — and by the time anything could be
+    checked, the unsafe write had already happened. A separate route cannot be
+    misread that way: it is either there or it is a 404.
+
+    Distinct from a 409 ``atomic_write_unsupported`` (:class:`ConflictError`),
+    which means the control plane does support it but this sandbox's in-VM agent
+    predates the guest verb — rebuild the template for that one. Here the fix is
+    to upgrade the control plane, or to call ``files.write()`` and accept a
+    non-atomic in-place write.
+    """
+
+    def __init__(self, status: int, body: Any, message: str):
+        super().__init__(status, body, message, "atomic_replace_unsupported")
+
+
 class PlatinumConnectionError(PlatinumError):
     """Transport failure — DNS, refused connection, TLS, socket reset.
     status == 0; ``__cause__`` carries the underlying httpx error."""
@@ -259,6 +283,14 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
     if status >= 500:
         return ServerError(status, body, message, code)
     return PlatinumError(status, body, message, code)
+
+
+def _atomic_route_missing(route: str, cause: PlatinumError) -> AtomicReplaceUnsupportedError:
+    """The 404 that means "this control plane has no atomic replace"."""
+    return AtomicReplaceUnsupportedError(
+        cause.status, cause.body,
+        f"PUT {route} -> 404: this control plane has no atomic-replace endpoint — "
+        "upgrade it, or call files.write() without atomic=True and accept an in-place write")
 
 
 @dataclass
@@ -1683,9 +1715,49 @@ class _SandboxFiles:
         return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                query={"path": path}, raw=True, timeout=timeout))
 
-    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
-        self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
-                        query={"path": path}, content=body, timeout=timeout)
+    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None,
+              *, atomic: bool = False) -> None:
+        """PUT /:id/files — write ``body`` to ``path``.
+
+        ``atomic=True`` goes to a DIFFERENT endpoint
+        (``PUT /:id/files/atomic``), where the guest streams the bytes into a
+        sibling temp file, fsyncs it and renames it over the destination, so a
+        concurrent reader — another sandbox on the same shared volume, possibly
+        on another host — sees the whole old file or the whole new one and never
+        the zero-length window a plain write opens.
+
+        The separate endpoint IS the guarantee: a query flag would be ignored by
+        a control plane that predates it, which would then do the in-place write
+        and answer 200, and no later check could undo it. A missing route is a
+        404, raised here as :class:`AtomicReplaceUnsupportedError`. A control
+        plane that HAS the route but a sandbox whose in-VM agent predates the
+        guest verb raises :class:`ConflictError` with code
+        ``atomic_write_unsupported``.
+
+        It is not the default because it swaps the inode: a symlink at ``path``
+        becomes a regular file, hard links keep the old bytes, and the old
+        file's ownership and mode are not inherited.
+        """
+        route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
+        if atomic:
+            route += "/atomic"
+        try:
+            self._c.request("PUT", route, query={"path": path}, content=body, timeout=timeout)
+        except NotFoundError as e:
+            # The route itself is missing -> an older control plane. A genuinely
+            # missing sandbox is also a 404, but carries ``sandbox_not_found``
+            # and keeps its NotFoundError. Neither may read as a success.
+            if atomic and e.code != "sandbox_not_found":
+                raise _atomic_route_missing(route, e) from e
+            raise
+
+    def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
+        """``write(path, body, atomic=True)``, named for what it guarantees.
+
+        Not to be confused with :meth:`replace`, which is an in-place ``sed -E``
+        find/replace across many files.
+        """
+        self.write(path, body, timeout=timeout, atomic=True)
 
     def delete(self, path: str, recurse: bool = False) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",

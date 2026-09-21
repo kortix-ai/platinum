@@ -25,7 +25,9 @@ from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union, cas
 import httpx
 
 from . import (
+    AtomicReplaceUnsupportedError,
     ExecResult,
+    NotFoundError,
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
@@ -33,6 +35,7 @@ from . import (
     ProcessEvent,
     ProcessLogs,
     Template,
+    _atomic_route_missing,
     _compact,
     serialize_network,
     _error_from_response,
@@ -1031,9 +1034,49 @@ class _AsyncSandboxFiles:
         return cast("bytes", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                      query={"path": path}, raw=True, timeout=timeout))
 
-    async def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
-        await self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
-                              query={"path": path}, content=body, timeout=timeout)
+    async def write(self, path: str, body: _Bytes, timeout: Optional[float] = None,
+                    *, atomic: bool = False) -> None:
+        """PUT /:id/files — write ``body`` to ``path``.
+
+        ``atomic=True`` goes to a DIFFERENT endpoint
+        (``PUT /:id/files/atomic``), where the guest streams the bytes into a
+        sibling temp file, fsyncs it and renames it over the destination, so a
+        concurrent reader — another sandbox on the same shared volume, possibly
+        on another host — sees the whole old file or the whole new one and never
+        the zero-length window a plain write opens.
+
+        The separate endpoint IS the guarantee: a query flag would be ignored by
+        a control plane that predates it, which would then do the in-place write
+        and answer 200, and no later check could undo it. A missing route is a
+        404, raised here as :class:`AtomicReplaceUnsupportedError`. A control
+        plane that HAS the route but a sandbox whose in-VM agent predates the
+        guest verb raises :class:`ConflictError` with code
+        ``atomic_write_unsupported``.
+
+        It is not the default because it swaps the inode: a symlink at ``path``
+        becomes a regular file, hard links keep the old bytes, and the old
+        file's ownership and mode are not inherited.
+        """
+        route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
+        if atomic:
+            route += "/atomic"
+        try:
+            await self._c.request("PUT", route, query={"path": path}, content=body, timeout=timeout)
+        except NotFoundError as e:
+            # The route itself is missing -> an older control plane. A genuinely
+            # missing sandbox is also a 404, but carries ``sandbox_not_found``
+            # and keeps its NotFoundError. Neither may read as a success.
+            if atomic and e.code != "sandbox_not_found":
+                raise _atomic_route_missing(route, e) from e
+            raise
+
+    async def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
+        """``write(path, body, atomic=True)``, named for what it guarantees.
+
+        Not to be confused with :meth:`replace`, which is an in-place ``sed -E``
+        find/replace across many files.
+        """
+        await self.write(path, body, timeout=timeout, atomic=True)
 
     async def delete(self, path: str, recurse: bool = False) -> None:
         await self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",

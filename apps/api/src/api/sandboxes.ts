@@ -2255,6 +2255,100 @@ function assertAttachSetPlaceable(
 // resume-ref predicates in migration.ts; re-exported for existing importers.
 export { snapRefsFreshForCurrentStop };
 
+// PUT /:id/files and PUT /:id/files/atomic — one upload path, two routes.
+//
+// `atomic` picks the guest verb: write_file opens the destination in place
+// (O_CREATE|O_TRUNC), replace_file writes a sibling temp file and renames it
+// over the destination. The difference is only visible to somebody ELSE reading
+// the file while the write lands — which is exactly the case on a volume
+// mounted by more than one sandbox, where an in-place write is observable as a
+// zero-length or half-written file and two writers to one path tear each
+// other's bytes, both returning success.
+//
+// Why a SEPARATE ROUTE and not `?atomic=true`: an unknown query parameter is
+// ignored by every control plane that predates it, so a new client asking a
+// deployed-but-older CP for an atomic replace would get a plain in-place write
+// and a 200 — the caller would believe it had the guarantee after the unsafe
+// write had already happened, and nothing it could check afterwards would undo
+// that. An older CP has no /files/atomic route at all, so it answers 404 and
+// the client fails closed. Same reasoning as replace_file being its own guest
+// verb rather than a flag on write_file: the request must be unrecognisable to
+// anything that cannot honour it.
+//
+// Atomic replace stays opt-in because it swaps the inode — see
+// handleReplaceFile in the guest agent (a symlink becomes a regular file, hard
+// links keep the old bytes, ownership and mode are not inherited).
+async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
+  const sbx = await loadRunning(c);
+  if (sbx instanceof Response) return sbx;
+  const path = c.req.query('path');
+  if (!path) return c.json({ error: 'path required' }, 400);
+  // NUL byte truncates C strings — caller could bypass downstream path
+  // validation by encoding %00 mid-path. Reject at the API edge.
+  if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
+  if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
+  // Reject oversize up front on Content-Length. The cap is the global body
+  // limit (same backstop the share put uses); the spool enforces it again
+  // on the bytes actually received.
+  const declaredHeader = c.req.header('content-length');
+  const declaredLen = declaredHeader === undefined ? null : Number(declaredHeader);
+  if (declaredLen !== null && (!Number.isSafeInteger(declaredLen) || declaredLen < 0)) {
+    return c.json({ error: 'invalid Content-Length' }, 400);
+  }
+  if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
+    return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+  }
+  // The host proxy has its own per-write cap (see assertWriteFitsTransport in
+  // invmAgent.ts). Refuse a declared body over it before buffering a single
+  // byte; an undeclared one is spooled and then caught inside writeFileStream.
+  // Either way the answer is a 413 carrying the limit — not a 97 s hang and a
+  // truncated file on the guest.
+  if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
+    return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
+  }
+  const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+  const signal = c.req.raw.signal;
+  let spool: FileUploadSpool | undefined;
+  let upload: ReadableStream<Uint8Array> | undefined;
+  try {
+    // Receive the whole body into a bounded disk spool first. Only a complete,
+    // length-checked spool reaches write_file: the guest truncates its
+    // destination before copying, so replaying an interrupted client body
+    // would corrupt an existing file.
+    spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+    upload = await spool.openReadable();
+    await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal, {}, { atomic });
+    return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
+  } catch (e: any) {
+    // A guest that predates replace_file answers `unknown op: replace_file`.
+    // Nothing is broken — the request reached a healthy agent that does not
+    // implement the verb — so this is a 409 the caller can act on, never a
+    // 500, and never a quiet fall back to the in-place write it refused.
+    if (atomic && isUnknownOpError({ ok: false, error: e?.message ?? String(e) })) {
+      return err(c, 409, 'atomic_write_unsupported',
+        "this sandbox's in-VM agent predates atomic replace, so PUT /files/atomic is not available on it — "
+        + 'rebuild the template (or upgrade the agent in this guest) to use it. A plain write is unaffected.',
+        { agent_error: (e?.message ?? String(e)).trim() });
+    }
+    if (e instanceof WriteTooLargeForTransport) return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
+    if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+    if (e instanceof FileUploadLengthMismatch) return c.json({ error: e.message, code: 'content_length_mismatch' }, 400);
+    if (e instanceof FileUploadSpoolExhausted) {
+      c.header('retry-after', String(e.retryAfterS));
+      return c.json({ error: e.message, code: e.code, retry_after_s: e.retryAfterS }, 503);
+    }
+    if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
+    if (e?.name === 'AbortError') return fileClientGone('upload aborted');
+    return c.json({ error: e?.message ?? String(e) }, 500);
+  } finally {
+    // A guest write that failed before draining the spool reader must not
+    // leave its file handle open; cancel is a no-op on a closed stream and
+    // rejects (ignored) while writeFileStream still holds the lock.
+    if (upload) await upload.cancel().catch(() => {});
+    await spool?.dispose();
+  }
+}
+
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
@@ -4898,66 +4992,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: msg }, 404);
     }
   })
-  .put('/:id/files', async (c) => {
-    const sbx = await loadRunning(c);
-    if (sbx instanceof Response) return sbx;
-    const path = c.req.query('path');
-    if (!path) return c.json({ error: 'path required' }, 400);
-    // NUL byte truncates C strings — caller could bypass downstream path
-    // validation by encoding %00 mid-path. Reject at the API edge.
-    if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
-    if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
-    // Reject oversize up front on Content-Length. The cap is the global body
-    // limit (same backstop the share put uses); the spool enforces it again
-    // on the bytes actually received.
-    const declaredHeader = c.req.header('content-length');
-    const declaredLen = declaredHeader === undefined ? null : Number(declaredHeader);
-    if (declaredLen !== null && (!Number.isSafeInteger(declaredLen) || declaredLen < 0)) {
-      return c.json({ error: 'invalid Content-Length' }, 400);
-    }
-    if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
-      return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
-    }
-    // The host proxy has its own per-write cap (see assertWriteFitsTransport in
-    // invmAgent.ts). Refuse a declared body over it before buffering a single
-    // byte; an undeclared one is spooled and then caught inside writeFileStream.
-    // Either way the answer is a 413 carrying the limit — not a 97 s hang and a
-    // truncated file on the guest.
-    if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
-      return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
-    }
-    const mode = parseInt(c.req.query('mode') ?? '0644', 8);
-    const signal = c.req.raw.signal;
-    let spool: FileUploadSpool | undefined;
-    let upload: ReadableStream<Uint8Array> | undefined;
-    try {
-      // Receive the whole body into a bounded disk spool first. Only a complete,
-      // length-checked spool reaches write_file: the guest truncates its
-      // destination before copying, so replaying an interrupted client body
-      // would corrupt an existing file.
-      spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
-      upload = await spool.openReadable();
-      await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal);
-      return c.json({ ok: true, size: spool.size, mode: mode.toString(8) });
-    } catch (e: any) {
-      if (e instanceof WriteTooLargeForTransport) return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
-      if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
-      if (e instanceof FileUploadLengthMismatch) return c.json({ error: e.message, code: 'content_length_mismatch' }, 400);
-      if (e instanceof FileUploadSpoolExhausted) {
-        c.header('retry-after', String(e.retryAfterS));
-        return c.json({ error: e.message, code: e.code, retry_after_s: e.retryAfterS }, 503);
-      }
-      if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
-      if (e?.name === 'AbortError') return fileClientGone('upload aborted');
-      return c.json({ error: e?.message ?? String(e) }, 500);
-    } finally {
-      // A guest write that failed before draining the spool reader must not
-      // leave its file handle open; cancel is a no-op on a closed stream and
-      // rejects (ignored) while writeFileStream still holds the lock.
-      if (upload) await upload.cancel().catch(() => {});
-      await spool?.dispose();
-    }
-  })
+  .put('/:id/files', (c) => putSandboxFile(c, false))
+  // Atomic whole-file replace. A control plane without this route 404s, which
+  // is the point: an atomic request can never be answered by a non-atomic write.
+  .put('/:id/files/atomic', (c) => putSandboxFile(c, true))
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;

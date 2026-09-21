@@ -6,6 +6,7 @@ import {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  AtomicReplaceUnsupportedError,
   serializeVolumeCreateSpec, volumeGiBToBytes, volumeSizeGiB,
 } from '../src/index.js';
 
@@ -584,6 +585,66 @@ describe('files / networking params', () => {
     await sbx.files.read('/x');
     expect(calls[0].url.searchParams.has('offset')).toBe(false);
     expect(calls[0].url.searchParams.has('limit')).toBe(false);
+  });
+
+  test('an atomic write goes to its own route, and replaceFile is that write', async () => {
+    const { dn, calls } = client(() => json(200, { ok: true, size: 1, mode: '644' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.files.write('/x', 'hi');
+    await sbx.files.write('/x', 'hi', { atomic: false });
+    await sbx.files.write('/x', 'hi', { atomic: true });
+    await sbx.files.replaceFile('/x', 'hi');
+    // A DIFFERENT path, not a query flag: an old control plane would ignore the
+    // flag and answer a plain in-place write with 200.
+    expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/files');
+    expect(calls[1].url.pathname).toBe('/v1/sandboxes/sbx_1/files');
+    expect(calls[2].url.pathname).toBe('/v1/sandboxes/sbx_1/files/atomic');
+    // And the old path never grows a new query key.
+    expect(calls[0].url.searchParams.has('atomic')).toBe(false);
+    expect(calls[2].url.searchParams.has('atomic')).toBe(false);
+    // replaceFile IS write(atomic:true) — same method, same URL, same body.
+    expect(calls[3].url.toString()).toBe(calls[2].url.toString());
+    expect(calls[3].method).toBe(calls[2].method);
+    expect(calls[3].body).toBe(calls[2].body);
+  });
+
+  test('an older control plane without the atomic route raises instead of succeeding', async () => {
+    // Exactly what a CP that predates atomic replace does: the /files route is
+    // there and answers 200, the /files/atomic route does not exist at all.
+    const { dn, calls } = client((c) => c.url.pathname.endsWith('/files/atomic')
+      ? json(404, { error: 'no such route', code: 'not_found' })
+      : json(200, { ok: true, size: 2, mode: '644' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await expect(sbx.files.replaceFile('/x', 'hi')).rejects.toMatchObject({
+      name: 'AtomicReplaceUnsupportedError', status: 404, code: 'atomic_replace_unsupported',
+    });
+    await expect(sbx.files.write('/x', 'hi', { atomic: true })).rejects.toBeInstanceOf(AtomicReplaceUnsupportedError);
+    // The point of the whole design: nothing was written in place behind the
+    // caller's back, because the request could not be mistaken for a plain one.
+    expect(calls.every((c) => c.url.pathname.endsWith('/files/atomic'))).toBe(true);
+    // The plain write still works against that same old control plane.
+    await sbx.files.write('/x', 'hi');
+    expect(calls[2].url.pathname).toBe('/v1/sandboxes/sbx_1/files');
+  });
+
+  test('a missing sandbox stays a NotFoundError on the atomic route', async () => {
+    const { dn } = client(() => json(404, { error: 'sandbox not found', code: 'sandbox_not_found' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const e = await sbx.files.replaceFile('/x', 'hi').catch((x) => x);
+    expect(e).toBeInstanceOf(NotFoundError);
+    expect(e).not.toBeInstanceOf(AtomicReplaceUnsupportedError);
+  });
+
+  test('a sandbox whose agent predates atomic replace surfaces the 409 code', async () => {
+    const { dn } = client(() => json(409, {
+      error: "this sandbox's in-VM agent predates atomic replace, so atomic=true is not available on it",
+      code: 'atomic_write_unsupported',
+      agent_error: 'unknown op: replace_file',
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await expect(sbx.files.replaceFile('/x', 'hi')).rejects.toMatchObject({
+      name: 'ConflictError', status: 409, code: 'atomic_write_unsupported',
+    });
   });
 
   test('files.exists maps 404 → false and real errors rethrow', async () => {
