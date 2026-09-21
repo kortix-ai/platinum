@@ -140,12 +140,18 @@ func (c *controlPlane) heartbeatBody() map[string]any {
 	st := c.store.Stats()
 	m := &c.proxy.metrics
 	body := map[string]any{
-		"agent_version":  agentVersion,
-		"capacity_bytes": st.CapacityBytes,
-		"used_bytes":     st.UsedBytes,
-		"object_count":   st.Entries,
-		"free_bytes":     st.FreeBytes,
-		"min_free_bytes": st.MinFreeBytes,
+		"agent_version": agentVersion,
+		// The data service this node runs IS this binary, so the two versions
+		// are the same string. It is sent anyway because the control plane
+		// stores service_version separately and the admin panel prints it: a
+		// node that never sent one showed `service —` forever, which reads
+		// like a node running nothing rather than a field nobody filled.
+		"service_version": agentVersion,
+		"capacity_bytes":  st.CapacityBytes,
+		"used_bytes":      st.UsedBytes,
+		"object_count":    st.Entries,
+		"free_bytes":      st.FreeBytes,
+		"min_free_bytes":  st.MinFreeBytes,
 		// Inodes are 0 on a filesystem that does not account them, which the
 		// control plane reads as unknown rather than exhausted.
 		"filesystem_free_inodes":  st.FreeInodes,
