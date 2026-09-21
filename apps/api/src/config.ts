@@ -1239,6 +1239,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // the pool. orgMaxSandboxes() derives the display value from pool ÷ min.
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org — a burst/stampede guard on the create pipeline, NOT a resource cap (the pool governs total resources).' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Template RETENTION. 0 = OFF, and OFF is the default on purpose: this sweep
+  // deprecates templates a customer built, so turning it on fleet-wide is an
+  // operator decision made after a dry run, not a deploy-time surprise. Flip it
+  // with PUT /internal/admin/config/limits.template_retention_days (no deploy,
+  // live in ~20s) once POST /internal/gc/template-retention?dryRun=1 shows a
+  // set you are happy to lose. Recoverable either way: the sweep only ever sets
+  // state='deprecated' and frees the name, so the template can be rebuilt under
+  // the same name, exactly like DELETE /v1/templates/:id.
+  'limits.template_retention_days': { type: 'number', default: parseInt(process.env.PT_TEMPLATE_RETENTION_DAYS ?? '0'), min: 0, max: 3650, category: 'limits', description: 'Days a SUPERSEDED base template (ready, not derived, org-owned, unused, pinned by no live sandbox) is kept before the reconciler deprecates it. 0 = OFF (default) — nothing is ever reaped for age.' },
   // Max BUILT SIZE of one template rootfs, per org. Previously a hardcoded 20480
   // constant in api/templates.ts, which meant an enterprise org building a large
   // image got the same ceiling as a free workspace. Now resolved override > tier >
@@ -1596,6 +1605,7 @@ export const K = {
   COMPACT_READ_FROM: 'billing.compact_read_from',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
+  TEMPLATE_RETENTION_DAYS: 'limits.template_retention_days',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',
   ORG_MAX_CPU:      'limits.org_max_cpu',
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',

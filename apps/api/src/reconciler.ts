@@ -60,6 +60,7 @@ import {
   safeBoolEnv,
 } from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeGrantsActive, billingSinks } from './config';
+import { SANDBOX_PINS_TEMPLATE } from './templatePins';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
 // Re-exported, not redefined: the counters moved to billingFinalize.ts so every
@@ -6042,6 +6043,7 @@ async function cycle(): Promise<void> {
 
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
+  await reapSupersededTemplates();
   await enforceAutoDelete();
 
   // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
@@ -8305,6 +8307,84 @@ export async function reapNeverUsedTemplates(): Promise<void> {
     console.log(`[reconciler] reaped ${rows.length} never-used template(s) (ready >7d, never booted): ` +
       rows.map(r => r.name).join(', '));
   }
+}
+
+// Reap templates that are SUPERSEDED: built, used, and then left behind.
+//
+// reapNeverUsedTemplates above is deliberately strict — last_used_at IS NULL AND
+// no sandbox row ever referenced it. That predicate can NEVER reach a
+// per-deployment template, because deploying boots it exactly once. So an
+// app-style workflow (build a template per deploy, boot it, move on) accumulated
+// templates with no reaper of any kind able to see them. Measured on prod
+// 2026-09-21: one organization sat at 50/50 base templates with 41 per-deploy
+// images, 36 of them untouched for over a week, every new deploy refused 429.
+// This is the missing half: not "never used", but "used, and not since".
+//
+// OFF BY DEFAULT (limits.template_retention_days = 0). This deprecates images a
+// customer paid to build, so enabling it fleet-wide is an operator decision taken
+// after a dry run, not something a deploy turns on underneath them. Recoverable
+// either way — like DELETE /v1/templates/:id it only sets state='deprecated' and
+// frees the NAME, so the exact template can be rebuilt under the same name.
+//
+// The predicate is the conservative intersection of five conditions:
+//   - state='ready'                 — never touch a live build or a failed row.
+//   - org_id IS NOT NULL            — admin/global images (pt-base, the shared
+//                                     kortix-* bases) are platform infrastructure
+//                                     and are never age-reaped.
+//   - derived_from IS NULL          — derived warm seeds share their parent's
+//                                     rootfs and have their own cap + evictor.
+//   - capture <> 'stateful'         — warm-pool snapshot machinery, swept by
+//                                     sweepUnusedSnapshotTemplates; its snapshot
+//                                     dirs need the explicit drop the DELETE path
+//                                     does, which this sweep does not perform.
+//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, the same predicate
+//                                     DELETE /v1/templates/:id refuses on, so the
+//                                     sweep can never deprecate a template a user
+//                                     would be told is still in use.
+//
+// Age is measured from COALESCE(last_used_at, created_at): "not used since", with
+// a never-booted template falling back to its build date rather than to NULL.
+//
+// BOUNDED at 20 per tick for the reason the sibling sweeps are (an unbounded
+// sweep once enqueued 254 archives against a gate of 2); oldest first, so a large
+// backlog drains steadily and nothing starves behind newer rows.
+export async function reapSupersededTemplates(
+  opts: { dryRun?: boolean } = {},
+): Promise<{ reaped: number; rows: Array<{ id: string; name: string; org_id: string | null }> }> {
+  const days = cfgNumber(K.TEMPLATE_RETENTION_DAYS);
+  if (!Number.isFinite(days) || days <= 0) return { reaped: 0, rows: [] };   // 0 = OFF
+
+  const eligible = sql`
+    SELECT id, name, org_id FROM templates
+     WHERE state = 'ready'
+       AND org_id IS NOT NULL
+       AND build_spec->>'derived_from' IS NULL
+       AND COALESCE(capture, '') <> 'stateful'
+       AND COALESCE(last_used_at, created_at) < NOW() - (${String(days)} || ' days')::INTERVAL
+       AND NOT EXISTS (
+         SELECT 1 FROM ${sandboxes}
+          WHERE template_id = templates.id AND ${SANDBOX_PINS_TEMPLATE})
+     ORDER BY COALESCE(last_used_at, created_at) ASC
+     LIMIT 20`;
+
+  if (opts.dryRun) {
+    const rows = await dbGlobal.execute(eligible) as any[];
+    console.log(`[reconciler] template-retention DRY RUN (>${days}d): ${rows.length} would be deprecated` +
+      (rows.length ? ': ' + rows.map(r => r.name).join(', ') : ''));
+    return { reaped: 0, rows };
+  }
+
+  const rows = await dbGlobal.execute(sql`
+    UPDATE templates t
+       SET state = 'deprecated',
+           name  = t.name || '__superseded_' || substr(t.id, 5, 8)
+     WHERE t.id IN (SELECT id FROM (${eligible}) e)
+    RETURNING t.id, t.name, t.org_id`) as any[];
+  if (rows.length) {
+    console.log(`[reconciler] reaped ${rows.length} superseded template(s) (ready, unused >${days}d, unpinned): ` +
+      rows.map(r => r.name).join(', '));
+  }
+  return { reaped: rows.length, rows };
 }
 
 // Exported for the integration replay of the pre-command hand-off. Production

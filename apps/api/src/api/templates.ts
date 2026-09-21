@@ -16,6 +16,7 @@ import { err } from '../apiError';
 import { orgLimits, orgTemplateSizeCapMb } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
@@ -1462,13 +1463,14 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }, 409);
       }
     }
-    // Refuse if active sandboxes still reference it. failed-start rows that
-    // NEVER ran (started_at IS NULL — failed creates, no disk, not retryable)
-    // are corpses kept for audit; they must not pin the template forever.
+    // Refuse if sandboxes that could still need this template's ROOTFS reference
+    // it. Which rows those are is SANDBOX_PINS_TEMPLATE's job, shared with the
+    // reconciler's retention sweep — see templatePins.ts for why an archived box
+    // (self-contained tarball, never reads the template) and a never-run
+    // failed-start corpse are excluded.
     const r = await db.execute(sqlExpr`
       SELECT count(*)::int AS count FROM sandboxes
-       WHERE template_id = ${id} AND deleted_at IS NULL
-         AND NOT (state = 'failed-start' AND started_at IS NULL)`) as any[];
+       WHERE template_id = ${id} AND ${SANDBOX_PINS_TEMPLATE}`) as any[];
     const using = Number(r[0]?.count ?? 0);
     if (using > 0) {
       return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, code: 'template_in_use', in_use: using }, 409);

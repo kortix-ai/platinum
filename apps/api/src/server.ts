@@ -87,7 +87,7 @@ import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
-import { loadConfig, startConfigRefresh, cfgBool, orgMayUseRegion, K } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K } from './config';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
@@ -3217,6 +3217,17 @@ app.post('/internal/gc/cas-sweep', async (c) => {
   const dryRun = ['1', 'true', 'yes'].includes((c.req.query('dryRun') ?? '').toLowerCase());
   const res = await runCasChunkGc({ dryRun });
   return c.json(res, res.ran ? 200 : 409);
+});
+// Manual trigger for the SUPERSEDED-template retention sweep. dryRun=1 lists
+// exactly what the sweep WOULD deprecate without touching a row — the intended
+// first call, because limits.template_retention_days ships at 0 (OFF) and an
+// operator should see the set before enabling it fleet-wide. Returns {reaped:0,
+// rows:[]} while the key is 0, dry run or not. Behind the /internal/* admin gate.
+app.post('/internal/gc/template-retention', async (c) => {
+  const dryRun = ['1', 'true', 'yes'].includes((c.req.query('dryRun') ?? '').toLowerCase());
+  const { reapSupersededTemplates } = await import('./reconciler');
+  const res = await reapSupersededTemplates({ dryRun });
+  return c.json({ dry_run: dryRun, retention_days: cfgNumber(K.TEMPLATE_RETENTION_DAYS), ...res });
 });
 // A peer control plane enqueued a command for a host that long-polls HERE and is
 // asking us to release that host's open poll (peerWake.ts). wakeLocal, never
