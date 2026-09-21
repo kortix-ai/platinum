@@ -37,6 +37,20 @@ ok()  { printf '  \033[32mPASS\033[0m  %s\n' "$1"; P=$((P+1)); }
 bad() { printf '  \033[31mFAIL\033[0m  %s — %s\n' "$1" "${2:-}"; F=$((F+1)); }
 h1()  { printf '\n── %s %s\n' "$1" "$(printf '─%.0s' $(seq 1 $((58 - ${#1}))))"; }
 api() { curl -s "${AUTH[@]}" "$@"; }
+# A lifecycle POST whose body is CHECKED. The first version of this script sent
+# stop/archive with >/dev/null and then reported the resulting timeout as
+# "state=running" — the 409 that explained it (sandbox_not_running, because the
+# box was still provisioning) went to /dev/null. Never discard the answer to a
+# state-changing call in a script whose job is to explain failures.
+post() {   # $1 url  $2 claim
+  local body code
+  body="$(api -X POST -o /tmp/pq_post.$$ -w '%{http_code}' "$1")"; code="$body"
+  body="$(cat /tmp/pq_post.$$ 2>/dev/null)"; rm -f /tmp/pq_post.$$
+  case "$code" in
+    2*) return 0 ;;
+    *)  bad "$2" "HTTP $code $(printf '%s' "$body" | head -c 160)"; return 1 ;;
+  esac
+}
 jqp() { python3 -c "import json,sys
 try: d=json.load(sys.stdin)
 except Exception: print(''); raise SystemExit
@@ -87,7 +101,12 @@ ok "throwaway template $TPL is ready"
 SBX="$(api -X POST "${JSON[@]}" "$PT_API/v1/sandboxes" \
         -d "{\"template\":\"$TPL\",\"cpu\":1,\"ram_mb\":512,\"disk_gb\":2}" | jqp id)"
 [ -n "$SBX" ] || { bad "boot a sandbox on it" "no sandbox id returned"; exit 1; }
-ok "sandbox $SBX booted from it"
+# A create returns as soon as the row exists; the box is `provisioning` for a
+# while after. Every lifecycle call below is refused until it is running, so the
+# wait is part of the fixture, not an optimisation.
+S="$(wait_for "$PT_API/v1/sandboxes/$SBX" state running 600)"
+[ "$S" = running ] || { bad "sandbox reaches running" "state=$S"; exit 1; }
+ok "sandbox $SBX booted from it and is running"
 
 h1 "the guard: a live box still pins"
 CODE="$(api -o /dev/null -w '%{http_code}' -X DELETE "$PT_API/v1/templates/$TPL")"
@@ -95,10 +114,10 @@ CODE="$(api -o /dev/null -w '%{http_code}' -X DELETE "$PT_API/v1/templates/$TPL"
                   || bad "a RUNNING sandbox pins its template" "got HTTP $CODE, want 409"
 
 h1 "the fix: an archived box does not pin"
-api -X POST "$PT_API/v1/sandboxes/$SBX/stop" >/dev/null
+post "$PT_API/v1/sandboxes/$SBX/stop" "stop is accepted" || exit 1
 S="$(wait_for "$PT_API/v1/sandboxes/$SBX" state stopped 300)"
 [ "$S" = stopped ] || { bad "sandbox stops" "state=$S"; exit 1; }
-api -X POST "$PT_API/v1/sandboxes/$SBX/archive" >/dev/null
+post "$PT_API/v1/sandboxes/$SBX/archive" "archive is accepted" || exit 1
 S="$(wait_for "$PT_API/v1/sandboxes/$SBX" state archived 600)"
 [ "$S" = archived ] || { bad "sandbox archives" "state=$S"; exit 1; }
 ok "sandbox is archived"
@@ -134,8 +153,10 @@ h1 "the archive is genuinely self-contained"
 # The load-bearing claim. If an archived box needed its template, THIS is where
 # a wrong fix shows up — and it shows up as a customer who cannot get their work
 # back, so it is worth the extra minute.
-api -X POST "$PT_API/v1/sandboxes/$SBX/start" >/dev/null 2>&1 \
-  || api -X POST "$PT_API/v1/sandboxes/$SBX/resume" >/dev/null 2>&1
+# start or resume — which one an archived box takes has moved before, and this
+# claim is too important to skip because the verb was wrong.
+post "$PT_API/v1/sandboxes/$SBX/start" "restore is accepted" 2>/dev/null \
+  || post "$PT_API/v1/sandboxes/$SBX/resume" "restore is accepted"
 S="$(wait_for "$PT_API/v1/sandboxes/$SBX" state running 600)"
 [ "$S" = running ] && ok "the archived box RESTORES after its template was deleted" \
                    || bad "the archived box RESTORES after its template was deleted" "state=$S"
