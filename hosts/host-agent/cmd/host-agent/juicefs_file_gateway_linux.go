@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -696,18 +695,154 @@ func (d *juicefsGatewayArchiveDirs) close() {
 // the file's data to the object store and every create/rename is a metadata
 // round trip, so a tree of small files is latency-bound, not bandwidth-bound:
 // extracting (or reading) one file at a time measured ~0.2 s per file on the
-// Development fleet. Small entries are buffered and handed to a bounded pool;
+// Development fleet. Small entries are buffered and written by a pool;
 // larger ones stream inline.
+//
+// The pool is directory-aware because the kernel serializes creates and
+// renames within one directory (the directory inode lock). Buffering entries
+// from several directories lets the pool spread across them (measured 25 vs
+// 89 ms/file for a 20-directory tree); within one directory the extra workers
+// still overlap the object-store uploads, which happen outside that lock.
 const (
-	juicefsGatewayArchiveWorkers   = 16
-	juicefsGatewayArchiveBufferMax = 1 << 20 // entries at most this large are buffered
-	juicefsGatewayArchiveReadAhead = 32
+	juicefsGatewayArchiveWorkers        = 16
+	juicefsGatewayArchiveBufferMax      = 1 << 20  // entries at most this large are buffered
+	juicefsGatewayArchivePendingBytes   = 64 << 20 // buffered-but-unwritten bytes
+	juicefsGatewayArchivePendingEntries = 8192
+	juicefsGatewayArchiveReadAhead      = 32
 )
 
 type juicefsGatewayArchiveJob struct {
 	parentFD int
 	name     string
 	data     []byte
+}
+
+type juicefsGatewayArchivePool struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	queues   map[int][]juicefsGatewayArchiveJob
+	busy     map[int]int
+	pending  int
+	bytes    int64
+	inflight int
+	closed   bool
+	err      error
+	files    int64
+	written  int64
+	wg       sync.WaitGroup
+}
+
+func newJuicefsGatewayArchivePool(write func(juicefsGatewayArchiveJob) error) *juicefsGatewayArchivePool {
+	p := &juicefsGatewayArchivePool{queues: map[int][]juicefsGatewayArchiveJob{}, busy: map[int]int{}}
+	p.cond = sync.NewCond(&p.mu)
+	for i := 0; i < juicefsGatewayArchiveWorkers; i++ {
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			for {
+				job, ok := p.next()
+				if !ok {
+					return
+				}
+				err := write(job)
+				p.mu.Lock()
+				p.busy[job.parentFD]--
+				p.inflight--
+				if err != nil && p.err == nil {
+					p.err = err
+				} else if err == nil {
+					p.files++
+					p.written += int64(len(job.data))
+				}
+				p.cond.Broadcast()
+				p.mu.Unlock()
+			}
+		}()
+	}
+	return p
+}
+
+// next hands a worker the next job from a directory under its limit.
+func (p *juicefsGatewayArchivePool) next() (juicefsGatewayArchiveJob, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for {
+		if p.err != nil {
+			return juicefsGatewayArchiveJob{}, false
+		}
+		// The least busy directory with queued work, so the pool spreads
+		// across directories before it stacks up inside one.
+		best := -1
+		for fd, q := range p.queues {
+			if len(q) > 0 && (best < 0 || p.busy[fd] < p.busy[best]) {
+				best = fd
+			}
+		}
+		if best >= 0 {
+			fd, q := best, p.queues[best]
+			job := q[0]
+			if len(q) == 1 {
+				delete(p.queues, fd)
+			} else {
+				p.queues[fd] = q[1:]
+			}
+			p.busy[fd]++
+			p.inflight++
+			p.pending--
+			p.bytes -= int64(len(job.data))
+			p.cond.Broadcast()
+			return job, true
+		}
+		if p.closed && p.pending == 0 {
+			return juicefsGatewayArchiveJob{}, false
+		}
+		p.cond.Wait()
+	}
+}
+
+// submit queues a job, waiting while the buffer is full. It returns the
+// first write error instead once one has happened.
+func (p *juicefsGatewayArchivePool) submit(job juicefsGatewayArchiveJob) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.err == nil && p.pending > 0 && (p.pending >= juicefsGatewayArchivePendingEntries || p.bytes+int64(len(job.data)) > juicefsGatewayArchivePendingBytes) {
+		p.cond.Wait()
+	}
+	if p.err != nil {
+		return p.err
+	}
+	p.queues[job.parentFD] = append(p.queues[job.parentFD], job)
+	p.pending++
+	p.bytes += int64(len(job.data))
+	p.cond.Broadcast()
+	return nil
+}
+
+// quiesce waits until every queued and running job has finished.
+func (p *juicefsGatewayArchivePool) quiesce() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.err == nil && (p.pending > 0 || p.inflight > 0) {
+		p.cond.Wait()
+	}
+	return p.err
+}
+
+// close stops the workers after the queue drains (or at the first error)
+// and returns that error.
+func (p *juicefsGatewayArchivePool) close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	p.wg.Wait()
+	return p.err
+}
+
+func (p *juicefsGatewayArchivePool) counts() (int64, int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.files, p.written
 }
 
 func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int, owner *unix.Stat_t) {
@@ -733,57 +868,32 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 	body := io.LimitReader(r.Body, size)
 	tr := tar.NewReader(body)
 
-	var files, written atomic.Int64
-	var directories int64
-	var firstErr atomic.Pointer[error]
-	setErr := func(e error) { firstErr.CompareAndSwap(nil, &e) }
-	var wg sync.WaitGroup
-	startPool := func() chan juicefsGatewayArchiveJob {
-		jobs := make(chan juicefsGatewayArchiveJob, juicefsGatewayArchiveWorkers*2)
-		for i := 0; i < juicefsGatewayArchiveWorkers; i++ {
-			go func() {
-				for job := range jobs {
-					if firstErr.Load() == nil {
-						if err := juicefsGatewayWriteAt(job.parentFD, job.name, bytes.NewReader(job.data), int64(len(job.data)), false, false, owner); err != nil {
-							setErr(err)
-						} else {
-							files.Add(1)
-							written.Add(int64(len(job.data)))
-						}
-					}
-					wg.Done()
-				}
-			}()
-		}
-		return jobs
-	}
-	jobs := startPool()
-	// Every exit drains the pool before the directory descriptors close.
-	finish := func() { close(jobs); wg.Wait() }
+	pool := newJuicefsGatewayArchivePool(func(job juicefsGatewayArchiveJob) error {
+		return juicefsGatewayWriteAt(job.parentFD, job.name, bytes.NewReader(job.data), int64(len(job.data)), false, false, owner)
+	})
+	// Inline (large) entries are counted here; the pool counts its own.
+	var inlineFiles, inlineBytes, directories int64
 	dispatched := map[string]struct{}{}
 	report := func(e error) {
 		var ge *juicefsGatewayError
 		if !errors.As(e, &ge) {
 			ge = &juicefsGatewayError{status: http.StatusInternalServerError, code: "io_error", msg: "archive extraction failed"}
 		}
+		files, written := pool.counts()
 		writeGatewayJSON(w, ge.status, map[string]any{
 			"error": ge.msg, "code": ge.code,
-			"files_written": files.Load(), "directories_written": directories, "bytes_written": written.Load(),
+			"files_written": files + inlineFiles, "directories_written": directories, "bytes_written": written + inlineBytes,
 		})
 	}
-	// fail drains the pool; a worker's error, which happened first, wins.
+	// fail drains the pool before the directory descriptors close; a write
+	// error from the pool happened first and wins.
 	fail := func(e error) {
-		finish()
-		if p := firstErr.Load(); p != nil {
-			e = *p
+		if perr := pool.close(); perr != nil {
+			e = perr
 		}
 		report(e)
 	}
 	for {
-		if p := firstErr.Load(); p != nil {
-			fail(*p)
-			return
-		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
@@ -823,9 +933,11 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 			key := strings.Join(comps, "/")
 			if _, again := dispatched[key]; again {
 				// A repeated name must land after its predecessor, as tar
-				// extraction orders it: let everything in flight finish first.
-				finish()
-				jobs = startPool()
+				// extraction orders it: let everything queued finish first.
+				if err := pool.quiesce(); err != nil {
+					fail(err)
+					return
+				}
 			}
 			dispatched[key] = struct{}{}
 			if hdr.Size <= juicefsGatewayArchiveBufferMax {
@@ -834,8 +946,10 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 					fail(gatewayErr(http.StatusBadRequest, "archive_invalid", "archive ended inside an entry"))
 					return
 				}
-				wg.Add(1)
-				jobs <- juicefsGatewayArchiveJob{parentFD: parentFD, name: base, data: data}
+				if err := pool.submit(juicefsGatewayArchiveJob{parentFD: parentFD, name: base, data: data}); err != nil {
+					fail(err)
+					return
+				}
 				continue
 			}
 			// Per-entry atomic, but not per-entry fsync: one fsync per file
@@ -849,8 +963,8 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 				fail(err)
 				return
 			}
-			files.Add(1)
-			written.Add(hdr.Size)
+			inlineFiles++
+			inlineBytes += hdr.Size
 		case tar.TypeXGlobalHeader:
 			continue
 		default:
@@ -869,13 +983,13 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 		fail(gatewayErr(http.StatusBadRequest, "payload_mismatch", "request body is longer than its declared length"))
 		return
 	}
-	finish()
-	if p := firstErr.Load(); p != nil {
-		report(*p)
+	if err := pool.close(); err != nil {
+		report(err)
 		return
 	}
 	_ = unix.Fsync(baseFD)
-	writeGatewayJSON(w, http.StatusCreated, map[string]any{"files": files.Load(), "directories": directories, "bytes": written.Load()})
+	files, written := pool.counts()
+	writeGatewayJSON(w, http.StatusCreated, map[string]any{"files": files + inlineFiles, "directories": directories, "bytes": written + inlineBytes})
 }
 
 type juicefsGatewayArchiveItem struct {
