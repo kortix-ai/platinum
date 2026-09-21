@@ -30,6 +30,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -114,6 +116,11 @@ func juicefsGatewayPathParts(p string, allowRoot bool) ([]string, error) {
 	}
 	if len(p) > juicefsGatewayMaxPathBytes || !utf8.ValidString(p) {
 		return nil, gatewayErr(http.StatusBadRequest, "path_invalid", "path is too long or not valid UTF-8")
+	}
+	// The API addresses NFC paths only. A decomposed name (a tar entry from a
+	// macOS producer, say) would land byte for byte and then be unreachable.
+	if !norm.NFC.IsNormalString(p) {
+		return nil, gatewayErr(http.StatusBadRequest, "path_invalid", "path is not NFC-normalized Unicode")
 	}
 	if err := validateSharedSubpath(p); err != nil {
 		return nil, gatewayErr(http.StatusBadRequest, "path_unsafe", "path must be a normalized relative path without traversal")
