@@ -81,6 +81,7 @@ import {
 import { revokeOrphanedOpeningSharedVolumeGateways } from './sharedVolumeWriteGateway';
 import { dispatchPendingJuicefsAttachments, reconcileJuicefsEmergencyWriteLock, reconcileJuicefsManualAttachTransportFences, MANUAL_ATTACH_TRANSPORT_FENCE_ERROR, lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
+import { reapJuicefsUploadSessions } from './api/juicefsVolumeUploads';
 import { validJuicefsCheckpointDrain } from './juicefsCheckpointProtocol';
 import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
 import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefsBootstrap, hostSupportsJuicefsSnapshots, hostSupportsJuicefsUsageBatch, juicefsBootstrapHostSqlGate, juicefsHostSqlGate, juicefsSnapshotHostSqlGate, juicefsUsageBatchHostSqlGate, JUICEFS_USAGE_BATCH_WIRE_VERSION } from './juicefsHostCapability';
@@ -5185,6 +5186,8 @@ export async function reconcileOrphanedVolumeAttachments(
   return settled;
 }
 
+let juicefsUploadReapInFlight = false;
+
 async function cycle(): Promise<void> {
   // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
   // hide them and the scheduler skip them. We capture the transition as a
@@ -5701,6 +5704,15 @@ async function cycle(): Promise<void> {
   // 3.3) Sweep orphan pending volumes. Extracted below so the exact predicate
   // is testable and so a failure cannot cost the rest of the cycle.
   await sweepOrphanPendingVolumes();
+
+  // Expire idle JuiceFS multipart uploads and remove what they staged.
+  // Detached like the volume reaper: a slow host must not stall the cycle.
+  if (!juicefsUploadReapInFlight) {
+    juicefsUploadReapInFlight = true;
+    void reapJuicefsUploadSessions()
+      .catch((e) => console.warn(`[reconciler] juicefs upload reaper: ${String(e?.message ?? e)}`))
+      .finally(() => { juicefsUploadReapInFlight = false; });
+  }
 
   // Shared Volume deletion is explicitly asynchronous. The user-visible
   // tombstone is committed by DELETE /v1/volumes/:id first; this bounded,

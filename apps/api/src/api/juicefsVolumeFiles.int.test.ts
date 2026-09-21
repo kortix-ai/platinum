@@ -8,6 +8,7 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../tes
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { admitJuicefsSnapshot, assertJuicefsRwAttachmentCapsAfterOrgLock, lockJuicefsVolumeOrgInTransaction } from '../juicefsVolumeQuota';
 import { withJuicefsWriteLease } from './juicefsVolumeFiles';
+import { openJuicefsUploadSession, reapJuicefsUploadSessions } from './juicefsVolumeUploads';
 
 // Direct writes through the host file gateway are admitted as read-write
 // writers: they and RW attachments must see each other, under the same rules.
@@ -154,4 +155,29 @@ dbTest('a checkpoint is refused while a direct write holds its lease', async () 
   });
   await expect(snapshot()).rejects.toMatchObject({ code: 'juicefs_direct_write_busy' });
   await lease.release();
+});
+
+dbTest('an open multipart upload is one writer for its whole life', async () => {
+  const f = await fixture({ concurrentWriters: false, cap: 4 });
+  await openJuicefsUploadSession(f.volume, { path: 'big.bin', sizeBytes: 64 << 20 });
+  expect(await leaseCount(f.volumeId)).toBe(1);
+  await expect(attach(f.orgId, f.volumeId, 'rw')).rejects.toMatchObject({ code: 'juicefs_concurrent_writers_unsupported' });
+  await expect(withJuicefsWriteLease(f.volume, async () => 'x')).rejects.toMatchObject({ code: 'juicefs_concurrent_writers_unsupported' });
+  await expect(attach(f.orgId, f.volumeId, 'ro')).resolves.toBeUndefined();
+});
+
+dbTest('the reaper expires an idle upload, frees its lease and removes its staging once', async () => {
+  const f = await fixture({ concurrentWriters: false, cap: 4 });
+  const session = await openJuicefsUploadSession(f.volume, { path: 'idle.bin', sizeBytes: 8 << 20 });
+  await pg!`UPDATE volume_upload_sessions SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${session.id}`;
+  const aborted: string[] = [];
+  const deps = { abortStaging: async (s: { id: string }) => { aborted.push(s.id); return true; } };
+  await reapJuicefsUploadSessions(deps as any);
+  await reapJuicefsUploadSessions(deps as any);
+  const [row] = await pg!`SELECT state, cleaned_at FROM volume_upload_sessions WHERE id = ${session.id}`;
+  expect(row!.state).toBe('expired');
+  expect(row!.cleaned_at).not.toBeNull();
+  expect(aborted.filter((id) => id === session.id)).toHaveLength(1);
+  expect(await leaseCount(f.volumeId)).toBe(0);
+  await expect(attach(f.orgId, f.volumeId, 'rw')).resolves.toBeUndefined();
 });
