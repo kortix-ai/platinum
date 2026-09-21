@@ -196,6 +196,18 @@ export async function abortUploadStaging(s: Session, volume: Volume): Promise<bo
 
 /** Serve an /uploads route for a JuiceFS volume; null for any other volume. */
 export async function juicefsUploadsRoute(c: any, route: JuicefsUploadRoute, audit: AuditFn): Promise<Response | null> {
+  const res = await uploadsRoute(c, route, audit);
+  // A part refused before its body was streamed: read the body out first
+  // (bounded by the largest part), so the client sees the answer rather than
+  // a broken pipe it would retry.
+  const body = c.req.raw.body as ReadableStream<Uint8Array> | null;
+  if (res && route === 'part' && body && !body.locked && Number(c.req.header('content-length') ?? Infinity) <= UPLOAD_MAX_PART_BYTES) {
+    await drainBody(body);
+  }
+  return res;
+}
+
+async function uploadsRoute(c: any, route: JuicefsUploadRoute, audit: AuditFn): Promise<Response | null> {
   const auth = c.get('auth') as AuthCtx;
   const [volume] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
   if (!volume || volume.deletedAt || volume.driver !== 'juicefs') return null;
@@ -317,7 +329,7 @@ async function serve(c: any, route: JuicefsUploadRoute, volume: Volume, fingerpr
       // A part already received is answered from the record, without a dial.
       const [have] = await db.select().from(volumeUploadParts).where(and(eq(volumeUploadParts.sessionId, s.id), eq(volumeUploadParts.partNumber, n))).limit(1);
       if (have) {
-        await c.req.raw.body?.cancel().catch(() => undefined);
+        // The body is read out and discarded by juicefsUploadsRoute.
         if (claimed && claimed !== have.sha256) {
           throw new JuicefsUploadError(409, 'upload_part_conflict', `part ${n} was already received with different bytes`, { sha256: have.sha256 });
         }
@@ -383,12 +395,15 @@ async function serve(c: any, route: JuicefsUploadRoute, volume: Volume, fingerpr
       if (s.state === 'completed') return done(s);
       // Claim the commit: only a complete, unexpired, active session moves on.
       const claim = await db.transaction(async (tx) => {
-        const [locked] = await tx.select().from(volumeUploadSessions).where(eq(volumeUploadSessions.id, s.id)).for('update');
+        const [row] = await tx.select({
+          locked: volumeUploadSessions,
+          live: sql<boolean>`(${volumeUploadSessions.expiresAt} > NOW() AND ${volumeUploadSessions.deadlineAt} > NOW())`,
+        }).from(volumeUploadSessions).where(eq(volumeUploadSessions.id, s.id)).for('update');
+        const locked = row?.locked;
         if (!locked) throw new JuicefsUploadError(404, 'upload_not_found', 'upload not found');
         if (locked.state === 'completed') return { replay: locked };
         if (locked.state !== 'active') throw notActive(locked);
-        const [live] = await tx.execute(sql`SELECT (${locked.expiresAt} > NOW() AND ${locked.deadlineAt} > NOW()) AS live`) as Array<{ live: boolean }>;
-        if (!live?.live) throw notActive({ state: 'expired' });
+        if (!row.live) throw notActive({ state: 'expired' });
         const got = await tx.select({ n: volumeUploadParts.partNumber }).from(volumeUploadParts).where(eq(volumeUploadParts.sessionId, s.id));
         if (got.length < locked.partCount) {
           const have = new Set(got.map((r) => r.n));
@@ -449,6 +464,14 @@ async function serve(c: any, route: JuicefsUploadRoute, volume: Volume, fingerpr
     }
   }
   return json(c, 404, { error: 'not found' });
+}
+
+async function drainBody(body: ReadableStream<Uint8Array> | null): Promise<void> {
+  if (!body) return;
+  const reader = body.getReader();
+  try {
+    for (;;) if ((await reader.read()).done) return;
+  } catch { /* the client went away; nothing to answer */ }
 }
 
 /** An unrecoverable session: mark it failed, free its writer slot, and try to

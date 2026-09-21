@@ -178,6 +178,7 @@ export async function callGatewayOn(
     if (res.status === 503) {
       const body = await res.clone().json().catch(() => ({})) as { code?: string };
       if (HOST_RETRYABLE.has(body.code ?? '') && !bodyPulled?.()) {
+        console.warn(`[juicefs-files] ${call.op} ${volume.id} via ${host.id} refused: ${body.code}`);
         await res.body?.cancel().catch(() => undefined);
         continue;
       }
