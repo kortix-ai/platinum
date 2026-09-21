@@ -44,8 +44,10 @@ const (
 	// of the volume wire: CP compares that one for EQUALITY, so bumping it would
 	// make every not-yet-rolled host ineligible for all JuiceFS work mid-roll.
 	juicefsUsageBatchWireVersion = 1
-	juicefsBootstrapWireVersion  = 1
-	juicefsBinaryVersion         = "1.4.1"
+	// v1 serves /v1/volume-files/<volume>/<op> on the :18048 proxy.
+	juicefsFileGatewayWireVersion = 1
+	juicefsBootstrapWireVersion   = 1
+	juicefsBinaryVersion          = "1.4.1"
 	// A status poll may race the original bounded handler after its command
 	// response was lost.  Leave the immutable intent in started during this
 	// short grace window so an exact later completion can still publish its
@@ -3101,6 +3103,7 @@ func addJuiceFSVolumeCapability(body map[string]any) {
 	// Zeroed here and set only on the healthy path below, so every early return
 	// withdraws it exactly like the other volume-scoped capabilities.
 	body["juicefsUsageBatchV"] = 0
+	body["juicefsFileGatewayV"] = 0
 	if bootstrapV == juicefsBootstrapWireVersion {
 		body["juicefsBootstrapConfigFingerprint"] = bootstrapFP
 	}
@@ -3125,6 +3128,7 @@ func addJuiceFSVolumeCapability(body map[string]any) {
 	if os.Getenv("PT_JUICEFS_USAGE_BATCH_DISABLED") != "1" {
 		body["juicefsUsageBatchV"] = juicefsUsageBatchWireVersion
 	}
+	body["juicefsFileGatewayV"] = juicefsFileGatewayCapability()
 }
 
 type juicefsVolumeMeta struct {

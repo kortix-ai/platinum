@@ -454,6 +454,10 @@ func startVsockRPCProxy(addr string) {
 	// We reject any path that, after Clean, escapes the share root (`..`).
 	mux.HandleFunc("/v1/share/", shareHandler(expectedHeader))
 
+	// /v1/volume-files/<volume>/<op>?path=... — direct file operations on one
+	// JuiceFS volume's live directory (juicefs_file_gateway.go).
+	mux.HandleFunc("/v1/volume-files/", juicefsFileGatewayHandler(expectedHeader))
+
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
