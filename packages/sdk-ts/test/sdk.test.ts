@@ -5,18 +5,17 @@
 //
 //   PT_E2E=1 PT_API_URL=http://localhost:3002 PT_TOKEN=pt_live_… bun test test/sdk.test.ts
 //
-// PT_TEMPLATE must name a template that exists on the target (default pt-base;
-// note prod runs different templates with higher cpu/ram minimums — set
-// PT_TEMPLATE / PT_CPU / PT_RAM_MB accordingly).
+// Template: PT_TEMPLATE pins one. Unset, the test resolves a usable template
+// from templates.list() (a ready pt-base if present, else the first ready one),
+// since template names differ per environment. cpu/ram are floored at the
+// resolved template's minimums; PT_CPU / PT_RAM_MB override.
 import { describe, test, expect } from 'bun:test';
 import { Platinum } from '../src/index.js';
 
 const enabled = !!process.env.PT_E2E;
 const apiUrl = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
 const token  = process.env.PT_TOKEN ?? '';
-const tpl    = process.env.PT_TEMPLATE ?? 'pt-base';
-const ramMb  = Number(process.env.PT_RAM_MB ?? 768);
-const cpu    = Number(process.env.PT_CPU ?? 1);
+const pinnedTpl = process.env.PT_TEMPLATE;
 // Images may already serve something on 8000 (e.g. an in-image daemon) —
 // keep the test's throwaway server off the common ports.
 const port   = Number(process.env.PT_PORT ?? 8023);
@@ -29,8 +28,30 @@ describe.skipIf(!enabled)('Platinum SDK e2e', () => {
     expect(r.status).toBe('ok');
   });
 
+  /** The template to boot and the specs to ask for. A pinned PT_TEMPLATE is
+   *  used as-is; otherwise pick a ready template that exists on the target. */
+  async function resolveTemplate(): Promise<{ name: string; cpu: number; ramMb: number }> {
+    let name = pinnedTpl;
+    let minCpu = 1;
+    let minRamMb = 768;
+    if (!name) {
+      const ready = (await dn.templates.list()).filter((t) => t.state === 'ready');
+      const pick = ready.find((t) => t.name === 'pt-base') ?? ready[0];
+      if (!pick) throw new Error('no ready template on the target; set PT_TEMPLATE');
+      name = pick.name;
+      minCpu = Math.max(minCpu, pick.defaultCpu ?? 0);
+      minRamMb = Math.max(minRamMb, pick.defaultRamMb ?? 0);
+    }
+    return {
+      name,
+      cpu: Number(process.env.PT_CPU ?? minCpu),
+      ramMb: Number(process.env.PT_RAM_MB ?? minRamMb),
+    };
+  }
+
   test('sandbox lifecycle: create → running → exec → expose → delete', async () => {
-    const sbx = await dn.sandboxes.create({ template: tpl, cpu, ram_mb: ramMb, name: `sdk-e2e-${Date.now()}` });
+    const tpl = await resolveTemplate();
+    const sbx = await dn.sandboxes.create({ template: tpl.name, cpu: tpl.cpu, ram_mb: tpl.ramMb, name: `sdk-e2e-${Date.now()}` });
     expect(sbx.id).toMatch(/^sbx_/);
     try {
       const state = await sbx.waitRunning({ timeoutMs: 30_000 });
