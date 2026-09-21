@@ -17,6 +17,8 @@ import {
   incomingJuicefsRwAttachmentsByVolume,
   juicefsEffectiveRwAttachmentCap,
   juicefsRwAttachmentCapExceededVolume,
+  juicefsRwMountAdmissible,
+  juicefsSandboxMountsAdmissible,
   type JuicefsAttachLimitInput,
 } from './juicefsAttachmentLimits';
 
@@ -174,7 +176,7 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
   if (!incomingByVolume.size) return;
   const limits = juicefsVolumeLimits(input.orgId);
   assertWritable(limits, 'JuiceFS read-write attachment');
-  if (!limits.allowRwMount || limits.juicefsVolumeMaxRwAttachments <= 0) {
+  if (!juicefsRwMountAdmissible(limits)) {
     throw new JuicefsVolumeLimitError('juicefs_rw_mount_disabled', 'read-write JuiceFS mounts are disabled for this organization', 503);
   }
   // Read the live writers as rows rather than as a count: an entry that
@@ -242,7 +244,7 @@ export async function assertJuicefsAttachLimitsInTransaction(tx: Tx, input: {
      WHERE a.sandbox_id = ${input.sandboxId} AND v.driver = 'juicefs'
        AND a.detached_at IS NULL AND a.state IN ('pending', 'attached', 'detaching')
   `) as Array<{ count: number }>;
-  if (limits.juicefsVolumeMaxMountedPerSandbox <= 0 || Number(mounted[0]?.count ?? 0) >= limits.juicefsVolumeMaxMountedPerSandbox) {
+  if (!juicefsSandboxMountsAdmissible(limits) || Number(mounted[0]?.count ?? 0) >= limits.juicefsVolumeMaxMountedPerSandbox) {
     throw new JuicefsVolumeLimitError('juicefs_mounted_limit', `sandbox has reached its ${limits.juicefsVolumeMaxMountedPerSandbox} JuiceFS mounted-volume limit`);
   }
 }
