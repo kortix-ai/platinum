@@ -44,7 +44,9 @@ __all__ = [
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
-    "AtomicReplaceUnsupportedError",
+    "AtomicReplaceUnsupportedError", "BatchUploadError",
+    # volume handles
+    "Volume", "VolumeBatchUpload",
     "ALL_TRAFFIC",
     "serialize_network",
     # volume capacity — GiB (2**30 bytes) everywhere
@@ -351,6 +353,24 @@ class AtomicReplaceUnsupportedError(PlatinumError):
 
     def __init__(self, status: int, body: Any, message: str):
         super().__init__(status, body, message, "atomic_replace_unsupported")
+
+
+class BatchUploadError(PlatinumError):
+    """A batch upload stopped part-way. Nothing is rolled back: ``uploaded``
+    are on the volume, ``failed`` were in the request that failed (entries of
+    a failed archive request are ``uncertain``: the host may have written some
+    of them), ``remaining`` were never sent. ``__cause__`` is the error that
+    stopped it."""
+
+    def __init__(self, message: str, uploaded: List[str], failed: List[Dict[str, Any]],
+                 remaining: List[str], cause: Optional[BaseException] = None):
+        status = cause.status if isinstance(cause, PlatinumError) else 0
+        body = cause.body if isinstance(cause, PlatinumError) else None
+        super().__init__(status, body, message, "batch_upload_failed")
+        self.uploaded = uploaded
+        self.failed = failed
+        self.remaining = remaining
+        self.__cause__ = cause
 
 
 class PlatinumConnectionError(PlatinumError):
@@ -813,6 +833,17 @@ class _Volumes:
     def __init__(self, client: "Platinum"):
         self._c = client
         self.git = _GitWorkspaces(client)
+
+    def from_name(self, name: str, *, create_if_missing: bool = False, timeout: float = 60.0,
+                  **create_kwargs: Any) -> "Volume":
+        """A :class:`Volume` handle for the volume named ``name`` (see
+        :meth:`Volume.from_name`)."""
+        return Volume.from_name(name, client=self._c, create_if_missing=create_if_missing,
+                                timeout=timeout, **create_kwargs)
+
+    def from_id(self, volume_id: str) -> "Volume":
+        """A :class:`Volume` handle for the volume with this id."""
+        return Volume.from_id(volume_id, client=self._c)
 
     def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
                size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
@@ -3414,9 +3445,10 @@ class Template:
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this
 # module is already in sys.modules and fully populated at this point).
-from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
+from ._volume_batch import Volume, VolumeBatchUpload  # noqa: E402
+from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox, AsyncVolume, AsyncVolumeBatchUpload  # noqa: E402
 
-__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AsyncVolume", "AsyncVolumeBatchUpload"]
 
 # ── Workers: deploy a built module to the folder cells boot from ─────────────
 def parse_jsonc(text: str) -> Any:

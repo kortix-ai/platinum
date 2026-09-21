@@ -80,7 +80,30 @@ from . import (
     _to_secret_page,
 )
 
-__all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+from ._volume_batch import (
+    BATCH_BYTES as _VOLUME_BATCH_BYTES,
+    MULTIPART_THRESHOLD as _VOLUME_MULTIPART_THRESHOLD,
+    Item as _VolumeItem,
+    ProgressCallback as _ProgressCallback,
+    Step as _VolumeStep,
+    VolumeFileSource,
+    _File as _VolumeFile,
+    _driver_of as _volume_driver_of,
+    _resolve as _resolve_volume_source,
+    batch_steps as _volume_batch_steps,
+    build_tar as _build_volume_tar,
+    check_local_dir as _check_local_dir,
+    check_local_file as _check_local_file,
+    default_create_spec as _default_volume_create_spec,
+    is_volume_id as _is_volume_id,
+    join_volume_path as _join_volume_path,
+    needs_limits as _volume_needs_limits,
+    normalize_volume_path as _normalize_volume_path,
+    plan_items as _plan_volume_items,
+    unsupported as _volume_files_unsupported,
+)
+
+__all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AsyncVolume", "AsyncVolumeBatchUpload"]
 
 _Bytes = Union[bytes, bytearray, str]
 
@@ -511,6 +534,16 @@ class _AsyncWebhooks:
 
 
 class _AsyncVolumes:
+    async def from_name(self, name: str, *, create_if_missing: bool = False, timeout: float = 60.0,
+                        **create_kwargs: Any) -> "AsyncVolume":
+        """An :class:`AsyncVolume` handle for the volume named ``name``."""
+        return await AsyncVolume.from_name(name, client=self._c, create_if_missing=create_if_missing,
+                                           timeout=timeout, **create_kwargs)
+
+    async def from_id(self, volume_id: str) -> "AsyncVolume":
+        """An :class:`AsyncVolume` handle for the volume with this id."""
+        return await AsyncVolume.from_id(volume_id, client=self._c)
+
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
         self.git = _AsyncGitWorkspaces(client)
@@ -1621,3 +1654,257 @@ class _AsyncWorkers:
         from . import manifest_from_wrangler
         v = await self.deploy_version(name, bundle=bundle, manifest=manifest_from_wrangler(wrangler))
         return await self.activate(name, str(v["version"]))
+
+
+# ── volume handles ────────────────────────────────────────────────────────
+
+
+async def _aiter_chunks(f: Any, size: int) -> AsyncIterator[bytes]:
+    left = size
+    while left > 0:
+        chunk = await asyncio.to_thread(f.read, min(1024 * 1024, left))
+        if not chunk:
+            raise PlatinumError(0, None, "a file changed size while it was being uploaded", "upload_source_changed")
+        left -= len(chunk)
+        yield chunk
+
+
+class AsyncVolumeBatchUpload:
+    """Async twin of :class:`platinum.VolumeBatchUpload`::
+
+        async with vol.batch_upload() as batch:
+            batch.put_file("./model.bin", "/models/model.bin")
+            batch.put_directory("./data", "/data")
+
+    The block's end sends the batch; an exception in the block discards it.
+    Local files are walked and archived in a worker thread.
+    """
+
+    def __init__(self, volume: "AsyncVolume", *, on_progress: Optional[_ProgressCallback] = None,
+                 batch_bytes: int = _VOLUME_BATCH_BYTES) -> None:
+        self.volume = volume
+        self._items: List[_VolumeItem] = []
+        self._state = "open"
+        self._on_progress = on_progress
+        self._batch_bytes = batch_bytes
+        self._result: Optional[Dict[str, Any]] = None
+        self._error: Optional[BaseException] = None
+
+    @property
+    def result(self) -> Optional[Dict[str, Any]]:
+        return self._result
+
+    def _open(self) -> None:
+        if self._state != "open":
+            raise PlatinumError(0, None, f"this batch upload was already {'discarded' if self._state == 'discarded' else 'sent'}",
+                                "batch_closed")
+
+    def put_file(self, src: VolumeFileSource, remote_path: str) -> "AsyncVolumeBatchUpload":
+        self._open()
+        remote = _normalize_volume_path(remote_path)
+        _check_local_file(src)
+        self._items.append(("file", remote, src))
+        return self
+
+    def put_directory(self, local_dir: Union[str, "os.PathLike[str]"], remote_dir: str = "/") -> "AsyncVolumeBatchUpload":
+        self._open()
+        remote = _normalize_volume_path(remote_dir, allow_root=True)
+        self._items.append(("dir", remote, _check_local_dir(local_dir)))
+        return self
+
+    def discard(self) -> None:
+        if self._state == "open":
+            self._state = "discarded"
+            self._items.clear()
+
+    async def flush(self) -> Dict[str, Any]:
+        if self._error is not None:
+            raise self._error
+        if self._result is not None:
+            return self._result
+        if self._state == "discarded":
+            raise PlatinumError(0, None, "this batch upload was discarded", "batch_discarded")
+        self._state = "sent"
+        try:
+            self._result = await self._run()
+        except BaseException as e:
+            self._error = e
+            raise
+        return self._result
+
+    async def _run(self) -> Dict[str, Any]:
+        vol = self.volume
+        if vol.driver == "local":
+            raise _volume_files_unsupported(vol.label)
+        plan = await asyncio.to_thread(_plan_volume_items, self._items)
+        try:
+            steps = _volume_batch_steps(plan, driver=vol.driver, label=vol.label, batch_bytes=self._batch_bytes,
+                                        on_progress=self._on_progress)
+            reply: Any = None
+            error: Optional[BaseException] = None
+            while True:
+                try:
+                    step = steps.throw(error) if error is not None else steps.send(reply)
+                except StopIteration as done:
+                    return dict(done.value)
+                reply, error = None, None
+                try:
+                    reply = await vol._run_step(step)
+                except Exception as e:
+                    error = e
+        finally:
+            plan.close()
+
+    async def __aenter__(self) -> "AsyncVolumeBatchUpload":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self.discard()
+            return
+        if self._state == "open":
+            await self.flush()
+
+
+class AsyncVolume:
+    """Async twin of :class:`platinum.Volume`: a volume addressed by name or
+    id with file operations on plain volume paths."""
+
+    def __init__(self, client: "AsyncPlatinum", row: Dict[str, Any]) -> None:
+        self.client = client
+        self._row = row
+        self.id: str = str(row["id"])
+        self.name: str = str(row.get("name") or "")
+        self.driver: str = _volume_driver_of(row)
+
+    def __repr__(self) -> str:
+        return f"AsyncVolume(id={self.id!r}, name={self.name!r}, driver={self.driver!r})"
+
+    @property
+    def label(self) -> str:
+        return self.name or self.id
+
+    @classmethod
+    async def from_name(cls, name: str, *, client: Optional["AsyncPlatinum"] = None, create_if_missing: bool = False,
+                        timeout: float = 60.0, **create_kwargs: Any) -> "AsyncVolume":
+        c = client if client is not None else AsyncPlatinum()
+        if not create_if_missing:
+            return cls(c, await c.volumes.get_by_name(name))
+        try:
+            return cls(c, await c.volumes.get_by_name(name))
+        except NotFoundError:
+            pass
+        limits = await c.volumes.limits() if _volume_needs_limits(create_kwargs) else {}
+        spec = _default_volume_create_spec(limits, create_kwargs)
+        return cls(c, await c.volumes.get_or_create(name, timeout=timeout, **spec))
+
+    @classmethod
+    async def from_id(cls, volume_id: str, *, client: Optional["AsyncPlatinum"] = None) -> "AsyncVolume":
+        c = client if client is not None else AsyncPlatinum()
+        return cls(c, await c.volumes.get(volume_id))
+
+    @classmethod
+    async def lookup(cls, name_or_id: str, *, client: Optional["AsyncPlatinum"] = None) -> "AsyncVolume":
+        c = client if client is not None else AsyncPlatinum()
+        if _is_volume_id(name_or_id):
+            try:
+                return cls(c, await c.volumes.get(name_or_id))
+            except NotFoundError:
+                pass
+        return cls(c, await c.volumes.get_by_name(name_or_id))
+
+    async def info(self) -> Dict[str, Any]:
+        self._row = await self.client.volumes.get(self.id)
+        return self._row
+
+    def _files(self) -> None:
+        if self.driver == "local":
+            raise _volume_files_unsupported(self.label)
+
+    async def _run_step(self, step: _VolumeStep) -> Any:
+        v = self.client.volumes
+        if step[0] == "archive":
+            tar, size = await asyncio.to_thread(_build_volume_tar, step[1])
+            try:
+                return await v.upload_archive(self.id, "", _aiter_chunks(tar, size), content_length=size)
+            finally:
+                tar.close()
+        if step[0] == "mkdir":
+            return await v.mkdir(self.id, step[1])
+        return await self._upload(step[1], multipart=bool(step[2]))
+
+    async def _upload(self, f: _VolumeFile, *, multipart: bool) -> Dict[str, Any]:
+        v = self.client.volumes
+        if multipart:
+            source: Any = f.data if f.data is not None else (f.path if f.path is not None else f.fileobj)
+            try:
+                return await v.upload_multipart(self.id, f.remote, source)
+            except PlatinumError as e:
+                if e.code != "multipart_upload_unavailable":
+                    raise
+        if f.data is not None:
+            return await v.upload(self.id, f.remote, f.data, multipart="never")
+        r = f.reader()
+        try:
+            return await v.upload(self.id, f.remote, _aiter_chunks(r, f.size), content_length=f.size, multipart="never")
+        finally:
+            r.close()
+
+    async def put_file(self, src: VolumeFileSource, remote_path: str) -> Dict[str, Any]:
+        self._files()
+        remote = _normalize_volume_path(remote_path)
+        _check_local_file(src)
+        f = await asyncio.to_thread(_resolve_volume_source, remote, src)
+        try:
+            return await self._upload(f, multipart=self.driver != "object_fuse" and f.size > _VOLUME_MULTIPART_THRESHOLD)
+        finally:
+            f.close()
+
+    def batch_upload(self, *, on_progress: Optional[_ProgressCallback] = None,
+                     batch_bytes: int = _VOLUME_BATCH_BYTES) -> AsyncVolumeBatchUpload:
+        return AsyncVolumeBatchUpload(self, on_progress=on_progress, batch_bytes=batch_bytes)
+
+    async def read_file(self, path: str, *, chunk_size: int = 1024 * 1024) -> AsyncIterator[bytes]:
+        """The file's bytes, streamed."""
+        self._files()
+        async for chunk in self.client.volumes.download_stream(self.id, _normalize_volume_path(path), chunk_size=chunk_size):
+            yield chunk
+
+    async def listdir(self, path: str = "/", *, recursive: bool = False) -> List[Dict[str, Any]]:
+        self._files()
+        out: List[Dict[str, Any]] = []
+        queue = [_normalize_volume_path(path, allow_root=True)]
+        while queue:
+            d = queue.pop(0)
+            cursor: Optional[str] = None
+            while True:
+                page = await self.client.volumes.list_files(self.id, path=d, cursor=cursor, limit=1000)
+                for e in page.get("entries", []):
+                    out.append(e)
+                    if recursive and e.get("type") == "directory":
+                        queue.append(str(e["path"]))
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    break
+        return out
+
+    async def stat(self, path: str) -> Dict[str, Any]:
+        self._files()
+        return await self.client.volumes.stat(self.id, _normalize_volume_path(path))
+
+    async def mkdir(self, path: str) -> Dict[str, Any]:
+        self._files()
+        return await self.client.volumes.mkdir(self.id, _normalize_volume_path(path))
+
+    async def remove_file(self, path: str, *, recursive: bool = False) -> Dict[str, Any]:
+        self._files()
+        return await self.client.volumes.delete_file(self.id, _normalize_volume_path(path), recursive=recursive)
+
+    async def copy_files(self, src_paths: Union[str, List[str]], dst_path: str) -> List[Dict[str, Any]]:
+        self._files()
+        dst = _normalize_volume_path(dst_path, allow_root=True)
+        out: List[Dict[str, Any]] = []
+        for src in [src_paths] if isinstance(src_paths, str) else src_paths:
+            p = _normalize_volume_path(src)
+            out.append(await self.client.volumes.copy(self.id, p, _join_volume_path(dst, p.rsplit("/", 1)[-1])))
+        return out
