@@ -69,13 +69,7 @@ curl --fail-with-body -sS "$PT_API_URL/v1/volume-operations/$OPERATION_ID?wait_m
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-For cURL, repeat this check until `succeeded`. Stop on `failed`, `cancelled`, or `manual_required: true`.
-
-The SDKs and CLI add an idempotency key to each of these requests for you. If a request fails, the key it used is on the error (`err.idempotencyKey` in TypeScript, `err.idempotency_key` in Python); pass it back as `idempotencyKey` to retry that same action safely. Supply your own key only when a retry must survive a process restart.
-
-With cURL, send your own `Idempotency-Key` header: reuse it to retry a request, and use a new one for each new action.
-
-To reuse a volume by name, `client.volumes.getOrCreate("project-data", {...})` in TypeScript or `client.volumes.get_or_create("project-data", ...)` in Python returns the existing volume or creates it.
+Wait for `succeeded` before continuing; when retrying a request, reuse its original idempotency key.
 
 ## Attach to sandboxes
 
