@@ -568,7 +568,7 @@ export class VolumeBatchUpload {
           signal,
           multipart: 'auto',
           multipartOptions: {
-            concurrency: 4, ...this.opts.multipart,
+            ...this.opts.multipart, concurrency: this.opts.multipart?.concurrency ?? 4,
             onProgress: (p) => report({ phase: 'multipart', path: f.remote, bytes: result.bytes + p.uploadedBytes }),
           },
         });
@@ -718,7 +718,7 @@ export class VolumeHandle {
     if (typeof source === 'string') checkLocalFile(source);
     const file = await resolveSource(remote, source);
     return this.client.volumes.files.upload(this.id, remote, await uploadBody(file), {
-      signal: opts.signal, multipart: 'auto', multipartOptions: { concurrency: 4, ...opts.multipart },
+      signal: opts.signal, multipart: 'auto', multipartOptions: { ...opts.multipart, concurrency: opts.multipart?.concurrency ?? 4 },
     });
   }
 
