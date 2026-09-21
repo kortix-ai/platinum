@@ -1131,7 +1131,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(volumeAttachments.volumeId, v.id),
       ...(includeDetached ? [] : [sqlExpr`${volumeAttachments.detachedAt} is null`]),
     )).orderBy(desc(volumeAttachments.createdAt)).limit(200);
-    if (!includeManual || !rows.length) return c.json(rows.map(publicVolumeAttachment));
+    if (!includeManual || !rows.length) return c.json(rows.map((row) => publicVolumeAttachment(row, v.orgId)));
     // Surface WHY an attachment is stuck instead of leaving a caller to
     // infer it from a bare 409 on detach/delete: the most recent operation
     // that reached `manual_required_at` for each row, if any. Read-only and
@@ -1146,7 +1146,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (op.attachmentId && !latestByAttachment.has(op.attachmentId)) latestByAttachment.set(op.attachmentId, op);
     }
     return c.json(rows.map((row) => {
-      const pub = publicVolumeAttachment(row);
+      const pub = publicVolumeAttachment(row, v.orgId);
       const op = latestByAttachment.get(row.id);
       return op ? { ...pub, manual_operation: publicJuicefsOperation(op) } : pub;
     }));
@@ -2450,7 +2450,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : { error: 'mount path is already attached on this sandbox', code: VOLUME_MOUNT_PATH_IN_USE }, 409);
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.attach', v.id, c, { operation_id: admitted.operation.id, mode: body.mode });
-      return c.json({ ...publicVolumeAttachment(admitted.attachment), operation_id: admitted.operation.id }, 202);
+      return c.json({ ...publicVolumeAttachment(admitted.attachment, v.orgId), operation_id: admitted.operation.id }, 202);
     }
     if (v.type === 'shared') {
       if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
@@ -2535,7 +2535,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Unknown, not failed. The host can complete after this request closes;
         // reconcileSharedVolumeAttachments will make the row terminal from the
         // command's eventual result. Do NOT release the uniqueness lease here.
-        return c.json(publicVolumeAttachment(admitted.attachment), 202);
+        return c.json(publicVolumeAttachment(admitted.attachment, v.orgId), 202);
       }
       if (cmd.status === 'failed') {
         // A failed attachment must release both partial unique indexes. Without
@@ -2548,7 +2548,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const attached = await db.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, attachmentId), eq(volumeAttachments.operationCommandId, admitted.commandId), eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt))).returning();
       if (!attached.length) return c.json({ error: 'attachment state changed while attach was completing' }, 409);
       await audit(auth, 'shared_volume.attach', v.id, c);
-      return c.json(publicVolumeAttachment(attached[0]!));
+      return c.json(publicVolumeAttachment(attached[0]!, v.orgId));
     }
     // A NEW Local attachment is a grant-gated operation. Detach, delete, list
     // and snapshot reads deliberately are not: revoking a grant must never
@@ -2784,7 +2784,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (detachment.kind === 'busy') return c.json({ error: 'shared attachment is not attached', attachment_id: detachment.attachmentId, state: detachment.state }, 409);
       const a = detachment.attachment;
       const cmd = await waitForCommand(detachment.commandId, SHARED_ATTACHMENT_INLINE_WAIT_MS);
-      if (!cmd) return c.json(publicVolumeAttachment(a), 202);
+      if (!cmd) return c.json(publicVolumeAttachment(a, v.orgId), 202);
       if (cmd.status === 'failed') {
         const restored = await db.update(volumeAttachments).set({ state: 'attached', error: cmd.errorMessage ?? 'detach failed', updatedAt: new Date() }).where(and(eq(volumeAttachments.id, a.id), eq(volumeAttachments.operationCommandId, detachment.commandId), eq(volumeAttachments.state, 'detaching'), isNull(volumeAttachments.detachedAt))).returning({ id: volumeAttachments.id });
         if (!restored.length) return c.json({ error: 'attachment state changed while detach was completing' }, 409);
@@ -2793,7 +2793,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const detached = await db.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, a.id), eq(volumeAttachments.operationCommandId, detachment.commandId), eq(volumeAttachments.state, 'detaching'), isNull(volumeAttachments.detachedAt))).returning();
       if (!detached.length) return c.json({ error: 'attachment state changed while detach was completing' }, 409);
       await audit(auth, 'shared_volume.detach', v.id, c);
-      return c.json(publicVolumeAttachment(detached[0]!));
+      return c.json(publicVolumeAttachment(detached[0]!, v.orgId));
     }
     if (!v.attachedTo) return c.json({ error: 'volume is not attached', volume_id: v.id, state: v.state }, 409);
     const expectedSandboxId = v.attachedTo;
