@@ -74,6 +74,7 @@ import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { PT_REGION } from '../cpRegion';
+import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor } from '../templateResidency';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -2825,6 +2826,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         region: landingRegion,
         hint: 'regions are enabled per organization — ask support to enable it, or omit the region to use the default',
       }, 403);
+    }
+
+    // THE REGION OWNS THE CREATE. A caller who asks for a region this control
+    // plane does not serve — directly, or through a template that lives there —
+    // used to get a no-capacity refusal, because resolveRegionToDatacenters
+    // yields that region's datacenters and this region's `hosts` table has none
+    // of them. The caller did nothing wrong; the request simply arrived at the
+    // wrong control plane.
+    //
+    // Forward it instead. The target authenticates the same credential (api_keys
+    // and bauth_session are global), applies the same grant, and answers with its
+    // own api_url so the handle pins there — which is what makes one endpoint
+    // work for a caller who should never have to know a region exists.
+    //
+    // Ordered AFTER the grant check on purpose: an org without a grant is
+    // refused here rather than at the far end, so a region it cannot use never
+    // sees its traffic. The loop guard is the same header the per-sandbox proxy
+    // uses; a request that arrives carrying it is served locally or fails
+    // legibly rather than bouncing between two control planes.
+    if (!servedHere(landingRegion) && c.req.header(PROXY_HEADER) !== '1') {
+      const origin = apiOriginForRegion(landingRegion);
+      if (origin) return forwardCreateToRegion(c, origin, body);
     }
 
     // Can a host in that region READ this template? A host materializes only
