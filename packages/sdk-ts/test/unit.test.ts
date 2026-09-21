@@ -1366,3 +1366,30 @@ describe('volumes.getOrCreate', () => {
     await expect(dn.volumes.getOrCreate('data', spec)).rejects.toMatchObject({ code: 'something_else' });
   });
 });
+
+test('volume archive: names are NFC, long names get a PAX record, and tarLength is the byte count written', async () => {
+  const { tarLength, tarStream } = await import('../src/volumeBatch.js');
+  const longName = `deep/${'n'.repeat(140)}.bin`;
+  const entries = [
+    { name: 'deep', type: 'directory' as const, size: 0, mtimeMs: 0 },
+    { name: 'café.txt', type: 'file' as const, size: 5, source: new TextEncoder().encode('hello'), mtimeMs: 0 },
+    { name: longName, type: 'file' as const, size: 1000, source: new Blob([new Uint8Array(1000).fill(7)]), mtimeMs: 0 },
+  ];
+  const bytes = new Uint8Array(await new Response(tarStream(entries)).arrayBuffer());
+  expect(bytes.byteLength).toBe(tarLength(entries));
+
+  const text = (b: Uint8Array) => new TextDecoder().decode(b).replace(/\0.*$/s, '');
+  const names: string[] = [];
+  let paxPath: string | undefined;
+  for (let off = 0; off < bytes.byteLength;) {
+    const h = bytes.subarray(off, off + 512);
+    if (h.every((b) => b === 0)) break;
+    const size = parseInt(text(h.subarray(124, 136)), 8);
+    const data = bytes.subarray(off + 512, off + 512 + size);
+    off += 512 + size + ((512 - (size % 512)) % 512);
+    if (String.fromCharCode(h[156]!) === 'x') { paxPath = /^\d+ path=(.*)\n$/s.exec(new TextDecoder().decode(data))![1]; continue; }
+    names.push(paxPath ?? text(h.subarray(0, 100)));
+    paxPath = undefined;
+  }
+  expect(names).toEqual(['deep/', 'café.txt', longName]);
+});
