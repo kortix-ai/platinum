@@ -1,0 +1,1 @@
+ALTER TABLE "hosts" ADD COLUMN "juicefs_file_gateway_v" integer DEFAULT 0 NOT NULL;

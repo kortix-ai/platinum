@@ -572,6 +572,10 @@ export const hosts = pgTable('hosts', {
   // like the capabilities above, so a rollback back to an older agent stops the
   // control plane batching to it on the next heartbeat rather than on a deploy.
   juicefsUsageBatchV: integer('juicefs_usage_batch_v').notNull().default(0),
+  // Can this agent serve direct file operations on a JuiceFS volume from its
+  // :18048 proxy? Replaced on every beat so a rollback or an operator kill
+  // switch withdraws the gateway on the next heartbeat.
+  juicefsFileGatewayV: integer('juicefs_file_gateway_v').notNull().default(0),
   // Fresh host-owned identity for supplementary closure receipts. These are
   // opaque IDs only and are replaced on every beat so boot/agent/root drift
   // cannot be accepted from an old command result.

@@ -23,6 +23,9 @@ export const JUICEFS_BOOTSTRAP_WIRE_VERSION = 1;
 // `hostSupportsJuicefs` requires EQUALITY on that one -- bumping it would make
 // every not-yet-rolled host ineligible for all JuiceFS work mid-rollout.
 export const JUICEFS_USAGE_BATCH_WIRE_VERSION = 1;
+// v1 serves /v1/volume-files/<volume>/<op> on the host's :18048 proxy: direct
+// file operations confined to one volume's `live` directory.
+export const JUICEFS_FILE_GATEWAY_WIRE_VERSION = 1;
 
 const Hash = /^[0-9a-f]{64}$/;
 
@@ -74,6 +77,7 @@ export type JuicefsHostCapability = {
   juicefsBootstrapV?: number | null;
   juicefsBootstrapConfigFingerprint?: string | null;
   juicefsUsageBatchV?: number | null;
+  juicefsFileGatewayV?: number | null;
 };
 
 /** A pre-mount carrier is sufficient only for the one formatter selection.
@@ -150,6 +154,13 @@ export function juicefsBootstrapHostSqlGate(bootstrapFingerprint: string | null)
   if (!bootstrapFingerprint || !Hash.test(bootstrapFingerprint)) return sql`false`;
   return sql`${hosts.juicefsBootstrapV} = ${JUICEFS_BOOTSTRAP_WIRE_VERSION}
     AND ${hosts.juicefsBootstrapConfigFingerprint} = ${bootstrapFingerprint}`;
+}
+
+/** SQL gate for hosts that can serve the direct file gateway. */
+export function juicefsFileGatewayHostSqlGate(fingerprint: string | null) {
+  if (!fingerprint || !Hash.test(fingerprint)) return sql`false`;
+  return sql`${juicefsHostSqlGate(fingerprint)}
+    AND ${hosts.juicefsFileGatewayV} = ${JUICEFS_FILE_GATEWAY_WIRE_VERSION}`;
 }
 
 export function juicefsSnapshotHostSqlGate(fingerprint: string | null) {

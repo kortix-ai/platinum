@@ -155,6 +155,7 @@ const RegisterBody = z.object({
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsUsageBatchV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsFileGatewayV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
   juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   // A validated root-only Development carrier can be reported before JuiceFS
@@ -775,6 +776,7 @@ const HeartbeatBody = z.object({
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsUsageBatchV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsFileGatewayV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
   juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsBootstrapV: z.union([z.literal(0), z.literal(1)]).optional(),
@@ -1763,6 +1765,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       juicefsSnapshotV: body.juicefsSnapshotV ?? 0,
       juicefsTransportClosureV: body.juicefsTransportClosureV ?? 0,
       juicefsUsageBatchV: body.juicefsUsageBatchV ?? 0,
+      juicefsFileGatewayV: body.juicefsFileGatewayV ?? 0,
       juicefsTransportClosureBootId: body.juicefsTransportClosure?.bootId ?? null,
       juicefsTransportClosureAgentId: body.juicefsTransportClosure?.agentId ?? null,
       juicefsTransportClosureRootHostId: body.juicefsTransportClosure?.currentRootHostId ?? null,
@@ -1839,6 +1842,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         juicefsSnapshotV: body.juicefsSnapshotV ?? 0,
         juicefsTransportClosureV: body.juicefsTransportClosureV ?? 0,
         juicefsUsageBatchV: body.juicefsUsageBatchV ?? 0,
+        juicefsFileGatewayV: body.juicefsFileGatewayV ?? 0,
         juicefsTransportClosureBootId: body.juicefsTransportClosure?.bootId ?? null,
         juicefsTransportClosureAgentId: body.juicefsTransportClosure?.agentId ?? null,
         juicefsTransportClosureRootHostId: body.juicefsTransportClosure?.currentRootHostId ?? null,
@@ -2180,6 +2184,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Replaced on every beat, never merged: rolling an agent BACK must withdraw
     // the capability on the next heartbeat, not linger until a redeploy.
     upd.juicefsUsageBatchV = body.juicefsUsageBatchV ?? 0;
+    upd.juicefsFileGatewayV = body.juicefsFileGatewayV ?? 0;
     upd.juicefsTransportClosureBootId = body.juicefsTransportClosure?.bootId ?? null;
     upd.juicefsTransportClosureAgentId = body.juicefsTransportClosure?.agentId ?? null;
     upd.juicefsTransportClosureRootHostId = body.juicefsTransportClosure?.currentRootHostId ?? null;
