@@ -37,6 +37,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // execVsockDeadline backstops the framed-JSON RPC connection (exec and friends).
@@ -562,6 +564,11 @@ func writeAll(writer io.Writer, data []byte) error {
 	return nil
 }
 
+// shareBeforeOpHook, when set by a test, runs after the share root is opened and
+// before the requested op touches the path: the window in which a hostile guest
+// can rewrite the share. Always nil in production.
+var shareBeforeOpHook func(shareRoot string)
+
 // shareHandler serves the per-sandbox virtio-fs share file ops
 // (/v1/share/<sbx>/<op>?path=). Extracted verbatim from startVsockRPCProxy so the
 // path-containment + per-op logic can be exercised directly via httptest without
@@ -630,42 +637,37 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 			}
 		}
 		// Resolve and constrain the user-supplied path under shareRoot.
+		// Clean("/"+rel) collapses every `..` lexically, so the only remaining
+		// way out is a symlink. The guest can plant or swap symlinks in its own
+		// share at any moment, so there is deliberately NO check-then-open here:
+		// every op below resolves the path against an fd of the share root with
+		// the kernel enforcing containment at open time (share_fs.go). In-share
+		// symlinks still resolve; one that leaves the share is refused with 400.
 		rel := r.URL.Query().Get("path")
 		clean := filepath.Clean("/" + rel) // forces leading slash + no ..
-		full := filepath.Join(shareRoot, clean)
-		if !strings.HasPrefix(full, shareRoot) { // belt-and-braces traversal check
-			http.Error(w, "path escapes share root", http.StatusBadRequest)
+		comps := shareComponents(clean)
+		rootFd, err := openShareRoot(shareRoot)
+		if err != nil {
+			http.Error(w, "share root open: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		// String cleaning above stops `..`, but a hostile guest can plant a
-		// symlink inside its own share pointing at a host path (e.g. /etc/shadow);
-		// os.Open/Stat here would follow it and leak host files. Resolve the
-		// deepest existing component and require it to stay under the share root.
-		// Legit symlinks that resolve within the share are still allowed.
-		if realRoot, err := filepath.EvalSymlinks(shareRoot); err == nil {
-			probe := full
-			for {
-				if r, e := filepath.EvalSymlinks(probe); e == nil {
-					probe = r
-					break
-				}
-				parent := filepath.Dir(probe)
-				if parent == probe {
-					break
-				}
-				probe = parent
-			}
-			if probe != realRoot && !strings.HasPrefix(probe, realRoot+string(os.PathSeparator)) {
-				http.Error(w, "path escapes share root (symlink)", http.StatusBadRequest)
+		defer unix.Close(rootFd)
+		if shareBeforeOpHook != nil {
+			shareBeforeOpHook(shareRoot)
+		}
+		fsErr := func(err error) {
+			if errors.Is(err, errShareEscape) {
+				http.Error(w, errShareEscape.Error(), http.StatusBadRequest)
 				return
 			}
+			http.Error(w, err.Error(), httpStatusForFsErr(err))
 		}
 
 		switch op {
 		case "list":
-			entries, err := os.ReadDir(full)
+			entries, err := listBeneath(rootFd, comps)
 			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				fsErr(err)
 				return
 			}
 			type ent struct {
@@ -677,40 +679,41 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 			}
 			out := make([]ent, 0, len(entries))
 			for _, e := range entries {
-				fi, err := e.Info()
-				if err != nil {
-					continue
-				}
 				out = append(out, ent{
-					Name: e.Name(), Size: fi.Size(), IsDir: fi.IsDir(),
-					Mode: fi.Mode().String(), MtimeMs: fi.ModTime().UnixMilli(),
+					Name: e.Name, Size: e.Size, IsDir: e.IsDir(),
+					Mode: e.Mode.String(), MtimeMs: e.Mtime.UnixMilli(),
 				})
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"entries": out, "path": clean})
 
 		case "stat":
-			fi, err := os.Stat(full)
+			fi, err := statBeneath(rootFd, comps)
 			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				fsErr(err)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"size": fi.Size(), "is_dir": fi.IsDir(),
-				"mode": fi.Mode().String(), "mtime_ms": fi.ModTime().UnixMilli(),
+				"size": fi.Size, "is_dir": fi.IsDir(),
+				"mode": fi.Mode.String(), "mtime_ms": fi.Mtime.UnixMilli(),
 			})
 
 		case "get":
-			f, err := os.Open(full)
+			fd, err := openBeneath(rootFd, comps, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				fsErr(err)
 				return
 			}
+			f := os.NewFile(uintptr(fd), clean)
 			defer f.Close()
 			fi, _ := f.Stat()
 			if fi != nil && fi.IsDir() {
 				http.Error(w, "is a directory", http.StatusBadRequest)
+				return
+			}
+			if fi != nil && !fi.Mode().IsRegular() {
+				http.Error(w, "not a regular file", http.StatusBadRequest)
 				return
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -721,15 +724,18 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 
 		case "put":
 			// Ensure parent exists.
-			if err := os.MkdirAll(filepath.Dir(full), 0o775); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
+			if len(comps) > 0 {
+				if err := mkdirAllBeneath(rootFd, comps[:len(comps)-1], 0o775); err != nil {
+					fsErr(err)
+					return
+				}
 			}
-			f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o664)
+			fd, err := openBeneath(rootFd, comps, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC, 0o664)
 			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				fsErr(err)
 				return
 			}
+			f := os.NewFile(uintptr(fd), clean)
 			defer f.Close()
 			n, err := io.Copy(f, r.Body)
 			if err != nil {
@@ -740,8 +746,8 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 			_ = json.NewEncoder(w).Encode(map[string]any{"path": clean, "bytes": n})
 
 		case "mkdir":
-			if err := os.MkdirAll(full, 0o775); err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
+			if err := mkdirAllBeneath(rootFd, comps, 0o775); err != nil {
+				fsErr(err)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -752,13 +758,21 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 			// so a one-character typo doesn't nuke a whole agent run.
 			recursive := r.URL.Query().Get("recursive") == "1"
 			var derr error
-			if recursive {
-				derr = os.RemoveAll(full)
-			} else {
-				derr = os.Remove(full)
+			switch {
+			case len(comps) == 0 && recursive:
+				// The share root itself: its path is host-built (no guest
+				// component to swap), and os.RemoveAll descends by fd with
+				// O_NOFOLLOW.
+				derr = os.RemoveAll(shareRoot)
+			case len(comps) == 0:
+				derr = os.Remove(shareRoot)
+			case recursive:
+				derr = removeAllBeneath(rootFd, comps)
+			default:
+				derr = removeBeneath(rootFd, comps)
 			}
 			if derr != nil {
-				http.Error(w, derr.Error(), httpStatusForFsErr(derr))
+				fsErr(derr)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")

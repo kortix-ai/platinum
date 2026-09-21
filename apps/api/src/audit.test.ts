@@ -171,8 +171,13 @@ describe('auditSafetyNet', () => {
     app.delete('/v1/sandboxes/sbx_other', (c) => c.json({ e: 'not found' }, 404));
     // Hot data-plane file op — must be skipped even though unaudited.
     app.put('/v1/sandboxes/sbx_1/files', (c) => c.json({ ok: true }));
+    // Its sibling on the same boundary: the atomic replace is the same
+    // data-plane write under a deeper path, and NET_SKIP's `files\b` has to
+    // keep covering it — the audit-coverage exemption is written on that.
+    app.put('/v1/sandboxes/sbx_1/files/atomic', (c) => c.json({ ok: true }));
     await app.request('/v1/sandboxes/sbx_other', { method: 'DELETE' });
     await app.request('/v1/sandboxes/sbx_1/files', { method: 'PUT' });
+    await app.request('/v1/sandboxes/sbx_1/files/atomic', { method: 'PUT' });
     const rows = _test.drain();
     expect(rows.length).toBe(1);
     expect(rows[0].resourceId).toBe('DELETE /v1/sandboxes/sbx_other');

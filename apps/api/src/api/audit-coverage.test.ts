@@ -94,6 +94,10 @@ const EXEMPT: Record<string, string> = {
   // of file ops; auditing each would bury the control-plane events. This is the
   // same boundary NET_SKIP draws in audit.ts — keep the two in agreement.
   'sandboxes.ts:PUT:/:id/files': 'data-plane file I/O — see NET_SKIP',
+  // Same handler and the same boundary as the write above — it differs only in
+  // which verb the guest is asked for (replace_file rather than write_file),
+  // and NET_SKIP's /files\b already covers the path.
+  'sandboxes.ts:PUT:/:id/files/atomic': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:DELETE:/:id/files': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/mkdir': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/replace': 'data-plane file I/O — see NET_SKIP',

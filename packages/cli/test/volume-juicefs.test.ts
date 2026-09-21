@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { join } from 'node:path';
 import { lifecycleOperationId, renderVolumeLifecycle, volumeCommand } from '../src/commands/volume';
 
 function operationCtx(calls: string[]) {
@@ -93,11 +94,89 @@ test('volume command exposes the public Git workspace lifecycle without reposito
   expect(command.subCommands.git.subCommands.workspaces.subCommands.create.args.gitdir).toBeUndefined();
 });
 
-test('CLI never mints a process-local lifecycle key before destructive I/O', async () => {
-  const source = await Bun.file(new URL('../src/commands/volume.ts', import.meta.url)).text();
-  expect(source).not.toContain("from 'node:crypto'");
-  expect(source).not.toContain('randomUUID()');
-  expect(source).toContain('--idempotency-key is required for this JuiceFS/Git lifecycle mutation');
-  expect(source).toContain('--idempotency-key must be 8-255 characters');
-  expect(source).toContain("lifecycleHeaders(args['idempotency-key'], true)");
+// End-to-end through the real `pt` entrypoint against a throwaway server, so
+// the header assertions cover what actually goes over the wire.
+const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const RECEIPT = {
+  barrier_id: 'vbar_1', volume_id: 'vol_j', generation: 1, state: 'settled', covers: {},
+  attachments_at_barrier: [], reason: null, created_at: '2026-09-19T00:00:00.000Z', settled_at: '2026-09-19T00:00:00.000Z',
+};
+
+describe('lifecycle idempotency keys over the wire', () => {
+  let server: ReturnType<typeof Bun.serve>;
+  let apiUrl = '';
+  let seen: Array<{ method: string; path: string; key: string | null }> = [];
+  let failNextMutation = false;
+
+  beforeAll(() => {
+    server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        seen.push({ method: req.method, path: url.pathname, key: req.headers.get('idempotency-key') });
+        if (url.pathname === '/v1/volumes/limits') return Response.json({ capacity: { max_gib: 1000 } });
+        if (req.method !== 'GET' && failNextMutation) {
+          failNextMutation = false;
+          return Response.json({ error: 'upstream reset', code: 'unavailable' }, { status: 503 });
+        }
+        if (url.pathname.endsWith('/barriers')) return Response.json(RECEIPT, { status: 201 });
+        return Response.json({ id: 'vol_j', name: 'data', type: 'shared', driver: 'juicefs', state: 'pending', operation_id: 'jop_1' }, { status: 202 });
+      },
+    });
+    apiUrl = `http://127.0.0.1:${server.port}`;
+  });
+  afterAll(() => server?.stop(true));
+  beforeEach(() => { seen = []; failNextMutation = false; });
+
+  async function pt(args: string[]): Promise<{ code: number; out: string; err: string }> {
+    const proc = Bun.spawn([process.execPath, MAIN, ...args, '--api-url', apiUrl], {
+      stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+      env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json' },
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    return { code, out, err };
+  }
+  const mutations = () => seen.filter((c) => c.method !== 'GET');
+
+  test('a JuiceFS create without --idempotency-key sends a generated key', async () => {
+    const r = await pt(['volume', 'create', '--type', 'shared', '--driver', 'juicefs', '--name', 'data', '--size', '4', '--inode-quota', '1000']);
+    expect(r.code).toBe(0);
+    expect(mutations()).toHaveLength(1);
+    expect(mutations()[0]!.key).toMatch(UUID);
+  });
+
+  test('a supplied --idempotency-key is sent verbatim', async () => {
+    const r = await pt(['volume', 'delete', 'vol_j', '--idempotency-key', 'order-42:delete']);
+    expect(r.code).toBe(0);
+    expect(mutations()[0]!.key).toBe('order-42:delete');
+  });
+
+  test('a failed mutation prints the generated key so a rerun can recover it', async () => {
+    failNextMutation = true;
+    const r = await pt(['volume', 'resize', 'vol_j', '8']);
+    expect(r.code).not.toBe(0);
+    const key = mutations()[0]!.key!;
+    expect(key).toMatch(UUID);
+    expect(mutations()).toHaveLength(1); // no automatic retry
+    expect(r.err).toContain(`--idempotency-key ${key}`);
+  });
+
+  test('barrier without --idempotency-key sends a generated key and prints it with the receipt', async () => {
+    const r = await pt(['volume', 'sync', 'barrier', 'vol_j']);
+    expect(r.code).toBe(0);
+    const key = mutations()[0]!.key!;
+    expect(key).toMatch(UUID);
+    expect(mutations()[0]!.path).toBe('/v1/volumes/vol_j/barriers');
+    const printed = JSON.parse(r.out);
+    expect(printed.barrier_id).toBe('vbar_1');
+    expect(printed.idempotency_key).toBe(key);
+  });
+
+  test('barrier with --idempotency-key resends that key', async () => {
+    const r = await pt(['volume', 'sync', 'barrier', 'vol_j', '--idempotency-key', 'keep-this-key-01']);
+    expect(r.code).toBe(0);
+    expect(mutations()[0]!.key).toBe('keep-this-key-01');
+    expect(JSON.parse(r.out).idempotency_key).toBe('keep-this-key-01');
+  });
 });

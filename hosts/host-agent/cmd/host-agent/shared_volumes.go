@@ -1622,7 +1622,7 @@ func sharedVolumeRecordedProcessConfirmedDead(pid int, wantStart uint64) (bool, 
 	}
 	got, err := sharedVolumeProcStartTicks(pid)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if sharedVolumeProcGone(err) {
 			return !groupAlive, nil
 		}
 		return false, fmt.Errorf("inspect shared-volume process identity: %w", err)
@@ -2006,7 +2006,7 @@ func sharedVolumeSystemdScopeRegistrars(scope string) ([]sharedVolumeScopeRegist
 			continue
 		}
 		start, err := sharedVolumeProcStartTicks(pid)
-		if os.IsNotExist(err) {
+		if sharedVolumeProcGone(err) {
 			continue
 		}
 		if err != nil {

@@ -25,7 +25,10 @@ from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union, cas
 import httpx
 
 from . import (
+    AtomicReplaceUnsupportedError,
+    ConflictError,
     ExecResult,
+    NotFoundError,
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
@@ -33,7 +36,10 @@ from . import (
     ProcessEvent,
     ProcessLogs,
     Template,
+    _atomic_route_missing,
+    _attach_idempotency_key,
     _compact,
+    _created_volume_id,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
@@ -143,20 +149,24 @@ class AsyncPlatinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         try:
-            r = await self._http.request(method, self.api_url + path, **kwargs)
-        except httpx.TimeoutException as e:
-            raise PlatinumTimeoutError(
-                None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-        except httpx.HTTPError as e:
-            raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-        if r.status_code >= 400:
             try:
-                body: Any = r.json()
-            except Exception:
-                body = r.text
-            ra = r.headers.get("retry-after")
-            retry_after = int(ra) if ra and ra.isdigit() else None
-            raise _error_from_response(method, path, r.status_code, body, retry_after)
+                r = await self._http.request(method, self.api_url + path, **kwargs)
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(
+                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+            if r.status_code >= 400:
+                try:
+                    body: Any = r.json()
+                except Exception:
+                    body = r.text
+                ra = r.headers.get("retry-after")
+                retry_after = int(ra) if ra and ra.isdigit() else None
+                raise _error_from_response(method, path, r.status_code, body, retry_after)
+        except PlatinumError as e:
+            _attach_idempotency_key(e, headers)
+            raise
         if raw:
             return r.content
         try:
@@ -512,6 +522,30 @@ class _AsyncVolumes:
                                                     "sandbox_id": sandbox_id, "host_id": host_id}),
                                      headers=_volume_idempotency_headers(idempotency_key)))
 
+    async def get_or_create(self, name: str, *, type: str = "local", driver: Optional[str] = None,
+                            size_gb: Optional[int] = None, size_gib: Optional[int] = None,
+                            inode_quota: Optional[int] = None, mount_path: Optional[str] = None,
+                            sandbox_id: Optional[str] = None, host_id: Optional[str] = None,
+                            idempotency_key: Optional[str] = None, timeout: float = 60.0) -> dict[str, Any]:
+        """Async twin of ``Platinum.volumes.get_or_create``."""
+        try:
+            return await self.get_by_name(name)
+        except NotFoundError:
+            pass
+        try:
+            created = await self.create(name, type=type, driver=driver, size_gb=size_gb, size_gib=size_gib,
+                                        inode_quota=inode_quota, mount_path=mount_path, sandbox_id=sandbox_id,
+                                        host_id=host_id, idempotency_key=idempotency_key)
+        except ConflictError as e:
+            if e.code != "duplicate_name":
+                raise
+            return await self.get_by_name(name)
+        operation_id = created.get("operation_id")
+        if not isinstance(operation_id, str):
+            return created
+        operation = await self.wait_operation(operation_id, timeout=timeout)
+        return await self.get(_created_volume_id(name, created, operation))
+
     async def limits(self) -> dict[str, Any]:
         """The effective capacity policy for this organization.
 
@@ -607,23 +641,26 @@ class _AsyncVolumes:
         """
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
 
-    async def barrier(self, volume_id: str, *, idempotency_key: str) -> dict[str, Any]:
+    async def barrier(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Take a durability barrier and return its receipt.
 
-        The key is REQUIRED and is never invented for you: a receipt is
-        something you keep and quote later, so a lost response has to recover
-        the SAME receipt instead of taking a second one covering a different
-        instant.
+        A receipt is something you keep and quote later, so a lost response
+        has to recover the SAME receipt instead of taking a second one covering
+        a different instant: resend the same key. Pass ``idempotency_key`` to
+        choose it yourself (store it first if a retry must survive a restart).
+        Without one the SDK mints a key; the receipt returns it as
+        ``idempotency_key``, and if the call fails it is on the error as
+        ``err.idempotency_key``.
 
         A ``pending`` receipt is not a failure — poll it with
         :meth:`get_barrier`. An ``uncertain`` one means the check could not be
         completed; it is neither success nor failure, and taking another
         barrier will not turn it into either.
         """
-        if not idempotency_key or not idempotency_key.strip():
-            raise ValueError("idempotency_key is required for a durability barrier; keep it and resend it to recover the same receipt")
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
-                               json={}, headers=_volume_idempotency_headers(idempotency_key)))
+        headers = _volume_idempotency_headers(idempotency_key)
+        receipt = cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+                               json={}, headers=headers))
+        return {**receipt, "idempotency_key": headers["idempotency-key"]}
 
     async def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
         """Read one barrier receipt; the server-side wait is capped at 5 s."""
@@ -953,6 +990,8 @@ class AsyncSandbox:
 
     # ── exec / run-code ──
     async def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+        # Sent as asked; the API clamps an over-budget deadline and reports it
+        # on the response (see MAX_EXEC_TIMEOUT_MS).
         r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
                                   json={"cmd": cmd, "timeout_ms": timeout_ms},
                                   timeout=timeout_ms / 1000.0 + 10.0)
@@ -960,7 +999,9 @@ class AsyncSandbox:
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
         return ExecResult(stdout=rr.get("stdout", ""), stderr=rr.get("stderr", ""),
-                          exit_code=rr.get("exit_code", 0), error=rr.get("error"))
+                          exit_code=rr.get("exit_code", 0), error=rr.get("error"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     async def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
@@ -974,7 +1015,9 @@ class AsyncSandbox:
                                   json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"))
+                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     # ── networking ──
     async def expose(self, port: int, public: Optional[bool] = None,
@@ -1031,9 +1074,49 @@ class _AsyncSandboxFiles:
         return cast("bytes", await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                      query={"path": path}, raw=True, timeout=timeout))
 
-    async def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
-        await self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
-                              query={"path": path}, content=body, timeout=timeout)
+    async def write(self, path: str, body: _Bytes, timeout: Optional[float] = None,
+                    *, atomic: bool = False) -> None:
+        """PUT /:id/files — write ``body`` to ``path``.
+
+        ``atomic=True`` goes to a DIFFERENT endpoint
+        (``PUT /:id/files/atomic``), where the guest streams the bytes into a
+        sibling temp file, fsyncs it and renames it over the destination, so a
+        concurrent reader — another sandbox on the same shared volume, possibly
+        on another host — sees the whole old file or the whole new one and never
+        the zero-length window a plain write opens.
+
+        The separate endpoint IS the guarantee: a query flag would be ignored by
+        a control plane that predates it, which would then do the in-place write
+        and answer 200, and no later check could undo it. A missing route is a
+        404, raised here as :class:`AtomicReplaceUnsupportedError`. A control
+        plane that HAS the route but a sandbox whose in-VM agent predates the
+        guest verb raises :class:`ConflictError` with code
+        ``atomic_write_unsupported``.
+
+        It is not the default because it swaps the inode: a symlink at ``path``
+        becomes a regular file, hard links keep the old bytes, and the old
+        file's ownership and mode are not inherited.
+        """
+        route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
+        if atomic:
+            route += "/atomic"
+        try:
+            await self._c.request("PUT", route, query={"path": path}, content=body, timeout=timeout)
+        except NotFoundError as e:
+            # The route itself is missing -> an older control plane. A genuinely
+            # missing sandbox is also a 404, but carries ``sandbox_not_found``
+            # and keeps its NotFoundError. Neither may read as a success.
+            if atomic and e.code != "sandbox_not_found":
+                raise _atomic_route_missing(route, e) from e
+            raise
+
+    async def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
+        """``write(path, body, atomic=True)``, named for what it guarantees.
+
+        Not to be confused with :meth:`replace`, which is an in-place ``sed -E``
+        find/replace across many files.
+        """
+        await self.write(path, body, timeout=timeout, atomic=True)
 
     async def delete(self, path: str, recurse: bool = False) -> None:
         await self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",

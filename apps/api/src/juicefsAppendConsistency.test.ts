@@ -88,8 +88,14 @@ test('a JuiceFS attachment tells the caller what it does not guarantee', () => {
     model: 'close-to-open',
     atomic_append: false,
     advisory_locks: false,
+    // mmap(MAP_SHARED) is ENODEV and setxattr is ENOTSUP on this mount.
+    shared_mmap: false,
+    extended_attributes: false,
     shared_file_writes: 'unsafe',
-    attachment_model: 'multi-writer',
+    // No organization was supplied, and no organization has been granted the
+    // concurrent-writer semantics by default, so the honest answer is the one
+    // the attach path would give: a second writer is refused.
+    attachment_model: 'single-writer',
     safe_pattern: 'give each concurrent writer its own file',
   });
   // It survives JSON, which is the only form a tenant ever sees.
@@ -107,6 +113,8 @@ test('a one-writer driver states its fence instead of staying silent', () => {
       model: 'posix',
       atomic_append: true,
       advisory_locks: true,
+      shared_mmap: true,
+      extended_attributes: true,
       shared_file_writes: 'single-writer',
       attachment_model: 'single-writer',
       safe_pattern: 'one sandbox at a time; the volume follows it to its host',
@@ -127,6 +135,8 @@ test('the object-backed path admits it drops advisory locks too', () => {
     model: 'whole-object-replace',
     atomic_append: false,
     advisory_locks: false,
+    shared_mmap: false,
+    extended_attributes: false,
     shared_file_writes: 'single-writer',
     attachment_model: 'single-writer',
     safe_pattern: 'write whole files; one read-write attachment at a time',

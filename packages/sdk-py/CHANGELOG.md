@@ -3,6 +3,10 @@
 ## 0.4.0
 
 ### Added
+- **Atomic file replace** — `sandbox.files.replace_file(path, body)`, sync and
+  async, writes a temporary file in the same directory, fsyncs it, then renames it over the
+  target, so readers never see a partial write. An older control plane raises
+  `AtomicReplaceUnsupportedError` instead of silently doing an ordinary write.
 - **Volumes** — `client.volumes`, sync and async. Lifecycle (`create`, `limits`, `list`,
   `get`, `get_by_name`, `rename`, `resize`, `delete`), attachment (`attachments`,
   `attach`, `detach`), snapshots (`create_snapshot`, `list_snapshots`,
@@ -12,8 +16,14 @@
   `presign`).
   - JuiceFS lifecycle mutations are **durable asynchronous operations**: they return an
     operation to poll with `wait_operation` / `get_operation` rather than completing
-    inline. The idempotency key is the caller's to persist and resend; this client never
-    mints a retry identity of its own.
+    inline.
+  - **No idempotency key needed from the caller.** The client generates one per call when
+    none is supplied and never retries a request itself. The key a call used is on a failed
+    request's error as `err.idempotency_key`, and on a durability barrier's receipt; pass
+    it back to recover that same request. Supply your own only when a retry must survive a
+    process restart.
+  - `get_or_create(name, ...)` returns the volume with that name, or creates it and waits
+    for the create to finish.
   - An operation fenced as `manual_required` raises
     `JuicefsManualRecoveryRequiredError` instead of being polled forever.
   - `limits()` reports the organization's effective capacity policy. Read it rather than

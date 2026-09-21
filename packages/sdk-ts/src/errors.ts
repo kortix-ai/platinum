@@ -25,6 +25,12 @@ export class PlatinumError extends Error {
     super(message);
     this.name = 'PlatinumError';
   }
+
+  /** The Idempotency-Key the failed request carried (volume lifecycle calls
+   *  always send one, minted by the SDK when you pass none). When the outcome
+   *  is unknown (a lost response, timeout or 5xx), resend the call with
+   *  `{ idempotencyKey: err.idempotencyKey }` to recover the same operation. */
+  idempotencyKey?: string;
 }
 
 /** 400 / 422 — the request body or params failed validation. `body` carries
@@ -105,6 +111,29 @@ export class JuicefsManualRecoveryRequiredError extends PlatinumError {
   constructor(public readonly operation: unknown) {
     super(0, operation, 'JuiceFS operation requires manual recovery; its lifecycle fence remains active', 'juicefs_manual_recovery_required');
     this.name = 'JuicefsManualRecoveryRequiredError';
+  }
+}
+
+/** The CONTROL PLANE cannot do an atomic replace: it has no
+ *  `PUT /v1/sandboxes/{id}/files/atomic` route, so it answered the route itself
+ *  with a 404.
+ *
+ *  This is deliberately NOT a silent downgrade. An atomic replace asked for as
+ *  a query flag on the ordinary write would have been IGNORED by an older
+ *  control plane, which would then have performed the in-place write the caller
+ *  was trying to avoid and returned 200 — and by the time the caller could
+ *  check anything, the unsafe write had already happened. A separate route
+ *  cannot be misread that way: it is either there or it is a 404.
+ *
+ *  Distinct from a 409 `atomic_write_unsupported` (a ConflictError), which
+ *  means the control plane DOES support it but this sandbox's in-VM agent
+ *  predates the guest verb — rebuild the template for that one. Here the fix is
+ *  to upgrade the control plane, or to call `files.write()` and accept a
+ *  non-atomic in-place write. */
+export class AtomicReplaceUnsupportedError extends PlatinumError {
+  constructor(status: number, body: unknown, message: string) {
+    super(status, body, message, 'atomic_replace_unsupported');
+    this.name = 'AtomicReplaceUnsupportedError';
   }
 }
 

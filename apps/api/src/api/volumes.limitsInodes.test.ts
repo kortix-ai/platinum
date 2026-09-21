@@ -113,12 +113,22 @@ describe('the default is a pre-fill, and always a usable one', () => {
 
 describe('zero is the disabled state, not a tiny allowance', () => {
   test('an organization that may not create Shared Volumes publishes zero, not a tempting default', async () => {
-    // The shipped policy denies JuiceFS by default: juicefsVolumeMaxInodes is
-    // 0, and 0 means "no creates", never "unlimited". Publishing a nonzero
-    // pre-fill here would advertise a create that admission refuses outright.
+    // 0 means "no creates", never "unlimited". Publishing a nonzero pre-fill
+    // here would advertise a create that admission refuses outright.
+    await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { juicefsVolumeMaxInodes: 0 } } }]);
     const body = await limits();
     expect(body.inodes.max).toBe(0);
     expect(body.inodes.default).toBe(0);
+    expect(body.inodes.max).toBe(juicefsVolumeLimits(ORG).juicefsVolumeMaxInodes);
+  });
+
+  test('an organization with no override publishes its tier\'s usable ceiling', async () => {
+    // Every tier now carries a working JuiceFS bundle, so a fresh organization
+    // inherits a real inode ceiling and a pre-fill admission would accept.
+    const body = await limits();
+    expect(body.inodes.max).toBeGreaterThan(0);
+    expect(body.inodes.default).toBeGreaterThan(0);
+    expect(body.inodes.default).toBeLessThanOrEqual(body.inodes.max);
     expect(body.inodes.max).toBe(juicefsVolumeLimits(ORG).juicefsVolumeMaxInodes);
   });
 });

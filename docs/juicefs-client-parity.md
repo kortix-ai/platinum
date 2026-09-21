@@ -14,11 +14,14 @@ public volume projection reports logical bytes/inodes, reconciliation drift,
 last reconciliation time, generation, and the write-lock state.
 
 JuiceFS lifecycle mutations require `Idempotency-Key`; a missing key is a 400
-with `code: "idempotency_key_required"`. The caller creates and durably
-persists one key before transport I/O, reuses it only to recover that same
-request after a lost response, and never reuses it for a changed operation.
-The public SDKs, CLI, and MCP never generate a process-local fallback because
-it would be lost across a restart or disconnected tool invocation.
+with `code: "idempotency_key_required"`. Raw HTTP callers must send one. The
+public SDKs, CLI, and MCP generate a key per call when the caller supplies
+none, and never retry a request themselves. The key a call used is returned on
+a failed request's error (and on durability barrier receipts), so the caller
+can resend it to recover that same request after a lost response. A key is
+reused only to recover the same request, never for a changed operation. To make
+a retry safe across a process restart, supply your own key and persist it
+before the call.
 
 The lifecycle endpoints return durable asynchronous operations where relevant.
 Read one at `GET /v1/volume-operations/{id}?wait_ms=0..5000`; terminal states

@@ -16,6 +16,7 @@ import pytest
 import platinum
 from platinum import (
     AsyncPlatinum,
+    AtomicReplaceUnsupportedError,
     AsyncProcess,
     AsyncSandbox,
     AuthenticationError,
@@ -36,6 +37,7 @@ from platinum import (
     ServerError,
     Template,
     ValidationError,
+    MAX_EXEC_TIMEOUT_MS,
     # private, but the projections' fallback behavior (only alias, only
     # env_name, neither) is easiest to pin directly rather than through a
     # route that always sends both.
@@ -363,6 +365,219 @@ def test_juicefs_async_surface_sends_one_key_and_polls_operations():
     assert seen[-1][2] is None
 
 
+import re as _re
+
+_UUID = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+
+def _keyless_mutations(vols):
+    """Every volume lifecycle mutation, called without an idempotency key."""
+    return [
+        lambda: vols.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000),
+        lambda: vols.attach("vol_j", "sbx_1", "/mnt/j"),
+        lambda: vols.detach("vol_j", "sbx_1", "/mnt/j"),
+        lambda: vols.resize("vol_j", 8),
+        lambda: vols.create_snapshot("vol_j"),
+        lambda: vols.restore_snapshot("vol_j", "vsnap_1"),
+        lambda: vols.delete_snapshot("vol_j", "vsnap_1"),
+        lambda: vols.reconcile_usage("vol_j"),
+        lambda: vols.delete("vol_j"),
+    ]
+
+
+def test_keyless_mutations_send_a_minted_uuid_per_call_sync():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    dn = make_client(handler)
+    for call in _keyless_mutations(dn.volumes):
+        call()
+    # No hidden retry: one request per call, each with its own key.
+    assert len(keys) == 9
+    assert all(k and _UUID.match(k) for k in keys)
+    assert len(set(keys)) == 9
+
+
+def test_keyless_mutations_send_a_minted_uuid_per_call_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            for call in _keyless_mutations(dn.volumes):
+                await call()
+    run(scenario())
+    assert len(keys) == 9
+    assert all(k and _UUID.match(k) for k in keys)
+    assert len(set(keys)) == 9
+
+
+def test_caller_key_is_sent_verbatim_sync_and_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    make_client(handler).volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                                        idempotency_key="order-42:create-volume")
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                                    idempotency_key="order-42:create-volume")
+    run(scenario())
+    assert keys == ["order-42:create-volume", "order-42:create-volume"]
+
+
+def test_failed_create_carries_the_minted_key_for_recovery_sync():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            return httpx.Response(503, json={"error": "upstream reset", "code": "unavailable"})
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    dn = make_client(handler)
+    with pytest.raises(platinum.ServerError) as info:
+        dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
+    assert _UUID.match(info.value.idempotency_key)
+    assert len(keys) == 1  # the SDK did not retry on its own
+    dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                      idempotency_key=info.value.idempotency_key)
+    assert keys[1] == keys[0] == info.value.idempotency_key
+
+
+def test_failed_create_carries_the_minted_key_for_recovery_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            raise httpx.ConnectError("socket hang up", request=req)
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            try:
+                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
+            except platinum.PlatinumConnectionError as e:
+                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                                        idempotency_key=e.idempotency_key)
+                return e
+    err = run(scenario())
+    assert _UUID.match(err.idempotency_key)
+    assert keys == [err.idempotency_key, err.idempotency_key]
+
+
+def test_error_without_a_key_leaves_idempotency_key_unset():
+    dn = make_client(lambda req: httpx.Response(404, json={"error": "nope", "code": "not_found"}))
+    with pytest.raises(NotFoundError) as info:
+        dn.volumes.get("vol_x")
+    assert info.value.idempotency_key is None
+
+
+_RECEIPT = {
+    "barrier_id": "vbar_1", "volume_id": "vol_1", "generation": 1, "state": "settled",
+    "covers": {}, "attachments_at_barrier": [], "reason": None,
+    "created_at": "2026-09-19T00:00:00.000Z", "settled_at": "2026-09-19T00:00:00.000Z",
+}
+
+
+def test_barrier_without_a_key_mints_and_returns_it_sync():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(201, json=_RECEIPT)
+    dn = make_client(handler)
+    got = dn.volumes.barrier("vol_1")
+    assert got["barrier_id"] == "vbar_1"
+    assert _UUID.match(got["idempotency_key"]) and got["idempotency_key"] == keys[0]
+    # Resending the returned key is how a caller recovers the same receipt.
+    dn.volumes.barrier("vol_1", idempotency_key=got["idempotency_key"])
+    assert keys[1] == keys[0]
+    assert dn.volumes.barrier("vol_1", idempotency_key="keep-this-key-01")["idempotency_key"] == "keep-this-key-01"
+    assert keys[2] == "keep-this-key-01"
+    with pytest.raises(ValueError):
+        dn.volumes.barrier("vol_1", idempotency_key="  ")
+    assert len(keys) == 3
+
+
+def test_barrier_without_a_key_mints_and_returns_it_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            raise httpx.ReadTimeout("lost", request=req)
+        return httpx.Response(201, json=_RECEIPT)
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            try:
+                await dn.volumes.barrier("vol_1")
+            except platinum.PlatinumTimeoutError as e:
+                return e, await dn.volumes.barrier("vol_1", idempotency_key=e.idempotency_key)
+    err, got = run(scenario())
+    assert _UUID.match(err.idempotency_key)
+    assert keys == [err.idempotency_key, err.idempotency_key]
+    assert got["idempotency_key"] == err.idempotency_key
+
+
+_VOL = {"id": "vol_j", "name": "data", "type": "shared", "driver": "juicefs", "size_gb": 4,
+        "inode_quota": 1000, "state": "available"}
+
+
+def _get_or_create_handler(mode, seen):
+    lookups = 0
+    def handler(req):
+        nonlocal lookups
+        seen.append(f"{req.method} {req.url.path}")
+        if req.url.path == "/v1/volumes/by-name":
+            lookups += 1
+            if mode == "exists" or (mode == "race" and lookups > 1):
+                return httpx.Response(200, json=_VOL)
+            return httpx.Response(404, json={"error": "volume not found"})
+        if req.method == "POST":
+            if mode == "race":
+                return httpx.Response(409, json={"error": "a volume with this name already exists", "code": "duplicate_name"})
+            return httpx.Response(202, json={**_VOL, "state": "pending", "operation_id": "op_c"})
+        if req.url.path == "/v1/volume-operations/op_c":
+            state = "failed" if mode == "fail" else "succeeded"
+            return httpx.Response(200, json={"id": "op_c", "operation_id": "op_c", "kind": "create",
+                                             "state": state, "volume_id": "vol_j", "error": "format failed",
+                                             "poll_after_ms": None})
+        return httpx.Response(200, json=_VOL)
+    return handler
+
+
+_SPEC = dict(type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("exists", ["GET /v1/volumes/by-name"]),
+    ("absent", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volume-operations/op_c", "GET /v1/volumes/vol_j"]),
+    ("race", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volumes/by-name"]),
+])
+def test_get_or_create_sync_and_async(mode, expected):
+    seen = []
+    got = make_client(_get_or_create_handler(mode, seen)).volumes.get_or_create("data", **_SPEC)
+    assert got["id"] == "vol_j" and seen == expected
+
+    seen_async = []
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(_get_or_create_handler(mode, seen_async))) as dn:
+            return await dn.volumes.get_or_create("data", **_SPEC)
+    assert run(scenario())["id"] == "vol_j" and seen_async == expected
+
+
+def test_get_or_create_raises_on_a_failed_create_operation():
+    with pytest.raises(PlatinumError) as info:
+        make_client(_get_or_create_handler("fail", [])).volumes.get_or_create("data", **_SPEC)
+    assert info.value.code == "volume_create_failed"
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(_get_or_create_handler("fail", []))) as dn:
+            await dn.volumes.get_or_create("data", **_SPEC)
+    with pytest.raises(PlatinumError, match="format failed"):
+        run(scenario())
+
+
 def test_juicefs_wait_surfaces_manual_recovery_without_claiming_terminal_completion():
     def handler(req):
         assert req.url.path == "/v1/volume-operations/jop_manual"
@@ -529,6 +744,94 @@ def test_run_code_lang_omitted_unless_set():
     assert bodies[1]["lang"] == "node"
 
 
+# A hosted exec is cut by the edge long before the API's own ceiling: measured
+# against the hosted API, ``sleep 30`` returned in 30.2s while ``sleep 110``
+# failed at 90.2s with an HTML error page and no error code. The SDK does NOT
+# refuse an over-budget ``timeout_ms``: everything up to ~90s works today, and a
+# generous deadline on a command that finishes in seconds must keep working. It
+# sends what the caller asked for and reports what the API says actually applied.
+
+def test_exec_budget_is_the_edge_cut_minus_dispatch_headroom():
+    assert MAX_EXEC_TIMEOUT_MS == 85_000
+    assert MAX_EXEC_TIMEOUT_MS < 90_000   # measured cut
+
+
+@pytest.mark.parametrize("call", [
+    lambda sbx: sbx.exec(["sleep", "110"], timeout_ms=MAX_EXEC_TIMEOUT_MS + 1),
+    lambda sbx: sbx.sh("sleep 110", timeout_ms=240_000),
+])
+def test_over_budget_exec_timeout_is_sent_and_the_clamp_surfaces(call):
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "result": {"exit_code": -1, "error": "timeout"},
+            "timeout_ms": MAX_EXEC_TIMEOUT_MS, "timeout_ms_clamped": True,
+        })
+
+    dn = make_client(handler)
+    r = call(Sandbox(dn, "sbx_1"))            # no exception
+    assert bodies[0]["timeout_ms"] > MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms == MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms_clamped is True
+    assert r.exit_code == -1
+    assert r.error == "timeout"
+
+
+def test_run_code_reports_the_clamp_too():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "stdout": "", "exit_code": -1, "lang": "python",
+            "timeout_ms": MAX_EXEC_TIMEOUT_MS, "timeout_ms_clamped": True,
+        })
+
+    r = Sandbox(make_client(handler), "sbx_1").run_code("time.sleep(110)", timeout_ms=300_000)
+    assert bodies[0]["timeout_ms"] == 300_000
+    assert r.timeout_ms == MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms_clamped is True
+
+
+def test_async_over_budget_exec_timeout_is_sent_and_the_clamp_surfaces():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "result": {"exit_code": -1, "error": "timeout"},
+            "timeout_ms": MAX_EXEC_TIMEOUT_MS, "timeout_ms_clamped": True,
+        })
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(handler)) as dn:
+            r = await AsyncSandbox(dn, "sbx_1").exec(["sleep", "110"], timeout_ms=240_000)
+            assert r.timeout_ms == MAX_EXEC_TIMEOUT_MS
+            assert r.timeout_ms_clamped is True
+    run(go())
+    assert bodies[0]["timeout_ms"] == 240_000
+
+
+def test_in_budget_exec_is_unchanged_and_reports_no_clamp():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"result": {"stdout": "ok", "exit_code": 0}})
+
+    dn = make_client(handler)
+    r = Sandbox(dn, "sbx_1").exec(["sleep", "60"], timeout_ms=MAX_EXEC_TIMEOUT_MS)
+    assert r.stdout == "ok"
+    assert bodies[0]["timeout_ms"] == MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms is None
+    assert r.timeout_ms_clamped is None
+    Sandbox(dn, "sbx_1").exec("true")
+    assert bodies[1]["timeout_ms"] == 30_000
+
+
 # ── waits ──────────────────────────────────────────────────────────────────
 
 def test_wait_running_polls_at_least_once():
@@ -607,6 +910,107 @@ def test_files_delete_recurse_param():
     assert seen[0].get("recurse") == "true"
     sbx.files.delete("/tmp/f")
     assert "recurse" not in seen[1]
+
+
+def test_files_write_atomic_uses_its_own_route():
+    seen = []
+    def handler(req):
+        seen.append((req.url.path, dict(req.url.params), req.read()))
+        return httpx.Response(200, json={"ok": True})
+    dn = make_client(handler)
+    sbx = Sandbox(dn, "sbx_1")
+    sbx.files.write("/tmp/f", b"hi")
+    sbx.files.write("/tmp/f", b"hi", atomic=False)
+    sbx.files.write("/tmp/f", b"hi", atomic=True)
+    sbx.files.replace_file("/tmp/f", b"hi")
+    # A DIFFERENT path, not a query flag: an old control plane would ignore the
+    # flag and answer a plain in-place write with 200.
+    assert seen[0][0] == "/v1/sandboxes/sbx_1/files"
+    assert seen[1][0] == "/v1/sandboxes/sbx_1/files"
+    assert seen[2][0] == "/v1/sandboxes/sbx_1/files/atomic"
+    # And neither path grows a new query key.
+    assert "atomic" not in seen[0][1]
+    assert "atomic" not in seen[2][1]
+    # replace_file IS write(atomic=True) — same route, params and body.
+    assert seen[3] == seen[2]
+
+
+def test_files_replace_file_raises_on_a_control_plane_without_the_route():
+    # Exactly what a CP that predates atomic replace does: /files answers 200,
+    # /files/atomic does not exist at all.
+    seen = []
+    def handler(req):
+        seen.append(req.url.path)
+        if req.url.path.endswith("/files/atomic"):
+            return httpx.Response(404, json={"error": "no such route", "code": "not_found"})
+        return httpx.Response(200, json={"ok": True})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    with pytest.raises(AtomicReplaceUnsupportedError) as e:
+        sbx.files.replace_file("/tmp/f", b"hi")
+    assert e.value.status == 404 and e.value.code == "atomic_replace_unsupported"
+    with pytest.raises(AtomicReplaceUnsupportedError):
+        sbx.files.write("/tmp/f", b"hi", atomic=True)
+    # The point of the design: nothing was written in place behind the caller's
+    # back, because the request could not be mistaken for a plain one.
+    assert all(p.endswith("/files/atomic") for p in seen)
+    # The plain write still works against that same old control plane.
+    sbx.files.write("/tmp/f", b"hi")
+    assert seen[-1] == "/v1/sandboxes/sbx_1/files"
+
+
+def test_files_atomic_keeps_a_missing_sandbox_a_not_found():
+    def handler(req):
+        return httpx.Response(404, json={"error": "sandbox not found", "code": "sandbox_not_found"})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    with pytest.raises(NotFoundError) as e:
+        sbx.files.replace_file("/tmp/f", b"hi")
+    assert not isinstance(e.value, AtomicReplaceUnsupportedError)
+
+
+def test_files_replace_file_surfaces_the_old_agent_conflict():
+    def handler(req):
+        return httpx.Response(409, json={
+            "error": "this sandbox's in-VM agent predates atomic replace",
+            "code": "atomic_write_unsupported",
+            "agent_error": "unknown op: replace_file",
+        })
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    with pytest.raises(ConflictError) as e:
+        sbx.files.replace_file("/tmp/f", b"hi")
+    assert e.value.code == "atomic_write_unsupported"
+
+
+def test_async_files_write_atomic_uses_its_own_route():
+    async def main():
+        seen = []
+        def handler(req):
+            seen.append((req.url.path, dict(req.url.params), req.read()))
+            return httpx.Response(200, json={"ok": True})
+        async with make_async_client(handler) as dn:
+            sbx = AsyncSandbox(dn, "sbx_1")
+            await sbx.files.write("/tmp/f", b"hi")
+            await sbx.files.write("/tmp/f", b"hi", atomic=True)
+            await sbx.files.replace_file("/tmp/f", b"hi")
+        assert seen[0][0] == "/v1/sandboxes/sbx_1/files"
+        assert seen[1][0] == "/v1/sandboxes/sbx_1/files/atomic"
+        assert "atomic" not in seen[1][1]
+        assert seen[2] == seen[1]
+    run(main())
+
+
+def test_async_files_replace_file_raises_on_a_control_plane_without_the_route():
+    async def main():
+        def handler(req):
+            if req.url.path.endswith("/files/atomic"):
+                return httpx.Response(404, json={"error": "no such route", "code": "not_found"})
+            return httpx.Response(200, json={"ok": True})
+        async with make_async_client(handler) as dn:
+            sbx = AsyncSandbox(dn, "sbx_1")
+            with pytest.raises(AtomicReplaceUnsupportedError):
+                await sbx.files.replace_file("/tmp/f", b"hi")
+            # The plain write is unaffected by the missing route.
+            await sbx.files.write("/tmp/f", b"hi")
+    run(main())
 
 
 def test_files_exists():

@@ -53,9 +53,12 @@ pt sandbox get <id> -o yaml     # YAML
 ### JuiceFS Shared Volumes
 
 Use `pt volume create --type shared --driver juicefs --size 20 --inode-quota 100000`.
-JuiceFS and Git lifecycle commands require a caller-owned
-`--idempotency-key`; persist it before the command and reuse it only to recover
-the same request. `pt volume usage
+Lifecycle commands generate an idempotency key per run when `--idempotency-key`
+is omitted. If a run fails with an unknown outcome (network error or 5xx), the
+key is printed on stderr; rerun with `--idempotency-key <key>` to recover the
+same request instead of starting a second one. `pt volume sync barrier` prints
+the key it used as `idempotency_key` on the receipt. Pass your own key when a
+script must be safe to rerun from the start. `pt volume usage
 reconcile`, `pt volume operations get/wait`, and `pt volume checkpoints` cover
 the async workflow. `checkpoints restore --wait` preserves the fork target in
 its output. With Git-v1 capability discovery enabled, `pt volume git` mirrors

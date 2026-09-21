@@ -513,6 +513,124 @@ const ExecBody = z.object({
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
 
+/**
+ * The edge's budget for ONE synchronous exec request, end to end.
+ *
+ * This is the edge's number, not a product choice. api.platinum.dev is reached
+ * through a reverse proxy whose `response_header_timeout` is 90s (the
+ * `proxy_to_bun` snippet in infra/caddy/Caddyfile), itself under the CDN's
+ * ~100s origin ceiling. Past that the response the caller receives is not ours
+ * at all — the edge substitutes an HTML error page, so a typed client sees
+ * markup and an undefined error code. Measured against the hosted API: `sleep
+ * 30` returned in 30.2s, `sleep 110` died at 90.2s with an HTML 504.
+ *
+ * Everything one request does has to fit inside this single number: reading the
+ * body, the sandbox lookup, the guest RPC, a queued re-dispatch after a vsock
+ * failure, and writing the response. So the handler stamps a deadline at
+ * `EXEC_REQUEST_BUDGET_MS` from the moment it accepts the request, and every
+ * wait below is derived from what is LEFT of it. Giving each stage its own
+ * fresh allowance is exactly how this path outlived the edge even with the
+ * command deadline clamped: a clamped 85s command, then a fresh `timeout_ms +
+ * 5000` queued wait, is 90s of waiting plus whatever the request had already
+ * spent getting there.
+ *
+ * 88s, not 90s: the cut was measured at 90.2s, and the 2s that leaves is 10x
+ * the ~0.2s of end-to-end dispatch the same measurements show (30.2s for a 30s
+ * command). src/exec.timeoutcap.test.ts pins this against the Caddyfile, and
+ * pins every stage's share of it, so they cannot drift apart unnoticed.
+ */
+const EXEC_REQUEST_BUDGET_MS = 88_000;
+
+/**
+ * Held back from the budget for the work that happens AFTER the last wait
+ * returns: serializing the result (guest stdout can be megabytes), the audit
+ * write on the queued path, and putting the response on the socket. The
+ * deadline bounds producing the answer; this is what pays for delivering it.
+ */
+const EXEC_RESPONSE_RESERVE_MS = 1_000;
+
+/**
+ * What execInvm adds to the command's own deadline when it dials the guest RPC
+ * (`timeoutMs + 2000`, invmAgent.ts). The guest is expected to stop the command
+ * at its deadline and answer; this is how long we then wait on the guest
+ * itself, so it is the last thing that can still be running when the budget
+ * runs out. Kept in step with invmAgent.ts by src/exec.timeoutcap.test.ts.
+ */
+const EXEC_RPC_SLACK_MS = 2_000;
+
+/**
+ * What the queued fallback needs on top of the command's own deadline: the
+ * host-agent has to claim the row, dial the guest, and write the result back.
+ * The same 5s this path has always allowed — but spent OUT of the budget now
+ * rather than added on top of it.
+ */
+const QUEUED_DISPATCH_SLACK_MS = 5_000;
+
+/**
+ * The least command deadline worth enqueuing on the fallback path. Below this
+ * the row is doomed on arrival — the host would run the payload a second time
+ * and the request would be gone before the result landed — so the caller gets
+ * the typed `exec_timeout` instead of a dispatch nobody is waiting for.
+ */
+const MIN_QUEUED_EXEC_MS = 1_000;
+
+/**
+ * The longest a command can run and still have its answer reach the caller:
+ * the whole request budget, less what the guest RPC and the response need after
+ * it. Derived, not chosen — 85s.
+ *
+ * An over-budget `timeout_ms` is CLAMPED to this, never refused — everything
+ * that works today keeps working, and a caller that asked for more is told what
+ * actually applied (`timeout_ms` + `timeout_ms_clamped` on the response). What
+ * changes is only the failure mode past the budget: the product's own
+ * `{ok:false, error:"timeout", timed_out:true}` result instead of an HTML page
+ * from the edge. Going lower would start killing commands that succeed today —
+ * a command that runs 85s returns at ~85.2s right now, and must keep doing so.
+ *
+ * It is a ceiling, not the deadline: a request that has already spent part of
+ * the budget gets what is left of it, which is what makes the total hold.
+ *
+ * Work that genuinely needs longer belongs on POST /:id/processes, whose
+ * deadline is enforced in the guest and needs no HTTP request held open.
+ */
+export const MAX_EXEC_TIMEOUT_MS = EXEC_REQUEST_BUDGET_MS - EXEC_RPC_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
+
+/**
+ * Stamp the request deadline. Called as the first thing a synchronous exec
+ * handler does, because the budget is spent from the moment the request is
+ * accepted — not from the moment we get around to running the command.
+ */
+function execBudget(startedAt: number = Date.now()) {
+  const deadlineAt = startedAt + EXEC_REQUEST_BUDGET_MS;
+  return { deadlineAt, remainingMs: () => deadlineAt - Date.now() };
+}
+
+/**
+ * The command deadline this request can still honour: what the caller asked
+ * for, brought inside what is LEFT of the budget after the transport slack for
+ * the stage about to run and the response reserve.
+ *
+ * Reporting the clamp follows PUT /v1/billing/limits (`usage_alert_clamped`):
+ * echo the value that actually applied and say that it moved. The echo is
+ * absent entirely when nothing moved, so an in-budget response is byte-for-byte
+ * the one this route has always returned.
+ */
+function clampExecTimeout(
+  requestedMs: number,
+  remainingMs: number,
+  slackMs: number = EXEC_RPC_SLACK_MS,
+): { timeoutMs: number; clamped: boolean } {
+  const affordableMs = remainingMs - slackMs - EXEC_RESPONSE_RESERVE_MS;
+  return requestedMs > affordableMs
+    ? { timeoutMs: Math.max(affordableMs, 0), clamped: true }
+    : { timeoutMs: requestedMs, clamped: false };
+}
+
+/** The clamp echo, spread into a response body. `{}` when nothing was clamped. */
+function clampEcho(clamped: boolean, timeoutMs: number) {
+  return clamped ? { timeout_ms: timeoutMs, timeout_ms_clamped: true } : {};
+}
+
 // ── managed processes: request bodies ───────────────────────────────────────
 //
 // Same `cmd` union as ExecBody on purpose — a caller moving a command from
@@ -884,12 +1002,28 @@ export function isRetryableExecFailure(err: unknown): boolean {
 // Still returns null (never throws) on failure — every caller turns null into a
 // structured 502, and throwing here would instead surface a 500 AND raise a
 // fresh alert for the very timeouts this change exists to stop duplicating.
-async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
+//
+// `deadlineAt` is the request's own deadline (execBudget). When it is given,
+// the retry is a SECOND stage sharing the request's one budget, not a fresh
+// allowance: the first attempt's failure and the 250 ms pause have already been
+// spent, so what is left is all the retry may take. Without it a 5s dial
+// failure plus a full second attempt puts /run-code past the edge on its own.
+// Callers whose deadline is nowhere near the budget (find, grep, touch) pass
+// nothing and keep the original behaviour.
+async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number, deadlineAt?: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
   try { return await execInvm(sandboxId, cmd, timeoutMs); }
   catch (err) {
     if (!isRetryableExecFailure(err)) return null;
     await new Promise(r => setTimeout(r, 250));
-    try { return await execInvm(sandboxId, cmd, timeoutMs); }
+    let retryMs = timeoutMs;
+    if (deadlineAt !== undefined) {
+      const remaining = deadlineAt - Date.now();
+      // The floor is on what is left of the budget, not on the command: a
+      // short command with plenty of budget ahead of it still gets its retry.
+      if (remaining - EXEC_RPC_SLACK_MS - EXEC_RESPONSE_RESERVE_MS < MIN_QUEUED_EXEC_MS) return null;
+      retryMs = clampExecTimeout(timeoutMs, remaining).timeoutMs;
+    }
+    try { return await execInvm(sandboxId, cmd, retryMs); }
     catch { return null; }
   }
 }
@@ -2255,6 +2389,100 @@ function assertAttachSetPlaceable(
 // Freshness of the S3 refs for the current stop. Defined next to the other
 // resume-ref predicates in migration.ts; re-exported for existing importers.
 export { snapRefsFreshForCurrentStop };
+
+// PUT /:id/files and PUT /:id/files/atomic — one upload path, two routes.
+//
+// `atomic` picks the guest verb: write_file opens the destination in place
+// (O_CREATE|O_TRUNC), replace_file writes a sibling temp file and renames it
+// over the destination. The difference is only visible to somebody ELSE reading
+// the file while the write lands — which is exactly the case on a volume
+// mounted by more than one sandbox, where an in-place write is observable as a
+// zero-length or half-written file and two writers to one path tear each
+// other's bytes, both returning success.
+//
+// Why a SEPARATE ROUTE and not `?atomic=true`: an unknown query parameter is
+// ignored by every control plane that predates it, so a new client asking a
+// deployed-but-older CP for an atomic replace would get a plain in-place write
+// and a 200 — the caller would believe it had the guarantee after the unsafe
+// write had already happened, and nothing it could check afterwards would undo
+// that. An older CP has no /files/atomic route at all, so it answers 404 and
+// the client fails closed. Same reasoning as replace_file being its own guest
+// verb rather than a flag on write_file: the request must be unrecognisable to
+// anything that cannot honour it.
+//
+// Atomic replace stays opt-in because it swaps the inode — see
+// handleReplaceFile in the guest agent (a symlink becomes a regular file, hard
+// links keep the old bytes, ownership and mode are not inherited).
+async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
+  const sbx = await loadRunning(c);
+  if (sbx instanceof Response) return sbx;
+  const path = c.req.query('path');
+  if (!path) return c.json({ error: 'path required' }, 400);
+  // NUL byte truncates C strings — caller could bypass downstream path
+  // validation by encoding %00 mid-path. Reject at the API edge.
+  if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
+  if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
+  // Reject oversize up front on Content-Length. The cap is the global body
+  // limit (same backstop the share put uses); the spool enforces it again
+  // on the bytes actually received.
+  const declaredHeader = c.req.header('content-length');
+  const declaredLen = declaredHeader === undefined ? null : Number(declaredHeader);
+  if (declaredLen !== null && (!Number.isSafeInteger(declaredLen) || declaredLen < 0)) {
+    return c.json({ error: 'invalid Content-Length' }, 400);
+  }
+  if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
+    return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+  }
+  // The host proxy has its own per-write cap (see assertWriteFitsTransport in
+  // invmAgent.ts). Refuse a declared body over it before buffering a single
+  // byte; an undeclared one is spooled and then caught inside writeFileStream.
+  // Either way the answer is a 413 carrying the limit — not a 97 s hang and a
+  // truncated file on the guest.
+  if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
+    return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
+  }
+  const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+  const signal = c.req.raw.signal;
+  let spool: FileUploadSpool | undefined;
+  let upload: ReadableStream<Uint8Array> | undefined;
+  try {
+    // Receive the whole body into a bounded disk spool first. Only a complete,
+    // length-checked spool reaches write_file: the guest truncates its
+    // destination before copying, so replaying an interrupted client body
+    // would corrupt an existing file.
+    spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+    upload = await spool.openReadable();
+    await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal, {}, { atomic });
+    return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
+  } catch (e: any) {
+    // A guest that predates replace_file answers `unknown op: replace_file`.
+    // Nothing is broken — the request reached a healthy agent that does not
+    // implement the verb — so this is a 409 the caller can act on, never a
+    // 500, and never a quiet fall back to the in-place write it refused.
+    if (atomic && isUnknownOpError({ ok: false, error: e?.message ?? String(e) })) {
+      return err(c, 409, 'atomic_write_unsupported',
+        "this sandbox's in-VM agent predates atomic replace, so PUT /files/atomic is not available on it — "
+        + 'rebuild the template (or upgrade the agent in this guest) to use it. A plain write is unaffected.',
+        { agent_error: (e?.message ?? String(e)).trim() });
+    }
+    if (e instanceof WriteTooLargeForTransport) return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
+    if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+    if (e instanceof FileUploadLengthMismatch) return c.json({ error: e.message, code: 'content_length_mismatch' }, 400);
+    if (e instanceof FileUploadSpoolExhausted) {
+      c.header('retry-after', String(e.retryAfterS));
+      return c.json({ error: e.message, code: e.code, retry_after_s: e.retryAfterS }, 503);
+    }
+    if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
+    if (e?.name === 'AbortError') return fileClientGone('upload aborted');
+    return c.json({ error: e?.message ?? String(e) }, 500);
+  } finally {
+    // A guest write that failed before draining the spool reader must not
+    // leave its file handle open; cancel is a no-op on a closed stream and
+    // rejects (ignored) while writeFileStream still holds the lock.
+    if (upload) await upload.cancel().catch(() => {});
+    await spool?.dispose();
+  }
+}
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -4186,6 +4414,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/:id/exec', async (c) => {
+    // ONE deadline for the whole request, stamped before anything is read off
+    // the wire. Every wait below — the guest RPC, the queued re-dispatch — is
+    // derived from what is left of it, never from a fresh `timeout_ms + n`.
+    const { remainingMs } = execBudget();
     const body = ExecBody.parse(await c.req.json());
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -4209,6 +4441,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cmdToRun = [...envArgs, ...body.cmd];
     }
 
+    // Accept whatever deadline the caller asked for and bring it inside what is
+    // left of the budget, rather than refusing it. Past the budget the command
+    // is stopped by the guest and answered with the product's own timeout
+    // result; without the clamp the edge would answer instead, with an HTML
+    // page. The lookup and the guards above have already been paid for, so this
+    // is what the command can actually be given.
+    const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
+
     // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
     if (sbx.internalIp) {
       // Bump activity BEFORE the call so a long-running exec (heavy CUDA
@@ -4218,9 +4458,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // bump until completion, and the reaper kills the live sandbox mid-call.
       bumpActivity(id);   // throttled; covers the reaper's 90s window
       try {
-        const result = await execInvm(sbx.id, cmdToRun, body.timeout_ms);
+        const result = await execInvm(sbx.id, cmdToRun, timeoutMs);
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
-        return c.json({ result, error: result.ok ? undefined : result.error });
+        return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
       } catch (e: any) {
         // Fall through to the queued path ONLY on a real vsock failure (CH
         // crash, agent restart) — i.e. one where the request provably never
@@ -4234,8 +4474,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // which is why they are 100% failures.
         if (!isRetryableExecFailure(e)) {
           return c.json({
-            error: `exec timed out after ${body.timeout_ms}ms (the command may still be running in the sandbox)`,
+            error: `exec timed out after ${timeoutMs}ms (the command may still be running in the sandbox)`,
             code: 'exec_timeout',
+            ...clampEcho(clamped, timeoutMs),
           }, 504);
         }
         // Transport failed, so the queue is about to be tried. Re-run the two
@@ -4260,17 +4501,50 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    // Fallback: command-queue path (original v1 behavior)
+    // Fallback: command-queue path (original v1 behavior).
+    //
+    // It shares the SAME budget. Whatever the vsock attempt above spent is
+    // gone, and what remains has to cover the host-agent's dispatch, the
+    // command itself and the response — so the deadline handed to the host is
+    // taken out of the remainder, not restated from the caller's `timeout_ms`.
+    // Re-dispatching a clamped 85s command and then waiting a fresh 85s + 5s
+    // for it is how this path still handed the caller an edge error page with
+    // no error code: the clamp bounded the command, nothing bounded the request.
+    //
+    // The floor is checked against the BUDGET, not the command: a 500 ms
+    // command with 80 s left is exactly what this path is for. Only a request
+    // too close to its deadline to wait for anything is refused here.
+    const queueBudgetMs = remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
+    if (queueBudgetMs < MIN_QUEUED_EXEC_MS) {
+      // Too little left to be worth a second execution of the payload nobody
+      // will be waiting for. Answer with the shape a timed-out exec has always
+      // had, while the answer is still ours to give.
+      return c.json({
+        error: `exec exhausted its ${EXEC_REQUEST_BUDGET_MS}ms request budget before the host command queue could run it`,
+        code: 'exec_timeout',
+        ...clampEcho(clamped, timeoutMs),
+      }, 504);
+    }
+    const queuedTimeoutMs = Math.min(timeoutMs, queueBudgetMs);
+    const queuedClamped = queuedTimeoutMs < body.timeout_ms;
     const cmdId = await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.exec',
-      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: body.timeout_ms },
+      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: queuedTimeoutMs },
     });
-    const cmd = await waitForCommand(cmdId, body.timeout_ms + 5000, 25);
+    // The insert above is awaited and takes real time (a slow or contended
+    // pool), so the wait is sized from what is left NOW, not from the reading
+    // taken before it: whatever the enqueue cost comes out of the wait, and
+    // the wait still ends by the deadline minus the response reserve.
+    const queuedWaitMs = Math.max(0, Math.min(
+      queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS,
+      remainingMs() - EXEC_RESPONSE_RESERVE_MS,
+    ));
+    const cmd = await waitForCommand(cmdId, queuedWaitMs, 25);
     if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
     await audit(auth, 'sandbox.exec', id, c);
-    return c.json({ result: cmd.result, error: cmd.errorMessage });
+    return c.json({ result: cmd.result, error: cmd.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) });
   })
 
   // ── guest logs ─────────────────────────────────────────────────────────
@@ -4921,66 +5195,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: msg }, 404);
     }
   })
-  .put('/:id/files', async (c) => {
-    const sbx = await loadRunning(c);
-    if (sbx instanceof Response) return sbx;
-    const path = c.req.query('path');
-    if (!path) return c.json({ error: 'path required' }, 400);
-    // NUL byte truncates C strings — caller could bypass downstream path
-    // validation by encoding %00 mid-path. Reject at the API edge.
-    if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
-    if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
-    // Reject oversize up front on Content-Length. The cap is the global body
-    // limit (same backstop the share put uses); the spool enforces it again
-    // on the bytes actually received.
-    const declaredHeader = c.req.header('content-length');
-    const declaredLen = declaredHeader === undefined ? null : Number(declaredHeader);
-    if (declaredLen !== null && (!Number.isSafeInteger(declaredLen) || declaredLen < 0)) {
-      return c.json({ error: 'invalid Content-Length' }, 400);
-    }
-    if (declaredLen !== null && declaredLen > MAX_REQUEST_BODY_BYTES) {
-      return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
-    }
-    // The host proxy has its own per-write cap (see assertWriteFitsTransport in
-    // invmAgent.ts). Refuse a declared body over it before buffering a single
-    // byte; an undeclared one is spooled and then caught inside writeFileStream.
-    // Either way the answer is a 413 carrying the limit — not a 97 s hang and a
-    // truncated file on the guest.
-    if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
-      return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
-    }
-    const mode = parseInt(c.req.query('mode') ?? '0644', 8);
-    const signal = c.req.raw.signal;
-    let spool: FileUploadSpool | undefined;
-    let upload: ReadableStream<Uint8Array> | undefined;
-    try {
-      // Receive the whole body into a bounded disk spool first. Only a complete,
-      // length-checked spool reaches write_file: the guest truncates its
-      // destination before copying, so replaying an interrupted client body
-      // would corrupt an existing file.
-      spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
-      upload = await spool.openReadable();
-      await writeFileStream(sbx.id, path, upload, spool.size, mode, 120000, signal);
-      return c.json({ ok: true, size: spool.size, mode: mode.toString(8) });
-    } catch (e: any) {
-      if (e instanceof WriteTooLargeForTransport) return c.json({ error: e.message, code: e.code, max_bytes: e.maxBytes }, 413);
-      if (e instanceof FileUploadTooLarge) return c.json({ error: e.message, code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
-      if (e instanceof FileUploadLengthMismatch) return c.json({ error: e.message, code: 'content_length_mismatch' }, 400);
-      if (e instanceof FileUploadSpoolExhausted) {
-        c.header('retry-after', String(e.retryAfterS));
-        return c.json({ error: e.message, code: e.code, retry_after_s: e.retryAfterS }, 503);
-      }
-      if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
-      if (e?.name === 'AbortError') return fileClientGone('upload aborted');
-      return c.json({ error: e?.message ?? String(e) }, 500);
-    } finally {
-      // A guest write that failed before draining the spool reader must not
-      // leave its file handle open; cancel is a no-op on a closed stream and
-      // rejects (ignored) while writeFileStream still holds the lock.
-      if (upload) await upload.cancel().catch(() => {});
-      await spool?.dispose();
-    }
-  })
+  .put('/:id/files', (c) => putSandboxFile(c, false))
+  // Atomic whole-file replace. A control plane without this route 404s, which
+  // is the point: an atomic request can never be answered by a non-atomic write.
+  .put('/:id/files/atomic', (c) => putSandboxFile(c, true))
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
@@ -7117,6 +7335,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Match for Cube's pre-baked code-interpreter template — works on any template that has
   // the interpreter installed (pt-base ships python3/bash; node optional).
   .post('/:id/run-code', async (c) => {
+    // Same single deadline as /exec: this route also holds the HTTP request
+    // open for the whole command, so it lives inside the same edge budget.
+    const { remainingMs, deadlineAt } = execBudget();
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = z.object({
@@ -7162,13 +7383,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cmd = lang === 'python' ? [...envArgs, 'python3', '-c', body.code]
               : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
               :                     [...envArgs, 'bash', '-c', body.code];
+    // Taken out of what is left of the budget, after the lookup and the guards
+    // above — and the retry inside execInvmRetry is bounded by the same
+    // deadline, so a failed first attempt cannot buy a second full allowance.
+    const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
     const t0 = Date.now();
-    const result = await execInvmRetry(sbx.id, cmd, body.timeout_ms);
+    const result = await execInvmRetry(sbx.id, cmd, timeoutMs, deadlineAt);
     if (!result) {
       const duration_ms = Date.now() - t0;
       return c.json({
         stdout: '', stderr: '', exit_code: -1, duration_ms, lang,
         error: 'exec failed',
+        ...clampEcho(clamped, timeoutMs),
       }, 502);
     }
     const duration_ms = Date.now() - t0;
@@ -7182,6 +7408,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       exit_code: result.exit_code ?? (result.ok ? 0 : 1),
       duration_ms,
       lang,
+      ...clampEcho(clamped, timeoutMs),
     });
   })
 

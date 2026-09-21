@@ -56,3 +56,15 @@ describe('config writers', () => {
     expect(list.slice(0, list.indexOf(']'))).toContain("'regions'");
   });
 });
+
+// A 'no dead flags' guard was written here and REMOVED: injecting a flag that
+// nothing reads still passed it, so it asserted nothing. A vacuous test is worse
+// than no test — it reports coverage that does not exist. The same mistake is
+// pinned in billingWriteMode.test.ts, where an assertion on `db.insert` kept
+// passing after the write moved to dbGlobal because indexOf returned -1.
+//
+// The real defect it was chasing is real: a merge restored
+// flags.region_picker_fanout after the code reading it had been replaced by the
+// per-org grant. Catching that needs a resolver that understands both K.CONST
+// and literal-string access across every subdirectory; worth doing properly,
+// not worth faking.
