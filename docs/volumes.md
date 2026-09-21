@@ -23,7 +23,7 @@ const client = new Platinum({
 const created = await client.volumes.create({
   name: "project-data", type: "shared", driver: "juicefs",
   size_gb: 1, inode_quota: 1000,
-}, { idempotencyKey: "project-data-create-01" });
+});
 console.log(created);
 ```
 ```python
@@ -33,7 +33,6 @@ from platinum import Platinum
 client = Platinum(api_url="https://api.platinum.dev", token=os.environ["PT_TOKEN"])
 created = client.volumes.create(
     "project-data", type="shared", driver="juicefs", size_gb=1, inode_quota=1000,
-    idempotency_key="project-data-create-01",
 )
 print(created)
 ```
@@ -72,7 +71,11 @@ curl --fail-with-body -sS "$PT_API_URL/v1/volume-operations/$OPERATION_ID?wait_m
 
 For cURL, repeat this check until `succeeded`. Stop on `failed`, `cancelled`, or `manual_required: true`.
 
-Keep the same idempotency key when retrying a request. Use a new key for a new action.
+The SDKs and CLI add an idempotency key to each of these requests for you. If a request fails, the key it used is on the error (`err.idempotencyKey` in TypeScript, `err.idempotency_key` in Python); pass it back as `idempotencyKey` to retry that same action safely. Supply your own key only when a retry must survive a process restart.
+
+With cURL, send your own `Idempotency-Key` header: reuse it to retry a request, and use a new one for each new action.
+
+To reuse a volume by name, `client.volumes.getOrCreate("project-data", {...})` in TypeScript or `client.volumes.get_or_create("project-data", ...)` in Python returns the existing volume or creates it.
 
 ## Attach to sandboxes
 
@@ -82,13 +85,12 @@ Start with a read/write (`rw`) attachment:
 
 ```ts
 console.log(await client.volumes.attach("vol_...", "sbx_writer", {
-  mountPath: "/mnt/project", mode: "rw", idempotencyKey: "project-data-writer-01",
+  mountPath: "/mnt/project", mode: "rw",
 }));
 ```
 ```python
 print(client.volumes.attach(
     "vol_...", "sbx_writer", mount_path="/mnt/project", mode="rw",
-    idempotency_key="project-data-writer-01",
 ))
 ```
 ```bash
@@ -101,7 +103,7 @@ curl --fail-with-body -sS "$PT_API_URL/v1/volumes/$VOLUME_ID/attach" \
   -d '{"sandbox_id":"sbx_writer","mount_path":"/mnt/project","mode":"rw"}'
 ```
 
-Wait for success. Repeat for `sbx_reader`, changing `mode` to `ro` and the key to `project-data-reader-01`.
+Wait for success. Repeat for `sbx_reader`, changing `mode` to `ro`. With cURL, also use a new key such as `project-data-reader-01`.
 
 A volume supports multiple read/write mounts when enabled for your workspace.
 Use read-only mounts for sandboxes that only need to read.
@@ -147,13 +149,11 @@ Stop using the files before detaching. Detaching removes the folder from that sa
 ```ts
 console.log(await client.volumes.detach("vol_...", {
   sandboxId: "sbx_writer", mountPath: "/mnt/project",
-  idempotencyKey: "project-data-detach-writer-01",
 }));
 ```
 ```python
 print(client.volumes.detach(
     "vol_...", sandbox_id="sbx_writer", mount_path="/mnt/project",
-    idempotency_key="project-data-detach-writer-01",
 ))
 ```
 ```bash
@@ -166,19 +166,17 @@ curl --fail-with-body -sS "$PT_API_URL/v1/volumes/$VOLUME_ID/detach" \
   -d '{"sandbox_id":"sbx_writer","mount_path":"/mnt/project"}'
 ```
 
-Wait for success. Attach the same volume ID to another sandbox, using a new idempotency key. Your files remain there.
+Wait for success. Attach the same volume ID to another sandbox. Your files remain there.
 
 ## Delete a volume
 
 **Deleting a volume permanently deletes its files.** Detach every sandbox first, including the reader, and wait for each detachment.
 
 ```ts
-console.log(await client.volumes.delete("vol_...", {
-  idempotencyKey: "project-data-delete-01",
-}));
+console.log(await client.volumes.delete("vol_..."));
 ```
 ```python
-print(client.volumes.delete("vol_...", idempotency_key="project-data-delete-01"))
+print(client.volumes.delete("vol_..."))
 ```
 ```bash
 # Use the cURL tab to delete this Shared Volume.
