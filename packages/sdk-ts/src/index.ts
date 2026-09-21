@@ -301,6 +301,22 @@ export interface VolumeLimits {
     default_bytes: number;
     max_bytes: number;
   };
+  /**
+   * The inode hard quota policy. `inode_quota` is required on every Shared
+   * Volume create and is refused above `max` with 413
+   * `juicefs_volume_max_inodes`, so read the ceiling here rather than
+   * discovering it from a failed create. Zero in both fields means this
+   * organization may not create Shared Volumes at all.
+   */
+  inodes: {
+    /** What a create form should pre-fill. Advisory, and clamped to `max`. */
+    default: number;
+    /** Largest inode_quota a create may ask for. What admission enforces. */
+    max: number;
+    unit: 'inodes';
+    /** Whether inode_quota must be supplied on a Shared Volume create. */
+    required: boolean;
+  };
   /** What this organization is granted, by storage implementation. */
   permitted: { local: boolean; shared: boolean; juicefs: boolean };
   [key: string]: unknown;
