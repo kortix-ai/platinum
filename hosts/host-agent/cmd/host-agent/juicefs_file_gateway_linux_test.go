@@ -5,6 +5,8 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -254,4 +256,90 @@ func TestJuiceFSFileGatewayUploadAtomicity(t *testing.T) {
 		t.Fatalf("duplicate archive entry order: %q", b)
 	}
 	e.assertNoTemp(t)
+}
+
+// Parts written concurrently at their offsets reassemble exactly; the
+// staging file is reserved and hidden; a part whose checksum does not match
+// is refused; a size mismatch never renames; abort is idempotent.
+func TestJuiceFSFileGatewayMultipart(t *testing.T) {
+	e := newGatewayEnv(t)
+	const id = "vup_01J9Z3K4M5N6P7Q8R9S0T1V2W3"
+	const partSize, parts = 64 << 10, 7
+	data := make([]byte, partSize*parts-1234)
+	for i := range data {
+		data[i] = byte(i*31 + i/977)
+	}
+	mq := func(extra ...string) url.Values {
+		q := url.Values{"path": {"big/file.bin"}, "upload": {id}}
+		for i := 0; i+1 < len(extra); i += 2 {
+			q.Set(extra[i], extra[i+1])
+		}
+		return q
+	}
+	size := strconv.Itoa(len(data))
+	if code, out := e.do(t, http.MethodPost, "mpu-create", mq("size", size), nil); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	putPart := func(n int, body []byte, sum string) (int, map[string]any) {
+		req, _ := http.NewRequest(http.MethodPut, e.srv.URL+"/mpu-part?"+mq("offset", strconv.Itoa(n*partSize)).Encode(), bytes.NewReader(body))
+		if sum != "" {
+			req.Header.Set("X-Pt-Sha256", sum)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out := map[string]any{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	chunk := func(n int) []byte { return data[n*partSize : min((n+1)*partSize, len(data))] }
+	// Wrong checksum: refused, reported as such.
+	if code, out := putPart(2, chunk(2), strings.Repeat("0", 64)); code != http.StatusBadRequest || out["code"] != "part_checksum_mismatch" {
+		t.Fatalf("mismatched part: %d %v", code, out)
+	}
+	var wg sync.WaitGroup
+	for n := parts - 1; n >= 0; n-- {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			sum := sha256.Sum256(chunk(n))
+			if code, out := putPart(n, chunk(n), hex.EncodeToString(sum[:])); code != http.StatusOK || out["sha256"] != hex.EncodeToString(sum[:]) {
+				t.Errorf("part %d: %d %v", n, code, out)
+			}
+		}(n)
+	}
+	wg.Wait()
+	// Staging is invisible to list and unreachable by name.
+	if _, out := e.do(t, http.MethodGet, "list", p("big"), nil); len(out["entries"].([]any)) != 0 {
+		t.Fatalf("staging file listed: %v", out["entries"])
+	}
+	if code, out := e.do(t, http.MethodGet, "get", p("big/.pt-mpu-"+id), nil); code != http.StatusBadRequest || out["code"] != "path_reserved" {
+		t.Fatalf("staging by name: %d %v", code, out)
+	}
+	if code, out := e.do(t, http.MethodPost, "mpu-complete", mq("size", strconv.Itoa(len(data)+1)), nil); code != http.StatusConflict || out["code"] != "upload_size_mismatch" {
+		t.Fatalf("wrong size complete: %d %v", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(e.live, "big/file.bin")); !os.IsNotExist(err) {
+		t.Fatalf("size mismatch renamed the target: %v", err)
+	}
+	whole := sha256.Sum256(data)
+	for i := 0; i < 2; i++ { // the second is a replay
+		if code, out := e.do(t, http.MethodPost, "mpu-complete", mq("size", size, "sha256", hex.EncodeToString(whole[:])), nil); code != http.StatusCreated {
+			t.Fatalf("complete %d: %d %v", i, code, out)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.live, "big/file.bin")); !bytes.Equal(b, data) {
+		t.Fatalf("reassembled file differs (len %d)", len(b))
+	}
+	for i := 0; i < 2; i++ {
+		if code, out := e.do(t, http.MethodDelete, "mpu-abort", mq(), nil); code != http.StatusOK {
+			t.Fatalf("abort %d: %d %v", i, code, out)
+		}
+	}
+	if code, out := putPart(0, chunk(0), ""); code != http.StatusNotFound || out["code"] != "upload_staging_missing" {
+		t.Fatalf("part after complete: %d %v", code, out)
+	}
+	e.assertOutsideUntouched(t)
 }

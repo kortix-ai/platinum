@@ -236,7 +236,7 @@ func juicefsGatewayEntryFromStat(name string, st *unix.Stat_t) juicefsGatewayEnt
 }
 
 // juicefsGatewayReadDir returns the sorted names in dirFD, skipping temp
-// uploads and sweeping any that were abandoned more than an hour ago.
+// uploads and multipart staging files, sweeping any abandoned long enough.
 func juicefsGatewayReadDir(dirFD int) ([]string, error) {
 	dup, err := unix.Openat2(dirFD, ".", &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: juicefsGatewayResolve})
 	if err != nil {
@@ -250,10 +250,17 @@ func juicefsGatewayReadDir(dirFD int) ([]string, error) {
 	}
 	out := names[:0]
 	for _, name := range names {
-		if strings.HasPrefix(name, juicefsGatewayTempPrefix) {
+		maxAge := time.Duration(0)
+		switch {
+		case strings.HasPrefix(name, juicefsGatewayTempPrefix):
+			maxAge = juicefsGatewayTempMaxAge
+		case strings.HasPrefix(name, juicefsGatewayMultipartPrefix):
+			maxAge = juicefsGatewayMultipartMaxAge
+		}
+		if maxAge > 0 {
 			var st unix.Stat_t
 			if unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG &&
-				time.Since(time.Unix(st.Mtim.Sec, st.Mtim.Nsec)) > juicefsGatewayTempMaxAge {
+				time.Since(time.Unix(st.Mtim.Sec, st.Mtim.Nsec)) > maxAge {
 				_ = unix.Unlinkat(dirFD, name, 0)
 			}
 			continue
@@ -561,6 +568,9 @@ func juicefsGatewayServeAt(w http.ResponseWriter, r *http.Request, liveFD int, o
 
 	case "archive-get":
 		juicefsGatewayArchiveGet(w, r, liveFD)
+
+	case "mpu-create", "mpu-part", "mpu-complete", "mpu-abort":
+		juicefsGatewayMultipartServe(w, r, liveFD, op, &owner)
 	}
 }
 

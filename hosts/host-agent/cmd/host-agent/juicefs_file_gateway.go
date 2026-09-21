@@ -39,6 +39,11 @@ const (
 	// Abandoned temp files older than this are swept when their directory is
 	// listed; a live upload renames its temp away long before.
 	juicefsGatewayTempMaxAge = time.Hour
+	// A multipart upload stages into one sparse file beside its target. The
+	// control plane aborts expired sessions itself; this sweep only catches
+	// what it could not reach, well past the longest session lifetime.
+	juicefsGatewayMultipartPrefix = ".pt-mpu-"
+	juicefsGatewayMultipartMaxAge = 25 * time.Hour
 	// Idle deadline for both directions of a transfer, renewed before every
 	// read and write: a large file over a slow link keeps going while bytes
 	// move, and a stalled peer is cut after this long.
@@ -123,7 +128,7 @@ func juicefsGatewayPathParts(p string, allowRoot bool) ([]string, error) {
 				return nil, gatewayErr(http.StatusBadRequest, "path_invalid", "path contains a control character")
 			}
 		}
-		if strings.HasPrefix(part, juicefsGatewayTempPrefix) {
+		if strings.HasPrefix(part, juicefsGatewayTempPrefix) || strings.HasPrefix(part, juicefsGatewayMultipartPrefix) {
 			return nil, gatewayErr(http.StatusBadRequest, "path_reserved", "path uses a reserved upload name")
 		}
 	}
@@ -166,6 +171,11 @@ var juicefsGatewayOpMethods = map[string]string{
 	"move":        http.MethodPost,
 	"archive-put": http.MethodPut,
 	"archive-get": http.MethodGet,
+	// Multipart uploads (wire version 2).
+	"mpu-create":   http.MethodPost,
+	"mpu-part":     http.MethodPut,
+	"mpu-complete": http.MethodPost,
+	"mpu-abort":    http.MethodDelete,
 }
 
 // juicefsFileGatewayHandler serves /v1/volume-files/<volume-id>/<op>.

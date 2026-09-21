@@ -44,8 +44,11 @@ const (
 	// of the volume wire: CP compares that one for EQUALITY, so bumping it would
 	// make every not-yet-rolled host ineligible for all JuiceFS work mid-roll.
 	juicefsUsageBatchWireVersion = 1
-	// v1 serves /v1/volume-files/<volume>/<op> on the :18048 proxy.
-	juicefsFileGatewayWireVersion = 1
+	// v1 serves /v1/volume-files/<volume>/<op> on the :18048 proxy; v2 adds
+	// the mpu-* multipart upload operations. Additive: the control plane
+	// gates each operation on a MINIMUM version, so a v1 host keeps serving
+	// single-request transfers mid-roll.
+	juicefsFileGatewayWireVersion = 2
 	juicefsBootstrapWireVersion   = 1
 	juicefsBinaryVersion          = "1.4.1"
 	// A status poll may race the original bounded handler after its command
