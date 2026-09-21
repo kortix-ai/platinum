@@ -31,7 +31,8 @@ import type { Context } from 'hono';
 import { PROXY_HEADER } from './crossRegionProxy';
 import { listRegions, apiOriginForRegion, myDatacenters, publicRegionForDatacenter } from './regions';
 import { PT_REGION } from './cpRegion';
-import { cfgBool, K } from './config';
+import { orgGrantedRegions } from './config';
+import { isCrossOrgActor } from './api/_helpers';
 
 /** How long a sibling region gets to answer before it is reported unreachable. */
 const FANOUT_TIMEOUT_MS = Math.max(500, parseInt(process.env.PT_FANOUT_TIMEOUT_MS ?? '3000') || 3000);
@@ -151,20 +152,22 @@ let siblingRegionsCache: { at: number; rows: any[]; ok: boolean } | null = null;
 export async function mergeSiblingRegions(c: any, mine: any[]): Promise<any[]> {
   if (c.req.header(PROXY_HEADER) === '1') return mine;   // we ARE the fan-out target
   if (!fanoutPossible()) return mine;
-  // OFF BY DEFAULT, AND IT MUST STAY OFF UNTIL CREATE CAN ROUTE.
+  // ASK ONLY FOR REGIONS THIS CALLER IS ENTITLED TO.
   //
-  // The picker's promise is "you can ask for this region". crossRegionProxy
-  // covers /v1/sandboxes/:id/* — operations on a sandbox that already exists —
-  // and NOT the create. So a caller who picks a region this control plane does
-  // not serve gets resolveRegionToDatacenters() -> that region's DCs -> no rows
-  // in this region's `hosts` table -> a no-capacity refusal. Advertising it
-  // would turn a region that is merely reachable into a customer-visible 503.
+  // This was behind flags.region_picker_fanout because the picker could only
+  // offer what the create would then refuse — crossRegionProxy covered the
+  // per-sandbox routes and not the create. The create now forwards to the region
+  // that owns it, so the premise for that flag is gone and the real gate is the
+  // per-org grant.
   //
-  // Production already carries us-east in placement.regions (app_config is the
-  // shared global table), and is protected today only because it advertises
-  // just the regions it has placeable hosts for. Merging siblings without this
-  // gate removes exactly that protection on the deploy that lands it.
-  if (!cfgBool(K.REGION_PICKER_FANOUT)) return mine;
+  // The grant is checked BEFORE the hop, not after. Fanning out and filtering
+  // the answer would send this caller's own credential to a region their
+  // organisation has no grant for, and pay a cross-region round trip to learn
+  // something already known locally. An org with no sibling grant never leaves
+  // this control plane.
+  const auth = c.get?.('auth');
+  const wanted = orgGrantedRegions(auth?.orgId).filter((r: string) => siblingRegions().includes(r));
+  if (!isCrossOrgActor(auth) && wanted.length === 0) return mine;
   let theirs: any[] | null = null;
   const ttl = siblingRegionsCache?.ok ? SIBLING_REGIONS_TTL_MS : SIBLING_REGIONS_FAIL_TTL_MS;
   if (siblingRegionsCache && Date.now() - siblingRegionsCache.at < ttl) {

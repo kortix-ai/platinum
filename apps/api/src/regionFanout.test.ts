@@ -20,7 +20,7 @@ let pickerFanout = true;
 mock.module('./config', () => ({
   ...realConfig,
   cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
-  cfgBool: (key: string) => (key === realConfig.K.REGION_PICKER_FANOUT ? pickerFanout : (realConfig.cfgBool as any)(key)),
+  orgGrantedRegions: (_orgId: string) => (pickerFanout ? ['us-east'] : []),
 }));
 const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible, mergeSiblingRegions, __resetSiblingRegionsCacheForTests, SIBLING_REGIONS_FAIL_TTL_MS } = await import('./regionFanout');
 const { PROXY_HEADER } = await import('./crossRegionProxy');
@@ -31,6 +31,7 @@ const ctx = (url: string, headers: Record<string, string> = {}) => ({
     query: (k: string) => new URL(url).searchParams.get(k),
     header: (h: string) => headers[h.toLowerCase()],
   },
+  get: (k: string) => (k === 'auth' ? { orgId: 'org_pilot', role: 'org' } : undefined),
 }) as any;
 
 const realFetch = globalThis.fetch;
@@ -184,13 +185,11 @@ describe('the region picker shows the whole fleet', () => {
     expect(calls).toBe(1);
   });
 
-  test('OFF by default: a region this control plane cannot place into is not advertised', async () => {
-    // The picker's promise is "you can ask for this region", and create does NOT
-    // route cross-region — crossRegionProxy covers /v1/sandboxes/:id/* only. So
-    // advertising a merely-reachable region turns it into a no-capacity refusal
-    // for whoever picks it. Production already lists us-east in
-    // placement.regions; this gate is the only thing standing between that and
-    // a customer-visible 503 on the deploy that lands the merge.
+  test('an org with no grant never leaves this control plane — the hop is not paid at all', async () => {
+    // Checked BEFORE the hop. Fanning out and filtering the answer would send
+    // this caller's own credential to a region their organisation has no grant
+    // for, and pay a cross-region round trip to learn something already known
+    // locally.
     pickerFanout = false;
     let calls = 0;
     globalThis.fetch = (async () => { calls++; return { ok: true, status: 200, json: async () => [{ region: 'us-east' }] }; }) as any;
