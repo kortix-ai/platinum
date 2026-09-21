@@ -686,6 +686,22 @@ export const COMPONENTS: Record<string, JSON> = {
   JuicefsGitProjectUsageResponse: { type: 'object', properties: { project_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['project_id', 'operation'], additionalProperties: false },
   JuicefsGitProjectDeleteResponse: { type: 'object', properties: { project_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['project_id', 'operation'], additionalProperties: false },
   JuicefsGitRead: { type: 'object', properties: { status: { type: 'string' }, diff: { type: 'string' }, log: { type: 'string' }, branches: { type: 'string' } }, additionalProperties: false },
+  VolumeUploadSession: {
+    type: 'object',
+    description: 'A resumable multipart upload into a JuiceFS volume. Parts are numbered from 0; part n covers bytes [n*part_size, min((n+1)*part_size, size_bytes)).',
+    properties: {
+      upload_id: { type: 'string' }, path: { type: 'string' }, size_bytes: { type: 'integer', minimum: 1 },
+      part_size: { type: 'integer' }, part_count: { type: 'integer' },
+      state: { type: 'string', enum: ['active', 'completing', 'completed', 'aborted', 'expired', 'failed'] },
+      received_parts: { type: 'array', items: { type: 'integer' }, description: 'Present on create and status.' },
+      received_part_count: { type: 'integer', description: 'Present in listings.' },
+      received_bytes: { type: 'integer', minimum: 0 },
+      host_generation: { type: 'integer' },
+      created_at: { type: 'string' }, expires_at: { type: 'string' }, deadline_at: { type: 'string' },
+      result: { type: 'object', properties: { sha256: { type: ['string', 'null'] }, completed_at: { type: ['string', 'null'] } } },
+    },
+    required: ['upload_id', 'path', 'size_bytes', 'part_size', 'part_count', 'state', 'expires_at', 'deadline_at'],
+  },
   SharedVolumeFileEntry: {
     type: 'object',
     properties: {
@@ -994,6 +1010,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'string', format: 'binary',
     description: 'A tar archive (JuiceFS volumes only). Regular files and directories are extracted below `path`, each file atomically; links, devices and unsafe names are refused. Requires Content-Length.',
   },
+  'POST /v1/volumes/{id}/files/uploads': {
+    type: 'object',
+    properties: {
+      path: { type: 'string' },
+      size_bytes: { type: 'integer', minimum: 1 },
+      part_size: { type: 'integer', minimum: 5242880, maximum: 268435456, description: 'A multiple of 1 MiB. Defaults to 32 MiB, grown so the file fits 10000 parts. The ceiling is also bounded by the control plane request-body limit.' },
+      sha256: { type: 'string', pattern: '^[0-9a-fA-F]{64}$', description: 'Whole-file SHA-256, verified on the host at complete.' },
+    },
+    required: ['path', 'size_bytes'], additionalProperties: false,
+  },
+  'PUT /v1/volumes/{id}/files/uploads/{uploadId}/parts/{partNumber}': {
+    type: 'string', format: 'binary',
+    description: 'Exactly the bytes of part `partNumber` (0-based): part_size bytes, the last part the remainder. Content-Length must equal that length. Re-sending a received part is answered from the record.',
+  },
+  'POST /v1/volumes/{id}/files/uploads/{uploadId}/complete': {
+    type: 'object', properties: { sha256: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' } }, additionalProperties: false,
+  },
   'POST /v1/sandboxes/{id}/exec': {
     type: 'object',
     properties: {
@@ -1152,6 +1185,7 @@ export const REQUEST_MEDIA_TYPES: Record<string, string> = {
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{id}/files': 'application/octet-stream',
   'PUT /v1/volumes/{id}/files/archive': 'application/x-tar',
+  'PUT /v1/volumes/{id}/files/uploads/{uploadId}/parts/{partNumber}': 'application/octet-stream',
 };
 
 export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
@@ -1226,6 +1260,26 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/volumes/{id}/files/archive': {
     '200': { type: 'string', format: 'binary', description: 'A tar stream of the directory (JuiceFS volumes only): regular files and directories. Symbolic links and special files are skipped; their count is in the x-pt-skipped-entries header.' },
+  },
+  'POST /v1/volumes/{id}/files/uploads': { '201': ref('VolumeUploadSession') },
+  'GET /v1/volumes/{id}/files/uploads': {
+    '200': { type: 'object', properties: { uploads: { type: 'array', items: ref('VolumeUploadSession') } }, required: ['uploads'] },
+  },
+  'GET /v1/volumes/{id}/files/uploads/{uploadId}': { '200': ref('VolumeUploadSession') },
+  'PUT /v1/volumes/{id}/files/uploads/{uploadId}/parts/{partNumber}': {
+    '200': { type: 'object', properties: {
+      upload_id: { type: 'string' }, part_number: { type: 'integer' }, size_bytes: { type: 'integer' }, sha256: { type: 'string' },
+      received_parts: { type: 'integer' }, received_bytes: { type: 'integer' }, expires_at: { type: 'string' },
+    }, required: ['upload_id', 'part_number', 'size_bytes', 'sha256', 'received_parts', 'received_bytes', 'expires_at'] },
+  },
+  'POST /v1/volumes/{id}/files/uploads/{uploadId}/complete': {
+    '201': { type: 'object', properties: {
+      upload_id: { type: 'string' }, path: { type: 'string' }, size_bytes: { type: 'integer' }, sha256: { type: 'string' }, part_count: { type: 'integer' },
+      quota_enforcement: { type: 'string', enum: ['filesystem'] },
+    }, required: ['upload_id', 'path', 'size_bytes', 'part_count', 'quota_enforcement'] },
+  },
+  'DELETE /v1/volumes/{id}/files/uploads/{uploadId}': {
+    '200': { type: 'object', properties: { upload_id: { type: 'string' }, state: { type: 'string' } }, required: ['upload_id', 'state'] },
   },
   'GET /v1/volumes/{id}/files/download': {
     '200': { type: 'string', format: 'binary', description: 'File bytes. This response is streamed and must not be buffered for large files.' },
@@ -1488,6 +1542,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{id}/files': [q('path'), q('cursor'), q('limit', 'integer')],
   'PUT /v1/volumes/{id}/files/archive': [q('path')],
   'GET /v1/volumes/{id}/files/archive': [q('path')],
+  'GET /v1/volumes/{id}/files/uploads': [q('path'), q('state', 'string', false, { enum: ['active', 'completing', 'completed', 'aborted', 'expired', 'failed', 'all'], default: 'active' })],
   'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
@@ -1531,6 +1586,7 @@ const juicefsIdempotencyHeader = (required: boolean) => h(
   'Idempotency-Key', required, { minLength: 8, maxLength: 255 },
 );
 export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'PUT /v1/volumes/{id}/files/uploads/{uploadId}/parts/{partNumber}': [h('x-pt-part-sha256', false, { pattern: '^[0-9a-fA-F]{64}$' })],
   'POST /v1/volumes': [juicefsIdempotencyHeader(false)],
   'POST /v1/volumes/{id}/resize': [juicefsIdempotencyHeader(false)],
   'POST /v1/volumes/{id}/usage/reconcile': [juicefsIdempotencyHeader(false)],

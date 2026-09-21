@@ -54,6 +54,7 @@ import {
 } from './volumeApiModels';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
 import { juicefsFilesRoute, type JuicefsFileRoute } from './juicefsVolumeFiles';
+import { juicefsUploadsRoute, type JuicefsUploadRoute } from './juicefsVolumeUploads';
 import { volumeAttachmentConflict, VOLUME_MOUNT_PATH_IN_USE } from './volumeAttachmentConflicts';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import {
@@ -2285,6 +2286,61 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ error: 'archive transfer is available only for JuiceFS volumes', code: 'shared_archive_unavailable' }, 409);
   })
 
+  // Resumable multipart uploads (JuiceFS only; juicefsVolumeUploads.ts).
+  .post('/:id/files/uploads', async (c) => {
+    const juicefs = await juicefsUploads(c, 'create');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    await audit(c.get('auth'), 'shared_volume.multipart_upload_refused', shared.volume.id, c, {}, shared.volume.orgId);
+    return multipartUnavailable(c);
+  })
+
+  .get('/:id/files/uploads', async (c) => {
+    const juicefs = await juicefsUploads(c, 'list');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    return multipartUnavailable(c);
+  })
+
+  .get('/:id/files/uploads/:uploadId', async (c) => {
+    const juicefs = await juicefsUploads(c, 'status');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    return multipartUnavailable(c);
+  })
+
+  // A part is data-plane I/O inside an audited session (create and complete
+  // audit); only a refusal is audited here.
+  .put('/:id/files/uploads/:uploadId/parts/:partNumber', async (c) => {
+    const juicefs = await juicefsUploads(c, 'part');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    await audit(c.get('auth'), 'shared_volume.multipart_upload_refused', shared.volume.id, c, {}, shared.volume.orgId);
+    return multipartUnavailable(c);
+  })
+
+  .post('/:id/files/uploads/:uploadId/complete', async (c) => {
+    const juicefs = await juicefsUploads(c, 'complete');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    await audit(c.get('auth'), 'shared_volume.multipart_upload_refused', shared.volume.id, c, {}, shared.volume.orgId);
+    return multipartUnavailable(c);
+  })
+
+  .delete('/:id/files/uploads/:uploadId', async (c) => {
+    const juicefs = await juicefsUploads(c, 'abort');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    await audit(c.get('auth'), 'shared_volume.multipart_upload_refused', shared.volume.id, c, {}, shared.volume.orgId);
+    return multipartUnavailable(c);
+  })
+
   .post('/:id/files/presign', async (c) => {
     const juicefs = await juicefsFiles(c, 'presign');
     if (juicefs) return juicefs;
@@ -3531,6 +3587,14 @@ async function sandboxVolumeCaptureInFlight(tx: any, sandboxId: string): Promise
  *  null means "not a JuiceFS volume", and the object-storage handler answers. */
 function juicefsFiles(c: any, route: JuicefsFileRoute): Promise<Response | null> {
   return juicefsFilesRoute(c, route, (action, volumeId, metadata, orgId) => audit(c.get('auth'), action, volumeId, c, metadata, orgId));
+}
+
+function juicefsUploads(c: any, route: JuicefsUploadRoute): Promise<Response | null> {
+  return juicefsUploadsRoute(c, route, (action, volumeId, metadata, orgId) => audit(c.get('auth'), action, volumeId, c, metadata, orgId));
+}
+
+function multipartUnavailable(c: any): Response {
+  return c.json({ error: 'multipart uploads are available only for JuiceFS volumes; use a single PUT', code: 'multipart_upload_unavailable' }, 409);
 }
 
 /** Resolve exactly one authorised shared volume, never an arbitrary S3 key. */

@@ -1077,6 +1077,40 @@ class JuicefsGitRead(BaseModel):
     branches: str | None = None
 
 
+class State16(Enum):
+    active = 'active'
+    completing = 'completing'
+    completed = 'completed'
+    aborted = 'aborted'
+    expired = 'expired'
+    failed = 'failed'
+
+
+class Result(BaseModel):
+    sha256: str | None = None
+    completed_at: str | None = None
+
+
+class VolumeUploadSession(BaseModel):
+    """
+    A resumable multipart upload into a JuiceFS volume. Parts are numbered from 0; part n covers bytes [n*part_size, min((n+1)*part_size, size_bytes)).
+    """
+    upload_id: str
+    path: str
+    size_bytes: conint(ge=1)
+    part_size: int
+    part_count: int
+    state: State16
+    received_parts: list[int] | None = Field(None, description='Present on create and status.')
+    received_part_count: int | None = Field(None, description='Present in listings.')
+    received_bytes: conint(ge=0) | None = None
+    host_generation: int | None = None
+    created_at: str | None = None
+    expires_at: str
+    deadline_at: str
+    result: Result | None = None
+
+
 class Type7(Enum):
     file = 'file'
     directory = 'directory'
@@ -1138,7 +1172,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State16(Enum):
+class State17(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -1157,10 +1191,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State16 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State17 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State17(Enum):
+class State18(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -1193,7 +1227,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State17 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State18 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

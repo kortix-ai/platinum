@@ -17,7 +17,7 @@ import { hosts, volumeAttachments, volumes, volumeWriteLeases } from '../db/sche
 import type { AuthCtx } from '../auth';
 import { orgScope } from './_helpers';
 import { juicefsVolumeLimits, juicefsVolumesEnabled } from '../config';
-import { readyJuicefsConfigFingerprint, juicefsFileGatewayHostSqlGate } from '../juicefsHostCapability';
+import { readyJuicefsConfigFingerprint, juicefsFileGatewayHostSqlGate, JUICEFS_FILE_GATEWAY_MIN_WIRE_VERSION } from '../juicefsHostCapability';
 import { JUICEFS_GIB, JuicefsVolumeLimitError, lockJuicefsVolumeOrgInTransaction } from '../juicefsVolumeQuota';
 import { juicefsEffectiveRwAttachmentCap, juicefsRwMountAdmissible } from '../juicefsAttachmentLimits';
 import { volumeFileRequest, type VolumeFileGatewayHost } from '../invmAgent';
@@ -29,8 +29,8 @@ export type JuicefsFileRoute =
   | 'put' | 'download' | 'stat' | 'list' | 'mkdir' | 'delete' | 'copy' | 'move' | 'presign'
   | 'archive-put' | 'archive-get';
 
-type Volume = typeof volumes.$inferSelect;
-type AuditFn = (action: string, volumeId: string, metadata: Record<string, unknown>, orgId: string) => Promise<void>;
+export type Volume = typeof volumes.$inferSelect;
+export type AuditFn = (action: string, volumeId: string, metadata: Record<string, unknown>, orgId: string) => Promise<void>;
 
 // A direct write holds a lease that counts as one read-write writer for as
 // long as the request is alive; a crashed control plane's lease expires.
@@ -41,16 +41,16 @@ const LEASE_REFRESH_MS = 5 * 60_000;
 // host's work after the last byte (an archive's extraction, a copy, a
 // recursive delete) is then bounded by this. Downloads resolve at the host's
 // headers and then stream.
-const TRANSFER_TIMEOUT_MS = 30 * 60_000;
+export const TRANSFER_TIMEOUT_MS = 30 * 60_000;
 const UPLOAD_IDLE_MS = 130_000;
 const DOWNLOAD_TIMEOUT_MS = 130_000;
-const METADATA_TIMEOUT_MS = 60_000;
+export const METADATA_TIMEOUT_MS = 60_000;
 
-class JuicefsGatewayUnavailableError extends Error {}
+export class JuicefsGatewayUnavailableError extends Error {}
 
 /** The host's stable error codes, translated to this API's public shape.
  *  Host free text is never forwarded. */
-const HOST_ERRORS: Record<string, { status: number; code: string; error: string }> = {
+export const HOST_ERRORS: Record<string, { status: number; code: string; error: string }> = {
   not_found: { status: 404, code: 'file_not_found', error: 'file not found' },
   volume_not_found: { status: 404, code: 'volume_not_found', error: 'volume directory does not exist' },
   path_unsafe: { status: 400, code: 'juicefs_path_unsafe', error: 'path resolves through a symbolic link or leaves the volume' },
@@ -73,27 +73,39 @@ const HOST_ERRORS: Record<string, { status: number; code: string; error: string 
   archive_entry_unsafe: { status: 400, code: 'archive_entry_unsafe', error: 'archive entry name is not a normalized relative path' },
   archive_entry_unsupported: { status: 400, code: 'archive_entry_unsupported', error: 'archive entries must be regular files or directories; links and devices are refused' },
   archive_too_large: { status: 413, code: 'archive_too_large', error: 'directory has more entries than one archive may carry' },
+  // Multipart uploads (gateway v2).
+  part_checksum_mismatch: { status: 400, code: 'upload_part_checksum_mismatch', error: 'part checksum does not match the bytes received' },
+  part_out_of_range: { status: 400, code: 'upload_part_invalid', error: 'part extends past the declared upload size' },
+  upload_checksum_mismatch: { status: 400, code: 'upload_checksum_mismatch', error: 'assembled file checksum does not match' },
+  upload_size_mismatch: { status: 409, code: 'upload_size_mismatch', error: 'staged data does not have the declared size' },
+  upload_staging_missing: { status: 409, code: 'upload_staging_missing', error: "the upload's staged data is gone; start a new upload" },
+  upload_staging_invalid: { status: 409, code: 'upload_staging_missing', error: "the upload's staged data is gone; start a new upload" },
 };
 // The host could not serve this request right now; another host may.
 const HOST_RETRYABLE = new Set(['host_unavailable', 'gateway_busy', 'gateway_disabled']);
 
-function json(c: any, status: number, body: Record<string, unknown>): Response {
+export function json(c: any, status: number, body: Record<string, unknown>): Response {
   return c.json(body, status as any);
 }
 
-function limitResponse(c: any, error: JuicefsVolumeLimitError): Response {
+export function limitResponse(c: any, error: JuicefsVolumeLimitError): Response {
   return json(c, error.status, { error: error.message, code: error.code });
+}
+
+/** A host fresh enough to serve the gateway at `minVersion` or later. */
+export function freshGatewayHostSql(fingerprint: string, minVersion = JUICEFS_FILE_GATEWAY_MIN_WIRE_VERSION) {
+  return and(
+    eq(hosts.state, 'ready'),
+    sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+    sql`${hosts.proxyReachable} IS DISTINCT FROM false`,
+    juicefsFileGatewayHostSqlGate(fingerprint, minVersion),
+  )!;
 }
 
 /** Up to two hosts able to serve this volume: those already running an
  *  attachment first (their client has its metadata warm), then any fresh one. */
-async function gatewayHosts(volumeId: string, fingerprint: string): Promise<VolumeFileGatewayHost[]> {
-  const fresh = and(
-    eq(hosts.state, 'ready'),
-    sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
-    sql`${hosts.proxyReachable} IS DISTINCT FROM false`,
-    juicefsFileGatewayHostSqlGate(fingerprint),
-  );
+export async function gatewayHosts(volumeId: string, fingerprint: string, minVersion = JUICEFS_FILE_GATEWAY_MIN_WIRE_VERSION): Promise<VolumeFileGatewayHost[]> {
+  const fresh = freshGatewayHostSql(fingerprint, minVersion);
   const cols = { id: hosts.id, publicIp: hosts.publicIp, internalIp: hosts.internalIp, region: hosts.region };
   const warm = await db.selectDistinct(cols).from(volumeAttachments)
     .innerJoin(hosts, eq(hosts.id, volumeAttachments.hostId))
@@ -108,7 +120,7 @@ async function gatewayHosts(volumeId: string, fingerprint: string): Promise<Volu
 
 /** Streams `body`, erroring if it exceeds `limit`, and records whether the
  *  host ever pulled a byte (a request that was never read can be retried). */
-function boundedBody(body: ReadableStream<Uint8Array> | null, limit: number): { stream: ReadableStream<Uint8Array>; pulled: () => boolean; idle: AbortSignal; done: () => void } {
+export function boundedBody(body: ReadableStream<Uint8Array> | null, limit: number): { stream: ReadableStream<Uint8Array>; pulled: () => boolean; idle: AbortSignal; done: () => void } {
   let pulled = false;
   let seen = 0;
   const reader = body?.getReader();
@@ -137,7 +149,7 @@ function boundedBody(body: ReadableStream<Uint8Array> | null, limit: number): { 
   return { stream, pulled: () => pulled, idle: idleCtl.signal, done: () => clearTimeout(idleTimer) };
 }
 
-type GatewayCall = Omit<Parameters<typeof volumeFileRequest>[1], 'volumeId' | 'orgId' | 'namespace'>;
+export type GatewayCall = Omit<Parameters<typeof volumeFileRequest>[1], 'volumeId' | 'orgId' | 'namespace'>;
 
 /**
  * Send one operation to the first host that can serve it. A dial failure or a
@@ -146,7 +158,13 @@ type GatewayCall = Omit<Parameters<typeof volumeFileRequest>[1], 'volumeId' | 'o
  * replayed from a body that is gone.
  */
 async function callGateway(volume: Volume, fingerprint: string, call: GatewayCall, bodyPulled?: () => boolean): Promise<Response> {
-  const candidates = await gatewayHosts(volume.id, fingerprint);
+  return (await callGatewayOn(await gatewayHosts(volume.id, fingerprint), volume, fingerprint, call, bodyPulled)).res;
+}
+
+/** callGateway over an explicit candidate list; also reports which host answered. */
+export async function callGatewayOn(
+  candidates: VolumeFileGatewayHost[], volume: Volume, fingerprint: string, call: GatewayCall, bodyPulled?: () => boolean,
+): Promise<{ res: Response; host: VolumeFileGatewayHost }> {
   if (!candidates.length) throw new JuicefsGatewayUnavailableError('no_host');
   for (const host of candidates) {
     let res: Response;
@@ -164,13 +182,13 @@ async function callGateway(volume: Volume, fingerprint: string, call: GatewayCal
         continue;
       }
     }
-    return res;
+    return { res, host };
   }
   throw new JuicefsGatewayUnavailableError('exhausted');
 }
 
 /** Translate a non-2xx host response to the public error. */
-async function hostError(c: any, res: Response, extra: Record<string, unknown> = {}): Promise<Response> {
+export async function hostError(c: any, res: Response, extra: Record<string, unknown> = {}): Promise<Response> {
   const body = await res.json().catch(() => ({})) as Record<string, unknown>;
   const code = typeof body.code === 'string' ? body.code : '';
   const mapped = HOST_ERRORS[code];
@@ -182,50 +200,59 @@ async function hostError(c: any, res: Response, extra: Record<string, unknown> =
   return json(c, 502, { error: 'JuiceFS file operation failed', code: 'juicefs_file_gateway_error' });
 }
 
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 /**
- * Admit a direct write as one more read-write writer of the volume, under the
- * same organization lock and writer rules as a read-write attachment, and hold
+ * Admit one more read-write writer of the volume and record it as the write
+ * lease `leaseId`, expiring after `ttlMs`, under the same organization lock and
+ * writer rules as a read-write attachment. Callers run it inside their own
+ * transaction so whatever the lease guards is created atomically with it.
+ */
+export async function admitJuicefsWriterInTransaction(tx: Tx, volume: Volume, leaseId: string, ttlMs: number): Promise<void> {
+  await lockJuicefsVolumeOrgInTransaction(tx, volume.orgId);
+  const [locked] = await tx.select().from(volumes).where(eq(volumes.id, volume.id)).limit(1).for('update');
+  if (!locked || locked.deletedAt || locked.driver !== 'juicefs') throw new JuicefsVolumeLimitError('volume_not_found', 'volume not found');
+  if (locked.state !== 'available' || locked.deletionStartedAt) {
+    throw new JuicefsVolumeLimitError('juicefs_volume_lifecycle_busy', 'wait for the active JuiceFS lifecycle operation before writing to this volume');
+  }
+  if (locked.writeLocked || locked.snapshottingAt || locked.juicefsQuotaRecoveryState) {
+    throw new JuicefsVolumeLimitError('juicefs_write_locked', 'the volume is locked for a checkpoint, restore or quota repair; retry after it completes');
+  }
+  const limits = juicefsVolumeLimits(volume.orgId);
+  if (limits.emergencyWriteLock) throw new JuicefsVolumeLimitError('juicefs_emergency_write_lock', 'direct writes are disabled by the JuiceFS emergency write lock', 503);
+  if (!juicefsRwMountAdmissible(limits)) {
+    throw new JuicefsVolumeLimitError('juicefs_rw_mount_disabled', 'read-write JuiceFS access is disabled for this organization', 503);
+  }
+  await tx.delete(volumeWriteLeases).where(and(eq(volumeWriteLeases.volumeId, volume.id), sql`${volumeWriteLeases.expiresAt} <= NOW()`));
+  const [writers] = await tx.execute(sql`
+    SELECT
+      (SELECT count(*)::int FROM volume_attachments
+        WHERE volume_id = ${volume.id} AND mode = 'rw' AND detached_at IS NULL
+          AND state IN ('pending', 'attached', 'detaching')) AS attachments,
+      (SELECT count(*)::int FROM volume_write_leases
+        WHERE volume_id = ${volume.id} AND expires_at > NOW()) AS leases
+  `) as Array<{ attachments: number; leases: number }>;
+  const live = Number(writers?.attachments ?? 0) + Number(writers?.leases ?? 0);
+  // Same rule as a second read-write attachment: without the concurrent
+  // writers grant a volume has exactly one writer, and a direct write is one.
+  if (!limits.allowConcurrentWriters && live >= 1) {
+    throw new JuicefsVolumeLimitError('juicefs_concurrent_writers_unsupported',
+      'this volume already has a writer (a read-write attachment or another direct write). A second concurrent writer '
+      + 'is not admitted by default; detach the read-write sandbox, mount it read-only, or retry after the other write completes');
+  }
+  if (live + 1 > juicefsEffectiveRwAttachmentCap(limits)) {
+    throw new JuicefsVolumeLimitError('juicefs_rw_attachment_limit', `volume has reached its ${limits.juicefsVolumeMaxRwAttachments} read-write writer limit`);
+  }
+  await tx.insert(volumeWriteLeases).values({ id: leaseId, volumeId: volume.id, expiresAt: sql`NOW() + ${`${ttlMs} milliseconds`}::interval` as any });
+}
+
+/**
+ * Admit a direct write as one more read-write writer of the volume and hold
  * the lease for the life of `fn`.
  */
 export async function withJuicefsWriteLease<T>(volume: Volume, fn: () => Promise<T>): Promise<T> {
   const leaseId = `vwlease_${ulid()}`;
-  await db.transaction(async (tx) => {
-    await lockJuicefsVolumeOrgInTransaction(tx, volume.orgId);
-    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, volume.id)).limit(1).for('update');
-    if (!locked || locked.deletedAt || locked.driver !== 'juicefs') throw new JuicefsVolumeLimitError('volume_not_found', 'volume not found');
-    if (locked.state !== 'available' || locked.deletionStartedAt) {
-      throw new JuicefsVolumeLimitError('juicefs_volume_lifecycle_busy', 'wait for the active JuiceFS lifecycle operation before writing to this volume');
-    }
-    if (locked.writeLocked || locked.snapshottingAt || locked.juicefsQuotaRecoveryState) {
-      throw new JuicefsVolumeLimitError('juicefs_write_locked', 'the volume is locked for a checkpoint, restore or quota repair; retry after it completes');
-    }
-    const limits = juicefsVolumeLimits(volume.orgId);
-    if (limits.emergencyWriteLock) throw new JuicefsVolumeLimitError('juicefs_emergency_write_lock', 'direct writes are disabled by the JuiceFS emergency write lock', 503);
-    if (!juicefsRwMountAdmissible(limits)) {
-      throw new JuicefsVolumeLimitError('juicefs_rw_mount_disabled', 'read-write JuiceFS access is disabled for this organization', 503);
-    }
-    await tx.delete(volumeWriteLeases).where(and(eq(volumeWriteLeases.volumeId, volume.id), sql`${volumeWriteLeases.expiresAt} <= NOW()`));
-    const [writers] = await tx.execute(sql`
-      SELECT
-        (SELECT count(*)::int FROM volume_attachments
-          WHERE volume_id = ${volume.id} AND mode = 'rw' AND detached_at IS NULL
-            AND state IN ('pending', 'attached', 'detaching')) AS attachments,
-        (SELECT count(*)::int FROM volume_write_leases
-          WHERE volume_id = ${volume.id} AND expires_at > NOW()) AS leases
-    `) as Array<{ attachments: number; leases: number }>;
-    const live = Number(writers?.attachments ?? 0) + Number(writers?.leases ?? 0);
-    // Same rule as a second read-write attachment: without the concurrent
-    // writers grant a volume has exactly one writer, and a direct write is one.
-    if (!limits.allowConcurrentWriters && live >= 1) {
-      throw new JuicefsVolumeLimitError('juicefs_concurrent_writers_unsupported',
-        'this volume already has a writer (a read-write attachment or another direct write). A second concurrent writer '
-        + 'is not admitted by default; detach the read-write sandbox, mount it read-only, or retry after the other write completes');
-    }
-    if (live + 1 > juicefsEffectiveRwAttachmentCap(limits)) {
-      throw new JuicefsVolumeLimitError('juicefs_rw_attachment_limit', `volume has reached its ${limits.juicefsVolumeMaxRwAttachments} read-write writer limit`);
-    }
-    await tx.insert(volumeWriteLeases).values({ id: leaseId, volumeId: volume.id, expiresAt: new Date(Date.now() + LEASE_MS) });
-  });
+  await db.transaction((tx) => admitJuicefsWriterInTransaction(tx, volume, leaseId, LEASE_MS));
   const refresh = setInterval(() => {
     void db.update(volumeWriteLeases).set({ expiresAt: new Date(Date.now() + LEASE_MS) }).where(eq(volumeWriteLeases.id, leaseId))
       .catch((error) => console.error(`[juicefs-files] could not refresh write lease ${leaseId}: ${String(error)}`));
@@ -241,7 +268,7 @@ export async function withJuicefsWriteLease<T>(volume: Volume, fn: () => Promise
   }
 }
 
-function declaredLength(c: any): number | Response {
+export function declaredLength(c: any): number | Response {
   const raw = c.req.header('content-length');
   const n = raw === undefined ? NaN : Number(raw);
   if (!Number.isSafeInteger(n) || n < 0) return json(c, 411, { error: 'uploads require a valid Content-Length', code: 'length_required' });
@@ -251,7 +278,7 @@ function declaredLength(c: any): number | Response {
   return n;
 }
 
-function pathParam(input: string | undefined, allowEmpty: boolean): string {
+export function pathParam(input: string | undefined, allowEmpty: boolean): string {
   return validateRelativePath(input ?? '', { allowEmpty });
 }
 

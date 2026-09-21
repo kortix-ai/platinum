@@ -132,11 +132,14 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
   volumeId: string;
   orgId: string;
   namespace: string;
-  op: 'put' | 'get' | 'stat' | 'list' | 'mkdir' | 'delete' | 'copy' | 'move' | 'archive-put' | 'archive-get';
+  op: 'put' | 'get' | 'stat' | 'list' | 'mkdir' | 'delete' | 'copy' | 'move' | 'archive-put' | 'archive-get'
+    | 'mpu-create' | 'mpu-part' | 'mpu-complete' | 'mpu-abort';
   method: 'GET' | 'PUT' | 'POST' | 'DELETE';
   query?: Record<string, string | undefined>;
   body?: ReadableStream<Uint8Array> | null;
   contentLength?: number;
+  /** Extra non-identity headers (e.g. x-pt-sha256 for a multipart part). */
+  headers?: Record<string, string>;
   timeoutMs: number;
   /** Aborts the request too, e.g. an idle timer the caller renews. */
   signal?: AbortSignal;
@@ -148,6 +151,7 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) q.set(k, v);
   const headers: Record<string, string> = {
+    ...opts.headers,
     authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
     'x-pt-org': opts.orgId,
     'x-pt-namespace': opts.namespace,

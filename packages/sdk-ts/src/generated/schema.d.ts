@@ -164,6 +164,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/files/uploads/{uploadId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesUploadsUploadId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesIdFilesUploadsUploadId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/snapshots/{snapshotId}": {
         parameters: {
             query?: never;
@@ -708,6 +724,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/files/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesUploads"];
+        put?: never;
+        post: operations["postV1VolumesIdFilesUploads"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/snapshots": {
         parameters: {
             query?: never;
@@ -1140,6 +1172,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/files/uploads/{uploadId}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdFilesUploadsUploadIdComplete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/git/workspaces": {
         parameters: {
             query?: never;
@@ -1245,6 +1293,22 @@ export interface paths {
         };
         get?: never;
         put: operations["putV1SandboxesIdFilesAtomic"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/files/uploads/{uploadId}/parts/{partNumber}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["putV1VolumesIdFilesUploadsUploadIdPartsPartNumber"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1977,6 +2041,29 @@ export interface components {
             diff?: string;
             log?: string;
             branches?: string;
+        };
+        /** @description A resumable multipart upload into a JuiceFS volume. Parts are numbered from 0; part n covers bytes [n*part_size, min((n+1)*part_size, size_bytes)). */
+        VolumeUploadSession: {
+            upload_id: string;
+            path: string;
+            size_bytes: number;
+            part_size: number;
+            part_count: number;
+            /** @enum {string} */
+            state: "active" | "completing" | "completed" | "aborted" | "expired" | "failed";
+            /** @description Present on create and status. */
+            received_parts?: number[];
+            /** @description Present in listings. */
+            received_part_count?: number;
+            received_bytes?: number;
+            host_generation?: number;
+            created_at?: string;
+            expires_at: string;
+            deadline_at: string;
+            result?: {
+                sha256?: string | null;
+                completed_at?: string | null;
+            };
         };
         SharedVolumeFileEntry: {
             path: string;
@@ -2840,6 +2927,69 @@ export interface operations {
                         path: string;
                         deleted: number;
                         recursive: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1VolumesIdFilesUploadsUploadId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                uploadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeUploadSession"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1VolumesIdFilesUploadsUploadId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                uploadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        upload_id: string;
+                        state: string;
                     };
                 };
             };
@@ -4341,6 +4491,80 @@ export interface operations {
             };
         };
     };
+    getV1VolumesIdFilesUploads: {
+        parameters: {
+            query?: {
+                path?: string;
+                state?: "active" | "completing" | "completed" | "aborted" | "expired" | "failed" | "all";
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        uploads: components["schemas"]["VolumeUploadSession"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdFilesUploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                    size_bytes: number;
+                    /** @description A multiple of 1 MiB. Defaults to 32 MiB, grown so the file fits 10000 parts. The ceiling is also bounded by the control plane request-body limit. */
+                    part_size?: number;
+                    /** @description Whole-file SHA-256, verified on the host at complete. */
+                    sha256?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeUploadSession"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1VolumesIdSnapshots: {
         parameters: {
             query?: never;
@@ -5522,6 +5746,50 @@ export interface operations {
             };
         };
     };
+    postV1VolumesIdFilesUploadsUploadIdComplete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                uploadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    sha256?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        upload_id: string;
+                        path: string;
+                        size_bytes: number;
+                        sha256?: string;
+                        part_count: number;
+                        /** @enum {string} */
+                        quota_enforcement: "filesystem";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1VolumesIdGitWorkspaces: {
         parameters: {
             query?: never;
@@ -5821,6 +6089,51 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1VolumesIdFilesUploadsUploadIdPartsPartNumber: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-pt-part-sha256"?: string;
+            };
+            path: {
+                id: string;
+                uploadId: string;
+                partNumber: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        upload_id: string;
+                        part_number: number;
+                        size_bytes: number;
+                        sha256: string;
+                        received_parts: number;
+                        received_bytes: number;
+                        expires_at: string;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {

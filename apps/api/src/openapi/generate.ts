@@ -68,6 +68,12 @@ function tagFor(path: string): string {
 // "METHOD /path" summary, so this can go stale but never wrong. Only routes
 // whose behavior has been verified end-to-end get an entry.
 const SUMMARIES: Record<string, string> = {
+  'POST /v1/volumes/{id}/files/uploads':                                  'Start a resumable multipart upload (JuiceFS)',
+  'GET /v1/volumes/{id}/files/uploads':                                   'List multipart uploads (JuiceFS)',
+  'GET /v1/volumes/{id}/files/uploads/{uploadId}':                        'Get a multipart upload and its received parts',
+  'PUT /v1/volumes/{id}/files/uploads/{uploadId}/parts/{partNumber}':     'Upload one part',
+  'POST /v1/volumes/{id}/files/uploads/{uploadId}/complete':              'Complete a multipart upload',
+  'DELETE /v1/volumes/{id}/files/uploads/{uploadId}':                     'Abort a multipart upload',
   'POST /v1/sandboxes/{id}/exec':          'Run a command (argv, no shell)',
   'POST /v1/sandboxes/{id}/run-code':      'Run a code snippet (python | bash | node | sh)',
   'POST /v1/sandboxes/{id}/processes':                  'Start a managed process (outlives the request)',
