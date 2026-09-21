@@ -14,6 +14,7 @@ package main
 //   [BUG]  documents a real weakness; see the per-test comment for severity + fix.
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 const testBearer = "Bearer test-share-token"
@@ -293,4 +296,144 @@ func (zeroReader) Read(p []byte) (int, error) {
 		p[i] = 0
 	}
 	return len(p), nil
+}
+
+// --------------------------------------------------------------------------
+// [LOCK] The TOCTOU above, made deterministic. shareBeforeOpHook fires after the
+// request is admitted and before the op touches the path, i.e. exactly where a
+// racing guest wins. It swaps an ordinary in-share directory for a symlink to a
+// host dir. No op may then read, write or delete through it.
+// --------------------------------------------------------------------------
+func TestShare_ComponentSwappedToSymlinkMidRequestIsNotFollowed(t *testing.T) {
+	cases := []struct {
+		name, method, op, path string
+		query                  []string
+		check                  func(t *testing.T, outside string, resp *http.Response)
+	}{
+		{"put", "POST", "put", "swap/implant.txt", nil, func(t *testing.T, outside string, _ *http.Response) {
+			if _, err := os.Stat(filepath.Join(outside, "implant.txt")); err == nil {
+				t.Fatalf("put ESCAPED: created %s/implant.txt", outside)
+			}
+		}},
+		{"put nested", "POST", "put", "swap/deeper/implant.txt", nil, func(t *testing.T, outside string, _ *http.Response) {
+			if _, err := os.Stat(filepath.Join(outside, "deeper")); err == nil {
+				t.Fatalf("put ESCAPED: created %s/deeper", outside)
+			}
+		}},
+		{"get", "GET", "get", "swap/secret.txt", nil, func(t *testing.T, _ string, resp *http.Response) {
+			b, _ := io.ReadAll(resp.Body)
+			if strings.Contains(string(b), "TOPSECRET") {
+				t.Fatalf("get ESCAPED: read host file through swapped symlink: %q", b)
+			}
+		}},
+		{"delete recursive", "DELETE", "delete", "swap/victim", []string{"recursive=1"}, func(t *testing.T, outside string, _ *http.Response) {
+			if _, err := os.Stat(filepath.Join(outside, "victim", "keep")); err != nil {
+				t.Fatalf("delete ESCAPED: removed host tree %s/victim: %v", outside, err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, shareRoot := newShareEnv(t)
+			outside := t.TempDir()
+			if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("TOPSECRET-HOST-DATA"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(outside, "victim"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(outside, "victim", "keep"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			swap := filepath.Join(shareRoot, "swap")
+			if err := os.Mkdir(swap, 0o775); err != nil {
+				t.Fatal(err)
+			}
+			shareBeforeOpHook = func(string) {
+				if err := os.Remove(swap); err != nil {
+					t.Errorf("hook remove: %v", err)
+				}
+				if err := os.Symlink(outside, swap); err != nil {
+					t.Errorf("hook symlink: %v", err)
+				}
+			}
+			t.Cleanup(func() { shareBeforeOpHook = nil })
+
+			resp := shareReq(t, srv, tc.method, tc.op, tc.path, strings.NewReader("pwned"), tc.query...)
+			defer resp.Body.Close()
+			tc.check(t, outside, resp)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("want 400 (escapes share root), got %d", resp.StatusCode)
+			}
+		})
+	}
+}
+
+// [LOCK] Symlinks that stay inside the share keep working after the move to
+// fd-relative resolution.
+func TestShare_InShareSymlinkStillResolves(t *testing.T) {
+	srv, shareRoot := newShareEnv(t)
+	if err := os.MkdirAll(filepath.Join(shareRoot, "real"), 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shareRoot, "real", "f.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(shareRoot, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	resp := shareReq(t, srv, "GET", "get", "alias/f.txt", nil)
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(b) != "hello" {
+		t.Fatalf("in-share symlink read: status=%d body=%q", resp.StatusCode, b)
+	}
+	put := shareReq(t, srv, "POST", "put", "alias/sub/g.txt", strings.NewReader("w"))
+	put.Body.Close()
+	if put.StatusCode != http.StatusOK {
+		t.Fatalf("in-share symlink put: status=%d", put.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(shareRoot, "real", "sub", "g.txt")); err != nil {
+		t.Fatalf("in-share symlink put did not land under real/: %v", err)
+	}
+	for _, q := range [][2]string{{"stat", "alias/f.txt"}, {"list", "alias"}} {
+		r := shareReq(t, srv, "GET", q[0], q[1], nil)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s: status=%d", q[0], q[1], r.StatusCode)
+		}
+	}
+	del := shareReq(t, srv, "DELETE", "delete", "real", nil, "recursive=1")
+	del.Body.Close()
+	if _, err := os.Stat(filepath.Join(shareRoot, "real")); err == nil || del.StatusCode != http.StatusOK {
+		t.Fatalf("recursive delete: status=%d, real/ still present=%v", del.StatusCode, err == nil)
+	}
+}
+
+// [LOCK] The fallback used where openat2 is unavailable refuses any symlink
+// component outright, in-share or not.
+func TestShare_NoFollowWalkRefusesSymlinkComponent(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	rootFd, err := openShareRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(rootFd)
+	for _, comps := range [][]string{{"link"}, {"link", "x"}} {
+		fd, err := openNoFollowWalk(rootFd, comps, unix.O_CREAT|unix.O_WRONLY|unix.O_CLOEXEC, 0o644)
+		if err == nil {
+			unix.Close(fd)
+			t.Fatalf("walk %v: opened through a symlink", comps)
+		}
+		if !errors.Is(err, errShareEscape) {
+			t.Fatalf("walk %v: want errShareEscape, got %v", comps, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(outside, "x")); err == nil {
+		t.Fatal("walk created a file outside the root")
+	}
 }
