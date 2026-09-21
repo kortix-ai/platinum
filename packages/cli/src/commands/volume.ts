@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
@@ -16,20 +17,40 @@ function bunStreamingIO(): BunStreamingIO {
   return runtime;
 }
 
-function lifecycleHeaders(key?: string, required = false): Record<string, string> {
+function lifecycleHeaders(key?: string): Record<string, string> {
+  // One key per command run, minted before any I/O when the caller passes
+  // none. The CLI never retries a request, so the key covers exactly one
+  // request; lifecycleRequest() prints it if the outcome is unknown so the
+  // command can be rerun with --idempotency-key to recover the same operation.
+  // The server ignores the header for Local and object-FUSE volumes.
   const value = key?.trim();
-  // Mixed volume commands preserve Local/object-FUSE behavior and omit an
-  // absent header. Unambiguously Git commands require a caller-retained key;
-  // JuiceFS volume endpoints reject a missing key before side effects once
-  // they resolve driver=juicefs. Never mint a process-local fallback.
-  if (!value) {
-    if (required) throw new Error('--idempotency-key is required for this JuiceFS/Git lifecycle mutation; reuse it after a lost response');
-    return {};
-  }
+  if (key !== undefined && !value) throw new Error('--idempotency-key must not be empty');
+  if (!value) return { 'idempotency-key': randomUUID() };
   if (value.length < 8 || value.length > 255 || !/^[A-Za-z0-9:_.-]+$/.test(value)) {
     throw new Error('--idempotency-key must be 8-255 characters from A-Z a-z 0-9 : _ . -');
   }
   return { 'idempotency-key': value };
+}
+
+/** Send one lifecycle mutation. When the key was minted here and the outcome
+ * is unknown (network failure or 5xx), print it: rerunning with
+ * --idempotency-key <key> recovers the same operation instead of starting a
+ * second one. */
+async function lifecycleRequest(ctx: any, method: string, path: string, opts: { body?: unknown; idempotencyKey?: string }): Promise<any> {
+  return sendLifecycle(ctx, method, path, opts.body, lifecycleHeaders(opts.idempotencyKey), opts.idempotencyKey === undefined);
+}
+
+async function sendLifecycle(ctx: any, method: string, path: string, body: unknown, headers: Record<string, string>, minted: boolean): Promise<any> {
+  try {
+    return await ctx.client.request(method, path, { body, headers });
+  } catch (e: any) {
+    const status = typeof e?.status === 'number' ? e.status : 0;
+    if (minted && (status === 0 || status >= 500)) {
+      const key = headers['idempotency-key'];
+      note(ctx, `idempotency key: ${key} (rerun with --idempotency-key ${key} to recover this same request)`);
+    }
+    throw e;
+  }
 }
 
 /** The durable control-plane fence remains active. This is deliberately
@@ -149,7 +170,7 @@ const create = defineCommand({
     driver: { type: 'string', description: 'local, object_fuse, or juicefs (never inferred from shared)' },
     size: { type: 'string', required: true, description: 'Capacity in GiB (2^30 bytes); the wire field keeps its legacy size_gb name' },
     'inode-quota': { type: 'string', description: 'Required logical inode hard quota for --driver juicefs' },
-    'idempotency-key': { type: 'string', description: 'Reuse only to recover this same create request' },
+    'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same create request' },
     wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' },
     'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
     'mount-path': { type: 'string', description: 'Guest mount path (default /mnt/data)' },
@@ -174,7 +195,7 @@ const create = defineCommand({
     if (args['mount-path']) body.mount_path = args['mount-path'];
     if (args.sandbox) body.sandbox_id = args.sandbox;
     if (args.host) body.host_id = args.host;
-    await renderVolumeLifecycle(ctx, await ctx.client.request('POST', '/v1/volumes', { body, headers: lifecycleHeaders(args['idempotency-key'], args.driver === 'juicefs') }), args.wait === true, args['timeout-ms']);
+    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', '/v1/volumes', { body, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
   }),
 });
 const attach = defineCommand({
@@ -186,7 +207,7 @@ const attach = defineCommand({
     'mount-path': { type: 'string', description: 'Guest mount path (default /mnt/data)' },
     subpath: { type: 'string', description: 'Relative subdirectory (Shared Volume only)' },
     mode: { type: 'string', default: 'rw', description: 'rw or ro (Shared Volume only)' },
-    'idempotency-key': { type: 'string', description: 'Reuse only to recover this same attach request' },
+    'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same attach request' },
     wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' },
     'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
   },
@@ -195,17 +216,17 @@ const attach = defineCommand({
     if (args['mount-path']) body.mount_path = args['mount-path'];
     if (args.subpath) body.subpath = args.subpath;
     if (args.mode) body.mode = args.mode;
-    await renderVolumeLifecycle(ctx, await ctx.client.request('POST', `/v1/volumes/${args.id}/attach`, { body, headers: lifecycleHeaders(args['idempotency-key']) }), args.wait === true, args['timeout-ms']);
+    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/attach`, { body, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
   }),
 });
 const detach = defineCommand({
   meta: { name: 'detach', description: 'Detach a volume from its sandbox.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, sandbox: { type: 'string', description: 'Required when a Shared Volume has multiple attachments' }, 'mount-path': { type: 'string', description: 'Required with --sandbox for a specific attachment' }, 'idempotency-key': { type: 'string', description: 'Reuse only to recover this same detach request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, sandbox: { type: 'string', description: 'Required when a Shared Volume has multiple attachments' }, 'mount-path': { type: 'string', description: 'Required with --sandbox for a specific attachment' }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same detach request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
     if (args.sandbox) body.sandbox_id = args.sandbox;
     if (args['mount-path']) body.mount_path = args['mount-path'];
-    await renderVolumeLifecycle(ctx, await ctx.client.request('POST', `/v1/volumes/${args.id}/detach`, { body, headers: lifecycleHeaders(args['idempotency-key']) }), args.wait === true, args['timeout-ms']);
+    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/detach`, { body, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
   }),
 });
 const rename = defineCommand({
@@ -216,7 +237,7 @@ const rename = defineCommand({
 
 const resize = defineCommand({
   meta: { name: 'resize', description: 'Change a Shared Volume size cap; JuiceFS returns a durable operation.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, size: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Reuse only to recover this same resize request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, size: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same resize request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
   run: handler(async (ctx, args) => {
     const size = Number(args.size);
     if (!Number.isSafeInteger(size) || size < 1) throw new Error('size must be a positive integer GiB value');
@@ -229,14 +250,14 @@ const resize = defineCommand({
         throw new Error(`size ${size} GiB exceeds the ${maxGib} GiB maximum for this organization (see: pt volume limits)`);
       }
     }
-    await renderVolumeLifecycle(ctx, await ctx.client.request('POST', `/v1/volumes/${args.id}/resize`, { body: { size_gb: size }, headers: lifecycleHeaders(args['idempotency-key']) }), args.wait === true, args['timeout-ms']);
+    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/resize`, { body: { size_gb: size }, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
   }),
 });
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a volume.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Reuse only to recover this same delete request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same delete request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('DELETE', `/v1/volumes/${args.id}`, { headers: lifecycleHeaders(args['idempotency-key']) });
+    const result = await lifecycleRequest(ctx, 'DELETE', `/v1/volumes/${args.id}`, { idempotencyKey: args['idempotency-key'] });
     if (result?.kind) return renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
     note(ctx, paint.green('✓') + (result?.state === 'deleting'
       ? ` deletion requested for ${args.id}; object reaping is in progress`
@@ -257,25 +278,25 @@ const snapshotsList = defineCommand({
 });
 const snapshotsCreate = defineCommand({
   meta: { name: 'create', description: 'Create a checkpoint. JuiceFS returns a durable operation after an exact guest fsfreeze and host bind-remount read-only barrier.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Reuse only to recover this same checkpoint request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same checkpoint request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('POST', `/v1/volumes/${args.id}/snapshots`, { body: {}, headers: lifecycleHeaders(args['idempotency-key']) });
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/snapshots`, { body: {}, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
 const snapshotsRestore = defineCommand({
   meta: { name: 'restore', description: 'Restore a checkpoint. JuiceFS restore always forks a new volume; it never overwrites the source.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true }, name: { type: 'string', description: 'Optional name for the new JuiceFS fork volume' }, 'idempotency-key': { type: 'string', description: 'Reuse only to recover this same restore request' }, wait: { type: 'boolean', description: 'Wait for the returned JuiceFS restore-fork operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true }, name: { type: 'string', description: 'Optional name for the new JuiceFS fork volume' }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same restore request' }, wait: { type: 'boolean', description: 'Wait for the returned JuiceFS restore-fork operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('POST', `/v1/volumes/${args.id}/snapshots/${args.snapshot}/restore`, { body: args.name ? { name: args.name } : {}, headers: lifecycleHeaders(args['idempotency-key']) });
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/snapshots/${args.snapshot}/restore`, { body: args.name ? { name: args.name } : {}, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
 const snapshotsDelete = defineCommand({
   meta: { name: 'rm', description: 'Delete an explicit volume snapshot (irreversible).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Reuse only to recover this same checkpoint delete request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same checkpoint delete request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('DELETE', `/v1/volumes/${args.id}/snapshots/${args.snapshot}`, { headers: lifecycleHeaders(args['idempotency-key']) });
+    const result = await lifecycleRequest(ctx, 'DELETE', `/v1/volumes/${args.id}/snapshots/${args.snapshot}`, { idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
@@ -286,9 +307,9 @@ const snapshots = defineCommand({
 
 const usageReconcile = defineCommand({
   meta: { name: 'reconcile', description: 'Queue read-only JuiceFS logical-byte and inode reconciliation.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Reuse only to recover this same reconciliation request' }, wait: { type: 'boolean', description: 'Wait for the returned operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same reconciliation request' }, wait: { type: 'boolean', description: 'Wait for the returned operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('POST', `/v1/volumes/${args.id}/usage/reconcile`, { body: {}, headers: lifecycleHeaders(args['idempotency-key']) });
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/usage/reconcile`, { body: {}, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
@@ -304,23 +325,22 @@ const syncStatus = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/sync`), ctx.output)),
 });
 const syncBarrier = defineCommand({
-  meta: { name: 'barrier', description: 'Take a durability barrier and print its receipt. Requires --idempotency-key; reuse it to recover the same receipt.' },
+  meta: { name: 'barrier', description: 'Take a durability barrier and print its receipt with the idempotency_key it used; rerun with --idempotency-key <that key> to recover the same receipt.' },
   args: {
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: true },
-    'idempotency-key': { type: 'string', description: 'Required. Keep it: a retry must recover THIS receipt, not take a second one' },
+    'idempotency-key': { type: 'string', description: 'Optional (one is generated per run and printed). Resend it to recover THIS receipt instead of taking a second one' },
     wait: { type: 'boolean', description: 'Poll until the receipt settles or the local timeout elapses' },
     'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
   },
   run: handler(async (ctx, args) => {
-    if (!args['idempotency-key']?.trim()) {
-      throw new Error('--idempotency-key is required for a durability barrier; keep it and resend it to recover the same receipt');
-    }
-    const receipt = await ctx.client.request('POST', `/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers`, {
-      body: {}, headers: lifecycleHeaders(args['idempotency-key'], true),
-    }) as Record<string, unknown>;
-    if (args.wait !== true || receipt.state !== 'pending') return render(receipt, ctx.output);
-    render(await waitForVolumeBarrier(ctx, args.id, String(receipt.barrier_id), args['timeout-ms'] ? Number(args['timeout-ms']) : 60_000), ctx.output);
+    // The key is part of the receipt's identity: print it with the receipt so
+    // a rerun with --idempotency-key recovers this same receipt.
+    const headers = lifecycleHeaders(args['idempotency-key']);
+    const idempotency_key = headers['idempotency-key'];
+    const receipt = await sendLifecycle(ctx, 'POST', `/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers`, {}, headers, args['idempotency-key'] === undefined) as Record<string, unknown>;
+    if (args.wait !== true || receipt.state !== 'pending') return render({ ...receipt, idempotency_key }, ctx.output);
+    render({ ...(await waitForVolumeBarrier(ctx, args.id, String(receipt.barrier_id), args['timeout-ms'] ? Number(args['timeout-ms']) : 60_000) as Record<string, unknown>), idempotency_key }, ctx.output);
   }),
 });
 const syncReceipt = defineCommand({
@@ -381,13 +401,13 @@ const gitProjectMerges = defineCommand({ meta: { name: 'merges', description: 'L
 const gitProjectUsageReconcile = defineCommand({
   meta: { name: 'reconcile', description: 'Queue observe-only canonical Git project hard-quota usage reconciliation.' },
   args: { ...GLOBAL_ARGS, project: { type: 'positional', required: true }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
-  run: handler(async (ctx, args) => { const result = await ctx.client.request('POST', `/v1/git-projects/${args.project}/usage/reconcile`, { body: {}, headers: lifecycleHeaders(args['idempotency-key'], true) }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
+  run: handler(async (ctx, args) => { const result = await lifecycleRequest(ctx, 'POST', `/v1/git-projects/${args.project}/usage/reconcile`, { body: {}, idempotencyKey: args['idempotency-key'] }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
 });
 const gitProjectDelete = defineCommand({
   meta: { name: 'delete', description: 'Purge a canonical Git project after all workspaces are deleted; host receipt proves quota release.' },
   args: { ...GLOBAL_ARGS, project: { type: 'positional', required: true }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('DELETE', `/v1/git-projects/${args.project}`, { body: {}, headers: lifecycleHeaders(args['idempotency-key'], true) });
+    const result = await lifecycleRequest(ctx, 'DELETE', `/v1/git-projects/${args.project}`, { body: {}, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
@@ -395,7 +415,7 @@ const gitProjectMerge = defineCommand({
   meta: { name: 'merge', description: 'Request a durable host-side project merge.' },
   args: { ...GLOBAL_ARGS, project: { type: 'positional', required: true }, source: { type: 'string', required: true }, target: { type: 'string', required: true }, 'expected-target': { type: 'string' }, message: { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('POST', `/v1/git-projects/${args.project}/merge`, { body: { source_branch: args.source, target_branch: args.target, ...(args['expected-target'] ? { expected_target: args['expected-target'] } : {}), ...(args.message ? { message: args.message } : {}) }, headers: lifecycleHeaders(args['idempotency-key'], true) });
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/git-projects/${args.project}/merge`, { body: { source_branch: args.source, target_branch: args.target, ...(args['expected-target'] ? { expected_target: args['expected-target'] } : {}), ...(args.message ? { message: args.message } : {}) }, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
@@ -404,7 +424,7 @@ const gitWorkspaceCreate = defineCommand({
   meta: { name: 'create', description: 'Create a Git workspace export. Guests receive project files, not .git or a remote.' },
   args: { ...GLOBAL_ARGS, volume: { type: 'positional', required: true }, project: { type: 'string', required: true }, sandbox: { type: 'string', required: true }, branch: { type: 'string' }, 'base-commit': { type: 'string' }, 'mount-path': { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
   run: handler(async (ctx, args) => {
-    const result = await ctx.client.request('POST', `/v1/volumes/${resourceIdSegment(args.volume, 'volume id')}/git/workspaces`, { body: { project_id: args.project, sandbox_id: args.sandbox, ...(args.branch ? { branch: args.branch } : {}), ...(args['base-commit'] ? { base_commit: args['base-commit'] } : {}), ...(args['mount-path'] ? { mount_path: args['mount-path'] } : {}) }, headers: lifecycleHeaders(args['idempotency-key'], true) });
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${resourceIdSegment(args.volume, 'volume id')}/git/workspaces`, { body: { project_id: args.project, sandbox_id: args.sandbox, ...(args.branch ? { branch: args.branch } : {}), ...(args['base-commit'] ? { base_commit: args['base-commit'] } : {}), ...(args['mount-path'] ? { mount_path: args['mount-path'] } : {}) }, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
@@ -418,17 +438,17 @@ const gitWorkspaceCheckpointsList = defineCommand({ meta: { name: 'list', descri
 const gitWorkspaceCheckpoint = defineCommand({
   meta: { name: 'checkpoint', description: 'Stage and checkpoint guest file changes through a durable host operation.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'expected-head': { type: 'string' }, message: { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
-  run: handler(async (ctx, args) => { const result = await ctx.client.request('POST', `/v1/git-workspaces/${args.id}/checkpoints`, { body: { ...(args['expected-head'] ? { expected_head: args['expected-head'] } : {}), ...(args.message ? { message: args.message } : {}) }, headers: lifecycleHeaders(args['idempotency-key'], true) }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
+  run: handler(async (ctx, args) => { const result = await lifecycleRequest(ctx, 'POST', `/v1/git-workspaces/${args.id}/checkpoints`, { body: { ...(args['expected-head'] ? { expected_head: args['expected-head'] } : {}), ...(args.message ? { message: args.message } : {}) }, idempotencyKey: args['idempotency-key'] }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
 });
 const gitWorkspaceRestore = defineCommand({
   meta: { name: 'restore', description: 'Restore a Git workspace to an immutable checkpoint.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, checkpoint: { type: 'positional', required: true }, 'expected-head': { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
-  run: handler(async (ctx, args) => { const result = await ctx.client.request('POST', `/v1/git-workspaces/${args.id}/restore`, { body: { checkpoint_id: args.checkpoint, ...(args['expected-head'] ? { expected_head: args['expected-head'] } : {}) }, headers: lifecycleHeaders(args['idempotency-key'], true) }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
+  run: handler(async (ctx, args) => { const result = await lifecycleRequest(ctx, 'POST', `/v1/git-workspaces/${args.id}/restore`, { body: { checkpoint_id: args.checkpoint, ...(args['expected-head'] ? { expected_head: args['expected-head'] } : {}) }, idempotencyKey: args['idempotency-key'] }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
 });
 const gitWorkspaceDelete = defineCommand({
   meta: { name: 'rm', description: 'Delete or retain a Git workspace after the attachment fence detaches it.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'retention-days': { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
-  run: handler(async (ctx, args) => { const retention = args['retention-days'] === undefined ? undefined : Number(args['retention-days']); if (retention !== undefined && (!Number.isSafeInteger(retention) || retention < 0 || retention > 365)) throw new Error('--retention-days must be an integer from 0 through 365'); const result = await ctx.client.request('DELETE', `/v1/git-workspaces/${args.id}`, { body: retention === undefined ? {} : { retention_days: retention }, headers: lifecycleHeaders(args['idempotency-key'], true) }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
+  run: handler(async (ctx, args) => { const retention = args['retention-days'] === undefined ? undefined : Number(args['retention-days']); if (retention !== undefined && (!Number.isSafeInteger(retention) || retention < 0 || retention > 365)) throw new Error('--retention-days must be an integer from 0 through 365'); const result = await lifecycleRequest(ctx, 'DELETE', `/v1/git-workspaces/${args.id}`, { body: retention === undefined ? {} : { retention_days: retention }, idempotencyKey: args['idempotency-key'] }); await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']); }),
 });
 const gitWorkspaces = defineCommand({ meta: { name: 'workspaces', description: 'Create, inspect, checkpoint, restore, and delete Git workspace exports.' }, subCommands: { create: gitWorkspaceCreate, get: gitWorkspaceGet, status: gitWorkspaceRead('status'), diff: gitWorkspaceRead('diff'), log: gitWorkspaceRead('log'), branches: gitWorkspaceRead('branches'), checkpoints: defineCommand({ meta: { name: 'checkpoints', description: 'List Git checkpoints.' }, subCommands: { list: gitWorkspaceCheckpointsList, ls: gitWorkspaceCheckpointsList } }), checkpoint: gitWorkspaceCheckpoint, restore: gitWorkspaceRestore, rm: gitWorkspaceDelete, delete: gitWorkspaceDelete } });
 const git = defineCommand({ meta: { name: 'git', description: 'Development-gated Git workspaces over JuiceFS; repository internals stay hidden.' }, subCommands: { projects: gitProjects, workspaces: gitWorkspaces } });

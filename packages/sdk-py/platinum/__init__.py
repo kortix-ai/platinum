@@ -30,6 +30,7 @@ import json as _json
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast
 
@@ -132,19 +133,29 @@ def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
 
 
 def _volume_idempotency_headers(idempotency_key: Optional[str] = None) -> dict[str, str]:
-    """Return a caller-owned lifecycle key, never a process-local fallback.
+    """Return the lifecycle ``idempotency-key`` header for ONE logical call.
 
-    JuiceFS/Git routes reject an absent header, which makes the caller retain
-    the only safe retry identity across process restarts and lost responses.
-    Local/object-FUSE callers may omit it and preserve their existing API
-    behavior without an invented key.
+    Without a caller key the SDK mints one (``uuid.uuid4()``) before any I/O.
+    The SDK never retries a request itself, so that key is sent exactly once;
+    if the call fails, ``request`` attaches it to the raised error as
+    ``err.idempotency_key`` so the caller can resend it and recover the same
+    durable operation. A caller-supplied key wins and is sent as given
+    (trimmed). The server ignores the header for Local and object-FUSE volumes.
     """
     if idempotency_key is None:
-        return {}
+        return {"idempotency-key": str(uuid.uuid4())}
     key = idempotency_key.strip()
     if not key:
         raise ValueError("idempotency_key must not be empty")
     return {"idempotency-key": key}
+
+
+def _attach_idempotency_key(error: "PlatinumError", headers: Optional[Dict[str, str]]) -> None:
+    """Keep the key a failed request carried on its error, so a key the SDK
+    minted is never lost together with the response."""
+    key = (headers or {}).get("idempotency-key")
+    if key and error.idempotency_key is None:
+        error.idempotency_key = key
 
 
 class PlatinumError(Exception):
@@ -161,6 +172,12 @@ class PlatinumError(Exception):
         self.status = status
         self.body = body
         self.code = code
+        #: The Idempotency-Key the failed request carried (volume lifecycle
+        #: calls always send one, minted by the SDK when you pass none). When
+        #: the outcome is unknown (lost response, timeout, 5xx), resend the call
+        #: with ``idempotency_key=err.idempotency_key`` to recover the same
+        #: operation.
+        self.idempotency_key: Optional[str] = None
 
 
 class ValidationError(PlatinumError):
@@ -399,20 +416,24 @@ class Platinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         try:
-            r = self._http.request(method, self.api_url + path, **kwargs)
-        except httpx.TimeoutException as e:
-            raise PlatinumTimeoutError(
-                None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-        except httpx.HTTPError as e:
-            raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-        if r.status_code >= 400:
             try:
-                body: Any = r.json()
-            except Exception:
-                body = r.text
-            ra = r.headers.get("retry-after")
-            retry_after = int(ra) if ra and ra.isdigit() else None
-            raise _error_from_response(method, path, r.status_code, body, retry_after)
+                r = self._http.request(method, self.api_url + path, **kwargs)
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(
+                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+            if r.status_code >= 400:
+                try:
+                    body: Any = r.json()
+                except Exception:
+                    body = r.text
+                ra = r.headers.get("retry-after")
+                retry_after = int(ra) if ra and ra.isdigit() else None
+                raise _error_from_response(method, path, r.status_code, body, retry_after)
+        except PlatinumError as e:
+            _attach_idempotency_key(e, headers)
+            raise
         if raw:
             return r.content
         try:
@@ -666,6 +687,16 @@ class _Webhooks:
             "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
 
+def _created_volume_id(name: str, created: dict[str, Any], operation: dict[str, Any]) -> str:
+    """The volume a finished create operation produced, or raise if it failed."""
+    if operation.get("state") != "succeeded":
+        detail = f": {operation['error']}" if operation.get("error") else ""
+        raise PlatinumError(0, operation,
+                            f"volume {name}: create operation {operation.get('id')} ended {operation.get('state')}{detail}",
+                            "volume_create_failed")
+    return cast(str, operation.get("volume_id") or created["id"])
+
+
 class _Volumes:
     """Named Local and Shared Volumes.
 
@@ -673,6 +704,13 @@ class _Volumes:
     object-storage-backed, may attach to multiple sandboxes, and are not
     database/POSIX-transaction storage. Shared operations need the server's
     per-org rollout flag in addition to the main volumes flag.
+
+    Every lifecycle mutation carries an Idempotency-Key. The SDK mints one per
+    call when you pass none, and reuses it for that call (the SDK itself never
+    retries). If the call fails, the key it sent is on the error as
+    ``err.idempotency_key``; resend it to recover the same operation. Pass your
+    own ``idempotency_key`` when a retry must stay safe across a process
+    restart or from your own application-level retry loop.
     """
 
     def __init__(self, client: "Platinum"):
@@ -699,6 +737,37 @@ class _Volumes:
                                               "inode_quota": inode_quota, "mount_path": mount_path,
                                               "sandbox_id": sandbox_id, "host_id": host_id}),
                                headers=_volume_idempotency_headers(idempotency_key)))
+
+    def get_or_create(self, name: str, *, type: str = "local", driver: Optional[str] = None,
+                      size_gb: Optional[int] = None, size_gib: Optional[int] = None,
+                      inode_quota: Optional[int] = None, mount_path: Optional[str] = None,
+                      sandbox_id: Optional[str] = None, host_id: Optional[str] = None,
+                      idempotency_key: Optional[str] = None, timeout: float = 60.0) -> dict[str, Any]:
+        """Return the volume named ``name``, creating it if none exists.
+
+        Names are unique per organization, so the name is the identity: a
+        concurrent creator that wins the race (409 ``duplicate_name``) resolves
+        to its volume rather than an error. A JuiceFS create is waited on until
+        its durable operation finishes (``timeout`` seconds); a failed one
+        raises. An existing volume is returned as it is, whatever its state.
+        """
+        try:
+            return self.get_by_name(name)
+        except NotFoundError:
+            pass
+        try:
+            created = self.create(name, type=type, driver=driver, size_gb=size_gb, size_gib=size_gib,
+                                  inode_quota=inode_quota, mount_path=mount_path, sandbox_id=sandbox_id,
+                                  host_id=host_id, idempotency_key=idempotency_key)
+        except ConflictError as e:
+            if e.code != "duplicate_name":
+                raise
+            return self.get_by_name(name)
+        operation_id = created.get("operation_id")
+        if not isinstance(operation_id, str):
+            return created
+        operation = self.wait_operation(operation_id, timeout=timeout)
+        return self.get(_created_volume_id(name, created, operation))
 
     def limits(self) -> dict[str, Any]:
         """The effective capacity policy for this organization.
@@ -809,23 +878,26 @@ class _Volumes:
         """
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
 
-    def barrier(self, volume_id: str, *, idempotency_key: str) -> dict[str, Any]:
+    def barrier(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Take a durability barrier and return its receipt.
 
-        The key is REQUIRED and is never invented for you: a receipt is
-        something you keep and quote later, so a lost response has to recover
-        the SAME receipt instead of taking a second one covering a different
-        instant.
+        A receipt is something you keep and quote later, so a lost response
+        has to recover the SAME receipt instead of taking a second one covering
+        a different instant: resend the same key. Pass ``idempotency_key`` to
+        choose it yourself (store it first if a retry must survive a restart).
+        Without one the SDK mints a key; the receipt returns it as
+        ``idempotency_key``, and if the call fails it is on the error as
+        ``err.idempotency_key``.
 
         A ``pending`` receipt is not a failure — poll it with
         :meth:`get_barrier`. An ``uncertain`` one means the check could not be
         completed; it is neither success nor failure, and taking another
         barrier will not turn it into either.
         """
-        if not idempotency_key or not idempotency_key.strip():
-            raise ValueError("idempotency_key is required for a durability barrier; keep it and resend it to recover the same receipt")
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
-                               json={}, headers=_volume_idempotency_headers(idempotency_key)))
+        headers = _volume_idempotency_headers(idempotency_key)
+        receipt = cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+                               json={}, headers=headers))
+        return {**receipt, "idempotency_key": headers["idempotency-key"]}
 
     def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
         """Read one barrier receipt; the server-side wait is capped at 5 s."""

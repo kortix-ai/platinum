@@ -68,8 +68,12 @@ export type JuicefsOperationKind =
   | 'git_project_usage'
   | 'git_project_delete';
 
-/** Pass a caller-owned key again only when recovering the same logical mutation.
- * Persist it before transport I/O: the SDK never generates retry identities. */
+/** Optional. Without a key the SDK mints one (a random UUID) per call; the SDK
+ * performs no retries of its own, so that key covers exactly one request. When
+ * that request fails, the key it sent is on the error as
+ * {@link PlatinumError.idempotencyKey}: resend it to recover the same durable
+ * operation instead of starting a second one. Pass your own key when a retry
+ * must stay safe across a process restart or from your own retry loop. */
 export interface VolumeIdempotencyOptions { idempotencyKey?: string; }
 
 export interface JuicefsVolumeOperation {
@@ -393,6 +397,16 @@ export interface VolumeBarrierAttachment {
   reason?: string | null;
 }
 
+/** Options for the low-level {@link Platinum.request}. */
+export interface RequestOptions {
+  timeoutMs?: number;
+  rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData;
+  rawResponse?: boolean;
+  query?: Record<string, string | number | boolean | undefined>;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
 /**
  * A DURABILITY BARRIER RECEIPT.
  *
@@ -607,14 +621,35 @@ function sharedVolumeContentLength(
 }
 
 function volumeIdempotencyHeaders(opts?: VolumeIdempotencyOptions): Record<string, string> {
-  // Public methods cannot persist an intent before transport I/O. Never mint
-  // a process-local fallback: the API rejects a missing key for JuiceFS/Git,
-  // while local/object-FUSE callers retain their existing no-header behavior.
-  // A caller that needs JuiceFS/Git semantics must provide and retain one key.
-  if (opts?.idempotencyKey === undefined) return {};
+  // One key per logical call, created before the first byte is sent. The SDK
+  // never retries a request itself, so the key is sent exactly once; if the
+  // call fails, request() attaches it to the error so the caller can resend
+  // it and recover the same durable operation. A caller-supplied key wins and
+  // is sent as given (trimmed). The server ignores the header for Local and
+  // object-FUSE volumes, so always sending one changes nothing there.
+  if (opts?.idempotencyKey === undefined) {
+    const minted = mintIdempotencyKey();
+    return minted ? { 'idempotency-key': minted } : {};
+  }
   const key = opts.idempotencyKey.trim();
   if (!key) throw new ValidationError(0, undefined, 'idempotencyKey must not be empty', 'idempotency_key_invalid');
   return { 'idempotency-key': key };
+}
+
+/** A random v4 UUID from Web Crypto (browsers, Bun, Deno, Node >= 19). Node 18
+ * has no global Web Crypto; there the header is omitted as before, so Local
+ * and object-FUSE calls keep working and JuiceFS/barrier calls need an
+ * explicit key. */
+function mintIdempotencyKey(): string | undefined {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  if (typeof c?.getRandomValues !== 'function') return undefined;
+  // randomUUID is limited to secure contexts in browsers; getRandomValues is not.
+  const b = c.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6]! & 0x0f) | 0x40;
+  b[8] = (b[8]! & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 function isTerminalJuicefsOperation(op: JuicefsVolumeOperation): boolean {
@@ -1393,7 +1428,7 @@ export interface RegionInfo {
 // class of everything the SDK throws.
 import {
   PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
-  AtomicReplaceUnsupportedError, errorFromResponse,
+  AtomicReplaceUnsupportedError, NotFoundError, ConflictError, errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
@@ -1460,8 +1495,21 @@ export class Platinum {
   async request<T = unknown>(
     method: string, path: string,
     body?: unknown,
-    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
+    opts?: RequestOptions,
   ): Promise<T> {
+    try {
+      return await this.send<T>(method, path, body, opts);
+    } catch (e: unknown) {
+      // A failed call whose outcome may be unknown (lost response, timeout,
+      // 5xx) is recovered by resending the SAME key. Keep it on the error so a
+      // key the SDK minted is never lost with the response.
+      const key = opts?.headers?.['idempotency-key'];
+      if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
+      throw e;
+    }
+  }
+
+  private async send<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined): Promise<T> {
     const q = opts?.query
       ? '?' + Object.entries(opts.query)
           .filter(([, v]) => v !== undefined && v !== '')
@@ -1746,11 +1794,46 @@ export class Platinum {
 
   /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
    * object_fuse and JuiceFS are distinct Shared drivers. JuiceFS lifecycle
-   * mutations are durable asynchronous operations. Callers persist and supply
-   * their idempotency key before I/O; this SDK never mints a retry identity. */
+   * mutations are durable asynchronous operations.
+   *
+   * Every lifecycle mutation carries an Idempotency-Key. The SDK mints one per
+   * call when you pass none, and reuses it for that call (the SDK itself never
+   * retries). If the call fails, the key it sent is on the error as
+   * `err.idempotencyKey`; resend it to recover the same operation. Pass your
+   * own `idempotencyKey` when a retry must stay safe across a process restart
+   * or from your own application-level retry loop. */
   readonly volumes = {
     create: async (spec: VolumeCreateSpec, opts?: VolumeIdempotencyOptions): Promise<Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation> =>
       this.request('POST', '/v1/volumes', serializeVolumeCreateSpec(spec), { headers: volumeIdempotencyHeaders(opts) }),
+    /**
+     * Return the volume named `name`, creating it from `spec` if none exists.
+     * Names are unique per organization, so the name is the identity: a
+     * concurrent creator that wins the race (409 `duplicate_name`) resolves to
+     * its volume rather than an error. A JuiceFS create is waited on until its
+     * durable operation finishes (`timeoutMs`, default 60 s); a failed one
+     * throws. An existing volume is returned as it is, whatever its state.
+     */
+    getOrCreate: async (name: string, spec: Omit<VolumeCreateSpec, 'name'>, opts?: VolumeIdempotencyOptions & { timeoutMs?: number; signal?: AbortSignal }): Promise<Volume> => {
+      try {
+        return await this.volumes.getByName(name);
+      } catch (e) {
+        if (!(e instanceof NotFoundError)) throw e;
+      }
+      let created: Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation;
+      try {
+        created = await this.volumes.create({ ...spec, name }, opts?.idempotencyKey === undefined ? undefined : { idempotencyKey: opts.idempotencyKey });
+      } catch (e) {
+        if (e instanceof ConflictError && e.code === 'duplicate_name') return this.volumes.getByName(name);
+        throw e;
+      }
+      const operationId = (created as { operation_id?: unknown }).operation_id;
+      if (typeof operationId !== 'string') return created as Volume;
+      const operation = await this.volumes.operations.wait(operationId, { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+      if (operation.state !== 'succeeded') {
+        throw new PlatinumError(0, operation, `volume ${name}: create operation ${operationId} ended ${operation.state}${operation.error ? `: ${operation.error}` : ''}`, 'volume_create_failed');
+      }
+      return this.volumes.get(operation.volume_id ?? (created as JuicefsVolumeCreateResponse).id);
+    },
     /**
      * The effective capacity policy for this organization, resolved server-side
      * by the same function admission uses. Read this rather than hardcoding a
@@ -1827,22 +1910,24 @@ export class Platinum {
       status: async (id: string): Promise<VolumeSyncStatus> =>
         this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/sync`),
       /**
-       * Take a barrier. The idempotency key is REQUIRED and this SDK never
-       * mints one: a receipt is something you keep and quote later, so a lost
-       * response has to recover the SAME receipt rather than take a second one
-       * covering a different instant.
+       * Take a barrier. A receipt is something you keep and quote later, so a
+       * lost response has to recover the SAME receipt rather than take a
+       * second one covering a different instant: resend the same key.
+       *
+       * Pass `idempotencyKey` to choose it yourself (store it first if a retry
+       * must survive a restart). Without one the SDK mints a key; the receipt
+       * returns it as `idempotency_key`, and if the call fails it is on the
+       * error as `err.idempotencyKey`.
        *
        * A `pending` receipt is not a failure — poll it with
        * {@link barrierStatus}. An `uncertain` one means the check could not be
        * completed; it is neither success nor failure, and taking another
        * barrier will not make it either.
        */
-      barrier: async (id: string, opts: { idempotencyKey: string }): Promise<VolumeBarrier> => {
+      barrier: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeBarrier & { idempotency_key: string }> => {
         const headers = volumeIdempotencyHeaders(opts);
-        if (!headers['idempotency-key']) {
-          throw new ValidationError(0, undefined, 'idempotencyKey is required for a durability barrier; keep it and resend it to recover the same receipt', 'idempotency_key_required');
-        }
-        return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers`, {}, { headers });
+        const receipt = await this.request<VolumeBarrier>('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers`, {}, { headers });
+        return { ...receipt, idempotency_key: headers['idempotency-key'] ?? '' };
       },
       /** Read one receipt. `waitMs` long-polls server-side for at most 5000 ms. */
       barrierStatus: async (id: string, barrierId: string, opts?: { waitMs?: number }): Promise<VolumeBarrier> => {

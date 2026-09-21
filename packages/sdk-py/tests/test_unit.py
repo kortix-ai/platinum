@@ -364,6 +364,219 @@ def test_juicefs_async_surface_sends_one_key_and_polls_operations():
     assert seen[-1][2] is None
 
 
+import re as _re
+
+_UUID = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+
+def _keyless_mutations(vols):
+    """Every volume lifecycle mutation, called without an idempotency key."""
+    return [
+        lambda: vols.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000),
+        lambda: vols.attach("vol_j", "sbx_1", "/mnt/j"),
+        lambda: vols.detach("vol_j", "sbx_1", "/mnt/j"),
+        lambda: vols.resize("vol_j", 8),
+        lambda: vols.create_snapshot("vol_j"),
+        lambda: vols.restore_snapshot("vol_j", "vsnap_1"),
+        lambda: vols.delete_snapshot("vol_j", "vsnap_1"),
+        lambda: vols.reconcile_usage("vol_j"),
+        lambda: vols.delete("vol_j"),
+    ]
+
+
+def test_keyless_mutations_send_a_minted_uuid_per_call_sync():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    dn = make_client(handler)
+    for call in _keyless_mutations(dn.volumes):
+        call()
+    # No hidden retry: one request per call, each with its own key.
+    assert len(keys) == 9
+    assert all(k and _UUID.match(k) for k in keys)
+    assert len(set(keys)) == 9
+
+
+def test_keyless_mutations_send_a_minted_uuid_per_call_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            for call in _keyless_mutations(dn.volumes):
+                await call()
+    run(scenario())
+    assert len(keys) == 9
+    assert all(k and _UUID.match(k) for k in keys)
+    assert len(set(keys)) == 9
+
+
+def test_caller_key_is_sent_verbatim_sync_and_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    make_client(handler).volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                                        idempotency_key="order-42:create-volume")
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                                    idempotency_key="order-42:create-volume")
+    run(scenario())
+    assert keys == ["order-42:create-volume", "order-42:create-volume"]
+
+
+def test_failed_create_carries_the_minted_key_for_recovery_sync():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            return httpx.Response(503, json={"error": "upstream reset", "code": "unavailable"})
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    dn = make_client(handler)
+    with pytest.raises(platinum.ServerError) as info:
+        dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
+    assert _UUID.match(info.value.idempotency_key)
+    assert len(keys) == 1  # the SDK did not retry on its own
+    dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                      idempotency_key=info.value.idempotency_key)
+    assert keys[1] == keys[0] == info.value.idempotency_key
+
+
+def test_failed_create_carries_the_minted_key_for_recovery_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            raise httpx.ConnectError("socket hang up", request=req)
+        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            try:
+                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
+            except platinum.PlatinumConnectionError as e:
+                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
+                                        idempotency_key=e.idempotency_key)
+                return e
+    err = run(scenario())
+    assert _UUID.match(err.idempotency_key)
+    assert keys == [err.idempotency_key, err.idempotency_key]
+
+
+def test_error_without_a_key_leaves_idempotency_key_unset():
+    dn = make_client(lambda req: httpx.Response(404, json={"error": "nope", "code": "not_found"}))
+    with pytest.raises(NotFoundError) as info:
+        dn.volumes.get("vol_x")
+    assert info.value.idempotency_key is None
+
+
+_RECEIPT = {
+    "barrier_id": "vbar_1", "volume_id": "vol_1", "generation": 1, "state": "settled",
+    "covers": {}, "attachments_at_barrier": [], "reason": None,
+    "created_at": "2026-09-19T00:00:00.000Z", "settled_at": "2026-09-19T00:00:00.000Z",
+}
+
+
+def test_barrier_without_a_key_mints_and_returns_it_sync():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        return httpx.Response(201, json=_RECEIPT)
+    dn = make_client(handler)
+    got = dn.volumes.barrier("vol_1")
+    assert got["barrier_id"] == "vbar_1"
+    assert _UUID.match(got["idempotency_key"]) and got["idempotency_key"] == keys[0]
+    # Resending the returned key is how a caller recovers the same receipt.
+    dn.volumes.barrier("vol_1", idempotency_key=got["idempotency_key"])
+    assert keys[1] == keys[0]
+    assert dn.volumes.barrier("vol_1", idempotency_key="keep-this-key-01")["idempotency_key"] == "keep-this-key-01"
+    assert keys[2] == "keep-this-key-01"
+    with pytest.raises(ValueError):
+        dn.volumes.barrier("vol_1", idempotency_key="  ")
+    assert len(keys) == 3
+
+
+def test_barrier_without_a_key_mints_and_returns_it_async():
+    keys = []
+    def handler(req):
+        keys.append(req.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            raise httpx.ReadTimeout("lost", request=req)
+        return httpx.Response(201, json=_RECEIPT)
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            try:
+                await dn.volumes.barrier("vol_1")
+            except platinum.PlatinumTimeoutError as e:
+                return e, await dn.volumes.barrier("vol_1", idempotency_key=e.idempotency_key)
+    err, got = run(scenario())
+    assert _UUID.match(err.idempotency_key)
+    assert keys == [err.idempotency_key, err.idempotency_key]
+    assert got["idempotency_key"] == err.idempotency_key
+
+
+_VOL = {"id": "vol_j", "name": "data", "type": "shared", "driver": "juicefs", "size_gb": 4,
+        "inode_quota": 1000, "state": "available"}
+
+
+def _get_or_create_handler(mode, seen):
+    lookups = 0
+    def handler(req):
+        nonlocal lookups
+        seen.append(f"{req.method} {req.url.path}")
+        if req.url.path == "/v1/volumes/by-name":
+            lookups += 1
+            if mode == "exists" or (mode == "race" and lookups > 1):
+                return httpx.Response(200, json=_VOL)
+            return httpx.Response(404, json={"error": "volume not found"})
+        if req.method == "POST":
+            if mode == "race":
+                return httpx.Response(409, json={"error": "a volume with this name already exists", "code": "duplicate_name"})
+            return httpx.Response(202, json={**_VOL, "state": "pending", "operation_id": "op_c"})
+        if req.url.path == "/v1/volume-operations/op_c":
+            state = "failed" if mode == "fail" else "succeeded"
+            return httpx.Response(200, json={"id": "op_c", "operation_id": "op_c", "kind": "create",
+                                             "state": state, "volume_id": "vol_j", "error": "format failed",
+                                             "poll_after_ms": None})
+        return httpx.Response(200, json=_VOL)
+    return handler
+
+
+_SPEC = dict(type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("exists", ["GET /v1/volumes/by-name"]),
+    ("absent", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volume-operations/op_c", "GET /v1/volumes/vol_j"]),
+    ("race", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volumes/by-name"]),
+])
+def test_get_or_create_sync_and_async(mode, expected):
+    seen = []
+    got = make_client(_get_or_create_handler(mode, seen)).volumes.get_or_create("data", **_SPEC)
+    assert got["id"] == "vol_j" and seen == expected
+
+    seen_async = []
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(_get_or_create_handler(mode, seen_async))) as dn:
+            return await dn.volumes.get_or_create("data", **_SPEC)
+    assert run(scenario())["id"] == "vol_j" and seen_async == expected
+
+
+def test_get_or_create_raises_on_a_failed_create_operation():
+    with pytest.raises(PlatinumError) as info:
+        make_client(_get_or_create_handler("fail", [])).volumes.get_or_create("data", **_SPEC)
+    assert info.value.code == "volume_create_failed"
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(_get_or_create_handler("fail", []))) as dn:
+            await dn.volumes.get_or_create("data", **_SPEC)
+    with pytest.raises(PlatinumError, match="format failed"):
+        run(scenario())
+
+
 def test_juicefs_wait_surfaces_manual_recovery_without_claiming_terminal_completion():
     def handler(req):
         assert req.url.path == "/v1/volume-operations/jop_manual"
