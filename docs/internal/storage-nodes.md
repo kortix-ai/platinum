@@ -197,13 +197,39 @@ The feature is **OFF by default and reversible by configuration alone**.
   socket. Flip it and `systemctl restart platinum-storage-agent`.
 - A compute host is pointed *at* a storage node separately, and deliberately by
   hand. ADR-002 cancelled the automatic data-plane change (`juicefs config
-  --bucket`, the forwarder, epochs), so there is no code in this repo that
-  redirects a JuiceFS mount at a storage node. Doing it is a per-host,
-  per-filesystem operator decision, and undoing it is the same decision
-  reversed; neither touches this agent.
+  --bucket`, the forwarder, epochs), so there is **no code in this repo that
+  redirects a JuiceFS mount at a storage node** — not in the mount helper, not
+  in the host carrier, not in anything the control plane sends. Doing it is a
+  per-host, per-filesystem operator decision, and undoing it is the same
+  decision reversed; neither touches this agent.
 
 Because the node holds nothing authoritative, "opting out" needs no
 coordination: stop it, and every reader goes to Scaleway as it did before.
+
+### Why the mount is not pointed at a node by configuration
+
+The obvious shortcut is to give the JuiceFS client the node's address as its
+object-store endpoint — `--bucket https://<node>:<port>/<bucket>` at mount time,
+or `juicefs config --bucket` against the filesystem. It was evaluated and not
+adopted. The reasoning is recorded here so it is not re-derived:
+
+- **JuiceFS takes one object-store endpoint, not a read one and a write one.**
+  Naming the node there sends *every* object request through it — `GET`, `PUT`,
+  `DELETE` and listings alike. There is no way to express "reads via the node,
+  writes straight to the provider", so a read accelerator silently becomes part
+  of the write path.
+- **The client has no fallback.** It does not try the node and then the
+  provider. It retries the endpoint it was given and then gives up: a node
+  process that dies is `EIO` on reads **and** writes, for every volume attached
+  on that host.
+- **Rollback is a remount.** The endpoint is fixed for the life of the client,
+  so reverting means restarting it, which tears the FUSE mount out from under
+  every attached volume on that host. Adoption is a config line; reversal is a
+  host drain.
+
+The three together make the whole filesystem's availability depend on a cache,
+which is the opposite of the intent. A read path worth having has to be able to
+fall back per request, and the endpoint override cannot express that.
 
 ## 7. Enrollment
 
@@ -236,7 +262,7 @@ answers it with, in one response:
 | `target_kind`, `mount`/`data_root` or `device_path`, `service_kind` | the admin's audited decision |
 | `listen` | the approved endpoint's `host:port` |
 | `binary_url`, `binary_sha256` | this control plane's own origin plus the stok-gated download route, and the digest of the file on its disk |
-| `upstream_endpoint`, `upstream_region` | the control plane's object-store configuration — **coordinates only** |
+| `upstream_endpoint`, `upstream_region`, `upstream_bucket`, `upstream_prefix` | the control plane's object-store configuration — **coordinates only**, and resolved from the JuiceFS store rather than from CAS (§12) |
 
 Nothing in that response is a secret, which is the rule the route is held to: it
 is polled repeatedly by a bearer sitting on the disk of a box that is not yet
@@ -251,6 +277,15 @@ register response, and are written straight to `0600` files:
 
 The box verifies `binary_sha256` before installing the binary, and generates its
 data-plane certificate against the approved endpoint host before it registers.
+
+The approved endpoint is therefore **frozen**: it is in that certificate's SAN
+and `PATCH` refuses to change it, so a node approved at an address the rest of
+the fleet cannot route to costs a full re-enrollment. Approval refuses an
+endpoint outside the tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) unless the
+plan body carries `"allow_lan_endpoint": true` — the acknowledgement that every
+host which will read from this node shares its LAN. Loopback and public
+addresses are refused regardless; the flag widens nothing the box would refuse
+to bind.
 
 Phase 2 then re-verifies every claim the plan makes on the box itself: `/dev/disk/by-id`
 addressing, not an OS disk, not mounted, no holders, not an LVM PV, not an md
@@ -350,7 +385,21 @@ ordering constraint with anything else. That is the whole point of ADR-002.
   pointing a JuiceFS mount at a node means capturing the pair from the register
   output at enrollment time and configuring the client by hand. That is
   consistent with §6 — a compute host is pointed at a node deliberately, by an
-  operator — but it is the piece to build next.
+  operator — but it is the piece to build next, and §6 records which shape it
+  cannot take.
+- **The upstream coordinates come from the JuiceFS store, never from CAS.**
+  `storageNodeUpstreamCoordinates()` resolves, in order: an explicit
+  `PT_STORAGE_NODE_UPSTREAM_ENDPOINT`/`_REGION`/`_BUCKET` trio (with `_PREFIX`);
+  else, on a control plane that has a JuiceFS lane, `PT_JUICEFS_S3_ENDPOINT`/
+  `_REGION`/`_BUCKET` with the **filesystem name** as the prefix, because CE
+  writes every object under it; else nothing, and the plan names the gap in
+  `upstream_unavailable` so the installer stops with that sentence rather than a
+  malformed-plan one. It never borrows `PT_S3_*` — that is the CAS store, and a
+  node pinned to a CAS bucket and prefix refuses every request a JuiceFS mount
+  actually sends it. `infra/env.sh`'s `filter_cp_juicefs` deliberately withholds
+  the JuiceFS object-store keys from a deployed control plane, so on a deployed
+  fleet `PT_STORAGE_NODE_UPSTREAM_*` is the branch actually taken and setting it
+  is part of standing up a node.
 - **A HEAD is answered from the index, a GET from the verified body.** A HEAD
   on an entry whose body has been corrupted still returns 200 with the right
   length while a GET falls through to the provider. There is no body, so no
