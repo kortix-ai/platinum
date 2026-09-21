@@ -1583,7 +1583,11 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
     // Workers: what a cell boots from. Not flag-gated — GET /v1/workers answers for every org.
-    ['Workers', [['workers', 'Workers', 'worker']]],
+    // Workers only when the cell runtime is on (me.features.cellRuntimeEnabled).
+    // The nav used to advertise it unconditionally, so a deployment with the
+    // flag off showed a Workers tab whose every create answers
+    // `runtime_not_enabled`.
+    ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -2125,7 +2129,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         className: 'input', style: { width: 'auto', minWidth: 130 },
         title: 'filter by runtime',
       },
-        h('option', { value: 'all' }, 'all runtimes (cells are under Workers)'),
+        h('option', { value: 'all' }, me?.features?.cellRuntimeEnabled ? 'all runtimes (cells are under Workers)' : 'all runtimes'),
         runtimes.map(r => h('option', { key: r.key, value: r.key }, r.label || r.key)),
       ) : null,
       h('button', {

@@ -11,12 +11,13 @@ import { db } from '../db/client';
 import { hostCommands, hosts, sandboxes, juicefsFilesystemBootstraps } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
-import { sql, eq } from 'drizzle-orm';
+import { sql, eq, ne } from 'drizzle-orm';
 // Subpath, not the 'drizzle-orm' root: the root only reaches getTableColumns via
 // `export * from './utils.js'`, and bun cannot resolve that star chain in a test
 // file that mock.module()s a sibling — admin.invites/purge-storage both died on
 // "Export named 'getTableColumns' not found". './utils' is a declared export.
 import { getTableColumns } from 'drizzle-orm/utils';
+import { wantsAllRegions, fanoutPossible, fanOut, mergeRows } from '../regionFanout';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
@@ -366,7 +367,37 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
-  .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+  // THE FLEET, NOT JUST THIS REGION'S SHARE OF IT.
+  //
+  // `hosts` is a REGIONAL table, and this read had no fan-out -- so the admin
+  // console on the eu-west control plane listed six eu-west hosts and nothing
+  // else, while us-east's node sat in its own regional database, invisible. An
+  // operator looking at a multi-region fleet could not tell they were seeing
+  // part of it. /internal/cluster/hosts already solved this (regionFanout.ts);
+  // the console's own endpoint never got it.
+  //
+  // Retired hosts are excluded by default because `gone` means retired, and
+  // status.ts already defines the fleet as `state <> 'gone'` -- a console that
+  // disagrees with the status page about what the fleet is teaches operators to
+  // distrust one of them. Prod 2026-09-21: host 51.158.248.119, retired with
+  // zero running sandboxes, still rendered as a dead box 47 days stale.
+  // `?includeGone=1` brings them back for anyone auditing decommissions.
+  .get('/hosts.json', async (c) => {
+    const includeGone = ['1', 'true', 'yes'].includes(String(c.req.query('includeGone') ?? '').toLowerCase());
+    const rows = await db.select().from(hosts)
+      .where(includeGone ? undefined : ne(hosts.state, 'gone'))
+      .orderBy(hosts.region, hosts.zone);
+    // Regions that do not answer are NAMED, never dropped: a list missing a
+    // region is indistinguishable from a region holding nothing, which is the
+    // exact confusion this aggregation exists to end.
+    if (wantsAllRegions(c) && fanoutPossible()) {
+      const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
+      const merged = mergeRows(rows as any[], replies, { sortKey: 'region' });
+      if (merged.unavailable.length === 0) return c.json(merged.rows);
+      return c.json({ rows: merged.rows, regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable } });
+    }
+    return c.json(rows as any[]);
+  })
 
   // Lane-specific JuiceFS operator projection. This endpoint intentionally
   // has no metadata URL, database role/credentials, object storage coordinate,

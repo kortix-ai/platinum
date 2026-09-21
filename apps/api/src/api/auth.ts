@@ -22,7 +22,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled, sharedVolumesEnabled, juicefsVolumesEnabled, juicefsGitWorkspacesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled, sharedVolumesEnabled, juicefsVolumesEnabled, juicefsGitWorkspacesEnabled } from '../config';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -220,6 +220,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // requires a fresh Git-capable host before it exposes or calls the Git
       // workspace surface.
       juicefsGitWorkspacesEnabled: juicefsGitWorkspacesEnabled(auth.orgId, auth.role === 'admin'),
+      // The `cell` runtime (flags.cell_runtime_enabled) — gates the dashboard
+      // Workers surface. Without this the nav advertised Workers on every
+      // deployment, including ones where POST /v1/sandboxes answers
+      // `runtime_not_enabled` for every cell: the UI offered a product the API
+      // refuses. Seen on prod 2026-09-21 with the flag OFF.
+      //
+      // No per-org override on purpose. This is an ENVIRONMENT capability —
+      // whether the hosts here run the isolate runner at all — not an
+      // entitlement, so it is not in limits.org_overrides like volumes/apps.
+      cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
