@@ -165,6 +165,10 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
       signal: ctl.signal,
       // @ts-ignore Bun: a streamed request body
       duplex: 'half',
+      // @ts-ignore Bun: its built-in fetch timeout (300 s) would cut a long
+      // archive extraction while the host is still answering; `timeoutMs`
+      // above is the bound.
+      timeout: false,
       // @ts-ignore Bun pin
       tls: tlsOpts,
     });

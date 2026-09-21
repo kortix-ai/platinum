@@ -4,6 +4,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -689,6 +692,24 @@ func (d *juicefsGatewayArchiveDirs) close() {
 	}
 }
 
+// Archive transfers overlap per-file work. On JuiceFS every close(2) uploads
+// the file's data to the object store and every create/rename is a metadata
+// round trip, so a tree of small files is latency-bound, not bandwidth-bound:
+// extracting (or reading) one file at a time measured ~0.2 s per file on the
+// Development fleet. Small entries are buffered and handed to a bounded pool;
+// larger ones stream inline.
+const (
+	juicefsGatewayArchiveWorkers   = 16
+	juicefsGatewayArchiveBufferMax = 1 << 20 // entries at most this large are buffered
+	juicefsGatewayArchiveReadAhead = 32
+)
+
+type juicefsGatewayArchiveJob struct {
+	parentFD int
+	name     string
+	data     []byte
+}
+
 func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int, owner *unix.Stat_t) {
 	q := r.URL.Query()
 	parts, err := juicefsGatewayPathParts(q.Get("path"), true)
@@ -711,18 +732,58 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 	defer dirs.close()
 	body := io.LimitReader(r.Body, size)
 	tr := tar.NewReader(body)
-	var files, directories, written int64
-	fail := func(e error) {
+
+	var files, written atomic.Int64
+	var directories int64
+	var firstErr atomic.Pointer[error]
+	setErr := func(e error) { firstErr.CompareAndSwap(nil, &e) }
+	var wg sync.WaitGroup
+	startPool := func() chan juicefsGatewayArchiveJob {
+		jobs := make(chan juicefsGatewayArchiveJob, juicefsGatewayArchiveWorkers*2)
+		for i := 0; i < juicefsGatewayArchiveWorkers; i++ {
+			go func() {
+				for job := range jobs {
+					if firstErr.Load() == nil {
+						if err := juicefsGatewayWriteAt(job.parentFD, job.name, bytes.NewReader(job.data), int64(len(job.data)), false, false, owner); err != nil {
+							setErr(err)
+						} else {
+							files.Add(1)
+							written.Add(int64(len(job.data)))
+						}
+					}
+					wg.Done()
+				}
+			}()
+		}
+		return jobs
+	}
+	jobs := startPool()
+	// Every exit drains the pool before the directory descriptors close.
+	finish := func() { close(jobs); wg.Wait() }
+	dispatched := map[string]struct{}{}
+	report := func(e error) {
 		var ge *juicefsGatewayError
 		if !errors.As(e, &ge) {
 			ge = &juicefsGatewayError{status: http.StatusInternalServerError, code: "io_error", msg: "archive extraction failed"}
 		}
 		writeGatewayJSON(w, ge.status, map[string]any{
 			"error": ge.msg, "code": ge.code,
-			"files_written": files, "directories_written": directories, "bytes_written": written,
+			"files_written": files.Load(), "directories_written": directories, "bytes_written": written.Load(),
 		})
 	}
+	// fail drains the pool; a worker's error, which happened first, wins.
+	fail := func(e error) {
+		finish()
+		if p := firstErr.Load(); p != nil {
+			e = *p
+		}
+		report(e)
+	}
 	for {
+		if p := firstErr.Load(); p != nil {
+			fail(*p)
+			return
+		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
@@ -759,9 +820,27 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 				fail(juicefsGatewayFsErr(err, "archive directory"))
 				return
 			}
+			key := strings.Join(comps, "/")
+			if _, again := dispatched[key]; again {
+				// A repeated name must land after its predecessor, as tar
+				// extraction orders it: let everything in flight finish first.
+				finish()
+				jobs = startPool()
+			}
+			dispatched[key] = struct{}{}
+			if hdr.Size <= juicefsGatewayArchiveBufferMax {
+				data := make([]byte, hdr.Size)
+				if _, err := io.ReadFull(tr, data); err != nil {
+					fail(gatewayErr(http.StatusBadRequest, "archive_invalid", "archive ended inside an entry"))
+					return
+				}
+				wg.Add(1)
+				jobs <- juicefsGatewayArchiveJob{parentFD: parentFD, name: base, data: data}
+				continue
+			}
 			// Per-entry atomic, but not per-entry fsync: one fsync per file
-			// would dominate a batch of small files. A JuiceFS close already
-			// flushes the file's data to the object store.
+			// would dominate a batch. A JuiceFS close already flushes the
+			// file's data to the object store.
 			if err := juicefsGatewayWriteAt(parentFD, base, tr, hdr.Size, false, false, owner); err != nil {
 				var ge *juicefsGatewayError
 				if errors.As(err, &ge) && ge.code == "payload_mismatch" {
@@ -770,8 +849,8 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 				fail(err)
 				return
 			}
-			files++
-			written += hdr.Size
+			files.Add(1)
+			written.Add(hdr.Size)
 		case tar.TypeXGlobalHeader:
 			continue
 		default:
@@ -790,8 +869,13 @@ func juicefsGatewayArchivePut(w http.ResponseWriter, r *http.Request, liveFD int
 		fail(gatewayErr(http.StatusBadRequest, "payload_mismatch", "request body is longer than its declared length"))
 		return
 	}
+	finish()
+	if p := firstErr.Load(); p != nil {
+		report(*p)
+		return
+	}
 	_ = unix.Fsync(baseFD)
-	writeGatewayJSON(w, http.StatusCreated, map[string]any{"files": files, "directories": directories, "bytes": written})
+	writeGatewayJSON(w, http.StatusCreated, map[string]any{"files": files.Load(), "directories": directories, "bytes": written.Load()})
 }
 
 type juicefsGatewayArchiveItem struct {
@@ -861,47 +945,111 @@ func juicefsGatewayArchiveGet(w http.ResponseWriter, r *http.Request, liveFD int
 	w.Header().Set("X-Pt-Skipped-Entries", strconv.FormatInt(skipped, 10))
 	w.WriteHeader(http.StatusOK)
 	tw := tar.NewWriter(w)
-	for _, item := range items {
-		fd, err := unix.Openat2(baseFD, item.rel, &unix.OpenHow{
-			Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC,
-			Resolve: juicefsGatewayResolve,
-		})
-		if err != nil {
-			continue // removed or replaced since the walk
+	// Read ahead: open, stat and (for small files) read the next entries in a
+	// bounded pool while earlier ones are written, in walk order.
+	type fetched struct {
+		done chan struct{}
+		ok   bool
+		st   unix.Stat_t
+		data []byte   // small regular file, fully read
+		file *os.File // larger regular file, streamed by the writer
+	}
+	slots := make([]*fetched, len(items))
+	sem := make(chan struct{}, juicefsGatewayArchiveWorkers)
+	dispatch := func(i int) {
+		f := &fetched{done: make(chan struct{})}
+		slots[i] = f
+		sem <- struct{}{}
+		go func(item juicefsGatewayArchiveItem) {
+			defer func() { <-sem; close(f.done) }()
+			fd, err := unix.Openat2(baseFD, item.rel, &unix.OpenHow{
+				Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC,
+				Resolve: juicefsGatewayResolve,
+			})
+			if err != nil {
+				return // removed or replaced since the walk
+			}
+			if err := unix.Fstat(fd, &f.st); err != nil {
+				_ = unix.Close(fd)
+				return
+			}
+			kind := f.st.Mode & unix.S_IFMT
+			if (item.dir && kind != unix.S_IFDIR) || (!item.dir && kind != unix.S_IFREG) {
+				_ = unix.Close(fd)
+				return
+			}
+			file := os.NewFile(uintptr(fd), "juicefs-gateway-archive-entry")
+			if item.dir || f.st.Size > juicefsGatewayArchiveBufferMax {
+				if item.dir {
+					_ = file.Close()
+				} else {
+					f.file = file
+				}
+				f.ok = true
+				return
+			}
+			data := make([]byte, f.st.Size)
+			_, err = io.ReadFull(file, data)
+			_ = file.Close()
+			if err != nil {
+				return
+			}
+			f.data, f.ok = data, true
+		}(items[i])
+	}
+	cleanup := func(from int) {
+		for j := from; j < len(slots); j++ {
+			if slots[j] != nil {
+				<-slots[j].done
+				if slots[j].file != nil {
+					_ = slots[j].file.Close()
+				}
+			}
 		}
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			_ = unix.Close(fd)
+	}
+	next := 0
+	for i, item := range items {
+		for next < len(items) && next < i+juicefsGatewayArchiveReadAhead {
+			dispatch(next)
+			next++
+		}
+		f := slots[i]
+		<-f.done
+		slots[i] = nil
+		if !f.ok {
 			continue
 		}
-		mtime := time.Unix(st.Mtim.Sec, st.Mtim.Nsec)
+		mtime := time.Unix(f.st.Mtim.Sec, f.st.Mtim.Nsec)
 		if item.dir {
-			_ = unix.Close(fd)
-			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-				continue
-			}
-			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: item.rel + "/", Mode: int64(st.Mode & 0o7777), ModTime: mtime, Format: tar.FormatPAX}); err != nil {
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: item.rel + "/", Mode: int64(f.st.Mode & 0o7777), ModTime: mtime, Format: tar.FormatPAX}); err != nil {
+				cleanup(i + 1)
 				return
 			}
 			continue
 		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			_ = unix.Close(fd)
-			continue
-		}
-		f := os.NewFile(uintptr(fd), "juicefs-gateway-archive-entry")
-		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: item.rel, Size: st.Size, Mode: int64(st.Mode & 0o7777), ModTime: mtime, Format: tar.FormatPAX}); err != nil {
-			_ = f.Close()
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: item.rel, Size: f.st.Size, Mode: int64(f.st.Mode & 0o7777), ModTime: mtime, Format: tar.FormatPAX}); err != nil {
+			if f.file != nil {
+				_ = f.file.Close()
+			}
+			cleanup(i + 1)
 			return
+		}
+		if f.file == nil {
+			if _, err := tw.Write(f.data); err != nil {
+				cleanup(i + 1)
+				return
+			}
+			continue
 		}
 		// A file that shrank since fstat cannot complete its declared entry;
 		// abort the stream rather than emit a corrupt archive.
-		if _, err := io.CopyN(tw, f, st.Size); err != nil {
-			_ = f.Close()
+		_, err := io.CopyN(tw, f.file, f.st.Size)
+		_ = f.file.Close()
+		if err != nil {
 			log.Printf("[volume-files] archive entry changed during download; stream aborted")
+			cleanup(i + 1)
 			return
 		}
-		_ = f.Close()
 	}
 	_ = tw.Close()
 }
