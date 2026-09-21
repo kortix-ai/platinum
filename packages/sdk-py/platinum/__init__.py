@@ -48,6 +48,8 @@ __all__ = [
     "serialize_network",
     # volume capacity — GiB (2**30 bytes) everywhere
     "VOLUME_GIB_BYTES", "volume_gib_to_bytes", "volume_size_gib",
+    # exec
+    "MAX_EXEC_TIMEOUT_MS",
 ]
 
 # Default per-request timeout (seconds). Share/file bulk I/O overrides per call.
@@ -60,6 +62,26 @@ _Bytes = Union[bytes, bytearray, str]
 #: 2**30 bytes. The wire field is ``size_gb`` and the ``gb`` is a frozen legacy
 #: spelling: it has always meant gibibytes, never 10**9 bytes.
 VOLUME_GIB_BYTES = 1024 ** 3
+
+#: The longest an ``exec`` / ``sh`` / ``run_code`` call can actually run.
+#:
+#: This is the EDGE's budget, not a product choice. The hosted API sits behind a
+#: reverse proxy whose ``response_header_timeout`` is 90 s, itself under the
+#: CDN's ~100 s origin ceiling. A request the origin has not answered by then
+#: has its response replaced with an HTML error page, so a typed client gets
+#: markup and no ``code``. Measured against the hosted API: a 30 s command
+#: returned in 30.2 s, a 110 s command died at 90.2 s with an HTML 504.
+#:
+#: A larger ``timeout_ms`` is not refused — the API accepts it and clamps the
+#: command's deadline to this, then reports the clamp on the result
+#: (``timeout_ms`` / ``timeout_ms_clamped``). Nothing that runs inside the
+#: budget changes. Past it you get a normal timed-out ``ExecResult`` instead of
+#: an edge error page.
+#:
+#: Work that genuinely needs longer belongs on ``sbx.process`` — a managed
+#: process is started in one short request, outlives it, and is polled for
+#: output.
+MAX_EXEC_TIMEOUT_MS = 85_000
 
 
 def volume_gib_to_bytes(gib: int) -> int:
@@ -321,6 +343,12 @@ class ExecResult:
     # run_code only — wall time measured by the API / language that actually ran.
     duration_ms: Optional[int] = None
     lang: Optional[str] = None
+    #: The deadline the API actually applied, in ms. Only sent when it differs
+    #: from the one asked for; see ``MAX_EXEC_TIMEOUT_MS``.
+    timeout_ms: Optional[int] = None
+    #: True when ``timeout_ms`` above is a clamped-down version of what this
+    #: call asked for. ``None`` whenever the request was honoured as sent.
+    timeout_ms_clamped: Optional[bool] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
@@ -1654,6 +1682,10 @@ class Sandbox:
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
         """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
         plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        # Sent as asked. A ``timeout_ms`` above MAX_EXEC_TIMEOUT_MS is clamped
+        # by the API, which says so on the response — refusing it here would
+        # break callers whose commands finish well inside the budget anyway.
+        #
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
         r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
@@ -1663,7 +1695,9 @@ class Sandbox:
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
         return ExecResult(stdout=rr.get("stdout", ""), stderr=rr.get("stderr", ""),
-                          exit_code=rr.get("exit_code", 0), error=rr.get("error"))
+                          exit_code=rr.get("exit_code", 0), error=rr.get("error"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
@@ -1678,7 +1712,9 @@ class Sandbox:
                             json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"))
+                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,

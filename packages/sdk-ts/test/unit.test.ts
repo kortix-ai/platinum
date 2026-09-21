@@ -8,6 +8,7 @@ import {
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
   AtomicReplaceUnsupportedError,
   serializeVolumeCreateSpec, volumeGiBToBytes, volumeSizeGiB,
+  MAX_EXEC_TIMEOUT_MS,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -505,6 +506,66 @@ describe('cancellation (external AbortSignal)', () => {
     setTimeout(() => ac.abort(), 5);
     await expect(p).rejects.toBeInstanceOf(PlatinumConnectionError);
     expect(hits).toBe(1);
+  });
+});
+
+// A hosted exec is cut by the edge long before the SDK's own ceiling: measured
+// against the hosted API, `sleep 30` returned in 30.2s while `sleep 110` died at
+// 90.2s with an HTML 504 — no JSON, no `code`. The SDK does NOT refuse an
+// over-budget `timeoutMs`: everything up to ~90s works today, and a generous
+// deadline on a command that finishes in seconds must keep working. It sends
+// what the caller asked for and reports what the API says actually applied.
+describe('an over-budget exec deadline is sent, not refused, and the clamp is readable', () => {
+  const over = MAX_EXEC_TIMEOUT_MS + 1;
+
+  test('the budget is the edge cut minus dispatch headroom', () => {
+    expect(MAX_EXEC_TIMEOUT_MS).toBe(85_000);
+    expect(MAX_EXEC_TIMEOUT_MS).toBeLessThan(90_000);   // measured cut
+  });
+
+  for (const [name, call] of [
+    ['exec',    (sbx: Sandbox) => sbx.exec(['sleep', '110'], { timeoutMs: over })],
+    ['sh',      (sbx: Sandbox) => sbx.sh('sleep 110', { timeoutMs: over })],
+  ] as const) {
+    test(`${name} sends the requested timeout and surfaces the clamp`, async () => {
+      const { dn, calls } = client(() => json(200, {
+        result: { exit_code: -1, error: 'timeout' },
+        timeout_ms: MAX_EXEC_TIMEOUT_MS, timeout_ms_clamped: true,
+      }));
+      const r = await call(new Sandbox(dn, 'sbx_1'));
+      expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(over);
+      expect(r.timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+      expect(r.timeout_ms_clamped).toBe(true);
+      // And it is a normal ExecResult, not a thrown ValidationError.
+      expect(r.exit_code).toBe(-1);
+      expect(r.error).toBe('timeout');
+    });
+  }
+
+  test('runCode reports the clamp too', async () => {
+    const { dn, calls } = client(() => json(200, {
+      stdout: '', exit_code: -1, lang: 'python',
+      timeout_ms: MAX_EXEC_TIMEOUT_MS, timeout_ms_clamped: true,
+    }));
+    const r = await new Sandbox(dn, 'sbx_1').runCode('time.sleep(110)', { timeoutMs: 300_000 });
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(300_000);
+    expect(r.timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(r.timeout_ms_clamped).toBe(true);
+  });
+
+  test('an in-budget call is unchanged: timeout sent verbatim, no clamp reported', async () => {
+    const { dn, calls } = client(() => json(200, { result: { stdout: 'ok', exit_code: 0 } }));
+    const r = await new Sandbox(dn, 'sbx_1').exec(['sleep', '60'], { timeoutMs: MAX_EXEC_TIMEOUT_MS });
+    expect(r.stdout).toBe('ok');
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(r.timeout_ms).toBeUndefined();
+    expect(r.timeout_ms_clamped).toBeUndefined();
+  });
+
+  test('the default is untouched', async () => {
+    const { dn, calls } = client(() => json(200, { result: { exit_code: 0 } }));
+    await new Sandbox(dn, 'sbx_1').exec('true');
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(30_000);
   });
 });
 

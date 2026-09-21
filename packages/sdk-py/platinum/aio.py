@@ -978,6 +978,8 @@ class AsyncSandbox:
 
     # ── exec / run-code ──
     async def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+        # Sent as asked; the API clamps an over-budget deadline and reports it
+        # on the response (see MAX_EXEC_TIMEOUT_MS).
         r = await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
                                   json={"cmd": cmd, "timeout_ms": timeout_ms},
                                   timeout=timeout_ms / 1000.0 + 10.0)
@@ -985,7 +987,9 @@ class AsyncSandbox:
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
         return ExecResult(stdout=rr.get("stdout", ""), stderr=rr.get("stderr", ""),
-                          exit_code=rr.get("exit_code", 0), error=rr.get("error"))
+                          exit_code=rr.get("exit_code", 0), error=rr.get("error"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     async def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return await self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
@@ -999,7 +1003,9 @@ class AsyncSandbox:
                                   json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"))
+                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     # ── networking ──
     async def expose(self, port: int, public: Optional[bool] = None,

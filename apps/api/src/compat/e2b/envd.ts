@@ -2,6 +2,7 @@ import { create, fromBinary, fromJson, toBinary, toJson, type DescMessage } from
 import { isOrgTombstoned } from '../../orgTombstone';
 import { getOrgSuspension } from '../../orgSuspension';
 import { exec } from '../core/execService';
+import { MAX_EXEC_TIMEOUT_MS } from '../../api/sandboxes';
 import * as files from '../core/fileService';
 import * as procs from '../core/processService';
 import { ProcsUnsupportedError, type NeutralProc } from '../core/processService';
@@ -452,7 +453,10 @@ async function legacyProcessStart(req: Request, auth: AuthCtx, sandboxId: string
   const result = await exec(auth, sandboxId, unwrapShellCommand([input.process!.cmd, ...input.process!.args]), {
     cwd: input.process!.cwd,
     env: input.process!.envs,
-    timeoutMs: 300_000,
+    // /exec holds the HTTP request open for the whole command, so this path is
+    // bounded by what the edge will wait for, not by the 300s a managed process
+    // gets. 300s here only ever produced an edge error page.
+    timeoutMs: MAX_EXEC_TIMEOUT_MS,
   });
   const responses = [
     create(StartResponseSchema, { event: { event: { case: 'start', value: { pid: 1 } } } }),

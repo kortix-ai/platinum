@@ -1320,6 +1320,12 @@ export class ExecResult {
     public readonly duration_ms?: number,
     /** runCode only — the language that actually ran (after server-side fallback). */
     public readonly lang?: string,
+    /** The deadline the API actually applied, in ms. Only sent when it differs
+     *  from the one asked for; see `MAX_EXEC_TIMEOUT_MS`. */
+    public readonly timeout_ms?: number,
+    /** True when `timeout_ms` above is a clamped-down version of what this call
+     *  asked for. Absent (undefined) whenever the request was honoured as sent. */
+    public readonly timeout_ms_clamped?: boolean,
   ) {}
 
   /** Throw if exit_code != 0 (analogous to subprocess.check_output). */
@@ -2205,6 +2211,28 @@ export interface SandboxInit {
   exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
 }
 
+/**
+ * The longest an `exec` / `sh` / `runCode` call can actually run.
+ *
+ * This is the EDGE's budget, not a product choice. The hosted API sits behind a
+ * reverse proxy whose `response_header_timeout` is 90 s, itself under the CDN's
+ * ~100 s origin ceiling. A request the origin has not answered by then has its
+ * response replaced with an HTML error page, so a typed client gets markup and
+ * no `code`. Measured against the hosted API: a 30 s command returned in 30.2 s,
+ * a 110 s command died at 90.2 s with an HTML 504.
+ *
+ * A larger `timeoutMs` is not refused — the API accepts it and clamps the
+ * command's deadline to this, then reports the clamp on the result
+ * (`timeout_ms` / `timeout_ms_clamped`). Nothing that runs inside the budget
+ * changes. Past it you get a normal timed-out `ExecResult` instead of an edge
+ * error page.
+ *
+ * Work that genuinely needs longer belongs on `sbx.process.*` — a managed
+ * process is started in one short request, outlives it, and is polled for
+ * output.
+ */
+export const MAX_EXEC_TIMEOUT_MS = 85_000;
+
 export class Sandbox {
   public readonly id: string;
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
@@ -2384,7 +2412,10 @@ export class Sandbox {
    *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
   async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
-    const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string }>(
+    // Sent as asked. A `timeoutMs` above MAX_EXEC_TIMEOUT_MS is clamped by the
+    // API, which says so on the response — refusing it here would break callers
+    // whose commands finish well inside the budget anyway.
+    const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
       'POST', `/v1/sandboxes/${this.id}/exec`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
@@ -2394,7 +2425,8 @@ export class Sandbox {
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
-    return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error);
+    return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error,
+      undefined, undefined, r.timeout_ms, r.timeout_ms_clamped);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
   async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
@@ -2404,13 +2436,16 @@ export class Sandbox {
    *  the sandbox's create-time `language` applies (server default: python). */
   async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
+    // Sent as asked; see exec() above for why an over-budget value is not
+    // refused here.
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
-    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string }>(
+    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
       'POST', `/v1/sandboxes/${this.id}/run-code`,
       { code, lang: opts?.lang, timeout_ms: timeoutMs },
       { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
     );
-    return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang);
+    return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang,
+      r.timeout_ms, r.timeout_ms_clamped);
   }
 
   // ── networking ──

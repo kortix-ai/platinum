@@ -37,6 +37,7 @@ from platinum import (
     ServerError,
     Template,
     ValidationError,
+    MAX_EXEC_TIMEOUT_MS,
     # private, but the projections' fallback behavior (only alias, only
     # env_name, neither) is easiest to pin directly rather than through a
     # route that always sends both.
@@ -741,6 +742,94 @@ def test_run_code_lang_omitted_unless_set():
     assert r.duration_ms == 7 and r.lang == "python"
     sbx.run_code("console.log(1)", lang="node")
     assert bodies[1]["lang"] == "node"
+
+
+# A hosted exec is cut by the edge long before the API's own ceiling: measured
+# against the hosted API, ``sleep 30`` returned in 30.2s while ``sleep 110``
+# failed at 90.2s with an HTML error page and no error code. The SDK does NOT
+# refuse an over-budget ``timeout_ms``: everything up to ~90s works today, and a
+# generous deadline on a command that finishes in seconds must keep working. It
+# sends what the caller asked for and reports what the API says actually applied.
+
+def test_exec_budget_is_the_edge_cut_minus_dispatch_headroom():
+    assert MAX_EXEC_TIMEOUT_MS == 85_000
+    assert MAX_EXEC_TIMEOUT_MS < 90_000   # measured cut
+
+
+@pytest.mark.parametrize("call", [
+    lambda sbx: sbx.exec(["sleep", "110"], timeout_ms=MAX_EXEC_TIMEOUT_MS + 1),
+    lambda sbx: sbx.sh("sleep 110", timeout_ms=240_000),
+])
+def test_over_budget_exec_timeout_is_sent_and_the_clamp_surfaces(call):
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "result": {"exit_code": -1, "error": "timeout"},
+            "timeout_ms": MAX_EXEC_TIMEOUT_MS, "timeout_ms_clamped": True,
+        })
+
+    dn = make_client(handler)
+    r = call(Sandbox(dn, "sbx_1"))            # no exception
+    assert bodies[0]["timeout_ms"] > MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms == MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms_clamped is True
+    assert r.exit_code == -1
+    assert r.error == "timeout"
+
+
+def test_run_code_reports_the_clamp_too():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "stdout": "", "exit_code": -1, "lang": "python",
+            "timeout_ms": MAX_EXEC_TIMEOUT_MS, "timeout_ms_clamped": True,
+        })
+
+    r = Sandbox(make_client(handler), "sbx_1").run_code("time.sleep(110)", timeout_ms=300_000)
+    assert bodies[0]["timeout_ms"] == 300_000
+    assert r.timeout_ms == MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms_clamped is True
+
+
+def test_async_over_budget_exec_timeout_is_sent_and_the_clamp_surfaces():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "result": {"exit_code": -1, "error": "timeout"},
+            "timeout_ms": MAX_EXEC_TIMEOUT_MS, "timeout_ms_clamped": True,
+        })
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t",
+                                 transport=httpx.MockTransport(handler)) as dn:
+            r = await AsyncSandbox(dn, "sbx_1").exec(["sleep", "110"], timeout_ms=240_000)
+            assert r.timeout_ms == MAX_EXEC_TIMEOUT_MS
+            assert r.timeout_ms_clamped is True
+    run(go())
+    assert bodies[0]["timeout_ms"] == 240_000
+
+
+def test_in_budget_exec_is_unchanged_and_reports_no_clamp():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"result": {"stdout": "ok", "exit_code": 0}})
+
+    dn = make_client(handler)
+    r = Sandbox(dn, "sbx_1").exec(["sleep", "60"], timeout_ms=MAX_EXEC_TIMEOUT_MS)
+    assert r.stdout == "ok"
+    assert bodies[0]["timeout_ms"] == MAX_EXEC_TIMEOUT_MS
+    assert r.timeout_ms is None
+    assert r.timeout_ms_clamped is None
+    Sandbox(dn, "sbx_1").exec("true")
+    assert bodies[1]["timeout_ms"] == 30_000
 
 
 # ── waits ──────────────────────────────────────────────────────────────────
