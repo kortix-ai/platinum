@@ -9,7 +9,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -109,6 +112,10 @@ type resp struct {
 	IsDir   bool        `json:"is_dir,omitempty"`
 	Mtime   int64       `json:"mtime,omitempty"`
 	Entries []fileEntry `json:"entries,omitempty"`
+	// replace_file only: the bytes became visible by rename, so no reader ever
+	// saw a partial file. omitempty keeps every other reply byte-for-byte what
+	// it has always been — write_file must never grow this key.
+	Atomic bool `json:"atomic,omitempty"`
 	// ranged read_file: Returned = bytes actually streamed after this ack (Size
 	// stays the FULL file size). Both omitted on a whole-file read, so that ack
 	// is byte-for-byte identical to before — the reader falls back to Size there.
@@ -363,6 +370,10 @@ func handle(c net.Conn) {
 		}
 		if r.Op == "write_file" {
 			handleWriteFile(c, r)
+			return
+		}
+		if r.Op == "replace_file" {
+			handleReplaceFile(c, r)
 			return
 		}
 		// agent_upgrade replaces this process image with execve, so it cannot
@@ -946,6 +957,171 @@ func handleWriteFile(c net.Conn, r req) {
 		return
 	}
 	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode)})
+}
+
+// replaceTempName — the name replace_file writes into before the rename.
+//
+// FIXED WIDTH, 38 bytes, whatever the destination is called: ".pt-repl." + 8
+// hex of the base name's digest + "." + 16 hex of randomness + ".tmp". An
+// earlier shape embedded the base name itself, which made the temp name ~32
+// bytes longer than the destination's — so a perfectly legal 230-character
+// filename overran NAME_MAX (255) and the replace failed with ENAMETOOLONG on a
+// file the plain write path handles without complaint. The digest keeps the
+// hint (an orphan still points at what it was replacing, via the same hash) at
+// a length that cannot grow.
+//
+// The ".pt-repl." prefix and ".tmp" suffix are the recognisable part: a sweep
+// added later matches on those, not on the middle.
+func replaceTempName(dir, base, nonce string) string {
+	sum := sha256.Sum256([]byte(base))
+	return dir + "/.pt-repl." + hex.EncodeToString(sum[:4]) + "." + nonce + ".tmp"
+}
+
+// replaceTempNonce names the temp file's random suffix. A var so a test can pin
+// it and drive the O_EXCL collision path deterministically; nothing else should
+// replace it.
+var replaceTempNonce = func() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// How many names to try before giving up on O_EXCL. A collision needs a 64-bit
+// guess, so >1 attempt only ever fires for a pinned nonce or a hostile guest.
+const replaceTempAttempts = 8
+
+// handleReplaceFile — `replace_file`: an atomic whole-file replace.
+//
+// Same wire shape as write_file (JSON header, then exactly r.Size raw bytes),
+// but the destination is NEVER opened in place. The bytes land in a sibling
+// temp file, which is fsynced and then renamed over the target. A concurrent
+// reader — on a shared volume that is another sandbox, possibly on another host —
+// therefore observes either the whole old file or the whole new one. write_file
+// opens O_TRUNC first, so the same reader can observe a zero-length or
+// half-written file, and two writers to one path tear each other's bytes, with
+// both writes reporting success.
+//
+// This is a SEPARATE op rather than a flag on write_file on purpose: an agent
+// that predates it answers "unknown op: replace_file" and the caller fails
+// closed, instead of silently getting the in-place write it asked not to have.
+//
+// Deliberate behavioural differences from write_file — they are why atomic
+// replace is NOT the default:
+//
+//   - a symlink at `path` is REPLACED by a regular file; write_file follows the
+//     link and writes through to its target.
+//   - hard links to the old inode keep the OLD bytes; write_file updates every
+//     link, because it keeps writing the same inode.
+//   - ownership and permissions of the old file are NOT inherited: the new file
+//     is created fresh with the requested mode (0644 by default) and this
+//     agent's uid/gid.
+//   - anything holding an open fd on the old file keeps reading the old bytes
+//     forever, since it is now an unlinked inode rather than a truncated one.
+//   - a directory at `path` is an error (EISDIR) — write_file also fails there,
+//     but here we refuse before creating anything at all.
+//
+// Crash recovery: if the agent dies between creating the temp file and the
+// rename, the target is untouched and an orphan ".pt-repl.<hash>.<hex>.tmp"
+// stays in the directory. Cleaning those up is the CALLER's job in this
+// version; the naming convention is fixed precisely so a sweep can be added
+// later. No sweep is done here on purpose — a guest that deleted temp files it
+// did not create would race a replace in flight from another sandbox mounting
+// the same volume.
+func handleReplaceFile(c net.Conn, r req) {
+	defer c.Close()
+	fail := func(err error) {
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+	}
+	if r.Path == "" {
+		_ = writeJSON(c, resp{OK: false, Error: "path required"})
+		return
+	}
+	if r.Size < 0 {
+		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
+		return
+	}
+	// A trailing slash and an existing directory are both "the target is a
+	// directory". Checked BEFORE MkdirAll so a refused request creates nothing:
+	// filepathDir("/a/b/") is "/a/b", and MkdirAll would otherwise conjure the
+	// very directory we are about to reject.
+	if strings.HasSuffix(r.Path, "/") {
+		fail(&os.PathError{Op: "replace_file", Path: r.Path, Err: syscall.EISDIR})
+		return
+	}
+	if st, err := os.Lstat(r.Path); err == nil && st.IsDir() {
+		fail(&os.PathError{Op: "replace_file", Path: r.Path, Err: syscall.EISDIR})
+		return
+	}
+	dir := filepathDir(r.Path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		fail(err)
+		return
+	}
+	mode := os.FileMode(r.Mode)
+	if mode == 0 {
+		mode = 0644
+	}
+	// The temp file MUST live in the destination's own directory: rename() is
+	// only the metadata-only, atomic operation we are relying on within one
+	// directory of one filesystem. A cross-directory temp risks EXDEV (and on a
+	// shared volume, a copy that is exactly the torn write we are removing).
+	var tmp *os.File
+	var tmpPath string
+	for attempt := 0; ; attempt++ {
+		nonce, err := replaceTempNonce()
+		if err != nil {
+			fail(err)
+			return
+		}
+		candidate := replaceTempName(dir, filepath.Base(r.Path), nonce)
+		f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err == nil {
+			tmp, tmpPath = f, candidate
+			break
+		}
+		// O_EXCL lost to an existing name: try another nonce. Any other error
+		// (ENOENT, EACCES, EROFS, ENOSPC) is the request's answer.
+		if !os.IsExist(err) {
+			fail(err)
+			return
+		}
+		if attempt+1 >= replaceTempAttempts {
+			fail(err)
+			return
+		}
+	}
+	// Everything from here removes the temp file on the way out: the target has
+	// not been touched yet, and must stay untouched on every failure.
+	if r.Size > 0 {
+		if _, err := io.CopyN(tmp, c, r.Size); err != nil {
+			tmp.Close()
+			_ = os.Remove(tmpPath)
+			fail(err)
+			return
+		}
+	}
+	// fsync BEFORE the rename, not after: the rename is what publishes the
+	// bytes, so the winner has to be durable before it becomes visible. The
+	// other order can leave a renamed file full of zeroes after a crash.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		fail(err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		fail(err)
+		return
+	}
+	if err := os.Rename(tmpPath, r.Path); err != nil {
+		_ = os.Remove(tmpPath)
+		fail(err)
+		return
+	}
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), Atomic: true})
 }
 
 func doStatFile(path string) resp {

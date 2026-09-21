@@ -1472,6 +1472,13 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
+  // Atomic whole-file replace: the guest writes a temp file and renames it over
+  // the destination instead of truncating it in place — the difference a second
+  // reader of a shared volume can see. Its OWN route, not a flag on the write
+  // above, so a control plane that predates it 404s instead of answering with a
+  // successful non-atomic write. 409 atomic_write_unsupported if the CP has the
+  // route but the sandbox's guest agent predates the verb.
+  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), q('mode')],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
   'GET /v1/sandboxes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/sandboxes/{id}/files/list': [q('path')],
