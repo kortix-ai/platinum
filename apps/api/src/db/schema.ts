@@ -2577,6 +2577,50 @@ export const volumeWriteLeases = pgTable('volume_write_leases', {
   volumeExpiresIdx: index('volume_write_leases_volume_expires_idx').on(t.volumeId, t.expiresAt),
 }));
 
+// Resumable multipart uploads into a JuiceFS volume (juicefsVolumeUploads.ts).
+// The session owns one volume_write_leases row (lease_id, deliberately no FK)
+// whose expiry mirrors expires_at, so every writer/snapshot/delete admission
+// already counts an open session as one writer. The bytes live on the volume
+// in a staging file beside the target; host_id pins the parts to one host.
+export const volumeUploadSessions = pgTable('volume_upload_sessions', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+  partSize: integer('part_size').notNull(),
+  partCount: integer('part_count').notNull(),
+  expectedSha256: text('expected_sha256'),
+  resultSha256: text('result_sha256'),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  hostGeneration: integer('host_generation').notNull().default(1),
+  leaseId: text('lease_id'),
+  // active | completing | completed | aborted | expired | failed
+  state: text('state').notNull().default('active'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  deadlineAt: timestamp('deadline_at', { withTimezone: true }).notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  // Set once the staging file of a terminal session is known to be gone.
+  cleanedAt: timestamp('cleaned_at', { withTimezone: true }),
+}, (t) => ({
+  volumeStateIdx: index('volume_upload_sessions_volume_state_idx').on(t.volumeId, t.state),
+  orgVolumePathIdx: index('volume_upload_sessions_org_volume_path_idx').on(t.orgId, t.volumeId, t.path),
+  openExpiresIdx: index('volume_upload_sessions_open_expires_idx').on(t.expiresAt).where(sql`state IN ('active', 'completing')`),
+  stateCleanedIdx: index('volume_upload_sessions_state_cleaned_idx').on(t.state, t.cleanedAt),
+}));
+
+export const volumeUploadParts = pgTable('volume_upload_parts', {
+  sessionId: text('session_id').notNull().references(() => volumeUploadSessions.id, { onDelete: 'cascade' }),
+  partNumber: integer('part_number').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  sha256: text('sha256').notNull(),
+  receivedAt: timestamp('received_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sessionId, t.partNumber] }),
+}));
+
 // Per-user spend caps within an org (userSpendLimits.ts). Mirrors the per-org
 // limit columns on credit_accounts, keyed by (org_id, user_id). A row exists
 // only for users an owner/admin has capped; absence == no cap (fail-open, never
