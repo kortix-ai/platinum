@@ -114,11 +114,25 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 
 ### JuiceFS Shared Volumes
 
-With the independent JuiceFS feature enabled, create with
-`type="shared", driver="juicefs", size_gb=..., inode_quota=...`.
-Sync and async JuiceFS/Git lifecycle calls require a caller-owned
-`idempotency_key`: persist it before I/O and reuse it after a lost response.
-The SDK never generates one; mixed Local/object-FUSE calls can omit it.
+With the independent JuiceFS feature enabled:
+
+```python
+# Returns the volume named "data", creating it (and waiting for it) if absent.
+vol = dn.volumes.get_or_create("data", type="shared", driver="juicefs", size_gib=20, inode_quota=100_000)
+dn.volumes.attach(vol["id"], sbx.id, "/mnt/data")
+
+# Choose the key yourself when a retry must be safe across process restarts.
+dn.volumes.resize(vol["id"], 40, idempotency_key=f"resize-{vol['id']}-40")
+```
+
+Every lifecycle write (sync and async) sends an `Idempotency-Key`. The SDK
+generates one per call when you pass none and never retries on its own. If a
+call fails with an unknown outcome (lost response, timeout, 5xx), the key it
+sent is on the error as `err.idempotency_key`: resend it with
+`idempotency_key=err.idempotency_key` to recover the same operation instead of
+starting a second one. Pass your own `idempotency_key` when a retry must survive
+a process restart or comes from your own retry loop. `volumes.barrier(id)`
+returns the key it used as `idempotency_key` on the receipt.
 `get_operation` and `wait_operation` only read the durable operation. Restore is fork-only. See the
 [JuiceFS client parity guide](../../docs/juicefs-client-parity.md) for the
 cross-client contract. When `juicefsGitWorkspacesEnabled` is discovered,

@@ -24,6 +24,7 @@
     { "op": "webhooks.deliveries",     "ts": "webhooks.deliveries",    "py": "webhooks.deliveries" },
     { "op": "webhooks.retry_delivery", "ts": "webhooks.retryDelivery", "py": "webhooks.retry_delivery" },
     { "op": "volumes.create",  "ts": "volumes.create",  "py": "volumes.create" },
+    { "op": "volumes.get_or_create", "ts": "volumes.getOrCreate", "py": "volumes.get_or_create" },
     { "op": "volumes.list",    "ts": "volumes.list",    "py": "volumes.list" },
     { "op": "volumes.get",     "ts": "volumes.get",     "py": "volumes.get" },
     { "op": "volumes.delete",  "ts": "volumes.delete",  "py": "volumes.delete" },
