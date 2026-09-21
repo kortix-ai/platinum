@@ -26,6 +26,7 @@ import httpx
 
 from . import (
     AtomicReplaceUnsupportedError,
+    ConflictError,
     ExecResult,
     NotFoundError,
     PlatinumConnectionError,
@@ -36,7 +37,9 @@ from . import (
     ProcessLogs,
     Template,
     _atomic_route_missing,
+    _attach_idempotency_key,
     _compact,
+    _created_volume_id,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
@@ -146,20 +149,24 @@ class AsyncPlatinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         try:
-            r = await self._http.request(method, self.api_url + path, **kwargs)
-        except httpx.TimeoutException as e:
-            raise PlatinumTimeoutError(
-                None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-        except httpx.HTTPError as e:
-            raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-        if r.status_code >= 400:
             try:
-                body: Any = r.json()
-            except Exception:
-                body = r.text
-            ra = r.headers.get("retry-after")
-            retry_after = int(ra) if ra and ra.isdigit() else None
-            raise _error_from_response(method, path, r.status_code, body, retry_after)
+                r = await self._http.request(method, self.api_url + path, **kwargs)
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(
+                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+            if r.status_code >= 400:
+                try:
+                    body: Any = r.json()
+                except Exception:
+                    body = r.text
+                ra = r.headers.get("retry-after")
+                retry_after = int(ra) if ra and ra.isdigit() else None
+                raise _error_from_response(method, path, r.status_code, body, retry_after)
+        except PlatinumError as e:
+            _attach_idempotency_key(e, headers)
+            raise
         if raw:
             return r.content
         try:
@@ -515,6 +522,30 @@ class _AsyncVolumes:
                                                     "sandbox_id": sandbox_id, "host_id": host_id}),
                                      headers=_volume_idempotency_headers(idempotency_key)))
 
+    async def get_or_create(self, name: str, *, type: str = "local", driver: Optional[str] = None,
+                            size_gb: Optional[int] = None, size_gib: Optional[int] = None,
+                            inode_quota: Optional[int] = None, mount_path: Optional[str] = None,
+                            sandbox_id: Optional[str] = None, host_id: Optional[str] = None,
+                            idempotency_key: Optional[str] = None, timeout: float = 60.0) -> dict[str, Any]:
+        """Async twin of ``Platinum.volumes.get_or_create``."""
+        try:
+            return await self.get_by_name(name)
+        except NotFoundError:
+            pass
+        try:
+            created = await self.create(name, type=type, driver=driver, size_gb=size_gb, size_gib=size_gib,
+                                        inode_quota=inode_quota, mount_path=mount_path, sandbox_id=sandbox_id,
+                                        host_id=host_id, idempotency_key=idempotency_key)
+        except ConflictError as e:
+            if e.code != "duplicate_name":
+                raise
+            return await self.get_by_name(name)
+        operation_id = created.get("operation_id")
+        if not isinstance(operation_id, str):
+            return created
+        operation = await self.wait_operation(operation_id, timeout=timeout)
+        return await self.get(_created_volume_id(name, created, operation))
+
     async def limits(self) -> dict[str, Any]:
         """The effective capacity policy for this organization.
 
@@ -610,23 +641,26 @@ class _AsyncVolumes:
         """
         return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
 
-    async def barrier(self, volume_id: str, *, idempotency_key: str) -> dict[str, Any]:
+    async def barrier(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Take a durability barrier and return its receipt.
 
-        The key is REQUIRED and is never invented for you: a receipt is
-        something you keep and quote later, so a lost response has to recover
-        the SAME receipt instead of taking a second one covering a different
-        instant.
+        A receipt is something you keep and quote later, so a lost response
+        has to recover the SAME receipt instead of taking a second one covering
+        a different instant: resend the same key. Pass ``idempotency_key`` to
+        choose it yourself (store it first if a retry must survive a restart).
+        Without one the SDK mints a key; the receipt returns it as
+        ``idempotency_key``, and if the call fails it is on the error as
+        ``err.idempotency_key``.
 
         A ``pending`` receipt is not a failure — poll it with
         :meth:`get_barrier`. An ``uncertain`` one means the check could not be
         completed; it is neither success nor failure, and taking another
         barrier will not turn it into either.
         """
-        if not idempotency_key or not idempotency_key.strip():
-            raise ValueError("idempotency_key is required for a durability barrier; keep it and resend it to recover the same receipt")
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
-                               json={}, headers=_volume_idempotency_headers(idempotency_key)))
+        headers = _volume_idempotency_headers(idempotency_key)
+        receipt = cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+                               json={}, headers=headers))
+        return {**receipt, "idempotency_key": headers["idempotency-key"]}
 
     async def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
         """Read one barrier receipt; the server-side wait is capped at 5 s."""

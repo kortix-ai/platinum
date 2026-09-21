@@ -25,6 +25,12 @@ export class PlatinumError extends Error {
     super(message);
     this.name = 'PlatinumError';
   }
+
+  /** The Idempotency-Key the failed request carried (volume lifecycle calls
+   *  always send one, minted by the SDK when you pass none). When the outcome
+   *  is unknown (a lost response, timeout or 5xx), resend the call with
+   *  `{ idempotencyKey: err.idempotencyKey }` to recover the same operation. */
+  idempotencyKey?: string;
 }
 
 /** 400 / 422 — the request body or params failed validation. `body` carries
