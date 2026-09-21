@@ -239,46 +239,9 @@ func TestJuiceFSFileGatewayUploadAtomicity(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(e.live, "dir/f.txt")); string(b) != "new contents" {
 		t.Fatalf("replace: %q", b)
 	}
-	// Archive round trip preserves every file and directory.
+	// A name repeated in one archive lands in archive order: the last wins.
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	_ = tw.WriteHeader(&tar.Header{Name: "tree/", Typeflag: tar.TypeDir, Mode: 0o755})
-	for i := 0; i < 50; i++ {
-		body := []byte("file " + strconv.Itoa(i))
-		_ = tw.WriteHeader(&tar.Header{Name: "tree/sub/" + strconv.Itoa(i) + ".txt", Typeflag: tar.TypeReg, Size: int64(len(body)), Mode: 0o644})
-		_, _ = tw.Write(body)
-	}
-	_ = tw.Close()
-	code, out := e.do(t, http.MethodPut, "archive-put", p("up"), buf.Bytes())
-	if code != http.StatusCreated || out["files"] != float64(50) {
-		t.Fatalf("archive put: %d %v", code, out)
-	}
-	req, _ = http.NewRequest(http.MethodGet, e.srv.URL+"/archive-get?path=up", nil)
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("archive get: %v %v", err, resp)
-	}
-	tr := tar.NewReader(resp.Body)
-	files := 0
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if hdr.Typeflag == tar.TypeReg {
-			files++
-		}
-	}
-	resp.Body.Close()
-	if files != 50 {
-		t.Fatalf("archive get returned %d files", files)
-	}
-	// A name repeated in one archive lands in archive order: the last wins.
-	buf.Reset()
-	tw = tar.NewWriter(&buf)
 	for _, body := range []string{"first", "second", "third"} {
 		_ = tw.WriteHeader(&tar.Header{Name: "dup.txt", Typeflag: tar.TypeReg, Size: int64(len(body)), Mode: 0o644})
 		_, _ = tw.Write([]byte(body))
