@@ -2086,6 +2086,24 @@ export class Platinum {
       /** Object-store move is copy+delete; it is explicitly non-atomic. */
       move: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
         this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
+      /** JuiceFS volumes: extract a tar archive below `path` (empty = volume
+       * root). Regular files and directories only; each file lands atomically.
+       * Streams like `upload`; pass `contentLength` for a ReadableStream. */
+      uploadArchive: async (id: string, path: string, tar: Uint8Array | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions): Promise<{ path: string; files: number; directories: number; bytes: number }> =>
+        this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/archive`, undefined, {
+          rawBody: tar,
+          query: { path },
+          headers: { 'content-length': String(sharedVolumeContentLength(tar, opts?.contentLength)), 'content-type': 'application/x-tar' },
+          signal: opts?.signal,
+          timeoutMs: opts?.timeoutMs ?? 600_000,
+        }),
+      /** JuiceFS volumes: a directory as a streamed tar Response. Symbolic
+       * links and special files are skipped; the count is in the
+       * `x-pt-skipped-entries` header. */
+      downloadArchive: async (id: string, path = '', opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>
+        this.request<Response>('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/archive`, undefined, {
+          query: { path }, rawResponse: true, signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 600_000,
+        }),
       presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> => {
         if (spec.operation && spec.operation !== 'download') throw new Error('Shared Volume upload presigns are disabled; use files.upload()');
         return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/presign`, {

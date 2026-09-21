@@ -1006,6 +1006,43 @@ class _Volumes:
                 raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
         return iterator()
 
+    def upload_archive(self, volume_id: str, path: str, content: Any, *,
+                       content_length: Optional[int] = None,
+                       timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        """JuiceFS volumes: extract a tar archive below ``path`` ("" = volume root).
+
+        Regular files and directories only; each file lands atomically. Streams
+        like ``upload``; pass ``content_length`` for an iterator or file object.
+        """
+        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/archive",
+                               query={"path": path}, content=content,
+                               headers=_shared_volume_upload_headers(content, "application/x-tar", content_length),
+                               timeout=timeout))
+
+    def download_archive_stream(self, volume_id: str, path: str = "", *, chunk_size: int = 64 * 1024,
+                                timeout: float = _SHARE_TIMEOUT) -> Iterator[bytes]:
+        """JuiceFS volumes: yield a directory as a tar stream without buffering it.
+
+        Symbolic links and special files are skipped (counted in the
+        ``x-pt-skipped-entries`` response header).
+        """
+        url_path = f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/archive"
+        def iterator() -> Iterator[bytes]:
+            try:
+                with self._c._http.stream("GET", self._c.api_url + url_path, params={"path": path}, timeout=timeout) as response:
+                    if response.status_code >= 400:
+                        try: body: Any = response.json()
+                        except Exception: body = response.text
+                        raise _error_from_response("GET", url_path, response.status_code, body)
+                    yield from response.iter_bytes(chunk_size=chunk_size)
+            except PlatinumError:
+                raise
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(None, "Shared Volume archive download timed out client-side") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"Shared Volume archive download failed: {e}") from e
+        return iterator()
+
     def stat(self, volume_id: str, path: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/stat", query={"path": path}))
 

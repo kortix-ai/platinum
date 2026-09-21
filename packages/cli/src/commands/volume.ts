@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
+import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildTar, extractTar, planArchive } from '../volumeArchive';
 
 type BunStreamingIO = {
   file(path: string): Blob & { exists(): Promise<boolean> };
@@ -494,21 +498,61 @@ const filesPresign = defineCommand({
     ...(args['content-type'] ? { content_type: args['content-type'] } : {}),
   }), ctx.output)),
 });
+/** A volume path argument; "." or "/" names the volume root. */
+function volumeDirPath(path: string): string {
+  const trimmed = path.replace(/^\/+|\/+$/g, '');
+  return trimmed === '.' ? '' : trimmed;
+}
 const filesUpload = defineCommand({
-  meta: { name: 'upload', description: 'Upload a local file to a Shared Volume. Direct uploads are size-admitted by the current rollout policy.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume' } },
+  meta: { name: 'upload', description: 'Upload a local file, or a whole directory, to a Shared Volume. A directory is sent as tar batches (JuiceFS volumes).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume ("." for the root when uploading a directory)' } },
   run: handler(async (ctx, args) => {
-    const source = bunStreamingIO().file(args.source);
-    if (!await source.exists()) throw new Error(`source file does not exist: ${args.source}`);
-    // BunFile is a Blob: fetch streams it and derives Content-Length without
-    // materializing the whole file in the CLI process.
-    render(await ctx.client.put(`/v1/volumes/${args.id}/files`, source, { path: args.path }), ctx.output);
+    const info = (() => { try { return statSync(args.source); } catch { return null; } })();
+    if (!info) throw new Error(`source does not exist: ${args.source}`);
+    if (!info.isDirectory()) {
+      // BunFile is a Blob: fetch streams it and derives Content-Length without
+      // materializing the whole file in the CLI process.
+      render(await ctx.client.put(`/v1/volumes/${args.id}/files`, bunStreamingIO().file(args.source), { path: args.path }), ctx.output);
+      return;
+    }
+    const dest = volumeDirPath(args.path);
+    const plan = planArchive(args.source);
+    const scratch = mkdtempSync(join(tmpdir(), 'pt-volume-upload-'));
+    const totals = { path: dest, files: 0, directories: 0, bytes: 0, batches: 0, large_files: 0, skipped: plan.skipped.length };
+    try {
+      for (const [index, batch] of plan.batches.entries()) {
+        const tarPath = join(scratch, `batch-${index}.tar`);
+        await buildTar(args.source, batch, tarPath);
+        const result = await ctx.client.request('PUT', `/v1/volumes/${args.id}/files/archive`, { body: bunStreamingIO().file(tarPath), query: { path: dest } }) as { files: number; directories: number; bytes: number };
+        rmSync(tarPath, { force: true });
+        totals.files += result.files; totals.directories += result.directories; totals.bytes += result.bytes; totals.batches++;
+        note(ctx, paint.dim(`  batch ${index + 1}/${plan.batches.length}: ${result.files} files, ${result.bytes} bytes`));
+      }
+      for (const f of plan.large) {
+        await ctx.client.put(`/v1/volumes/${args.id}/files`, bunStreamingIO().file(join(args.source, f.rel)), { path: dest ? `${dest}/${f.rel}` : f.rel });
+        totals.files++; totals.bytes += f.size; totals.large_files++;
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+    if (plan.skipped.length) note(ctx, paint.yellow(`skipped ${plan.skipped.length} symlink/special entries`));
+    render(totals, ctx.output);
   }),
 });
 const filesDownload = defineCommand({
-  meta: { name: 'download', description: 'Download a Shared Volume file to a local path.' },
+  meta: { name: 'download', description: 'Download a Shared Volume file, or a whole directory (JuiceFS volumes), to a local path.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
+    const remote = volumeDirPath(args.path);
+    const stat = remote ? await ctx.client.get(`/v1/volumes/${args.id}/files/stat`, { path: remote }) as { type?: string } : { type: 'directory' };
+    if (stat.type === 'directory') {
+      const response = await ctx.client.getResponse(`/v1/volumes/${args.id}/files/archive`, { path: remote });
+      mkdirSync(args.destination, { recursive: true });
+      await extractTar(response.body, args.destination);
+      const skipped = Number(response.headers.get('x-pt-skipped-entries') ?? 0);
+      note(ctx, paint.green('✓') + ` downloaded ${remote || '/'} → ${args.destination}${skipped ? ` (${skipped} symlink/special entries skipped)` : ''}`);
+      return;
+    }
     const response = await ctx.client.getResponse(`/v1/volumes/${args.id}/files/download`, { path: args.path });
     // Bun consumes the Response body directly into the destination file; this
     // stays bounded even for multi-gigabyte Shared Volume objects.
@@ -518,7 +562,7 @@ const filesDownload = defineCommand({
 });
 
 const files = defineCommand({
-  meta: { name: 'files', description: 'Manage files in an unmounted Shared Volume.' },
+  meta: { name: 'files', description: 'Manage files in a Shared Volume without attaching it to a sandbox.' },
   subCommands: { list: filesList, ls: filesList, stat: filesStat, mkdir: filesMkdir, rm: filesRm, delete: filesRm, copy: filesCopy, move: filesMove, presign: filesPresign, upload: filesUpload, download: filesDownload },
 });
 
