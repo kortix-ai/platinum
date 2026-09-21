@@ -219,4 +219,71 @@ describe('Shared Volume tools', () => {
     expect(JSON.stringify(mock.calls)).not.toContain('gitdir');
     await close();
   });
+
+  describe('idempotency keys', () => {
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const juicefsCreate = { json: { id: 'vol_j', name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_c' } };
+
+    it('generates a key when the agent passes none, sends it, and returns it', async () => {
+      const mock = routeMock([
+        { method: 'POST', path: '/v1/volumes', respond: () => juicefsCreate },
+        { method: 'POST', path: '/v1/volumes/vol_j/resize', respond: () => ({ json: { id: 'op_r', operation_id: 'op_r', kind: 'resize', state: 'dispatched' } }) },
+      ]);
+      const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
+      const created = await callTool(client, 'volume_create', { name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
+      const resized = await callTool(client, 'volume_resize', { volume_id: 'vol_j', size_gib: 8 });
+      expect(created.isError).toBeFalsy();
+      expect(resized.isError).toBeFalsy();
+      const keys = mock.calls.map((c) => c.headers['idempotency-key']);
+      expect(keys).toHaveLength(2);
+      for (const k of keys) expect(k).toMatch(UUID);
+      expect(keys[0]).not.toBe(keys[1]);
+      expect(created.structuredContent!.idempotency_key).toBe(keys[0]);
+      expect(resized.structuredContent!.idempotency_key).toBe(keys[1]);
+      expect(created.text).toContain(`retry key ${keys[0]}`);
+      await close();
+    });
+
+    it('sends a supplied key verbatim', async () => {
+      const mock = routeMock([{ method: 'POST', path: '/v1/volumes', respond: () => juicefsCreate }]);
+      const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
+      const key = '00000000-0000-4000-8000-0000000000aa';
+      const created = await callTool(client, 'volume_create', { name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, idempotency_key: key });
+      expect(mock.calls[0].headers['idempotency-key']).toBe(key);
+      expect(created.structuredContent!.idempotency_key).toBe(key);
+      await close();
+    });
+
+    it('surfaces the generated key on a failed mutation so a retry can resend it', async () => {
+      const mock = routeMock([
+        { method: 'POST', path: '/v1/volumes', respond: ({ hit }) => (hit === 0 ? { status: 503, json: { error: 'upstream reset', code: 'unavailable' } } : juicefsCreate) },
+      ]);
+      const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
+      const args = { name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 };
+      const failed = await callTool(client, 'volume_create', args);
+      expect(failed.isError).toBe(true);
+      const key = mock.calls[0].headers['idempotency-key'];
+      expect(key).toMatch(UUID);
+      expect(mock.calls).toHaveLength(1); // no automatic retry
+      expect(failed.structuredContent!.idempotency_key).toBe(key);
+      expect(failed.text).toContain(`idempotency_key: ${key}`);
+      const retried = await callTool(client, 'volume_create', { ...args, idempotency_key: key });
+      expect(retried.isError).toBeFalsy();
+      expect(mock.calls[1].headers['idempotency-key']).toBe(key);
+      await close();
+    });
+
+    it('a failed read carries no key; only a mutation request does', async () => {
+      const mock = routeMock([
+        { method: 'GET', path: '/v1/volumes/vol_gone', respond: () => ({ status: 404, json: { error: 'volume not found', code: 'not_found' } }) },
+      ]);
+      const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
+      const failed = await callTool(client, 'volume_get', { volume_id: 'vol_gone' });
+      expect(failed.isError).toBe(true);
+      expect(mock.calls[0].headers['idempotency-key']).toBeUndefined();
+      expect(failed.structuredContent?.idempotency_key).toBeUndefined();
+      expect(failed.text).not.toContain('idempotency_key');
+      await close();
+    });
+  });
 });
