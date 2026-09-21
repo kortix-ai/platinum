@@ -34,7 +34,9 @@ test('admin requests cannot bypass the durable per-organization JuiceFS grant', 
   );
   expect(gate).toContain('void isAdmin');
   expect(gate).not.toContain('if (isAdmin) return true');
-  expect(gate).toContain('juicefsVolumes === true');
+  // The organization half resolves through override > tier > default, so a
+  // tier can grant it; it is no longer a strict per-org `=== true` lookup.
+  expect(gate).toContain('return juicefsVolumesGranted(orgId);');
 });
 
 test('Git workspaces remain independently capability-gated after JuiceFS volume access', () => {

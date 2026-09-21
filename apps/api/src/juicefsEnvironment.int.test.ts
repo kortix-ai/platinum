@@ -68,7 +68,7 @@ dbTest('database constraints reject unknown deployment namespaces', async () => 
     VALUES ('prod', ${bootstrap}, 'invalid', 'uninitialized')`.execute()).rejects.toThrow();
 });
 
-dbTest('production admission still requires both flags and an explicit org grant', async () => {
+dbTest('production admission still requires both flags; the org grant comes from the tier unless withheld', async () => {
   await loadConfig();
   const priorFlags: Array<[string, unknown]> = [[K.VOLUMES_ENABLED, cfgBool(K.VOLUMES_ENABLED)],
     [K.JUICEFS_VOLUMES_ENABLED, cfgBool(K.JUICEFS_VOLUMES_ENABLED)], [K.ORG_OVERRIDES, cfgJson(K.ORG_OVERRIDES)]];
@@ -76,9 +76,15 @@ dbTest('production admission still requires both flags and an explicit org grant
   try {
     await setConfig(K.VOLUMES_ENABLED, true, 'lane-test');
     await setConfig(K.JUICEFS_VOLUMES_ENABLED, true, 'lane-test');
-    await setConfig(K.ORG_OVERRIDES, { org_lane_canary: { juicefsVolumes: true } }, 'lane-test');
+    await setConfig(K.ORG_OVERRIDES, {
+      org_lane_canary: { juicefsVolumes: true },
+      org_withheld: { juicefsVolumes: false },
+    }, 'lane-test');
     expect(juicefsVolumesEnabled('org_lane_canary', false)).toBe(true);
-    expect(juicefsVolumesEnabled('org_other', true)).toBe(false);
+    // An organization with no override inherits the grant from its tier.
+    expect(juicefsVolumesEnabled('org_other', false)).toBe(true);
+    // An explicit withhold still wins, and an admin request cannot bypass it.
+    expect(juicefsVolumesEnabled('org_withheld', true)).toBe(false);
     expect(juicefsVolumeEnabledOrgIds()).toEqual(['org_lane_canary']);
     await setConfig(K.JUICEFS_VOLUMES_ENABLED, false, 'lane-test');
     expect(juicefsVolumesEnabled('org_lane_canary', true)).toBe(false);
