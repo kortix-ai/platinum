@@ -3546,6 +3546,26 @@ startJuicefsMetaBackupWatch(() => globalLeader.isLeader());
 // health check passes, and requests are served. See cellPairingWatch.ts.
 startCellPairingWatch(() => globalLeader.isLeader());
 
+/**
+ * `req` with its headers replaced, for the app to handle. Built from the parts,
+ * never as `new Request(req, { headers })`: Bun (1.4.2) reads the whole body of
+ * a Request rebuilt that way into memory as fast as the client sends it,
+ * whatever the handler consumes, so an upload forwarded to a slower upstream
+ * held the entire file in the control plane. Handing over `req.body` itself
+ * keeps the socket's backpressure: bytes are read only as the handler reads.
+ */
+function withRequestHeaders(req: Request, headers: Headers): Request {
+  const bodyless = req.method === 'GET' || req.method === 'HEAD';
+  return new Request(req.url, {
+    method: req.method,
+    headers,
+    body: bodyless ? null : req.body,
+    signal: req.signal,
+    // @ts-ignore streamed request body (fetch spec; Bun's RequestInit lacks it)
+    duplex: 'half',
+  });
+}
+
 const server = Bun.serve({
   port,
   // SO_REUSEPORT: lets a new CP instance bind this same port alongside the old
@@ -3589,7 +3609,7 @@ const server = Bun.serve({
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
-    const reqWithPeer = new Request(req, { headers });
+    const reqWithPeer = withRequestHeaders(req, headers);
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
 
@@ -3677,7 +3697,7 @@ const server = Bun.serve({
         // proxySandboxRequest / resolveSandboxWebSocketUpgrade re-parse the Host
         // header themselves (sandboxProxy.ts) so rewriting it is sufficient — no
         // need to touch the URL or sandboxProxy.ts. x-pt-peer-ip is carried over.
-        const mappedReq = new Request(reqWithPeer, { headers: mappedHeaders });
+        const mappedReq = withRequestHeaders(reqWithPeer, mappedHeaders);
         // Mirror the preview block's split EXACTLY:
         if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
           // srv.upgrade() needs the ORIGINAL Request — reconstructed ones lose

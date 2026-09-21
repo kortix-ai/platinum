@@ -165,7 +165,7 @@ export const DRAIN_IDLE_TIMEOUT_S = 255;
 type TimeoutServer = { timeout(request: Request, seconds: number): void };
 
 // server.timeout() acts on the Request Bun handed to fetch(). server.ts hands
-// the app a reconstructed one (new Request(req, { headers })), on which the call
+// the app a reconstructed one (withRequestHeaders in server.ts), on which the call
 // is silently unreliable (Bun 1.4.2: honoured on some connections, ignored on
 // others), so the ingress records which original each reconstruction stands for.
 const originals = new WeakMap<Request, Request>();
