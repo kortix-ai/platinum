@@ -323,6 +323,43 @@ test('writeFileStream over a session sends exactly the declared bytes and return
   expect(received.equals(pattern(0, SIZE))).toBe(true);
 });
 
+test('atomic selects replace_file on the wire and leaves the default write frame untouched', async () => {
+  // The whole fail-closed story rests on the op NAME: a guest that predates the
+  // verb must see something it does not recognise, not a write_file carrying a
+  // flag it ignores. So this asserts the frame, not the outcome.
+  const seen: any[] = [];
+  const reply = (id: string, ack: object) => guest(id, (socket, req) => {
+    seen.push(req);
+    socket.end(frame(ack));
+  });
+
+  await reply('sbx_atomic', { ok: true, size: 3, mode: 0o644, atomic: true });
+  await writeFileStream('sbx_atomic', '/w', sourceOf([new Uint8Array([1, 2, 3])]).stream, 3, 0o644, 1_000, undefined, {}, { atomic: true });
+
+  await reply('sbx_plain', { ok: true, size: 3, mode: 0o644 });
+  await writeFileStream('sbx_plain', '/w', sourceOf([new Uint8Array([1, 2, 3])]).stream, 3, 0o644, 1_000);
+
+  await reply('sbx_explicit_plain', { ok: true, size: 3, mode: 0o644 });
+  await writeFileStream('sbx_explicit_plain', '/w', sourceOf([new Uint8Array([1, 2, 3])]).stream, 3, 0o644, 1_000, undefined, {}, { atomic: false });
+
+  expect(seen[0]).toEqual({ op: 'replace_file', path: '/w', size: 3, mode: 0o644 });
+  // Byte-for-byte: same keys, same order, same values as before atomic existed.
+  expect(JSON.stringify(seen[1])).toBe(JSON.stringify({ op: 'write_file', path: '/w', size: 3, mode: 0o644 }));
+  expect(seen[2]).toEqual(seen[1]);
+});
+
+test('a guest that does not know replace_file fails the write with its own words', async () => {
+  // The CP maps this message to 409 atomic_write_unsupported; nothing here may
+  // swallow it or retry the write as a plain write_file.
+  await guest('sbx_old_agent', (socket) => {
+    socket.on('data', () => {});
+    socket.end(frame({ ok: false, error: 'unknown op: replace_file' }));
+  });
+  const src = sourceOf([new Uint8Array([1, 2, 3])]);
+  await expect(writeFileStream('sbx_old_agent', '/w', src.stream, 3, 0o644, 1_000, undefined, {}, { atomic: true }))
+    .rejects.toThrow('unknown op: replace_file');
+});
+
 test('writeFileStream refuses a mis-sized source, a guest error and an abort, cancelling the source every time', async () => {
   const sink = (id: string, reply?: object) => guest(id, (socket) => {
     socket.on('data', () => {});

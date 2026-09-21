@@ -1376,12 +1376,13 @@ export interface RegionInfo {
 // class of everything the SDK throws.
 import {
   PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
-  errorFromResponse,
+  AtomicReplaceUnsupportedError, errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  AtomicReplaceUnsupportedError,
 } from './errors.js';
 
 // Managed processes (`sbx.process.*`) — a process that outlives the call that
@@ -2518,9 +2519,50 @@ export class Sandbox {
       const eof = eofHdr != null ? eofHdr === 'true' : opts.offset + data.byteLength >= totalBytes;
       return { data, totalBytes, eof };
     },
-    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
-      await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+    /** PUT /:id/files — write `body` to `path`.
+     *
+     *  `atomic: true` goes to a DIFFERENT endpoint (`PUT /:id/files/atomic`),
+     *  where the guest streams the bytes into a sibling temp file, fsyncs it and
+     *  renames it over the destination. A concurrent reader — another sandbox on
+     *  the same shared volume, possibly on another host — then sees the whole
+     *  old file or the whole new one, never the zero-length window a plain write
+     *  opens, and two writers to one path cannot tear each other's bytes.
+     *
+     *  The separate endpoint IS the guarantee, not an implementation detail: a
+     *  query flag would be ignored by a control plane that predates it, which
+     *  would then do the in-place write and answer 200 — and nothing the caller
+     *  checked afterwards could undo it. A missing route is a 404, surfaced here
+     *  as `AtomicReplaceUnsupportedError`. A control plane that HAS the route
+     *  but a sandbox whose in-VM agent predates the guest verb throws
+     *  `ConflictError` with code `atomic_write_unsupported` — rebuild that
+     *  template.
+     *
+     *  It is not the default because it swaps the inode: a symlink at `path`
+     *  becomes a regular file, hard links keep the old bytes, and the old
+     *  file's ownership and mode are not inherited. */
+    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+      const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
+      try {
+        await this.client.request('PUT', route, undefined,
+          { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+      } catch (e) {
+        // The route itself is missing → an older control plane. A genuinely
+        // missing sandbox is also a 404, but it carries `sandbox_not_found` and
+        // keeps its NotFoundError. Neither may read as a successful write.
+        if (opts?.atomic && e instanceof PlatinumError && e.status === 404 && e.code !== 'sandbox_not_found') {
+          throw new AtomicReplaceUnsupportedError(e.status, e.body,
+            `PUT ${route} → 404: this control plane has no atomic-replace endpoint — `
+            + 'upgrade it, or call files.write() without `atomic` and accept an in-place write');
+        }
+        throw e;
+      }
+    },
+    /** `write(path, body, { atomic: true })`, named for what it guarantees.
+     *
+     *  Not to be confused with `replace(path, find, replace)` below, which is an
+     *  in-place `sed -E` find/replace across many files. */
+    replaceFile: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+      await this.files.write(path, body, { ...opts, atomic: true });
     },
     delete: async (path: string, opts?: { recurse?: boolean }): Promise<void> => {
       await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined,
