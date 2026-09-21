@@ -194,6 +194,10 @@ const TIER_BOOLEAN_FIELDS = new Set([
 // patch never deletes or overwrites an unknown field.
 export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'tier',
+  // A region is granted per org (orgGrantedRegions). Without this the grant can
+  // only be written by replacing limits.org_overrides whole — a read-modify-write
+  // across every org's settings — so the capability existed and was unusable.
+  'regions',
   'apps', 'volumes', 'sharedVolumes', 'localVolumes',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
@@ -2465,7 +2469,13 @@ export async function patchOrgOverride(
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
   }
 
-  const result = await db.transaction(async (tx) => {
+  // app_config is a GLOBAL table. This was the fourth writer of it still on the
+  // regional client, and the only one a test caught rather than a reader: from a
+  // regional control plane every org-override patch died on "permission denied
+  // for table app_config", because the regional copy is REVOKEd (see
+  // scripts/regional-grants.ts). dbGlobal IS db in a single-database
+  // deployment, so nothing changes there.
+  const result = await dbGlobal.transaction(async (tx) => {
     // hashtext is available on every PostgreSQL version Platinum supports.
     // A collision can only serialize two unrelated config writers; it cannot
     // weaken the lock for this key.
