@@ -9,6 +9,8 @@ import {
   classifyEndpointHost,
   deviceMemberIds,
   effectiveEndpointPort,
+  endpointPlanIssue,
+  isTailnetEndpoint,
   inventoryDeviceBlockedReason,
   inventoryPlanDevice,
   isMdDeviceByIdPath,
@@ -18,6 +20,7 @@ import {
   storageNodeEnrollmentReadiness,
   storageNodeFault,
   storageNodeRaiseCeiling,
+  storageNodeUpstreamCoordinates,
 } from './storageNodes';
 
 describe('normalizeStorageEndpoint', () => {
@@ -96,6 +99,117 @@ describe('classifyEndpointHost', () => {
 
   test('a DNS name is not something the box can bind', () => {
     expect(classifyEndpointHost('https://storage.internal:9443')).toBe('other');
+  });
+});
+
+describe('isTailnetEndpoint', () => {
+  test('the tailnet is 100.64.0.0/10 and fd7a:115c:a1e0::/48, and nothing else', () => {
+    expect(isTailnetEndpoint('https://100.64.0.1:18450')).toBe(true);
+    expect(isTailnetEndpoint('https://100.110.106.21:18450')).toBe(true);
+    expect(isTailnetEndpoint('https://100.127.255.255:18450')).toBe(true);
+    expect(isTailnetEndpoint('https://[fd7a:115c:a1e0::1]:18450')).toBe(true);
+    // Bindable and private, but not a network every host in the fleet is on.
+    expect(isTailnetEndpoint('https://10.42.0.15:9443')).toBe(false);
+    expect(isTailnetEndpoint('https://192.168.1.1:9443')).toBe(false);
+    expect(isTailnetEndpoint('https://172.16.0.1:9443')).toBe(false);
+    expect(isTailnetEndpoint('https://[fd00::1]:9443')).toBe(false);
+    // Adjacent to the range on both sides.
+    expect(isTailnetEndpoint('https://100.63.255.255:18450')).toBe(false);
+    expect(isTailnetEndpoint('https://100.128.0.0:18450')).toBe(false);
+    expect(isTailnetEndpoint('https://storage.internal:9443')).toBe(false);
+  });
+});
+
+// The endpoint is frozen at approval — it is in the node certificate's SAN and
+// PATCH refuses to change it — so an unroutable pick costs a re-enrollment.
+describe('endpointPlanIssue', () => {
+  test('a tailnet endpoint needs no acknowledgement', () => {
+    expect(endpointPlanIssue('https://100.110.106.21:18450', false)).toBeNull();
+  });
+
+  test('a LAN-only endpoint is refused unless the plan acknowledges it', () => {
+    expect(endpointPlanIssue('https://10.42.0.15:9443', false)).toBe('endpoint_not_tailnet');
+    expect(endpointPlanIssue('https://10.42.0.15:9443', true)).toBeNull();
+    expect(endpointPlanIssue('https://[fd00::1]:9443', false)).toBe('endpoint_not_tailnet');
+  });
+
+  test('the flag does not widen anything the box would refuse to bind', () => {
+    for (const allow of [false, true]) {
+      expect(endpointPlanIssue('http://127.0.0.1:9443', allow)).toBe('endpoint_loopback');
+      expect(endpointPlanIssue('https://51.159.203.248:9443', allow)).toBe('endpoint_not_private');
+      expect(endpointPlanIssue('https://storage.internal:9443', allow)).toBe('endpoint_not_private');
+    }
+  });
+});
+
+// The coordinates a node PINS ITSELF to. Getting them from the wrong store is
+// not a degraded node, it is a node that refuses every request it is sent.
+describe('storageNodeUpstreamCoordinates', () => {
+  const OWNED = [
+    'PT_STORAGE_NODE_UPSTREAM_ENDPOINT', 'PT_STORAGE_NODE_UPSTREAM_REGION',
+    'PT_STORAGE_NODE_UPSTREAM_BUCKET', 'PT_STORAGE_NODE_UPSTREAM_PREFIX',
+    'PT_JUICEFS_ENVIRONMENT', 'PT_JUICEFS_S3_ENDPOINT', 'PT_JUICEFS_S3_REGION',
+    'PT_JUICEFS_S3_BUCKET', 'PT_JUICEFS_FILESYSTEM_NAME',
+    'PT_S3_ENDPOINT', 'PT_S3_REGION', 'PT_S3_BUCKET', 'PT_S3_PREFIX',
+  ];
+  function withEnv<T>(env: Record<string, string>, fn: () => T): T {
+    const saved = new Map(OWNED.map((k) => [k, process.env[k]]));
+    for (const k of OWNED) delete process.env[k];
+    Object.assign(process.env, env);
+    try { return fn(); } finally {
+      for (const k of OWNED) delete process.env[k];
+      for (const [k, v] of saved) if (v !== undefined) process.env[k] = v;
+    }
+  }
+  const CAS = {
+    PT_S3_ENDPOINT: 's3.fr-par.scw.cloud', PT_S3_REGION: 'fr-par',
+    PT_S3_BUCKET: 'platinum-cas', PT_S3_PREFIX: 'local',
+  };
+  const JFS = {
+    PT_JUICEFS_ENVIRONMENT: 'development',
+    PT_JUICEFS_S3_ENDPOINT: 'https://s3.fr-par.scw.cloud', PT_JUICEFS_S3_REGION: 'fr-par',
+    PT_JUICEFS_S3_BUCKET: 'platinum-juicefs', PT_JUICEFS_FILESYSTEM_NAME: 'pt-dev-fs',
+  };
+
+  test('1. an explicit PT_STORAGE_NODE_UPSTREAM_* trio wins over everything', () => {
+    expect(withEnv({
+      ...CAS, ...JFS,
+      PT_STORAGE_NODE_UPSTREAM_ENDPOINT: 'https://s3.nl-ams.scw.cloud',
+      PT_STORAGE_NODE_UPSTREAM_REGION: 'nl-ams',
+      PT_STORAGE_NODE_UPSTREAM_BUCKET: 'explicit-bucket',
+      PT_STORAGE_NODE_UPSTREAM_PREFIX: '/explicit-prefix/',
+    }, storageNodeUpstreamCoordinates)).toEqual({
+      endpoint: 'https://s3.nl-ams.scw.cloud', region: 'nl-ams',
+      bucket: 'explicit-bucket', prefix: 'explicit-prefix',
+    });
+  });
+
+  test('1b. a PARTIAL explicit trio resolves to nothing rather than completing itself', () => {
+    expect(withEnv({
+      ...CAS, ...JFS, PT_STORAGE_NODE_UPSTREAM_BUCKET: 'explicit-bucket',
+    }, storageNodeUpstreamCoordinates)).toBeNull();
+  });
+
+  test('2. otherwise the JuiceFS store, with the FILESYSTEM NAME as the prefix', () => {
+    expect(withEnv({ ...CAS, ...JFS }, storageNodeUpstreamCoordinates)).toEqual({
+      endpoint: 'https://s3.fr-par.scw.cloud', region: 'fr-par',
+      bucket: 'platinum-juicefs', prefix: 'pt-dev-fs',
+    });
+  });
+
+  test('2b. a bare JuiceFS endpoint is normalised to https, never left plaintext', () => {
+    expect(withEnv({ ...JFS, PT_JUICEFS_S3_ENDPOINT: 's3.fr-par.scw.cloud' }, storageNodeUpstreamCoordinates)?.endpoint)
+      .toBe('https://s3.fr-par.scw.cloud');
+    expect(withEnv({ ...JFS, PT_JUICEFS_S3_ENDPOINT: 'http://s3.fr-par.scw.cloud' }, storageNodeUpstreamCoordinates))
+      .toBeNull();
+  });
+
+  test('3. with no upstream configured it is null — PT_S3_* is the CAS store and is never borrowed', () => {
+    expect(withEnv(CAS, storageNodeUpstreamCoordinates)).toBeNull();
+    // JuiceFS configured but incomplete is still nothing, not a half-pin.
+    expect(withEnv({ ...CAS, ...JFS, PT_JUICEFS_FILESYSTEM_NAME: '' }, storageNodeUpstreamCoordinates)).toBeNull();
+    // ...and a JuiceFS store on a deployment with no JuiceFS lane is nothing.
+    expect(withEnv({ ...CAS, ...JFS, PT_JUICEFS_ENVIRONMENT: '' }, storageNodeUpstreamCoordinates)).toBeNull();
   });
 });
 

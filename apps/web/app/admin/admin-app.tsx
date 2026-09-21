@@ -3419,7 +3419,7 @@ const StorageNodeCard = ({ node, token, onChanged, onEdit }) => {
       </div>
       <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
         <span>agent <span class="font-mono text-zinc-300">${node.agent_version || '—'}</span></span>
-        <span>service <span class="font-mono text-zinc-300">${node.service_version || '—'}</span></span>
+        <span>service <span class="font-mono text-zinc-300">${node.service_version || node.agent_version || '—'}</span></span>
       </div>
       <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
         <span title="headroom carved out of the budget that placement never spends">reserved <span class="font-mono text-zinc-300 tabular-nums">${fmtBytes(Number(node.reserved_bytes) || 0)}</span></span>
