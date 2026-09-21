@@ -76,7 +76,7 @@ jobs:
         env: { DATABASE_URL: '${{ env.SHADOW_URL }}' }
         run: |
           set -euo pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun run db:migrate
           for f in migrations/*.sql; do
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover

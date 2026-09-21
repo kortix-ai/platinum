@@ -26,7 +26,7 @@ jobs:
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/api)
         working-directory: apps/api
-        run: bun install && bunx tsc --noEmit
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bunx tsc --noEmit
 
   edge-typecheck:
     runs-on: ubuntu-latest
@@ -36,7 +36,7 @@ jobs:
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/edge)
         working-directory: apps/edge
-        run: bun install && bunx tsc --noEmit
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bunx tsc --noEmit
 
   sdk-py-typecheck:
     runs-on: ubuntu-latest
@@ -65,7 +65,7 @@ jobs:
       - name: lint + typecheck (apps/web)
         working-directory: apps/web
         run: |
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun run lint
           bun run typecheck
 
@@ -102,7 +102,7 @@ jobs:
         # under-report coverage.
         run: |
           set -euo pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun run db:migrate
           for f in migrations/*.sql; do
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue
@@ -203,7 +203,7 @@ jobs:
         working-directory: apps/api
         run: |
           set -euo pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun run db:migrate
           PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
           CP_PID=$!

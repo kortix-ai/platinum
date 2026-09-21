@@ -149,7 +149,7 @@ jobs:
         # pipefail keeps xargs' exit code failing the step through tee.
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           # Guard: a glob/rename slip that matches ZERO files must red this
           # BLOCKING lane, not pass vacuously (xargs -r would exit 0 on empty).
           n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
@@ -199,7 +199,7 @@ jobs:
         with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: install
         working-directory: apps/api
-        run: bun install
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
       - name: migrate the test DB
         working-directory: apps/api
         # Integration tests run against the REAL schema (INSERT INTO
@@ -266,7 +266,7 @@ jobs:
         working-directory: apps/edge
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
       - name: upload test log
         if: failure()
@@ -289,7 +289,7 @@ jobs:
         working-directory: packages/sdk-ts
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/sdk-tests.log"
       - name: sdk-py unit tests
         working-directory: packages/sdk-py
@@ -316,12 +316,12 @@ jobs:
       # dist) — build it first, then run the tools + anti-drift fragment suite.
       - name: build sdk-ts
         working-directory: packages/sdk-ts
-        run: bun install && bun run build
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bun run build
       - name: mcp unit tests
         working-directory: packages/mcp
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
       - name: upload test log
         if: failure()
@@ -346,15 +346,15 @@ jobs:
       # looks like a failure of whichever command the test happened to run.
       - name: build sdk-ts
         working-directory: packages/sdk-ts
-        run: bun install && bun run build
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bun run build
       - name: install mcp
         working-directory: packages/mcp
-        run: bun install
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
       - name: cli unit tests
         working-directory: packages/cli
         run: |
           set -o pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun test 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
       - name: upload test log
         if: failure()

@@ -47,7 +47,7 @@ jobs:
           # its imports against packages/mcp/node_modules — so mcp must be
           # installed before cli builds. mcp wraps sdk-ts, so sdk-ts is first.
           for p in sdk-ts mcp cli; do
-            echo "── build $p ──"; (cd "packages/$p" && bun install && bun run build)
+            echo "── build $p ──"; (cd "packages/$p" && bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bun run build)
           done
       - name: Build Python package
         run: |

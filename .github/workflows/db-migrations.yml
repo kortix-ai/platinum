@@ -141,9 +141,9 @@ jobs:
         with: { fetch-depth: 0 } # the base tree is checked out below
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.4.2 }
-      - name: bun install
+      - name: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
         working-directory: apps/api
-        run: bun install
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
       # PROD'S LEDGER IS NOT EMPTY, AND THAT IS THE WHOLE DIFFERENCE. drizzle
       # reads one watermark, once — `select … order by created_at desc limit 1`
       # — and applies an entry only when its `when` is strictly greater
@@ -205,7 +205,7 @@ jobs:
           # diffs schema.ts against drizzle/migrations/meta, never connects.
           DATABASE_URL: postgres://drift-check:none@localhost:9/none
         run: |
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun run db:gen
           if [ -n "$(git status --porcelain drizzle)" ]; then
             git status --porcelain drizzle

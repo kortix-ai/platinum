@@ -125,14 +125,14 @@ jobs:
           # (tsup noExternal), so their built dist + transitive deps (zod) must
           # resolve. There is no root workspace to hoist them, and bun COPIES a
           # file: dep into node_modules at install time — so the siblings must be
-          # built BEFORE the CLI's own `bun install` copies them in (else the copy
+          # built BEFORE the CLI's own `bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"` copies them in (else the copy
           # has no dist/index.js). Scoped to the CLI; sdk/mcp/py build from their
           # own dir unaffected.
           if [ "${{ needs.resolve.outputs.dir }}" = "packages/cli" ]; then
-            (cd ../sdk-ts && bun install && bun run build)
-            (cd ../mcp && bun install && bun run build)
+            (cd ../sdk-ts && bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bun run build)
+            (cd ../mcp && bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bun run build)
           fi
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh"
           bun run build
 
       - name: Guard — manifest version matches the tag

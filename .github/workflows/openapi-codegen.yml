@@ -34,7 +34,7 @@ jobs:
 
       - name: Spec overlay is applied (emit-openapi --check)
         working-directory: apps/api
-        run: bun install && bun scripts/emit-openapi.ts --check
+        run: bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bun scripts/emit-openapi.ts --check
 
       - name: Generator unit tests
         working-directory: apps/api
@@ -42,7 +42,7 @@ jobs:
 
       - name: Regenerate TS types + assert no drift
         run: |
-          (cd packages/sdk-ts && bun install && bun run gen)
+          (cd packages/sdk-ts && bash "$GITHUB_WORKSPACE/infra/ci-bun-install.sh" && bun run gen)
           git diff --exit-code packages/sdk-ts/src/generated \
             || { echo "::error::sdk-ts generated types stale — run 'bun run gen' in packages/sdk-ts and commit"; exit 1; }
 
