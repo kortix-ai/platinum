@@ -276,5 +276,19 @@ func TestJuiceFSFileGatewayUploadAtomicity(t *testing.T) {
 	if files != 50 {
 		t.Fatalf("archive get returned %d files", files)
 	}
+	// A name repeated in one archive lands in archive order: the last wins.
+	buf.Reset()
+	tw = tar.NewWriter(&buf)
+	for _, body := range []string{"first", "second", "third"} {
+		_ = tw.WriteHeader(&tar.Header{Name: "dup.txt", Typeflag: tar.TypeReg, Size: int64(len(body)), Mode: 0o644})
+		_, _ = tw.Write([]byte(body))
+	}
+	_ = tw.Close()
+	if code, out := e.do(t, http.MethodPut, "archive-put", p("dups"), buf.Bytes()); code != http.StatusCreated {
+		t.Fatalf("duplicate archive: %d %v", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.live, "dups/dup.txt")); string(b) != "third" {
+		t.Fatalf("duplicate archive entry order: %q", b)
+	}
 	e.assertNoTemp(t)
 }
