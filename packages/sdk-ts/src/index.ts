@@ -588,6 +588,122 @@ export interface SharedVolumeUploadOptions {
   timeoutMs?: number;
 }
 
+/** A resumable multipart upload into a JuiceFS volume. Parts are numbered
+ *  from 0; part n covers bytes [n*part_size, min((n+1)*part_size, size_bytes)). */
+export interface VolumeUploadSession {
+  upload_id: string;
+  path: string;
+  size_bytes: number;
+  part_size: number;
+  part_count: number;
+  state: 'active' | 'completing' | 'completed' | 'aborted' | 'expired' | 'failed';
+  /** Present on create and get. */
+  received_parts?: number[];
+  /** Present in listings. */
+  received_part_count?: number;
+  received_bytes?: number;
+  host_generation?: number;
+  created_at?: string;
+  expires_at: string;
+  deadline_at: string;
+  result?: { sha256: string | null; completed_at: string | null };
+}
+
+export interface VolumeUploadPartResult {
+  upload_id: string;
+  part_number: number;
+  size_bytes: number;
+  sha256: string;
+  received_parts: number;
+  received_bytes: number;
+  expires_at: string;
+}
+
+export interface VolumeUploadCompleteResult {
+  upload_id: string;
+  path: string;
+  size_bytes: number;
+  sha256?: string;
+  part_count: number;
+  quota_enforcement: 'filesystem';
+}
+
+export interface MultipartUploadProgress {
+  uploadId: string;
+  uploadedBytes: number;
+  totalBytes: number;
+  partsDone: number;
+  partCount: number;
+  /** Bytes already on the volume from an earlier attempt (resume). */
+  resumedBytes: number;
+}
+
+export interface MultipartUploadOptions {
+  /** Bytes per part: a multiple of 1 MiB, at least 5 MiB. Server default when omitted. */
+  partSize?: number;
+  /** Parts in flight at once (default 4). Memory is bounded by concurrency x partSize. */
+  concurrency?: number;
+  onProgress?: (p: MultipartUploadProgress) => void;
+  /** 'auto' (default): continue an active upload of the same path and size.
+   *  'never': always start a new one. `{ uploadId }`: continue that upload. */
+  resume?: 'auto' | 'never' | { uploadId: string };
+  /** Send each part's SHA-256 so the host verifies it (default true). */
+  checksum?: boolean;
+  /** Whole-file SHA-256 (hex), verified on the host before the file appears. */
+  sha256?: string;
+  signal?: AbortSignal;
+  /** Attempts per part and for complete, after the first (default 3). */
+  retries?: number;
+  /** Per-part request timeout (default 600 s). */
+  partTimeoutMs?: number;
+}
+
+export interface MultipartUploadResult extends VolumeUploadCompleteResult {
+  /** True when an earlier session was continued. */
+  resumed: boolean;
+  /** Parts that were already received and not sent again. */
+  skipped_parts: number;
+}
+
+/** A body that can be read at any offset (a file-backed Blob reads lazily). */
+export type MultipartUploadSource = Blob | Uint8Array | ArrayBuffer;
+
+/** Above this, `files.upload` of a Blob or byte array uses multipart. */
+export const MULTIPART_UPLOAD_THRESHOLD = 64 * 1024 * 1024;
+
+function multipartSourceSize(source: MultipartUploadSource): number {
+  return source instanceof Blob ? source.size : source.byteLength;
+}
+
+async function multipartSlice(source: MultipartUploadSource, start: number, end: number): Promise<Uint8Array> {
+  if (source instanceof Blob) return new Uint8Array(await source.slice(start, end).arrayBuffer());
+  const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
+  return bytes.subarray(start, end);
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const subtle = (globalThis as { crypto?: { subtle?: SubtleCrypto } }).crypto?.subtle;
+  if (!subtle) throw new Error('multipart checksums need WebCrypto (crypto.subtle); pass checksum: false');
+  const digest = await subtle.digest('SHA-256', bytes as unknown as ArrayBuffer);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Transient: a lost connection, a timeout, a 5xx or 429. Worth retrying. */
+function multipartRetryable(e: unknown): boolean {
+  if (!(e instanceof PlatinumError)) return false;
+  if (e instanceof PlatinumConnectionError || e instanceof PlatinumTimeoutError) return true;
+  return e.status === 429 || e.status >= 500 || e.status === 0;
+}
+
+function multipartSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error('aborted')); return; }
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(t); reject(signal!.reason ?? new Error('aborted')); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function sharedVolumeContentLength(
   body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>,
   supplied?: number,
@@ -1633,6 +1749,81 @@ export class Platinum {
     }
   }
 
+  private async _uploadMultipart(id: string, path: string, source: MultipartUploadSource, opts: MultipartUploadOptions = {}): Promise<MultipartUploadResult> {
+    const up = this.volumes.files.uploads;
+    const size = multipartSourceSize(source);
+    const retries = opts.retries ?? 3;
+    const concurrency = Math.max(1, Math.min(opts.concurrency ?? 4, 64));
+    const checksum = opts.checksum ?? true;
+    const withRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await fn();
+        } catch (e) {
+          if (attempt >= retries || !multipartRetryable(e) || opts.signal?.aborted) throw e;
+          await multipartSleep(Math.min(1000 * 2 ** attempt, 15_000), opts.signal);
+        }
+      }
+    };
+    let session: VolumeUploadSession | undefined;
+    let resumed = false;
+    if (opts.resume && typeof opts.resume === 'object') {
+      session = await withRetry(() => up.get(id, (opts.resume as { uploadId: string }).uploadId));
+      if (session.path !== path || session.size_bytes !== size) {
+        throw new ValidationError(0, undefined, `upload ${session.upload_id} is for ${session.path} (${session.size_bytes} bytes), not this file`, 'upload_resume_mismatch');
+      }
+      resumed = true;
+    } else if ((opts.resume ?? 'auto') === 'auto') {
+      const { uploads } = await withRetry(() => up.list(id, { path, state: 'active' }));
+      const match = uploads.find((u) => u.size_bytes === size && (opts.partSize === undefined || u.part_size === opts.partSize));
+      if (match) {
+        session = await withRetry(() => up.get(id, match.upload_id));
+        resumed = true;
+      }
+    }
+    if (!session) session = await up.create(id, { path, sizeBytes: size, partSize: opts.partSize, sha256: opts.sha256 });
+    const s = session;
+    try {
+      if (s.state === 'completed') {
+        return { upload_id: s.upload_id, path: s.path, size_bytes: s.size_bytes, part_count: s.part_count, quota_enforcement: 'filesystem',
+          ...(s.result?.sha256 ? { sha256: s.result.sha256 } : {}), resumed, skipped_parts: s.part_count };
+      }
+      const have = new Set(s.received_parts ?? []);
+      const todo: number[] = [];
+      for (let n = 0; n < s.part_count; n++) if (!have.has(n)) todo.push(n);
+      const partLen = (n: number) => Math.min(s.part_size, s.size_bytes - n * s.part_size);
+      const resumedBytes = [...have].reduce((a, n) => a + partLen(n), 0);
+      let uploadedBytes = resumedBytes;
+      let partsDone = have.size;
+      const report = () => opts.onProgress?.({ uploadId: s.upload_id, uploadedBytes, totalBytes: size, partsDone, partCount: s.part_count, resumedBytes });
+      report();
+      let next = 0;
+      let failed: unknown;
+      const worker = async () => {
+        while (failed === undefined && next < todo.length) {
+          const n = todo[next++]!;
+          try {
+            const bytes = await multipartSlice(source, n * s.part_size, n * s.part_size + partLen(n));
+            const sha = checksum ? await sha256Hex(bytes) : undefined;
+            await withRetry(() => up.putPart(id, s.upload_id, n, bytes, { sha256: sha, signal: opts.signal, timeoutMs: opts.partTimeoutMs }));
+            uploadedBytes += bytes.byteLength;
+            partsDone++;
+            report();
+          } catch (e) {
+            if (failed === undefined) failed = e;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, todo.length) }, worker));
+      if (failed !== undefined) throw failed;
+      const done = await withRetry(() => up.complete(id, s.upload_id, { sha256: opts.sha256 }));
+      return { ...done, resumed, skipped_parts: s.part_count - todo.length };
+    } catch (e) {
+      if (e instanceof PlatinumError && e.uploadId === undefined) e.uploadId = s.upload_id;
+      throw e;
+    }
+  }
+
   // ──────────── high-level: sandboxes ────────────
   /** Workers: deploy a built module to the folder cells created with `worker: <name>` boot from. No storage credentials. */
   readonly workers = {
@@ -2056,8 +2247,23 @@ export class Platinum {
       /** Stream bytes directly through the control plane; it does not buffer
        * the file in SDK memory. The byte length is inferred for byte-like
        * bodies; pass `contentLength` for a ReadableStream. */
-      upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions): Promise<{ path: string; size_bytes: number }> =>
-        this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, {
+      upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions & {
+        /** 'auto' (default): a Blob or byte array larger than 64 MiB goes as a
+         *  resumable multipart upload on JuiceFS volumes, falling back to a
+         *  single request where multipart is unavailable. */
+        multipart?: 'auto' | 'never' | 'always';
+        multipartOptions?: MultipartUploadOptions;
+      }): Promise<{ path: string; size_bytes: number }> => {
+        const mode = opts?.multipart ?? 'auto';
+        const seekable = body instanceof Blob || body instanceof Uint8Array || body instanceof ArrayBuffer;
+        if (mode !== 'never' && seekable && (mode === 'always' || multipartSourceSize(body as MultipartUploadSource) > MULTIPART_UPLOAD_THRESHOLD)) {
+          try {
+            return await this._uploadMultipart(id, path, body as MultipartUploadSource, { signal: opts?.signal, ...opts?.multipartOptions });
+          } catch (e) {
+            if (!(e instanceof PlatinumError && e.code === 'multipart_upload_unavailable') || mode === 'always') throw e;
+          }
+        }
+        return this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, {
           rawBody: body,
           query: { path },
           headers: {
@@ -2066,7 +2272,43 @@ export class Platinum {
           },
           signal: opts?.signal,
           timeoutMs: opts?.timeoutMs ?? 300_000,
-        }),
+        });
+      },
+      /** JuiceFS volumes: a resumable, parallel multipart upload of a Blob
+       * (a file-backed Blob is read part by part) or byte array. Only the
+       * parts the server has not received are sent, so re-running after a
+       * failure continues where it stopped. A thrown error carries `uploadId`. */
+      uploadMultipart: async (id: string, path: string, source: MultipartUploadSource, opts?: MultipartUploadOptions): Promise<MultipartUploadResult> =>
+        this._uploadMultipart(id, path, source, opts),
+      /** The multipart session primitives behind `uploadMultipart`. */
+      uploads: {
+        create: async (id: string, spec: { path: string; sizeBytes: number; partSize?: number; sha256?: string }): Promise<VolumeUploadSession> =>
+          this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads`, {
+            path: spec.path, size_bytes: spec.sizeBytes,
+            ...(spec.partSize !== undefined ? { part_size: spec.partSize } : {}),
+            ...(spec.sha256 !== undefined ? { sha256: spec.sha256 } : {}),
+          }),
+        putPart: async (id: string, uploadId: string, partNumber: number, bytes: Uint8Array, opts?: { sha256?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<VolumeUploadPartResult> =>
+          this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}/parts/${partNumber}`, undefined, {
+            rawBody: bytes,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'content-length': String(bytes.byteLength),
+              ...(opts?.sha256 ? { 'x-pt-part-sha256': opts.sha256 } : {}),
+            },
+            signal: opts?.signal,
+            timeoutMs: opts?.timeoutMs ?? 600_000,
+          }),
+        get: async (id: string, uploadId: string): Promise<VolumeUploadSession> =>
+          this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}`),
+        list: async (id: string, opts?: { path?: string; state?: VolumeUploadSession['state'] | 'all' }): Promise<{ uploads: VolumeUploadSession[] }> =>
+          this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads`, undefined, { query: { path: opts?.path, state: opts?.state } }),
+        complete: async (id: string, uploadId: string, opts?: { sha256?: string; timeoutMs?: number }): Promise<VolumeUploadCompleteResult> =>
+          this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}/complete`,
+            opts?.sha256 ? { sha256: opts.sha256 } : {}, { timeoutMs: opts?.timeoutMs ?? 1_800_000 }),
+        abort: async (id: string, uploadId: string): Promise<{ upload_id: string; state: string }> =>
+          this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}`),
+      },
       /** Returns the raw streaming Response. Consume `response.body`; this is
        * intentionally not a convenience `bytes()` call. */
       download: async (id: string, path: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>

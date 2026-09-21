@@ -120,6 +120,71 @@ def _volume_create_size_gib(size_gb: Optional[int], size_gib: Optional[int]) -> 
     return size_gib
 
 
+#: Above this, ``upload`` of bytes or a real file uses a multipart upload.
+_MULTIPART_THRESHOLD = 64 * 1024 * 1024
+
+
+class _MultipartSource:
+    """Random-access reader over bytes, a path, or a real file object. Parts are
+    read with ``os.pread`` so concurrent workers never share a file offset."""
+
+    def __init__(self, source: Any):
+        self._bytes: Optional[memoryview] = None
+        self._fd: Optional[int] = None
+        self._owned = False
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            self._bytes = memoryview(source).cast("B")
+            self.size = self._bytes.nbytes
+        elif isinstance(source, (str, os.PathLike)):
+            self._fd = os.open(os.fspath(source), os.O_RDONLY)
+            self._owned = True
+            self.size = os.fstat(self._fd).st_size
+        elif hasattr(source, "fileno"):
+            self._fd = source.fileno()
+            self.size = os.fstat(self._fd).st_size
+        else:
+            raise ValueError("multipart uploads need bytes, a file path, or a real file object")
+
+    @staticmethod
+    def accepts(source: Any) -> bool:
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            return True
+        try:
+            return hasattr(source, "fileno") and os.fstat(source.fileno()).st_size >= 0 and hasattr(os, "pread")
+        except Exception:
+            return False
+
+    def read(self, offset: int, length: int) -> bytes:
+        if self._bytes is not None:
+            return bytes(self._bytes[offset:offset + length])
+        out = bytearray()
+        while len(out) < length:
+            chunk = os.pread(self._fd, length - len(out), offset + len(out))  # type: ignore[arg-type]
+            if not chunk:
+                raise PlatinumError(0, None, "the file shrank while it was being uploaded", "upload_source_changed")
+            out += chunk
+        return bytes(out)
+
+    def close(self) -> None:
+        if self._owned and self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
+def _multipart_retryable(e: BaseException) -> bool:
+    if isinstance(e, (PlatinumConnectionError, PlatinumTimeoutError)):
+        return True
+    return isinstance(e, PlatinumError) and (e.status == 429 or e.status >= 500)
+
+
+def _multipart_part_len(session: Dict[str, Any], n: int) -> int:
+    return min(int(session["part_size"]), int(session["size_bytes"]) - n * int(session["part_size"]))
+
+
+def _multipart_result(done: Dict[str, Any], resumed: bool, skipped: int) -> Dict[str, Any]:
+    return {**done, "resumed": resumed, "skipped_parts": skipped}
+
+
 def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
                                   content_length: Optional[int]) -> dict[str, str]:
     """Return explicit admission headers without ever consuming a stream.
@@ -200,6 +265,10 @@ class PlatinumError(Exception):
         #: with ``idempotency_key=err.idempotency_key`` to recover the same
         #: operation.
         self.idempotency_key: Optional[str] = None
+        #: Set when a multipart upload fails. The session stays open until it
+        #: expires: calling ``upload_multipart`` again (``resume="auto"``, the
+        #: default, or ``resume=err.upload_id``) sends only the missing parts.
+        self.upload_id: Optional[str] = None
 
 
 class ValidationError(PlatinumError):
@@ -969,17 +1038,151 @@ class _Volumes:
 
     def upload(self, volume_id: str, path: str, content: Any, *,
                content_type: Optional[str] = None, content_length: Optional[int] = None,
-               timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+               timeout: float = _SHARE_TIMEOUT, multipart: str = "auto") -> dict[str, Any]:
         """Upload bytes or a sync byte iterator without buffering it in this SDK.
 
         Byte payloads infer their length. Pass ``content_length`` for an
         iterator or file-like stream; it is sent before the stream is consumed
         so the control plane can admit the write safely.
+
+        ``multipart="auto"`` (default): bytes or a real file larger than 64 MiB
+        go as a resumable multipart upload on JuiceFS volumes, falling back to
+        one request where multipart is unavailable. ``"never"`` / ``"always"``.
         """
+        if multipart != "never" and _MultipartSource.accepts(content):
+            size = _MultipartSource(content).size if isinstance(content, (bytes, bytearray, memoryview)) else os.fstat(content.fileno()).st_size
+            if multipart == "always" or size > _MULTIPART_THRESHOLD:
+                try:
+                    return self.upload_multipart(volume_id, path, content)
+                except PlatinumError as e:
+                    if e.code != "multipart_upload_unavailable" or multipart == "always":
+                        raise
         return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
                                query={"path": path}, content=content,
                                headers=_shared_volume_upload_headers(content, content_type, content_length),
                                timeout=timeout))
+
+    # ── resumable multipart uploads (JuiceFS volumes) ──
+    def _uploads_path(self, volume_id: str, upload_id: Optional[str] = None) -> str:
+        base = f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/uploads"
+        return base if upload_id is None else f"{base}/{_resource_id_segment(upload_id, 'upload id')}"
+
+    def create_upload(self, volume_id: str, path: str, size_bytes: int, *,
+                      part_size: Optional[int] = None, sha256: Optional[str] = None) -> dict[str, Any]:
+        """Open a multipart upload session. Parts are numbered from 0."""
+        return cast("dict[str, Any]", self._c.request("POST", self._uploads_path(volume_id), json=_compact({
+            "path": path, "size_bytes": size_bytes, "part_size": part_size, "sha256": sha256})))
+
+    def upload_part(self, volume_id: str, upload_id: str, part_number: int, data: bytes, *,
+                    sha256: Optional[str] = None, timeout: float = 600.0) -> dict[str, Any]:
+        """Send one part (exactly its bytes). Re-sending a received part is a no-op."""
+        headers = {"content-type": "application/octet-stream", "content-length": str(len(data))}
+        if sha256:
+            headers["x-pt-part-sha256"] = sha256
+        return cast("dict[str, Any]", self._c.request("PUT", f"{self._uploads_path(volume_id, upload_id)}/parts/{int(part_number)}",
+                                                      content=data, headers=headers, timeout=timeout))
+
+    def get_upload(self, volume_id: str, upload_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", self._uploads_path(volume_id, upload_id)))
+
+    def list_uploads(self, volume_id: str, *, path: Optional[str] = None, state: Optional[str] = None) -> List[Dict[str, Any]]:
+        out = self._c.request("GET", self._uploads_path(volume_id), query={"path": path, "state": state})
+        return cast("List[Dict[str, Any]]", out.get("uploads", []))
+
+    def complete_upload(self, volume_id: str, upload_id: str, *, sha256: Optional[str] = None, timeout: float = 1800.0) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"{self._uploads_path(volume_id, upload_id)}/complete",
+                                                      json=_compact({"sha256": sha256}), timeout=timeout))
+
+    def abort_upload(self, volume_id: str, upload_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", self._uploads_path(volume_id, upload_id)))
+
+    def upload_multipart(self, volume_id: str, path: str, source: Any, *,
+                         part_size: Optional[int] = None, concurrency: int = 4,
+                         on_progress: Optional[Any] = None, resume: Union[str, Dict[str, str]] = "auto",
+                         checksum: bool = True, sha256: Optional[str] = None, retries: int = 3,
+                         part_timeout: float = 600.0) -> dict[str, Any]:
+        """Resumable, parallel upload of bytes, a file path, or a real file.
+
+        Only parts the server has not received are sent, so calling this again
+        after a failure continues where it stopped (``resume="auto"`` finds an
+        open upload of the same path and size; ``resume={"upload_id": ...}``
+        names one; ``"never"`` starts over). Memory is bounded by
+        ``concurrency * part_size``. ``on_progress(dict)`` receives
+        upload_id, uploaded_bytes, total_bytes, parts_done, part_count.
+        A raised PlatinumError carries ``upload_id``.
+        """
+        import hashlib
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        src = _MultipartSource(source)
+        try:
+            def with_retry(fn: Any) -> Any:
+                for attempt in range(retries + 1):
+                    try:
+                        return fn()
+                    except PlatinumError as e:
+                        if attempt >= retries or not _multipart_retryable(e):
+                            raise
+                        time.sleep(min(2 ** attempt, 15))
+
+            session: Optional[Dict[str, Any]] = None
+            resumed = False
+            if isinstance(resume, dict):
+                session = with_retry(lambda: self.get_upload(volume_id, resume["upload_id"]))
+                if session["path"] != path or int(session["size_bytes"]) != src.size:
+                    raise PlatinumError(0, None, f"upload {session['upload_id']} is for {session['path']} ({session['size_bytes']} bytes), not this file", "upload_resume_mismatch")
+                resumed = True
+            elif resume == "auto":
+                for u in with_retry(lambda: self.list_uploads(volume_id, path=path, state="active")):
+                    if int(u["size_bytes"]) == src.size and (part_size is None or int(u["part_size"]) == part_size):
+                        session = with_retry(lambda: self.get_upload(volume_id, u["upload_id"]))
+                        resumed = True
+                        break
+            if session is None:
+                session = self.create_upload(volume_id, path, src.size, part_size=part_size, sha256=sha256)
+            s = session
+            try:
+                if s["state"] == "completed":
+                    return _multipart_result({"upload_id": s["upload_id"], "path": s["path"], "size_bytes": s["size_bytes"],
+                                              "part_count": s["part_count"], "quota_enforcement": "filesystem"}, resumed, int(s["part_count"]))
+                have = set(s.get("received_parts") or [])
+                todo = [n for n in range(int(s["part_count"])) if n not in have]
+                state = {"bytes": sum(_multipart_part_len(s, n) for n in have), "parts": len(have)}
+                lock = threading.Lock()
+
+                def report() -> None:
+                    if on_progress:
+                        on_progress({"upload_id": s["upload_id"], "uploaded_bytes": state["bytes"], "total_bytes": src.size,
+                                     "parts_done": state["parts"], "part_count": s["part_count"]})
+
+                def send(n: int) -> None:
+                    data = src.read(n * int(s["part_size"]), _multipart_part_len(s, n))
+                    digest = hashlib.sha256(data).hexdigest() if checksum else None
+                    with_retry(lambda: self.upload_part(volume_id, s["upload_id"], n, data, sha256=digest, timeout=part_timeout))
+                    with lock:
+                        state["bytes"] += len(data)
+                        state["parts"] += 1
+                        report()
+
+                report()
+                with ThreadPoolExecutor(max_workers=max(1, min(concurrency, 64))) as pool:
+                    futures = [pool.submit(send, n) for n in todo]
+                    try:
+                        for f in futures:
+                            f.result()
+                    except BaseException:
+                        for f in futures:
+                            f.cancel()
+                        raise
+                done = with_retry(lambda: self.complete_upload(volume_id, s["upload_id"], sha256=sha256))
+                return _multipart_result(done, resumed, int(s["part_count"]) - len(todo))
+            except PlatinumError as e:
+                if e.upload_id is None:
+                    e.upload_id = s["upload_id"]
+                raise
+        finally:
+            src.close()
 
     def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
         """Download a file into memory. Use ``download_stream`` for large files."""

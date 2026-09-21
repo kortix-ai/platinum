@@ -47,6 +47,11 @@ from . import (
     _shared_volume_upload_headers,
     _volume_create_size_gib,
     _volume_idempotency_headers,
+    _MULTIPART_THRESHOLD,
+    _MultipartSource,
+    _multipart_part_len,
+    _multipart_result,
+    _multipart_retryable,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
     # table (_ProcStreamer), shared with the sync client so the two halves
@@ -700,17 +705,136 @@ class _AsyncVolumes:
 
     async def upload(self, volume_id: str, path: str, content: Any, *,
                      content_type: Optional[str] = None, content_length: Optional[int] = None,
-                     timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+                     timeout: float = _SHARE_TIMEOUT, multipart: str = "auto") -> dict[str, Any]:
         """Upload bytes or an async stream without SDK buffering.
 
         Byte payloads infer their length. Async iterators must pass
         ``content_length`` because HTTP chunking cannot satisfy the server's
-        pre-admission quota check.
+        pre-admission quota check. ``multipart`` as in the sync client.
         """
+        if multipart != "never" and _MultipartSource.accepts(content):
+            size = memoryview(content).nbytes if isinstance(content, (bytes, bytearray, memoryview)) else os.fstat(content.fileno()).st_size
+            if multipart == "always" or size > _MULTIPART_THRESHOLD:
+                try:
+                    return await self.upload_multipart(volume_id, path, content)
+                except PlatinumError as e:
+                    if e.code != "multipart_upload_unavailable" or multipart == "always":
+                        raise
         return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
                                      query={"path": path}, content=content,
                                      headers=_shared_volume_upload_headers(content, content_type, content_length),
                                      timeout=timeout))
+
+    # ── resumable multipart uploads (JuiceFS volumes) ──
+    def _uploads_path(self, volume_id: str, upload_id: Optional[str] = None) -> str:
+        base = f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/uploads"
+        return base if upload_id is None else f"{base}/{_resource_id_segment(upload_id, 'upload id')}"
+
+    async def create_upload(self, volume_id: str, path: str, size_bytes: int, *,
+                            part_size: Optional[int] = None, sha256: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", self._uploads_path(volume_id), json=_compact({
+            "path": path, "size_bytes": size_bytes, "part_size": part_size, "sha256": sha256})))
+
+    async def upload_part(self, volume_id: str, upload_id: str, part_number: int, data: bytes, *,
+                          sha256: Optional[str] = None, timeout: float = 600.0) -> dict[str, Any]:
+        headers = {"content-type": "application/octet-stream", "content-length": str(len(data))}
+        if sha256:
+            headers["x-pt-part-sha256"] = sha256
+        return cast("dict[str, Any]", await self._c.request("PUT", f"{self._uploads_path(volume_id, upload_id)}/parts/{int(part_number)}",
+                                                            content=data, headers=headers, timeout=timeout))
+
+    async def get_upload(self, volume_id: str, upload_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", self._uploads_path(volume_id, upload_id)))
+
+    async def list_uploads(self, volume_id: str, *, path: Optional[str] = None, state: Optional[str] = None) -> List[Dict[str, Any]]:
+        out = await self._c.request("GET", self._uploads_path(volume_id), query={"path": path, "state": state})
+        return cast("List[Dict[str, Any]]", out.get("uploads", []))
+
+    async def complete_upload(self, volume_id: str, upload_id: str, *, sha256: Optional[str] = None, timeout: float = 1800.0) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"{self._uploads_path(volume_id, upload_id)}/complete",
+                                                            json=_compact({"sha256": sha256}), timeout=timeout))
+
+    async def abort_upload(self, volume_id: str, upload_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", self._uploads_path(volume_id, upload_id)))
+
+    async def upload_multipart(self, volume_id: str, path: str, source: Any, *,
+                               part_size: Optional[int] = None, concurrency: int = 4,
+                               on_progress: Optional[Any] = None, resume: Union[str, Dict[str, str]] = "auto",
+                               checksum: bool = True, sha256: Optional[str] = None, retries: int = 3,
+                               part_timeout: float = 600.0) -> dict[str, Any]:
+        """Async twin of ``Platinum.volumes.upload_multipart``: parts are read
+        and hashed off the event loop, at most ``concurrency`` in flight."""
+        import hashlib
+
+        src = _MultipartSource(source)
+        try:
+            async def with_retry(fn: Any) -> Any:
+                for attempt in range(retries + 1):
+                    try:
+                        return await fn()
+                    except PlatinumError as e:
+                        if attempt >= retries or not _multipart_retryable(e):
+                            raise
+                        await asyncio.sleep(min(2 ** attempt, 15))
+
+            session: Optional[Dict[str, Any]] = None
+            resumed = False
+            if isinstance(resume, dict):
+                session = await with_retry(lambda: self.get_upload(volume_id, resume["upload_id"]))
+                if session["path"] != path or int(session["size_bytes"]) != src.size:
+                    raise PlatinumError(0, None, f"upload {session['upload_id']} is for {session['path']} ({session['size_bytes']} bytes), not this file", "upload_resume_mismatch")
+                resumed = True
+            elif resume == "auto":
+                for u in await with_retry(lambda: self.list_uploads(volume_id, path=path, state="active")):
+                    if int(u["size_bytes"]) == src.size and (part_size is None or int(u["part_size"]) == part_size):
+                        session = await with_retry(lambda: self.get_upload(volume_id, u["upload_id"]))
+                        resumed = True
+                        break
+            if session is None:
+                session = await self.create_upload(volume_id, path, src.size, part_size=part_size, sha256=sha256)
+            s = session
+            try:
+                if s["state"] == "completed":
+                    return _multipart_result({"upload_id": s["upload_id"], "path": s["path"], "size_bytes": s["size_bytes"],
+                                              "part_count": s["part_count"], "quota_enforcement": "filesystem"}, resumed, int(s["part_count"]))
+                have = set(s.get("received_parts") or [])
+                todo = [n for n in range(int(s["part_count"])) if n not in have]
+                state = {"bytes": sum(_multipart_part_len(s, n) for n in have), "parts": len(have)}
+                gate = asyncio.Semaphore(max(1, min(concurrency, 64)))
+
+                def report() -> None:
+                    if on_progress:
+                        on_progress({"upload_id": s["upload_id"], "uploaded_bytes": state["bytes"], "total_bytes": src.size,
+                                     "parts_done": state["parts"], "part_count": s["part_count"]})
+
+                def read_part(n: int) -> tuple[bytes, Optional[str]]:
+                    data = src.read(n * int(s["part_size"]), _multipart_part_len(s, n))
+                    return data, (hashlib.sha256(data).hexdigest() if checksum else None)
+
+                async def send(n: int) -> None:
+                    async with gate:
+                        data, digest = await asyncio.to_thread(read_part, n)
+                        await with_retry(lambda: self.upload_part(volume_id, s["upload_id"], n, data, sha256=digest, timeout=part_timeout))
+                        state["bytes"] += len(data)
+                        state["parts"] += 1
+                        report()
+
+                report()
+                tasks = [asyncio.ensure_future(send(n)) for n in todo]
+                try:
+                    await asyncio.gather(*tasks)
+                except BaseException:
+                    for t in tasks:
+                        t.cancel()
+                    raise
+                done = await with_retry(lambda: self.complete_upload(volume_id, s["upload_id"], sha256=sha256))
+                return _multipart_result(done, resumed, int(s["part_count"]) - len(todo))
+            except PlatinumError as e:
+                if e.upload_id is None:
+                    e.upload_id = s["upload_id"]
+                raise
+        finally:
+            src.close()
 
     async def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
         return cast(bytes, await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",

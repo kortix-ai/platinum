@@ -31,6 +31,11 @@ export class PlatinumError extends Error {
    *  is unknown (a lost response, timeout or 5xx), resend the call with
    *  `{ idempotencyKey: err.idempotencyKey }` to recover the same operation. */
   idempotencyKey?: string;
+
+  /** Set when a multipart upload fails: the session stays open until it
+   *  expires, so calling `uploadMultipart` again with `resume: { uploadId }`
+   *  (or the default `resume: 'auto'`) sends only the parts still missing. */
+  uploadId?: string;
 }
 
 /** 400 / 422 — the request body or params failed validation. `body` carries

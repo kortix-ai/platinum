@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
+import type { Ctx } from '../context';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { PlatinumError, MULTIPART_UPLOAD_THRESHOLD, type MultipartUploadProgress } from '@platinum-dev/sdk';
 import { render, paint, type Column } from '../output';
 import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -503,13 +507,86 @@ function volumeDirPath(path: string): string {
   const trimmed = path.replace(/^\/+|\/+$/g, '');
   return trimmed === '.' ? '' : trimmed;
 }
+const MIB = 1024 * 1024;
+
+function parseSize(raw: string | undefined, flag: string): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  const m = /^(\d+)\s*([kmg]i?b?|b)?$/i.exec(raw.trim());
+  if (!m) throw new Error(`${flag}: expected a size like 64M or 67108864`);
+  const unit = (m[2] ?? 'b').toLowerCase()[0];
+  return Number(m[1]) * (unit === 'k' ? 1024 : unit === 'm' ? MIB : unit === 'g' ? 1024 * MIB : 1);
+}
+
+async function fileSha256(path: string): Promise<string> {
+  const h = createHash('sha256');
+  for await (const chunk of createReadStream(path, { highWaterMark: 4 * MIB })) h.update(chunk as Buffer);
+  return h.digest('hex');
+}
+
+type MultipartFlags = { partSize?: number; concurrency?: number; resume: boolean; sha256: boolean };
+
+/**
+ * One large file as a resumable multipart upload with progress. Falls back to
+ * a single PUT where multipart is unavailable (object-storage volumes). On
+ * failure the session stays open: re-running the same command resumes it.
+ */
+async function uploadLargeFile(ctx: Ctx, volumeId: string, source: string, dest: string, size: number, flags: MultipartFlags): Promise<Record<string, unknown>> {
+  const sha256 = flags.sha256 ? await fileSha256(source) : undefined;
+  const started = Date.now();
+  const bar = ctx.quiet ? { update(_s: string) {}, stop(_f?: string) {} } : spinner(`uploading ${source}`);
+  let firstSent = -1;
+  const onProgress = (p: MultipartUploadProgress) => {
+    if (firstSent < 0) firstSent = p.uploadedBytes;
+    const sent = p.uploadedBytes - firstSent;
+    const secs = Math.max((Date.now() - started) / 1000, 0.001);
+    bar.update(`${source}: ${(p.uploadedBytes / MIB).toFixed(0)}/${(p.totalBytes / MIB).toFixed(0)} MiB, part ${p.partsDone}/${p.partCount}`
+      + `, ${(sent / MIB / secs).toFixed(1)} MiB/s${p.resumedBytes ? ` (resumed ${(p.resumedBytes / MIB).toFixed(0)} MiB)` : ''}`);
+  };
+  try {
+    const out = await sdk(ctx).volumes.files.uploadMultipart(volumeId, dest, bunStreamingIO().file(source), {
+      partSize: flags.partSize, concurrency: flags.concurrency, resume: flags.resume ? 'auto' : 'never', sha256, onProgress,
+    });
+    bar.stop(paint.green('✓') + ` uploaded ${source} → ${dest} in ${((Date.now() - started) / 1000).toFixed(1)} s`
+      + (out.resumed ? ` (resumed upload, ${out.skipped_parts} part(s) already there)` : ''));
+    return out as unknown as Record<string, unknown>;
+  } catch (e) {
+    bar.stop();
+    if (e instanceof PlatinumError && e.code === 'multipart_upload_unavailable') {
+      return await ctx.client.put(`/v1/volumes/${volumeId}/files`, bunStreamingIO().file(source), { path: dest }) as Record<string, unknown>;
+    }
+    if (e instanceof PlatinumError && e.uploadId) {
+      note(ctx, paint.yellow(`upload ${e.uploadId} is still open; re-run the same command to send only the missing parts`
+        + ` (or: pt volume files uploads abort ${volumeId} ${e.uploadId})`));
+    }
+    return viaSdk(() => Promise.reject(e));
+  }
+}
+
+const multipartArgs = {
+  'part-size': { type: 'string', description: 'Multipart part size for large files, e.g. 64M (1 MiB multiple, at least 5M)' },
+  concurrency: { type: 'string', description: 'Parts uploaded in parallel (default 4)' },
+  resume: { type: 'boolean', default: true, description: 'Continue an open upload of the same file (--no-resume starts over)' },
+  sha256: { type: 'boolean', description: 'Hash the file locally and have the host verify the assembled file' },
+} as const;
+
+function multipartFlags(args: Record<string, unknown>): MultipartFlags {
+  const concurrency = args.concurrency === undefined ? undefined : Number(args.concurrency);
+  if (concurrency !== undefined && (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 64)) throw new Error('--concurrency: expected an integer from 1 to 64');
+  return { partSize: parseSize(args['part-size'] as string | undefined, '--part-size'), concurrency, resume: args.resume !== false, sha256: args.sha256 === true };
+}
+
 const filesUpload = defineCommand({
-  meta: { name: 'upload', description: 'Upload a local file, or a whole directory, to a Shared Volume. A directory is sent as tar batches (JuiceFS volumes).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume ("." for the root when uploading a directory)' } },
+  meta: { name: 'upload', description: 'Upload a local file, or a whole directory, to a Shared Volume. A directory is sent as tar batches (JuiceFS volumes); files over 64 MiB go as resumable multipart uploads.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume ("." for the root when uploading a directory)' }, ...multipartArgs },
   run: handler(async (ctx, args) => {
     const info = (() => { try { return statSync(args.source); } catch { return null; } })();
     if (!info) throw new Error(`source does not exist: ${args.source}`);
+    const flags = multipartFlags(args as Record<string, unknown>);
     if (!info.isDirectory()) {
+      if (info.size > MULTIPART_UPLOAD_THRESHOLD || flags.partSize !== undefined) {
+        render(await uploadLargeFile(ctx, args.id, args.source, args.path, info.size, flags), ctx.output);
+        return;
+      }
       // BunFile is a Blob: fetch streams it and derives Content-Length without
       // materializing the whole file in the CLI process.
       render(await ctx.client.put(`/v1/volumes/${args.id}/files`, bunStreamingIO().file(args.source), { path: args.path }), ctx.output);
@@ -529,7 +606,9 @@ const filesUpload = defineCommand({
         note(ctx, paint.dim(`  batch ${index + 1}/${plan.batches.length}: ${result.files} files, ${result.bytes} bytes`));
       }
       for (const f of plan.large) {
-        await ctx.client.put(`/v1/volumes/${args.id}/files`, bunStreamingIO().file(join(args.source, f.rel)), { path: dest ? `${dest}/${f.rel}` : f.rel });
+        const target = dest ? `${dest}/${f.rel}` : f.rel;
+        if (f.size > MULTIPART_UPLOAD_THRESHOLD) await uploadLargeFile(ctx, args.id, join(args.source, f.rel), target, f.size, flags);
+        else await ctx.client.put(`/v1/volumes/${args.id}/files`, bunStreamingIO().file(join(args.source, f.rel)), { path: target });
         totals.files++; totals.bytes += f.size; totals.large_files++;
       }
     } finally {
@@ -561,9 +640,31 @@ const filesDownload = defineCommand({
   }),
 });
 
+const uploadsList = defineCommand({
+  meta: { name: 'list', description: 'List multipart uploads of a JuiceFS volume (open ones by default).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'string' }, state: { type: 'string', description: 'active (default), completed, aborted, expired, failed, or all' } },
+  run: handler(async (ctx, args) => {
+    const out = await viaSdk(() => sdk(ctx).volumes.files.uploads.list(args.id, { path: args.path, state: args.state as any }));
+    render(out.uploads, ctx.output, [
+      { key: 'upload_id', header: 'UPLOAD' }, { key: 'path', header: 'PATH' }, { key: 'state', header: 'STATE' },
+      { key: 'size_bytes', header: 'SIZE' }, { key: 'received_part_count', header: 'PARTS' }, { key: 'part_count', header: 'OF' },
+      { key: 'expires_at', header: 'EXPIRES' },
+    ]);
+  }),
+});
+const uploadsAbort = defineCommand({
+  meta: { name: 'abort', description: 'Abort an open multipart upload and remove what it staged.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, upload: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await viaSdk(() => sdk(ctx).volumes.files.uploads.abort(args.id, args.upload)), ctx.output)),
+});
+const filesUploads = defineCommand({
+  meta: { name: 'uploads', description: 'Inspect and abort resumable multipart uploads (JuiceFS volumes).' },
+  subCommands: { list: uploadsList, ls: uploadsList, abort: uploadsAbort },
+});
+
 const files = defineCommand({
   meta: { name: 'files', description: 'Manage files in a Shared Volume without attaching it to a sandbox.' },
-  subCommands: { list: filesList, ls: filesList, stat: filesStat, mkdir: filesMkdir, rm: filesRm, delete: filesRm, copy: filesCopy, move: filesMove, presign: filesPresign, upload: filesUpload, download: filesDownload },
+  subCommands: { list: filesList, ls: filesList, stat: filesStat, mkdir: filesMkdir, rm: filesRm, delete: filesRm, copy: filesCopy, move: filesMove, presign: filesPresign, upload: filesUpload, uploads: filesUploads, download: filesDownload },
 });
 
 export const volumeCommand = defineCommand({
