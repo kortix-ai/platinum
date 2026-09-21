@@ -24,8 +24,13 @@ export const JUICEFS_BOOTSTRAP_WIRE_VERSION = 1;
 // every not-yet-rolled host ineligible for all JuiceFS work mid-rollout.
 export const JUICEFS_USAGE_BATCH_WIRE_VERSION = 1;
 // v1 serves /v1/volume-files/<volume>/<op> on the host's :18048 proxy: direct
-// file operations confined to one volume's `live` directory.
-export const JUICEFS_FILE_GATEWAY_WIRE_VERSION = 1;
+// file operations confined to one volume's `live` directory. v2 adds the
+// mpu-* multipart upload operations. The gateway is additive, so it is gated
+// on a MINIMUM version per operation: a v1 host keeps serving single-request
+// transfers while the fleet rolls to v2.
+export const JUICEFS_FILE_GATEWAY_WIRE_VERSION = 2;
+export const JUICEFS_FILE_GATEWAY_MIN_WIRE_VERSION = 1;
+export const JUICEFS_FILE_GATEWAY_MULTIPART_WIRE_VERSION = 2;
 
 const Hash = /^[0-9a-f]{64}$/;
 
@@ -156,11 +161,12 @@ export function juicefsBootstrapHostSqlGate(bootstrapFingerprint: string | null)
     AND ${hosts.juicefsBootstrapConfigFingerprint} = ${bootstrapFingerprint}`;
 }
 
-/** SQL gate for hosts that can serve the direct file gateway. */
-export function juicefsFileGatewayHostSqlGate(fingerprint: string | null) {
+/** SQL gate for hosts that can serve the direct file gateway at `minVersion`
+ * or later (multipart needs JUICEFS_FILE_GATEWAY_MULTIPART_WIRE_VERSION). */
+export function juicefsFileGatewayHostSqlGate(fingerprint: string | null, minVersion = JUICEFS_FILE_GATEWAY_MIN_WIRE_VERSION) {
   if (!fingerprint || !Hash.test(fingerprint)) return sql`false`;
   return sql`${juicefsHostSqlGate(fingerprint)}
-    AND ${hosts.juicefsFileGatewayV} = ${JUICEFS_FILE_GATEWAY_WIRE_VERSION}`;
+    AND ${hosts.juicefsFileGatewayV} >= ${minVersion}`;
 }
 
 export function juicefsSnapshotHostSqlGate(fingerprint: string | null) {

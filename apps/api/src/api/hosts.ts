@@ -155,7 +155,7 @@ const RegisterBody = z.object({
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsUsageBatchV: z.union([z.literal(0), z.literal(1)]).optional(),
-  juicefsFileGatewayV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsFileGatewayV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
   juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   // A validated root-only Development carrier can be reported before JuiceFS
@@ -776,7 +776,7 @@ const HeartbeatBody = z.object({
   juicefsSnapshotV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsTransportClosureV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsUsageBatchV: z.union([z.literal(0), z.literal(1)]).optional(),
-  juicefsFileGatewayV: z.union([z.literal(0), z.literal(1)]).optional(),
+  juicefsFileGatewayV: z.number().int().min(0).max(1_000_000).optional(),
   juicefsTransportClosure: JuicefsTransportClosureHeartbeat.nullable().optional(),
   juicefsQuotaHandoffV: z.union([z.literal(0), z.literal(1)]).optional(),
   juicefsBootstrapV: z.union([z.literal(0), z.literal(1)]).optional(),
