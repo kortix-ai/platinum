@@ -5736,6 +5736,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
     // from scratch here, taking the per-sandbox nft chain with it.
     try {
+      // ENV, because a resume is a COLD BOOT and the guest's environment is
+      // built from the kernel cmdline the host writes at start. The agent's
+      // pendingEnvVars is in-memory, filled by sandbox.create; a start that
+      // sends none leaves a cell running with no configuration at all.
+      // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
+      // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
+      // after it — every resumed session came back unconfigured, with no
+      // model and none of its own tools, and nothing reported an error.
       await enqueueHostCommand({
         hostId: fresh!.hostId!,
         sandboxId: id,
@@ -5745,14 +5753,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // marker to recover one from. Without these a cell resumed anywhere but
         // its original host boots with that host's credential and 403s on every
         // storage request. Absent on an older agent, which ignores them.
-        // ENV, because a resume is a COLD BOOT and the guest's environment is
-        // built from the kernel cmdline the host writes at start. The agent's
-        // pendingEnvVars is in-memory, filled by sandbox.create; a start that
-        // sends none leaves a cell running with no configuration at all.
-        // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
-        // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
-        // after it — every resumed session came back unconfigured, with no
-        // model and none of its own tools, and nothing reported an error.
         payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
                    envVars: sbx.envVars ?? {},
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
