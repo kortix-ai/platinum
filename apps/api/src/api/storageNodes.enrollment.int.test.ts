@@ -131,6 +131,10 @@ const DEVICE_PLAN = {
   service_kind: 'readcache',
   failure_domain: 'rack-int-1',
   zone: 'z1',
+  // These fixtures approve 10.42.x.x endpoints, which is a LAN and not the
+  // tailnet, so they carry the acknowledgement the route now requires. The
+  // gate itself is covered below and in storageNodes.test.ts.
+  allow_lan_endpoint: true,
 };
 
 function inventoryBody(addresses: string[], devices: any[] = [DEVICE]) {
@@ -377,6 +381,25 @@ describe('plan approval guards', () => {
     const approved = await approvePlan(admin, body.id, 'https://100.110.106.21:18450');
     expect(approved.status).toBe(200);
     expect((await json(approved)).endpoint).toBe('https://100.110.106.21:18450');
+  });
+
+  // The endpoint is frozen at approval: the installer bakes it into the node
+  // certificate's SAN and PATCH refuses to change it. A node approved at an
+  // address no other host can route to therefore costs a re-enrollment, so the
+  // LAN case has to be acknowledged rather than assumed.
+  dbTest('refuses a LAN endpoint unless the plan acknowledges it', async () => {
+    const nodeId = `snode_${uniq('lan')}`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body } = await mintDiscovery(admin, nodeId, `region-${uniq('lan')}`);
+    await reportInventory(body.token_returned_once, ['10.42.7.7', '100.110.106.22']);
+    const refused = await approvePlan(admin, body.id, 'https://10.42.7.7:9443', { allow_lan_endpoint: false });
+    expect(refused.status).toBe(400);
+    const refusal = await json(refused);
+    expect(refusal.error).toContain('tailnet');
+    expect(refusal.detail).toContain('allow_lan_endpoint');
+    // The tailnet NIC needs no acknowledgement at all.
+    expect((await approvePlan(admin, body.id, 'https://100.110.106.22:18450', { allow_lan_endpoint: false })).status).toBe(200);
   });
 
   dbTest('refuses a privileged port the unprivileged agent cannot bind', async () => {
