@@ -5,8 +5,10 @@ Opt-in: set PT_E2E=1 (plus PT_API_URL / PT_TOKEN) or the test skips — a bare
 
     PT_E2E=1 PT_API_URL=http://localhost:3002 PT_TOKEN=pt_live_… pytest test_e2e.py -s
 
-PT_TEMPLATE must exist on the target (default pt-base; prod templates may
-enforce higher cpu/ram minimums — set PT_TEMPLATE / PT_RAM_MB accordingly).
+Template: PT_TEMPLATE pins one. Unset, the test resolves a usable template
+from templates.list() (a ready pt-base if present, else the first ready one),
+since template names differ per environment. cpu/ram are floored at the
+resolved template's minimums; PT_CPU / PT_RAM_MB override.
 """
 import os
 import sys
@@ -22,12 +24,29 @@ pytestmark = pytest.mark.skipif(not os.environ.get("PT_E2E"),
                                 reason="live e2e — set PT_E2E=1 to run")
 
 
+def _resolve_template(dn):
+    """The template to boot and the specs to ask for. A pinned PT_TEMPLATE is
+    used as-is; otherwise pick a ready template that exists on the target."""
+    name = os.environ.get("PT_TEMPLATE")
+    min_cpu, min_ram_mb = 1, 768
+    if not name:
+        ready = [t for t in dn.templates.list() if t.get("state") == "ready"]
+        pick = next((t for t in ready if t.get("name") == "pt-base"), ready[0] if ready else None)
+        assert pick, "no ready template on the target; set PT_TEMPLATE"
+        name = pick["name"]
+        min_cpu = max(min_cpu, pick.get("defaultCpu") or 0)
+        min_ram_mb = max(min_ram_mb, pick.get("defaultRamMb") or 0)
+    return (name,
+            int(os.environ.get("PT_CPU", min_cpu)),
+            int(os.environ.get("PT_RAM_MB", min_ram_mb)))
+
+
 def test_lifecycle_e2e():
     dn = Platinum()
     assert dn.health.check()["status"] == "ok"
 
-    sbx = dn.sandboxes.create(template=os.environ.get("PT_TEMPLATE", "pt-base"),
-                              ram_mb=int(os.environ.get("PT_RAM_MB", "768")),
+    template, cpu, ram_mb = _resolve_template(dn)
+    sbx = dn.sandboxes.create(template=template, cpu=cpu, ram_mb=ram_mb,
                               name=f"sdk-py-e2e-{os.getpid()}")
     print("created:", sbx.id)
     try:
