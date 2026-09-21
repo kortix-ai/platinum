@@ -53,6 +53,7 @@ import {
   publicVolumeSnapshot,
 } from './volumeApiModels';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
+import { juicefsFilesRoute, type JuicefsFileRoute } from './juicefsVolumeFiles';
 import { volumeAttachmentConflict, VOLUME_MOUNT_PATH_IN_USE } from './volumeAttachmentConflicts';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import {
@@ -63,6 +64,7 @@ import {
   assertJuicefsAttachLimitsInTransaction,
   juicefsVolumeLimitResponse,
   lockJuicefsVolumeOrgInTransaction,
+  activeJuicefsWriteLeases,
 } from '../juicefsVolumeQuota';
 import {
   readyJuicefsConfigFingerprint,
@@ -2028,6 +2030,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // keys this router can construct are scoped below orgs/<org>/volumes/<id>/;
   // callers never provide a bucket, prefix, or raw object key.
   .put('/:id/files', async (c) => {
+    const juicefs = await juicefsFiles(c, 'put');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     const path = c.req.query('path') ?? '';
@@ -2083,6 +2087,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/:id/files/download', async (c) => {
+    const juicefs = await juicefsFiles(c, 'download');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     const path = c.req.query('path') ?? '';
@@ -2098,6 +2104,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/:id/files/stat', async (c) => {
+    const juicefs = await juicefsFiles(c, 'stat');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     try {
@@ -2111,6 +2119,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/:id/files', async (c) => {
+    const juicefs = await juicefsFiles(c, 'list');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     try {
@@ -2128,6 +2138,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/:id/files/mkdir', async (c) => {
+    const juicefs = await juicefsFiles(c, 'mkdir');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     try {
@@ -2151,6 +2163,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/:id/files', async (c) => {
+    const juicefs = await juicefsFiles(c, 'delete');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     try {
@@ -2168,6 +2182,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/:id/files/copy', async (c) => {
+    const juicefs = await juicefsFiles(c, 'copy');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     try {
@@ -2208,6 +2224,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/:id/files/move', async (c) => {
+    const juicefs = await juicefsFiles(c, 'move');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     try {
@@ -2248,7 +2266,28 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // Directory transfer as one tar stream. JuiceFS only: a Shared Volume on
+  // object storage has no directory to extract into atomically per entry.
+  .put('/:id/files/archive', async (c) => {
+    const juicefs = await juicefsFiles(c, 'archive-put');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    await audit(c.get('auth'), 'shared_volume.archive_upload_refused', shared.volume.id, c, {}, shared.volume.orgId);
+    return c.json({ error: 'archive transfer is available only for JuiceFS volumes', code: 'shared_archive_unavailable' }, 409);
+  })
+
+  .get('/:id/files/archive', async (c) => {
+    const juicefs = await juicefsFiles(c, 'archive-get');
+    if (juicefs) return juicefs;
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    return c.json({ error: 'archive transfer is available only for JuiceFS volumes', code: 'shared_archive_unavailable' }, 409);
+  })
+
   .post('/:id/files/presign', async (c) => {
+    const juicefs = await juicefsFiles(c, 'presign');
+    if (juicefs) return juicefs;
     const shared = await sharedStorageFor(c);
     if (shared instanceof Response) return shared;
     try {
@@ -2892,6 +2931,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         | { kind: 'missing' }
         | { kind: 'lifecycle_busy' }
         | { kind: 'blocked' }
+        | { kind: 'direct_write_busy' }
         | { kind: 'ok'; operation: typeof juicefsVolumeOperations.$inferSelect; hostId: string };
       try {
         const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, { orgId: v.orgId, kind: 'delete', idempotencyKey, request: deleteRequest }));
@@ -2941,6 +2981,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             || locked.juicefsResizeOperationId || locked.juicefsUsageOperationId) {
             return { kind: 'blocked' as const };
           }
+          if ((await activeJuicefsWriteLeases(tx, [v.id])).size) return { kind: 'direct_write_busy' as const };
           // Validate destructive preconditions before materializing the durable
           // operation. A retry with the same key then has the identical 409
           // while the volume is non-empty; only an actually dispatchable delete
@@ -2979,6 +3020,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (admitted.kind === 'missing') return c.json({ error: 'not found' }, 404);
       if (admitted.kind === 'lifecycle_busy') return c.json({ error: 'wait for the active JuiceFS lifecycle operation before deleting this volume', code: 'juicefs_volume_lifecycle_busy' }, 409);
       if (admitted.kind === 'blocked') return c.json({ error: 'delete JuiceFS attachments and checkpoints before deleting the volume', code: 'juicefs_volume_not_empty' }, 409);
+      if (admitted.kind === 'direct_write_busy') return c.json({ error: 'a direct file write to this volume is in progress; retry the delete after it completes', code: 'juicefs_direct_write_busy' }, 409);
       if (admitted.kind === 'replay') return c.json(publicJuicefsOperation(admitted.operation), juicefsReplayStatus(admitted.operation));
       wakeHost(admitted.hostId);
       await audit(auth, 'juicefs_volume.delete_requested', v.id, c, { operation_id: admitted.operation.id });
@@ -3483,6 +3525,12 @@ async function sandboxVolumeCaptureInFlight(tx: any, sandboxId: string): Promise
      LIMIT 1
   `) as Array<{ id: string }>;
   return rows.length > 0;
+}
+
+/** JuiceFS volumes are served by the host file gateway (juicefsVolumeFiles.ts);
+ *  null means "not a JuiceFS volume", and the object-storage handler answers. */
+function juicefsFiles(c: any, route: JuicefsFileRoute): Promise<Response | null> {
+  return juicefsFilesRoute(c, route, (action, volumeId, metadata, orgId) => audit(c.get('auth'), action, volumeId, c, metadata, orgId));
 }
 
 /** Resolve exactly one authorised shared volume, never an arbitrary S3 key. */

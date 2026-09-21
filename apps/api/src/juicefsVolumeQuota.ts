@@ -8,7 +8,7 @@
 import { ulid } from 'ulid';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { juicefsVolumeRateEvents, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
+import { juicefsVolumeRateEvents, volumeAttachments, volumeSnapshots, volumes, volumeWriteLeases } from './db/schema';
 import { juicefsVolumeLimits, type JuicefsVolumeLimits } from './config';
 import { assertVolumeCapacityWithinMax } from './volumeCapacity';
 import { heldJuicefsVolumeSlots } from './juicefsParkedRecovery';
@@ -168,6 +168,28 @@ export async function admitJuicefsVolumeCreate(input: {
  * would under-count duplicate RW entries for one volume. Pending, attached,
  * and detaching rows all remain live writers until a detach receipt completes.
  */
+/**
+ * Unexpired direct-write leases per JuiceFS volume. A direct file write through
+ * the host gateway holds one for its whole duration and is admitted as one more
+ * read-write writer, so every writer admission counts them alongside live RW
+ * attachments, and delete/checkpoint admission refuses while one is held.
+ */
+export async function activeJuicefsWriteLeases(tx: Tx, volumeIds: readonly string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!volumeIds.length) return out;
+  const rows = await tx.select({ volumeId: volumeWriteLeases.volumeId, n: sql<number>`count(*)::int` })
+    .from(volumeWriteLeases)
+    .innerJoin(volumes, eq(volumes.id, volumeWriteLeases.volumeId))
+    .where(and(
+      inArray(volumeWriteLeases.volumeId, [...volumeIds]),
+      eq(volumes.driver, 'juicefs'),
+      sql`${volumeWriteLeases.expiresAt} > NOW()`,
+    ))
+    .groupBy(volumeWriteLeases.volumeId);
+  for (const row of rows) out.set(row.volumeId, Number(row.n));
+  return out;
+}
+
 export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
   orgId: string;
   attachments: readonly JuicefsAttachLimitInput[];
@@ -195,7 +217,11 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
       isNull(volumeAttachments.detachedAt),
       inArray(volumeAttachments.state, ['pending', 'attached', 'detaching']),
     ));
-  const existingByVolume = existingJuicefsRwAttachmentsByVolume(writers, input.attachments);
+  // A direct write in flight through the host file gateway is a writer too.
+  const existingByVolume = new Map(existingJuicefsRwAttachmentsByVolume(writers, input.attachments));
+  for (const [volumeId, leases] of await activeJuicefsWriteLeases(tx, [...incomingByVolume.keys()])) {
+    existingByVolume.set(volumeId, (existingByVolume.get(volumeId) ?? 0) + leases);
+  }
   // Refuse a SECOND writer before the capacity number is consulted, and say so
   // in its own code. A second writer is a DIFFERENT export: a retry of the
   // attachment the caller already holds was subtracted above, so it reaches
@@ -268,6 +294,10 @@ export async function admitJuicefsSnapshot(input: {
       || limits.juicefsSnapshotMaxTotalGiB <= 0 || limits.juicefsSnapshotMaxTotalInodes <= 0
       || limits.juicefsSnapshotRetentionDays <= 0) {
       throw new JuicefsVolumeLimitError('juicefs_snapshots_disabled', 'JuiceFS checkpoints are disabled for this organization', 503);
+    }
+    // A direct write cannot be frozen like a guest, so a checkpoint waits for it.
+    if ((await activeJuicefsWriteLeases(tx, [input.volumeId])).size) {
+      throw new JuicefsVolumeLimitError('juicefs_direct_write_busy', 'a direct file write to this volume is in progress; retry the checkpoint after it completes');
     }
     const existing = await tx.execute(sql`
       SELECT count(*)::int AS count FROM volume_snapshots

@@ -2770,7 +2770,9 @@
             "type": "string",
             "enum": [
               "file",
-              "directory"
+              "directory",
+              "symlink",
+              "other"
             ]
           },
           "size_bytes": {
@@ -6432,6 +6434,126 @@
         }
       }
     },
+    "/v1/volumes/{id}/files/archive": {
+      "get": {
+        "operationId": "getV1VolumesIdFilesArchive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/x-tar": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "A tar stream of the directory (JuiceFS volumes only): regular files and directories. Symbolic links and special files are skipped; their count is in the x-pt-skipped-entries header."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1VolumesIdFilesArchive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-tar": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "A tar archive (JuiceFS volumes only). Regular files and directories are extracted below `path`, each file atomically; links, devices and unsafe names are refused. Requires Content-Length."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "files": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "directories": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "bytes": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "files",
+                    "directories",
+                    "bytes"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{id}/files/download": {
       "get": {
         "operationId": "getV1VolumesIdFilesDownload",
@@ -6518,8 +6640,11 @@
                       "type": "string",
                       "enum": [
                         "file",
-                        "directory"
-                      ]
+                        "directory",
+                        "symlink",
+                        "other"
+                      ],
+                      "description": "JuiceFS volumes report symlink and other entries as they are; object storage reports only file and directory."
                     },
                     "size_bytes": {
                       "type": "integer",

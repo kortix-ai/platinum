@@ -660,6 +660,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/files/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesArchive"];
+        put: operations["putV1VolumesIdFilesArchive"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/files/download": {
         parameters: {
             query?: never;
@@ -1966,7 +1982,7 @@ export interface components {
             path: string;
             name: string;
             /** @enum {string} */
-            type: "file" | "directory";
+            type: "file" | "directory" | "symlink" | "other";
             size_bytes?: number;
             etag?: string | null;
             last_modified?: string | null;
@@ -4181,6 +4197,77 @@ export interface operations {
             };
         };
     };
+    getV1VolumesIdFilesArchive: {
+        parameters: {
+            query?: {
+                path?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-tar": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1VolumesIdFilesArchive: {
+        parameters: {
+            query?: {
+                path?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/x-tar": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        path: string;
+                        files: number;
+                        directories: number;
+                        bytes: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1VolumesIdFilesDownload: {
         parameters: {
             query: {
@@ -4233,8 +4320,11 @@ export interface operations {
                 content: {
                     "application/json": {
                         path: string;
-                        /** @enum {string} */
-                        type: "file" | "directory";
+                        /**
+                         * @description JuiceFS volumes report symlink and other entries as they are; object storage reports only file and directory.
+                         * @enum {string}
+                         */
+                        type: "file" | "directory" | "symlink" | "other";
                         size_bytes: number;
                         etag?: string | null;
                         content_type?: string | null;

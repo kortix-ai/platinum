@@ -84,15 +84,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   //
   // No-op in a single-region fleet: myDatacenters() is null until PT_REGION is
   // set, so this cannot fire today.
-  const dcs = myDatacenters();
-  const hostRegion = rows[0]?.region ?? null;
-  if (dcs && hostRegion && !dcs.includes(hostRegion)) {
-    throw new CrossRegionDialError(
-      `sandbox ${sandboxId} lives on a host in '${hostRegion}', which this control plane ` +
-      `(datacenters: ${dcs.join(',')}) does not serve — the request must be routed to that ` +
-      `region's control plane, not dialled from here`,
-    );
-  }
+  assertHostDialableRegion(rows[0]?.region ?? null, `sandbox ${sandboxId}`);
   // Prefer the host's private-network IP when present (lower latency, no public
   // egress, traffic isolated off the public internet). Falls back to public_ip
   // when no private network is configured, so non-PN deployments are unchanged.
@@ -109,6 +101,74 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // retry — which is safe on this error by construction — is the right default.
   _proxyCache.set(sandboxId, { url, hostHeartbeating: rows[0].host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
+}
+
+/** Refuse to dial a host outside this control plane's datacenters. Shared by
+ *  every CP→host proxy dial: private ranges are per-region, so a cross-region
+ *  private address can reach an unrelated machine. No-op until PT_REGION. */
+export function assertHostDialableRegion(hostRegion: string | null, subject: string): void {
+  const dcs = myDatacenters();
+  if (dcs && hostRegion && !dcs.includes(hostRegion)) {
+    throw new CrossRegionDialError(
+      `${subject} lives on a host in '${hostRegion}', which this control plane ` +
+      `(datacenters: ${dcs.join(',')}) does not serve — the request must be routed to that ` +
+      `region's control plane, not dialled from here`,
+    );
+  }
+}
+
+/** A host that serves the JuiceFS file gateway on its :18048 proxy. */
+export type VolumeFileGatewayHost = { id: string; publicIp: string | null; internalIp: string | null; region: string | null };
+
+/**
+ * Forward one direct file operation to a host's JuiceFS file gateway
+ * (/v1/volume-files/<volume>/<op>). Same channel, TLS pinning and bearer as
+ * the sandbox share and vsock-rpc dials; the identity headers name the
+ * volume's owning organization and filesystem namespace, which the host
+ * re-validates before touching the filesystem. `body` streams straight
+ * through: the control plane never buffers a file.
+ */
+export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
+  volumeId: string;
+  orgId: string;
+  namespace: string;
+  op: 'put' | 'get' | 'stat' | 'list' | 'mkdir' | 'delete' | 'copy' | 'move' | 'archive-put' | 'archive-get';
+  method: 'GET' | 'PUT' | 'POST' | 'DELETE';
+  query?: Record<string, string | undefined>;
+  body?: ReadableStream<Uint8Array> | null;
+  contentLength?: number;
+  timeoutMs: number;
+}): Promise<Response> {
+  assertHostDialableRegion(host.region, `volume ${opts.volumeId}`);
+  const hostIp = host.internalIp || host.publicIp;
+  const base = VSOCK_PROXY_URL || (hostIp ? `https://${hostIp}:${PROXY_PORT}` : '');
+  if (!base) throw new Error(`volume file gateway: host ${host.id} has no address`);
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) q.set(k, v);
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
+    'x-pt-org': opts.orgId,
+    'x-pt-namespace': opts.namespace,
+  };
+  if (opts.contentLength !== undefined) {
+    headers['x-pt-content-length'] = String(opts.contentLength);
+    headers['content-type'] = 'application/octet-stream';
+  }
+  const tlsOpts = await vsockProxyTLSOpts();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs);
+  try {
+    return await fetch(`${base}/v1/volume-files/${encodeURIComponent(opts.volumeId)}/${opts.op}?${q}`, {
+      method: opts.method,
+      headers,
+      body: opts.body ?? null,
+      signal: ctl.signal,
+      // @ts-ignore Bun: a streamed request body
+      duplex: 'half',
+      // @ts-ignore Bun pin
+      tls: tlsOpts,
+    });
+  } finally { clearTimeout(timer); }
 }
 
 /** Was this sandbox's host heartbeating as of the lookup vsockProxyURLFor just

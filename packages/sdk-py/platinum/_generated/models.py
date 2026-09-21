@@ -1080,6 +1080,8 @@ class JuicefsGitRead(BaseModel):
 class Type7(Enum):
     file = 'file'
     directory = 'directory'
+    symlink = 'symlink'
+    other = 'other'
 
 
 class SharedVolumeFileEntry(BaseModel):

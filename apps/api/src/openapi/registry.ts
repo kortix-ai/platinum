@@ -689,7 +689,7 @@ export const COMPONENTS: Record<string, JSON> = {
   SharedVolumeFileEntry: {
     type: 'object',
     properties: {
-      path: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory'] },
+      path: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory', 'symlink', 'other'] },
       size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, last_modified: { type: ['string', 'null'] },
     },
     required: ['path', 'name', 'type'],
@@ -990,6 +990,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'string', format: 'binary',
     description: 'Raw file bytes. Stream this request body; do not buffer large uploads in client memory.',
   },
+  'PUT /v1/volumes/{id}/files/archive': {
+    type: 'string', format: 'binary',
+    description: 'A tar archive (JuiceFS volumes only). Regular files and directories are extracted below `path`, each file atomically; links, devices and unsafe names are refused. Requires Content-Length.',
+  },
   'POST /v1/sandboxes/{id}/exec': {
     type: 'object',
     properties: {
@@ -1147,10 +1151,12 @@ export const REQUEST_BODIES: Record<string, JSON> = {
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{id}/files': 'application/octet-stream',
+  'PUT /v1/volumes/{id}/files/archive': 'application/x-tar',
 };
 
 export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
   'GET /v1/volumes/{id}/files/download': { '200': 'application/octet-stream' },
+  'GET /v1/volumes/{id}/files/archive': { '200': 'application/x-tar' },
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
@@ -1215,11 +1221,17 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'PUT /v1/volumes/{id}/files': {
     '201': { type: 'object', properties: { path: { type: 'string' }, size_bytes: { type: 'integer', minimum: 0 } }, required: ['path', 'size_bytes'] },
   },
+  'PUT /v1/volumes/{id}/files/archive': {
+    '201': { type: 'object', properties: { path: { type: 'string' }, files: { type: 'integer', minimum: 0 }, directories: { type: 'integer', minimum: 0 }, bytes: { type: 'integer', minimum: 0 } }, required: ['path', 'files', 'directories', 'bytes'] },
+  },
+  'GET /v1/volumes/{id}/files/archive': {
+    '200': { type: 'string', format: 'binary', description: 'A tar stream of the directory (JuiceFS volumes only): regular files and directories. Symbolic links and special files are skipped; their count is in the x-pt-skipped-entries header.' },
+  },
   'GET /v1/volumes/{id}/files/download': {
     '200': { type: 'string', format: 'binary', description: 'File bytes. This response is streamed and must not be buffered for large files.' },
   },
   'GET /v1/volumes/{id}/files/stat': {
-    '200': { type: 'object', properties: { path: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory'] }, size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, content_type: { type: ['string', 'null'] }, last_modified: { type: 'string' } }, required: ['path', 'type', 'size_bytes', 'last_modified'] },
+    '200': { type: 'object', properties: { path: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory', 'symlink', 'other'], description: 'JuiceFS volumes report symlink and other entries as they are; object storage reports only file and directory.' }, size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, content_type: { type: ['string', 'null'] }, last_modified: { type: 'string' } }, required: ['path', 'type', 'size_bytes', 'last_modified'] },
   },
   'GET /v1/volumes/{id}/files': {
     '200': { type: 'object', properties: { path: { type: 'string' }, entries: { type: 'array', items: ref('SharedVolumeFileEntry') }, next_cursor: { type: ['string', 'null'] } }, required: ['path', 'entries', 'next_cursor'] },
@@ -1474,6 +1486,8 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{id}/files/download': [q('path', 'string', true)],
   'GET /v1/volumes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/volumes/{id}/files': [q('path'), q('cursor'), q('limit', 'integer')],
+  'PUT /v1/volumes/{id}/files/archive': [q('path')],
+  'GET /v1/volumes/{id}/files/archive': [q('path')],
   'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
