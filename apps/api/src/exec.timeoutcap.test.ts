@@ -610,7 +610,20 @@ describe('#336 the queued fallback spends what is left of the budget, not a fres
       expect(queuedWaitMs).not.toBe(MAX_EXEC_TIMEOUT_MS + Q_SLACK);
       // The wait is the remainder, and the host's own deadline is the remainder
       // less what the host needs to claim the row and answer.
-      expect(queuedWaitMs).toBe(queuedPayloadTimeoutMs! + Q_SLACK);
+      // BOTH SIDES ARE DERIVED FROM A CLOCK READ, so this is the one assertion
+      // in the file that cannot be exact. queuedPayloadTimeoutMs is the budget
+      // remaining when the route computed it; queuedWaitMs is computed from a
+      // second read a moment later. A single millisecond ticking between the
+      // two makes them differ by 1 and reds the BLOCKING suite that gates
+      // deploy-cp -- observed on the prod release of 2026-09-21:
+      // "Expected: 57000  Received: 56999".
+      //
+      // The regression this guards is `timeout_ms + 5000` off the clamped
+      // deadline -- 245_000 against ~57_000. A slop of tens of milliseconds
+      // cannot hide that, and the assertion below already uses the same
+      // constant for the same reason. Exactness here buys nothing and costs a
+      // coin-flip on every release.
+      expect(Math.abs(queuedWaitMs! - (queuedPayloadTimeoutMs! + Q_SLACK))).toBeLessThanOrEqual(SAMPLING_SLOP_MS);
       expect(queuedAtElapsedMs).toBeGreaterThanOrEqual(30_000);
       // THE INVARIANT: spent + wait + reserve is inside the budget, and the
       // budget is inside the edge cutoff. Before, this total was 120_000.

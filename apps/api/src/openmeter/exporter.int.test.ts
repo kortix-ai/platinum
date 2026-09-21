@@ -859,6 +859,17 @@ test.skipIf(!DB_READY)('D23: a live lease is not stolen by a concurrent claim', 
   const fake = await startFakeAggregator();
   try {
     await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 50, `exporter.int.test:${RUNTAG}`);
+    // CONCURRENCY IS SET EXPLICITLY HERE, and it has to be. The default is 1,
+    // so without it these three exporters deliver 300 rows ONE SEND AT A TIME
+    // against exporter.ts's 10s DRAIN_BUDGET_MS -- roughly 33ms per send. On a
+    // loaded CI runner the budget expires mid-drain, a single batch of 50
+    // lands, and this test reds the BLOCKING suite that gates deploy-cp. Seen
+    // on the prod release of 2026-09-21: "Expected: 300  Received: 50".
+    //
+    // It does not weaken the test. D23 is about three exporters CONTENDING for
+    // the same rows, not about send serialisation -- draining faster puts MORE
+    // pressure on the claim, which is the thing under test.
+    await setConfig(K.USAGE_EXPORT_CONCURRENCY, 8, `exporter.int.test:${RUNTAG}`);
     const seeded = await Promise.all(Array.from({ length: 300 }, () => seedRow(pg!, { quantity: 1 })));
     const ids = seeded.map((s) => s.id);
 
@@ -879,6 +890,9 @@ test.skipIf(!DB_READY)('D23: a live lease is not stolen by a concurrent claim', 
     expect(deliveredTotal).toBe(300);
   } finally {
     await setConfig(K.USAGE_EXPORT_BATCH_SIZE, 100, `exporter.int.test:${RUNTAG}`);
+    // Put concurrency back to the default so a later test inherits the same
+    // state it would have had before this one ran.
+    await setConfig(K.USAGE_EXPORT_CONCURRENCY, 1, `exporter.int.test:${RUNTAG}`);
     await fake.close();
   }
 }, 60_000);
