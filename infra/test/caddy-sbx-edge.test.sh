@@ -32,9 +32,21 @@ bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d
 printf '# comments first\n\napi-dev.example {\n\treverse_proxy 127.0.0.1:3000\n}\n' > "$T/Caddyfile"; rm -rf "$T/conf.d"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west 2>&1); RC=$?
 [ $RC -eq 0 ] && [ "$(grep -c '^{' "$T/Caddyfile")" = "1" ] && awk 'NR==1' "$T/Caddyfile" | grep -q '^# comments first' && pass "a main file without a global block gets exactly one, after its leading comments, and validates" || fail "no-global-block case: exit $RC, global blocks=$(grep -c '^{' "$T/Caddyfile"): $OUT"
+# THE REGION WILDCARDS ARE NOT COVERED BY THE BARE ONE. *.sbx-dev.example stops
+# at one label, so a main file serving it leaves *.eu-west.sbx-dev.example with
+# no certificate of its own. Bailing on the whole install here is what left
+# staging serving *.sbx-staging.platinum.dev while every
+# *.<region>.sbx-staging.platinum.dev answered "tlsv1 alert internal error".
 main; printf '*.sbx-dev.example {\n\trespond "prod wildcard"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
-OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1)
-echo "$OUT" | grep -q "already serves" && [ ! -f "$T/conf.d/sbx.caddy" ] && pass "a main file that already serves the wildcard (production) is left alone" || fail "touched a file that already had the block: $OUT"
+OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -q '^\*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" \
+  && pass "a main file serving the bare wildcard still gets the region wildcards it does not serve" \
+  || fail "region blocks missing when the main file serves the bare wildcard: exit $RC, block=$(head -2 "$T/conf.d/sbx.caddy" 2>/dev/null): $OUT"
+grep -qE '^\*\.sbx-dev\.example[ ,{]' "$T/conf.d/sbx.caddy" 2>/dev/null && fail "re-declared the bare wildcard the main file already serves" || pass "the bare wildcard the main file already serves is not re-declared"
+# and when the main file serves every name there is genuinely nothing to do
+main; printf '*.sbx-dev.example, *.eu-west.sbx-dev.example, *.us-east.sbx-dev.example {\n\trespond "all"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
+OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1)
+echo "$OUT" | grep -q "already serves" && [ ! -f "$T/conf.d/sbx.caddy" ] && pass "a main file serving the bare wildcard AND every region wildcard is left alone" || fail "touched a file that already had every block: $OUT"
 main; cp "$T/Caddyfile" "$T/orig"; rm -rf "$T/conf.d"; cp "$T/Caddyfile" "$T/before"
 # a validator that refuses everything stands in for any config caddy rejects
 OUT=$(CADDY=false bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" 2>&1); RC=$?
