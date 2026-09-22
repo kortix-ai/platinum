@@ -14,7 +14,7 @@ name: Tests
 #   mcp  — packages/mcp tool + anti-drift suite.
 #   cli  — packages/cli command suite. These tests existed but nothing ran
 #          them, so a red CLI change could merge unnoticed.
-#   web  — apps/web unit suite. Same hole: quality.yml lints and typechecks it,
+#   web-unit — apps/web unit suite. Same hole: quality.yml lints and typechecks it,
 #          but the dashboard pages are @ts-nocheck so neither could see a break.
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
@@ -370,7 +370,10 @@ jobs:
   # typecheck only, and page.tsx + the admin pages are @ts-nocheck, so typecheck
   # cannot see them either. A red web change merged unnoticed — the same hole
   # this file already closed for the cli, for the same reason.
-  web:
+  # NOT `web:` — quality.yml already publishes a check by that name (its
+  # lint+typecheck step), and two checks with one name is unreadable on the PR:
+  # a red quality run and a green test run both appear as "web".
+  web-unit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
