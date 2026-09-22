@@ -68,7 +68,7 @@ test('every volume_attachments INSERT classifies its own unique violation', () =
     });
   }
   // A silent zero would make this test pass by finding nothing.
-  expect(inserts).toBeGreaterThanOrEqual(6);
+  expect(inserts).toBeGreaterThanOrEqual(5);
   expect(unwrapped).toEqual([]);
 });
 

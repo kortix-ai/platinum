@@ -17,12 +17,12 @@ test('gated Shared Volumes are hidden from discovery but delete remains explicit
 test('gated-off reattach is denied before placement and rechecked while locked', () => {
   const start = sandboxes.indexOf('async function sharedReattachPlans');
   const lockedStart = sandboxes.indexOf('async function lockedSharedReattachPlans', start);
-  const end = sandboxes.indexOf('function volumePolicyResponse', lockedStart);
+  const end = sandboxes.indexOf('async function assertReattachMountLimits', lockedStart);
   const paths = [sandboxes.slice(start, lockedStart), sandboxes.slice(lockedStart, end)];
-  for (const path of paths) {
-    expect(path).toContain("if (objectFuse.length && !sharedVolumesEnabled(orgId, false))");
-    expect(path).toContain("new VolumePolicyError('shared_volumes_disabled'");
-    expect(path).toContain("if (juicefs.length && !juicefsVolumesEnabled(orgId, false))");
-    expect(path).toContain("new VolumePolicyError('juicefs_volumes_disabled'");
-  }
+  for (const path of paths) expect(path).toContain('assertReattachableManifest(orgId, manifest);');
+  const gate = sandboxes.slice(sandboxes.indexOf('function assertReattachableManifest'), start);
+  expect(gate).toContain('if (!volumesEntitlement(orgId).enabled)');
+  expect(gate).toContain("new VolumePolicyError('volumes_disabled'");
+  // Only JuiceFS volumes can be reattached at all.
+  expect(gate).toContain("new VolumePolicyError(\n      'volume_driver_removed'");
 });

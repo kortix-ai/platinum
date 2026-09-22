@@ -19,7 +19,7 @@ const rwCaps = quota.slice(
 );
 const restoreAdmission = sandboxes.slice(
   sandboxes.indexOf('async function preAdmitSharedRestoreAttachments'),
-  sandboxes.indexOf('function volumePolicyResponse'),
+  sandboxes.indexOf('function manifestsConflict'),
 );
 
 test('clone at the JuiceFS RW cap is transactionally denied before its child row is inserted', () => {
@@ -64,7 +64,7 @@ test('clone/fork admission serializes the active writer count under the canonica
     admission.indexOf('await lockedSharedReattachPlans(tx, orgId, manifest)'),
   );
   expect(admission.indexOf('await lockedSharedReattachPlans(tx, orgId, manifest)')).toBeLessThan(
-    admission.indexOf('await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, {'),
+    admission.indexOf('await assertReattachMountLimits(tx, orgId, null, plans)'),
   );
   expect(rwCaps).toContain("inArray(volumeAttachments.state, ['pending', 'attached', 'detaching'])");
 });
@@ -76,8 +76,10 @@ test('a target-only RW restore is denied at cap, while a stable replay consumes 
   expect(juicefsRwAttachmentCapExceededVolume(new Map([['vol_restore', 1]]), incomingJuicefsRwAttachmentsByVolume([]), 1)).toBeNull();
   expect(restoreAdmission).toContain('const missing: Array<');
   expect(restoreAdmission.indexOf('if (current) {')).toBeLessThan(restoreAdmission.indexOf('missing.push({ entry, driver })'));
-  expect(restoreAdmission).toContain("missing.filter(({ driver }) => driver === 'juicefs')");
-  expect(restoreAdmission.indexOf('await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, {')).toBeLessThan(
+  // Only the target-only entries are new mounts; the entitlement check counts
+  // them against the sandbox's existing mounts and each volume's live writers.
+  expect(restoreAdmission.indexOf('await assertReattachMountLimits(tx, orgId, sandboxId, missing.map(({ entry }) => entry))')).toBeGreaterThan(-1);
+  expect(restoreAdmission.indexOf('await assertReattachMountLimits(tx, orgId, sandboxId, missing.map(({ entry }) => entry))')).toBeLessThan(
     restoreAdmission.indexOf('for (const { entry, driver } of missing)'),
   );
 });

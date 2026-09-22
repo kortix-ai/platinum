@@ -94,10 +94,9 @@ test('mount validation protects boot and root in both control and host planes', 
   expect(() => validateGuestMountPath('/root/.ssh')).toThrow('protected guest directory');
 });
 
-test('legacy sandbox volume_ids rejects shared rows before building a virtio-blk payload', () => {
-  const createVolumes = sandboxesRoute.slice(sandboxesRoute.indexOf('// Cold-boot path: resolve volumes'));
-  expect(createVolumes).toContain("if (v.type !== 'local')");
-  expect(createVolumes).toContain('shared_volume_legacy_attach_unsupported');
+test('sandbox volume_ids is refused instead of building a virtio-blk payload', () => {
+  expect(sandboxesRoute).toContain("code: 'volume_ids_removed'");
+  expect(sandboxesRoute).not.toContain('volumes: vols');
 });
 
 test('the generated host env carries the dedicated credentials but gate checks both secrets', () => {

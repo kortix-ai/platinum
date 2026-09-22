@@ -21,7 +21,7 @@ test('snapshot and backup persist attachment metadata but never volume bytes', (
 test('clone and fork reattach by default, may omit, and never clone mutable storage', () => {
   expect(route).toContain("const policy = body.volumes ?? body.volume_policy ?? 'reattach';");
   expect(route).toContain("volume_policy_invalid");
-  expect(route).toContain("local_volume_reattach_unsupported");
+  expect(route).toContain("'volume_driver_removed'");
   expect(route).toContain("Shared Volume writes are shared");
   expect(route).toContain('writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {');
   expect(route).toContain("op: 'sandbox.clone'");
@@ -31,7 +31,7 @@ test('clone and fork reattach by default, may omit, and never clone mutable stor
 test('clone, fork, and backup restore revalidate Shared Volumes at commit time', () => {
   const helper = route.slice(route.indexOf('async function lockedSharedReattachPlans'), route.indexOf('function manifestsConflict'));
   expect(helper).toContain("eq(volumes.orgId, orgId)");
-  expect(helper).toContain("eq(volumes.type, 'shared')");
+  expect(helper).toContain("eq(volumes.driver, 'juicefs')");
   expect(helper).toContain('isNull(volumes.deletedAt)');
   expect(helper).toContain(".for('update')");
 
@@ -50,19 +50,14 @@ test('clone, fork, and backup restore revalidate Shared Volumes at commit time',
   expect(backupRestore).toContain('releaseCapacity(sched.hostId');
 });
 
-test('Shared reattach admission is denied before placement when the rollout is disabled', () => {
+test('reattach admission is denied before placement when volumes are disabled', () => {
   const helper = route.slice(route.indexOf('async function sharedReattachPlans'), route.indexOf('function manifestsConflict'));
-  // `shared` is a legacy public type. Reattach planning splits it explicitly
-  // by driver so a JuiceFS manifest cannot accidentally use the object-FUSE
-  // beta or namespace gate.
-  expect(helper).toContain('if (objectFuse.length && !sharedVolumesEnabled(orgId, false))');
-  expect(helper).toContain('if (juicefs.length && !juicefsVolumesEnabled(orgId, false))');
-  expect(helper).toContain("new VolumePolicyError('shared_volumes_disabled'");
-  expect(helper).toContain("new VolumePolicyError('juicefs_volumes_disabled'");
+  const gate = route.slice(route.indexOf('function assertReattachableManifest'), route.indexOf('async function sharedReattachPlans'));
+  expect(gate).toContain('if (!volumesEntitlement(orgId).enabled)');
+  expect(gate).toContain("new VolumePolicyError('volumes_disabled'");
   // The locked recheck means a grant revoked between preflight and the child
   // transaction rolls back the sandbox row and pending attachment rows.
-  expect(helper.match(/objectFuse\.length && !sharedVolumesEnabled\(orgId, false\)/g)).toHaveLength(2);
-  expect(helper.match(/juicefs\.length && !juicefsVolumesEnabled\(orgId, false\)/g)).toHaveLength(2);
+  expect(helper.match(/assertReattachableManifest\(orgId, manifest\);/g)).toHaveLength(2);
 });
 
 test('Shared attachment recovery runs from control-plane command completion', () => {

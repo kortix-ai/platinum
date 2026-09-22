@@ -28,34 +28,20 @@ describe('every mount path takes the per-sandbox ceiling', () => {
     expect(guard).toBeLessThan(insert);
   });
 
-  test('POST /v1/sandboxes with volume_ids / volumes[]', () => {
-    const admit = sandboxesRoute.slice(
-      sandboxesRoute.indexOf('const admitLocal ='),
-      sandboxesRoute.indexOf('for (const volumeId of body.volume_ids)'),
-    );
-    expect(admit).toMatch(/localMountBudget <= 0/);
-    expect(admit).toMatch(/localVolumesEnabled\(auth\.orgId, auth\.role === 'admin'\)/);
-    // The budget must actually be spent, or it only ever refuses the first one.
-    expect(sandboxesRoute).toMatch(/localMountBudget -= 1;/);
+  test('POST /v1/sandboxes mounts only JuiceFS volumes, under the entitlement limits', () => {
+    // Local Volumes can no longer be mounted: volume_ids is refused outright
+    // and a Local row named in volumes[] is refused as removed.
+    expect(sandboxesRoute).toContain("code: 'volume_ids_removed'");
+    expect(sandboxesRoute).not.toContain('const admitLocal =');
+    expect(sandboxesRoute).toContain('await assertSandboxMountLimits(tx, auth.orgId, null, juicefsMounts)');
   });
 });
 
-describe('every create-time mount path takes the opt-in grant', () => {
-  test('sandbox creation refuses Local Volumes for an ungranted org', () => {
-    expect(sandboxesRoute).toMatch(/kind: 'local_volumes_disabled'/);
-    expect(sandboxesRoute).toMatch(/code: 'local_volume_creation_disabled' \}, 403\)/);
-  });
-
-  test('the mounted-limit outcome reaches the client as 409, not a generic 500', () => {
-    expect(sandboxesRoute).toMatch(/kind: 'local_volume_mounted_limit'/);
-    expect(sandboxesRoute).toMatch(/code: 'local_volume_mounted_limit' \}, 409\)/);
-  });
-
-  test('the Local branch is gated at least as tightly as the Shared branch beside it', () => {
-    // Shared has always taken its own grant here. If that line survives while
-    // the Local one is deleted, this file is the tripwire.
-    expect(sandboxesRoute).toMatch(/sharedVolumesEnabled\(auth\.orgId, auth\.role === 'admin'\)/);
-    expect(sandboxesRoute).toMatch(/localVolumesEnabled\(auth\.orgId, auth\.role === 'admin'\)/);
+describe('every create-time mount takes the volumes grant', () => {
+  test('sandbox creation refuses an ungranted org and a removed driver', () => {
+    expect(sandboxesRoute).toMatch(/if \(!volumesEntitlement\(auth\.orgId\)\.enabled \|\| !juicefsEnvironmentEnabled\(\)\) \{ outcome = \{ kind: 'volumes_disabled' \}/);
+    expect(sandboxesRoute).toMatch(/if \(v\.driver !== 'juicefs'\) \{ outcome = \{ kind: 'volume_driver_removed'/);
+    expect(sandboxesRoute).toMatch(/code: 'volume_driver_removed', volume_id: outcome\.volId,\n      \}, 410\)/);
   });
 });
 

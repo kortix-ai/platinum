@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { sql } from 'drizzle-orm';
 import { v2MountPath, v2Path } from './volumeModels';
 import { V2Error } from './volumeErrors';
-import { liveWriters } from '../../volumeGateway';
+import { liveWriters } from '../../volumeWriters';
 import { volumesEntitlement } from '../../volumesEntitlement';
 
 export const MAX_SANDBOX_VOLUMES = 32;

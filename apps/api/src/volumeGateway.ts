@@ -32,6 +32,9 @@ import { getOrCreateJuicefsOperation } from './juicefsVolumeOperations';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { markJuicefsEvidenceCleanupConfirmed } from './juicefsUsageEvidence';
+import { liveWriters } from './volumeWriters';
+
+export { liveWriters };
 
 export type Volume = typeof volumes.$inferSelect;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -140,19 +143,6 @@ export async function admitV2WriterInTransaction(tx: Tx, volume: Volume, leaseId
     if (live + 1 > ent.max_writers) throw v2.quota(`the volume already has ${live} of its ${ent.max_writers} writers`, ent.max_writers, live + 1);
   }
   await tx.insert(volumeWriteLeases).values({ id: leaseId, volumeId: volume.id, expiresAt: sql`NOW() + ${`${ttlMs} milliseconds`}::interval` as any });
-}
-
-/** Read-write mounts plus unexpired write leases. */
-export async function liveWriters(tx: Pick<Tx, 'execute'>, volumeId: string): Promise<number> {
-  const [row] = await tx.execute(sql`
-    SELECT
-      (SELECT count(*)::int FROM volume_attachments
-        WHERE volume_id = ${volumeId} AND mode = 'rw' AND detached_at IS NULL
-          AND state IN ('pending', 'attached', 'detaching')) AS attachments,
-      (SELECT count(*)::int FROM volume_write_leases
-        WHERE volume_id = ${volumeId} AND expires_at > NOW()) AS leases
-  `) as Array<{ attachments: number; leases: number }>;
-  return Number(row?.attachments ?? 0) + Number(row?.leases ?? 0);
 }
 
 /** Hold a short (non-counting) write lease for the life of `fn`. */

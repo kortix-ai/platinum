@@ -845,9 +845,6 @@ const CreateRequest: JSON = {
     disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
     gpus: { type: 'integer', minimum: 0, maximum: 8 },
     env: { type: 'object', additionalProperties: { type: 'string' } },
-    // Backward-compatible Local Volume shorthand. It deliberately carries no
-    // path/subpath/mode; callers needing those must use `volumes` below.
-    volume_ids: { type: 'array', items: { type: 'string' } },
     volumes: {
       type: 'array', maxItems: 32, items: ref('VolumeAttachmentRequest'),
       description: 'Volumes to mount. All mount paths must be distinct and not nested.',

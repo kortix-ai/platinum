@@ -6024,12 +6024,6 @@
                       "type": "string"
                     }
                   },
-                  "volume_ids": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
                   "volumes": {
                     "type": "array",
                     "maxItems": 32,

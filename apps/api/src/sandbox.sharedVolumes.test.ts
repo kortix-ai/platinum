@@ -14,12 +14,10 @@ const volumes = src('api/volumes.ts');
 const dispatcher = src('sharedVolumeAttachmentDispatch.ts');
 const mountPaths = src('volumeMountPaths.ts');
 
-test('native create accepts explicit volume attachments while legacy ids remain local-only', () => {
-  expect(sandboxes).toContain('volumes: z.array(z.object({');
-  expect(sandboxes).toContain('volume_id: z.string().min(1).max(128)');
-  expect(sandboxes).toContain("mode: z.enum(['rw', 'ro']).default('rw')");
-  expect(sandboxes).toContain('shared_volume_legacy_attach_unsupported');
-  expect(sandboxes).toContain('localVolumeIds.length > 0');
+test('native create accepts volume mounts by reference; volume_ids is refused', () => {
+  expect(sandboxes).toContain('volumes: SandboxVolumeMountsZ,');
+  expect(sandboxes).toContain('normalizedMounts = normalizeLegacyVolumeMounts(raw.volumes)');
+  expect(sandboxes).toContain("code: 'volume_ids_removed'");
 });
 
 test('explicit attachments are admitted transactionally and Shared mounts wait for running', () => {

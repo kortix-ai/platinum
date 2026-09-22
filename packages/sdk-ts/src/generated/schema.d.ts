@@ -4156,7 +4156,6 @@ export interface operations {
                     env?: {
                         [key: string]: string;
                     };
-                    volume_ids?: string[];
                     /** @description Volumes to mount. All mount paths must be distinct and not nested. */
                     volumes?: components["schemas"]["VolumeAttachmentRequest"][];
                     ssh_keys?: string[];
