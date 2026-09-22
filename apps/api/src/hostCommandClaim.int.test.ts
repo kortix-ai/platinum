@@ -98,3 +98,25 @@ dbTest('an archive burst reaches the host CAP at a time, and other work is not h
   expect(redelivered).toEqual([lost]);
   expect(await held()).toBe(CAP);
 });
+
+dbTest('an archive fenced behind a delete does not take a slot from one that can run', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  // CAP sandboxes each with an unfinished delete, then an archive queued behind
+  // it: the oldest archives on the host, and none of them may run.
+  const fenced: string[] = [];
+  for (let i = 0; i < CAP; i++) {
+    const del = await enqueue('sandbox.delete', 900 - i);
+    const [{ sandbox_id: sbx }] = await pg!`SELECT sandbox_id FROM host_commands WHERE id = ${del}`;
+    await pg!`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now() WHERE id = ${del}`;
+    const id = `cmd_claimtest_fenced_${seq++}`;
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              VALUES (${id}, ${HOST}, ${sbx}, 'sandbox.archive', ${pg!.json({ sandboxId: sbx })}, 'pending',
+                      now() - (${800 - i} || ' seconds')::interval)`;
+    fenced.push(id);
+  }
+  const runnable = await enqueue('sandbox.archive', 10);
+
+  const got = (await poll(8)).map((r) => r.id);
+  expect(got).toEqual([runnable]);
+  for (const id of fenced) expect(got).not.toContain(id);
+});

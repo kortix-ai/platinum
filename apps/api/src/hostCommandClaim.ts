@@ -37,23 +37,13 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
        WHERE host_id = ${hostId} AND op = 'sandbox.archive'
          AND status = 'in_progress' AND finished_at IS NULL
          AND (acked_at IS NOT NULL OR picked_at >= now() - interval '3 seconds')
-    ), archive_next AS (
-      SELECT id FROM ${hostCommands}
-       WHERE host_id = ${hostId} AND op = 'sandbox.archive' AND finished_at IS NULL AND (
-         status = 'pending'
-         OR (status = 'in_progress' AND acked_at IS NULL
-             AND picked_at < now() - interval '3 seconds')
-       )
-       ORDER BY created_at ASC, id ASC
-       LIMIT GREATEST(0, ${ARCHIVE_CLAIM_INFLIGHT_PER_HOST} - (SELECT n FROM archive_held))
-    ), picked AS (
-      SELECT hc.id FROM ${hostCommands} hc
+    ), runnable AS (
+      SELECT hc.id, hc.op, hc.created_at FROM ${hostCommands} hc
        WHERE hc.host_id = ${hostId} AND hc.finished_at IS NULL AND (
          hc.status = 'pending'
          OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
              AND hc.picked_at < now() - interval '3 seconds')
        )
-       AND (hc.op <> 'sandbox.archive' OR hc.id IN (SELECT id FROM archive_next))
        -- A delete is a terminal fence for one sandbox, not just another
        -- host-wide queue item.  It must wait for earlier work on that
        -- sandbox; conversely, work queued after it must wait for the delete.
@@ -71,6 +61,25 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
               OR barrier.op = 'sandbox.delete'
             )
        ))
+    ), archive_next AS (
+      -- Chosen from RUNNABLE archives only: one fenced behind a delete must
+      -- not take a slot, or it starves the archives that could run.
+      SELECT id FROM runnable
+       WHERE op = 'sandbox.archive'
+       ORDER BY created_at ASC, id ASC
+       LIMIT GREATEST(0, ${ARCHIVE_CLAIM_INFLIGHT_PER_HOST} - (SELECT n FROM archive_held))
+    ), picked AS (
+      SELECT hc.id FROM ${hostCommands} hc
+       WHERE hc.id IN (SELECT id FROM runnable)
+         AND (hc.op <> 'sandbox.archive' OR hc.id IN (SELECT id FROM archive_next))
+         -- Restated on the row itself: runnable is read from the snapshot, and
+         -- only these predicates are rechecked once the row lock is taken, so
+         -- they are what stop a row a concurrent poll just claimed going twice.
+         AND hc.finished_at IS NULL AND (
+           hc.status = 'pending'
+           OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
+               AND hc.picked_at < now() - interval '3 seconds')
+         )
        ORDER BY hc.created_at ASC
        LIMIT ${max}
        FOR UPDATE SKIP LOCKED
