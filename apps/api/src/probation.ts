@@ -33,12 +33,13 @@
 
 import { db } from './db/client';
 import { sandboxes, templates, hosts } from './db/schema';
-import { and, eq, sql, notInArray } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { scheduleOnHost, releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
+import { residencySql } from './templateResidency';
 
 // Same internal org the seed baker uses, so a probe is excluded from billing,
 // from /status' user-facing counts, and from org quota — everything already
@@ -262,25 +263,38 @@ async function startVerifications(): Promise<void> {
   // Smallest ready chunked template in the fleet: the cheapest full exercise of
   // S3 → CAS → local rootfs → boot. It must have a manifest, or the host-agent's
   // CAS materializer is bypassed entirely and the probe proves nothing about
-  // the subsystem that actually failed. 'ready' alone does not prove the
-  // manifest is still in the bucket, so a template another host created a
-  // running sandbox from in the last week ranks first; size breaks ties.
+  // the subsystem that actually failed.
+  //
+  // It must also be readable HERE. The catalogue is global, and a host
+  // materializes from its own region's bucket unless the payload names another.
+  // PROD 2026-09-22: the eu-west CP picked a 512 MB us-east template (manifest
+  // in platinum-prod-us, no eu-west copy) and sent no bucket, so node-1 looked
+  // for it in platinum-production and every probe died on "manifest read: The
+  // specified key does not exist". Same rule, and the same helper, as the
+  // prewarm pass and the create path.
+  //
+  // Among resident templates, one another host created a running sandbox from
+  // in the last week ranks first; size breaks ties.
   const skip = activeSkips();
-  const [tpl] = await db.select().from(templates)
-    .where(and(
-      eq(templates.state, 'ready'),
-      sql`${templates.manifestS3Key} IS NOT NULL`,
-      skip.length ? notInArray(templates.id, skip) : undefined,
-    ))
-    .orderBy(
-      sql`EXISTS (SELECT 1 FROM ${sandboxes} s
-                   WHERE s.template_id = ${templates.id}
-                     AND s.state = 'running' AND s.deleted_at IS NULL
-                     AND s.org_id <> ${PROBATION_ORG_ID}
-                     AND s.created_at > now() - interval '7 days') DESC`,
-      sql`COALESCE(total_size_bytes, 9223372036854775807) ASC`,
-    )
-    .limit(1);
+  const residency = residencySql(sql`t`);
+  const [tpl] = await db.execute(sql`
+    SELECT t.id, t.kernel_path, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
+           ${residency.bucket} AS manifest_s3_bucket
+      FROM ${templates} t
+     WHERE t.state = 'ready'
+       AND t.manifest_s3_key IS NOT NULL
+       AND ${residency.resident}
+       ${skip.length ? sql`AND t.id NOT IN (${sql.join(skip.map((id) => sql`${id}`), sql`, `)})` : sql``}
+     ORDER BY EXISTS (SELECT 1 FROM ${sandboxes} s
+                       WHERE s.template_id = t.id
+                         AND s.state = 'running' AND s.deleted_at IS NULL
+                         AND s.org_id <> ${PROBATION_ORG_ID}
+                         AND s.created_at > now() - interval '7 days') DESC,
+              COALESCE(t.total_size_bytes, 9223372036854775807) ASC
+     LIMIT 1`) as Array<{
+      id: string; kernel_path: string; rootfs_path: string; manifest_s3_key: string;
+      total_size_bytes: number | string | null; manifest_s3_bucket: string | null;
+    }>;
   if (!tpl) {
     console.warn('[probation] no chunked ready template available — cannot verify any host');
     return;
@@ -327,13 +341,14 @@ async function startVerifications(): Promise<void> {
             sandboxId: probeId,
             cpu: PROBE_CPU, ramMb: PROBE_RAM_MB, diskGb: PROBE_DISK_GB,
             vsockCid: placement.vsockCid,
-            kernelPath: tpl.kernelPath,
-            rootfsPath: tpl.rootfsPath,
+            kernelPath: tpl.kernel_path,
+            rootfsPath: tpl.rootfs_path,
             volumes: [],
             envVars: {},
             templateId: tpl.id,
-            manifestS3Key: tpl.manifestS3Key ?? undefined,
-            totalSizeBytes: tpl.totalSizeBytes ?? undefined,
+            manifestS3Key: tpl.manifest_s3_key,
+            ...(tpl.manifest_s3_bucket ? { manifestS3Bucket: tpl.manifest_s3_bucket } : {}),
+            totalSizeBytes: tpl.total_size_bytes == null ? undefined : Number(tpl.total_size_bytes),
           },
         }, tx);
       });
