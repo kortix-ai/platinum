@@ -65,7 +65,7 @@ afterAll(async () => {
 
 /** A stopped sandbox carrying `env`, ready for /start. */
 async function stopped(env: Record<string, string>, runtime = 'cell'): Promise<string> {
-  const id = await makeSandbox(pg!, { orgId: ORG, hostId: HOST, templateId: TPL, state: 'stopped' });
+  const id = await makeSandbox(pg!, { orgId: ORG, hostId: HOST, templateId: TPL });
   sbxIds.push(id);
   await pg!`UPDATE sandboxes SET state = 'stopped', runtime = ${runtime}, worker = 'pi-agent',
                                  env_vars = ${pg!.json(env)}, deleted_at = NULL
