@@ -162,8 +162,8 @@ test('Shared Volume operations and schema disappear when the global beta gate is
   const attach = s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema;
   expect(attach.properties.subpath).toBeUndefined();
   expect(attach.properties.mode).toBeUndefined();
-  expect(s.components.schemas.VolumeAttachmentRequest.properties.mode.enum).toEqual(['rw']);
-  expect(s.components.schemas.VolumeAttachmentRequest.properties.subpath.enum).toEqual(['']);
+  expect(s.components.schemas.VolumeAttachmentRequest.properties.read_only.enum).toEqual([false]);
+  expect(s.components.schemas.VolumeAttachmentRequest.properties.sub_path.enum).toEqual(['']);
 });
 
 test('JuiceFS discovery is independently hidden while Local and object-FUSE Shared Volumes remain visible', () => {

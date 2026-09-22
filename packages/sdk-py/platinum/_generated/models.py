@@ -201,28 +201,20 @@ class Health(BaseModel):
     ts: str
 
 
-class Mode(Enum):
-    """
-    Shared Volume access mode. Local Volumes are read/write.
-    """
-    rw = 'rw'
-    ro = 'ro'
-
-
 class VolumeAttachmentRequest(BaseModel):
     """
-    A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.
+    A volume mounted when a sandbox is created. The earlier spelling {volume_id, mount_path, subpath, mode} is still accepted.
     """
     model_config = ConfigDict(
         extra='forbid',
     )
-    volume_id: str
+    volume: str = Field(..., description='Volume id (vol_…) or name.')
     mount_path: str = Field(..., description='Absolute guest path. System directories and conflicting mount paths are refused.')
-    subpath: str | None = Field(None, description='Relative Shared Volume subtree. Empty means the volume root.')
-    mode: Mode | None = Field(None, description='Shared Volume access mode. Local Volumes are read/write.')
+    read_only: bool | None = False
+    sub_path: str | None = Field(None, description='Mount only this directory of the volume. Empty means the volume root.')
 
 
-class Mode1(Enum):
+class Mode(Enum):
     rw = 'rw'
     ro = 'ro'
 
@@ -447,20 +439,20 @@ class SandboxVolumeAttachment(BaseModel):
     driver: Driver1 | None = None
     mount_path: str
     subpath: str
-    mode: Mode1
+    mode: Mode
     state: State4 | None = Field(None, description='Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.')
     error: str | None = Field(None, description='Why the attachment failed, when state is failed. Null otherwise.')
 
 
 class VolumePolicyError(BaseModel):
     """
-    A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.
+    A clone or fork volume admission error.
     """
     model_config = ConfigDict(
         extra='allow',
     )
     error: str
-    code: str = Field(..., description='For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.')
+    code: str = Field(..., description='For example volume_policy_invalid, volume_reattach_unavailable, or volume_snapshot_busy.')
     snapshot_id: str | None = None
 
 
@@ -1373,7 +1365,7 @@ class VolumeAttachment(BaseModel):
     host_id: str | None = None
     mount_path: str
     subpath: str
-    mode: Mode1
+    mode: Mode
     driver: Driver | None = None
     state: State1
     error: str | None = None

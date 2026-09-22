@@ -1733,18 +1733,16 @@ export interface components {
             status: string;
             ts: string;
         };
-        /** @description A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts. */
+        /** @description A volume mounted when a sandbox is created. The earlier spelling {volume_id, mount_path, subpath, mode} is still accepted. */
         VolumeAttachmentRequest: {
-            volume_id: string;
+            /** @description Volume id (vol_…) or name. */
+            volume: string;
             /** @description Absolute guest path. System directories and conflicting mount paths are refused. */
             mount_path: string;
-            /** @description Relative Shared Volume subtree. Empty means the volume root. */
-            subpath?: string;
-            /**
-             * @description Shared Volume access mode. Local Volumes are read/write.
-             * @enum {string}
-             */
-            mode?: "rw" | "ro";
+            /** @default false */
+            read_only: boolean;
+            /** @description Mount only this directory of the volume. Empty means the volume root. */
+            sub_path?: string;
         };
         VolumeAttachment: {
             id: string;
@@ -1897,10 +1895,10 @@ export interface components {
             /** @description Why the attachment failed, when state is failed. Null otherwise. */
             error?: string | null;
         };
-        /** @description A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded. */
+        /** @description A clone or fork volume admission error. */
         VolumePolicyError: {
             error: string;
-            /** @description For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported. */
+            /** @description For example volume_policy_invalid, volume_reattach_unavailable, or volume_snapshot_busy. */
             code: string;
             snapshot_id?: string;
         } & {
@@ -4159,7 +4157,7 @@ export interface operations {
                         [key: string]: string;
                     };
                     volume_ids?: string[];
-                    /** @description Explicit Local or Shared Volume attachments. May be mixed with `volume_ids`; all mount paths must be distinct. */
+                    /** @description Volumes to mount. All mount paths must be distinct and not nested. */
                     volumes?: components["schemas"]["VolumeAttachmentRequest"][];
                     ssh_keys?: string[];
                     /** @enum {string} */
@@ -5897,7 +5895,13 @@ export interface operations {
                 "application/json": {
                     snapshot_id?: string;
                     /**
-                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @description reattach mounts the same volumes in the clone; omit starts it without them.
+                     * @default reattach
+                     * @enum {string}
+                     */
+                    volumes?: "reattach" | "omit";
+                    /**
+                     * @description Earlier spelling of volumes. clone is refused with volume_policy_invalid.
                      * @enum {string}
                      */
                     volume_policy?: "omit" | "reattach" | "clone";
@@ -6056,7 +6060,13 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.
+                     * @description reattach mounts the same volumes in the fork; omit starts it without them.
+                     * @default reattach
+                     * @enum {string}
+                     */
+                    volumes?: "reattach" | "omit";
+                    /**
+                     * @description Earlier spelling of volumes. clone is refused with volume_policy_invalid.
                      * @enum {string}
                      */
                     volume_policy?: "omit" | "reattach" | "clone";

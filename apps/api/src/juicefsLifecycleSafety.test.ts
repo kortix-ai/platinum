@@ -310,7 +310,7 @@ test('heartbeat-only host loss never re-homes an RW JuiceFS writer without a sou
 });
 
 test('sandbox create takes every storage-driver org advisory before locking requested volume rows', () => {
-  const admission = sandboxes.slice(sandboxes.indexOf('if (body.volume_ids.length > 0 || body.volumes.length > 0)'), sandboxes.indexOf('const rowsById ='));
+  const admission = sandboxes.slice(sandboxes.indexOf('if (body.volume_ids.length > 0 || requestedMounts.length > 0)'), sandboxes.indexOf('const rowsById ='));
   expect(admission.indexOf('lockSharedVolumeOrgInTransaction')).toBeLessThan(admission.indexOf('lockJuicefsVolumeOrgInTransaction'));
   expect(admission.indexOf('lockJuicefsVolumeOrgInTransaction')).toBeLessThan(admission.indexOf('.for(\'update\')'));
 });

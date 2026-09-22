@@ -183,8 +183,8 @@ function requestBodyFor(key: string, features: OpenApiFeatureOptions): Record<st
     body.properties = {};
   } else if (key === 'POST /v1/sandboxes' && !objectFuse && !juicefs) {
     const item = body.properties?.volumes?.items;
-    if (item?.properties?.subpath) item.properties.subpath = { type: 'string', enum: [''], default: '' };
-    if (item?.properties?.mode) item.properties.mode = { type: 'string', enum: ['rw'], default: 'rw' };
+    if (item?.properties?.sub_path) item.properties.sub_path = { type: 'string', enum: [''], default: '' };
+    if (item?.properties?.read_only) item.properties.read_only = { type: 'boolean', enum: [false], default: false };
   }
   return body;
 }
@@ -195,8 +195,8 @@ function componentsFor(features: OpenApiFeatureOptions): Record<string, unknown>
   const schemas = structuredClone(COMPONENTS) as any;
   if (!objectFuse && !juicefs) {
     const request = schemas.VolumeAttachmentRequest;
-    if (request?.properties?.subpath) request.properties.subpath = { type: 'string', enum: [''], default: '', description: 'Local Volumes do not support subpaths.' };
-    if (request?.properties?.mode) request.properties.mode = { type: 'string', enum: ['rw'], default: 'rw', description: 'Local Volumes are read/write.' };
+    if (request?.properties?.sub_path) request.properties.sub_path = { type: 'string', enum: [''], default: '', description: 'Local Volumes do not support subpaths.' };
+    if (request?.properties?.read_only) request.properties.read_only = { type: 'boolean', enum: [false], default: false, description: 'Local Volumes are read/write.' };
   }
   const drivers = ['local', ...(objectFuse ? ['object_fuse'] : []), ...(juicefs ? ['juicefs'] : [])];
   for (const schemaName of ['Volume', 'VolumeAttachment', 'SandboxVolumeAttachment', 'VolumeSnapshot', 'VolumeCreateResponse']) {

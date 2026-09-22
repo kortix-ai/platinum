@@ -18,9 +18,9 @@ test('snapshot and backup persist attachment metadata but never volume bytes', (
   expect(reconciler).toContain('reconcileLocalVolumeSnapshotOperations');
 });
 
-test('clone and fork force a policy and never silently clone mutable storage', () => {
-  expect(route).toContain("volume_policy_required");
-  expect(route).toContain("volume_clone_unsupported");
+test('clone and fork reattach by default, may omit, and never clone mutable storage', () => {
+  expect(route).toContain("const policy = body.volumes ?? body.volume_policy ?? 'reattach';");
+  expect(route).toContain("volume_policy_invalid");
   expect(route).toContain("local_volume_reattach_unsupported");
   expect(route).toContain("Shared Volume writes are shared");
   expect(route).toContain('writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {');
@@ -29,7 +29,7 @@ test('clone and fork force a policy and never silently clone mutable storage', (
 });
 
 test('clone, fork, and backup restore revalidate Shared Volumes at commit time', () => {
-  const helper = route.slice(route.indexOf('async function lockedSharedReattachPlans'), route.indexOf('function volumePolicyResponse'));
+  const helper = route.slice(route.indexOf('async function lockedSharedReattachPlans'), route.indexOf('function manifestsConflict'));
   expect(helper).toContain("eq(volumes.orgId, orgId)");
   expect(helper).toContain("eq(volumes.type, 'shared')");
   expect(helper).toContain('isNull(volumes.deletedAt)');
@@ -51,7 +51,7 @@ test('clone, fork, and backup restore revalidate Shared Volumes at commit time',
 });
 
 test('Shared reattach admission is denied before placement when the rollout is disabled', () => {
-  const helper = route.slice(route.indexOf('async function sharedReattachPlans'), route.indexOf('function volumePolicyResponse'));
+  const helper = route.slice(route.indexOf('async function sharedReattachPlans'), route.indexOf('function manifestsConflict'));
   // `shared` is a legacy public type. Reattach planning splits it explicitly
   // by driver so a JuiceFS manifest cannot accidentally use the object-FUSE
   // beta or namespace gate.

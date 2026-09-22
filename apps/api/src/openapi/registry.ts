@@ -250,14 +250,14 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeAttachmentRequest: {
     type: 'object',
-    description: 'A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.',
+    description: 'A volume mounted when a sandbox is created. The earlier spelling {volume_id, mount_path, subpath, mode} is still accepted.',
     properties: {
-      volume_id: { type: 'string' },
+      volume: { type: 'string', description: 'Volume id (vol_…) or name.' },
       mount_path: { type: 'string', description: 'Absolute guest path. System directories and conflicting mount paths are refused.' },
-      subpath: { type: 'string', description: 'Relative Shared Volume subtree. Empty means the volume root.' },
-      mode: { type: 'string', enum: ['rw', 'ro'], description: 'Shared Volume access mode. Local Volumes are read/write.' },
+      read_only: { type: 'boolean', default: false },
+      sub_path: { type: 'string', description: 'Mount only this directory of the volume. Empty means the volume root.' },
     },
-    required: ['volume_id', 'mount_path'],
+    required: ['volume', 'mount_path'],
     additionalProperties: false,
   },
   VolumeAttachment: {
@@ -415,10 +415,10 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumePolicyError: {
     type: 'object',
-    description: 'A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.',
+    description: 'A clone or fork volume admission error.',
     properties: {
       error: { type: 'string' },
-      code: { type: 'string', description: 'For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.' },
+      code: { type: 'string', description: 'For example volume_policy_invalid, volume_reattach_unavailable, or volume_snapshot_busy.' },
       snapshot_id: { type: 'string' },
     },
     required: ['error', 'code'],
@@ -849,8 +849,8 @@ const CreateRequest: JSON = {
     // path/subpath/mode; callers needing those must use `volumes` below.
     volume_ids: { type: 'array', items: { type: 'string' } },
     volumes: {
-      type: 'array', maxItems: 16, items: ref('VolumeAttachmentRequest'),
-      description: 'Explicit Local or Shared Volume attachments. May be mixed with `volume_ids`; all mount paths must be distinct.',
+      type: 'array', maxItems: 32, items: ref('VolumeAttachmentRequest'),
+      description: 'Volumes to mount. All mount paths must be distinct and not nested.',
     },
     ssh_keys: { type: 'array', items: { type: 'string' } },
     language: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
@@ -901,18 +901,20 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes': CreateRequest,
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
-    description: 'Clone the latest or selected sandbox snapshot. volume_policy is required whenever that snapshot recorded volume attachments.',
+    description: 'Clone the latest or selected sandbox snapshot. Its volumes are mounted again unless volumes is omit.',
     properties: {
       snapshot_id: { type: 'string' },
-      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.' },
+      volumes: { type: 'string', enum: ['reattach', 'omit'], default: 'reattach', description: 'reattach mounts the same volumes in the clone; omit starts it without them.' },
+      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'Earlier spelling of volumes. clone is refused with volume_policy_invalid.' },
     },
     additionalProperties: false,
   },
   'POST /v1/sandboxes/{id}/fork': {
     type: 'object',
-    description: 'Snapshot a running sandbox and clone it. volume_policy is required whenever the source has volume attachments.',
+    description: 'Snapshot a running sandbox and clone it. Its volumes are mounted again unless volumes is omit.',
     properties: {
-      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.' },
+      volumes: { type: 'string', enum: ['reattach', 'omit'], default: 'reattach', description: 'reattach mounts the same volumes in the fork; omit starts it without them.' },
+      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'Earlier spelling of volumes. clone is refused with volume_policy_invalid.' },
     },
     additionalProperties: false,
   },

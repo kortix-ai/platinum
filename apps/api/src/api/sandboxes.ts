@@ -102,6 +102,8 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import { validateGuestMountPath } from './volumes';
 import { findVolumeMountPathCollision, sandboxVolumeMountPathCollision } from '../volumeMountPaths';
+import { normalizeLegacyVolumeMounts, SandboxVolumeMountsZ, type NormalizedVolumeMount } from './v2/sandboxVolumes';
+import { V2Error } from './v2/volumeErrors';
 import { SharedVolumePathError, openSharedVolumeStorage, validateRelativePath } from '../sharedVolumeStorage';
 import { assertMountedVolumeCountInTransaction, assertSharedAttachLimitsInTransaction, lockSharedVolumeOrgInTransaction, sharedVolumeLimitResponse } from '../sharedVolumeQuota';
 import {
@@ -390,15 +392,10 @@ const CreateBody = z.object({
   // sandbox can only ever build a subtree under something it already owns.
   parent_id: z.string().min(1).max(128).optional(),
   volume_ids: z.array(z.string()).default([]),
-  // Explicit per-sandbox attachment form. `volume_ids` remains the legacy
-  // local-disk shorthand; it deliberately cannot represent a Shared Volume's
-  // subpath or read-only boundary.
-  volumes: z.array(z.object({
-    volume_id: z.string().min(1).max(128),
-    mount_path: z.string().min(1).max(255),
-    subpath: z.string().default(''),
-    mode: z.enum(['rw', 'ro']).default('rw'),
-  })).max(32).default([]),
+  // [{ volume, mount_path, read_only?, sub_path? }] where `volume` is a volume
+  // id or name. The earlier [{ volume_id, mount_path, subpath?, mode? }]
+  // spelling is still accepted and normalized (v2/sandboxVolumes.ts).
+  volumes: SandboxVolumeMountsZ,
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
@@ -1351,8 +1348,19 @@ type VolumeAttachmentManifestEntry = {
   subpath: string;
   mode: 'rw' | 'ro';
 };
-type VolumePolicy = 'omit' | 'reattach' | 'clone';
-const VolumePolicyZ = z.enum(['omit', 'reattach', 'clone']).optional();
+/** What a clone or fork does with the source's volumes: mount the same
+ *  volumes again (the default) or start without them. `volumes` is the
+ *  field; `volume_policy` is its earlier spelling. */
+type VolumePolicy = 'omit' | 'reattach';
+const VolumePolicyFields = {
+  volumes: z.enum(['omit', 'reattach']).optional(),
+  volume_policy: z.enum(['omit', 'reattach', 'clone']).optional(),
+};
+function resolveVolumePolicy(body: { volumes?: VolumePolicy; volume_policy?: VolumePolicy | 'clone' }): VolumePolicy | { error: string; code: string } {
+  const policy = body.volumes ?? body.volume_policy ?? 'reattach';
+  if (policy === 'clone') return { error: 'volumes may be "reattach" or "omit"; copying a volume is a snapshot of it', code: 'volume_policy_invalid' };
+  return policy;
+}
 
 function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifestEntry[] {
   if (value === null || value === undefined) return [];
@@ -1835,13 +1843,6 @@ async function preAdmitSharedRestoreAttachments(
     } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
   }
   return supersededAttachmentIds;
-}
-
-function volumePolicyResponse(policy: VolumePolicy | undefined, manifest: VolumeAttachmentManifestEntry[]) {
-  if (!manifest.length) return null;
-  if (!policy) return { status: 400 as const, code: 'volume_policy_required', error: 'source sandbox has attached volumes; set volume_policy to omit, reattach, or clone explicitly' };
-  if (policy === 'clone') return { status: 409 as const, code: 'volume_clone_unsupported', error: 'independent volume cloning is not implemented with a proven consistency boundary; use omit or reattach explicitly' };
-  return null;
 }
 
 function manifestsConflict(current: VolumeAttachmentManifestEntry[], target: VolumeAttachmentManifestEntry[]) {
@@ -2582,25 +2583,36 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       legacyVolumeIds.add(volumeId);
     }
-    const explicitVolumeIds = new Set<string>();
-    const guestMountPaths = new Set<string>();
-    for (const attachment of raw.volumes) {
-      if (legacyVolumeIds.has(attachment.volume_id) || explicitVolumeIds.has(attachment.volume_id)) {
-        return c.json({ error: 'a volume may only be attached once per sandbox', code: 'duplicate_volume_attachment', volume_id: attachment.volume_id }, 400);
+    let normalizedMounts: NormalizedVolumeMount[];
+    try { normalizedMounts = normalizeLegacyVolumeMounts(raw.volumes); }
+    catch (error) {
+      if (error instanceof V2Error) {
+        const code = error.message.includes('nested') ? 'volume_mount_path_collision'
+          : error.message.includes('only be mounted once') ? 'duplicate_volume_attachment' : 'invalid_volume_attachment_path';
+        return c.json({ error: error.message, code, ...error.details }, code === 'volume_mount_path_collision' ? 409 : 400);
       }
-      const collision = findVolumeMountPathCollision(guestMountPaths, attachment.mount_path);
-      if (collision) {
-        return c.json({ error: 'volume mount paths cannot be equal or nested', code: 'volume_mount_path_collision', mount_path: attachment.mount_path, conflicting_mount_path: collision }, 409);
+      throw error;
+    }
+    // A mount names its volume by id or by name; resolve names once, here.
+    let requestedMounts: Array<{ volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro' }>;
+    {
+      const names = normalizedMounts.filter((m) => !/^vol_/i.test(m.ref)).map((m) => m.ref.toLowerCase());
+      const byName = new Map<string, string>();
+      if (names.length) {
+        const rows = await db.select({ id: volumes.id, name: volumes.name }).from(volumes).where(and(
+          eq(volumes.orgId, auth.orgId), isNull(volumes.deletedAt), inArray(sqlExpr`lower(${volumes.name})`, names),
+        ));
+        for (const row of rows) byName.set(row.name.toLowerCase(), row.id);
       }
-      try {
-        validateGuestMountPath(attachment.mount_path);
-        validateRelativePath(attachment.subpath, { allowEmpty: true });
-      } catch (error) {
-        const message = error instanceof SharedVolumePathError ? error.message : 'invalid volume attachment path';
-        return c.json({ error: message, code: 'invalid_volume_attachment_path' }, 400);
+      requestedMounts = [];
+      for (const m of normalizedMounts) {
+        const volumeId = /^vol_/i.test(m.ref) ? m.ref : byName.get(m.ref.toLowerCase());
+        if (!volumeId) return c.json({ error: 'volume not found', code: 'volume_not_found', volume: m.ref }, 404);
+        if (legacyVolumeIds.has(volumeId) || requestedMounts.some((r) => r.volume_id === volumeId)) {
+          return c.json({ error: 'a volume may only be attached once per sandbox', code: 'duplicate_volume_attachment', volume_id: volumeId }, 400);
+        }
+        requestedMounts.push({ volume_id: volumeId, mount_path: m.mountPath, subpath: m.subPath, mode: m.mode });
       }
-      explicitVolumeIds.add(attachment.volume_id);
-      guestMountPaths.add(attachment.mount_path);
     }
 
     // Network policy: normalized here so an invalid one is a 400 with a human
@@ -3269,7 +3281,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       let juicefsVolumeFingerprint: string | null = null;
       const localVolumeIds: string[] = [];
       let pinnedHostId: string | null = null;
-      if (body.volume_ids.length > 0 || body.volumes.length > 0) {
+      if (body.volume_ids.length > 0 || requestedMounts.length > 0) {
         // Take *both* shared-storage organization advisories in one fixed
         // order before any volume row. A mixed Local/object-FUSE/JuiceFS
         // create used to acquire object-FUSE's org lock, then volume rows,
@@ -3279,7 +3291,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // they are released with this admission transaction.
         await lockSharedVolumeOrgInTransaction(tx, auth.orgId);
         await lockJuicefsVolumeOrgInTransaction(tx, auth.orgId);
-        const requestedVolumeIds = [...body.volume_ids, ...body.volumes.map((attachment) => attachment.volume_id)];
+        const requestedVolumeIds = [...body.volume_ids, ...requestedMounts.map((attachment) => attachment.volume_id)];
         const rows = await tx.select().from(volumes).where(
           and(
             inArray(volumes.id, requestedVolumeIds),
@@ -3327,7 +3339,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (!v) { outcome = { kind: 'volume_not_found', volId: volumeId }; return; }
           if (!admitLocal(v, v.mountPath ?? '/mnt/data', false)) return;
         }
-        for (const attachment of body.volumes) {
+        for (const attachment of requestedMounts) {
           const v = rowsById.get(attachment.volume_id);
           if (!v || v.orgId !== auth.orgId || v.deletedAt) { outcome = { kind: 'volume_not_found', volId: attachment.volume_id }; return; }
           const driver = v.driver === 'juicefs' || v.driver === 'object_fuse' || v.driver === 'local'
@@ -6931,7 +6943,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/clone', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({ snapshot_id: z.string().optional(), volume_policy: VolumePolicyZ }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({ snapshot_id: z.string().optional(), ...VolumePolicyFields }).parse(await c.req.json().catch(() => ({})));
+    const volumePolicy = resolveVolumePolicy(body);
+    if (typeof volumePolicy !== 'string') return c.json(volumePolicy, 400);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — a clone is a brand-new billed VM.
@@ -6977,10 +6991,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       throw error;
     }
     const cloneManifest = snapshotManifest.length ? snapshotManifest : activeManifest;
-    const policyError = volumePolicyResponse(body.volume_policy, cloneManifest);
-    if (policyError) return c.json({ error: policyError.error, code: policyError.code }, policyError.status);
     let sharedReattach: VolumeAttachmentManifestEntry[] = [];
-    if (body.volume_policy === 'reattach') {
+    if (volumePolicy === 'reattach') {
       try { sharedReattach = await sharedReattachPlans(sbx.orgId, cloneManifest); }
       catch (e: any) {
         if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 409);
@@ -7020,7 +7032,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let newCid: number;
     try {
       newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
-        const admittedReattach = body.volume_policy === 'reattach'
+        const admittedReattach = volumePolicy === 'reattach'
           ? await lockedCloneOrForkReattachPlans(tx, sbx.orgId, cloneManifest)
           : [];
         await tx.insert(sandboxes).values({
@@ -7092,7 +7104,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
     return c.json({
       id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
-      ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
+      ...(volumePolicy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
         ? { warning: 'Shared Volume writes are shared with the source sandbox; concurrent writes to one path are last-writer-wins.' }
         : {}),
     }, 201);
@@ -7105,7 +7117,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/fork', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({ volume_policy: VolumePolicyZ }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object(VolumePolicyFields).parse(await c.req.json().catch(() => ({})));
+    const volumePolicy = resolveVolumePolicy(body);
+    if (typeof volumePolicy !== 'string') return c.json(volumePolicy, 400);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
@@ -7133,10 +7147,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         code: 'local_volume_snapshot_unsupported',
       }, 409);
     }
-    const policyError = volumePolicyResponse(body.volume_policy, sourceManifest);
-    if (policyError) return c.json({ error: policyError.error, code: policyError.code }, policyError.status);
     let sharedReattach: VolumeAttachmentManifestEntry[] = [];
-    if (body.volume_policy === 'reattach') {
+    if (volumePolicy === 'reattach') {
       try { sharedReattach = await sharedReattachPlans(sbx.orgId, sourceManifest); }
       catch (e: any) {
         if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 409);
@@ -7249,7 +7261,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
-        const admittedReattach = body.volume_policy === 'reattach'
+        const admittedReattach = volumePolicy === 'reattach'
           ? await lockedCloneOrForkReattachPlans(tx, sbx.orgId, sourceManifest)
           : [];
         await tx.insert(sandboxes).values({
@@ -7302,7 +7314,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0,
-                    ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
+                    ...(volumePolicy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
                       ? { warning: 'Shared Volume writes are shared with the source sandbox; concurrent writes to one path are last-writer-wins.' }
                       : {}) }, 201);
   })
