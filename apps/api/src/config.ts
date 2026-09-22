@@ -174,6 +174,14 @@ const TIER_NUMERIC_FIELDS = new Set([
 // flags.volumes_enabled descriptions). A validator that only understood numbers
 // would reject the documented dark-launch value {"apps": false}.
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
+
+/** The limits a `volumes` object may carry, in an org override or a tier
+ *  bundle (volumesEntitlement.ts). `volumes` also still accepts the boolean
+ *  gate every older reader understands. */
+export const VOLUMES_ENTITLEMENT_KEYS = [
+  'max_count', 'max_size_gib', 'default_size_gib', 'max_total_gib', 'max_inodes',
+  'max_snapshots_per_volume', 'max_mounts_per_sandbox', 'max_writers', 'create_per_hour', 'snapshot_per_day',
+] as const;
 const TIER_BOOLEAN_FIELDS = new Set([
   'sharedVolumes', 'localVolumes', 'sharedVolumeAllowRwMount', 'localVolumeAllowCreate',
   // juicefsVolumes is the per-org grant juicefsVolumesEnabled() reads, and it
@@ -322,6 +330,13 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
   }
   if (TIER_BOOL_OR_NUMERIC_FIELDS.has(field)) {
     if (typeof raw === 'boolean') return null;
+    if (field === 'volumes' && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (!(VOLUMES_ENTITLEMENT_KEYS as readonly string[]).includes(key)) return `${at}.volumes.${key} is not a known volume limit`;
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return `${at}.volumes.${key} must be a non-negative safe integer, got ${j(value)}`;
+      }
+      return null;
+    }
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
     return `${at}.${field} must be a boolean or a non-negative finite number, got ${j(raw)}`;
   }
@@ -1908,7 +1923,7 @@ export function manualExpressesTier(entry: any): boolean {
 // ALWAYS wins: if it expresses a tier/limit it is returned as-is and the auto tier
 // is ignored. Otherwise the auto tier supplies `tier` while any orthogonal manual
 // flags are preserved. undefined when neither exists. Never throws.
-function resolveOrgEntry(orgId: string): any {
+export function resolveOrgEntry(orgId: string): any {
   let manual: any;
   try { manual = (cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {})?.[orgId]; } catch { manual = undefined; }
   if (manualExpressesTier(manual)) return manual;              // admin-managed: manual wins outright
