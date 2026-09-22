@@ -141,10 +141,22 @@ fi
 
 # ── 4. health this region can be watched by ────────────────────────────────
 h1 "the region's own health"
+# /metrics requires the ADMIN token (server.ts gates on role==='admin'). With an
+# org API key it answers 401 and the greps below find nothing — which this
+# reported as "platinum_region_info missing from /metrics" and "the control
+# plane could not check its own ledger". Both are false: the gauges are exported
+# and the schema is fine. Separate "not authorised" from "not there".
+M_CODE=$(api -o /dev/null -w '%{http_code}' "$PT_API/metrics")
 M=$(api "$PT_API/metrics")
+if [ "$M_CODE" != "200" ]; then
+  skip "the region's own health" "/metrics answered $M_CODE — PT_KEY must be an ADMIN token for these checks"
+  M=""
+fi
+if [ "$M_CODE" = "200" ]; then
 for g in platinum_region_info platinum_settlement_outbox_pending; do
   printf '%s' "$M" | grep -q "^$g" && ok "$g is exported" || bad "$g" "missing from /metrics"
 done
+fi
 
 # The region can only serve what its database actually has. us-east ran two
 # migrations behind its own code for hours and nothing reported it: the deploy

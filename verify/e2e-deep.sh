@@ -85,16 +85,45 @@ psql_q() {
   if [ -z "$PT_DB_URL" ]; then
     PT_DB_URL=$(ssh "$CP_SSH" "sudo grep -h -m1 '^DATABASE_URL=' /etc/platinum/node.env /etc/platinum.env 2>/dev/null | head -1 | cut -d= -f2-")
   fi
+  # A dotenv value is frequently QUOTED and the quotes are NOT part of the URL.
+  # `cut` leaves them on; libpq then reads `"postgresql` as the scheme and every
+  # query in this file silently returns the empty string.
+  PT_DB_URL=${PT_DB_URL#[\"\']}; PT_DB_URL=${PT_DB_URL%[\"\']}
   if [ -n "$PT_DB_URL" ]; then
     # A managed endpoint needs the system trust store, and the URL usually
     # already carries a query string.
     local url="$PT_DB_URL"
-    case "$url" in *sslrootcert=*) : ;; *\?*) url="$url&sslrootcert=system" ;; *) url="$url?sslrootcert=system" ;; esac
-    ssh "$CP_SSH" "PGSSLMODE=require psql '$url' -A -t -F '|' -c \"$1\""
+    # This exported PGSSLMODE=require AND appended sslrootcert=system, which
+    # libpq REFUSES: `weak sslmode "require" may not be used with
+    # sslrootcert=system`. Every psql_q returned the empty string, so
+    # `[ "$x" = "0" ]` was false for every database assertion here and checks
+    # 18-19 and 29-33 reported "IP REUSE BUG"/"capacity LEAK"/"ghosts" against a
+    # database they had never reached. Those seven have never once executed.
+    # A CP-local endpoint has no TLS to verify; a managed one needs verify-full.
+    case "$url" in
+      *sslmode=*|*sslrootcert=*) : ;;
+      *127.0.0.1*|*localhost*)   : ;;
+      *\?*) url="$url&sslmode=verify-full&sslrootcert=system" ;;
+      *)    url="$url?sslmode=verify-full&sslrootcert=system" ;;
+    esac
+    ssh "$CP_SSH" "psql '$url' -A -t -F '|' -c \"$1\""
   else
     local pw; pw=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
     ssh "$CP_SSH" "PGPASSWORD=$pw psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
   fi
+}
+
+# A DB side-check that could not REACH the database is UNKNOWN, not a finding.
+# psql_q echoes the empty string on any failure, so `[ "$x" = "0" ]` is FALSE and
+# the check reports a product bug. Probe once; let each check SKIP, not accuse.
+DB_REACHABLE=
+DB_WHY="no database reachable — set PT_DB_URL, or PT_CP_SSH to a host that can reach it"
+db_count() {
+  if [ -z "$DB_REACHABLE" ]; then
+    if [ -n "$(psql_q 'SELECT 1' 2>/dev/null)" ]; then DB_REACHABLE=yes; else DB_REACHABLE=no; fi
+  fi
+  [ "$DB_REACHABLE" = yes ] || return 1
+  psql_q "$1"
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -530,11 +559,14 @@ fi
 
 # 29. internal IPs unique PER HOST (cross-host duplicates OK — each host
 #     has its own bridge / L2 segment, so 10.42.x.y on host A != on host B).
-dup_per_host=$(psql_q "SELECT count(*) FROM (SELECT host_id, internal_ip, count(*) c FROM sandboxes WHERE state='running' AND deleted_at IS NULL AND internal_ip IS NOT NULL GROUP BY host_id, internal_ip HAVING count(*) > 1) t")
-if [ "$dup_per_host" = "0" ]; then
-  ok "29. internal IPs unique per host" "0 duplicates"
+if dup_per_host=$(db_count "SELECT count(*) FROM (SELECT host_id, internal_ip, count(*) c FROM sandboxes WHERE state='running' AND deleted_at IS NULL AND internal_ip IS NOT NULL GROUP BY host_id, internal_ip HAVING count(*) > 1) t"); then
+  if [ "$dup_per_host" = "0" ]; then
+    ok "29. internal IPs unique per host" "0 duplicates"
+  else
+    nope "29. internal IPs unique per host" "$dup_per_host (host,ip) duplicates — IP REUSE BUG"
+  fi
 else
-  nope "29. internal IPs unique per host" "$dup_per_host (host,ip) duplicates — IP REUSE BUG"
+  skip "29. internal IPs unique per host" "$DB_WHY"
 fi
 
 # ════════════════════════════════════════════════════════════════════
@@ -543,20 +575,24 @@ fi
 hr "H. database integrity"
 
 # 30. no host_commands with sandbox_id pointing to a non-existent sandbox
-ghosts=$(psql_q "SELECT count(*) FROM host_commands c WHERE c.sandbox_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = c.sandbox_id)")
-[ "$ghosts" = "0" ] && ok "30. no ghost host_commands" "count=0" || nope "30. no ghost host_commands" "$ghosts ghosts (reconciler should sweep)"
+if ghosts=$(db_count "SELECT count(*) FROM host_commands c WHERE c.sandbox_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = c.sandbox_id)"); then
+  [ "$ghosts" = "0" ] && ok "30. no ghost host_commands" "count=0" || nope "30. no ghost host_commands" "$ghosts ghosts (reconciler should sweep)"
+else skip "30. no ghost host_commands" "$DB_WHY"; fi
 
 # 31. no volumes stuck in 'pending' older than 10 min
-stuck_vols=$(psql_q "SELECT count(*) FROM volumes WHERE state='pending' AND created_at < now() - interval '10 minutes'")
-[ "$stuck_vols" = "0" ] && ok "31. no orphan pending volumes" "count=0" || nope "31. no orphan pending volumes" "$stuck_vols stuck"
+if stuck_vols=$(db_count "SELECT count(*) FROM volumes WHERE state='pending' AND created_at < now() - interval '10 minutes'"); then
+  [ "$stuck_vols" = "0" ] && ok "31. no orphan pending volumes" "count=0" || nope "31. no orphan pending volumes" "$stuck_vols stuck"
+else skip "31. no orphan pending volumes" "$DB_WHY"; fi
 
 # 32. no in_progress host_commands older than 2 * max(visibility_timeout_s)
-stuck_cmd=$(psql_q "SELECT count(*) FROM host_commands WHERE status='in_progress' AND COALESCE(picked_at, created_at) < now() - interval '1 hour'")
-[ "$stuck_cmd" = "0" ] && ok "32. no host_commands stuck >1h in_progress" "count=0" || nope "32. host_commands stuck >1h" "$stuck_cmd stuck"
+if stuck_cmd=$(db_count "SELECT count(*) FROM host_commands WHERE status='in_progress' AND COALESCE(picked_at, created_at) < now() - interval '1 hour'"); then
+  [ "$stuck_cmd" = "0" ] && ok "32. no host_commands stuck >1h in_progress" "count=0" || nope "32. host_commands stuck >1h" "$stuck_cmd stuck"
+else skip "32. no host_commands stuck >1h in_progress" "$DB_WHY"; fi
 
 # 33. host cpu_allocated should NOT exceed cpu_total * 25 (overcommit max)
-bad_hosts=$(psql_q "SELECT count(*) FROM hosts WHERE cpu_allocated > cpu_total * 25 AND state='ready'")
-[ "$bad_hosts" = "0" ] && ok "33. no hosts with crazy cpu_allocated" "count=0" || nope "33. hosts with insane allocation" "$bad_hosts hosts"
+if bad_hosts=$(db_count "SELECT count(*) FROM hosts WHERE cpu_allocated > cpu_total * 25 AND state='ready'"); then
+  [ "$bad_hosts" = "0" ] && ok "33. no hosts with crazy cpu_allocated" "count=0" || nope "33. hosts with insane allocation" "$bad_hosts hosts"
+else skip "33. no hosts with crazy cpu_allocated" "$DB_WHY"; fi
 
 # ════════════════════════════════════════════════════════════════════
 # I. DATA PERSISTENCE (3) — across snapshot/pause/stop+start

@@ -17,7 +17,13 @@ SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 echo "== installing real vendor SDKs into $SCRATCH =="
 ( cd "$SCRATCH" && npm init -y >/dev/null 2>&1 && npm install --silent e2b@2.35.0 @daytona/sdk@0.199.0 >/dev/null 2>&1 )
+# NODE_PATH is IGNORED by Node's ESM resolver, and both drivers are .mjs. A bare
+# `import "@daytona/sdk"` therefore resolved against verify/compat/ — where there
+# is no node_modules — and died with ERR_MODULE_NOT_FOUND before a single
+# assertion ran. Copy the drivers next to the install instead; ESM walks up from
+# the IMPORTING file, so this is the one placement that works.
 export NODE_PATH="$SCRATCH/node_modules"
+cp "$HERE"/*.mjs "$SCRATCH"/ 2>/dev/null || true
 
 rc=0
 
@@ -28,12 +34,12 @@ echo; echo "== Daytona (real @daytona/sdk) =="
 # quietly turns those assertions into skips.
 DAYTONA_API_KEY="$PT_TOKEN" DAYTONA_API_URL="${PT_API_URL%/}/api/daytona" \
   PT_NATIVE_API_URL="${PT_API_URL%/}" \
-  node "$HERE/daytona_ts.mjs" || rc=1
+  node "$SCRATCH/daytona_ts.mjs" || rc=1
 
 echo; echo "== e2b (real e2b SDK) =="
 if [ -n "${E2B_DOMAIN:-}" ]; then
   E2B_API_KEY="$PT_TOKEN" E2B_DOMAIN="$E2B_DOMAIN" \
-    node "$HERE/e2b_ts.mjs" || rc=1
+    node "$SCRATCH/e2b_ts.mjs" || rc=1
 else
   echo "skipped — set E2B_DOMAIN (e.g. e2b.127.0.0.1.nip.io) to run the e2b driver"
 fi
