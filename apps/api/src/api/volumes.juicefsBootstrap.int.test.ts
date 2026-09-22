@@ -4,7 +4,7 @@ import { cfgJson, cfgBool, K, loadConfig, setConfig } from '../config';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeHost, makeOrg, cleanupOrg } from '../test/factories';
 import { flushAudit } from '../audit';
-import { volumesRoute } from './volumes';
+import { volumesAdminRoute } from './volumes';
 
 const fingerprint = 'b'.repeat(64);
 const env = {
@@ -56,8 +56,8 @@ dbTest('expired bootstrap lease keeps the operation, command and replacement own
     VALUES ('development',${fingerprint},'bootstrap-regression','formatting',${oldHost},'jflease_expired',now()-interval '1 minute')`;
   const app = new Hono();
   app.use('*', async (c: any, next) => { c.set('auth', { orgId: org, role: 'admin', apiKeyId: null }); await next(); });
-  app.route('/v1/volumes', volumesRoute);
-  const request = (key: string) => app.request('/v1/volumes/bootstrap', {
+  app.route('/internal/admin/volumes', volumesAdminRoute);
+  const request = (key: string) => app.request('/internal/admin/volumes/bootstrap', {
     method: 'POST', headers: { 'idempotency-key': key, 'content-type': 'application/json' }, body: '{}',
   });
   const first = await request('expired-bootstrap-host-regression');

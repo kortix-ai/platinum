@@ -94,8 +94,8 @@ function call(path: string, opts: { role?: string; method?: string; body?: unkno
     c.set('auth', { orgId: 'org_admin', apiKeyId: 'admin-token', role: opts.role ?? 'admin' } as AuthCtx);
     await next();
   });
-  app.route('/v1/admin', juicefsRecoveryResolveRoute);
-  return app.request(`/v1/admin${path}`, {
+  app.route('/internal/admin/volumes/parked-operations', juicefsRecoveryResolveRoute);
+  return app.request(`/internal/admin/volumes/parked-operations${path}`, {
     method: opts.method ?? 'GET',
     headers: opts.body !== undefined ? { 'content-type': 'application/json' } : {},
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
@@ -103,7 +103,7 @@ function call(path: string, opts: { role?: string; method?: string; body?: unkno
 }
 
 const resolve = (id: string, outcome: string, note?: string) =>
-  call(`/juicefs/parked-operations/${id}/resolve`, { method: 'POST', body: { outcome, ...(note ? { note } : {}) } });
+  call(`/${id}/resolve`, { method: 'POST', body: { outcome, ...(note ? { note } : {}) } });
 
 const volumeRow = async (id: string) =>
   (await pg!`SELECT state, deleted_at, deletion_completed_at, deletion_error, deletion_started_at
@@ -120,7 +120,7 @@ dbTest('a parked delete is listed with the facts an operator triages on', async 
   const volumeId = await deletingVolume(orgId);
   const opId = await parkedDelete(orgId, volumeId);
 
-  const res = await call('/juicefs/parked-operations?limit=200');
+  const res = await call('?limit=200');
   expect(res.status).toBe(200);
   const body = await res.json() as any;
   const row = body.operations.find((o: any) => o.operation_id === opId);
@@ -135,7 +135,7 @@ dbTest('a parked delete is listed with the facts an operator triages on', async 
 });
 
 dbTest('the parked list is super-admin only', async () => {
-  const res = await call('/juicefs/parked-operations', { role: 'user' });
+  const res = await call('', { role: 'user' });
   expect(res.status).toBe(403);
   expect(await res.json()).toMatchObject({ code: 'forbidden' });
 });

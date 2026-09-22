@@ -8,7 +8,7 @@ const admin = readFileSync(new URL('../app/admin/admin-app.tsx', import.meta.url
 test('dashboard uses durable JuiceFS operations and never offers direct object actions', () => {
   assert.match(dashboard, new RegExp('/v1/volume-operations/'));
   assert.match(dashboard, new RegExp("'idempotency-key': durable.key"));
-  assert.match(dashboard, new RegExp('/compatible-hosts'));
+  assert.match(dashboard, new RegExp('/v1/volumes/availability'));
   assert.match(dashboard, new RegExp('/snapshots/'));
   assert.match(dashboard, /operation\?\.state !== 'succeeded'/, 'attach must wait for the durable create operation');
   assert.match(dashboard, new RegExp('Direct object/file actions are intentionally unavailable'));
@@ -48,7 +48,7 @@ test('dashboard persists an exact pre-I/O JuiceFS request and resumes it after a
 });
 
 test('Git workspaces stay capability-gated and surface only safe project/workspace actions', () => {
-  assert.match(dashboard, /compatibleHosts\?\.git_available === true/);
+  assert.match(dashboard, /availability\?\.juicefs\?\.git_available === true/);
   assert.ok(dashboard.includes("api.get('/v1/git-projects'"));
   for (const action of ['status', 'diff', 'log', 'branches', 'checkpoint', 'restore', 'queue merge', 'purge project']) {
     assert.match(dashboard, new RegExp(action));

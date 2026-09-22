@@ -60,7 +60,7 @@ test('resize and usage each have one current volume fence, so late receipts cann
   expect(resizeMigration).toContain('juicefs_resize_operation_id');
   expect(resizeMigration).toContain('juicefs_usage_operation_id');
   const resize = volumes.slice(volumes.indexOf(".post('/:id/resize'"), volumes.indexOf(".post('/:id/usage/reconcile'"));
-  const usage = volumes.slice(volumes.indexOf(".post('/:id/usage/reconcile'"), volumes.indexOf(".get('/:id/compatible-hosts'"));
+  const usage = volumes.slice(volumes.indexOf(".post('/:id/usage/reconcile'"), volumes.indexOf(".post('/:id/barriers'"));
   expect(resize).toContain('locked.juicefsResizeOperationId');
   expect(resize).toContain('juicefsResizeOperationId: replay.row.id');
   expect(resize).toContain("'juicefs_resize_in_progress'");
@@ -257,7 +257,7 @@ test('online quota lowering keeps live mounts valid while blocking only new expo
   const git = await Bun.file(new URL('./api/juicefsGitWorkspaces.ts', import.meta.url)).text();
   const attach = routes.slice(routes.indexOf(".post('/:id/attach'"), routes.indexOf(".post('/:id/detach'"));
   const resize = routes.slice(routes.indexOf(".post('/:id/resize'"), routes.indexOf(".post('/:id/usage/reconcile'"));
-  const usage = routes.slice(routes.indexOf(".post('/:id/usage/reconcile'"), routes.indexOf(".get('/:id/compatible-hosts'"));
+  const usage = routes.slice(routes.indexOf(".post('/:id/usage/reconcile'"), routes.indexOf(".post('/:id/barriers'"));
   expect(resize).not.toContain('juicefs_resize_attachments_active');
   expect(attach).toContain('current.juicefs_resize_operation_id');
   expect(git).toContain('lockedVolume.juicefsResizeOperationId');

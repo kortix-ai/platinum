@@ -715,10 +715,42 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // ── Scaleway integration: design-stage stub ──────────────────────────
+  // Hidden by default so the dashboard doesn't surface a button that always
+  // 501s. Set PT_SCALEWAY_PREVIEW=1 to expose the planned-shape JSON for
+  // SDK wiring; see docs/SCALEWAY-INTEGRATION.md for the build-out plan.
+  .post('/hosts/providers/scaleway/provision', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    if (process.env.PT_SCALEWAY_PREVIEW !== '1') {
+      return c.json({ error: 'scaleway provisioning not enabled — use the bootstrap-token flow (curl /install.sh)' }, 404);
+    }
+    return c.json({
+      error: 'not yet implemented — design ready, see docs/SCALEWAY-INTEGRATION.md',
+      planned_shape: {
+        zone:          'fr-par-2 | nl-ams-1 | pl-waw-1',
+        commercial_type: 'EM-B112X-SSD | EM-B130E-NVMe-64G | EM-A115X-SSD | …',
+        scaleway_api_key: '(SCW_SECRET_KEY — encrypted at rest)',
+        scaleway_project_id: 'optional, default project',
+        label:         'optional',
+      },
+      flow: [
+        '1. CP encrypts SCW_SECRET_KEY with PT_SIG_PRIVATE_KEY-derived KEK + stores per-org',
+        '2. POST baremetal/v1/zones/<zone>/servers with cloud-init user_data',
+        '3. user_data calls /install.sh with a freshly-minted bootstrap token',
+        '4. CP polls /servers/{id} until status=ready (~3-8 min for bare metal)',
+        '5. host self-registers via the bootstrap token',
+        '6. dashboard surfaces the new host within 5s',
+      ],
+    }, 501);
+  });
+
+/** Operator resolution of one parked JuiceFS lifecycle operation. Mounted at
+ * /internal/admin/volumes/operations with the rest of the volumes admin surface. */
+export const juicefsOperationResolveRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Operator recovery retains the original host receipt and resource fences.
   // Checkpoint cancellation unwinds its writer children; no action is allowed
   // to discard a lease using only the control plane's sandbox tombstone.
-  .post('/juicefs/operations/:id/resolve', async (c) => {
+  .post('/:id/resolve', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const opId = c.req.param('id');
     const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel']).default('resume'),
@@ -792,33 +824,5 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
       throw error;
     }
-  })
-
-  // ── Scaleway integration: design-stage stub ──────────────────────────
-  // Hidden by default so the dashboard doesn't surface a button that always
-  // 501s. Set PT_SCALEWAY_PREVIEW=1 to expose the planned-shape JSON for
-  // SDK wiring; see docs/SCALEWAY-INTEGRATION.md for the build-out plan.
-  .post('/hosts/providers/scaleway/provision', async (c) => {
-    const denied = requireAdmin(c); if (denied) return denied;
-    if (process.env.PT_SCALEWAY_PREVIEW !== '1') {
-      return c.json({ error: 'scaleway provisioning not enabled — use the bootstrap-token flow (curl /install.sh)' }, 404);
-    }
-    return c.json({
-      error: 'not yet implemented — design ready, see docs/SCALEWAY-INTEGRATION.md',
-      planned_shape: {
-        zone:          'fr-par-2 | nl-ams-1 | pl-waw-1',
-        commercial_type: 'EM-B112X-SSD | EM-B130E-NVMe-64G | EM-A115X-SSD | …',
-        scaleway_api_key: '(SCW_SECRET_KEY — encrypted at rest)',
-        scaleway_project_id: 'optional, default project',
-        label:         'optional',
-      },
-      flow: [
-        '1. CP encrypts SCW_SECRET_KEY with PT_SIG_PRIVATE_KEY-derived KEK + stores per-org',
-        '2. POST baremetal/v1/zones/<zone>/servers with cloud-init user_data',
-        '3. user_data calls /install.sh with a freshly-minted bootstrap token',
-        '4. CP polls /servers/{id} until status=ready (~3-8 min for bare metal)',
-        '5. host self-registers via the bootstrap token',
-        '6. dashboard surfaces the new host within 5s',
-      ],
-    }, 501);
   });
+

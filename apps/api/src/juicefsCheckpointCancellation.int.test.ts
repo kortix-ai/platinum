@@ -5,7 +5,7 @@ import { dispatchPendingJuicefsCheckpoints, requestJuicefsCheckpointCancellation
 import { reconcileJuicefsVolumeOperations, replayUncertainJuicefsOperations } from './reconciler';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
-import { clusterRoute } from './api/cluster';
+import { juicefsOperationResolveRoute } from './api/cluster';
 import { volumesRoute } from './api/volumes';
 
 let pg: ReturnType<typeof postgres>;
@@ -82,7 +82,7 @@ async function seedCheckpoint(withChild = true, legacyParent = false) {
 function app() {
   const app = new Hono();
   app.use('*', async (c: any, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'admin' }); await next(); });
-  app.route('/v1/admin', clusterRoute);
+  app.route('/internal/admin/volumes/operations', juicefsOperationResolveRoute);
   app.route('/v1/volumes', volumesRoute);
   return app;
 }
@@ -121,7 +121,7 @@ dbTest('legacy pre-dispatch checkpoint cancellation never touches an unleased li
   await pg`INSERT INTO juicefs_filesystem_recovery_epochs (namespace, incident_id, source_host_id, lease_id, state, manual_required_at, manual_resolution)
     VALUES ('development', ${incidentId}, ${hostId}, ${unique('legacy_lease')}, 'manual_required', now(), 'namespace_mutation')`;
   try {
-    const response = await app().request(`/v1/admin/juicefs/operations/${f.parentId}/resolve`, {
+    const response = await app().request(`/internal/admin/volumes/operations/${f.parentId}/resolve`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }),
     });
     expect(response.status).toBe(202);
@@ -147,7 +147,7 @@ dbTest('legacy pre-dispatch checkpoint cancellation never touches an unleased li
 
 dbTest('manual quiesce cancellation waits for exact resume and makes the failed checkpoint deletable', async () => {
   const seeded = await seedCheckpoint();
-  const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+  const response = await app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }),
   });
   expect(response.status).toBe(202);
@@ -182,7 +182,7 @@ dbTest('manual quiesce cancellation waits for exact resume and makes the failed 
 
 for (const omitted of [['attachEpoch', 'checkpointLeaseId'], ['attachEpoch'], ['checkpointLeaseId']] as const) dbTest(`retained legacy checkpoint accepts only absent ${omitted.join('+')} status fields`, async () => {
   const seeded = await seedRetainedLegacyCheckpoint(receipt => { for (const field of omitted) delete receipt[field]; });
-  const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+  const response = await app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
     method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}),
   });
   expect(response.status).toBe(202);
@@ -203,7 +203,7 @@ for (const [name, mutate] of [
 ] as const) dbTest(`retained legacy checkpoint rejects explicit ${name}`, async () => {
   const seeded = await seedRetainedLegacyCheckpoint(mutate);
   const [before] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${seeded.attachmentId}`;
-  const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+  const response = await app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
     method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}),
   });
   expect(response.status).toBe(409);
@@ -226,7 +226,7 @@ dbTest('retained legacy checkpoint rejects changed child lease and deleted faile
     if (changed === 'lease') await pg`UPDATE volume_attachments SET checkpoint_lease_id='other_lease' WHERE id=${seeded.attachmentId}`;
     if (changed === 'deleted-guest') await pg`UPDATE sandboxes SET deleted_at=now() WHERE id=${sandboxId}`;
     const [before] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${seeded.attachmentId}`;
-    const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, { method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}) });
+    const response = await app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, { method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}) });
     expect(response.status).toBe(409);
     const [after] = await pg`SELECT operation_command_id FROM volume_attachments WHERE id=${seeded.attachmentId}`;
     expect(after.operation_command_id).toBe(before.operation_command_id);
@@ -258,12 +258,12 @@ dbTest('retained legacy checkpoint cancellation restores only its original detac
     })},now(),'attachment_transport')`;
   await pg`UPDATE volume_attachments SET state='detached',detached_at=now(),operation_command_id=${detachCommandId} WHERE id=${seeded.attachmentId}`;
   await pg`UPDATE volume_attachments SET operation_command_id=${seeded.commandId} WHERE id=${seeded.attachmentId}`;
-  const changedPointer = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+  const changedPointer = await app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
     method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}),
   });
   expect(changedPointer.status).toBe(409);
   await pg`UPDATE volume_attachments SET operation_command_id=${detachCommandId} WHERE id=${seeded.attachmentId}`;
-  const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+  const response = await app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
     method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'cancel'}),
   });
   expect(response.status).toBe(202);
@@ -299,7 +299,7 @@ dbTest('a failed live checkpoint cannot masquerade as a historical tombstone', a
   await pg`UPDATE juicefs_volume_operations SET state = 'failed', result = ${pg.json({
     checkpointCloneOutcome: 'failed', checkpointFailure: 'checkpoint_quiesce_failed',
   })} WHERE id = ${seeded.parentId}`;
-  const response = await app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+  const response = await app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }),
   });
   expect(response.status).toBe(409);
@@ -330,7 +330,7 @@ for (const existingCancellation of [false, true]) {
     await pg`UPDATE juicefs_volume_operations SET state = 'uncertain', manual_required_at = now(),
       manual_resolution = 'attachment_transport' WHERE id IN (${seeded.parentId}, ${firstResume.operation_id})`;
 
-    const cancel = () => app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+    const cancel = () => app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }),
     });
     expect((await cancel()).status).toBe(202);
@@ -378,7 +378,7 @@ for (const recoveryMode of ['status replay', 'manual retry', 'adopted live resum
     await pg`UPDATE sandboxes SET deleted_at=now() WHERE id=${sandboxId}`;
     await pg`UPDATE volume_attachments SET state='detached',detached_at=now() WHERE id=${seeded.attachmentId}`;
     try {
-      const cancel = () => app().request(`/v1/admin/juicefs/operations/${seeded.parentId}/resolve`, {
+      const cancel = () => app().request(`/internal/admin/volumes/operations/${seeded.parentId}/resolve`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }),
       });
       expect((await cancel()).status).toBe(202);

@@ -52,7 +52,7 @@ import { juicefsRecoveryAdminRoute } from './api/juicefsRecoveryAdmin';
 import { juicefsRecoveryResolveRoute } from './api/juicefsRecoveryResolve';
 import { startJuicefsParkedVolumeNotices } from './juicefsParkedRecovery';
 import { providersRoute } from './api/providers';
-import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
+import { volumesRoute, volumesAdminRoute, juicefsVolumeOperationsRoute } from './api/volumes';
 import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
 import { sharedVolumeWriteGatewayMetricSnapshot } from './sharedVolumeWriteGateway';
 import { secretsRoute } from './api/secrets';
@@ -65,7 +65,7 @@ import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
-import { clusterRoute } from './api/cluster';
+import { clusterRoute, juicefsOperationResolveRoute } from './api/cluster';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
 import { storageNodesAdminRoute, storageNodesInternalRoute } from './api/storageNodes';
 import { billingRoute } from './api/billing';
@@ -2025,9 +2025,6 @@ app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + 
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
 app.route('/v1/admin', storageNodesAdminRoute); // super-admin only — storage fleet enrollment/lifecycle
-app.route('/v1/admin', juicefsRecoveryAdminRoute);
-// super-admin only — discharge a Shared Volume delete parked for manual recovery.
-app.route('/v1/admin', juicefsRecoveryResolveRoute);
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // SDK compatibility endpoints carry their own header-aware authentication and
@@ -3249,6 +3246,18 @@ app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
+// Operator volume surfaces. Each router gets its own prefix so one router's
+// '*' middleware (the recovery routes' environment gate) never leaks onto a
+// sibling mounted at the same path.
+app.route('/internal/admin/volumes/recovery', juicefsRecoveryAdminRoute);
+// Discharge a Shared Volume delete parked for manual recovery.
+app.route('/internal/admin/volumes/parked-operations', juicefsRecoveryResolveRoute);
+app.route('/internal/admin/volumes/operations', juicefsOperationResolveRoute);
+// Bootstrap and the placement projection keep the volumes master-flag gate
+// they had under /v1/volumes.
+app.use('/internal/admin/volumes/bootstrap', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/internal/admin/volumes/:id/compatible-hosts', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/internal/admin/volumes', volumesAdminRoute);
 // Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
 // (Hono falls through to the next router when the first does not match), so the
 // org-scoped levers here read as /internal/admin/orgs/:id/… alongside the

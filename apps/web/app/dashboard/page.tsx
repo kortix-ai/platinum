@@ -8319,18 +8319,18 @@ function VolumeFilesPanel({ api, volume }) {
 function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsAvailable = true, onClose, onOperation, onChanged }) {
   const [attachments, setAttachments] = useState(null);
   const [snapshots, setSnapshots] = useState(null);
-  const [compatibleHosts, setCompatibleHosts] = useState(null);
+  const [gitAvailable, setGitAvailable] = useState(false);
   const [err, setErr] = useState('');
   const driver = volumeDriver(volume);
   const juicefs = driver === 'juicefs';
   const refresh = useCallback(async () => {
     try {
-      const [a, s, hosts] = await Promise.all([
+      const [a, s, availability] = await Promise.all([
         api.get(`/v1/volumes/${volume.id}/attachments`, { quiet: true }),
         juicefs ? api.get(`/v1/volumes/${volume.id}/snapshots`, { quiet: true }) : Promise.resolve([]),
-        juicefs ? api.get(`/v1/volumes/${volume.id}/compatible-hosts`, { quiet: true }) : Promise.resolve(null),
+        juicefs ? api.get('/v1/volumes/availability', { quiet: true }) : Promise.resolve(null),
       ]);
-      setAttachments(a?.attachments ?? a?.rows ?? a ?? []); setSnapshots(s?.snapshots ?? s?.rows ?? s ?? []); setCompatibleHosts(hosts); setErr('');
+      setAttachments(a?.attachments ?? a?.rows ?? a ?? []); setSnapshots(s?.snapshots ?? s?.rows ?? s ?? []); setGitAvailable(availability?.juicefs?.git_available === true); setErr('');
     } catch (e) { setAttachments([]); setErr(String(e?.message || e)); }
   }, [api, volume.id, juicefs]);
   useEffect(() => { refresh(); }, [refresh]);
@@ -8404,8 +8404,6 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
       className: 'frame px-3 py-2 mb-4 text-[11px] leading-relaxed ' + (fileNotice.level === 'reached' ? 'border-red-900/60 bg-red-950/20 text-red-300' : 'border-amber-900/60 bg-amber-950/15 text-amber-300'),
       role: 'status',
     }, h('div', null, fileNotice.title), h('div', { className: 'mt-0.5 opacity-90' }, fileNotice.detail)),
-    juicefs && h('div', { className: 'frame px-3 py-2 mb-4 text-[11px] text-zinc-400' },
-      `compatible hosts: ${compatibleHosts == null ? 'checking…' : compatibleHosts.compatible === false ? 'none — namespace unavailable' : (compatibleHosts.hosts || []).map(h => h.id).join(', ') || 'none'}`),
     juicefs && !mutationsAvailable && h('div', { className: 'frame border-zinc-800 bg-zinc-950/60 px-3 py-2 mb-4 text-[11px] text-zinc-400', role: 'status' },
       'Shared storage is temporarily unavailable. New attachments and checkpoints are paused; detach remains available for cleanup.'),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
@@ -8448,7 +8446,7 @@ function SharedVolumeDetails({ api, volume, juicefsScope, gitEnabled, mutationsA
     // This is deliberately conditional mounting, not a disabled component:
     // no Git listing/status request is made until a fresh compatible host
     // advertises the exact Git wire capability for this filesystem.
-    juicefs && mutationsAvailable && gitEnabled && compatibleHosts?.git_available === true
+    juicefs && mutationsAvailable && gitEnabled && gitAvailable === true
       && h(JuicefsGitWorkspacePanel, { api, volume, juicefsScope, onOperation, onChanged }),
   );
 }

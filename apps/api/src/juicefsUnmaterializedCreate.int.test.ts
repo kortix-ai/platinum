@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
-import { clusterRoute } from './api/cluster';
+import { juicefsOperationResolveRoute } from './api/cluster';
 import { cancelUnmaterializedJuicefsCreate } from './juicefsUnmaterializedCreate';
 import { reconcileJuicefsVolumeOperations, replayUncertainJuicefsOperations } from './reconciler';
 import { DB_READY, dbTest, intPg } from './test/integration';
@@ -80,7 +80,7 @@ type Fixture = Awaited<ReturnType<typeof seed>>;
 function app(role = 'admin') {
   const result = new Hono();
   result.use('*', async (c: any, next) => { c.set('auth', { orgId, apiKeyId: null, role }); await next(); });
-  result.route('/v1/admin', clusterRoute);
+  result.route('/internal/admin/volumes/operations', juicefsOperationResolveRoute);
   return result;
 }
 
@@ -131,7 +131,7 @@ dbTest('failed-create cancellation owns one original status command and only pro
 
 dbTest('admin cancellation requires exact current recovery tuple and preserves normal authorization', async () => {
   const f = await seed();
-  const call = (body: unknown, role = 'admin') => app(role).request(`/v1/admin/juicefs/operations/${f.operationId}/resolve`, {
+  const call = (body: unknown, role = 'admin') => app(role).request(`/internal/admin/volumes/operations/${f.operationId}/resolve`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   expect((await call({ action: 'cancel' }, 'member')).status).toBe(403);

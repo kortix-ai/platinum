@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
-import { clusterRoute } from './api/cluster';
+import { juicefsOperationResolveRoute } from './api/cluster';
 import { juicefsRecoveryAdminRoute } from './api/juicefsRecoveryAdmin';
 import { reconcileJuicefsVolumeOperations } from './reconciler';
 import { DB_READY, dbTest, intPg } from './test/integration';
@@ -61,8 +61,8 @@ afterAll(async () => {
 function app() {
   const app = new Hono();
   app.use('*', async (c: any, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'admin' }); await next(); });
-  app.route('/v1/admin', clusterRoute);
-  app.route('/v1/admin', juicefsRecoveryAdminRoute);
+  app.route('/internal/admin/volumes/operations', juicefsOperationResolveRoute);
+  app.route('/internal/admin/volumes/recovery', juicefsRecoveryAdminRoute);
   return app;
 }
 
@@ -104,7 +104,7 @@ async function seedHistoricalDeletedCheckpoint(options: { parentSnapshotId?: str
   return { sandboxId, volumeId, attachmentId, parentId, snapshotId, childId, commandId };
 }
 
-const resolveHistorical = (parentId: string) => app().request(`/v1/admin/juicefs/operations/${parentId}/resolve`, {
+const resolveHistorical = (parentId: string) => app().request(`/internal/admin/volumes/operations/${parentId}/resolve`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }),
 });
 
@@ -229,7 +229,7 @@ dbTest('deleted sandbox cleanup retries its exact owner once without releasing h
   await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${sandboxId}`;
   await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, attempts, error_message, finished_at)
     VALUES (${commandId}, ${hostId}, ${sandboxId}, 'sandbox.delete', ${pg.json({ sandboxId })}, 'failed', 2, 'lost callback', now())`;
-  const retry = () => app().request(`/v1/admin/juicefs/filesystem-recovery/sandboxes/${sandboxId}/delete-retry`, { method: 'POST' });
+  const retry = () => app().request(`/internal/admin/volumes/recovery/sandboxes/${sandboxId}/delete-retry`, { method: 'POST' });
   expect((await retry()).status).toBe(202);
   expect((await retry()).status).toBe(200);
   const [owner] = await pg`SELECT id, status, attempts, payload FROM host_commands WHERE id = ${commandId}`;

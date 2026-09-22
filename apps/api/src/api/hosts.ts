@@ -4180,7 +4180,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // route's `live` query). Pair it with a durable operation
               // that is ALREADY `uncertain` + `manual_required_at` set, so
               // the admin resolve escape hatch
-              // (POST /v1/admin/juicefs/operations/:id/resolve) has
+              // (POST /internal/admin/volumes/operations/:id/resolve) has
               // something to act on: `resume` re-drives a real host-side
               // detach on a fresh host, `abandon` marks the CP side
               // detached (for exactly this case: a detach whose sandbox is

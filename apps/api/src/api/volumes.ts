@@ -575,6 +575,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const juicefsEnabled = juicefsVolumesEnabled(auth.orgId, isAdmin);
     const sharedAvailable = sharedEnabled && Boolean(configuredSharedVolumeFingerprint());
     let juicefsAvailable = false;
+    let juicefsGitAvailable = false;
 
     if (juicefsEnabled) {
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -583,22 +584,26 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A healthy peer cannot admit new volumes while another host's root
       // incident has fenced the shared filesystem globally.
       if (namespaceFingerprint && (!recovery || recovery.state === 'completed')) {
-        const [host] = await db.select({
+        const capable = await db.select({
           juicefsVolumeV: hosts.juicefsVolumeV,
           juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+          juicefsGitV: hosts.juicefsGitV,
         }).from(hosts).where(and(
           eq(hosts.state, 'ready'),
           sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
           juicefsHostSqlGate(namespaceFingerprint),
-        )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
-        juicefsAvailable = hostSupportsJuicefs(host, namespaceFingerprint);
+        )).orderBy(desc(hosts.lastHeartbeat)).limit(100);
+        juicefsAvailable = capable.some((host) => hostSupportsJuicefs(host, namespaceFingerprint));
+        // Boolean only, like the rest of this projection: whether any fresh
+        // host can serve Git workspaces for this namespace right now.
+        juicefsGitAvailable = capable.some((host) => hostSupportsJuicefsGit(host, namespaceFingerprint));
       }
     }
 
     return c.json({
       local: { enabled: localEnabled, available: localEnabled },
       shared: { enabled: sharedEnabled, available: sharedAvailable },
-      juicefs: { enabled: juicefsEnabled, available: juicefsAvailable },
+      juicefs: { enabled: juicefsEnabled, available: juicefsAvailable, git_available: juicefsGitAvailable },
     });
   })
 
@@ -958,99 +963,6 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id, name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: resolvedMountPath, host_id: host.id });
   })
 
-  // One CP-owned, durable formatter claim. The common host carrier always has
-  // bootstrap-owner disabled; only this lease-bearing command can format.
-  .post('/bootstrap', async (c) => {
-    const auth = c.get('auth');
-    if (auth.role !== 'admin') return c.json({ error: 'admin required' }, 403);
-    let idempotencyKey: string;
-    try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
-    catch (error) { return juicefsLifecycleError(c, error)!; }
-    // Bootstrap is global to Development, but its operation remains scoped to
-    // the granted administrator's org. Probe before config/carrier checks so
-    // a lease accepted before a rollout can still be observed and recovered.
-    const bootstrapRequest = { namespace: juicefsNamespace() };
-    const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
-      orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest,
-    }));
-    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
-    // Formatting/mount enrollment is not an administrative bypass around the
-    // Development beta grant. An explicit granted org must own the durable
-    // bootstrap operation before any host-side JuiceFS command is admitted.
-    if (!juicefsVolumesEnabled(auth.orgId, true)) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
-    const bootstrapConfigFingerprint = juicefsBootstrapConfigFingerprint();
-    const filesystemName = process.env.PT_JUICEFS_FILESYSTEM_NAME?.trim();
-    if (!bootstrapConfigFingerprint || !filesystemName) return c.json({ error: 'JuiceFS bootstrap configuration is unavailable', code: 'juicefs_bootstrap_configuration_unavailable' }, 503);
-    const [candidate] = await db.select({
-      id: hosts.id,
-      juicefsBootstrapV: hosts.juicefsBootstrapV,
-      juicefsBootstrapConfigFingerprint: hosts.juicefsBootstrapConfigFingerprint,
-    }).from(hosts).where(and(
-      eq(hosts.state, 'ready'),
-      sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
-      juicefsBootstrapHostSqlGate(bootstrapConfigFingerprint),
-    )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
-    if (!candidate || !hostSupportsJuicefsBootstrap(candidate, bootstrapConfigFingerprint)) {
-      return c.json({ error: 'no fresh configured host advertises the required JuiceFS bootstrap carrier', code: 'juicefs_bootstrap_host_unavailable' }, 503);
-    }
-    let outcome: any;
-    try {
-      outcome = await db.transaction(async (tx) => {
-      const existingRows = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1).for('update');
-      let bootstrap = existingRows[0];
-      if (!bootstrap) {
-        [bootstrap] = await tx.insert(juicefsFilesystemBootstraps).values({ namespace: juicefsNamespace(), bootstrapConfigFingerprint, filesystemName, state: 'uninitialized' }).returning();
-      }
-      if (bootstrap!.state === 'ready' && bootstrap!.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap!.storageIdentityHash)) {
-        return { kind: 'ready' as const, bootstrap: bootstrap! };
-      }
-      // This covers a rolling CP where a legacy ready row survived until the
-      // 0088 migration runs. Keep the prior owner/UUID for host-side adoption
-      // but revoke every ready/scheduling implication before a new lease can
-      // ask that host to prove the exact redacted storage identity.
-      if (bootstrap!.state === 'ready') {
-        await tx.update(juicefsFilesystemBootstraps).set({
-          state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null,
-          error: 'storage identity hash required after upgrade', updatedAt: new Date(),
-        }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
-        bootstrap = { ...bootstrap!, state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, storageIdentityHash: null };
-      }
-      if (bootstrap!.bootstrapConfigFingerprint !== bootstrapConfigFingerprint || bootstrap!.filesystemName !== filesystemName) return { kind: 'mismatch' as const };
-      const leaseExpired = bootstrap!.state === 'formatting' && (!bootstrap!.leaseExpiresAt || bootstrap!.leaseExpiresAt <= new Date());
-      const replay = await getOrCreateJuicefsOperation(tx, { orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest, expected: { namespace: juicefsNamespace(), bootstrapConfigFingerprint, filesystemName }, hostId: bootstrap!.bootstrapOwnerHostId ?? candidate.id });
-      if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
-      // A new idempotency key while a lease is live must not leave a
-      // cancelled operation behind. Throwing rolls back the just-created
-      // operation, so only the original key can observe/recover the active
-      // formatter and every competing key sees the same 409.
-      if (bootstrap!.state === 'formatting' && !leaseExpired) {
-        throw new JuicefsVolumeLimitError('juicefs_bootstrap_busy', 'a different JuiceFS bootstrap lease is active');
-      }
-      if (leaseExpired) {
-        await tx.update(juicefsVolumeOperations).set({ state: 'uncertain', error: 'bootstrap lease expired; awaiting idempotent verification', updatedAt: new Date() }).where(and(eq(juicefsVolumeOperations.hostId, bootstrap!.bootstrapOwnerHostId!), eq(juicefsVolumeOperations.kind, 'bootstrap'), eq(juicefsVolumeOperations.state, 'dispatched')));
-        await tx.update(juicefsFilesystemBootstraps).set({ state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, error: 'previous bootstrap lease expired', updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
-        bootstrap = { ...bootstrap!, state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null };
-      }
-      const leaseId = `jflease_${ulid()}`;
-      const ownerHostId = bootstrap!.bootstrapOwnerHostId ?? candidate.id;
-      const commandId = await enqueueHostCommand({ hostId: ownerHostId, sandboxId: null, op: 'volume.juicefs_bootstrap', payload: { bootstrapNamespace: juicefsNamespace(), bootstrapFingerprint: bootstrapConfigFingerprint, leaseId, operationId: replay.row.id } }, tx);
-      const [operation] = await tx.update(juicefsVolumeOperations).set({ hostId: ownerHostId, commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
-      await tx.update(juicefsFilesystemBootstraps).set({ state: 'formatting', bootstrapOwnerHostId: ownerHostId, leaseId, leaseExpiresAt: new Date(Date.now() + 10 * 60_000), error: null, updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
-      return { kind: 'ok' as const, operation: operation!, hostId: ownerHostId };
-      });
-    } catch (error) {
-      const response = juicefsLifecycleError(c, error);
-      if (response) return response;
-      throw error;
-    }
-    if (outcome.kind === 'ready') return c.json({ namespace: juicefsNamespace(), state: 'ready', filesystem_name: outcome.bootstrap.filesystemName, filesystem_uuid: outcome.bootstrap.filesystemUuid }, 200);
-    if (outcome.kind === 'mismatch') return c.json({ error: 'recorded JuiceFS bootstrap identity does not match deployment configuration', code: 'juicefs_bootstrap_identity_mismatch' }, 409);
-    if (outcome.kind === 'replay') return c.json(publicJuicefsOperation(outcome.operation), juicefsReplayStatus(outcome.operation));
-    wakeHost(outcome.hostId);
-    await audit(auth, 'juicefs_filesystem.bootstrap', juicefsNamespace(), c, { operation_id: outcome.operation.id });
-    return c.json(publicJuicefsOperation(outcome.operation), 202);
-  })
-
   .get('/', async (c) => {
     const auth = c.get('auth');
     const includeDeleted = c.req.query('include_deleted') === 'true';
@@ -1391,42 +1303,6 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // snapshots. They never smuggle mutable volume contents into a sandbox
   // checkpoint. Shared snapshots are quiesced S3 generations; Local snapshots
   // fail closed until the host can prove an offline ext4 capture.
-  // A tenant-visible, deliberately narrow placement projection. It exposes
-  // only opaque host ids that could serve THIS caller's JuiceFS namespace;
-  // no storage URL, filesystem root, host IP, cache path or other tenant data.
-  .get('/:id/compatible-hosts', async (c) => {
-    const auth = c.get('auth');
-    const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
-    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
-    if (volumeDriver(v) !== 'juicefs') return c.json({ driver: volumeDriver(v), compatible: null, hosts: [] });
-    if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
-    const namespaceFingerprint = await readyJuicefsConfigFingerprint();
-    if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) {
-      return c.json({ driver: 'juicefs', compatible: false, hosts: [] });
-    }
-    const rows = await db.select({
-      id: hosts.id,
-      juicefsVolumeV: hosts.juicefsVolumeV,
-      juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
-      juicefsGitV: hosts.juicefsGitV,
-    }).from(hosts).where(and(
-      eq(hosts.state, 'ready'),
-      sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
-      juicefsHostSqlGate(namespaceFingerprint),
-    )).orderBy(desc(hosts.lastHeartbeat)).limit(100);
-    // `git_available` is deliberately a boolean rather than a host capability
-    // dump. It lets a tenant hide the Git surface until at least one host can
-    // safely service its namespace, without exposing an unverified host as a
-    // generic project endpoint or leaking any storage coordinate.
-    const gitHosts = rows.filter((row) => hostSupportsJuicefsGit(row, namespaceFingerprint));
-    return c.json({
-      driver: 'juicefs', compatible: true,
-      hosts: rows.map((row) => ({ id: row.id })),
-      git_available: gitHosts.length > 0,
-      git_hosts: gitHosts.map((row) => ({ id: row.id })),
-    });
-  })
-
   /**
    * TAKE A DURABILITY BARRIER.
    *
@@ -3540,3 +3416,135 @@ function sharedFileError(c: any, error: unknown): Response {
   // never reveal the dedicated storage credentials or bucket policy surface.
   return c.json({ error: 'shared volume storage operation failed' }, 502);
 }
+
+/** Operator-only volume surfaces, mounted at /internal/admin/volumes. */
+export const volumesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  // One CP-owned, durable formatter claim. The common host carrier always has
+  // bootstrap-owner disabled; only this lease-bearing command can format.
+  .post('/bootstrap', async (c) => {
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') return c.json({ error: 'admin required' }, 403);
+    let idempotencyKey: string;
+    try { idempotencyKey = juicefsOperationKey(c.req.header('idempotency-key')); }
+    catch (error) { return juicefsLifecycleError(c, error)!; }
+    // Bootstrap is global to Development, but its operation remains scoped to
+    // the granted administrator's org. Probe before config/carrier checks so
+    // a lease accepted before a rollout can still be observed and recovered.
+    const bootstrapRequest = { namespace: juicefsNamespace() };
+    const earlyReplay = await db.transaction((tx) => findJuicefsOperationReplay(tx, {
+      orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest,
+    }));
+    if (earlyReplay) return c.json(publicJuicefsOperation(earlyReplay), juicefsReplayStatus(earlyReplay));
+    // Formatting/mount enrollment is not an administrative bypass around the
+    // Development beta grant. An explicit granted org must own the durable
+    // bootstrap operation before any host-side JuiceFS command is admitted.
+    if (!juicefsVolumesEnabled(auth.orgId, true)) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+    const bootstrapConfigFingerprint = juicefsBootstrapConfigFingerprint();
+    const filesystemName = process.env.PT_JUICEFS_FILESYSTEM_NAME?.trim();
+    if (!bootstrapConfigFingerprint || !filesystemName) return c.json({ error: 'JuiceFS bootstrap configuration is unavailable', code: 'juicefs_bootstrap_configuration_unavailable' }, 503);
+    const [candidate] = await db.select({
+      id: hosts.id,
+      juicefsBootstrapV: hosts.juicefsBootstrapV,
+      juicefsBootstrapConfigFingerprint: hosts.juicefsBootstrapConfigFingerprint,
+    }).from(hosts).where(and(
+      eq(hosts.state, 'ready'),
+      sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+      juicefsBootstrapHostSqlGate(bootstrapConfigFingerprint),
+    )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
+    if (!candidate || !hostSupportsJuicefsBootstrap(candidate, bootstrapConfigFingerprint)) {
+      return c.json({ error: 'no fresh configured host advertises the required JuiceFS bootstrap carrier', code: 'juicefs_bootstrap_host_unavailable' }, 503);
+    }
+    let outcome: any;
+    try {
+      outcome = await db.transaction(async (tx) => {
+      const existingRows = await tx.select().from(juicefsFilesystemBootstraps).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1).for('update');
+      let bootstrap = existingRows[0];
+      if (!bootstrap) {
+        [bootstrap] = await tx.insert(juicefsFilesystemBootstraps).values({ namespace: juicefsNamespace(), bootstrapConfigFingerprint, filesystemName, state: 'uninitialized' }).returning();
+      }
+      if (bootstrap!.state === 'ready' && bootstrap!.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap!.storageIdentityHash)) {
+        return { kind: 'ready' as const, bootstrap: bootstrap! };
+      }
+      // This covers a rolling CP where a legacy ready row survived until the
+      // 0088 migration runs. Keep the prior owner/UUID for host-side adoption
+      // but revoke every ready/scheduling implication before a new lease can
+      // ask that host to prove the exact redacted storage identity.
+      if (bootstrap!.state === 'ready') {
+        await tx.update(juicefsFilesystemBootstraps).set({
+          state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null,
+          error: 'storage identity hash required after upgrade', updatedAt: new Date(),
+        }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
+        bootstrap = { ...bootstrap!, state: 'failed', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, storageIdentityHash: null };
+      }
+      if (bootstrap!.bootstrapConfigFingerprint !== bootstrapConfigFingerprint || bootstrap!.filesystemName !== filesystemName) return { kind: 'mismatch' as const };
+      const leaseExpired = bootstrap!.state === 'formatting' && (!bootstrap!.leaseExpiresAt || bootstrap!.leaseExpiresAt <= new Date());
+      const replay = await getOrCreateJuicefsOperation(tx, { orgId: auth.orgId, kind: 'bootstrap', idempotencyKey, request: bootstrapRequest, expected: { namespace: juicefsNamespace(), bootstrapConfigFingerprint, filesystemName }, hostId: bootstrap!.bootstrapOwnerHostId ?? candidate.id });
+      if (!replay.created) return { kind: 'replay' as const, operation: replay.row };
+      // A new idempotency key while a lease is live must not leave a
+      // cancelled operation behind. Throwing rolls back the just-created
+      // operation, so only the original key can observe/recover the active
+      // formatter and every competing key sees the same 409.
+      if (bootstrap!.state === 'formatting' && !leaseExpired) {
+        throw new JuicefsVolumeLimitError('juicefs_bootstrap_busy', 'a different JuiceFS bootstrap lease is active');
+      }
+      if (leaseExpired) {
+        await tx.update(juicefsVolumeOperations).set({ state: 'uncertain', error: 'bootstrap lease expired; awaiting idempotent verification', updatedAt: new Date() }).where(and(eq(juicefsVolumeOperations.hostId, bootstrap!.bootstrapOwnerHostId!), eq(juicefsVolumeOperations.kind, 'bootstrap'), eq(juicefsVolumeOperations.state, 'dispatched')));
+        await tx.update(juicefsFilesystemBootstraps).set({ state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null, error: 'previous bootstrap lease expired', updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
+        bootstrap = { ...bootstrap!, state: 'uninitialized', bootstrapOwnerHostId: null, leaseId: null, leaseExpiresAt: null };
+      }
+      const leaseId = `jflease_${ulid()}`;
+      const ownerHostId = bootstrap!.bootstrapOwnerHostId ?? candidate.id;
+      const commandId = await enqueueHostCommand({ hostId: ownerHostId, sandboxId: null, op: 'volume.juicefs_bootstrap', payload: { bootstrapNamespace: juicefsNamespace(), bootstrapFingerprint: bootstrapConfigFingerprint, leaseId, operationId: replay.row.id } }, tx);
+      const [operation] = await tx.update(juicefsVolumeOperations).set({ hostId: ownerHostId, commandId, state: 'dispatched', attempt: 1, updatedAt: new Date() }).where(eq(juicefsVolumeOperations.id, replay.row.id)).returning();
+      await tx.update(juicefsFilesystemBootstraps).set({ state: 'formatting', bootstrapOwnerHostId: ownerHostId, leaseId, leaseExpiresAt: new Date(Date.now() + 10 * 60_000), error: null, updatedAt: new Date() }).where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()));
+      return { kind: 'ok' as const, operation: operation!, hostId: ownerHostId };
+      });
+    } catch (error) {
+      const response = juicefsLifecycleError(c, error);
+      if (response) return response;
+      throw error;
+    }
+    if (outcome.kind === 'ready') return c.json({ namespace: juicefsNamespace(), state: 'ready', filesystem_name: outcome.bootstrap.filesystemName, filesystem_uuid: outcome.bootstrap.filesystemUuid }, 200);
+    if (outcome.kind === 'mismatch') return c.json({ error: 'recorded JuiceFS bootstrap identity does not match deployment configuration', code: 'juicefs_bootstrap_identity_mismatch' }, 409);
+    if (outcome.kind === 'replay') return c.json(publicJuicefsOperation(outcome.operation), juicefsReplayStatus(outcome.operation));
+    wakeHost(outcome.hostId);
+    await audit(auth, 'juicefs_filesystem.bootstrap', juicefsNamespace(), c, { operation_id: outcome.operation.id });
+    return c.json(publicJuicefsOperation(outcome.operation), 202);
+  })
+
+  // Operator placement projection: the opaque host ids that could serve this
+  // volume's JuiceFS namespace. No storage URL, filesystem root, host IP or
+  // cache path. Tenants read the boolean git_available from /availability.
+  .get('/:id/compatible-hosts', async (c) => {
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') return c.json({ error: 'admin required' }, 403);
+    const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (volumeDriver(v) !== 'juicefs') return c.json({ driver: volumeDriver(v), compatible: null, hosts: [] });
+    if (!juicefsVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'JuiceFS volumes are not enabled for this organization' }, 404);
+    const namespaceFingerprint = await readyJuicefsConfigFingerprint();
+    if (!namespaceFingerprint || v.storageConfigFingerprint !== namespaceFingerprint) {
+      return c.json({ driver: 'juicefs', compatible: false, hosts: [] });
+    }
+    const rows = await db.select({
+      id: hosts.id,
+      juicefsVolumeV: hosts.juicefsVolumeV,
+      juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+      juicefsGitV: hosts.juicefsGitV,
+    }).from(hosts).where(and(
+      eq(hosts.state, 'ready'),
+      sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+      juicefsHostSqlGate(namespaceFingerprint),
+    )).orderBy(desc(hosts.lastHeartbeat)).limit(100);
+    // `git_available` is deliberately a boolean rather than a host capability
+    // dump. It lets a tenant hide the Git surface until at least one host can
+    // safely service its namespace, without exposing an unverified host as a
+    // generic project endpoint or leaking any storage coordinate.
+    const gitHosts = rows.filter((row) => hostSupportsJuicefsGit(row, namespaceFingerprint));
+    return c.json({
+      driver: 'juicefs', compatible: true,
+      hosts: rows.map((row) => ({ id: row.id })),
+      git_available: gitHosts.length > 0,
+      git_hosts: gitHosts.map((row) => ({ id: row.id })),
+    });
+  });

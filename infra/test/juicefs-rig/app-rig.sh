@@ -323,7 +323,7 @@ seed_and_bootstrap_hosts() {
   ) >>"$APP_STATE/seed.log" 2>&1
   : >"$APP_STATE/sandboxes.ready"; chmod 0600 "$APP_STATE/sandboxes.ready"
   local bootstrap bootstrap_id bootstrap_state
-  bootstrap=$(admin_request -X POST -H 'Idempotency-Key: app-rig-bootstrap' "$API_URL/v1/volumes/bootstrap")
+  bootstrap=$(admin_request -X POST -H 'Idempotency-Key: app-rig-bootstrap' "$API_URL/internal/admin/volumes/bootstrap")
   bootstrap_state=$(jq -r '.state // empty' <<<"$bootstrap")
   if [[ "$bootstrap_state" != ready ]]; then
     bootstrap_id=$(jq -er '.operation_id // .id' <<<"$bootstrap")

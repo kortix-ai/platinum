@@ -523,7 +523,7 @@ dbTest('the capacity assertion runs on create and resize, and nowhere else', asy
 
   // An already-accepted JuiceFS create must stay recoverable: the ceiling is
   // asserted AFTER the idempotency replay probe returns, never before it.
-  const createRoute = routeBody(".post('/', async (c)", ".post('/bootstrap'");
+  const createRoute = routeBody(".post('/', async (c)", ".get('/', async (c)");
   const replayAt = createRoute.indexOf('if (earlyReplay)');
   const assertAt = createRoute.indexOf('refuseOversizedCapacity(c,');
   expect(replayAt).toBeGreaterThan(-1);

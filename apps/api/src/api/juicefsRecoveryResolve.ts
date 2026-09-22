@@ -52,12 +52,12 @@ export const juicefsRecoveryResolveRoute = new Hono<{ Variables: { auth: AuthCtx
     await next();
   })
   /** Everything currently parked, oldest obligation first. */
-  .get('/juicefs/parked-operations', async (c) => {
+  .get('/', async (c) => {
     const raw = Number(c.req.query('limit'));
     const operations = await listParkedJuicefsOperations({ limit: Number.isFinite(raw) ? raw : undefined });
     return c.json({ operations, count: operations.length });
   })
-  .post('/juicefs/parked-operations/:id/resolve', async (c) => {
+  .post('/:id/resolve', async (c) => {
     const operationId = c.req.param('id');
     const parsed = Resolve.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
