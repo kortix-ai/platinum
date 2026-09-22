@@ -121,7 +121,25 @@ concurrency:
   cancel-in-progress: false # never interrupt an in-flight health-gated roll
 
 jobs:
+  # THE SAME GATE deploy-cp.yml has, for the same reason, and it was missing.
+  # deploy-cp runs tests.yml via workflow_call and `needs:` it before any node is
+  # touched. This workflow rolls REAL host VMs — the agent that runs customer
+  # sandboxes — and ran none.
+  #
+  # tests.yml fires on `pull_request` or as a workflow_call; deploy-cp's paths
+  # cover apps/api and packages but NOT hosts/**. So a push to main touching only
+  # hosts/** deployed to the fleet having run no correctness suite at all, and
+  # the break surfaced later on whichever unrelated pull request happened to run
+  # next. That is exactly how a juicefs host-agent flake came to redden #1221 and
+  # #1226, neither of which touches Go.
+  #
+  # Note the paths above also include apps/api/src/api/sandboxes.ts, so the hole
+  # was not limited to host code.
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   roll:
+    needs: tests
     runs-on: ubuntu-latest
     environment: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
     # A host may deliberately drain a long backup/archive before restart. Keep
