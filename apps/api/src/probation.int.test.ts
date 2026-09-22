@@ -27,9 +27,13 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { scheduleOnHost } from './scheduler';
+import { myDatacenters } from './regions';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const HOST = 'host_probation_test';
+// Inside this CP's region scope when one is set (PT_REGION), so the probation
+// pass, which only probes its own datacenters, can see the host.
+const DC = myDatacenters()?.[0] ?? 'test-dc';
 
 // A host that satisfies every OTHER predicate in scheduleOnHost, so a refusal
 // can only be the cordon. cpu_used_pct matters: the gate COALESCEs a missing
@@ -45,11 +49,11 @@ async function resetHost(meta: Record<string, unknown> = {}) {
     INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
                        disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb,
                        last_heartbeat, created_at, metadata)
-    VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.90', 'ready', 64, 131072, 2000, 0, 0, 0,
+    VALUES (${HOST}, ${DC}, 'tz', '203.0.113.90', 'ready', 64, 131072, 2000, 0, 0, 0,
             now(), now(), ${md})
     ON CONFLICT (id) DO UPDATE
       SET state = 'ready', last_heartbeat = now(),
-          cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
+          region = ${DC}, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
           metadata = ${md}`;
   // Guard the harness itself: if the encoding regresses, fail here loudly
   // instead of silently making every cordon test vacuous.
@@ -196,13 +200,14 @@ describe('the probation verdict', () => {
 describe('a probe that fails on the template does not fail the host', () => {
   const BROKEN = 'tpl_probation_broken';
   const GOOD = 'tpl_probation_good';
+  const FOREIGN = 'tpl_probation_foreign';
   const OTHER_HOST = 'host_probation_other';
   const ORG = 'org_probation_test';
 
   const cleanup = async () => {
     await pg!`DELETE FROM host_commands WHERE host_id IN (${HOST}, ${OTHER_HOST})`;
-    await pg!`DELETE FROM sandboxes WHERE template_id IN (${BROKEN}, ${GOOD})`;
-    await pg!`DELETE FROM templates WHERE id IN (${BROKEN}, ${GOOD})`;
+    await pg!`DELETE FROM sandboxes WHERE template_id IN (${BROKEN}, ${GOOD}, ${FOREIGN})`;
+    await pg!`DELETE FROM templates WHERE id IN (${BROKEN}, ${GOOD}, ${FOREIGN})`;
     await pg!`DELETE FROM hosts WHERE id = ${OTHER_HOST}`;
     await pg!`DELETE FROM bauth_organization WHERE id = ${ORG}`;
   };
@@ -219,14 +224,19 @@ describe('a probe that fails on the template does not fail the host', () => {
       INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
                          disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb,
                          last_heartbeat, created_at, metadata)
-      VALUES (${OTHER_HOST}, 'test-dc', 'tz', '203.0.113.91', 'ready', 64, 131072, 2000, 0, 0, 0,
+      VALUES (${OTHER_HOST}, ${DC}, 'tz', '203.0.113.91', 'ready', 64, 131072, 2000, 0, 0, 0,
               now(), now(), ${pg!.json({ cpu_used_pct: 5 } as any)})`;
+    // Both readable here, so only the fault handling decides between them.
+    const { bucketForRegion, publicRegionForDatacenter } = await import('./regions');
+    const { PT_REGION } = await import('./cpRegion');
+    const bucket = bucketForRegion(publicRegionForDatacenter(PT_REGION));
     for (const [id, size] of [[BROKEN, 1], [GOOD, 2]] as const) {
       await pg!`
         INSERT INTO templates (id, org_id, name, version, kernel_path, rootfs_path, default_cpu,
-                               default_ram_mb, default_disk_gb, state, manifest_s3_key, total_size_bytes)
+                               default_ram_mb, default_disk_gb, state, manifest_s3_key,
+                               manifest_s3_bucket, total_size_bytes)
         VALUES (${id}, NULL, ${id}, 'v1', '/k', '/r', 1, 512, 2, 'ready',
-                ${`templates/${id}/manifest.json`}, ${size})`;
+                ${`templates/${id}/manifest.json`}, ${bucket}, ${size})`;
     }
     // GOOD demonstrably materializes: a customer sandbox runs from it elsewhere.
     await pg!`
@@ -251,5 +261,37 @@ describe('a probe that fails on the template does not fail the host', () => {
        WHERE host_id = ${HOST} AND deleted_at IS NULL
          AND metadata->>'probationProbe' = 'true'`;
     expect(probe?.template_id).toBe(GOOD);
+  });
+
+  // The actual node-1 cause: the eu-west CP chose a us-east template whose
+  // manifest lives only in the us bucket, and sent no bucket in the payload.
+  // Only meaningful where this CP declares a regional bucket (PT_REGION +
+  // PT_S3_BUCKET, as prod does); residency is inert otherwise.
+  dbTest('a template this region cannot read is never the probe, and the payload names its bucket', async () => {
+    const { bucketForRegion, publicRegionForDatacenter } = await import('./regions');
+    const { PT_REGION } = await import('./cpRegion');
+    const regional = bucketForRegion(publicRegionForDatacenter(PT_REGION));
+    if (!regional) return;
+    await cleanup();
+    for (const [id, slug] of [[ORG, 'probation-test'], ['org_pool_warm_internal', 'pool-warm-internal']]) {
+      await pg!`INSERT INTO bauth_organization (id, name, slug, created_at)
+                VALUES (${id}, ${id}, ${slug}, now()) ON CONFLICT (id) DO NOTHING`;
+    }
+    await resetHost(cordonMeta('probation'));
+    for (const [id, size, bucket] of [[FOREIGN, 1, 'some-other-region-bucket'], [GOOD, 2, regional]] as const) {
+      await pg!`
+        INSERT INTO templates (id, org_id, name, version, kernel_path, rootfs_path, default_cpu,
+                               default_ram_mb, default_disk_gb, state, manifest_s3_key,
+                               manifest_s3_bucket, total_size_bytes)
+        VALUES (${id}, NULL, ${id}, 'v1', '/k', '/r', 1, 512, 2, 'ready',
+                ${`templates/${id}/manifest.json`}, ${bucket}, ${size})`;
+    }
+    const { verifyProbationHosts } = await import('./probation');
+    await verifyProbationHosts();
+    const [cmd] = await pg!`
+      SELECT payload FROM host_commands WHERE host_id = ${HOST} AND op = 'sandbox.create'
+       ORDER BY created_at DESC LIMIT 1`;
+    expect(cmd?.payload.templateId).toBe(GOOD);
+    expect(cmd?.payload.manifestS3Bucket).toBe(regional);
   });
 });
