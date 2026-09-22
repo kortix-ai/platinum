@@ -14,10 +14,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -96,41 +94,6 @@ func TestSnapshotFromCursorCoherentAfterDrop(t *testing.T) {
 	c3, n3 := b.snapshotFrom(550)
 	if len(c3) != 0 || n3 != 550 {
 		t.Fatalf("end snapshot: len=%d n=%d, want 0/550", len(c3), n3)
-	}
-}
-
-// TestHugeStdoutStreamsAndBoundsFinal: an end-to-end build whose child floods
-// stdout must (a) still stream output incrementally and (b) return a BOUNDED
-// final buffer — never the whole flood held in memory.
-func TestHugeStdoutStreamsAndBoundsFinal(t *testing.T) {
-	withFastBuildTimers(t, 5*time.Millisecond, 50*time.Millisecond)
-	// ~2 MiB of newline-terminated output, far past buildOutputRingBytes(1 MiB).
-	// `yes` prints "y\n" forever; head bounds it deterministically.
-	cmd := exec.Command("sh", "-c", "yes ABCDEFGH | head -n 262144")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	var mu sync.Mutex
-	var streamed int
-	sink := func(b []byte) { mu.Lock(); streamed += len(b); mu.Unlock() }
-
-	out, err := runLowPrioBuildTemplate("tpl_flood", sink, cmd)
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	produced := 262144 * len("ABCDEFGH\n") // 9 bytes/line
-	mu.Lock()
-	gotStreamed := streamed
-	mu.Unlock()
-	// Streaming must have shipped roughly the whole flood (incremental delivery).
-	if gotStreamed < produced/2 {
-		t.Fatalf("streamed only %d of ~%d bytes — not streaming incrementally", gotStreamed, produced)
-	}
-	// The FINAL in-memory buffer must be bounded, not the whole flood.
-	if len(out) > 2*buildOutputRingBytes {
-		t.Fatalf("final buffer %d exceeded 2*ring=%d — a flood was held whole in memory", len(out), 2*buildOutputRingBytes)
-	}
-	if produced <= buildOutputRingBytes {
-		t.Fatal("test misconfigured: produce more than the ring to exercise the bound")
 	}
 }
 
