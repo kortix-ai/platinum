@@ -226,7 +226,7 @@ dbTest('THE 4.87 GB: a system-destroyed sandbox with a completed backup restores
   expect((cmd as any).payload.s3Key).toBe(`prod/backups/${id}.tar.zst`);
 });
 
-dbTest('restore pre-admits the stable Shared attachment identity before the host runs', async () => {
+dbTest('restore of a backup that records an object-storage volume is refused before any host work', async () => {
   const id = await seed('shared_manifest');
   const volumeId = `${VOLUME_PREFIX}shared_manifest`;
   const oldAttachmentId = `vatt_tombstone_${P}_old`;
@@ -249,25 +249,19 @@ dbTest('restore pre-admits the stable Shared attachment identity before the host
   `;
 
   const res = await restore(id);
-  expect(res.status).toBe(200);
+  // Only JuiceFS volumes can be mounted; the recorded attachment is left as it was.
+  expect(res.status).toBe(409);
+  expect(((await res.json()) as any).code).toBe('volume_driver_removed');
   const attachments = await pg!`
     SELECT id, host_id, state, detached_at
       FROM volume_attachments
      WHERE volume_id = ${volumeId}
-     ORDER BY created_at
   ` as any[];
   expect(attachments).toHaveLength(1);
-  expect(attachments[0].id).toBe(oldAttachmentId);
-  expect(attachments[0].host_id).toBe(HOST_LIVE);
-  expect(attachments[0].state).toBe('pending');
-  expect(attachments[0].detached_at).toBeNull();
-  const [cmd] = await pg!`
-    SELECT payload
-      FROM host_commands
-     WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'
-  ` as any[];
-  expect(cmd.payload.volumeAttachmentsPreAdmitted).toBe(true);
-  expect(cmd.payload.supersededAttachmentIds).toEqual([oldAttachmentId]);
+  expect(attachments[0].host_id).toBe(HOST_DEAD);
+  expect(attachments[0].state).toBe('attached');
+  const cmds = await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'` as any[];
+  expect(cmds).toHaveLength(0);
 });
 
 dbTest('the recovered sandbox is BILLABLE again — its watermark is re-opened', async () => {
