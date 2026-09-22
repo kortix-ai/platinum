@@ -51,8 +51,11 @@ package family
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -85,6 +88,67 @@ func Detect(region string) string {
 func CPUModel() string {
 	_, model := readCPUVendorAndModel(cpuinfoPath)
 	return model
+}
+
+// CPUFeatureDigest returns a stable 16-hex-character digest of this host's
+// exposed CPU feature flags, or "" if /proc/cpuinfo is unreadable.
+//
+// Family and CPUModel both stop at the SKU, and that is not enough. CH's
+// --restore requires the target's CPUID to be a bitwise superset of the
+// source's, and two hosts can report an identical model name and an identical
+// microcode revision while still exposing different feature bits: firmware
+// settings, kernel mitigations and platform topology all move them
+// independently of the part number. Observed in the field on a same-model,
+// same-microcode pair that differed in `rdseed` — CPUID leaf 7, EBX bit 18,
+// which is precisely the leaf and register CH names when it refuses:
+//
+//	Detected incompatible CPUID entry: leaf=0x7 (subleaf=0x0), register='EBX',
+//	compatible_check='BitwiseSubset'
+//
+// The flags line is what the kernel decided to expose, which is the closest
+// cheap proxy for what CH will hand the guest. Sorted before hashing so the
+// kernel's ordering cannot change the digest, and deduplicated so a repeated
+// flag cannot either.
+func CPUFeatureDigest() string {
+	flags := readCPUFlags(cpuinfoPath)
+	if len(flags) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.Join(flags, " ")))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// readCPUFlags returns the first core's `flags` line, deduplicated and sorted.
+func readCPUFlags(path string) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "flags") {
+			continue
+		}
+		i := strings.Index(line, ":")
+		if i < 0 {
+			return nil
+		}
+		seen := map[string]struct{}{}
+		out := []string{}
+		for _, fl := range strings.Fields(line[i+1:]) {
+			if _, dup := seen[fl]; dup {
+				continue
+			}
+			seen[fl] = struct{}{}
+			out = append(out, fl)
+		}
+		sort.Strings(out)
+		return out
+	}
+	return nil
 }
 
 // cpuinfoPath is the source of CPU identity. Overridable in tests.

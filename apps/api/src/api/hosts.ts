@@ -733,6 +733,14 @@ const HeartbeatBody = z.object({
   // CH's --restore requires to match (family/microarch alone is too coarse:
   // same-microarch SKUs with different clocks die at resume on SetTscKhz).
   cpuModel: z.string().max(128).optional(),
+  // Digest of the host's exposed CPU feature flags. cpuModel pins the SKU, but
+  // CH's --restore needs the target's CPUID to be a bitwise SUPERSET of the
+  // source's, and two hosts can report the same model and the same microcode
+  // while differing in a feature bit (observed on a same-model pair that
+  // differed in rdseed — CPUID leaf 7 EBX bit 18, the exact leaf CH names when
+  // it refuses). Stamped into hosts.metadata.cpuFeatures on every beat, same
+  // in-place upgrade path as cpuModel.
+  cpuFeatures: z.string().max(64).optional(),
   // Org-secret DELIVERY wire version this agent implements AND has running.
   // The agent reports 0 until hydrateSecretLeases has cleared boot hardening
   // and loaded a sealing identity, because until then it cannot arm anything.
@@ -2241,6 +2249,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         md.peeringAt = new Date().toISOString();
       }
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
+      if (body.cpuFeatures  !== undefined) md.cpuFeatures  = body.cpuFeatures;
       // Per-VM cgroup isolation. Recorded always; enforced only when
       // PT_REQUIRE_CGROUP_ISOLATION=1 (default off: report first, flip the CP
       // env var after a day of fleet data — flipping back needs no host touch).

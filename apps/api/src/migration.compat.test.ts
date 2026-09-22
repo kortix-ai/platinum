@@ -151,3 +151,47 @@ describe('the predicate is symmetric in its verdict', () => {
     }
   });
 });
+
+// The gap this closes: family and cpuModel both stop at the SKU, but CH's
+// --restore requires the target's CPUID to be a bitwise SUPERSET of the
+// source's. Two hosts were observed reporting an identical model string AND an
+// identical microcode revision while differing in `rdseed` — CPUID leaf 7, EBX
+// bit 18, which is exactly the leaf and register CH names when it refuses.
+// Before this gate the pair looked compatible and the restore was scheduled,
+// killing the hypervisor ~2 ms in and surfacing as a downstream symptom in
+// whatever layer asked the missing guest a question.
+describe('same microarch, different CPU feature bits', () => {
+  const withFeats = (id: string, digest: string): CompatHost =>
+    ({ id, family: 'amd-siena-fr-par', region: 'fr-par', metadata: { cpuFeatures: digest } });
+
+  test('a differing feature digest is refused even within one microarch', () => {
+    const reason = migrationCompatReason(withFeats('src', 'aaaaaaaaaaaaaaaa'), withFeats('tgt', 'bbbbbbbbbbbbbbbb'));
+    expect(reason).toContain('cpu-feature migration refused');
+    expect(reason).toContain('aaaaaaaaaaaaaaaa');
+    expect(reason).toContain('bbbbbbbbbbbbbbbb');
+  });
+
+  test('a matching digest still migrates', () => {
+    expect(migrationCompatReason(withFeats('src', 'aaaaaaaaaaaaaaaa'), withFeats('tgt', 'aaaaaaaaaaaaaaaa'))).toBeNull();
+  });
+
+  // Unknown is NOT treated as a refusal here, unlike family. This digest is new;
+  // reading absence as incompatibility would ground every stopped sandbox on a
+  // fleet the moment it ships, before any agent has reported one. Unknown must
+  // therefore be exactly as permissive as the day before it existed.
+  test('an unreported digest on either side falls through to the family gate', () => {
+    expect(migrationCompatReason(host('src', 'amd-siena-fr-par'), withFeats('tgt', 'aaaaaaaaaaaaaaaa'))).toBeNull();
+    expect(migrationCompatReason(withFeats('src', 'aaaaaaaaaaaaaaaa'), host('tgt', 'amd-siena-fr-par'))).toBeNull();
+    expect(migrationCompatReason(host('src', 'amd-siena-fr-par'), host('tgt', 'amd-siena-fr-par'))).toBeNull();
+  });
+
+  // A cross-microarch pair must still fail on microarch, not silently pass into
+  // the feature check and produce the wrong remediation.
+  test('a cross-microarch pair is still refused on microarch first', () => {
+    const reason = migrationCompatReason(
+      { id: 'src', family: 'intel-haswell-fr-par', region: 'fr-par', metadata: { cpuFeatures: 'aaaaaaaaaaaaaaaa' } },
+      { id: 'tgt', family: 'amd-siena-fr-par', region: 'fr-par', metadata: { cpuFeatures: 'aaaaaaaaaaaaaaaa' } },
+    );
+    expect(reason).toContain('cross-microarch migration refused');
+  });
+});

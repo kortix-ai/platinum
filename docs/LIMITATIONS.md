@@ -209,6 +209,46 @@ fresh. Note that guest `CLOCK_MONOTONIC` and `/proc/sys/kernel/random/boot_id`
 are both unchanged across a memory restore, so neither can be used to detect
 that one happened.
 
+### A stopped sandbox can only resume on a CPU-compatible host
+
+`stop` writes a Cloud Hypervisor memory image. Restoring one validates the
+target CPU against the source: CH walks the saved CPUID leaves and requires the
+target to be a **bitwise superset**. If the target is missing even one feature
+bit the source had, the restore is refused and the hypervisor exits before the
+guest runs.
+
+```
+ERROR arch/src/x86_64/mod.rs -- Detected incompatible CPUID entry:
+      leaf=0x7 (subleaf=0x0), register='EBX', compatible_check='BitwiseSubset'
+ERROR vmm/src/lib.rs -- VM Restore failed:
+      Restore(MigrateReceive(Error checking cpu feature compatibility:
+      CpuidCheckCompatibility))
+```
+
+**An identical CPU model is not sufficient.** Reproduced across two hosts
+reporting the same model string *and* the same microcode revision, which still
+differed in their exposed feature sets — one advertised `rdseed` (CPUID leaf 7,
+EBX bit 18, the exact bit named above) and the other did not. Firmware
+settings, kernel mitigations and platform topology all move these bits
+independently of the part number.
+
+The placement guard for this case pins a stop-snap restore to the source host's
+*family*, which is derived from the model string. That check passes for two
+hosts of the same model, so a resume can still be scheduled onto a host whose
+restore is guaranteed to fail. A homogeneous fleet never sees this; a fleet
+assembled from more than one batch can.
+
+**The failure does not name itself.** CH exits roughly two milliseconds into
+the restore, so the guest never exists. Everything layered above it then
+reports its own downstream symptom against a VM that is not there — a volume
+attachment replay, for example, reports that guest cleanup could not be
+confirmed. The hypervisor log is the only place the real cause appears, so read
+`ch.log` in the sandbox's jail directory before believing a higher-level error.
+
+Operationally: keep hosts that may exchange stopped sandboxes on matched CPU
+configuration, and treat "same model" as a starting point rather than proof.
+A cold boot is unaffected — it builds fresh CPUID state and can run anywhere.
+
 ### Cloud Hypervisor v52 device-restore bugs (why some semantics are disk-only)
 
 Three faces of one upstream defect family, all reproduced in vivo:

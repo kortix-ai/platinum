@@ -229,6 +229,33 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
       `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +
       `CPUID. Pick a ${a} target.`;
   }
+  // Same microarch is still not the same CPUID. CH's --restore requires the
+  // target's leaves to be a bitwise SUPERSET of the source's, and two hosts can
+  // report an identical model AND an identical microcode while exposing
+  // different feature bits — firmware settings, kernel mitigations and topology
+  // all move them independently of the part number. Observed on a same-model,
+  // same-microcode pair differing in `rdseed`: CPUID leaf 7, EBX bit 18, which
+  // is the exact leaf and register CH names when it refuses.
+  //
+  // Deliberately NOT symmetric with the family gate above: an unknown digest on
+  // either side falls through to today's behaviour rather than refusing. family
+  // treats unknown as a refusal because it has always been the only CPUID
+  // evidence there is, whereas this digest is new — reading it as a refusal
+  // would ground every stopped sandbox on a fleet the moment this ships, before
+  // a single agent has reported one. Known-and-different is refused; unknown is
+  // no worse than the day before.
+  const feats = (h: CompatHost): string =>
+    String((h.metadata as { cpuFeatures?: unknown } | null)?.cpuFeatures ?? '').trim();
+  const fa = feats(src);
+  const fb = feats(tgt);
+  if (fa && fb && fa !== fb) {
+    return `cpu-feature migration refused: source ${src.id} and target ${tgt.id} share microarch ${a} ` +
+      `but expose different CPU feature sets (src=${fa} tgt=${fb}). CH /restore requires the target's ` +
+      `CPUID to be a bitwise superset of the source's, and an identical model string does not imply ` +
+      `identical feature bits. Restoring anyway fails at VM restore with CpuidCheckCompatibility, which ` +
+      `kills the hypervisor before the guest exists — so every layer above it reports a downstream ` +
+      `symptom instead of this cause. Pick a target whose feature digest matches ${fa}.`;
+  }
   return null;
 }
 

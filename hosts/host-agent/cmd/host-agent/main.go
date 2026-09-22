@@ -116,7 +116,13 @@ var (
 	// all of which CH's --restore requires to match. family alone (microarch)
 	// is too coarse — two Haswell SKUs with different clocks fail at resume.
 	hostCpuModel = family.CPUModel()
-	publicIP     = envOr("PUBLIC_IP", "")
+	// Digest of the exposed CPU feature flags. Model and family both stop at
+	// the SKU, and CH's --restore needs more than that: it requires the
+	// target's CPUID to be a bitwise superset of the source's. Two hosts can
+	// report the same model AND the same microcode and still differ in a
+	// feature bit, which is refused at restore with CpuidCheckCompatibility.
+	hostCpuFeatures = family.CPUFeatureDigest()
+	publicIP        = envOr("PUBLIC_IP", "")
 	// Private-network IP (optional). When set (e.g. a Scaleway Private Network /
 	// vSwitch / VPC interface), the CP prefers it for the :18048 control-plane RPC
 	// path — lower latency, no public egress, isolated. Empty = CP uses publicIP,
@@ -1534,7 +1540,7 @@ func register() (string, error) {
 		// true at register.
 		"casTrashV": cas.TrashWireVersion,
 		"metadata": map[string]any{
-			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
+			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel, "cpuFeatures": hostCpuFeatures,
 			// Network-policy wire version this agent enforces. The control plane
 			// refuses to place a sandbox carrying a v2 policy (domain rules or a
 			// request transform) on a host that does not advertise it.
@@ -1728,6 +1734,12 @@ func heartbeatLoop(ctx context.Context) {
 			// field existed populates hosts.metadata.cpuModel on its next tick.
 			if hostCpuModel != "" {
 				body["cpuModel"] = hostCpuModel
+			}
+			// Same in-place upgrade path for the CPU feature digest. Sent on every
+			// beat so a fleet upgraded after this field existed classifies itself
+			// without operator action, exactly as family and cpuModel do.
+			if hostCpuFeatures != "" {
+				body["cpuFeatures"] = hostCpuFeatures
 			}
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
