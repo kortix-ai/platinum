@@ -27,10 +27,13 @@ export const JUICEFS_USAGE_BATCH_WIRE_VERSION = 1;
 // file operations confined to one volume's `live` directory. v2 adds the
 // mpu-* multipart upload operations. The gateway is additive, so it is gated
 // on a MINIMUM version per operation: a v1 host keeps serving single-request
-// transfers while the fleet rolls to v2.
-export const JUICEFS_FILE_GATEWAY_WIRE_VERSION = 2;
+// transfers while the fleet rolls to v2. v3 serves the /v2 volumes API:
+// volume create/resize/delete, recursive listing, ranged reads, multi-source
+// copy and create-only batch uploads; every /v2 operation requires it.
+export const JUICEFS_FILE_GATEWAY_WIRE_VERSION = 3;
 export const JUICEFS_FILE_GATEWAY_MIN_WIRE_VERSION = 1;
 export const JUICEFS_FILE_GATEWAY_MULTIPART_WIRE_VERSION = 2;
+export const JUICEFS_FILE_GATEWAY_VOLUMES_V2_WIRE_VERSION = 3;
 
 const Hash = /^[0-9a-f]{64}$/;
 

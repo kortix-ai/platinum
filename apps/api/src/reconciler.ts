@@ -82,6 +82,7 @@ import { revokeOrphanedOpeningSharedVolumeGateways } from './sharedVolumeWriteGa
 import { dispatchPendingJuicefsAttachments, reconcileJuicefsEmergencyWriteLock, reconcileJuicefsManualAttachTransportFences, MANUAL_ATTACH_TRANSPORT_FENCE_ERROR, lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
 import { reapJuicefsUploadSessions } from './api/juicefsVolumeUploads';
+import { reconcileVolumeGatewayOps } from './volumeGateway';
 import { validJuicefsCheckpointDrain } from './juicefsCheckpointProtocol';
 import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
 import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefsBootstrap, hostSupportsJuicefsSnapshots, hostSupportsJuicefsUsageBatch, juicefsBootstrapHostSqlGate, juicefsHostSqlGate, juicefsSnapshotHostSqlGate, juicefsUsageBatchHostSqlGate, JUICEFS_USAGE_BATCH_WIRE_VERSION } from './juicefsHostCapability';
@@ -5187,6 +5188,7 @@ export async function reconcileOrphanedVolumeAttachments(
 }
 
 let juicefsUploadReapInFlight = false;
+let volumeGatewayOpsInFlight = false;
 
 async function cycle(): Promise<void> {
   // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
@@ -5712,6 +5714,16 @@ async function cycle(): Promise<void> {
     void reapJuicefsUploadSessions()
       .catch((e) => console.warn(`[reconciler] juicefs upload reaper: ${String(e?.message ?? e)}`))
       .finally(() => { juicefsUploadReapInFlight = false; });
+  }
+
+  // Volumes v2: retry creates/resizes/deletes the host file gateway has not
+  // confirmed yet. Detached for the same reason: a slow host must not stall
+  // the cycle.
+  if (!volumeGatewayOpsInFlight) {
+    volumeGatewayOpsInFlight = true;
+    void Promise.allSettled([
+      reconcileVolumeGatewayOps().catch((e) => console.warn(`[reconciler] volume gateway ops: ${String(e?.message ?? e)}`)),
+    ]).finally(() => { volumeGatewayOpsInFlight = false; });
   }
 
   // Shared Volume deletion is explicitly asynchronous. The user-visible

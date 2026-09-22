@@ -133,13 +133,18 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
   orgId: string;
   namespace: string;
   op: 'put' | 'get' | 'stat' | 'list' | 'mkdir' | 'delete' | 'copy' | 'move' | 'archive-put' | 'archive-get'
-    | 'mpu-create' | 'mpu-part' | 'mpu-complete' | 'mpu-abort';
+    | 'mpu-create' | 'mpu-part' | 'mpu-complete' | 'mpu-abort'
+    // Wire version 3, the /v2 volumes API.
+    | 'volume-create' | 'volume-resize' | 'volume-delete'
+    | 'ls' | 'read' | 'rm' | 'cp' | 'entries' | 'part' | 'close' | 'abort';
   method: 'GET' | 'PUT' | 'POST' | 'DELETE';
   query?: Record<string, string | undefined>;
   body?: ReadableStream<Uint8Array> | null;
   contentLength?: number;
   /** Extra non-identity headers (e.g. x-pt-sha256 for a multipart part). */
   headers?: Record<string, string>;
+  /** Overrides the octet-stream content type of a body (e.g. JSON, a tar). */
+  contentType?: string;
   timeoutMs: number;
   /** Aborts the request too, e.g. an idle timer the caller renews. */
   signal?: AbortSignal;
@@ -158,7 +163,7 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
   };
   if (opts.contentLength !== undefined) {
     headers['x-pt-content-length'] = String(opts.contentLength);
-    headers['content-type'] = 'application/octet-stream';
+    headers['content-type'] = opts.contentType ?? 'application/octet-stream';
   }
   const tlsOpts = await vsockProxyTLSOpts();
   const ctl = new AbortController();
