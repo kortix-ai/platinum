@@ -82,6 +82,7 @@ import { revokeOrphanedOpeningSharedVolumeGateways } from './sharedVolumeWriteGa
 import { dispatchPendingJuicefsAttachments, reconcileJuicefsEmergencyWriteLock, reconcileJuicefsManualAttachTransportFences, MANUAL_ATTACH_TRANSPORT_FENCE_ERROR, lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
 import { reapJuicefsUploadSessions } from './api/juicefsVolumeUploads';
+import { reapVolumeBatchUploads } from './api/v2/volumeUploads';
 import { reconcileVolumeGatewayOps } from './volumeGateway';
 import { validJuicefsCheckpointDrain } from './juicefsCheckpointProtocol';
 import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
@@ -5717,12 +5718,13 @@ async function cycle(): Promise<void> {
   }
 
   // Volumes v2: retry creates/resizes/deletes the host file gateway has not
-  // confirmed yet. Detached for the same reason: a slow host must not stall
-  // the cycle.
+  // confirmed yet, and expire/clean batch upload sessions. Detached for the
+  // same reason: a slow host must not stall the cycle.
   if (!volumeGatewayOpsInFlight) {
     volumeGatewayOpsInFlight = true;
     void Promise.allSettled([
       reconcileVolumeGatewayOps().catch((e) => console.warn(`[reconciler] volume gateway ops: ${String(e?.message ?? e)}`)),
+      reapVolumeBatchUploads().catch((e) => console.warn(`[reconciler] volume upload reaper: ${String(e?.message ?? e)}`)),
     ]).finally(() => { volumeGatewayOpsInFlight = false; });
   }
 

@@ -4,8 +4,8 @@
 // with the resource once it is done, or 202 with the same resource in a
 // transitional status when it has not finished within the inline wait; the
 // caller then polls the resource. Every failure is one of ten codes
-// (volumeErrors.ts). The file routes stream through the host file gateway
-// (volumeGateway.ts); nothing is buffered in the control plane.
+// (volumeErrors.ts). The file and upload routes stream through the host file
+// gateway (volumeGateway.ts); nothing is buffered in the control plane.
 
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -27,6 +27,7 @@ import {
   admitCreate, admitDelete, admitMount, admitResize, admitRestore, admitSnapshot, admitSnapshotDelete, admitUnmount, findLiveMounts,
   assertVolumesEnabled, reloadMount, reloadSnapshot, reloadVolume, renameVolume, resolveVolumeRef,
 } from './volumeLifecycle';
+import { volumeUploadsRoute } from './volumeUploads';
 
 type Env = { Variables: { auth: AuthCtx; volume: Volume } };
 
@@ -336,7 +337,10 @@ export const volumesV2Route = new Hono<Env>()
     if (!settled || settled.deletedAt) return c.body(null, 204);
     if (settled.state === 'failed') throw v2.internal('the snapshot could not be deleted; retry');
     return c.json(publicV2Snapshot(settled), 202);
-  }));
+  }))
+
+  // 13-18. Batch uploads.
+  .route('/:ref/uploads', volumeUploadsRoute);
 
 /** The v2 route table, for the tenant isolation test. */
 export const V2_VOLUME_ROUTES = volumesV2Route.routes;
