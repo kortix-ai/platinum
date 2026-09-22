@@ -5183,6 +5183,19 @@ func handle(ctx context.Context, c hostCommand) {
 			result = r
 		}
 
+	case "volume.juicefs_root_recovery_false_alarm_retire":
+		var p juicefsRootRecoveryFalseAlarmRetireRequest
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid JuiceFS false-alarm retire payload"
+			break
+		}
+		r, err := retireJuiceFSRootRecoveryFalseAlarm(p)
+		if err != nil {
+			juicefsOperationErr, errMsg = err, err.Error()
+		} else {
+			result = r
+		}
+
 	case "volume.juicefs_transport_closure":
 		var p juicefsTransportClosureRequest
 		if err := json.Unmarshal(c.Payload, &p); err != nil {
