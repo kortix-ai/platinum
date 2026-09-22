@@ -23,6 +23,7 @@ import { getOrCreateJuicefsOperation, JuicefsFilesystemRecoveryFenceError, Juice
 import { assertJuicefsAttachLimitsInTransaction, JuicefsVolumeLimitError, juicefsVolumeLimitResponse, lockJuicefsVolumeOrgInTransaction } from '../juicefsVolumeQuota';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { sandboxVolumeMountPathCollision } from '../volumeMountPaths';
+import { dispatchPendingJuicefsAttachments } from '../juicefsAttachmentDispatch';
 import { validateGuestMountPath } from './volumes';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 
@@ -163,6 +164,18 @@ function stableGitId(prefix: 'jfgp' | 'jfgw' | 'vatt' | 'jfgcp' | 'jfgm', orgId:
 /** A tenant-local caller key cannot be allowed to become the global host
  * namespace name. This opaque, deterministic ID is only sent to a verified
  * host and stored in FKs; public routes keep using the org-scoped key. */
+/**
+ * The host reads every Git command's workspace generation as a canonical
+ * decimal string, the same spelling its durable receipts are written in.
+ * Sending the database integer makes the whole payload fail to parse, so the
+ * command is refused before it has done anything — for every Git command, not
+ * just the first. Convert once, here, rather than at each call site.
+ */
+export function juicefsGitWireGeneration(generation: number): string {
+  if (!Number.isSafeInteger(generation) || generation < 1) throw new Error('Git workspace generation is not a positive integer');
+  return String(generation);
+}
+
 export function juicefsGitInternalProjectId(orgId: string, projectKey: string): string {
   return stableGitId('jfgp', orgId, 'git_project', projectKey);
 }
@@ -339,6 +352,7 @@ export const juicefsGitWorkspacesRoute = new Hono<RouteEnv>()
         if (!ownedSandbox) throw new Error('sandbox_not_available');
         await assertJuicefsAttachLimitsInTransaction(tx, {
           orgId: volume.orgId, volumeId: volume.id, sandboxId: ownedSandbox.id, mode: 'rw',
+          mountPath: body.mount_path,
         });
         if (await sandboxVolumeMountPathCollision(tx, ownedSandbox.id, body.mount_path)) {
           throw new JuicefsVolumeLimitError('juicefs_mount_path_collision', 'mount path is already attached on this sandbox');
@@ -359,10 +373,17 @@ export const juicefsGitWorkspacesRoute = new Hono<RouteEnv>()
         if (!existingProject[0]) {
           const [admission] = await tx.select({
             count: sql<number>`count(*)::int`,
+            // A bigint sum arrives as a string, so it has to be made a number
+            // before it is added to anything: `+` on a string is concatenation,
+            // and the concatenated digits always exceed the aggregate ceiling.
+            // Left as text this refuses every org that already owns one Git
+            // project, whatever its real capacity.
             quotaBytes: sql<number>`coalesce(sum(${juicefsGitProjects.quotaBytes}), 0)::bigint`,
           }).from(juicefsGitProjects).where(and(eq(juicefsGitProjects.orgId, volume.orgId), isNull(juicefsGitProjects.deletedAt)));
           const maxAggregate = limits.juicefsGitProjectMaxTotalGiB * 1024 ** 3;
-          if (!admission || admission.count >= limits.juicefsGitProjectMaxCount || admission.quotaBytes + requestedProjectQuotaBytes > maxAggregate) throw new Error('project_quota_exhausted');
+          const reservedQuotaBytes = Number(admission?.quotaBytes ?? Number.NaN);
+          if (!admission || !Number.isSafeInteger(reservedQuotaBytes) || admission.count >= limits.juicefsGitProjectMaxCount
+            || reservedQuotaBytes + requestedProjectQuotaBytes > maxAggregate) throw new Error('project_quota_exhausted');
           await tx.insert(juicefsGitProjects).values({
             id: internalProjectId, orgId: volume.orgId, projectKey: body.project_id, defaultBranch: 'main', quotaBytes: requestedProjectQuotaBytes,
             inodeQuota: requestedProjectInodes, state: 'creating',
@@ -393,7 +414,7 @@ export const juicefsGitWorkspacesRoute = new Hono<RouteEnv>()
           retriedFailedProject = true;
         }
         if (existingProject[0] && project.state !== 'ready' && !retriedFailedProject) throw new Error('project_initializing');
-        const request = { workspaceId, attachmentId, projectId: project.id, projectQuotaBytes: project.quotaBytes, projectInodeQuota: project.inodeQuota, volumeId: volume.id, sandboxId: body.sandbox_id, branch, baseCommit: body.base_commit ?? null, actorId: who.id, workspaceGeneration: 1, clientRequest };
+        const request = { workspaceId, attachmentId, projectId: project.id, projectQuotaBytes: project.quotaBytes, projectInodeQuota: project.inodeQuota, volumeId: volume.id, sandboxId: body.sandbox_id, branch, baseCommit: body.base_commit ?? null, actorId: who.id, workspaceGeneration: juicefsGitWireGeneration(1), clientRequest };
         await tx.insert(volumeAttachments).values({ id: attachmentId, volumeId: volume.id, sandboxId: body.sandbox_id, hostId: host.id, mountPath: body.mount_path, subpath: `workspaces/${workspaceId}`, mode: 'rw', driver: 'juicefs', state: 'pending' });
         await tx.insert(juicefsGitWorkspaces).values({ id: workspaceId, orgId: volume.orgId, projectId: project.id, volumeId: volume.id, attachmentId, sandboxId: body.sandbox_id, branch, baseCommit: request.baseCommit, state: 'creating', hostId: host.id, generation: 1 });
         const created = await getOrCreateJuicefsOperation(tx, { orgId: volume.orgId, kind: 'git_workspace_create', idempotencyKey: key, request, volumeId: volume.id, hostId: host.id, gitWorkspaceId: workspaceId, gitProjectId: project.id });
@@ -413,6 +434,14 @@ export const juicefsGitWorkspacesRoute = new Hono<RouteEnv>()
       const response = operationError(c, error); if (response) return response; throw error;
     }
     if (!result) throw new Error('Git workspace operation was not persisted');
+    // Dispatch this workspace's own attachment now. The public attach route
+    // publishes its host command inside its admission transaction; leaving a
+    // Git worktree's attachment to the next reconciler pass adds a whole cycle
+    // of latency to every create before anything reaches a host. This is the
+    // same dispatcher the reconciler runs, narrowed to the attachment just
+    // admitted, so the reconciler stays the recovery path if this never runs.
+    try { await dispatchPendingJuicefsAttachments(1, attachmentId); }
+    catch (error) { console.warn(`[juicefs-git] workspace ${workspaceId} attachment dispatch deferred to the reconciler: ${(error as Error).message}`); }
     await audit(c, 'juicefs_git.workspace_create', { resourceType: 'juicefs_git_workspace', resourceId: result.gitWorkspaceId, metadata: { operation_id: result.id, project_id: body.project_id, volume_id: volume.id } });
     return c.json({ workspace_id: result.gitWorkspaceId, operation: publicOperation(result) }, result.state === 'succeeded' ? 200 : 202);
   })
@@ -724,7 +753,7 @@ juicefsGitWorkspacesRoute
         const priorOperation = await gitReplayOperation(tx, workspace.orgId, 'git_checkpoint', key, clientRequest);
         if (priorOperation) { operation = priorOperation; return; }
         if (!['ready', 'conflicted'].includes(workspace.state) || workspace.generation !== target.workspace.generation) throw new Error('workspace_not_ready');
-        const request = { workspaceId: workspace.id, projectId: workspace.projectId, projectQuotaBytes: target.project.quotaBytes, projectInodeQuota: target.project.inodeQuota, volumeId: workspace.volumeId, sandboxId: workspace.sandboxId, branch: workspace.branch, checkpointId, expectedHead: body.expected_head ?? workspace.headCommit ?? null, actorId: who.id, message: body.message, workspaceGeneration: workspace.generation, clientRequest };
+        const request = { workspaceId: workspace.id, projectId: workspace.projectId, projectQuotaBytes: target.project.quotaBytes, projectInodeQuota: target.project.inodeQuota, volumeId: workspace.volumeId, sandboxId: workspace.sandboxId, branch: workspace.branch, checkpointId, expectedHead: body.expected_head ?? workspace.headCommit ?? null, actorId: who.id, message: body.message, workspaceGeneration: juicefsGitWireGeneration(workspace.generation), clientRequest };
         const created = await getOrCreateJuicefsOperation(tx, { orgId: workspace.orgId, kind: 'git_checkpoint', idempotencyKey: key, request, volumeId: workspace.volumeId, hostId: target.host.id, gitWorkspaceId: workspace.id, gitProjectId: workspace.projectId });
         if (!created.created) { operation = created.row; return; }
         await tx.insert(juicefsGitCheckpoints).values({ id: checkpointId, orgId: workspace.orgId, projectId: workspace.projectId, workspaceId: workspace.id, operationId: created.row.id, branch: workspace.branch, message: body.message, actorUserId: who.userId, actorType: who.type, state: 'creating' });
@@ -769,7 +798,7 @@ juicefsGitWorkspacesRoute
         if (priorOperation) { operation = priorOperation; return; }
         const [checkpoint] = await tx.select().from(juicefsGitCheckpoints).where(and(eq(juicefsGitCheckpoints.id, body.checkpoint_id), eq(juicefsGitCheckpoints.workspaceId, target.workspace.id), eq(juicefsGitCheckpoints.orgId, auth.orgId), eq(juicefsGitCheckpoints.state, 'ready'), isNull(juicefsGitCheckpoints.deletedAt))).limit(1).for('update');
         if (!checkpoint || !checkpoint.commit || !checkpoint.tree || !['ready', 'conflicted'].includes(workspace.state)) throw new Error('checkpoint_not_found');
-        const request = { workspaceId: workspace.id, projectId: workspace.projectId, projectQuotaBytes: target.project.quotaBytes, projectInodeQuota: target.project.inodeQuota, volumeId: workspace.volumeId, sandboxId: workspace.sandboxId, branch: workspace.branch, checkpointId: checkpoint.id, commit: checkpoint.commit, tree: checkpoint.tree, expectedHead: body.expected_head ?? workspace.headCommit ?? null, actorId: who.id, workspaceGeneration: workspace.generation, clientRequest };
+        const request = { workspaceId: workspace.id, projectId: workspace.projectId, projectQuotaBytes: target.project.quotaBytes, projectInodeQuota: target.project.inodeQuota, volumeId: workspace.volumeId, sandboxId: workspace.sandboxId, branch: workspace.branch, checkpointId: checkpoint.id, commit: checkpoint.commit, tree: checkpoint.tree, expectedHead: body.expected_head ?? workspace.headCommit ?? null, actorId: who.id, workspaceGeneration: juicefsGitWireGeneration(workspace.generation), clientRequest };
         const created = await getOrCreateJuicefsOperation(tx, { orgId: workspace.orgId, kind: 'git_restore', idempotencyKey: key, request, volumeId: workspace.volumeId, hostId: target.host.id, gitWorkspaceId: workspace.id, gitProjectId: workspace.projectId });
         if (!created.created) { operation = created.row; return; }
         const commandId = await enqueueHostCommand({ hostId: target.host.id, sandboxId: null, op: 'volume.juicefs_git_restore', payload: { ...request, organizationId: workspace.orgId, namespaceFingerprint: target.fingerprint, operationId: created.row.id } }, tx);
@@ -821,7 +850,7 @@ juicefsGitWorkspacesRoute
         // timestamp in the host operation identity: it would make a lost
         // response unreplayable, and the hidden host mapping needs only the
         // retained/deleted state, not the tenant's retention policy.
-        const request = { workspaceId: workspace.id, projectId: workspace.projectId, projectQuotaBytes: target.project.quotaBytes, projectInodeQuota: target.project.inodeQuota, volumeId: workspace.volumeId, sandboxId: workspace.sandboxId, branch: workspace.branch, actorId: who.id, workspaceGeneration: workspace.generation, purge, clientRequest };
+        const request = { workspaceId: workspace.id, projectId: workspace.projectId, projectQuotaBytes: target.project.quotaBytes, projectInodeQuota: target.project.inodeQuota, volumeId: workspace.volumeId, sandboxId: workspace.sandboxId, branch: workspace.branch, actorId: who.id, workspaceGeneration: juicefsGitWireGeneration(workspace.generation), purge, clientRequest };
         const created = await getOrCreateJuicefsOperation(tx, { orgId: workspace.orgId, kind: 'git_workspace_delete', idempotencyKey: key, request, volumeId: workspace.volumeId, hostId: target.host.id, gitWorkspaceId: workspace.id, gitProjectId: workspace.projectId });
         if (!created.created) { operation = created.row; return; }
         // First converge the exact guest attachment to detached. A Git
@@ -1149,7 +1178,7 @@ export async function reconcileJuicefsGitWorkspaceRetention(limit = 25): Promise
       const request = {
         workspaceId: workspace.id, projectId: workspace.projectId, projectQuotaBytes: project.quotaBytes,
         projectInodeQuota: project.inodeQuota, volumeId: workspace.volumeId, sandboxId: workspace.sandboxId,
-        branch: workspace.branch, actorId: 'system', workspaceGeneration: workspace.generation,
+        branch: workspace.branch, actorId: 'system', workspaceGeneration: juicefsGitWireGeneration(workspace.generation),
         purge: true, clientRequest: { workspaceId: workspace.id, retentionExpiry: true },
       };
       const created = await getOrCreateJuicefsOperation(tx, {
@@ -1182,7 +1211,14 @@ export async function reconcileJuicefsGitProjectUsage(limit = 20): Promise<numbe
     eq(juicefsGitProjects.state, 'ready'), isNull(juicefsGitProjects.deletedAt),
     isNull(juicefsGitProjects.usageOperationId),
     sql`(${juicefsGitProjects.usageReconciledAt} IS NULL OR ${juicefsGitProjects.usageReconciledAt} < NOW() - INTERVAL '15 minutes')`,
-  )).orderBy(juicefsGitProjects.usageReconciledAt).limit(Math.min(Math.max(limit, 0), 50));
+    // NULLS FIRST for the same reason as the volume sampler
+    // (reconciler.reconcileScheduledJuicefsUsage): a NULL usage_reconciled_at is
+    // "never observed", i.e. the oldest a project can be, and Postgres' default
+    // ASC NULLS LAST sorted exactly those to the back of the queue. Milder here
+    // than for volumes — this drains up to 50 per cycle rather than 1 — but the
+    // priority was still inverted.
+  )).orderBy(sql`${juicefsGitProjects.usageReconciledAt} ASC NULLS FIRST`)
+    .limit(Math.min(Math.max(limit, 0), 50));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
   let scheduled = 0;
   for (const candidate of candidates) {

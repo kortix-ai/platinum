@@ -305,7 +305,15 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 //
 // Idempotent. Safe to retry. Concurrent calls on the same sandbox are
 // serialized inside casMat via singleflight on the id parameter.
-func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) (retErr error) {
+func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) error {
+	return downloadVMDirFromS3WithLifecycle(ctx, sandboxID, jailDir, refs, false, false, false)
+}
+
+func downloadVMDirFromS3Background(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) error {
+	return downloadVMDirFromS3WithLifecycle(ctx, sandboxID, jailDir, refs, false, false, true)
+}
+
+func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir string, refs SnapRefs, lifecycleHeld, allowReplacement, background bool) (retErr error) {
 	timing := newResumePhaseRecorder("stop_snapshot_fetch", sandboxID, "preflight")
 	timing.mode = "cas_tiered"
 	timing.setLogicalBytes("rootfs", refs.RootfsSizeBytes)
@@ -316,6 +324,50 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		timing.markFailurePhase("descriptor_preflight")
 		return err
 	}
+	if !refs.HasRootfs() && !refs.HasMemory() {
+		return fmt.Errorf("refs empty: no rootfs and no memory pointer")
+	}
+	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir jail: %w", err)
+	}
+	var observed localStopSnapshotObservation
+	if lifecycleHeld {
+		if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+			return fmt.Errorf("recover prior snapshot publication: %w", err)
+		}
+		if stopSnapshotMatchesRefs(jailDir, refs) {
+			warmOneSnapshot(filepath.Join(jailDir, "stop-snap"))
+			return nil
+		}
+		observed = observeLocalStopSnapshot(jailDir)
+	} else {
+		unlock := lockSnapLifecycle(sandboxID)
+		if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+			unlock()
+			return fmt.Errorf("recover prior snapshot publication: %w", err)
+		}
+		if stopSnapshotMatchesRefs(jailDir, refs) {
+			warmOneSnapshot(filepath.Join(jailDir, "stop-snap"))
+			unlock()
+			return nil
+		}
+		observed = observeLocalStopSnapshot(jailDir)
+		unlock()
+	}
+	if casMat == nil || s3Client == nil {
+		return fmt.Errorf("s3/cas not configured on this host")
+	}
+	// The lifecycle lock may be held by sandbox.start. Every other download
+	// releases its lifecycle observation before taking this gate and releases the
+	// gate before publication re-enters lifecycle, establishing lifecycle ->
+	// heavy as the only nested order and keeping local fast paths off the gate.
+	heavyOpsGate.acquire(background)
+	heavyHeld := true
+	defer func() {
+		if heavyHeld {
+			heavyOpsGate.release(background)
+		}
+	}()
 	timing.begin("descriptor_fetch")
 	descriptor, err := fetchAndValidateResumeDescriptor(ctx, sandboxID, refs)
 	if err != nil {
@@ -325,17 +377,12 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	rootfsManifestSHA := descriptor.Rootfs.ManifestSHA256
 	memoryManifestSHA := descriptor.Memory.ManifestSHA256
 	sidecarSHA := descriptor.Sidecar.SHA256
-
-	if casMat == nil || s3Client == nil {
-		return fmt.Errorf("s3/cas not configured on this host")
+	candidateDir, err := newSnapshotRestoreCandidate(jailDir, refs.Generation)
+	if err != nil {
+		return fmt.Errorf("create restore candidate: %w", err)
 	}
-	if !refs.HasRootfs() && !refs.HasMemory() {
-		return fmt.Errorf("refs empty: no rootfs and no memory pointer")
-	}
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir jail: %w", err)
-	}
-	snapDir := filepath.Join(jailDir, "stop-snap")
+	defer removeRestoreCandidateUnlessJournaled(jailDir, candidateDir)
+	snapDir := filepath.Join(candidateDir, "stop-snap")
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir snap: %w", err)
 	}
@@ -388,13 +435,17 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	}
 	errs := make(chan ferr, 2)
 	pending := 0
+	var rootfsStats, memoryStats cas.MaterializeStats
 
 	if refs.HasRootfs() {
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.MaterializePinnedFrom(ctx, refsBucket(refs), sandboxID+":rootfs", refs.RootfsManifestKey,
-				filepath.Join(jailDir, "rootfs.ext4"), refs.RootfsSizeBytes, rootfsManifestSHA)
+			err := casMat.MaterializeWith(ctx, cas.MaterializeRequest{
+				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
+				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
+				ManifestSHA256: rootfsManifestSHA, Stats: &rootfsStats,
+			})
 			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
 		}()
 	}
@@ -402,8 +453,11 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.MaterializePinnedFrom(ctx, refsBucket(refs), sandboxID+":memory", refs.MemManifestKey,
-				filepath.Join(snapDir, "memory-ranges"), refs.MemSizeBytes, memoryManifestSHA)
+			err := casMat.MaterializeWith(ctx, cas.MaterializeRequest{
+				Bucket: refsBucket(refs), TemplateID: sandboxID + ":memory", ManifestS3Key: refs.MemManifestKey,
+				RootfsPath: filepath.Join(snapDir, "memory-ranges"), ExpectedSize: refs.MemSizeBytes,
+				ManifestSHA256: memoryManifestSHA, Stats: &memoryStats,
+			})
 			materializeMS := time.Since(phaseAt).Milliseconds()
 			var prefaultMS int64
 			if err == nil {
@@ -428,9 +482,16 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	}
 	var firstErr *ferr
 	for i := 0; i < pending; i++ {
+		// The <-errs receive is the happens-before edge for rootfsStats /
+		// memoryStats: each goroutine above finishes its MaterializeWith call
+		// (which fills in its stats out-param) strictly before sending on
+		// errs, so reading the corresponding stats value here is race-free.
 		fe := <-errs
 		timing.setPhaseMS(fe.name+"_materialize", time.Duration(fe.materializeMS)*time.Millisecond)
-		if fe.name == "memory" {
+		if fe.name == "rootfs" {
+			timing.setTierStats("rootfs", &rootfsStats)
+		} else {
+			timing.setTierStats("memory", &memoryStats)
 			timing.setPhaseMS("memory_pagecache_warm", time.Duration(fe.prefaultMS)*time.Millisecond)
 		}
 		if fe.err != nil && firstErr == nil {
@@ -443,6 +504,40 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		return fmt.Errorf("%s materialize: %w", firstErr.name, firstErr.err)
 	}
 	timing.activePhase = ""
+	if err := validateStagedSnapshot(candidateDir, refs, rootfsManifestSHA, memoryManifestSHA, timing); err != nil {
+		timing.markFailurePhase("staged_validation")
+		return fmt.Errorf("staged snapshot validation: %w", err)
+	}
+	heavyOpsGate.release(background)
+	heavyHeld = false
+
+	if !lifecycleHeld {
+		unlock := lockSnapLifecycle(sandboxID)
+		defer unlock()
+	}
+	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+		timing.markFailurePhase("transaction_recovery")
+		return fmt.Errorf("recover prior snapshot publication: %w", err)
+	}
+	if snapshotSandboxRunning(sandboxID, jailDir) {
+		return errors.New("refusing to publish a restored snapshot while the sandbox is running")
+	}
+	if stopSnapshotMatchesRefs(jailDir, refs) {
+		return nil
+	}
+	if !allowReplacement && !sameLocalStopSnapshot(observed, observeLocalStopSnapshot(jailDir)) {
+		return errors.New("local stop snapshot changed while this generation downloaded; refusing stale publication")
+	}
+	if err := publishStagedSnapshot(jailDir, candidateDir, refs); err != nil {
+		rollbackErr := recoverSnapshotRestoreTransaction(sandboxID, jailDir)
+		if rollbackErr != nil {
+			return fmt.Errorf("publish restored snapshot: %v (rollback failed: %w)", err, rollbackErr)
+		}
+		return fmt.Errorf("publish restored snapshot: %w", err)
+	}
+	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+		return fmt.Errorf("finalize restored snapshot publication: %w", err)
+	}
 
 	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB",
 		sandboxID, time.Since(t0).Milliseconds(),
@@ -637,7 +732,16 @@ func untarBytesInto(body []byte, destDir string) error {
 			return fmt.Errorf("close %s: %w", out, err)
 		}
 	}
-	return nil
+	if len(seen) != len(sidecarFileNames) {
+		missing := make([]string, 0, len(sidecarFileNames)-len(seen))
+		for _, name := range sidecarFileNames {
+			if _, ok := seen[name]; !ok {
+				missing = append(missing, name)
+			}
+		}
+		return fmt.Errorf("sidecar tar missing required entries: %s", strings.Join(missing, ", "))
+	}
+	return validateResumeSidecarDir(cleanDest)
 }
 
 // isUnder reports whether `child` is inside (or equal to) `parent`.
@@ -779,4 +883,25 @@ func postPrefaultRAMDiscarded(sandboxID string, ramMb int, budgetS, waitedS int,
 	return postJSON(path, map[string]any{
 		"ramMb": ramMb, "budgetS": budgetS, "waitedS": waitedS, "cause": cause,
 	}, nil)
+}
+
+// postJuiceFSTransportEvent rides the same endpoint deliberately.
+//
+// It is already in hostConfinement.ts ALLOWED, and a new host->CP route that is
+// not in that list 403s silently -- which is how a previous fix shipped dead.
+// The endpoint's contract is "this stop/start did something to the guest's
+// memory or transport that the tenant will notice and nothing else records", and
+// these causes are exactly that. The CP maps `cause` to the event kind, so the
+// two JuiceFS causes below land as juicefs_memory_image_discarded (warn) and
+// juicefs_transport_poisoned (error) rather than as prefault_ram_discarded.
+//
+// It is the generic "guest state changed underneath the tenant" poster, not a
+// JuiceFS-only one: snapshot-state-quarantined (stop_snapshot_sweep.go) uses the
+// same endpoint through transportEventPath.
+func postJuiceFSTransportEvent(sandboxID, cause, detail string) error {
+	return postJSON(transportEventPath(sandboxID), map[string]any{"cause": cause, "detail": detail}, nil)
+}
+
+func transportEventPath(sandboxID string) string {
+	return fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/prefault-ram-discarded", hostID, sandboxID)
 }

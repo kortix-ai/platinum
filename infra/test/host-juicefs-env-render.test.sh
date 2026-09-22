@@ -6,7 +6,7 @@ fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir -p "$fixture/infra" "$fixture/apps/api/node_modules/.bin"
 cp "$ROOT/infra/env.sh" "$fixture/infra/env.sh"
-touch "$fixture/apps/api/.env.dev" "$fixture/apps/api/.env.staging"
+touch "$fixture/apps/api/.env.dev" "$fixture/apps/api/.env.staging" "$fixture/apps/api/.env.prod"
 cat >"$fixture/apps/api/node_modules/.bin/dotenvx" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$PT_TEST_ENV_JSON"
@@ -140,4 +140,65 @@ if run "$full" staging "$fixture/nondev.env" >/dev/null 2>&1; then
   exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# Metadata backup carrier keys. Without these the backup can never be turned on
+# through the supported path: the renderer drops unknown keys and the carrier
+# validator refuses them outright, so a feature flag that is not plumbed here is
+# a feature that exists only in git.
+# ---------------------------------------------------------------------------
+with_backup=$(printf '%s' "$full" | sed 's/}$/,"PT_JUICEFS_META_BACKUP_ENABLED":"1","PT_JUICEFS_META_BACKUP_PREFIX":"platinum-dev-meta-backups","PT_JUICEFS_META_BACKUP_RETENTION_DAYS":"30","PT_JUICEFS_META_BACKUP_RETENTION_MIN":"14"}/')
+backup_out="$fixture/backup.env"
+run "$with_backup" dev "$backup_out"
+grep -qx 'PT_JUICEFS_META_BACKUP_ENABLED=1' "$backup_out"
+grep -qx 'PT_JUICEFS_META_BACKUP_PREFIX=platinum-dev-meta-backups' "$backup_out"
+grep -qx 'PT_JUICEFS_META_BACKUP_RETENTION_DAYS=30' "$backup_out"
+grep -qx 'PT_JUICEFS_META_BACKUP_RETENTION_MIN=14' "$backup_out"
+bash "$ROOT/infra/scripts/apply-host-juicefs-env.sh" --validate "$backup_out"
+
+# Which host takes the authoritative dump is a per-host designation, exactly
+# like PT_JUICEFS_BOOTSTRAP_OWNER. A fleet-wide carrier that named an owner
+# would make every host take the same dump.
+owner_in_shared=$(printf '%s' "$full" | sed 's/}$/,"PT_JUICEFS_META_BACKUP_OWNER":"1"}/')
+if run "$owner_in_shared" dev "$fixture/owner.env" >/dev/null 2>&1; then
+  echo 'metadata backup owner unexpectedly accepted in the shared carrier' >&2
+  exit 1
+fi
+
+# A backup inside the namespace it describes shares that namespace's blast
+# radius, which is the entire reason it is written somewhere else.
+nested=$(printf '%s' "$full" | sed 's/}$/,"PT_JUICEFS_META_BACKUP_ENABLED":"1","PT_JUICEFS_META_BACKUP_PREFIX":"platinum-dev\/meta-backups"}/')
+if run "$nested" dev "$fixture/nested.env" >/dev/null 2>&1; then
+  echo 'metadata backup prefix nested inside the object-data prefix unexpectedly rendered' >&2
+  exit 1
+fi
+
+# And a retention floor of zero would let a filesystem whose backups stopped
+# delete its own last good dump.
+no_floor=$(printf '%s' "$full" | sed 's/}$/,"PT_JUICEFS_META_BACKUP_ENABLED":"1","PT_JUICEFS_META_BACKUP_PREFIX":"platinum-dev-meta-backups","PT_JUICEFS_META_BACKUP_RETENTION_MIN":"0"}/')
+if run "$no_floor" dev "$fixture/nofloor.env" >/dev/null 2>&1; then
+  echo 'metadata backup retention floor of zero unexpectedly rendered' >&2
+  exit 1
+fi
+
+# The same renderer and on-host validator must accept each exact lane and
+# reject a carrier with another lane's DB or mount root.
+for spec in 'staging staging' 'prod production'; do
+  read -r profile environment <<< "$spec"
+  lane_json=$(printf '%s' "$full" | sed "s/development/$environment/g; s/juicefs_dev/juicefs_$profile/g; s@juicefs/dev@juicefs/$profile@g")
+  run "$lane_json" "$profile" "$fixture/$profile.env"
+  bash "$ROOT/infra/scripts/apply-host-juicefs-env.sh" --validate "$fixture/$profile.env"
+  for mismatch in db root; do
+    if [ "$mismatch" = db ]; then
+      bad=$(printf '%s' "$lane_json" | sed "s/juicefs_$profile?/juicefs_dev?/g")
+    else
+      bad=$(printf '%s' "$lane_json" | sed "s@juicefs/$profile@juicefs/dev@g")
+    fi
+    if run "$bad" "$profile" "$fixture/bad-lane.env" >/dev/null 2>&1; then
+      echo "accepted cross-lane $mismatch" >&2; exit 1
+    fi
+  done
+  if run "$lane_json" dev "$fixture/bad-profile.env" >/dev/null 2>&1; then
+    echo 'accepted cross-lane profile' >&2; exit 1
+  fi
+done
 printf 'host-juicefs-env-render: pass\n'

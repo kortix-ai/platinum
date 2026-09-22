@@ -44,6 +44,8 @@ export type HostEventKind =
   | 'probation_failed'       // a host in the fleet cannot boot a guest
   | 'stop_without_snapshot' // the stop force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT resume, and recovery is restoreLostStopSnap() from a fresh backup
   | 'prefault_ram_discarded' // a stop degraded to disk-only because the UFFD prefault was unconfirmed: the sandbox RESUMES fine (disk intact) but its process state is gone — NOT stop_without_snapshot, which is the unresumable case
+  | 'juicefs_memory_image_discarded' // a stop of a sandbox with a JuiceFS attachment degraded to disk-only because the guest could not be taken off its virtio-fs device before the snapshot. Same tenant-visible cost as prefault_ram_discarded (disk intact, process state gone) and a different operator response: this one names a storage transport, not a hypervisor build
+  | 'juicefs_transport_poisoned' // a start restored a guest whose virtio-fs binding was already dead and could not be re-probed. The memory image was DISCARDED, the attachment is `failed` in place, and the sandbox's next start cold-boots. Error severity: a tenant lost process state and a volume at the same time
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
@@ -67,6 +69,8 @@ export type HostEventKind =
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
   | 'build_retry'             // template.build_* reported a TRANSIENT failure (see buildRetry.ts) → re-enqueued on the same host, template stays 'building'
   | 'cmd_retry'               // any NON-build command was re-enqueued under a fresh id after a 'failed' completion with retry budget left. warn, never pages. Exists because a retry that later succeeds leaves no queryable trace otherwise: the command row is rewritten in place, so the failing attempt's error_message is gone and the terminal row reads 'done'. On 2026-08-29 a fleet-wide search for a backup failure signature that had demonstrably happened returned 0 rows.
+  | 'snapshot_state_quarantined' // the host moved a jail's rootfs.ext4 + stop-snap/ (or an orphan restore candidate holding an old-* backup) into .stop-snap-broken-<ns>/ after a restore transaction could not be trusted or rolled back. The next start fetches the published generation; the directory stays until the sandbox is deleted or an operator salvages it, and it is not in disk accounting or eviction
+  | 'snapshot_epoch_mismatch' // a sandbox.start that owns the lifecycle reported resuming a stop capture other than the row's current one. The start is still recorded (the VM is running and must stay visible); the event is the evidence that the resumed bytes may be older than the latest stop
   | 'build_failed_terminal'   // template.build_* failed terminally (deterministic) or exhausted BUILD_MAX_ATTEMPTS → template marked 'failed'
   | 'template_build_host_lost_retry' // reconciler: build's target host went 'lost' before claiming the command → re-enqueued on a fresh host
   | 'template_build_host_lost'       // reconciler: build's target host went 'lost' and no retry was possible/left → template terminalized to failed

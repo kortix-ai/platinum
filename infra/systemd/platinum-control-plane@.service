@@ -10,6 +10,15 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/platinum.env
+# Per-NODE overrides. /etc/platinum.env is rendered from ONE encrypted lane
+# profile onto EVERY node in CP_HOSTS (deploy-bundle.sh), so it cannot say
+# anything that differs between nodes of the same lane — and a second region's
+# control plane differs in exactly a handful of keys: PT_REGION, its own S3
+# endpoint/bucket/credentials, PT_PUBLIC_API_URL, PT_CP_PEER_ORIGINS. Those live
+# here, hand-managed on the box, read AFTER the profile so they win. Later files
+# override earlier ones (systemd.exec). Optional (-): an EU node has no such file
+# and behaves exactly as before. See docs/env-management.md "Per-node values".
+EnvironmentFile=-/etc/platinum/node.env
 # Per-color overrides (PT_HEALTH_PORT). Optional (-) so a missing file is fine.
 EnvironmentFile=-/etc/platinum/cp-%i.env
 WorkingDirectory=/opt/platinum/apps/api
@@ -78,7 +87,15 @@ StateDirectory=platinum
 # ceiling must satisfy 2*MemoryMax < node RAM (2*6=12 GB on a 16 GB node). It is
 # ~30x the measured idle working set of 0.17-0.24 GB, so there is no restart-loop
 # risk. If you raise it, check that multiplication first.
-MemoryMax=6G
+# 2026-09-16: 6G -> 7G. After the file API stopped buffering whole files
+# (streamed reads, budget held until the client is done, host proxy cap
+# fixed), the CP's steady state under one tenant's file bursts is ~1 GB base
+# + the 1.28 GB body budget + churn: peaks of 3.3-3.9 GB, measured over the
+# afternoon with no OOM. That sits ON the 0.5*MemoryMax handover line (3.0 GB),
+# so the self-heal swapped colours every ~15 min at peak — each swap closes
+# WebSockets 1012 and terminal sessions reconnect. 7G moves the line to 3.5 GB
+# and the imminent yields to 5.6 GB; 2*7 = 14 GB still fits the 15 GB node.
+MemoryMax=7G
 # As of 2026-08-14 the OOM kill is the BACKSTOP, not the first line. At 50% of
 # this limit (3.0 GB) the CP hands over to the peer colour through the ordinary
 # cp-swap.sh path — peer started, health-gated, then this one drains and exits —

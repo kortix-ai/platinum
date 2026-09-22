@@ -1,0 +1,4 @@
+1	PASS	stopped→running; /mnt/data remounted; sha256 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 unchanged
+2	FAIL	sha_before=420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 sha_after= volume_state=attached
+3	PASS	detached to state 'available' (count 0), re-attached to sbx_01M2VT20XK0K120DNGR801KAFF, sha256 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 unchanged
+4	FAIL	detach HTTP 202; seed sha= (expected 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0); malformed lines=

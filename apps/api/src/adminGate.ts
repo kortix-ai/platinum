@@ -31,6 +31,7 @@
 
 import type { Context, MiddlewareHandler } from 'hono';
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { auditEvents } from './db/schema';
 
 type CidrV4 = { base: number; mask: number };
@@ -101,7 +102,7 @@ function extractClientIp(c: Context): string {
 // operator panel during DB pressure).
 async function logAdminHit(ip: string, path: string, allowed: boolean) {
   try {
-    await db.insert(auditEvents).values({
+    await dbGlobal.insert(auditEvents).values({
       id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
       orgId: null,
       action: allowed ? 'admin.access.allowed' : 'admin.access.denied',

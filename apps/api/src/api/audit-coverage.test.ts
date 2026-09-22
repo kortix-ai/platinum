@@ -41,6 +41,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/state': 'machine channel — host self-report',
   'hosts.ts:POST:/:id/commands/poll': 'machine channel — tight poll loop',
   'hosts.ts:POST:/:id/commands/ack': 'machine channel — per command',
+  'hosts.ts:POST:/:id/evictable-stop-snaps': 'machine channel — a read-only query (which stopped sandboxes may drop their local memory image); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
@@ -69,6 +70,20 @@ const EXEMPT: Record<string, string> = {
   // actor. One audit row per tick would bury the log for a stage list that's
   // already fully retained on cache_node_bootstrap_tokens.install_stage.
   'cacheNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on cache_node_bootstrap_tokens.install_stage',
+  // The storage fleet's two machine channels, exempt on exactly the reasoning
+  // the cache fleet's are. The heartbeat is the control channel — every node
+  // beats continuously and the full state, counters and depool decision are
+  // retained on storage_nodes, so a row per beat would bury every human action
+  // in the log while adding nothing the row does not already hold.
+  'storageNodes.ts:POST:/:id/heartbeat': 'machine channel — continuous per storage node; state and counters are retained on storage_nodes',
+  // Install-progress breadcrumbs, ticked once per stage as the box's oneshot
+  // works through the install (inventory -> disk prep -> register). A machine
+  // channel bearing the one-time stok, not a user actor, and the whole stage
+  // list is already retained on storage_node_bootstrap_tokens.install_stage.
+  // Every OTHER mutating route in that file audits, enrollment/inventory and
+  // plan approval included — those are the ones an operator has to be able to
+  // answer for.
+  'storageNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on storage_node_bootstrap_tokens.install_stage',
   // POST only because it carries a batch of ids in the body. It reads the
   // canonical egress policy for sandboxes the calling host already runs and
   // mutates nothing; a row per recovery batch would bury the log for a
@@ -79,6 +94,10 @@ const EXEMPT: Record<string, string> = {
   // of file ops; auditing each would bury the control-plane events. This is the
   // same boundary NET_SKIP draws in audit.ts — keep the two in agreement.
   'sandboxes.ts:PUT:/:id/files': 'data-plane file I/O — see NET_SKIP',
+  // Same handler and the same boundary as the write above — it differs only in
+  // which verb the guest is asked for (replace_file rather than write_file),
+  // and NET_SKIP's /files\b already covers the path.
+  'sandboxes.ts:PUT:/:id/files/atomic': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:DELETE:/:id/files': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/mkdir': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/replace': 'data-plane file I/O — see NET_SKIP',

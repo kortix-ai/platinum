@@ -23,12 +23,14 @@ a 429 or a failed create is surfaced to the caller, never silently retried.
 
 from __future__ import annotations
 
+import copy
 import base64
 import codecs
 import json as _json
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast
 
@@ -42,8 +44,13 @@ __all__ = [
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
+    "AtomicReplaceUnsupportedError",
     "ALL_TRAFFIC",
     "serialize_network",
+    # volume capacity — GiB (2**30 bytes) everywhere
+    "VOLUME_GIB_BYTES", "volume_gib_to_bytes", "volume_size_gib",
+    # exec
+    "MAX_EXEC_TIMEOUT_MS",
 ]
 
 # Default per-request timeout (seconds). Share/file bulk I/O overrides per call.
@@ -51,6 +58,66 @@ _DEFAULT_TIMEOUT = 60.0
 _SHARE_TIMEOUT = 5 * 60.0
 
 _Bytes = Union[bytes, bytearray, str]
+
+
+#: 2**30 bytes. The wire field is ``size_gb`` and the ``gb`` is a frozen legacy
+#: spelling: it has always meant gibibytes, never 10**9 bytes.
+VOLUME_GIB_BYTES = 1024 ** 3
+
+#: The longest an ``exec`` / ``sh`` / ``run_code`` call can actually run.
+#:
+#: This is the EDGE's budget, not a product choice. The hosted API sits behind a
+#: reverse proxy whose ``response_header_timeout`` is 90 s, itself under the
+#: CDN's ~100 s origin ceiling. A request the origin has not answered by then
+#: has its response replaced with an HTML error page, so a typed client gets
+#: markup and no ``code``. Measured against the hosted API: a 30 s command
+#: returned in 30.2 s, a 110 s command died at 90.2 s with an HTML 504.
+#:
+#: A larger ``timeout_ms`` is not refused — the API accepts it and clamps the
+#: command's deadline to this, then reports the clamp on the result
+#: (``timeout_ms`` / ``timeout_ms_clamped``). Nothing that runs inside the
+#: budget changes. Past it you get a normal timed-out ``ExecResult`` instead of
+#: an edge error page.
+#:
+#: Work that genuinely needs longer belongs on ``sbx.process`` — a managed
+#: process is started in one short request, outlives it, and is polled for
+#: output.
+MAX_EXEC_TIMEOUT_MS = 85_000
+
+
+def volume_gib_to_bytes(gib: int) -> int:
+    """GiB (2**30 bytes) -> bytes, so no caller reaches for 10**9 by accident."""
+    return gib * VOLUME_GIB_BYTES
+
+
+def volume_size_gib(volume: dict[str, Any]) -> Optional[int]:
+    """Declared capacity in GiB (2**30 bytes), under a name that says the unit.
+
+    Prefers ``capacity.gib`` and falls back to the frozen ``size_gb`` field,
+    which means the same thing and is what an older control plane sends.
+    """
+    capacity = volume.get("capacity")
+    if isinstance(capacity, dict) and isinstance(capacity.get("gib"), int):
+        return cast(int, capacity["gib"])
+    size = volume.get("size_gb")
+    return size if isinstance(size, int) else None
+
+
+def _volume_create_size_gib(size_gb: Optional[int], size_gib: Optional[int]) -> Optional[int]:
+    """``size_gib`` and ``size_gb`` name the same number (GiB, 2**30 bytes).
+
+    Refuse rather than pick a winner when both arrive with different values: a
+    silent choice there is a volume of the wrong size.
+    """
+    if size_gib is None:
+        return size_gb
+    if size_gb is not None and size_gb != size_gib:
+        raise PlatinumError(
+            0, None,
+            "volume create received both size_gib and size_gb with different values; "
+            "they are the same field (GiB, 2**30 bytes)",
+            "invalid_volume_size")
+    return size_gib
 
 
 def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
@@ -88,19 +155,29 @@ def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
 
 
 def _volume_idempotency_headers(idempotency_key: Optional[str] = None) -> dict[str, str]:
-    """Return a caller-owned lifecycle key, never a process-local fallback.
+    """Return the lifecycle ``idempotency-key`` header for ONE logical call.
 
-    JuiceFS/Git routes reject an absent header, which makes the caller retain
-    the only safe retry identity across process restarts and lost responses.
-    Local/object-FUSE callers may omit it and preserve their existing API
-    behavior without an invented key.
+    Without a caller key the SDK mints one (``uuid.uuid4()``) before any I/O.
+    The SDK never retries a request itself, so that key is sent exactly once;
+    if the call fails, ``request`` attaches it to the raised error as
+    ``err.idempotency_key`` so the caller can resend it and recover the same
+    durable operation. A caller-supplied key wins and is sent as given
+    (trimmed). The server ignores the header for Local and object-FUSE volumes.
     """
     if idempotency_key is None:
-        return {}
+        return {"idempotency-key": str(uuid.uuid4())}
     key = idempotency_key.strip()
     if not key:
         raise ValueError("idempotency_key must not be empty")
     return {"idempotency-key": key}
+
+
+def _attach_idempotency_key(error: "PlatinumError", headers: Optional[Dict[str, str]]) -> None:
+    """Keep the key a failed request carried on its error, so a key the SDK
+    minted is never lost together with the response."""
+    key = (headers or {}).get("idempotency-key")
+    if key and error.idempotency_key is None:
+        error.idempotency_key = key
 
 
 class PlatinumError(Exception):
@@ -117,6 +194,12 @@ class PlatinumError(Exception):
         self.status = status
         self.body = body
         self.code = code
+        #: The Idempotency-Key the failed request carried (volume lifecycle
+        #: calls always send one, minted by the SDK when you pass none). When
+        #: the outcome is unknown (lost response, timeout, 5xx), resend the call
+        #: with ``idempotency_key=err.idempotency_key`` to recover the same
+        #: operation.
+        self.idempotency_key: Optional[str] = None
 
 
 class ValidationError(PlatinumError):
@@ -178,6 +261,29 @@ class JuicefsManualRecoveryRequiredError(PlatinumError):
         self.operation = operation
 
 
+class AtomicReplaceUnsupportedError(PlatinumError):
+    """The CONTROL PLANE cannot do an atomic replace: it has no
+    ``PUT /v1/sandboxes/{id}/files/atomic`` route and answered the route itself
+    with a 404.
+
+    Deliberately not a silent downgrade. Asked for as a query flag on the
+    ordinary write, an atomic replace would have been IGNORED by an older
+    control plane, which would then have done the in-place write the caller was
+    trying to avoid and returned 200 — and by the time anything could be
+    checked, the unsafe write had already happened. A separate route cannot be
+    misread that way: it is either there or it is a 404.
+
+    Distinct from a 409 ``atomic_write_unsupported`` (:class:`ConflictError`),
+    which means the control plane does support it but this sandbox's in-VM agent
+    predates the guest verb — rebuild the template for that one. Here the fix is
+    to upgrade the control plane, or to call ``files.write()`` and accept a
+    non-atomic in-place write.
+    """
+
+    def __init__(self, status: int, body: Any, message: str):
+        super().__init__(status, body, message, "atomic_replace_unsupported")
+
+
 class PlatinumConnectionError(PlatinumError):
     """Transport failure — DNS, refused connection, TLS, socket reset.
     status == 0; ``__cause__`` carries the underlying httpx error."""
@@ -218,6 +324,14 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
     return PlatinumError(status, body, message, code)
 
 
+def _atomic_route_missing(route: str, cause: PlatinumError) -> AtomicReplaceUnsupportedError:
+    """The 404 that means "this control plane has no atomic replace"."""
+    return AtomicReplaceUnsupportedError(
+        cause.status, cause.body,
+        f"PUT {route} -> 404: this control plane has no atomic-replace endpoint — "
+        "upgrade it, or call files.write() without atomic=True and accept an in-place write")
+
+
 @dataclass
 class ExecResult:
     """Result of exec/sh/run_code. stdout/stderr are ALWAYS strings — the
@@ -230,6 +344,12 @@ class ExecResult:
     # run_code only — wall time measured by the API / language that actually ran.
     duration_ms: Optional[int] = None
     lang: Optional[str] = None
+    #: The deadline the API actually applied, in ms. Only sent when it differs
+    #: from the one asked for; see ``MAX_EXEC_TIMEOUT_MS``.
+    timeout_ms: Optional[int] = None
+    #: True when ``timeout_ms`` above is a clamped-down version of what this
+    #: call asked for. ``None`` whenever the request was honoured as sent.
+    timeout_ms_clamped: Optional[bool] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
@@ -267,6 +387,20 @@ class Platinum:
         self.webhooks = _Webhooks(self)
         self.volumes = _Volumes(self)
         self.secrets = _Secrets(self)
+
+    def _for_origin(self, origin: Optional[str]) -> "Platinum":
+        """This client, addressed at another API origin. Same token, same HTTP
+        session, same timeouts; only ``api_url`` differs. Sandbox handles use it
+        to pin themselves to the control plane that owns the sandbox (``api_url``
+        on the sandbox object) so exec/files/processes never cross regions.
+        Returns ``self`` for a missing or identical origin — every single-region
+        deployment — so nothing changes there."""
+        o = (origin or "").strip().rstrip("/")
+        if not o or o == self.api_url:
+            return self
+        pinned = copy.copy(self)
+        pinned.api_url = o
+        return pinned
 
     def __enter__(self) -> "Platinum":
         return self
@@ -310,20 +444,24 @@ class Platinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         try:
-            r = self._http.request(method, self.api_url + path, **kwargs)
-        except httpx.TimeoutException as e:
-            raise PlatinumTimeoutError(
-                None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-        except httpx.HTTPError as e:
-            raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-        if r.status_code >= 400:
             try:
-                body: Any = r.json()
-            except Exception:
-                body = r.text
-            ra = r.headers.get("retry-after")
-            retry_after = int(ra) if ra and ra.isdigit() else None
-            raise _error_from_response(method, path, r.status_code, body, retry_after)
+                r = self._http.request(method, self.api_url + path, **kwargs)
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(
+                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+            if r.status_code >= 400:
+                try:
+                    body: Any = r.json()
+                except Exception:
+                    body = r.text
+                ra = r.headers.get("retry-after")
+                retry_after = int(ra) if ra and ra.isdigit() else None
+                raise _error_from_response(method, path, r.status_code, body, retry_after)
+        except PlatinumError as e:
+            _attach_idempotency_key(e, headers)
+            raise
         if raw:
             return r.content
         try:
@@ -448,7 +586,9 @@ class _Sandboxes:
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
         r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
-        return Sandbox(self._c, r["id"], state=r.get("state"), name=r.get("name"),
+        # The handle talks to the control plane that OWNS the sandbox (its
+        # region); the client object keeps talking to the global endpoint.
+        return Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
                        host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
@@ -458,7 +598,7 @@ class _Sandboxes:
         """Fetch an existing sandbox by id and return a hydrated handle
         (name/host_id populated; verifies existence — 404 → NotFoundError)."""
         s = self.get(sandbox_id)
-        return Sandbox(self._c, s["id"], state=s.get("state"), name=s.get("name"),
+        return Sandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                        host_id=s.get("hostId"))
 
     def list(self, *, limit: int = 50, offset: int = 0,
@@ -575,6 +715,16 @@ class _Webhooks:
             "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
 
+def _created_volume_id(name: str, created: dict[str, Any], operation: dict[str, Any]) -> str:
+    """The volume a finished create operation produced, or raise if it failed."""
+    if operation.get("state") != "succeeded":
+        detail = f": {operation['error']}" if operation.get("error") else ""
+        raise PlatinumError(0, operation,
+                            f"volume {name}: create operation {operation.get('id')} ended {operation.get('state')}{detail}",
+                            "volume_create_failed")
+    return cast(str, operation.get("volume_id") or created["id"])
+
+
 class _Volumes:
     """Named Local and Shared Volumes.
 
@@ -582,6 +732,13 @@ class _Volumes:
     object-storage-backed, may attach to multiple sandboxes, and are not
     database/POSIX-transaction storage. Shared operations need the server's
     per-org rollout flag in addition to the main volumes flag.
+
+    Every lifecycle mutation carries an Idempotency-Key. The SDK mints one per
+    call when you pass none, and reuses it for that call (the SDK itself never
+    retries). If the call fails, the key it sent is on the error as
+    ``err.idempotency_key``; resend it to recover the same operation. Pass your
+    own ``idempotency_key`` when a retry must stay safe across a process
+    restart or from your own application-level retry loop.
     """
 
     def __init__(self, client: "Platinum"):
@@ -589,20 +746,68 @@ class _Volumes:
         self.git = _GitWorkspaces(client)
 
     def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-               size_gb: Optional[int] = None, inode_quota: Optional[int] = None,
+               size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
                mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
                host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Create a named Local or Shared Volume.
+
+        ``size_gib`` and ``size_gb`` are the same field: capacity in GiB
+        (2**30 bytes). ``size_gib`` is the spelling to reach for in new code;
+        the wire name keeps its frozen ``gb``.
 
         ``mount_path``/host selection apply to Local Volumes. Attach Shared
         Volumes with :meth:`attach` or pass explicit ``volumes`` descriptors
         to ``sandboxes.create``.
         """
         return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
-                               json=_compact({"name": name, "type": type, "driver": driver, "size_gb": size_gb,
+                               json=_compact({"name": name, "type": type, "driver": driver,
+                                              "size_gb": _volume_create_size_gib(size_gb, size_gib),
                                               "inode_quota": inode_quota, "mount_path": mount_path,
                                               "sandbox_id": sandbox_id, "host_id": host_id}),
                                headers=_volume_idempotency_headers(idempotency_key)))
+
+    def get_or_create(self, name: str, *, type: str = "local", driver: Optional[str] = None,
+                      size_gb: Optional[int] = None, size_gib: Optional[int] = None,
+                      inode_quota: Optional[int] = None, mount_path: Optional[str] = None,
+                      sandbox_id: Optional[str] = None, host_id: Optional[str] = None,
+                      idempotency_key: Optional[str] = None, timeout: float = 60.0) -> dict[str, Any]:
+        """Return the volume named ``name``, creating it if none exists.
+
+        Names are unique per organization, so the name is the identity: a
+        concurrent creator that wins the race (409 ``duplicate_name``) resolves
+        to its volume rather than an error. A JuiceFS create is waited on until
+        its durable operation finishes (``timeout`` seconds); a failed one
+        raises. An existing volume is returned as it is, whatever its state.
+        """
+        try:
+            return self.get_by_name(name)
+        except NotFoundError:
+            pass
+        try:
+            created = self.create(name, type=type, driver=driver, size_gb=size_gb, size_gib=size_gib,
+                                  inode_quota=inode_quota, mount_path=mount_path, sandbox_id=sandbox_id,
+                                  host_id=host_id, idempotency_key=idempotency_key)
+        except ConflictError as e:
+            if e.code != "duplicate_name":
+                raise
+            return self.get_by_name(name)
+        operation_id = created.get("operation_id")
+        if not isinstance(operation_id, str):
+            return created
+        operation = self.wait_operation(operation_id, timeout=timeout)
+        return self.get(_created_volume_id(name, created, operation))
+
+    def limits(self) -> dict[str, Any]:
+        """The effective capacity policy for this organization.
+
+        Read this instead of hardcoding a maximum: a client-side constant
+        drifts the moment an operator moves the server-side limit, and the
+        customer then meets the ceiling as a failed request rather than as a
+        disabled control. Capacity is in GiB (2**30 bytes); exceeding
+        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max`` with the
+        requested and permitted sizes on the error body.
+        """
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/limits"))
 
     def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
         return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
@@ -675,6 +880,60 @@ class _Volumes:
         """Queue a read-only JuiceFS logical-byte/inode reconciliation."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
                                headers=_volume_idempotency_headers(idempotency_key)))
+
+    # ── Durability: what is safe, and how you would know ──────────────────
+    #
+    # A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
+    # is already accepted by the durable store, so there is nothing to drain:
+    # the receipt names exactly what it covers and records whether that
+    # coverage could be confirmed. It takes no lock and blocks no writer.
+
+    def sync_status(self, volume_id: str) -> dict[str, Any]:
+        """Durability status: per-attachment write state and the last receipt.
+
+        ``state`` is ``verified`` if and ONLY if a SETTLED barrier receipt of
+        the volume's CURRENT generation proves it. A healthy attachment is not
+        proof, and a receipt taken before a restore replaced the contents is
+        reported as superseded (``last_settled_barrier.current`` false) rather
+        than as proof. ``unverifiable`` means this volume has no remote durable
+        store to verify against.
+
+        Every write state uses the same three words: ``buffered``
+        (``not-observable`` — nothing in the API can see a sandbox's page
+        cache), ``durable``, and ``replicated`` (``unavailable``: one region,
+        one bucket, one copy, reported as a state rather than as 0 or by
+        omission).
+        """
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
+
+    def barrier(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Take a durability barrier and return its receipt.
+
+        A receipt is something you keep and quote later, so a lost response
+        has to recover the SAME receipt instead of taking a second one covering
+        a different instant: resend the same key. Pass ``idempotency_key`` to
+        choose it yourself (store it first if a retry must survive a restart).
+        Without one the SDK mints a key; the receipt returns it as
+        ``idempotency_key``, and if the call fails it is on the error as
+        ``err.idempotency_key``.
+
+        A ``pending`` receipt is not a failure — poll it with
+        :meth:`get_barrier`. An ``uncertain`` one means the check could not be
+        completed; it is neither success nor failure, and taking another
+        barrier will not turn it into either.
+        """
+        headers = _volume_idempotency_headers(idempotency_key)
+        receipt = cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+                               json={}, headers=headers))
+        return {**receipt, "idempotency_key": headers["idempotency-key"]}
+
+    def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
+        """Read one barrier receipt; the server-side wait is capped at 5 s."""
+        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
+            raise ValueError("wait_ms must be an integer from 0 through 5000")
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
+            query={"wait_ms": wait_ms}))
 
     def get_operation(self, operation_id: str, *, wait_ms: int = 0,
                       timeout: Optional[float] = None) -> dict[str, Any]:
@@ -1441,6 +1700,10 @@ class Sandbox:
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
         """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
         plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        # Sent as asked. A ``timeout_ms`` above MAX_EXEC_TIMEOUT_MS is clamped
+        # by the API, which says so on the response — refusing it here would
+        # break callers whose commands finish well inside the budget anyway.
+        #
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
         r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
@@ -1450,7 +1713,9 @@ class Sandbox:
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
         return ExecResult(stdout=rr.get("stdout", ""), stderr=rr.get("stderr", ""),
-                          exit_code=rr.get("exit_code", 0), error=rr.get("error"))
+                          exit_code=rr.get("exit_code", 0), error=rr.get("error"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
@@ -1465,7 +1730,9 @@ class Sandbox:
                             json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"))
+                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
@@ -1556,9 +1823,49 @@ class _SandboxFiles:
         return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                query={"path": path}, raw=True, timeout=timeout))
 
-    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
-        self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
-                        query={"path": path}, content=body, timeout=timeout)
+    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None,
+              *, atomic: bool = False) -> None:
+        """PUT /:id/files — write ``body`` to ``path``.
+
+        ``atomic=True`` goes to a DIFFERENT endpoint
+        (``PUT /:id/files/atomic``), where the guest streams the bytes into a
+        sibling temp file, fsyncs it and renames it over the destination, so a
+        concurrent reader — another sandbox on the same shared volume, possibly
+        on another host — sees the whole old file or the whole new one and never
+        the zero-length window a plain write opens.
+
+        The separate endpoint IS the guarantee: a query flag would be ignored by
+        a control plane that predates it, which would then do the in-place write
+        and answer 200, and no later check could undo it. A missing route is a
+        404, raised here as :class:`AtomicReplaceUnsupportedError`. A control
+        plane that HAS the route but a sandbox whose in-VM agent predates the
+        guest verb raises :class:`ConflictError` with code
+        ``atomic_write_unsupported``.
+
+        It is not the default because it swaps the inode: a symlink at ``path``
+        becomes a regular file, hard links keep the old bytes, and the old
+        file's ownership and mode are not inherited.
+        """
+        route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
+        if atomic:
+            route += "/atomic"
+        try:
+            self._c.request("PUT", route, query={"path": path}, content=body, timeout=timeout)
+        except NotFoundError as e:
+            # The route itself is missing -> an older control plane. A genuinely
+            # missing sandbox is also a 404, but carries ``sandbox_not_found``
+            # and keeps its NotFoundError. Neither may read as a success.
+            if atomic and e.code != "sandbox_not_found":
+                raise _atomic_route_missing(route, e) from e
+            raise
+
+    def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
+        """``write(path, body, atomic=True)``, named for what it guarantees.
+
+        Not to be confused with :meth:`replace`, which is an in-place ``sed -E``
+        find/replace across many files.
+        """
+        self.write(path, body, timeout=timeout, atomic=True)
 
     def delete(self, path: str, recurse: bool = False) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",

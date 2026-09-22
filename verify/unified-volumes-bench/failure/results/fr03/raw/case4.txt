@@ -1,0 +1,2 @@
+started
+writer liveness before detach: 1 -> 1 lines

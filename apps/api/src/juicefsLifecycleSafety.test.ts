@@ -111,7 +111,7 @@ test('checkpoint replay is caller-stable and a ready immutable checkpoint surviv
   const routes = volumes.slice(volumes.indexOf(".post('/:id/snapshots'"), volumes.indexOf(".post('/:id/snapshots/:snapshotId/restore'"));
   const restore = volumes.slice(volumes.indexOf(".post('/:id/snapshots/:snapshotId/restore'"), volumes.indexOf(".post('/:id/snapshots/:snapshotId/delete'"));
   expect(routes).toContain('request: { volumeId: v.id }');
-  expect(routes).toContain('expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation }');
+  expect(routes).toContain('expected: { volumeId: v.id, sourceGeneration: v.generation, volumeGeneration: v.generation, namespaceFingerprint, checkpointProtocolVersion: 2 }');
   expect(restore).not.toContain('eq(volumeSnapshots.sourceGeneration, v.generation)');
   expect(restore).toContain('sourceGeneration: snap.sourceGeneration');
   expect(restore).toContain('const prior = await findJuicefsOperationReplay');
@@ -264,7 +264,11 @@ test('online quota lowering keeps live mounts valid while blocking only new expo
   expect(usage).toContain("locked.state !== 'available' || locked.deletionStartedAt || locked.snapshottingAt || locked.writeLocked || locked.juicefsResizeOperationId");
   expect(usage).toContain("inArray(juicefsVolumeOperations.kind, ['create', 'restore', 'delete'])");
   expect(reconciler).toContain('usage completion no longer matches its admitted reconciliation fence');
-  expect(reconciler).toContain('Clear only\n            // this exact fence');
+  // Match the SENTENCE, not its indentation. The rule is that a completion
+  // clears only its own fence and never a newer operation's claim; where that
+  // code physically sits -- inline, or in the helper the batched path shares --
+  // is not what this test is protecting.
+  expect(reconciler.replace(/\s+/g, ' ')).toContain('Clear only // this exact fence');
 });
 
 test('failed checkpoint reservations and failed-volume delete cleanup remain accounted/fenced until positive absence proof', () => {
@@ -291,7 +295,14 @@ test('emergency write lock reports only receipt-proven quiescence for existing R
 });
 
 test('heartbeat-only host loss never re-homes an RW JuiceFS writer without a source fence', () => {
-  const hostLoss = reconciler.slice(reconciler.indexOf('// 1.5) Host-loss auto-failover'), reconciler.indexOf('// 1.51)'));
+  // The host-loss pass moved OUT of cycle() into reconcileLostHostSandboxes so
+  // it could be driven from a test at all -- slicing between the section markers
+  // in cycle() now yields the one-line call, not the logic. Slice the function
+  // body instead: the property being guarded is that the JuiceFS RW source fence
+  // lives in the host-loss path, not that the path happens to be inlined.
+  const hlStart = reconciler.indexOf('export async function reconcileLostHostSandboxes');
+  expect(hlStart, 'the host-loss pass must exist as its own function').toBeGreaterThan(-1);
+  const hostLoss = reconciler.slice(hlStart, reconciler.indexOf('\nexport ', hlStart + 1));
   expect(hostLoss).toContain("entry.driver === 'juicefs' && entry.mode === 'rw'");
   expect(hostLoss).toContain('a live JuiceFS RW attachment has no source power/storage fence');
   expect(hostLoss.indexOf('heartbeatOnlyJuicefsRw')).toBeLessThan(hostLoss.indexOf('if (hasBackup)'));

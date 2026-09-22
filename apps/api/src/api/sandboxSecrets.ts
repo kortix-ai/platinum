@@ -49,6 +49,7 @@ import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { sandboxes, hosts } from '../db/schema';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { keyringConfigured } from '../orgSecrets/crypto';
@@ -189,7 +190,23 @@ export async function resolveAttachSet(
   opts: { forUpdate?: boolean } = {},
 ): Promise<ResolvedAttach[]> {
   if (specs.length === 0) return [];
-  const lock = (q: any): any => (opts.forUpdate ? q.for('update') : q);
+  // WHERE THE SECRET ROWS ARE READ, AND WHY THE LOCK CAN VANISH.
+  //
+  // org_secrets is GLOBAL; the bindings this resolution feeds are REGIONAL
+  // (db/ownership.ts). On a regional control plane the caller's transaction is
+  // regional, so resolving there reads a replica — and `FOR UPDATE` on a
+  // replicated copy needs UPDATE rights the regional role deliberately does not
+  // have. Attaching a secret at create answered "permission denied for table
+  // org_secrets" (us-east, 2026-09-17).
+  //
+  // So the read moves to the database that owns the rows, and the lock is
+  // dropped there rather than faked: a lock in the global database could not
+  // hold the regional binding insert anyway. What the lock bought — no delete
+  // slipping between resolution and binding — is covered by the delete path's
+  // ordering: it revokes the bindings FIRST and erases after, so a bind racing
+  // a delete ends up revoked, and a lease that resolves nothing fails closed.
+  const readFrom: any = GLOBAL_DB_IS_SEPARATE ? dbGlobal : dbOrTx;
+  const lock = (q: any): any => (opts.forUpdate && !GLOBAL_DB_IS_SEPARATE ? q.for('update') : q);
   const refs: string[] = [...new Set(specs.map((s) => s.ref))];
   // Ids and names share one namespace at the API (`isSecretId` decides which a
   // ref is), so both columns are searched and matched back in memory. Each half
@@ -199,14 +216,14 @@ export async function resolveAttachSet(
   const refIds = refs.filter((r) => isSecretId(r));
   const refNames = refs.filter((r) => !isSecretId(r));
   const byIdRows: Array<typeof orgSecrets.$inferSelect> = refIds.length
-    ? await lock(dbOrTx.select().from(orgSecrets).where(and(
+    ? await lock(readFrom.select().from(orgSecrets).where(and(
         eq(orgSecrets.orgId, orgId),               // resolution is ALWAYS in-org
         isNull(orgSecrets.deletedAt),
         inArray(orgSecrets.id, refIds),
       )))
     : [];
   const byNameRows: Array<typeof orgSecrets.$inferSelect> = refNames.length
-    ? await lock(dbOrTx.select().from(orgSecrets).where(and(
+    ? await lock(readFrom.select().from(orgSecrets).where(and(
         eq(orgSecrets.orgId, orgId),
         isNull(orgSecrets.deletedAt),
         inArray(orgSecrets.name, refNames),

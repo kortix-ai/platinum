@@ -111,6 +111,22 @@ test('manual-required host status stays uncertain and fenced without accepting a
   expect(substituted.ambiguous).toBe(true);
 });
 
+test('terminal failed status receipts require the same exact resource identity as success', () => {
+  const receipt = { operationId: 'jfop_detach', kind: 'detach', state: 'failed', commandOp: 'volume.juicefs_detach',
+    organizationId: 'org_x', volumeId: id, attachmentId: attachment, volumeGeneration: 1 };
+  const row = { id: 'jfop_detach', kind: 'detach', org_id: 'org_x', volume_id: id,
+    target_volume_id: null, attachment_id: attachment, snapshot_id: null,
+    expected: { volumeGeneration: 1, attachEpoch: 2 }, command_op: 'volume.juicefs_status', command_status: 'done' };
+  expect(juicefsCompletionEvidence({ ...row, result: receipt })).toMatchObject({ done: false, ambiguous: false, manualRequired: false });
+  for (const patch of [
+    { organizationId: 'org_other' }, { volumeId: 'vol_other' }, { attachmentId: 'vatt_other' },
+    { volumeGeneration: 2 }, { commandOp: 'unknown' }, { result: { detached: true } },
+  ]) {
+    expect(juicefsCompletionEvidence({ ...row, result: { ...receipt, ...patch } }))
+      .toMatchObject({ done: false, ambiguous: true, manualRequired: false, result: null });
+  }
+});
+
 test('bootstrap accepts only the validated direct result or its matching nested status receipt', () => {
   const bootstrap = 'b'.repeat(64);
   const full = 'c'.repeat(64);

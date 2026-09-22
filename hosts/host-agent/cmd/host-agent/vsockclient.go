@@ -198,8 +198,19 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 	// scheduled to answer the ping within 3 s, so a healthy-but-loaded resume
 	// flipped straight to failed-start. Keep probing — a dead guest still fails
 	// at the deadline; an alive-but-slow one succeeds the moment it answers.
-	deadline := time.Now().Add(timeout)
+	t0 := time.Now()
+	deadline := t0.Add(timeout)
 	var lastErr error
+	// Where the wait goes, in host time: how many host→guest dials it took,
+	// when the first one got ANY answer from CH (device activated, guest vsock
+	// up), and when the ping came back OK. Cold boots on us-east sat at a flat
+	// ~720 ms while the guest's own clock said the agent listened at ~0.39 s —
+	// this line is what tells a detection lag from a slow boot.
+	dials := 0
+	var firstAnswer time.Duration
+	defer func() {
+		log.Printf("[perf] %s guestReadyPoll dials=%d firstAnswer=%dms ready=%dms", sandboxID, dials, firstAnswer.Milliseconds(), time.Since(t0).Milliseconds())
+	}()
 	for {
 		// Fast-fail when CH is already gone. watchCHExit → releaseDeadVM deletes
 		// the vms[] entry the instant CH exits (e.g. its vhost-user --fs backend
@@ -216,8 +227,12 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			log.Printf("[host-agent] guest %s not ready — CH exited during boot (no longer tracked)", sandboxID)
 			return false
 		}
+		dials++
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
 		if err == nil {
+			if firstAnswer == 0 {
+				firstAnswer = time.Since(t0)
+			}
 			if werr := writeJSON(conn, guestReq{Op: "ping"}); werr == nil {
 				var r guestResp
 				rerr := readJSON(conn, &r, 3*time.Second)

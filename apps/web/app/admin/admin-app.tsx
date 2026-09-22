@@ -12,7 +12,8 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
-import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { PlatinumSelect } from '@/components/platinum-select';
+import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
@@ -27,6 +28,7 @@ import {
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
+import './cache-statistics.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
 import {
@@ -40,6 +42,33 @@ import {
   cacheDeviceMembers,
   cacheDeviceSignatureLabel,
 } from '@/lib/cache-device';
+import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
+import {
+  STORAGE_CAPACITY_TELEMETRY_MAX_AGE_S,
+  storageDataRoot,
+  storageDeviceBlocked,
+  storageDeviceCeilingGiB,
+  storageDeviceConfirmPhrase,
+  storageDeviceIsBlank,
+  storageDeviceIsMd,
+  storageDeviceMemberIds,
+  storageDeviceMemberLines as storageDeviceMemberLinesWith,
+  storageDeviceMembers,
+  storageDeviceReportedReasons,
+  storageDeviceSignatureLabel,
+  storageDirectoryConfirmPhrase,
+  storageDirectoryPlanIssue,
+  storageEndpointRefusal,
+  storageEndpointUrl,
+  storageFilesystemBlocked,
+  storageFilesystemCeiling,
+  storageFilesystemCeilingExplanation,
+  storageFilesystemCeilingGiB,
+  storageListenPort,
+  storageNodeRaiseCeiling,
+  storagePrivateAddresses,
+  storageServiceKindIssue,
+} from '@/lib/storage-device';
 import { patchOrgOverride } from './org-override-client';
 import { resolvedTierBoolean, resolvedTierNumber } from './volume-tier-defaults';
 
@@ -508,6 +537,10 @@ const stateColour = (state) => ({
   provisioning: 'b-stop', starting: 'b-stop', stopping: 'b-stop', resuming: 'b-stop',
   unarchiving: 'b-stop', pending: 'b-stop', in_progress: 'b-stop', verifying: 'b-stop', draining: 'b-stop',
   awaiting_inventory: 'b-stop', awaiting_plan: 'b-stop',
+  // storage nodes. Registration lands in `joining`, never `ready`: a node that
+  // registered and then died must not read as serving anywhere the state is
+  // displayed, so it gets the in-flight colour rather than the healthy one.
+  registering: 'b-stop', joining: 'b-stop', degraded: 'b-err', offline: 'b-err', removed: 'b-mut',
   'failed-start': 'b-err', failed: 'b-err', lost: 'b-err', quarantined: 'b-err', error: 'b-err',
 }[state] || 'b-mut');
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
@@ -548,7 +581,7 @@ const Field = ({ label, hint, children }) => html`
 
 const Input = ({ className = '', ...p }) => html`<input class=${`input ${className}`} ...${p} />`;
 
-const Select = ({ className = '', children, ...p }) => html`<select class=${`input ${className}`} ...${p}>${children}</select>`;
+const Select = ({ className = '', children, ...p }) => html`<${PlatinumSelect} className=${`input ${className}`} ...${p}>${children}<//>`;
 
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
@@ -628,10 +661,10 @@ const Pager = ({ total, offset, limit, has_more, rows = null, totalExact = true,
       </div>
       <div class="flex items-center gap-2 sm:gap-3 ml-auto">
         <span class="text-zinc-600 hidden sm:inline">size</span>
-        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
-                class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
+        <${PlatinumSelect} value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
+                className="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
           ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         <span class="text-zinc-600 tabular-nums sm:ml-2 whitespace-nowrap"><span class="hidden sm:inline">page </span>${page}${pages === null ? '' : ` / ${pages}`}</span>
         <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
                 class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
@@ -1508,9 +1541,9 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
       <form onSubmit=${submit}>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
           <${Field} label="zone">
-            <select value=${zone} onChange=${(e) => setZone(e.target.value)} class="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
+            <${PlatinumSelect} value=${zone} onChange=${(e) => setZone(e.target.value)} className="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
               ${['fr-par-1','fr-par-2','fr-par-3','nl-ams-1','nl-ams-2','pl-waw-1','pl-waw-2','pl-waw-3'].map(z => html`<option key=${z} value=${z}>${z}</option>`)}
-            </select>
+            <//>
           <//>
           <${Field} label="commercial_type" hint="scaleway offer name">
             <${Input} value=${commercialType} onInput=${(e) => setCt(e.target.value)} placeholder="EM-B130E-NVMe-64G" />
@@ -2415,11 +2448,164 @@ const SkelCacheNodeCard = () => html`
     </div>
   </div>`;
 
+// Where compute hosts' CAS chunks were served from over a window, from the
+// host-agents' own per-chunk attribution (GET /v1/admin/cache-nodes/tier-stats).
+// This is the only place L2 timeouts show up: the cache node never sees a read
+// the client abandoned or the circuit breaker skipped, so its error counter
+// stays at 0 while those chunks quietly come from S3 instead.
+const CAS_TIER_BAR = { l1: 'cas-source-l1', l2: 'cas-source-l2', s3: 'cas-source-s3', trash: 'cas-source-trash' };
+const CAS_TIER_SHORT_LABEL = { l1: 'L1', l2: 'L2', s3: 'S3', trash: 'Trash' };
+const CAS_TIER_TONE_TEXT = { ok: 'text-zinc-300', warn: 'text-amber-400', bad: 'text-red-400' };
+const CasTierBar = ({ shares, compact = false }) => html`
+  <div role="img" aria-label=${shares.tiers.map((t) => `${t.label}: ${formatCasTierPct(t.pct)}`).join(', ')}
+    class=${`cas-tier-bar flex w-full overflow-hidden bg-zinc-900 ${compact ? 'h-2' : 'h-8'}`}>
+    ${shares.tiers.filter((t) => t.count > 0).map((t) => html`
+      <div key=${t.key} class=${`cas-tier-segment ${CAS_TIER_BAR[t.key]}`}
+           style=${{ width: `${t.pct}%` }}
+           title=${`${t.label}: ${t.count.toLocaleString()} chunks (${formatCasTierPct(t.pct)})`}>
+        ${!compact && html`<span class="cas-tier-label" aria-hidden="true">${CAS_TIER_SHORT_LABEL[t.key]}</span>`}
+      </div>`)}
+  </div>`;
+
+const CasTierPanel = ({ token }) => {
+  const [win, setWin] = useState('24h');
+  const { data, err, loading } = useFetch(`/v1/admin/cache-nodes/tier-stats?window=${win}`, token, 30000);
+  const shares = data ? casTierShares(data.totals) : null;
+  const hostRows = data?.hosts || [];
+  const reporting = hostRows.filter((h) => h.reporting);
+  const l2 = shares?.l2;
+  const outcome = (label, o, tone = 'text-zinc-300') => html`
+    <div class="py-5 px-5 sm:px-6">
+      <div class="text-xs text-zinc-400">${label}</div>
+      <div class=${`text-2xl tabular-nums mt-3 ${tone}`}>${formatCasTierPct(o.pct)}</div>
+      <div class="text-xs text-zinc-500 tabular-nums mt-2">${o.count.toLocaleString()}</div>
+    </div>`;
+
+  return html`
+    <div class="cas-statistics p-5 sm:p-8">
+      <div class="flex flex-wrap items-start justify-between gap-5 mb-8">
+        <div>
+          <h3 class="text-sm text-zinc-200">Chunk sources</h3>
+          <p class="text-xs leading-relaxed text-zinc-500 mt-2 max-w-md">Where compute hosts fetched chunks, including reads that fell back to S3.</p>
+        </div>
+        <div class="inline-flex frame overflow-hidden shrink-0" role="group" aria-label="Statistics window">
+          ${[['24h', '24h'], ['7d', '7d']].map(([k, l], i) => html`
+            <button key=${k} onClick=${() => setWin(k)} aria-pressed=${win === k} class=${'px-4 py-2 text-xs leading-5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (win === k ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
+        </div>
+      </div>
+      ${err ? html`<div class="py-6 text-red-400 text-sm">${err}</div>` :
+        loading && !data ? html`<div class="py-6"><${SkelLine} w=${100} /></div>` :
+        reporting.length === 0 ? html`<div class="py-12 text-center text-zinc-500 text-sm">no host reports chunk sources yet. hosts start reporting once their agent is rolled.</div>` :
+        shares.served === 0 ? html`<div class="py-12 text-center text-zinc-500 text-sm">no chunks served in the last ${win}.</div>` : html`
+        <div class="space-y-8">
+          <div>
+            <div class="flex flex-wrap items-baseline gap-x-3 gap-y-2 mb-5 text-sm">
+              <span class="text-zinc-400">Chunks served</span>
+              <span class="text-zinc-100 tabular-nums">${shares.served.toLocaleString()}</span>
+              <span class="text-xs text-zinc-500 sm:ml-auto">${reporting.length} of ${hostRows.length} hosts reporting</span>
+            </div>
+            <${CasTierBar} shares=${shares} />
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-5 mt-5">
+              ${shares.tiers.map((t) => html`
+                <div key=${t.key}>
+                  <div class="flex items-center gap-2 text-xs text-zinc-300">
+                    <span class=${`inline-block w-3 h-3 shrink-0 ${CAS_TIER_BAR[t.key]}`}></span>${t.label}
+                  </div>
+                  <div class="text-lg text-zinc-200 tabular-nums mt-2">${formatCasTierPct(t.pct)}</div>
+                  <div class="text-xs text-zinc-500 tabular-nums mt-1">${t.count.toLocaleString()} chunks</div>
+                </div>`)}
+            </div>
+            <div class="flex flex-wrap gap-x-6 gap-y-2 mt-6 text-xs text-zinc-500 tabular-nums leading-relaxed">
+              <span>L2 fetched <span class="text-zinc-300">${fmtBytes(Number(data.totals.bytes_l2 || 0))}</span></span>
+              <span>S3 fetched <span class="text-zinc-300">${fmtBytes(Number(data.totals.bytes_s3 || 0))}</span></span>
+              <span>${shares.zeroed.toLocaleString()} zero chunks skipped</span>
+            </div>
+          </div>
+
+          <div class="border-t border-zinc-800 pt-7">
+            <div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+              <h3 class="text-sm text-zinc-200">L2 reads</h3>
+              <span class="text-xs text-zinc-500 tabular-nums">${l2.attempts.toLocaleString()} requests</span>
+            </div>
+            ${l2.attempts === 0 ? html`<div class="text-[11px] text-zinc-600">no L2 requests in this window</div>` : html`
+            <div class="cas-statistics-outcomes grid grid-cols-2 sm:grid-cols-4 border border-zinc-800 divide-zinc-800">
+              ${outcome('hit', l2.hits, 'text-emerald-400')}
+              ${outcome('miss', l2.misses)}
+              ${outcome('timeout → S3', l2.timeouts, CAS_TIER_TONE_TEXT[l2.fallthroughTone])}
+              ${outcome('error / breaker → S3', l2.errors, CAS_TIER_TONE_TEXT[l2.fallthroughTone])}
+            </div>`}
+          </div>
+
+          <div class="border-t border-zinc-800 pt-7">
+            <h3 class="text-sm text-zinc-200 mb-4">By host</h3>
+            <div class="table-scroll"><table class="w-full text-xs data-table cas-statistics-table">
+            <thead class="text-zinc-500"><tr class="text-left">
+              <th>host</th><th class="w-40">sources</th><th>L1</th><th>L2</th><th>S3</th>
+              <th>L2 requests</th><th>L2 → S3</th><th>last sample</th>
+            </tr></thead>
+            <tbody class="divide-y divide-zinc-900">${hostRows.map((h) => {
+              const hs = casTierShares(h);
+              const pct = (k) => formatCasTierPct(hs.tiers.find((t) => t.key === k).pct);
+              const hostCell = html`
+                <td class="text-zinc-300">
+                  ${h.id.slice(0, 24)}
+                  <div class="text-[11px] text-zinc-500 mt-1.5">${h.region}/${h.zone}</div>
+                </td>`;
+              if (!h.reporting) return html`
+              <tr key=${h.id} class="opacity-60">
+                ${hostCell}
+                <td colSpan=${7} class="text-zinc-600">No chunk-source data reported</td>
+              </tr>`;
+              return html`
+              <tr key=${h.id}>
+                ${hostCell}
+                <td>${hs.served > 0 ? html`<${CasTierBar} shares=${hs} compact=${true} />` : html`<span class="text-zinc-600">idle</span>`}</td>
+                <td class="tabular-nums">${pct('l1')}</td>
+                <td class="tabular-nums">${pct('l2')}</td>
+                <td class="tabular-nums">${pct('s3')}</td>
+                <td class="tabular-nums text-zinc-400">${hs.l2.attempts.toLocaleString()}</td>
+                <td class=${`tabular-nums ${CAS_TIER_TONE_TEXT[hs.l2.fallthroughTone]}`}>${formatCasTierPct(hs.l2.fallthroughPct)}</td>
+                <td class="text-zinc-500">${h.last_sample_at ? `${ageStr(h.last_sample_at)} ago` : 'none in window'}</td>
+              </tr>`;
+            })}</tbody>
+          </table></div></div>
+        </div>`}
+    </div>`;
+};
+
+// Native dialog supplies focus containment, Escape dismissal, and focus return.
+const CacheStatisticsModal = ({ token, onClose }) => {
+  const dialogRef = useRef(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  return html`
+    <dialog ref=${dialogRef} aria-labelledby="cache-statistics-title"
+      class="cache-statistics-modal m-auto p-0 border-0 bg-transparent text-inherit backdrop:bg-black/80"
+      style=${{ width: 'calc(100% - 2rem)', maxWidth: '1120px', maxHeight: 'calc(100dvh - 2rem)' }}
+      onCancel=${(e) => { e.preventDefault(); onClose(); }}
+      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="modal-shell" style=${{ maxWidth: 'none', maxHeight: 'calc(100dvh - 2rem)' }}>
+        <div class="modal-head" style=${{ padding: '1.25rem 2rem' }}>
+          <h2 id="cache-statistics-title" class="text-sm text-zinc-200">Cache statistics</h2>
+          <button type="button" onClick=${onClose} class="icon-btn" aria-label="Close cache statistics">
+            <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+          </button>
+        </div>
+        <div class="overflow-y-auto min-h-0"><${CasTierPanel} token=${token} /></div>
+      </div>
+    </dialog>`;
+};
+
 const CacheNodesTab = ({ token, onAdd, hosts }) => {
   const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
   const rows = data?.nodes || [];
   const [editing, setEditing] = useState(null);
   const [planning, setPlanning] = useState(null);
+  const [showStatistics, setShowStatistics] = useState(false);
   const isPending = (row) => CACHE_PENDING_STATES.has(row.state);
   const registered = rows.filter((r) => !isPending(r));
 
@@ -2451,6 +2637,7 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
           <div class="text-[9px] text-zinc-600 mt-0.5">endpoint and capacity are bound when you choose a disk, not typed on the box</div>
         </div>
         <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
+        <${Btn} className="cache-statistics-trigger" onClick=${() => setShowStatistics(true)} aria-haspopup="dialog" aria-expanded=${showStatistics}><${TrendingUp} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />cache statistics<//>
         <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add cache node<//>
       </div>
       ${darkRegions.map((rg) => html`
@@ -2469,8 +2656,856 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
             ? html`<${PendingCacheNodeCard} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`
             : html`<${CacheNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} />`)}
         </div>`}
+      ${showStatistics && html`<${CacheStatisticsModal} token=${token} onClose=${() => setShowStatistics(false)} />`}
       ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
       ${planning && html`<${DiskPickerModal} token=${token} tokenId=${planning.token_id} nodeId=${planning.node_id ?? planning.id} inventory=${planning.inventory} inventorySourceIp=${planning.inventory_source_ip} inventoryReportedAt=${planning.inventory_reported_at} onClose=${() => setPlanning(null)} onPlanned=${() => { setPlanning(null); reload(); }} />`}
+    </div>`;
+};
+
+// ── STORAGE NODES ────────────────────────────────────────────────────────
+// Twin of the cache-nodes panel, and deliberately a separate one: the two
+// subsystems share the enrollment SHAPE (mint → box reports inventory → admin
+// approves a plan → install → register) and disagree on nearly every rule
+// applied to it. A storage node registers as `joining`, not `ready`; its
+// directory ceiling is the box's own reported usable_bytes rather than a
+// fraction this panel invents; and its plan carries a service_kind the cache
+// flow has no concept of.
+//
+// The pure decisions — which rows are blocked and why, the ceiling, which
+// endpoints may be offered, what the operator types back — live in
+// lib/storage-device.ts so they can be tested without rendering this app.
+
+// The fleet default for storage.node_listen_port, used only when the box
+// reported no `listen` of its own. The port that actually binds is the one in
+// the endpoint approved below.
+const STORAGE_NODE_FALLBACK_PORT = 18450;
+
+// Pending enrollments (unused, unexpired bootstrap-token rows) are synthesized
+// into the same GET /storage-nodes list as registered nodes, so one poll covers
+// the whole lifecycle. A row is pending iff its state is one of these four;
+// none of them collides with a registered storage_nodes.state.
+const STORAGE_PENDING_STATES = new Set(['awaiting_inventory', 'awaiting_plan', 'installing', 'failed']);
+
+// A node's FAULT, which is not the same question as its freshness badge. The
+// control plane decides which one applies (storageNodeFault) and returns at
+// most one, ordered by what to act on first; this is only the wording and the
+// colour.
+const STORAGE_FAULT = {
+  stale: { label: 'no heartbeat', tone: 'red', hint: 'this node has been silent long enough to be out of topology — it is serving nothing' },
+  storage_guard: { label: 'storage guard', tone: 'red', hint: 'the node could not re-prove its data filesystem after a boot' },
+  disk: { label: 'disk unhealthy', tone: 'red', hint: 'the node reported ENOSPC, EROFS or EIO on its data filesystem' },
+  service: { label: 'service unhealthy', tone: 'red', hint: 'the read-accelerator service on this node is not answering its own health check' },
+  refusing: { label: 'refusing to serve', tone: 'red', hint: 'the node refused its configured budget: it does not fit the filesystem it was pointed at' },
+  degraded: { label: 'degraded', tone: 'amber', hint: 'beating and answering reads already routed here, but taking no new ones' },
+};
+const STORAGE_FAULT_CLASS = {
+  red: 'border-red-900/50 bg-red-950/30 text-red-400',
+  amber: 'border-amber-900/50 bg-amber-950/30 text-amber-400',
+};
+
+// The states PATCH will accept, per current state — STORAGE_NODE_ADMIN_SETTABLE_STATES
+// filtered by the transition table in apps/api/src/storageNodeState.ts. Offering
+// a state the grammar refuses would turn a dropdown into a 409.
+//
+// `disabled` and `removed` are absent on purpose: both are credential-bearing
+// decisions with their own routes and their own audit actions. `offline` has no
+// way back through PATCH — it re-enters through `joining`, which registration
+// does and an operator does not assert — so a node marked offline is retired or
+// re-enrolled, never simply flipped back.
+const STORAGE_ADMIN_TRANSITIONS = {
+  // registering is the column default; a row only ever exists after /register,
+  // so nothing should observe it and an operator asserts nothing from it.
+  registering: [],
+  joining:     ['ready', 'degraded', 'draining', 'offline'],
+  ready:       ['degraded', 'draining', 'offline'],
+  degraded:    ['ready', 'draining', 'offline'],
+  draining:    ['ready', 'degraded', 'offline'],
+  offline:     [],
+  disabled:    [],
+  removed:     [],
+};
+const storageAdminStates = (from) => STORAGE_ADMIN_TRANSITIONS[from] || [];
+
+const StorageNodeActions = ({ node, token, onChanged, onEdit }) => {
+  const [busy, setBusy] = useState('');
+  const mutate = async (path, opts, success) => {
+    setBusy(success);
+    try {
+      const r = await apiFetch(path, token, opts);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        await uiAlert({ title: 'Storage node action failed', subtitle: node.label, body: j?.error || `${r.status}`, tone: 'danger' });
+        return;
+      }
+      onChanged?.();
+    } catch (e) {
+      await uiAlert({ title: 'Storage node action failed', subtitle: node.label, body: String(e?.message || e), tone: 'danger' });
+    } finally { setBusy(''); }
+  };
+  const drain = async () => {
+    if (!(await uiConfirm({
+      title: 'Drain this storage node?', subtitle: node.endpoint,
+      body: 'New reads stop being routed here and placements move elsewhere. There is nothing to flush — object storage holds every byte this node serves — so the drain is complete the moment it is recorded, and requests already in flight keep being answered.',
+      confirmLabel: 'Drain storage node', tone: 'warn',
+    }))) return;
+    await mutate(`/v1/admin/storage-nodes/${encodeURIComponent(node.id)}/drain`, {
+      method: 'POST', body: JSON.stringify({}),
+    }, 'draining');
+  };
+  const enable = async () => {
+    if (!(await uiConfirm({
+      title: 'Return this storage node to service?', subtitle: node.endpoint,
+      body: 'Only do this after its disk and service checks pass. New reads start being routed here on the next topology refresh.',
+      confirmLabel: 'Mark ready',
+    }))) return;
+    await mutate(`/v1/admin/storage-nodes/${encodeURIComponent(node.id)}`, {
+      method: 'PATCH', body: JSON.stringify({ state: 'ready' }),
+    }, 'ready');
+  };
+  const disable = async () => {
+    if (!(await uiConfirm({
+      title: 'Disable this storage node?', subtitle: node.endpoint,
+      body: 'This revokes the node control-plane credential and takes it out of service. It is terminal — the only way back is a fresh enrollment token. Nothing is lost: object storage holds every byte this node was serving.',
+      confirmLabel: 'Disable node', tone: 'danger', requireType: 'disable',
+    }))) return;
+    await mutate(`/v1/admin/storage-nodes/${encodeURIComponent(node.id)}/disable`, {
+      method: 'POST', body: JSON.stringify({}),
+    }, 'disabled');
+  };
+  const remove = async () => {
+    if (!(await uiConfirm({
+      title: 'Delete this storage-node record?', subtitle: node.endpoint,
+      body: 'This removes the registry record and revokes its control-plane credential. It does not erase disks on the remote box.',
+      confirmLabel: 'Delete record', tone: 'danger', requireType: 'delete',
+    }))) return;
+    await mutate(`/v1/admin/storage-nodes/${encodeURIComponent(node.id)}`, { method: 'DELETE' }, 'deleted');
+  };
+  const terminal = node.state === 'disabled' || node.state === 'removed';
+  return html`
+    <span class="inline-flex items-center justify-end whitespace-nowrap">
+      ${!terminal && html`<${IconBtn} icon=${SlidersHorizontal} label="edit storage-node label, weight, state and budget" onClick=${() => onEdit?.(node)} disabled=${!!busy} />`}
+      ${storageAdminStates(node.state).includes('ready') && html`<${IconBtn} icon=${Play} label="return storage node to service" tone="success" onClick=${enable} disabled=${!!busy} loading=${busy === 'ready'} />`}
+      ${storageAdminStates(node.state).includes('draining') && html`<${IconBtn} icon=${Pause} label="drain storage node" onClick=${drain} disabled=${!!busy} loading=${busy === 'draining'} />`}
+      ${!terminal && html`<${IconBtn} icon=${ShieldOff} label="disable storage node" tone="danger" onClick=${disable} disabled=${!!busy} loading=${busy === 'disabled'} />`}
+      <${IconBtn} icon=${Trash2} label="delete storage-node record" tone="danger" onClick=${remove} disabled=${!!busy} loading=${busy === 'deleted'} />
+    </span>`;
+};
+
+const EditStorageNodeModal = ({ node, token, onClose, onSaved }) => {
+  const [label, setLabel] = useState(node.label);
+  const [weight, setWeight] = useState(node.weight);
+  const [state, setState] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  // The raise ceiling the control plane will enforce, recomputed from the same
+  // numbers it uses and refused outright when the telemetry is too old — so the
+  // input is not offered at all rather than offered and 409'd.
+  const currentBytes = Number(node.capacity_bytes) || 0;
+  const ceiling = storageNodeRaiseCeiling(node.metadata, Number(node.used_bytes) || 0, node.heartbeat_age_seconds ?? null);
+  const minRaiseGiB = Math.floor(currentBytes / 1024 ** 3) + 1;
+  const maxRaiseGiB = ceiling === null ? null : Math.floor(ceiling.bytes / 1024 ** 3);
+  const canRaise = maxRaiseGiB !== null && maxRaiseGiB >= minRaiseGiB;
+  const ceilingBasis = ceiling?.basis === 'filesystem_size'
+    ? "the size of the filesystem this node owns, less the floor it never spends"
+    : "70% of this node's free space plus what it already holds";
+  const [capacityGiB, setCapacityGiB] = useState('');
+  const states = storageAdminStates(node.state);
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    try {
+      // The raise goes first: it is the change with a ceiling the control plane
+      // can refuse, and an operator who has to retype a number should not have
+      // had the label saved out from under the failed attempt.
+      if (canRaise && String(capacityGiB).trim() !== '') {
+        const r = await apiFetch(`/v1/admin/storage-nodes/${encodeURIComponent(node.id)}/capacity`, token, {
+          method: 'POST', body: JSON.stringify({ capacity_bytes: Math.floor(Number(capacityGiB) * 1024 ** 3) }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      }
+      const body = { label: label.trim(), weight: Number(weight) };
+      if (state) body.state = state;
+      const r = await apiFetch(`/v1/admin/storage-nodes/${encodeURIComponent(node.id)}`, token, {
+        method: 'PATCH', body: JSON.stringify(body),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      onSaved?.();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally { setBusy(false); }
+  };
+  return html`
+    <${Modal} title="edit storage node" onClose=${onClose}>
+      <form onSubmit=${submit}>
+        <${Field} label="label"><${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} /><//>
+        <${Field} label="placement weight" hint="relative capacity/throughput weight; topology picks it up on the next refresh">
+          <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+        <//>
+        ${states.length > 0 ? html`
+          <${Field} label="state" hint=${`now ${node.state}. only the moves the state machine allows from here are offered.`}>
+            <${Select} value=${state} onChange=${(e) => setState(e.target.value)}>
+              <option value="">leave as ${node.state}<//>
+              ${states.map((s) => html`<option key=${s} value=${s}>${s}<//>`)}
+            <//>
+          <//>` : html`
+          <p class="text-[10px] text-zinc-600 mb-3">There is no state this node can be moved to from <span class="font-mono">${node.state}</span>. A node marked offline re-enters through registration, not through an edit — retire it and enroll a replacement.</p>`}
+        ${canRaise ? html`
+          <${Field} label="raise budget (GiB)" hint=${`now ${(currentBytes / 1024 ** 3).toFixed(1)} GiB · max ${maxRaiseGiB} GiB (${ceilingBasis}). leave blank to keep it. the node picks the new budget up on a heartbeat.`}>
+            <${Input} type="number" min=${minRaiseGiB} max=${maxRaiseGiB} step="1" placeholder="unchanged" value=${capacityGiB} onChange=${(e) => setCapacityGiB(e.target.value)} />
+          <//>` : html`
+          <p class="text-[10px] text-zinc-600 mb-3">The budget cannot be raised right now: this node has not reported its filesystem within the last ${STORAGE_CAPACITY_TELEMETRY_MAX_AGE_S} seconds, so the control plane has nothing to validate a new one against.</p>`}
+        <p class="text-[10px] text-zinc-600 mb-3">Region, endpoint, service kind and failure domain are enrollment attestations and cannot be edited — disable this node and enroll a replacement to change one. The budget can be raised, never lowered: a node suddenly over its budget has no safe move.</p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end"><${Btn} variant="ghost" type="button" onClick=${onClose}>cancel<//><${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'saving…' : 'save'}<//></div>
+      </form>
+    <//>`;
+};
+
+// Discovery-mode mint: label/region/ttl only. Topology — endpoint, capacity,
+// service kind, which disk or directory — is deliberately NOT collected here.
+// It is bound later at plan approval, an audited admin action, from what the
+// box actually reports. A stolen enrollment token must never be able to steer
+// an attacker endpoint into region topology.
+const NewStorageNodeModal = ({ token, onClose, onMinted }) => {
+  const [label, setLabel] = useState('');
+  const [region, setRegion] = useState('fr-par');
+  const [ttl, setTtl] = useState(86400);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [minted, setMinted] = useState(null);
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    try {
+      const r = await apiFetch('/v1/admin/storage-nodes/bootstrap-tokens', token, {
+        method: 'POST',
+        body: JSON.stringify({ label: label.trim(), region: region.trim(), ttl_seconds: Number(ttl) }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      setMinted(j);
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // install_command comes back from the control plane verbatim and is rendered
+  // verbatim — never rebuilt here. Assembling it client-side is exactly the
+  // "fill in the flags yourself" footgun this flow replaces, and it is the
+  // server that knows the API URL, the node id and the suggested listen port.
+  if (minted) return html`
+    <${Modal} title="storage-node enrollment · token shown once" onClose=${() => onMinted?.()} wide=${true}>
+      <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
+        copy this now — the token plaintext is shown once and is not recoverable. closing this dialog forfeits it, and the only remedy is to discard the pending row and mint another.
+      </div>
+      <${Field} label="one-time enrollment token">
+        <div class="relative">
+          <textarea readOnly spellCheck=${false} value=${minted.token_returned_once} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-16 resize-none" onClick=${(e) => e.target.select()} />
+          <button type="button" onClick=${() => copyToClipboard(minted.token_returned_once)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+        </div>
+      <//>
+      <${Field} label="install command (paste on the new box as root)" hint="built by the control plane and shown exactly as it came back. the token is asked for interactively at a hidden prompt — it never lands in argv, an env file, or shell history.">
+        <div class="relative">
+          <textarea readOnly spellCheck=${false} value=${minted.install_command} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-32 resize-none" onClick=${(e) => e.target.select()} />
+          <button type="button" onClick=${() => copyToClipboard(minted.install_command)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+        </div>
+      <//>
+      <div class="text-[10px] text-zinc-500 mb-3">
+        node <span class="font-mono text-zinc-300">${minted.node_id}</span> · ${minted.mode} mode · suggested listen port
+        <span class="font-mono text-zinc-300">${minted.suggested_listen_port}</span> · expires ${new Date(minted.expires_at).toLocaleString()}.
+        the box probes its disks, NICs and filesystems read-only and posts the inventory — nothing is written until you approve a target in the list below.
+      </div>
+      <div class="flex justify-end"><${Btn} variant="primary" onClick=${() => onMinted?.()}>done<//></div>
+    <//>`;
+  return html`
+    <${Modal} title="add storage node" onClose=${onClose}>
+      <form onSubmit=${submit}>
+        <${Field} label="label" hint="operator-facing name">
+          <${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="par2-hot-storage-01" />
+        <//>
+        <${Field} label="region" hint="reads stay within this region">
+          <${Input} required value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
+        <//>
+        <${Field} label="token lifetime (seconds)" hint="60–604800; single-use">
+          <${Input} required type="number" min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+        <//>
+        <p class="text-[10px] text-zinc-600 mt-1 mb-3">
+          the box reports its disks, network interfaces and filesystems after install. endpoint, budget, service kind and the target itself are approved from that report — not typed here, and not chosen on the box.
+        </p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end">
+          <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'minting…' : 'mint enrollment token'}<//>
+        </div>
+      </form>
+    <//>`;
+};
+
+// ── TARGET PICKER · plan approval ────────────────────────────────────────
+// The crux of the flow: the ONE place topology — endpoint, budget, service
+// kind, and which disk or directory — gets bound to a storage node, and it is
+// an audited admin click rather than a self-reported field from the box.
+//
+// Every "blocked" reason is derived client-side from the raw inventory the box
+// posted; there is no server-computed status field to trust or not trust. The
+// box's own blocked_reasons[] are shown alongside, verbatim and unparsed, so a
+// disagreement between the two statements of the same fact is visible here
+// rather than resolved silently.
+const storageDeviceType = (d) => {
+  if (storageDeviceIsMd(d)) {
+    const parents = storageDeviceMembers(d).map((m) => String(m?.parent_disk || ''));
+    const kind = parents.length && parents.every((p) => p.startsWith('nvme')) ? 'nvme' : (d.rotational ? 'hdd' : 'ssd');
+    return `md · ${kind}`;
+  }
+  return d.rotational ? 'hdd' : (String(d.name || '').startsWith('nvme') ? 'nvme' : 'ssd');
+};
+const storageDeviceMemberLabel = (d) => {
+  const members = storageDeviceMembers(d);
+  if (!members.length) return '—';
+  return members.map((m) => `${m?.name || '?'} (${m?.parent_disk || '?'})`).join(', ');
+};
+// storageDeviceMemberLines takes fmtBytes rather than importing it, so the lib
+// stays free of app helpers.
+const storageDeviceMemberLines = (d) => storageDeviceMemberLinesWith(d, fmtBytes);
+const storageDeviceContents = (d) => storageDeviceIsBlank(d)
+  ? 'blank — no filesystem'
+  : `${d.fstype || d.partition_table} — has data, ${d.mounted_at ? 'mounted' : 'not mounted'}`;
+
+// Exactly one row gets `recommended`, and only ever a target nothing refuses.
+// This removes guesswork on the common case — the operator still clicks a row,
+// nothing auto-selects itself.
+const storageRecommendedDevice = (devices) => {
+  const candidates = devices.filter((d) => !storageDeviceBlocked(d) && storageDeviceIsBlank(d) && !d.rotational);
+  if (!candidates.length) return null;
+  return candidates.reduce((best, d) => (Number(d.size_bytes) > Number(best.size_bytes) ? d : best), candidates[0]);
+};
+const storageRecommendedFilesystem = (filesystems) => {
+  const candidates = filesystems.filter((f) => !storageFilesystemBlocked(f));
+  if (!candidates.length) return null;
+  return candidates.reduce((best, f) => (storageFilesystemCeiling(f).bytes > storageFilesystemCeiling(best).bytes ? f : best), candidates[0]);
+};
+
+const StorageTargetModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp, inventoryReportedAt, onClose, onPlanned }) => {
+  const devices = inventory?.devices || [];
+  const filesystems = inventory?.filesystems || [];
+  // Only what the box itself flagged private. A public address, or the 100.64/10
+  // tailnet one a stock cloud box also reports, is not offered at all — the
+  // installer binds neither, so approving one produces a plan that reads as
+  // accepted and a box that quietly dies half-installed.
+  const addresses = storagePrivateAddresses(inventory?.addresses);
+  const listenPort = storageListenPort(inventory?.listen, STORAGE_NODE_FALLBACK_PORT);
+  const recommendedFs = useMemo(() => storageRecommendedFilesystem(filesystems), [inventory]);
+  // Recommended lands on a device only when there is one nothing refuses; on
+  // real bare metal there usually is not, which is why the directory path is
+  // first on this screen rather than an afterthought.
+  const recommended = useMemo(() => storageRecommendedDevice(devices), [inventory]);
+
+  const [serviceKind, setServiceKind] = useState('readcache');
+  const serviceKindIssue = storageServiceKindIssue(serviceKind);
+
+  const [selectedFsMount, setSelectedFsMount] = useState(recommendedFs?.mount || null);
+  const selectedFs = filesystems.find((f) => f.mount === selectedFsMount) || null;
+  const dataRoot = selectedFs ? storageDataRoot(selectedFs.mount) : '';
+  const dirMaxGiB = selectedFs ? storageFilesystemCeilingGiB(selectedFs) : null;
+  const [dirCapacityGiB, setDirCapacityGiB] = useState(() => (recommendedFs ? storageFilesystemCeilingGiB(recommendedFs) : null));
+  const [dirIp, setDirIp] = useState(() => addresses.find((a) => a.address === inventorySourceIp)?.address || addresses[0]?.address || '');
+  const [dirPort, setDirPort] = useState(listenPort);
+  const [dirWeight, setDirWeight] = useState(100);
+  const [dirBusy, setDirBusy] = useState(false);
+  const [dirErr, setDirErr] = useState('');
+
+  const [selectedId, setSelectedId] = useState(recommended?.by_id || null);
+  const selected = devices.find((d) => d.by_id === selectedId) || null;
+  const [capacityGiB, setCapacityGiB] = useState(() => (recommended ? storageDeviceCeilingGiB(recommended) : null));
+  const [ip, setIp] = useState(() => addresses.find((a) => a.address === inventorySourceIp)?.address || addresses[0]?.address || '');
+  const [port, setPort] = useState(listenPort);
+  const [weight, setWeight] = useState(100);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => { if (selected) setCapacityGiB(storageDeviceCeilingGiB(selected)); }, [selectedId]);
+  useEffect(() => { if (selectedFs) setDirCapacityGiB(storageFilesystemCeilingGiB(selectedFs)); }, [selectedFsMount]);
+
+  const ageSec = Math.max(0, Math.round((Date.now() - new Date(inventoryReportedAt).getTime()) / 1000));
+  const dirEndpointRefusal = dirIp ? storageEndpointRefusal(dirIp, Number(dirPort)) : null;
+  const devEndpointRefusal = ip ? storageEndpointRefusal(ip, Number(port)) : null;
+
+  const submitDirectory = async () => {
+    if (!selectedFs || !dirIp || serviceKindIssue) return;
+    // The same check directoryPlanIssue makes, against the same ceiling, before
+    // the request is sent rather than after it is refused.
+    const issue = storageDirectoryPlanIssue({
+      mount: selectedFs.mount, data_root: dataRoot, capacity_bytes: Math.floor(Number(dirCapacityGiB) * 1024 ** 3),
+    }, filesystems);
+    if (issue) { setDirErr(`the control plane would refuse this plan: ${issue.replace(/_/g, ' ')}`); return; }
+    const ok = await uiConfirm({
+      title: 'Dedicate this directory to a storage node?',
+      subtitle: `${selectedFs.mount} · ${fmtBytes(Number(selectedFs.size_bytes))} · ${selectedFs.fstype}`,
+      body: `no disk is formatted and nothing already on ${selectedFs.mount} is touched. the node's data lives under ${dataRoot}, capped at ${dirCapacityGiB} GiB — the box reported ${dirMaxGiB} GiB as the most it will allow there.\n\nthe node serves ${serviceKind} and is a read accelerator: object storage holds every byte it serves, so losing it is a latency event and never a data one.`,
+      confirmLabel: 'Approve target',
+      tone: 'warn',
+      requireType: storageDirectoryConfirmPhrase(selectedFs.mount),
+    });
+    if (!ok) return;
+    setDirBusy(true); setDirErr('');
+    try {
+      const r = await apiFetch(`/v1/admin/storage-nodes/enrollments/${encodeURIComponent(tokenId)}/plan`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          target_kind: 'directory',
+          service_kind: serviceKind.trim(),
+          mount: selectedFs.mount,
+          data_root: dataRoot,
+          endpoint: storageEndpointUrl(dirIp, Number(dirPort)),
+          capacity_bytes: Math.floor(Number(dirCapacityGiB) * 1024 ** 3),
+          weight: Number(dirWeight),
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setDirErr(j?.error || `${r.status}`); return; }
+      if (j?.supersedes) {
+        await uiAlert({
+          title: 'Target approved', subtitle: j.endpoint,
+          body: `registering this node will retire ${j.supersedes}, which owns this endpoint and is already disabled or removed.`,
+        });
+      }
+      onPlanned?.();
+    } catch (e) {
+      setDirErr(String(e?.message || e));
+    } finally {
+      setDirBusy(false);
+    }
+  };
+
+  const submitDevice = async () => {
+    if (!selected || !ip || serviceKindIssue) return;
+    const isMd = storageDeviceIsMd(selected);
+    const memberIds = storageDeviceMemberIds(selected);
+    // Every member enumerated by name, size, parent disk, model and serial —
+    // this is the last screen before those disks are erased, and an array id
+    // alone does not tell anyone WHICH hardware is about to go.
+    const memberDetail = isMd
+      ? `\n\nmembers, all of which are erased:\n${storageDeviceMemberLines(selected).map((l) => `  · ${l}`).join('\n')}`
+      : '';
+    const ok = await uiConfirm({
+      title: isMd ? 'Format this array?' : 'Format this disk?',
+      subtitle: isMd
+        ? `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.by_id}`
+        : `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.model || '—'} · ${selected.serial || selected.wwn}`,
+      body: isMd
+        ? `mkfs erases everything on ${selected.name} and on every disk it is made of.\ncurrently: ${storageDeviceSignatureLabel(selected)}.${memberDetail}\n\nthe plan is single-use and pinned to this array's id, size and member disks — the box\nrefuses on any drift. the node serves ${serviceKind}.`
+        : `mkfs erases everything on ${selected.name}.\ncurrently: ${storageDeviceSignatureLabel(selected)}.\n\nthe plan is single-use and pinned to this disk's serial, wwn, model and size — the box\nrefuses on any drift. the node serves ${serviceKind}.`,
+      confirmLabel: 'Format + enroll',
+      tone: 'danger',
+      requireType: storageDeviceConfirmPhrase(selected),
+    });
+    if (!ok) return;
+    setBusy(true); setErr('');
+    try {
+      const r = await apiFetch(`/v1/admin/storage-nodes/enrollments/${encodeURIComponent(tokenId)}/plan`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          target_kind: 'device',
+          service_kind: serviceKind.trim(),
+          device_by_id: selected.by_id,
+          device_serial: selected.serial || '',
+          device_wwn: selected.wwn || '',
+          device_size_bytes: Number(selected.size_bytes),
+          device_model: selected.model || '',
+          ...(isMd ? { device_members: memberIds } : {}),
+          endpoint: storageEndpointUrl(ip, Number(port)),
+          capacity_bytes: Math.floor(Number(capacityGiB) * 1024 ** 3),
+          weight: Number(weight),
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      if (j?.supersedes) {
+        await uiAlert({
+          title: 'Target approved', subtitle: j.endpoint,
+          body: `registering this node will retire ${j.supersedes}, which owns this endpoint and is already disabled or removed.`,
+        });
+      }
+      onPlanned?.();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const endpointField = (value, setValue, portValue, setPortValue, refusal) => html`
+    <${React.Fragment}>
+      <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-x-3">
+        <${Field} label="private endpoint" hint="only addresses the box reported as private are listed — the installer binds no other class. preselected: the address the inventory arrived from.">
+          <${Select} required value=${value} onChange=${(e) => setValue(e.target.value)}>
+            ${addresses.length === 0 && html`<option value="">no private address reported<//>`}
+            ${addresses.map((a) => html`<option key=${a.address} value=${a.address}>${a.address} · ${a.iface}<//>`)}
+          <//>
+        <//>
+        <${Field} label="port" hint=${`the box says it will bind ${listenPort}`}>
+          <${Input} required type="number" min="1024" max="65535" value=${portValue} onChange=${(e) => setPortValue(+e.target.value)} style=${{ width: '6rem' }} />
+        <//>
+      </div>
+      ${refusal && html`<p class="text-red-400 text-[11px] mb-3">the control plane would refuse this endpoint: ${refusal}</p>`}
+    <//>`;
+
+  return html`
+    <${Modal} title="approve a storage target · ${nodeId}" onClose=${onClose} wide=${true}>
+      <p class="text-[11px] text-zinc-500 mb-1">reported by the box ${ageSec}s ago${inventory?.hostname ? html`<span> · calls itself <span class="font-mono text-zinc-300">${inventory.hostname}</span></span>` : ''}${inventory?.listen ? html`<span> · intends to listen on <span class="font-mono text-zinc-300">${inventory.listen}</span></span>` : ''}</p>
+      <p class="text-[11px] text-zinc-500 mb-3">nothing on the box is written until you approve one of the targets below.</p>
+
+      <${Field} label="service kind" hint="which read-accelerator service this node runs. bound by this approval and matched at placement time; the control plane stores it and knows nothing else about it.">
+        <${Input} required value=${serviceKind} onInput=${(e) => setServiceKind(e.target.value)} placeholder="readcache" className="font-mono" />
+      <//>
+      ${serviceKindIssue && html`<p class="text-red-400 text-[11px] mb-3">${serviceKindIssue}</p>`}
+
+      <div class="text-[11px] uppercase tracking-wider text-zinc-300 mb-1.5">use existing storage — nothing is formatted</div>
+      <div class="table-scroll mb-1 border border-zinc-800">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>filesystem</th><th>backing device</th><th>size</th><th>free</th><th>usable</th><th>status</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${filesystems.length === 0 && html`<tr><td colSpan="6" class="text-center text-zinc-500 py-4">no filesystems reported — this box predates filesystem reporting, so only a whole device can be approved</td></tr>`}
+            ${filesystems.map((f) => {
+              const blocked = storageFilesystemBlocked(f);
+              const isRecommended = !!recommendedFs && f.mount === recommendedFs.mount;
+              const isSelected = !!selectedFsMount && selectedFsMount === f.mount;
+              const ceiling = storageFilesystemCeiling(f);
+              return html`
+                <tr key=${f.mount}
+                  title=${storageFilesystemCeilingExplanation(f, inventory?.headroom, fmtBytes)}
+                  onClick=${() => !blocked && setSelectedFsMount(f.mount)}
+                  class=${`${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/60'} ${isSelected ? 'bg-zinc-900' : ''}`}>
+                  <td class="text-zinc-200 font-mono">${f.mount}${f.is_root ? html`<span class="text-zinc-600"> (root)</span>` : ''}</td>
+                  <td class="text-zinc-500 font-mono truncate max-w-[160px]" title=${f.source || ''}>${f.source || '—'}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(f.size_bytes))}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(f.avail_bytes))}</td>
+                  <td class=${`tabular-nums ${ceiling.basis === 'reported' ? 'text-zinc-200' : 'text-amber-400/90'}`}>${fmtBytes(ceiling.bytes)}</td>
+                  <td>${isRecommended
+                    ? html`<${Badge} state="ready">recommended<//>`
+                    : blocked
+                      ? html`<${Badge} state="failed">blocked · ${blocked}<//>`
+                      : html`<${Badge} state="eligible">eligible<//>`}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p class="text-[11px] text-zinc-500 mb-3">
+        the node's data lives in a directory on this filesystem. no disk is erased, and nothing already there is touched.
+        <span class="text-zinc-400">usable</span> is what the box itself reported it will allow after its own headroom reserve — it is the ceiling the control plane checks, not a fraction of free space computed here.
+      </p>
+
+      ${selectedFs ? html`
+        <${React.Fragment}>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+            <${Field} label="budget (GiB)" hint=${storageFilesystemCeilingExplanation(selectedFs, inventory?.headroom, fmtBytes)}>
+              <${Input} required type="number" min="1" max=${dirMaxGiB} step="1" value=${dirCapacityGiB ?? ''} onChange=${(e) => setDirCapacityGiB(+e.target.value)} />
+            <//>
+            <${Field} label="placement weight" hint="relative capacity/throughput weight">
+              <${Input} required type="number" min="1" max="10000" value=${dirWeight} onChange=${(e) => setDirWeight(+e.target.value)} />
+            <//>
+          </div>
+          <${Field} label="data directory" hint="created for this node; a dedicated subdirectory under the mount, never the mount itself.">
+            <${Input} readOnly value=${dataRoot} className="font-mono text-zinc-500 bg-zinc-950/50 cursor-not-allowed" />
+          <//>
+          ${endpointField(dirIp, setDirIp, dirPort, setDirPort, dirEndpointRefusal)}
+        <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select a filesystem above to continue.</p>`}
+
+      ${dirErr && html`<p class="text-red-400 text-[11px] mb-3">${dirErr}</p>`}
+      <div class="flex gap-2 justify-end mb-5">
+        <${Btn} variant="primary" onClick=${submitDirectory} disabled=${dirBusy || !selectedFs || !dirIp || !!dirEndpointRefusal || !!serviceKindIssue}>
+          ${dirBusy ? 'approving…' : (selectedFs ? `use ${selectedFs.mount} + enroll →` : 'select a filesystem')}
+        <//>
+      </div>
+
+      <div class="text-[11px] uppercase tracking-wider text-zinc-600 mb-1.5 pt-3 border-t border-zinc-900">format a whole device</div>
+      <p class="text-[11px] text-zinc-500 mb-3">pick the disk or md array this node will own. everything on it is erased. a box whose only disks are RAID members of its own root has nothing eligible here — that is what the directory target above is for.</p>
+      <div class="table-scroll mb-3 border border-zinc-800">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>device</th><th>size</th><th>type</th><th>model / members</th><th>contents</th><th>status</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${devices.length === 0 && html`<tr><td colSpan="6" class="text-center text-zinc-500 py-4">no devices reported</td></tr>`}
+            ${devices.map((d) => {
+              const blocked = storageDeviceBlocked(d);
+              const reported = storageDeviceReportedReasons(d);
+              const isRecommended = !!recommended && d.by_id === recommended.by_id;
+              const isSelected = !!selectedId && selectedId === d.by_id;
+              return html`
+                <tr key=${d.by_id || d.name}
+                  title=${storageDeviceIsMd(d)
+                    ? `${d.by_id} · members ${storageDeviceMemberLabel(d)}`
+                    : `serial ${d.serial || '—'} · wwn ${d.wwn || '—'}`}
+                  onClick=${() => !blocked && setSelectedId(d.by_id)}
+                  class=${`${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/60'} ${isSelected ? 'bg-zinc-900' : ''}`}>
+                  <td class="text-zinc-200 font-mono">${d.name}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(d.size_bytes))}</td>
+                  <td class="text-zinc-400">${storageDeviceType(d)}</td>
+                  <td class="text-zinc-400 truncate max-w-[220px]"
+                    title=${storageDeviceIsMd(d) ? storageDeviceMemberLabel(d) : d.model}>
+                    ${storageDeviceIsMd(d) ? storageDeviceMemberLabel(d) : (d.model || '—')}
+                  </td>
+                  <td class="text-zinc-400">${storageDeviceContents(d)}</td>
+                  <td>
+                    ${isRecommended
+                      ? html`<${Badge} state="ready">recommended<//>`
+                      : blocked
+                        ? html`<${Badge} state="failed">blocked · ${blocked}<//>`
+                        : html`<${Badge} state="eligible">eligible<//>`}
+                    ${reported.length > 0 && html`
+                      <div class="text-[9px] text-zinc-500 mt-0.5 whitespace-normal">
+                        ${reported.map((r) => html`<div key=${r}>box: ${r}</div>`)}
+                      </div>`}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      ${selected && !storageDeviceIsBlank(selected) && html`
+        <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
+          ${selected.name} already carries a ${storageDeviceSignatureLabel(selected)} — an earlier enrollment of ours that died before it
+          finished, so the box re-adopts the filesystem instead of formatting it again. anything else carrying a signature is refused here;
+          clear it on the box with <span class="font-mono">wipefs -a /dev/${selected.name}</span> first.
+        </div>`}
+
+      ${selected && storageDeviceIsMd(selected) && html`
+        <div class="text-[11px] text-zinc-400 bg-zinc-900/60 border border-zinc-800 p-2 mb-3">
+          ${selected.name} is an md array. the plan pins it by its array id, its size, and the ids of the devices its members are,
+          so a member swapped between now and the apply is a refusal rather than a silent format. every one of these disks is erased:
+          <ul class="mt-1.5 font-mono text-zinc-300">
+            ${storageDeviceMemberLines(selected).map((line) => html`<li key=${line}>· ${line}</li>`)}
+            ${storageDeviceMemberLines(selected).length === 0 && html`<li>· no members reported</li>`}
+          </ul>
+        </div>`}
+
+      ${selected ? html`
+        <${React.Fragment}>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+            <${Field} label="budget (GiB)" hint=${`prefilled to the whole of ${selected.name}, which is the number to accept: the box formats this device for this node alone, measures the real filesystem after mounting it, and clamps the budget to what mkfs actually left.`}>
+              <${Input} required type="number" min="1" max=${storageDeviceCeilingGiB(selected)} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
+            <//>
+            <${Field} label="placement weight" hint="relative capacity/throughput weight">
+              <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+            <//>
+          </div>
+          ${endpointField(ip, setIp, port, setPort, devEndpointRefusal)}
+        <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select an eligible device above to continue, or approve a directory target instead.</p>`}
+
+      ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+      <div class="flex gap-2 justify-end">
+        <${Btn} variant="danger" onClick=${submitDevice} disabled=${busy || !selected || !ip || !!devEndpointRefusal || !!serviceKindIssue}>
+          ${busy ? 'approving…' : (selected ? `format ${selected.name} + enroll →` : 'select a device')}
+        <//>
+      </div>
+
+      <div class="flex gap-2 justify-end mt-3 pt-3 border-t border-zinc-900">
+        <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+      </div>
+    <//>`;
+};
+
+// A pending enrollment: an unused, unexpired bootstrap token, synthesized into
+// the same list as registered nodes so the panel never has to fan out to a
+// second route to see a box that has not registered yet.
+const PendingStorageNodeCard = ({ row, token, onChanged, onChooseTarget, onRemint }) => {
+  const [busy, setBusy] = useState(false);
+  const expired = !!row.expires_at && new Date(row.expires_at).getTime() < Date.now();
+  const discard = async () => {
+    if (!(await uiConfirm({
+      title: 'Discard this enrollment token?', subtitle: row.label || row.node_id,
+      body: 'Removes the pending row. If the box is still running the installer, its next poll will fail.',
+      confirmLabel: 'Discard', tone: 'danger',
+    }))) return;
+    setBusy(true);
+    try {
+      const r = await apiFetch(`/v1/admin/storage-nodes/bootstrap-tokens/${encodeURIComponent(row.token_id)}`, token, { method: 'DELETE' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); await uiAlert({ title: 'discard failed', subtitle: row.label || row.node_id, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      onChanged?.();
+    } finally { setBusy(false); }
+  };
+  const detail = row.install_detail || row.detail || row.install_stage || '';
+  const fingerprintDrift = row.state === 'failed' && /fingerprint/i.test(detail);
+  const plan = row.plan || null;
+  return html`
+    <div key=${row.token_id || row.id} class="frame bg-black/[0.02] p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs text-zinc-200 truncate" title=${row.label}>${row.label || '—'}</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate" title=${row.node_id}>${row.node_id}</div>
+        </div>
+        <${Badge} state=${row.state}>${String(row.state).replace(/_/g, ' ')}<//>
+      </div>
+      <div class="mt-1 text-[10px] text-zinc-500">${row.region}</div>
+
+      ${plan && html`
+        <div class="text-[10px] text-zinc-400 mt-2 font-mono truncate"
+          title=${plan.target_kind === 'directory' ? plan.data_root : plan.device_by_id}>
+          ${plan.target_kind === 'directory' ? `dir ${plan.data_root}` : `device ${plan.device_by_id}`} · ${plan.service_kind || '—'}
+        </div>`}
+      ${row.install_stage && html`<div class="text-[10px] text-cyan-300 mt-2 font-mono">→ ${row.install_stage}</div>`}
+      ${row.state === 'installing' && html`<div class="text-[9px] text-zinc-600 mt-0.5">stuck? on the box: <span class="font-mono text-zinc-500">journalctl -u platinum-storage-enroll -f</span></div>`}
+      ${row.state === 'failed' && html`
+        <div class="text-[10px] text-red-400/90 mt-2 border border-red-900/50 bg-red-950/30 px-1.5 py-1">
+          ${fingerprintDrift
+            ? 'the target fingerprint changed since the plan was approved — the box refused to touch it. re-run the installer on the box to post a fresh inventory, then approve a target again.'
+            : (detail || 'the box reported a failed apply.')}
+        </div>`}
+
+      <div class="mt-2 space-y-1 text-[11px] text-zinc-500">
+        <div title=${row.inventory_reported_at || ''}>
+          ${row.inventory_source_ip
+            ? html`<span>source <span class="font-mono text-zinc-300">${row.inventory_source_ip}</span> · ${ageStr(row.inventory_reported_at)} ago</span>`
+            : 'no inventory reported yet'}
+        </div>
+        ${row.inventory?.hostname && html`<div>box <span class="font-mono text-zinc-300">${row.inventory.hostname}</span>${row.inventory.listen ? html`<span> · listens on <span class="font-mono text-zinc-300">${row.inventory.listen}</span></span>` : ''}</div>`}
+        <div>agent <span class="font-mono text-zinc-300">${row.inventory?.agent_version || '—'}</span></div>
+        ${expired && html`<div class="text-amber-400/90">enrollment token expired</div>`}
+      </div>
+
+      <div class="mt-3 flex items-center justify-end gap-1.5">
+        ${row.state === 'awaiting_plan' && html`<${Btn} variant="primary" size="sm" onClick=${() => onChooseTarget?.(row)}>choose target<//>`}
+        ${expired && html`<${Btn} variant="subtle" size="sm" onClick=${onRemint}>re-mint<//>`}
+        <${IconBtn} icon=${Trash2} label="discard enrollment token" tone="danger" loading=${busy} onClick=${discard} />
+      </div>
+    </div>`;
+};
+
+const StorageNodeCard = ({ node, token, onChanged, onEdit }) => {
+  const capacity = Number(node.capacity_bytes) || 0;
+  const used = Number(node.used_bytes) || 0;
+  const pct = capacity > 0 ? Math.min(100, Math.round((used / capacity) * 100)) : null;
+  // `joining` is NOT `ready`, and the badge says so. A node that registered and
+  // then died must never read as serving — which is the whole reason this
+  // subsystem lands registration in `joining` rather than mirroring the cache
+  // fleet's `ready`-with-a-null-heartbeat.
+  const serving = node.state === 'ready' || node.state === 'degraded' || node.state === 'draining';
+  const badgeState = node.state === 'ready' && !node.healthy ? 'failed' : node.state;
+  const displayState = node.state === 'ready' && !node.healthy ? 'stale' : node.state;
+  const fault = STORAGE_FAULT[node.fault];
+  return html`
+    <div key=${node.id} class="frame bg-black/[0.02] p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs text-zinc-200 truncate" title=${node.label}>${node.label}</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate" title=${node.id}>${node.id}</div>
+        </div>
+        <${Badge} state=${badgeState}>${displayState}<//>
+      </div>
+      <div class="mt-1 text-[10px] text-zinc-500 truncate" title=${node.endpoint}>
+        ${node.region}${node.zone ? ` · ${node.zone}` : ''} · <span class="font-mono">${node.endpoint}</span>
+      </div>
+      ${fault && html`
+        <div class=${`mt-2 flex items-center gap-1 border px-1.5 py-1 text-[10px] ${STORAGE_FAULT_CLASS[fault.tone]}`} title=${fault.hint}>
+          <${AlertTriangle} className="w-3 h-3 shrink-0" strokeWidth=${1.5}/>
+          <span class="truncate">${fault.label}</span>
+          ${node.topology_depooled && html`<span class="ml-auto shrink-0 opacity-80">depooled</span>`}
+        </div>`}
+      ${node.state === 'joining' && html`
+        <div class="mt-2 border border-zinc-800 bg-zinc-900/60 px-1.5 py-1 text-[10px] text-zinc-400">
+          registered, not yet serving — it has not proven it can answer a read. no placement lands here until it does.
+        </div>`}
+
+      <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span>serves <span class="font-mono text-zinc-300">${node.service_kind || '—'}</span></span>
+        <span>weight <span class="font-mono text-zinc-300">${node.weight}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span>agent <span class="font-mono text-zinc-300">${node.agent_version || '—'}</span></span>
+        <span>service <span class="font-mono text-zinc-300">${node.service_version || node.agent_version || '—'}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span title="headroom carved out of the budget that placement never spends">reserved <span class="font-mono text-zinc-300 tabular-nums">${fmtBytes(Number(node.reserved_bytes) || 0)}</span></span>
+        <span title="capacity minus reserved minus what the node already holds">free <span class="font-mono text-zinc-300 tabular-nums">${fmtBytes(Number(node.usable_bytes) || 0)}</span></span>
+      </div>
+      ${node.failure_domain && html`<div class="mt-1 text-[11px] text-zinc-500 truncate">domain <span class="font-mono text-zinc-300">${node.failure_domain}</span></div>`}
+
+      <div class="mt-2 space-y-1.5 text-[11px]">
+        <div>
+          <div class="flex justify-between text-zinc-500">
+            <span><${HardDrive} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>held</span>
+            <span class="tabular-nums">${fmtBytes(used)} / ${fmtBytes(capacity)}${pct === null ? '' : ` · ${pct}%`}</span>
+          </div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class=${`h-full ${serving ? 'bg-cyan-500' : 'bg-zinc-600'}`} style=${{ width: `${pct ?? 0}%` }}/></div>
+        </div>
+        <div class="flex justify-between text-zinc-600">
+          <span>a read accelerator — object storage holds every byte</span>
+        </div>
+      </div>
+
+      <div class="mt-3 flex items-center justify-between gap-2">
+        <span class=${`text-[10px] ${node.healthy ? 'text-emerald-500' : 'text-zinc-600'}`} title=${node.last_heartbeat || ''}>
+          ${node.last_heartbeat ? `${ageStr(node.last_heartbeat)} ago` : 'never'}
+        </span>
+        <${StorageNodeActions} node=${node} token=${token} onChanged=${onChanged} onEdit=${onEdit} />
+      </div>
+    </div>`;
+};
+
+// Loading placeholder matching StorageNodeCard's shape, dimension-matched so
+// the grid SETTLES instead of loading-then-jumping.
+const SkelStorageNodeCard = () => html`
+  <div class="frame bg-black/[0.02] p-3 fade-in">
+    <div class="flex items-start justify-between gap-2">
+      <div class="min-w-0 flex-1"><${SkelLine} w=${120} cls="mb-1" /><${SkelLine} w=${160} cls="opacity-60" /></div>
+      <${SkelBadge} />
+    </div>
+    <div class="mt-3"><${SkelLine} w="100%" cls="opacity-70" /></div>
+    <div class="mt-3 space-y-2">
+      <${SkelLine} w="100%" /><${SkelLine} w="100%" /><${SkelLine} w="100%" />
+    </div>
+    <div class="mt-3 flex items-center justify-between">
+      <${SkelLine} w=${50} cls="opacity-60" /><${SkelBtns} n=${4} />
+    </div>
+  </div>`;
+
+const StorageNodesTab = ({ token, onAdd }) => {
+  // One poll for the whole lifecycle: GET /storage-nodes returns registered
+  // rows AND pending enrollments synthesized from unused tokens, so there is no
+  // second route to poll and none that can 404.
+  const { data, err, loading, reload } = useFetch('/v1/admin/storage-nodes', token, 5000);
+  const rows = data?.nodes || [];
+  const [editing, setEditing] = useState(null);
+  const [planning, setPlanning] = useState(null);
+  const isPending = (row) => STORAGE_PENDING_STATES.has(row.state);
+  const registered = rows.filter((r) => !isPending(r));
+  const serving = registered.filter((r) => r.state === 'ready' && r.healthy).length;
+  const joining = registered.filter((r) => r.state === 'joining').length;
+
+  return html`
+    <div>
+      <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
+        <div class="text-[11px] text-zinc-500 sm:mr-auto">
+          ${registered.length} registered · ${serving} serving${joining ? ` · ${joining} joining` : ''} · disposable read accelerators · object storage remains authoritative
+          <div class="text-[9px] text-zinc-600 mt-0.5">endpoint, budget and service kind are bound when you approve a target, never typed on the box</div>
+        </div>
+        <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
+        <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add storage node<//>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+          ${Array.from({ length: 6 }, (_, i) => html`<${SkelStorageNodeCard} key=${i} />`)}
+        </div>` :
+        rows.length === 0 ? html`
+        <div class="p-8 text-center text-zinc-500 text-xs">
+          <div>no storage nodes. click "add storage node" to mint a single-use enrollment token and the install command that goes with it.</div>
+          <div class="mt-1.5 text-zinc-600">the box then reports its disks, NICs and filesystems read-only, and appears here waiting for you to approve a target — a spare device to format, or a directory on a filesystem it already has. nothing on it is written until you do.</div>
+        </div>` : html`
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+          ${rows.map((row) => isPending(row)
+            ? html`<${PendingStorageNodeCard} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseTarget=${setPlanning} onRemint=${onAdd} />`
+            : html`<${StorageNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} />`)}
+        </div>`}
+      ${editing && html`<${EditStorageNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
+      ${planning && html`<${StorageTargetModal} token=${token} tokenId=${planning.token_id} nodeId=${planning.node_id ?? planning.id} inventory=${planning.inventory} inventorySourceIp=${planning.inventory_source_ip} inventoryReportedAt=${planning.inventory_reported_at} onClose=${() => setPlanning(null)} onPlanned=${() => { setPlanning(null); reload(); }} />`}
     </div>`;
 };
 
@@ -2503,9 +3538,9 @@ const CommandsTab = ({ token }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)} disabled=${stuckOnly}
                  placeholder="search op · compute · host · error…" class="input disabled:opacity-40" />
         </div>
-        <select value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} class="input disabled:opacity-40" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} className="input disabled:opacity-40" style=${{ width: 'auto' }}>
           ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s => html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         <button onClick=${() => setStuckOnly(v => !v)} title="show only host-commands stuck >2m"
           class=${`badge ${stuckOnly ? 'b-err' : 'b-mut'}`} style=${{ height: 'var(--ctl-h)', display: 'inline-flex', alignItems: 'center', padding: '0 .6rem', cursor: 'pointer' }}>
           stuck >2m${stuckRows.length ? ` · ${stuckRows.length}` : ''}
@@ -2568,10 +3603,10 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
           <input value=${q} onChange=${e => setQ(e.target.value)}
                  placeholder="search id · template · ip · org…" class="input" />
         </div>
-        <select value=${state} onChange=${e => setState(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${state} onChange=${e => setState(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
-        </select>
+        <//>
         ${onCreate && html`<button onClick=${onCreate} class="btn-primary ml-auto">+ create</button>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
@@ -2651,22 +3686,22 @@ const EventsView = ({ token }) => {
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3 text-[12px]">
-        <select value=${kind} onChange=${e => setKind(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <${PlatinumSelect} value=${kind} onChange=${e => setKind(e.target.value)} className="input" style=${{ width: 'auto' }}>
           ${EVENT_KINDS.map(k => html`<option key=${k} value=${k}>${k || 'all kinds'}</option>`)}
-        </select>
-        <select value=${severity} onChange=${e => setSev(e.target.value)} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${severity} onChange=${e => setSev(e.target.value)} className="input" style=${{ width: 'auto' }}>
           <option value="">all severity</option>
           <option value="error">error</option>
           <option value="warn">warn</option>
           <option value="info">info</option>
-        </select>
-        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} class="input" style=${{ width: 'auto' }}>
+        <//>
+        <${PlatinumSelect} value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} className="input" style=${{ width: 'auto' }}>
           <option value=${1}>last 1h</option>
           <option value=${6}>last 6h</option>
           <option value=${24}>last 24h</option>
           <option value=${72}>last 3d</option>
           <option value=${168}>last 7d</option>
-        </select>
+        <//>
         <span class="text-zinc-600">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
@@ -2691,6 +3726,121 @@ const EventsView = ({ token }) => {
     </div>`;
 };
 
+// ── THE ONE SWITCH ───────────────────────────────────────────────────────
+// Which system is authoritative for metering and billing. One flip, two
+// positions, and it tells the truth about the second one.
+//
+// In Phase 1 the OpenMeter integration is observe-only: usage is exported
+// AFTER native settlement has already priced and debited it, only the requests
+// meter has a producer, and nothing reads the aggregator for a balance, an
+// invoice or a limit. So the server refuses `openmeter` at write time and this
+// control renders the OpenMeter position as unavailable, with the server's own
+// reason underneath rather than a generic "disabled".
+//
+// It is deliberately the SAME control that will carry a later phase: the state
+// comes from the server's availability list, not from a constant here, so when
+// the aggregator can be authoritative the position simply becomes selectable.
+// Nothing about the control, the key, or its audit trail changes with it.
+const MeteringSourceSwitch = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/billing/metering-source', token, 30000);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+
+  if (loading && !data) return html`<div class="border border-zinc-800 p-4 mb-4"><${SkelLine} w=${260} /></div>`;
+  if (err) return html`<div class="border border-zinc-800 p-4 mb-4 text-xs text-red-400">metering source: ${err}</div>`;
+  const d = data || {};
+  const source = d.source || 'native';
+  const available = Array.isArray(d.available) ? d.available : ['native'];
+  const locked = d.locked !== false;
+  const ex = d.export || {};
+  const rec = ex.reconcile || {};
+
+  const choose = async (next) => {
+    if (next === source || busy) return;
+    if (!available.includes(next)) return;
+    const ok = await uiConfirm({
+      title: 'Change the metering source?',
+      subtitle: d.key || 'billing.metering_source',
+      body: `Billing and metering move from ${source} to ${next}, fleet-wide, within ~20s.`,
+      tone: 'warn', confirmLabel: 'Switch', requireType: next,
+    });
+    if (!ok) return;
+    setBusy(true); setMsg(null);
+    try {
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(d.key || 'billing.metering_source'), token, {
+        method: 'PUT', body: JSON.stringify({ value: next }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      setMsg({ ok: true, text: 'metering source → ' + next });
+      reload?.();
+    } catch (e) { setMsg({ ok: false, text: e.message }); }
+    finally { setBusy(false); }
+  };
+
+  // Two positions and a knob that slides between them. `aria-checked` carries
+  // the OpenMeter side so a screen reader gets the same two-state reading a
+  // sighted operator does, and `aria-disabled` carries the lock.
+  const on = source === 'openmeter';
+  const pos = (name, label, usable) => html`<button
+    key=${name}
+    role="radio"
+    aria-checked=${source === name}
+    aria-disabled=${!usable || busy}
+    disabled=${!usable || busy}
+    title=${usable ? '' : (d.lockedReason || '')}
+    onClick=${() => choose(name)}
+    class=${'relative z-10 px-3 py-1 text-[11px] tracking-wide transition-colors '
+      + (source === name ? 'text-zinc-950 font-medium'
+         : usable ? 'text-zinc-400 hover:text-zinc-200 cursor-pointer'
+         : 'text-zinc-600 cursor-not-allowed')}>${label}</button>`;
+
+  return html`
+    <div class="border border-zinc-800 p-4 mb-4">
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-3">
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">metering + billing source</div>
+          <div class="text-zinc-300 text-xs mt-0.5">Which system prices, debits and enforces.</div>
+        </div>
+        <div class="relative inline-flex items-stretch border border-zinc-700 bg-zinc-900" role="radiogroup"
+             aria-label="Metering and billing source"
+             style=${{ opacity: busy ? 0.6 : 1 }}>
+          <!-- the knob: one element that slides, so the two positions read as
+               one switch rather than as two buttons that happen to be adjacent -->
+          <div aria-hidden="true" class="absolute inset-y-0 left-0 bg-brand-500 transition-transform duration-200"
+               style=${{ width: '50%', transform: on ? 'translateX(100%)' : 'translateX(0)' }}></div>
+          ${pos('native', 'Native', available.includes('native'))}
+          ${pos('openmeter', 'OpenMeter', available.includes('openmeter'))}
+        </div>
+        ${locked && html`<div class="text-[11px] text-amber-400/90" style=${{ maxWidth: '38rem' }}>
+          ${d.lockedReason || 'OpenMeter cannot be authoritative in this build.'}
+        </div>`}
+      </div>
+
+      <!-- What the shadow export is DOING, so "observe-only" is a state an
+           operator can see rather than a claim they have to take on faith. -->
+      <div class="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
+        <span class=${'badge ' + (ex.samplerRunning ? 'b-run' : 'b-mut')}>sampler ${ex.samplerRunning ? 'running' : 'stopped'}</span>
+        <span class=${'badge ' + (d.shadow?.captureEnabled ? 'b-run' : 'b-mut')}>capture ${d.shadow?.captureEnabled ? 'on' : 'off'}</span>
+        <span class=${'badge ' + (d.shadow?.deliveryEnabled ? 'b-run' : 'b-mut')}>delivery ${d.shadow?.deliveryEnabled ? 'on' : 'off'}</span>
+        <span class=${'badge ' + (d.shadow?.reconcileEnabled ? 'b-run' : 'b-mut')}>reconcile ${d.shadow?.reconcileEnabled ? 'on' : 'off'}</span>
+        <span class="text-zinc-500">meters ${(d.shadow?.meters || []).join(', ') || 'none'}</span>
+        <span class="text-zinc-600">·</span>
+        <span class="text-zinc-500 tabular-nums">pending ${Number(ex.pending || 0).toLocaleString()}${ex.pendingCapped ? '+' : ''}</span>
+        <span class="text-zinc-500 tabular-nums">oldest ${Number(ex.oldestPendingSec || 0)}s</span>
+        ${Number(ex.quarantined || 0) > 0 && html`<span class="badge b-stop">quarantined ${ex.quarantined}</span>`}
+        ${ex.shedding && html`<span class="badge b-stop">shedding at ceiling</span>`}
+        <span class="text-zinc-600">·</span>
+        <span class="text-zinc-500 tabular-nums">
+          reconcile ${Number(rec.lastSuccessAgeSec ?? -1) < 0 ? 'never run' : Number(rec.lastSuccessAgeSec) + 's ago'}
+          ${rec.totals ? ` · ${rec.totals.match} match / ${rec.totals.mismatch} mismatch / ${rec.totals.gap} gap / ${rec.totals.pending} pending` : ''}
+        </span>
+        ${rec.totals && rec.totals.mismatch > 0 && html`<span class="badge b-stop">parity disagrees</span>`}
+      </div>
+      ${msg && html`<div class=${"mt-3 text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
+    </div>`;
+};
+
 const BillingView = ({ token }) => {
   // 5 min, not 30 s. This is a 24-hour revenue aggregate over billing_events
   // (999 MB on prod) — it does not meaningfully change inside a 30-second
@@ -2698,11 +3848,15 @@ const BillingView = ({ token }) => {
   // whole day's GROUP BY 120 times an hour. The server also caches and
   // single-flights it now (analyticsCache.ts); this halves the work again.
   const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
+  if (loading && !data) return html`<div>
+    <${MeteringSourceSwitch} token=${token} />
+    <${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'requests', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />
+  </div>`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
   return html`
     <div>
+      <${MeteringSourceSwitch} token=${token} />
       <div class="px-3 py-2 border-b border-zinc-800 text-[11px] text-zinc-500">last 24 h · all orgs</div>
       ${rows.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">no billing events recorded yet.</div>`
@@ -3064,9 +4218,9 @@ const TopOrgsView = ({ token }) => {
         <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
         <div class="flex items-center gap-1 shrink-0">
           <span class="text-zinc-600">sort</span>
-          <select class="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
+          <${PlatinumSelect} className="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
             ${sortOptions.map(([key, label]) => html`<option key=${key} value=${key}>${label}</option>`)}
-          </select>
+          <//>
           <button class="border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200" onClick=${() => setSortDir(d => d === 'desc' ? 'asc' : 'desc')} title="toggle sort direction">${sortDir === 'desc' ? '↓' : '↑'}</button>
         </div>
       </div>
@@ -3311,6 +4465,172 @@ const SHARED_VOLUME_CLIENT_MAX = {
 // panel therefore shows live usage against every cap and warns when a lowered
 // limit has left an organization above it (existing data is never deleted; new
 // allocation simply stops).
+// ── volume capacity (customer-facing ceiling) ────────────────────────────
+// Two numbers the dashboard's create form reads back out of the config store:
+// how large a volume anyone may ask for, and what the form pre-fills. They
+// are ordinary audited config keys, written through the same
+// PUT /internal/admin/config/:key path as every other runtime setting — there
+// is no bespoke write route for them, so the audit log, the blast radius and
+// the rollback story are the ones operators already know.
+const VOLUME_CAPACITY_MAX_KEY = 'limits.volume_capacity_max_gib';
+const VOLUME_CAPACITY_DEFAULT_KEY = 'limits.volume_capacity_default_gib';
+// Client-side safety rail, mirrored from the Local Volume per-volume ceiling.
+// The server re-checks; this only stops a typo (5000 for 500) from reaching it.
+const VOLUME_CAPACITY_CLIENT_MAX_GIB = 500;
+
+const readCapacityNumber = (source, ...names) => {
+  for (const name of names) {
+    const value = source?.[name];
+    if (Number.isFinite(Number(value))) return Number(value);
+  }
+  return null;
+};
+
+const VolumeCapacityView = ({ token }) => {
+  const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
+  // Feature-detected. A control plane that does not publish the capacity
+  // report yet fails this fetch, and the panel still edits both keys — the
+  // report adds the usage picture, it is not what makes the editor work.
+  // Fetched once, not polled: on a control plane without the route this is a
+  // 404, and a timer would turn one absent feature into a steady 404 stream.
+  const { data: report, err: reportErr, reload: reloadReport } = useFetch('/internal/admin/volume-capacity.json', token, 0);
+  const [draft, setDraft] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null);
+
+  const effective = report?.effective || null;
+  const usage = report?.usage || null;
+  const granted = report?.granted === true;
+  const hardCeiling = readCapacityNumber(report?.hard_ceilings || report?.hardCeilings, 'max_gib', 'maxGib')
+    ?? VOLUME_CAPACITY_CLIENT_MAX_GIB;
+
+  useEffect(() => {
+    if (draft !== null) return;
+    const cfg = cfgData?.config || null;
+    // The report is the server's own answer and wins; the raw config row is
+    // the fallback that keeps this panel editable without it.
+    if (!cfg && !effective) return;
+    const fromConfig = (key) => {
+      const raw = cfg?.find((item) => item.key === key)?.value;
+      return Number.isFinite(Number(raw)) ? Number(raw) : null;
+    };
+    setDraft({
+      max: readCapacityNumber(effective, 'max_gib', 'maxGib') ?? fromConfig(VOLUME_CAPACITY_MAX_KEY) ?? VOLUME_CAPACITY_CLIENT_MAX_GIB,
+      default: readCapacityNumber(effective, 'default_gib', 'defaultGib') ?? fromConfig(VOLUME_CAPACITY_DEFAULT_KEY) ?? 5,
+    });
+  }, [cfgData, effective, draft]);
+
+  const putKey = async (key, value, label) => {
+    const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(key), token, { method: 'PUT', body: JSON.stringify({ value }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    return label;
+  };
+
+  const validate = () => {
+    const max = Number(draft?.max);
+    const dflt = Number(draft?.default);
+    for (const [value, label] of [[max, 'maximum'], [dflt, 'default']]) {
+      if (!Number.isSafeInteger(value) || value < 1) return `${label} must be a whole number of GiB, at least 1`;
+    }
+    if (max > hardCeiling) return `maximum exceeds the hard safety ceiling ${hardCeiling} GiB`;
+    if (dflt > max) return 'default cannot exceed the maximum — the create form would pre-fill a refused value';
+    return null;
+  };
+
+  const save = async () => {
+    const invalid = validate();
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    const max = Number(draft.max);
+    const dflt = Number(draft.default);
+    const currentMax = readCapacityNumber(effective, 'max_gib', 'maxGib');
+    const lowering = currentMax != null && max < currentMax;
+    if (lowering && !(await uiConfirm({
+      title: 'Lower the maximum volume size?',
+      subtitle: `${currentMax} GiB → ${max} GiB`,
+      body: 'New volumes and resize-ups above the new maximum are refused from the next request. Volumes that already exist keep their size and stay readable and writable.',
+      confirmLabel: 'Lower maximum', tone: 'warn',
+    }))) return;
+    setBusy('capacity'); setMsg(null);
+    try {
+      // Write the two keys in the order that never leaves the pair in a state
+      // the create form would read as "default above maximum": raising moves
+      // the ceiling first, lowering moves the pre-fill first.
+      const writes = max >= (currentMax ?? max)
+        ? [[VOLUME_CAPACITY_MAX_KEY, max, 'maximum'], [VOLUME_CAPACITY_DEFAULT_KEY, dflt, 'default']]
+        : [[VOLUME_CAPACITY_DEFAULT_KEY, dflt, 'default'], [VOLUME_CAPACITY_MAX_KEY, max, 'maximum']];
+      for (const [key, value, label] of writes) await putKey(key, value, label);
+      setMsg({ ok: true, text: 'volume capacity saved · effective without redeploy' });
+      await reloadReport();
+    } catch (e) { setMsg({ ok: false, text: `volume capacity: ${e.message}` }); }
+    finally { setBusy(''); }
+  };
+
+  if ((loading && !cfgData) || draft === null) return html`<div class="p-4"><${Spinner} /></div>`;
+  if (err && !cfgData) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  const overLimit = readCapacityNumber(usage, 'over_limit_count', 'overLimitCount');
+  const pending = validate();
+
+  return html`<div class="space-y-6">
+    ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
+
+    <div class="rounded border border-zinc-800 bg-zinc-950/40 p-3">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">customer volume capacity</div>
+      <div class="text-[10px] text-zinc-600 mb-3">
+        What a customer may ask for in the dashboard's create form, in GiB. <b class="text-zinc-400">Lowering the maximum applies to new volumes and resize-ups only.</b>
+        It never shrinks a volume that already exists, and never makes one unreadable.
+      </div>
+      <div class="grid sm:grid-cols-2 gap-2">
+        <div class="border border-zinc-800 rounded px-3 py-2">
+          <div class="text-[9px] uppercase text-zinc-600 mb-1">maximum GiB per volume</div>
+          <${Input} type="number" min="1" max=${String(hardCeiling)} step="1" value=${draft.max}
+            onInput=${(e) => setDraft((d) => ({ ...d, max: Number(e.target.value) }))} />
+          <div class="text-[10px] text-zinc-600 mt-1">hard safety ceiling ${hardCeiling} GiB</div>
+        </div>
+        <div class="border border-zinc-800 rounded px-3 py-2">
+          <div class="text-[9px] uppercase text-zinc-600 mb-1">default GiB in the create form</div>
+          <${Input} type="number" min="1" max=${String(draft.max || hardCeiling)} step="1" value=${draft.default}
+            onInput=${(e) => setDraft((d) => ({ ...d, default: Number(e.target.value) }))} />
+          <div class="text-[10px] text-zinc-600 mt-1">pre-fills the field; the customer can still type any allowed size</div>
+        </div>
+      </div>
+      ${pending && html`<div class="text-[10px] text-amber-400 mt-2">${pending}</div>`}
+      <div class="flex items-center gap-2 mt-3">
+        <button class="btn-primary" disabled=${busy === 'capacity' || !!pending} onClick=${save}>${busy === 'capacity' ? 'saving…' : 'save capacity'}</button>
+        <span class="text-[10px] text-zinc-600 font-mono">${VOLUME_CAPACITY_MAX_KEY} · ${VOLUME_CAPACITY_DEFAULT_KEY}</span>
+      </div>
+    </div>
+
+    <div class="rounded border border-zinc-800 p-3 space-y-2">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-400">existing volumes</div>
+      ${reportErr
+        ? html`<div class="text-[10px] text-zinc-600">Capacity usage is unavailable on this control plane. The limits above still apply; the count of volumes already larger than the maximum cannot be shown.</div>`
+        : !usage
+          ? html`<div class="text-[10px] text-zinc-600">loading usage…</div>`
+          : html`<div class="space-y-2">
+              <div class="grid sm:grid-cols-3 gap-2">
+                <div class="border border-zinc-900 rounded px-3 py-2">
+                  <div class="text-[9px] uppercase text-zinc-600">volumes</div>
+                  <div class="text-sm tabular-nums text-zinc-200">${readCapacityNumber(usage, 'volume_count', 'volumeCount') ?? '—'}</div>
+                </div>
+                <div class="border border-zinc-900 rounded px-3 py-2">
+                  <div class="text-[9px] uppercase text-zinc-600">largest GiB</div>
+                  <div class="text-sm tabular-nums text-zinc-200">${readCapacityNumber(usage, 'largest_gib', 'largestGib') ?? '—'}</div>
+                </div>
+                <div class="border border-zinc-900 rounded px-3 py-2">
+                  <div class="text-[9px] uppercase text-zinc-600">over the maximum</div>
+                  <div class=${'text-sm tabular-nums ' + (overLimit > 0 ? 'text-amber-400' : 'text-zinc-200')}>${overLimit ?? '—'}</div>
+                </div>
+              </div>
+              ${overLimit > 0 && html`<div class="text-xs px-3 py-2 rounded border border-amber-900 bg-amber-950/30 text-amber-300">
+                ${overLimit} existing volume${overLimit === 1 ? '' : 's'} ${overLimit === 1 ? 'is' : 'are'} already larger than this maximum. They keep their size and stay usable; only new volumes and resize-ups are held to it.
+              </div>`}
+            </div>`}
+      ${!granted && !reportErr && html`<div class="text-[10px] text-zinc-600">No organization grant is recorded for this ceiling; it applies as the platform default.</div>`}
+    </div>
+  </div>`;
+};
+
 const LOCAL_VOLUME_LIMIT_FIELDS = [
   ['localVolumeMaxCount', 'volumes'], ['localVolumeMaxTotalGiB', 'aggregate GiB'],
   ['localVolumeMaxSizeGiB', 'max GiB per volume'], ['localVolumeMaxSnapshotsPerVolume', 'snapshots per volume'],
@@ -4179,6 +5499,21 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 // older control plane must never block the dialog — it degrades to "unavailable".
 const KEY_BILLING_ENFORCED = 'flags.billing_enforced';
 const KEY_AUTO_TOPUP = 'flags.auto_topup';
+const KEY_BILLING_WRITE_MODE = 'billing.write_mode';
+const BILLING_WRITE_MODES = {
+  disabled: 'Stop usage metering. Time while disabled is not billed on resume.',
+  events: 'Record usage in per-minute billing events.',
+  dual: 'Write both billing events and accumulators for reconciliation.',
+  // The conditions are named rather than summarised as "cutover checks": this
+  // used to say a completed cutover was the requirement, which was true and
+  // useless -- the transition was then refused for a 24h wait the operator had
+  // no way to see coming. The wait is gone; these four are what the server
+  // actually evaluates, and it returns the failing ones verbatim.
+  accumulators: 'Use accumulators without per-minute uptime events. Requires a completed compact-read '
+    + 'cutover whose boundary has passed, the database writer fence installed and armed and proven to '
+    + 'refuse an unstamped settlement, no fenced settlement in the last 30 minutes, and recent '
+    + 'segment-writing settlements on every arm that has work.',
+};
 const fetchBlastRadius = async (token) => {
   try { return await apiJSON('/internal/admin/billing/blast-radius', token); }
   catch (e) { return { _err: String(e?.message || e) || 'unavailable' }; }
@@ -4262,15 +5597,20 @@ const ConfigView = ({ token }) => {
     // category === 'pricing', so flags.billing_enforced (category 'flags') was
     // one unconfirmed click away from enforcing real money fleet-wide.
     const key = item.key;
+    const modeChange = key === KEY_BILLING_WRITE_MODE;
+    if (modeChange && !Object.hasOwn(BILLING_WRITE_MODES, value)) return;
     const hardGate = key === KEY_BILLING_ENFORCED || key === KEY_AUTO_TOPUP;
     const moneyish = item.category === 'pricing' || item.category === 'billing'
-      || /^flags\.(bill|auto_topup)/.test(key) || hardGate;
+      || /^flags\.(bill|auto_topup)/.test(key) || hardGate || modeChange;
     if (moneyish) {
       const on = value === true;
       let title = 'Change billing config?';
       let body = `Set ${key} = ${shortJson(value)}`;
       let tone = 'warn';
-      if (item.category === 'pricing') {
+      if (modeChange) {
+        title = 'Change metering mode?';
+        body = `Change ${item.value} → ${value}.\n\n${BILLING_WRITE_MODES[value]}\n\nApplies fleet-wide. Server cutover checks still apply.`;
+      } else if (item.category === 'pricing') {
         title = 'Change pricing config?';
         body = `Set ${key} = ${shortJson(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`;
       } else if (key === KEY_BILLING_ENFORCED) {
@@ -4312,7 +5652,7 @@ const ConfigView = ({ token }) => {
       const ok = await uiConfirm({
         title, subtitle: key, body, tone,
         confirmLabel: hardGate ? (on ? 'Enable' : 'Disable') : 'Apply',
-        requireType: hardGate ? (on ? 'enable' : 'disable') : undefined,
+        requireType: modeChange ? value : hardGate ? (on ? 'enable' : 'disable') : undefined,
       });
       if (!ok) return;
     }
@@ -4330,7 +5670,7 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?` + (item.key === KEY_BILLING_WRITE_MODE ? `\n\nChange ${item.value} → ${item.default}. ${BILLING_WRITE_MODES[item.default] || ''} Applies fleet-wide. Server cutover checks still apply.` : ''), confirmLabel: 'Revert', tone: 'warn', requireType: item.key === KEY_BILLING_WRITE_MODE ? String(item.default) : undefined }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -4417,7 +5757,22 @@ const ConfigView = ({ token }) => {
                     <div class="text-zinc-600 text-[11px]">${item.description}</div>
                   </td>
                   <td class="px-3 py-2">
-                    ${item.type === 'boolean'
+                    ${item.key === KEY_BILLING_WRITE_MODE
+                      ? html`<div class="flex flex-col gap-2" style=${{ minWidth: '16rem' }}>
+                          <div class="flex items-center gap-2">
+                            <${PlatinumSelect} aria-label="Billing write mode" className="input font-mono" style=${{ width: '16rem' }}
+                              value=${cur ?? ''} disabled=${busy === item.key}
+                              onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}>
+                              ${!Object.hasOwn(BILLING_WRITE_MODES, cur) && html`<option value=${cur ?? ''} disabled>${cur || 'Unknown mode'}</option>`}
+                              ${Object.keys(BILLING_WRITE_MODES).map(mode => html`<option key=${mode} value=${mode}>${mode}</option>`)}
+                            <//>
+                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                              disabled=${!changed || cur === item.value || !Object.hasOwn(BILLING_WRITE_MODES, cur) || busy === item.key}
+                              onClick=${() => put(item, String(cur))}>save</button>
+                          </div>
+                          <div class="text-[11px] text-zinc-500">${BILLING_WRITE_MODES[cur] || 'Select a supported metering mode.'}</div>
+                        </div>`
+                      : item.type === 'boolean'
                       ? html`<button
                           class=${'badge ' + (cur ? 'b-run' : 'b-mut')}
                           style=${{ cursor: 'pointer', opacity: busy === item.key ? 0.5 : 1 }}
@@ -4942,12 +6297,12 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
         </div>
         <div>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">stripe reason</div>
-          <select value=${stripeReason} class="input" style=${{ width: '13rem' }}
+          <${PlatinumSelect} value=${stripeReason} className="input" style=${{ width: '13rem' }}
             onChange=${e => setStripeReason(e.target.value)}>
             <option value="requested_by_customer">requested by customer</option>
             <option value="duplicate">duplicate</option>
             <option value="fraudulent">fraudulent</option>
-          </select>
+          <//>
         </div>
         <div class="flex-1" style=${{ minWidth: '15rem' }}>
           <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required, audited)</div>
@@ -5205,14 +6560,14 @@ const PaymentsView = ({ token }) => {
         </div>
         <!-- .input is width:100%, so these must be pinned or each select eats a
              whole toolbar row and pushes the table off the first screen. -->
-        <select value=${type} class="input" style=${{ width: '10rem' }}
+        <${PlatinumSelect} value=${type} className="input" style=${{ width: '10rem' }}
           onChange=${e => setFilter(setType)(e.target.value)}>
           ${PAY_TYPES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
-        <select value=${state} class="input" style=${{ width: '13rem' }}
+        <//>
+        <${PlatinumSelect} value=${state} className="input" style=${{ width: '13rem' }}
           onChange=${e => setFilter(setState)(e.target.value)}>
           ${PAY_STATES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
-        </select>
+        <//>
         ${data?.stripe_configured === false && html`
           <span class="badge b-err" title="STRIPE_SECRET_KEY is unset on this control plane">refunds unavailable</span>`}
         <button class="ml-auto text-[10px] text-zinc-500 hover:text-zinc-200" onClick=${reload}>refresh</button>
@@ -5616,9 +6971,9 @@ const StuckBadge = ({ token }) => {
 // divider at the foot of the sidebar (Settings).
 // ── FINANCE · pricing vs competitor + profitability ───────────────────────
 // Read-only model: revenue (billing_events) vs infra cost (hosts burn), plus a
-// "target" column modeling price at ⅓ of the competitor reference. The factor
+// "target" column modeling price at a factor (default 0.67) of the competitor reference. The factor
 // input edits the MODEL only; live billing rates are untouched (change those in
-// settings if you ever decide to actually apply ⅓-of-competitor pricing).
+// settings if you ever decide to actually apply the modeled factor).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   // 24h default and no 30d option: this view runs four aggregations over the raw
@@ -5694,7 +7049,7 @@ const ProfitabilityView = ({ token }) => {
         <div class="space-y-2">
           ${bar('competitor', usd(compV, 4), w(compV), 'bg-zinc-600')}
           ${bar('current', usd(curV, 4), w(curV), 'bg-zinc-400')}
-          ${bar('target ⅓', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
+          ${bar('target', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
         </div>
       </div>`;
   };
@@ -5806,7 +7161,7 @@ const ProfitabilityView = ({ token }) => {
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         ${pnlCard('at current pricing', cur, false)}
-        ${pnlCard('at ⅓-of-competitor pricing', tgt, true)}
+        ${pnlCard('at target-of-competitor pricing', tgt, true)}
       </div>
 
       <div class="frame p-4 sm:p-5">
@@ -6118,7 +7473,7 @@ const JUICEFS_ADMIN_FLAG_DEFS = [
   ['juicefsBillingEvidenceEnabled', 'juicefs_billing_evidence_enabled', 'billing evidence'],
 ];
 
-// Development-only operator rail. It does not reuse the generic config editor:
+// Deployment-specific operator rail. It does not reuse the generic config editor:
 // its server endpoints row-lock and merge only JuiceFS fields, preserving every
 // Local/object-FUSE/tier attribute even when two panels edit concurrently.
 const JuicefsAdminView = ({ token }) => {
@@ -6171,14 +7526,14 @@ const JuicefsAdminView = ({ token }) => {
   };
   if (loading && !data) return html`<div class="p-4"><${Spinner} /></div>`;
   if (err && !data) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
-  if (data?.state === 'unavailable') return html`<div class="p-4"><div class="rounded border border-amber-900/60 bg-amber-950/15 p-3 text-xs text-amber-200"><div class="font-medium">JuiceFS is unavailable</div><div class="mt-1 text-amber-200/70">This operator surface only activates on the Development control plane. No gates or limits can be changed here.</div></div></div>`;
+  if (data?.state === 'unavailable') return html`<div class="p-4"><div class="rounded border border-amber-900/60 bg-amber-950/15 p-3 text-xs text-amber-200"><div class="font-medium">JuiceFS is unavailable</div><div class="mt-1 text-amber-200/70">This control plane has no JuiceFS deployment environment configured. No gates or limits can be changed here.</div></div></div>`;
   const flags = data?.flags || {};
   const hosts = data?.hosts || [];
   const summary = data?.summary || {};
   return html`<div class="space-y-5">
     ${msg && html`<div class=${'text-xs px-3 py-2 rounded border ' + (msg.ok ? 'border-emerald-900 bg-emerald-950/30 text-emerald-300' : 'border-red-900 bg-red-950/30 text-red-300')}>${msg.text}</div>`}
     <div class="rounded border border-violet-900/50 bg-violet-950/10 p-3">
-      <div class="flex items-start gap-3"><div><div class="text-[11px] uppercase tracking-wider text-violet-300">JuiceFS Shared Volumes · Development</div><div class="text-[10px] text-zinc-500 mt-1">Every gate defaults off. Zero limits disable the matching operation; grants are explicit per organization.</div></div>
+      <div class="flex items-start gap-3"><div><div class="text-[11px] uppercase tracking-wider text-violet-300">JuiceFS Shared Volumes</div><div class="text-[10px] text-zinc-500 mt-1">Every gate defaults off. Zero limits disable the matching operation; grants are explicit per organization.</div></div>
       <button class=${'btn-secondary ml-auto text-[11px] ' + (flags.emergency_write_lock ? '!border-red-800 !text-red-300' : '')} disabled=${busy === 'write lock'} onClick=${() => call('/internal/admin/juicefs/emergency-write-lock', { enabled: !flags.emergency_write_lock }, 'write lock')}>${flags.emergency_write_lock ? 'unlock writes' : 'emergency read-only lock'}</button></div>
       <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-2 mt-3">${JUICEFS_ADMIN_FLAG_DEFS.map(([bodyKey, flagKey, label]) => { const enabled = flags[flagKey] === true; return html`<button key=${flagKey} class=${'text-left rounded border px-3 py-2 ' + (enabled ? 'border-violet-800 bg-violet-950/30' : 'border-zinc-800 bg-zinc-950')} disabled=${busy === label} onClick=${() => call('/internal/admin/juicefs/flags', { [bodyKey]: !enabled }, label)}><div class="text-xs text-zinc-200">${label}</div><div class=${'text-[10px] mt-1 ' + (enabled ? 'text-violet-300' : 'text-zinc-600')}>${enabled ? 'enabled' : 'disabled'}</div></button>`; })}</div>
     </div>
@@ -6188,6 +7543,7 @@ const JuicefsAdminView = ({ token }) => {
       <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">metadata database</div><div class="mt-1 text-sm text-zinc-200">${data?.metadata_database?.status || 'unavailable'}</div><div class="text-[10px] text-zinc-600 mt-1">latency ${data?.metadata_database?.latency_ms ?? 'unavailable'} · URL never shown</div></div>
       <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">object storage</div><div class="mt-1 text-sm text-zinc-200">unavailable</div><div class="text-[10px] text-zinc-600 mt-1">v1 reports only aggregate errors; no endpoint or bucket is shown</div></div>
       <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">cache</div><div class="mt-1 text-sm text-zinc-200">v1 free-space only</div><div class="text-[10px] text-zinc-600 mt-1">used/configured bytes require a future verified heartbeat</div></div>
+      <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">retained (trash)</div><div class=${'mt-1 text-sm tabular-nums ' + (data?.trash?.state === 'measured' ? (data?.trash?.retention_converged ? 'text-zinc-200' : 'text-amber-300') : 'text-zinc-500')}>${data?.trash?.state === 'measured' ? `${fmtBytes(Number(data.trash.bytes || 0))} · ${Number(data.trash.inodes || 0).toLocaleString()} inodes` : data?.trash?.state === 'unmeasured' ? 'unmeasured' : 'unavailable'}</div><div class="text-[10px] text-zinc-600 mt-1">${data?.trash?.retention_declaration_split ? 'hosts disagree on the declared retention' : data?.trash?.retention_days_declared == null ? 'retention unavailable' : `retention ${data.trash.retention_days_declared}d declared · ${data?.trash?.retention_days_observed == null ? 'live value unread' : `${data.trash.retention_days_observed}d live`}${data?.trash?.retention_converged ? '' : ' — NOT APPLIED'}`}</div><div class="text-[10px] text-zinc-600 mt-1">deleted by tenants, outside every volume quota, not billed · filesystem-wide, never per org</div></div>
       <div class="frame p-3"><div class="text-[9px] uppercase text-zinc-600">live usage</div><div class="mt-1 text-sm text-zinc-200 tabular-nums">${fmtBytes(Number(summary.logical_bytes || 0))} · ${Number(summary.logical_inodes || 0).toLocaleString()} inodes</div><div class="text-[10px] text-zinc-600 mt-1">${summary.active_attachments || 0} attachments · ${summary.active_rw_attachments || 0} RW · ${summary.uncertain_operations || 0} uncertain${Number(summary.manual_required_operations || 0) ? ` · ${summary.manual_required_operations} manual` : ''}</div>${flags.emergency_write_lock && html`<div class=${'text-[10px] mt-1 ' + (Number(summary.emergency_rw_outstanding || 0) ? 'text-amber-300' : 'text-emerald-300')}>${Number(summary.emergency_rw_outstanding || 0) ? `${summary.emergency_rw_outstanding} RW export(s) awaiting verified quiesce · ${summary.emergency_quiesce_uncertain || 0} uncertain` : 'all RW exports quiesced'}</div>`}</div>
     </div>
 
@@ -6212,9 +7568,10 @@ const JuicefsAdminView = ({ token }) => {
 
 const SETTINGS_SUBS = [
   { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
+  { id: 'volume-capacity', label: 'volume capacity', hint: 'customer maximum · create default' },
   { id: 'shared-volumes', label: 'shared volumes', hint: 'object-backed · hard limits' },
   { id: 'local-volumes', label: 'local volumes', hint: 'host disk · hard limits' },
-  { id: 'juicefs-volumes', label: 'JuiceFS · development', hint: 'distributed POSIX · default off' },
+  { id: 'juicefs-volumes', label: 'JuiceFS', hint: 'distributed POSIX · default off' },
 ];
 
 const NAV = [
@@ -6222,6 +7579,7 @@ const NAV = [
   { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
     { id: 'hosts',     label: 'hosts' },
     { id: 'cache-nodes', label: 'cache nodes' },
+    { id: 'storage-nodes', label: 'storage nodes' },
     { id: 'templates', label: 'templates' },
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
@@ -6247,9 +7605,10 @@ const NAV = [
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
     { id: 'runtime',        label: 'runtime config' },
+    { id: 'volume-capacity', label: 'volume capacity' },
     { id: 'shared-volumes', label: 'shared volumes' },
     { id: 'local-volumes',  label: 'local volumes' },
-    { id: 'juicefs-volumes', label: 'JuiceFS · development' },
+    { id: 'juicefs-volumes', label: 'JuiceFS' },
   ] },
 ];
 
@@ -6291,6 +7650,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [showNewTpl, setShowNewTpl] = useState(false);
   const [showAddHost,  setShowAddHost]  = useState(false);
   const [showAddCache, setShowAddCache] = useState(false);
+  const [showAddStorage, setShowAddStorage] = useState(false);
   const [showScaleway, setShowScaleway] = useState(false);
   const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
   useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
@@ -6368,6 +7728,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'fleet':
         if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
         if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} onAdd=${() => setShowAddCache(true)} /><//>`;
+        if (activeSub === 'storage-nodes') return html`<${Card} title="storage nodes · disposable read accelerators"><${StorageNodesTab} token=${token} onAdd=${() => setShowAddStorage(true)} /><//>`;
         return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
@@ -6405,9 +7766,10 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
                 ${s.label}
               </button>`)}
           </div>
+          ${current === 'volume-capacity' && html`<${Card} title="volume capacity · customer maximum"><${VolumeCapacityView} token=${token} /><//>`}
           ${current === 'shared-volumes' && html`<${Card} title="shared volumes · hard limits"><${SharedVolumeLimitsView} token=${token} /><//>`}
           ${current === 'local-volumes'  && html`<${Card} title="local volumes · hard limits"><${LocalVolumeLimitsView} token=${token} /><//>`}
-          ${current === 'juicefs-volumes' && html`<${Card} title="JuiceFS Shared Volumes · Development"><${JuicefsAdminView} token=${token} /><//>`}
+          ${current === 'juicefs-volumes' && html`<${Card} title="JuiceFS Shared Volumes"><${JuicefsAdminView} token=${token} /><//>`}
           ${current === 'runtime'        && html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
         </div>`;
       }
@@ -6548,6 +7910,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       ${showNewTpl && html`<${NewTemplateModal} token=${token} onClose=${() => setShowNewTpl(false)} onCreated=${reload} />`}
       ${showAddHost && html`<${NewHostModal} token=${token} onClose=${() => setShowAddHost(false)} onMinted=${() => { setShowAddHost(false); reload(); }} />`}
       ${showAddCache && html`<${NewCacheNodeModal} token=${token} onClose=${() => setShowAddCache(false)} onMinted=${() => { setShowAddCache(false); reload(); }} />`}
+      ${showAddStorage && html`<${NewStorageNodeModal} token=${token} onClose=${() => setShowAddStorage(false)} onMinted=${() => { setShowAddStorage(false); reload(); }} />`}
       ${showScaleway && html`<${ScalewayProvisionModal} token=${token} onClose=${() => setShowScaleway(false)} />`}
     </div>`;
 };

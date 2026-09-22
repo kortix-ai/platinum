@@ -98,6 +98,11 @@ type Site = { readonly file: string; readonly sites: number; readonly safety: Sa
  * DestroyReason below), so an enqueue site cannot exist without an entry here.
  */
 export const DESTROY_SITES = {
+  'juicefs-unmaterialized-create-cancel': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'Retires only the original failed JuiceFS volume generation after exact host cancellation '
+       + 'and directory, quota, and transport absence proof. Does not delete sandbox rows or artifacts.',
+  },
   // ── SAFE: the 08-01 predicate, applied ────────────────────────────────────
   'sweep-failed-start': {
     file: 'sweepFailed.ts', sites: 1, safety: 'restorable-checked',
@@ -181,13 +186,21 @@ export const DESTROY_SITES = {
     file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'A verified host receipt tombstones a JuiceFS volume row only after its canonical namespace absence proof; it is not a sandbox lifecycle write.',
   },
+  'juicefs-volume-delete-manual-resolution': {
+    file: 'juicefsParkedResolution.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'Tombstones a JuiceFS volume row when a super-admin states the namespace is gone on a delete whose bounded retries were spent and whose outcome the control plane could not prove. It never changes a sandbox row, it is fenced on the exact volume generation the original delete was dispatched against plus state=deleting, and the assertion is audited synchronously with the operator. The alternative it replaces is hand-written SQL on the rig database, which is what an operator actually did for three volumes on 2026-09-19.',
+  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
   },
   'secret-delete': {
-    file: 'api/secrets.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'soft-deletes org_secrets rows.',
+    file: 'api/secrets.ts', sites: 2, safety: 'not-a-sandbox',
+    why: 'soft-deletes org_secrets rows. TWO sites for one deletion: org_secrets is a global '
+       + 'table and the bindings are regional (db/ownership.ts), so a control plane whose '
+       + 'catalogue lives elsewhere cannot erase inside the regional transaction. One site is '
+       + 'the single-database path, the other the global-database half that follows the '
+       + 'regional revoke.',
   },
 
   // ── UNSAFE TODAY — being fixed on sibling branches ────────────────────────

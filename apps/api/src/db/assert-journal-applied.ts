@@ -48,6 +48,30 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type Entry = { tag: string; when: number; hash: string };
+
+// EDITING AN APPLIED MIGRATION'S FILE CHANGES ITS IDENTITY. drizzle records a
+// migration as sha256 over the file's full text (readMigrationFiles in
+// drizzle-orm/migrator.js: `createHash("sha256").update(query)`, where `query`
+// is the whole file, before any statement-breakpoint split). Whitespace and SQL
+// comments are hashed like everything else, so touching an applied file, even
+// just a comment, leaves every existing ledger holding a hash the journal no
+// longer produces, and this gate then reports the migration as unapplied.
+// Do not edit a file under drizzle/migrations once it has merged.
+//
+// Previous hashes of journal entries whose file was edited AFTER databases had
+// already applied it, keyed by tag. The ledger holding any of these counts as
+// that entry being applied.
+//
+// An entry belongs here ONLY when the old file and the current one execute
+// byte-for-byte the same SQL statements (a comment-only or whitespace-only
+// edit). Never add one to quiet a migration that genuinely did not run: that
+// is exactly the failure this gate exists to refuse.
+export const HISTORICAL_HASHES: Readonly<Record<string, readonly string[]>> = {
+  // A comment-only edit on 2026-07-06 (#68) to the first line's comment. The
+  // statements are unchanged, and both are idempotent. Databases migrated
+  // before that commit hold this hash; those created after hold the current one.
+  '0004_sandbox_name': ['c85ffe80cbcbcdc25ae800043d823fdc6d6f7762977a2aa24093747b26eca476'],
+};
 export type LedgerRow = { hash: string; created_at: number };
 
 /**
@@ -62,14 +86,16 @@ export type LedgerRow = { hash: string; created_at: number };
 export function unapplied(
   entries: Entry[],
   ledger: LedgerRow[],
+  historical: Readonly<Record<string, readonly string[]>> = HISTORICAL_HASHES,
 ): { tag: string; when: number; reason: 'below-watermark' | 'unapplied'; watermark: number | null }[] {
   const applied = new Set(ledger.map((r) => r.hash));
+  const isApplied = (e: Entry) => applied.has(e.hash) || (historical[e.tag] ?? []).some((h) => applied.has(h));
   // The watermark drizzle reads is over the WHOLE ledger, not over this tree:
   // `order by created_at desc limit 1`. A row from a migration that is not in
   // this journal still raises it, which is exactly the cross-branch case.
   const watermark = ledger.length ? Math.max(...ledger.map((r) => Number(r.created_at))) : null;
   return entries
-    .filter((e) => !applied.has(e.hash))
+    .filter((e) => !isApplied(e))
     .map((e) => ({
       tag: e.tag,
       when: e.when,

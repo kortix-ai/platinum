@@ -10,6 +10,7 @@ import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { sharedVolumeHostSqlGate, sharedVolumeWriteGatewayHostSqlGate } from './sharedVolumeHostCapability';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { juicefsHostSqlGate } from './juicefsHostCapability';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 
 export type Placement = { hostId: string; vsockCid: number };
@@ -46,10 +47,42 @@ export async function requiredSecretPolicyVForSandbox(
   return binding ? SECRETS_WIRE_VERSION : 0;
 }
 
+/**
+ * Out-parameter that carries "the inline capacity recompute was WANTED here but
+ * could not be run" back to a caller that is inside a transaction.
+ *
+ * THE DEADLOCK THIS EXISTS TO REMOVE. reconcileHostCapacity runs on the global
+ * request pool by design (committed reads — see its call sites). POST
+ * /v1/sandboxes calls schedule() from inside a transaction that already holds
+ * `pg_advisory_xact_lock(hashtext('sbx-spawn:<org>:<region>'))`, so running it
+ * there asked the same pool for a SECOND connection while the first was reserved
+ * — the class policyApplyGate.ts documents and gates for the two policy-apply
+ * paths, and which the spawn path was open to.
+ *
+ * It is not a partial failure. Every concurrent same-org spawn contends for one
+ * advisory lock, so on a pool of N the steady state is 1 holder + N-1 waiters:
+ * the holder needs a connection nobody can release. Measured on PT_DB_POOL_MAX=8:
+ * twelve concurrent same-org creates, zero completions in 20 s.
+ *
+ * So inside a transaction the recompute is DEFERRED rather than performed. The
+ * caller runs it after the transaction has ended — advisory lock released,
+ * connection returned — and retries once. That keeps the zero-recovery-window
+ * property the recompute exists for while making the nested checkout impossible.
+ */
+export type CapacityReconcileDeferral = { wanted: boolean };
+
+/** A fresh deferral slot for one placement attempt. */
+export const newCapacityReconcileDeferral = (): CapacityReconcileDeferral => ({ wanted: false });
+
 // Inline capacity recompute — when the scheduler is about to 503, run this first to
 // drop any leaked allocations from the host row, then retry. The reconciler does the
 // same job on a 10 s cycle, but we want zero recovery window for user-visible 503s.
-async function reconcileHostCapacity(excludeSandboxId: string | null = null): Promise<void> {
+//
+// Exported so the spawn path can run the DEFERRED recompute itself, after its
+// transaction has committed or rolled back. Never call it from inside a
+// transaction that holds a request-pool connection — see
+// CapacityReconcileDeferral above.
+export async function reconcileHostCapacity(excludeSandboxId: string | null = null): Promise<void> {
   // Exclusion list mirrors reconciler.ts cycle's capacity step + hosts.ts's
   // releaseCapacity trigger states. Stopped/deleted/archived sandboxes do
   // not consume host CPU/RAM/disk — their CH process is gone. Including
@@ -146,6 +179,79 @@ export const hostHealthGate = () => sql`
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
+
+/**
+ * WHY the fleet had nothing to offer.
+ *
+ * `{"error":"no capacity"}` is the only thing a caller ever sees when every
+ * host is excluded, and it is actively misleading for the exclusions that are
+ * not about capacity at all. A host cordoned `edge_down` — or one this control
+ * plane cannot reach on :18048 — is healthy, idle, and invisible: the create
+ * reads as a resource shortage and an operator goes looking for a bigger
+ * machine. Measured on the two-host rig, where one fully healthy host was
+ * unschedulable for a whole campaign and the refusal never once said so.
+ *
+ * Report a current health exclusion first, then the request's allocation
+ * limits. This is a best-effort snapshot AFTER refusal, not the scheduler's
+ * transaction snapshot: capacity may already have recovered. Pinned placement
+ * uses scheduleOnHost's raw RAM ceiling and narrower health gates.
+ * This diagnostic must never turn a 503 into a 500.
+ */
+export type PlacementExclusion = { host_id: string; reason: string };
+export type PlacementExclusionRequest = {
+  cpu: number; ramMb: number; diskGb: number; gpus?: number;
+  pinnedHostId?: string | null;
+};
+
+export async function placementExclusions(
+  region?: string | null, dbOrTx: DBOrTx = db,
+  req?: PlacementExclusionRequest,
+): Promise<PlacementExclusion[]> {
+  const dcs = region ? resolveRegionToDatacenters(region) : null;
+  const pinned = Boolean(req?.pinnedHostId);
+  const rows = await dbOrTx.execute(sql`
+    SELECT id AS host_id,
+           CASE
+             WHEN COALESCE(metadata->>'cordoned', '') = 'true'
+               THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
+             WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
+             WHEN extract(epoch FROM now() - last_heartbeat) >= ${pinned ? 60 : 30} THEN 'heartbeat_stale'
+             WHEN COALESCE((metadata->>'cpu_used_pct')::float, 100) >= ${hostCpuRefusePct()} THEN 'cpu_saturated'
+             WHEN ${!pinned} AND COALESCE((metadata->>'mem_used_pct')::float, 0) >= ${hostRamRefusePct()} THEN 'memory_saturated'
+             WHEN ${!pinned} AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                              / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 90
+               THEN 'disk_saturated'
+             WHEN ${!pinned} AND COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
+             ${req ? sql`
+             WHEN cpu_total * ${cpuAllocRatio()} - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
+             WHEN ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
+             WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
+             WHEN gpu_total - gpu_allocated < ${req.gpus ?? 0} THEN 'gpu_allocation_limit'
+             WHEN ${!pinned} AND NOT (${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}) THEN 'disk_commitment_limit'
+             ` : sql``}
+             ELSE NULL
+           END AS reason
+      FROM ${hosts}
+     WHERE state = 'ready'
+       AND ${req?.pinnedHostId ? sql`id = ${req.pinnedHostId}` : sql`TRUE`}
+       -- Interpolating a JS array straight into ANY() does not bind: drizzle
+       -- renders it as a row constructor and Postgres answers
+       -- "malformed array literal". The throw
+       -- was swallowed by the .catch(() => []) below, so a REGION-SCOPED refusal
+       -- lost every exclusion reason and the operator saw a bare "no capacity"
+       -- with nothing to act on — while the unscoped path, which never built
+       -- this predicate, looked fine. Same ARRAY[...]::text[] form the placement
+       -- query itself uses; it is the only site in this file that differed.
+       AND ${dcs && dcs.length
+         ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])`
+         : sql`TRUE`}
+     ORDER BY id
+     LIMIT 64
+  `).catch(() => []);
+  return ((rows ?? []) as Array<{ host_id: string; reason: string | null }>)
+    .filter((r) => Boolean(r.reason))
+    .map((r) => ({ host_id: r.host_id, reason: r.reason as string }));
+}
 
 // Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in
 // runtimes.ts — both answer the same question, so the default lives in exactly
@@ -395,6 +501,7 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
         -- Runner-kind gate: a host may only be offered work it can execute.
         -- Inert while every host runs microVMs (see hostRunnerKindGate).
         AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
@@ -590,6 +697,7 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
@@ -662,6 +770,10 @@ export async function schedule(
     // still defaulting, so the omission cannot outlive the thing that makes it
     // wrong.
     runtime?: string | null;
+    // Set by a caller that passes `tx`: the inline capacity recompute is
+    // deferred into this slot instead of being run on the request pool from
+    // inside the transaction. See CapacityReconcileDeferral.
+    deferCapacityReconcile?: CapacityReconcileDeferral;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -692,7 +804,20 @@ export async function schedule(
     // query (previously the retry used a deterministic ORDER BY that
     // re-introduced the very burst-skew problem the primary path fixed).
     // reconcileHostCapacity uses the global db (committed reads); running
-    // it inside a tx would just lock the hosts table for ourselves.
+    // it inside a tx would just lock the hosts table for ourselves — and,
+    // worse, would ask the request pool for a second connection while this
+    // transaction already reserves one. Inside a transaction it is DEFERRED to
+    // the caller, who runs it after commit and retries. See
+    // CapacityReconcileDeferral for the measured deadlock this removes.
+    if (tx) {
+      if (req.deferCapacityReconcile) req.deferCapacityReconcile.wanted = true;
+      else console.warn(
+        '[scheduler] no capacity inside a transaction and no deferral slot was passed — ' +
+        'skipping the inline recompute (the 10 s reconciler still reclaims leaked allocations). ' +
+        'Pass req.deferCapacityReconcile to keep the zero-recovery-window retry.',
+      );
+      return null;
+    }
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
       dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, requiredSharedVolumeFingerprint, requireSharedVolumeWriteGateway, requiredJuicefsVolumeFingerprint,
@@ -727,6 +852,10 @@ export async function scheduleOnHost(
     // See schedule(): the row being (re)placed is excluded from the inline
     // capacity recompute so its own stale allocation cannot be counted twice.
     capacityReconcileExcludeSandboxId?: string | null;
+    // See schedule().deferCapacityReconcile — same rule, same reason: a
+    // transaction on the request pool must never ask that pool for a second
+    // connection.
+    deferCapacityReconcile?: CapacityReconcileDeferral;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -756,6 +885,7 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        -- Same runner-kind gate as schedule(). A NAMED host is still a host that
        -- has to be able to run the thing, and every caller here is NEW work
        -- (seed baker, admin-pinned create, replica placement) with a fallback —
@@ -794,6 +924,19 @@ export async function scheduleOnHost(
     // for one leak. A live box's allocation is not touched by the recompute, so
     // a genuinely full host is still refused (claimed in
     // sandboxes.pinned-recompute.int.test.ts).
+    //
+    // Inside a transaction the recompute is DEFERRED, exactly as in schedule():
+    // this function is called with `tx` from the pinned-host spawn path, which
+    // holds the per-org advisory lock, and a second checkout from the request
+    // pool there is the measured whole-pool deadlock.
+    if (tx) {
+      if (req.deferCapacityReconcile) req.deferCapacityReconcile.wanted = true;
+      else console.warn(
+        `[scheduler] host ${hostId} refused inside a transaction and no deferral slot was passed — ` +
+        'skipping the inline recompute (the 10 s reconciler still reclaims leaked allocations).',
+      );
+      return null;
+    }
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     upd = await attempt();
   }
@@ -864,6 +1007,11 @@ export async function reserveCapacity(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       -- Explicit recovery maintenance is a stronger, durable host-wide
+       -- containment boundary than a normal cordon.  It applies to existing
+       -- residents too: a stopped sandbox must not restart on a selected host
+       -- while the owned absence/recovery protocol is unresolved.
+       AND ${juicefsRecoveryMaintenanceHostGate(hosts.id)}
        AND ${requiredSharedVolumeFingerprint ? sharedVolumeHostSqlGate(requiredSharedVolumeFingerprint) : sql`true`}
        AND ${requiredJuicefsVolumeFingerprint ? juicefsHostSqlGate(requiredJuicefsVolumeFingerprint) : sql`true`}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}

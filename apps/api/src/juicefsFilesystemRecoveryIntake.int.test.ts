@@ -9,6 +9,14 @@ import {
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { makeHost } from './test/factories';
 
+// Recovery fixtures below belong to Development; never rely on an ambient lane.
+const priorDeploymentEnvironment = process.env.PT_JUICEFS_ENVIRONMENT;
+beforeAll(() => { process.env.PT_JUICEFS_ENVIRONMENT = 'development'; });
+afterAll(() => {
+  if (priorDeploymentEnvironment === undefined) delete process.env.PT_JUICEFS_ENVIRONMENT;
+  else process.env.PT_JUICEFS_ENVIRONMENT = priorDeploymentEnvironment;
+});
+
 let pg: ReturnType<typeof postgres> | null = null;
 let strangerHostId = '';
 let memberHostId = '';
@@ -59,6 +67,8 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  await pg`DELETE FROM juicefs_filesystem_recovery_resource_obligations WHERE participant_host_id IN (${strangerHostId}, ${memberHostId})`;
+  await pg`DELETE FROM juicefs_filesystem_recovery_participants WHERE host_id IN (${strangerHostId}, ${memberHostId})`;
   await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
   await pg`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;
   await pg`DELETE FROM juicefs_host_enrollments WHERE host_id IN (${strangerHostId}, ${memberHostId})`;
@@ -88,7 +98,7 @@ dbTest('an incident cannot fence a filesystem that has never been bootstrapped',
   await pg!`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;
   try {
     await expect(recordJuicefsFilesystemRecoveryIncident(memberHostId, incident(uniq('unbootstrapped'))))
-      .rejects.toThrow(/no bootstrapped Development JuiceFS filesystem/);
+      .rejects.toThrow(/no bootstrapped JuiceFS filesystem/);
     const epochs = await pg!`SELECT incident_id FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
     expect(epochs.length).toBe(0);
   } finally {
@@ -228,7 +238,7 @@ for (const [label, record] of childRecorders) {
     await pg!`DELETE FROM juicefs_filesystem_bootstraps WHERE namespace = 'development'`;
     try {
       await expect(record(memberHostId, uniq('unbootstrapped')))
-        .rejects.toThrow(/no bootstrapped Development JuiceFS filesystem/);
+        .rejects.toThrow(/no bootstrapped JuiceFS filesystem/);
       const epochs = await pg!`SELECT incident_id FROM juicefs_filesystem_recovery_epochs WHERE namespace = 'development'`;
       expect(epochs.length).toBe(0);
     } finally {

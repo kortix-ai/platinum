@@ -436,11 +436,27 @@ describe('enqueueHostCommand applies the per-row deadline', () => {
 
   test('non-gated ops keep the table value and grow NO query', async () => {
     // sandbox.exec is a hot path; a per-call sandbox lookup would be a real cost.
-    for (const op of ['sandbox.exec', 'sandbox.delete', 'sandbox.snapshot', 'sandbox.archive']) {
+    //
+    // sandbox.archive is NO LONGER in this list. It ends in the same whole-rootfs
+    // s3.Client.Upload as sandbox.backup and is bounded by the same UploadBudget,
+    // so it takes the same size-derived deadline (S3_OFFLOAD_OPS) — see the test
+    // below. The cost argument that keeps exec here does not reach it: prod ran
+    // 2,494 archives in 30 days, about three an hour.
+    for (const op of ['sandbox.exec', 'sandbox.delete', 'sandbox.snapshot']) {
       executes = 0; enqueued = null;
       await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload: { sandboxId: 'sbx_1' } });
       expect(executes, `${op} must not query the sandbox row`).toBe(0);
       expect(enqueued.visibilityTimeoutS, op).toBe(policyFor(op).visibilityTimeoutS);
+    }
+  });
+
+  test('the upload ops DO take the size-derived deadline', async () => {
+    // The pair that must not be reaped mid-upload. Both read the sandbox row;
+    // neither keeps the flat table value once the row has a size to go on.
+    for (const op of ['sandbox.backup', 'sandbox.archive']) {
+      executes = 0; enqueued = null;
+      await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload: { sandboxId: 'sbx_1' } });
+      expect(executes, `${op} must size its deadline from the sandbox row`).toBeGreaterThan(0);
     }
   });
 
@@ -532,11 +548,18 @@ describe('the host formula this test mirrors has not moved', () => {
     // blocks. If the fence ever leaves loadAndResume, this term belongs somewhere
     // else (and the corruption #617 closed is back).
     const src = strippedSrc(PAUSE_GO);
-    const fn = src.slice(src.indexOf('func loadAndResume('));
-    expect(fn.length, 'loadAndResume not found in pause.go').toBeGreaterThan(100);
-    expect(fn.slice(0, fn.indexOf('\n\tjailDir')),
-      'loadAndResume no longer fences on the staging clone before it touches the jaildir')
-      .toContain('awaitSnapStaging(sandboxID)');
+    const wrapper = src.slice(src.indexOf('func loadAndResume('), src.indexOf('func loadAndResumeLocked('));
+    expect(wrapper.length, 'loadAndResume wrapper not found in pause.go').toBeGreaterThan(100);
+    expect(wrapper, 'loadAndResume must keep its lifecycle lock and delegate to the locked resume path')
+      .toContain('return loadAndResumeLocked(sandboxID, egress)');
+    expect(wrapper, 'loadAndResume must hold the lifecycle fence while the locked resume path runs')
+      .toContain('unlock := lockSnapLifecycle(sandboxID)');
+    const lifecycle = strippedSrc(join(HOST_AGENT_DIR, 'stop_snapshot_restore.go'));
+    const fence = lifecycle.slice(lifecycle.indexOf('func lockSnapLifecycle('), lifecycle.indexOf('func snapshotRestoreJournalPath('));
+    expect(fence, 'the lifecycle fence must acquire the same staging lock used by the stop clone')
+      .toContain('mu := getSnapStagingLock(sandboxID)');
+    expect(fence, 'the lifecycle fence must retain the staging lock until resume completes')
+      .toContain('return mu.Unlock');
   });
 
   test('the migration poll waits out the clone too, on a running-migrate', () => {
@@ -643,7 +666,13 @@ describe('the consequence chain this deadline is argued from', () => {
     expect(rec, 'the failed-start reap is no longer restricted to starting/resuming')
       .toContain("if ((row.state === 'starting' || row.state === 'resuming') && row.cmd_status !== 'done') {");
     // …and the convergence a stopping row takes instead must still be there.
-    expect(rec, "the stuck-stopping path no longer converges the row to 'stopped'")
+    // Whitespace-normalised. The property is that the converge sets 'stopped'
+    // guarded on 'stopping'; how the statement happens to be wrapped across
+    // lines is not that property, and pinning the literal made this go red when
+    // a RETURNING clause was added so the transition could be settled. Same
+    // reason db/lint-migrations.ts strips comments before matching.
+    const flat = rec.replace(/\s+/g, ' ');
+    expect(flat, "the stuck-stopping path no longer converges the row to 'stopped'")
       .toContain("SET state='stopped', stopped_at=NOW() WHERE id=${id} AND state='stopping'");
   });
 

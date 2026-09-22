@@ -10,9 +10,15 @@ import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { juicefsVolumeRateEvents, volumeAttachments, volumeSnapshots, volumes } from './db/schema';
 import { juicefsVolumeLimits, type JuicefsVolumeLimits } from './config';
+import { assertVolumeCapacityWithinMax } from './volumeCapacity';
+import { heldJuicefsVolumeSlots } from './juicefsParkedRecovery';
 import {
+  existingJuicefsRwAttachmentsByVolume,
   incomingJuicefsRwAttachmentsByVolume,
+  juicefsEffectiveRwAttachmentCap,
   juicefsRwAttachmentCapExceededVolume,
+  juicefsRwMountAdmissible,
+  juicefsSandboxMountsAdmissible,
   type JuicefsAttachLimitInput,
 } from './juicefsAttachmentLimits';
 
@@ -84,7 +90,14 @@ export async function admitJuicefsVolumeCreate(input: {
   }
   return db.transaction(async (tx) => {
     await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
+    // A replay must return the operation already accepted, so the capacity
+    // ceiling is asserted only for a genuinely NEW create. Refusing a replay
+    // because policy tightened afterwards would turn a lost response into a
+    // permanent failure for a volume that already exists.
     if (await input.replay?.(tx)) return { replayed: true };
+    // Engine-independent capacity ceiling, under the org admission lock this
+    // transaction already holds. See volumeCapacity.ts.
+    assertVolumeCapacityWithinMax(input.orgId, input.sizeGiB);
     await cleanRateEvents(tx, input.orgId);
     const limits = juicefsVolumeLimits(input.orgId);
     assertWritable(limits, 'JuiceFS volume creation');
@@ -103,7 +116,39 @@ export async function admitJuicefsVolumeCreate(input: {
        WHERE org_id = ${input.orgId} AND driver = 'juicefs' AND deleted_at IS NULL
     `) as Array<{ count: number; declared_gib: number | string }>;
     if (Number(totals[0]?.count ?? 0) >= limits.juicefsVolumeMaxCount) {
-      throw new JuicefsVolumeLimitError('juicefs_volume_max_count', `organization has reached its ${limits.juicefsVolumeMaxCount} JuiceFS volume limit`);
+      // DOES A DELETE PARKED FOR MANUAL RECOVERY STILL COUNT AGAINST THE CAP?
+      //
+      // The case against counting it: the tenant asked for the volume to be
+      // gone, the control plane accepted, and nothing they can do will finish
+      // it. Charging a slot for a delete THEY cannot complete punishes them for
+      // our unresolved operation, and on the rig it was fatal — three parked
+      // deletes took three of five slots and the organization simply could not
+      // create another volume. Releasing the slot would have made the incident
+      // invisible instead of blocking.
+      //
+      // The case for counting it, which is the one implemented: a park means
+      // the outcome is UNKNOWN. The export may still exist, still hold bytes
+      // and inodes against the real per-filesystem quota, and still be
+      // mounted. Freeing the slot would let the organization create a
+      // replacement while the original namespace is alive, so the cap would
+      // stop bounding what is actually on the filesystem — an accounting
+      // fiction that converts a bounded, visible problem into unbounded,
+      // invisible overcommit on shared storage. The cap's job is to bound real
+      // capacity, not to reflect intent.
+      //
+      // So the slot is held, and the price of that is honesty: the tenant must
+      // be told, both on the volume (deletion_error carries
+      // VOLUME_DELETE_AWAITING_RECOVERY) and here. A bare "you have reached
+      // your 5 volume limit" on an organization holding three parked deletes is
+      // true and useless — it points at deleting a volume, which is the one
+      // action that cannot help.
+      const held = await heldJuicefsVolumeSlots(tx, input.orgId);
+      if (held > 0) {
+        throw new JuicefsVolumeLimitError('juicefs_volume_max_count_manual_recovery',
+          `organization has reached its ${limits.juicefsVolumeMaxCount} Shared Volume limit; ${held} of those `
+          + `${held === 1 ? 'volume is' : 'volumes are'} held by a delete awaiting operator attention and cannot be freed by retrying`);
+      }
+      throw new JuicefsVolumeLimitError('juicefs_volume_max_count', `organization has reached its ${limits.juicefsVolumeMaxCount} Shared Volume limit`);
     }
     if (Number(totals[0]?.declared_gib ?? 0) + input.sizeGiB > limits.juicefsVolumeMaxTotalGiB) {
       throw new JuicefsVolumeLimitError('juicefs_volume_aggregate_capacity', `organization aggregate declared JuiceFS capacity would exceed ${limits.juicefsVolumeMaxTotalGiB} GiB`, 413);
@@ -131,12 +176,16 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
   if (!incomingByVolume.size) return;
   const limits = juicefsVolumeLimits(input.orgId);
   assertWritable(limits, 'JuiceFS read-write attachment');
-  if (!limits.allowRwMount || limits.juicefsVolumeMaxRwAttachments <= 0) {
+  if (!juicefsRwMountAdmissible(limits)) {
     throw new JuicefsVolumeLimitError('juicefs_rw_mount_disabled', 'read-write JuiceFS mounts are disabled for this organization', 503);
   }
+  // Read the live writers as rows rather than as a count: an entry that
+  // re-states an export the caller already holds is the same writer, and only
+  // its identity (volume, sandbox, mount path) can say so.
   const writers = await tx.select({
     volumeId: volumeAttachments.volumeId,
-    count: sql<number>`count(*)::int`,
+    sandboxId: volumeAttachments.sandboxId,
+    mountPath: volumeAttachments.mountPath,
   }).from(volumeAttachments)
     .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
     .where(and(
@@ -145,10 +194,37 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
       eq(volumeAttachments.mode, 'rw'),
       isNull(volumeAttachments.detachedAt),
       inArray(volumeAttachments.state, ['pending', 'attached', 'detaching']),
-    ))
-    .groupBy(volumeAttachments.volumeId);
-  const existingByVolume = new Map(writers.map((row) => [row.volumeId, Number(row.count ?? 0)]));
-  const exceededVolumeId = juicefsRwAttachmentCapExceededVolume(existingByVolume, incomingByVolume, limits.juicefsVolumeMaxRwAttachments);
+    ));
+  const existingByVolume = existingJuicefsRwAttachmentsByVolume(writers, input.attachments);
+  // Refuse a SECOND writer before the capacity number is consulted, and say so
+  // in its own code. A second writer is a DIFFERENT export: a retry of the
+  // attachment the caller already holds was subtracted above, so it reaches
+  // the mount-path fence and is answered as the already-attached path it is,
+  // instead of being reported as a concurrency problem the tenant does not
+  // have. Two sandboxes writing one file on a JuiceFS volume lose
+  // 24-38% of their appends and tear lines at the byte level, with every write
+  // returning success: the append offset is derived from each client's cached
+  // i_size (never atomically, in the JuiceFS client across hosts or in the
+  // guest kernel across virtio-fs), and the guest cannot serialise the writers
+  // itself because flock/fcntl do not cross the virtio-fs boundary. That is a
+  // property of the storage stack, not a quota, so it must not be reachable by
+  // raising juicefsVolumeMaxRwAttachments.
+  if (!limits.allowConcurrentWriters) {
+    const concurrentVolumeId = juicefsRwAttachmentCapExceededVolume(existingByVolume, incomingByVolume, 1);
+    if (concurrentVolumeId) {
+      throw new JuicefsVolumeLimitError(
+        'juicefs_concurrent_writers_unsupported',
+        'this volume already has a read-write attachment. A second concurrent writer is not admitted by default: '
+          + 'two sandboxes writing the SAME FILE lose and tear each other\'s writes with no error, because appends are '
+          + 'not atomic between sandboxes and flock/fcntl are not available inside a guest. Concurrent writers are safe '
+          + 'only while they never write the same file. An operator can grant juicefsVolumeAllowConcurrentWriters for '
+          + 'this organization once that is true of the workload',
+      );
+    }
+  }
+  const exceededVolumeId = juicefsRwAttachmentCapExceededVolume(
+    existingByVolume, incomingByVolume, juicefsEffectiveRwAttachmentCap(limits),
+  );
   if (exceededVolumeId) {
     throw new JuicefsVolumeLimitError('juicefs_rw_attachment_limit', `volume has reached its ${limits.juicefsVolumeMaxRwAttachments} read-write attachment limit`);
   }
@@ -156,6 +232,8 @@ export async function assertJuicefsRwAttachmentCapsAfterOrgLock(tx: Tx, input: {
 
 export async function assertJuicefsAttachLimitsInTransaction(tx: Tx, input: {
   orgId: string; volumeId: string; sandboxId: string; mode: 'ro' | 'rw';
+  /** Pass it whenever the route knows it: it is what makes a retry a retry. */
+  mountPath?: string;
 }): Promise<void> {
   await lockJuicefsVolumeOrgInTransaction(tx, input.orgId);
   await assertJuicefsRwAttachmentCapsAfterOrgLock(tx, { orgId: input.orgId, attachments: [input] });
@@ -166,7 +244,7 @@ export async function assertJuicefsAttachLimitsInTransaction(tx: Tx, input: {
      WHERE a.sandbox_id = ${input.sandboxId} AND v.driver = 'juicefs'
        AND a.detached_at IS NULL AND a.state IN ('pending', 'attached', 'detaching')
   `) as Array<{ count: number }>;
-  if (limits.juicefsVolumeMaxMountedPerSandbox <= 0 || Number(mounted[0]?.count ?? 0) >= limits.juicefsVolumeMaxMountedPerSandbox) {
+  if (!juicefsSandboxMountsAdmissible(limits) || Number(mounted[0]?.count ?? 0) >= limits.juicefsVolumeMaxMountedPerSandbox) {
     throw new JuicefsVolumeLimitError('juicefs_mounted_limit', `sandbox has reached its ${limits.juicefsVolumeMaxMountedPerSandbox} JuiceFS mounted-volume limit`);
   }
 }

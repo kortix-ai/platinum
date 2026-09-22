@@ -47,10 +47,18 @@ describe('post-commit wake coverage', () => {
       const src = readFileSync(join(import.meta.dir, rel), 'utf8');
       for (const at of transactionalEnqueues(src)) {
         // The wake must appear after the enqueue, once the enclosing transaction has
-        // closed. The window is generous (8 KB) because the create path's wake sits past
-        // a long catch block — measured 5,596 chars downstream — but it is still bounded,
-        // so a wake belonging to some unrelated later function does not count as cover.
-        const window = src.slice(at, at + 8000);
+        // closed. The window is generous because the create path's wake sits past the
+        // whole post-transaction block — the spawn-admission shed, the deferred
+        // capacity recompute and a long catch — measured 8,094 chars downstream, the
+        // next-worst being 1,802. It is still bounded, so a wake belonging to some
+        // unrelated later function does not count as cover.
+        //
+        // RAISED from 8,000, which the create path had grown past. Note what that
+        // failure looked like: a source-distance guard reports a MISSING WAKE when the
+        // wake is present and merely further away, so the number is load-bearing in
+        // both directions — too small and it cries wolf, too large and it stops
+        // distinguishing this handler from the next one.
+        const window = src.slice(at, at + 12000);
         if (!window.includes('wakeHost(')) {
           missing.push(`${rel} @${src.slice(0, at).split('\n').length}`);
         }

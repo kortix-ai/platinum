@@ -30,7 +30,7 @@ test('control-plane uses only a precomputed non-secret bootstrap identity', () =
     PT_JUICEFS_META_PASSWORD: 'password', PT_JUICEFS_S3_ACCESS_KEY: 'key',
     PT_JUICEFS_S3_SECRET_KEY: 'secret', PT_JUICEFS_S3_ENDPOINT: 'https://bucket.example',
   })).toBe(bootstrap);
-  expect(juicefsBootstrapConfigFingerprint({ ...cpEnv, PT_JUICEFS_ENVIRONMENT: 'production' })).toBeNull();
+  expect(juicefsBootstrapConfigFingerprint({ ...cpEnv, PT_JUICEFS_ENVIRONMENT: 'production' })).toBe(bootstrap);
   expect(juicefsBootstrapConfigFingerprint({ ...cpEnv, PT_JUICEFS_BOOTSTRAP_CONFIG_FINGERPRINT: 'not-a-hash' })).toBeNull();
   expect(juicefsConfigFingerprint({ PT_JUICEFS_CONFIG_FINGERPRINT: full })).toBe(full);
 });
@@ -48,5 +48,6 @@ test('JuiceFS hosts fail closed on stale/rolled-back/mismatched capabilities', (
   expect(hostSupportsJuicefs({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: '0'.repeat(64) }, full)).toBe(false);
   expect(hostSupportsJuicefs(undefined, full)).toBe(false);
   expect(hostSupportsJuicefsSnapshots({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: full, juicefsSnapshotV: JUICEFS_SNAPSHOT_WIRE_VERSION }, full)).toBe(true);
+  expect(hostSupportsJuicefsSnapshots({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: full, juicefsSnapshotV: 1 }, full)).toBe(false);
   expect(hostSupportsJuicefsGit({ juicefsVolumeV: JUICEFS_VOLUME_WIRE_VERSION, juicefsConfigFingerprint: full, juicefsGitV: JUICEFS_GIT_WIRE_VERSION }, full)).toBe(true);
 });

@@ -21,6 +21,11 @@ function byteEnv(name: string, def: number): number {
 
 export const MAX_REQUEST_BODY_BYTES = byteEnv('PT_MAX_REQUEST_BODY_BYTES', 128 * 1024 * 1024);
 
+// Bun.serve idleTimeout (server.ts). A connection that reads or writes nothing
+// for this long is closed, so every route-level receive idle limit must sit
+// below it or it can never answer (see fileUploadSpool.ts).
+export const SERVER_IDLE_TIMEOUT_S = 60;
+
 // Per-request cap for POST /v1/sandboxes/:id/share/put. Defaults to the global
 // transport cap and is clamped to it: promising more than Bun will actually
 // read would just move the failure back to a mid-stream 500, defeating the

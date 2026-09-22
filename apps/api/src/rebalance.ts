@@ -75,6 +75,8 @@ export const REBALANCE_MIN_SOURCE_PCT = 55;
 
 /** Migrations started per pass. Each is an S3 CAS transfer; this is not a race. */
 export const REBALANCE_MIGRATIONS_PER_CYCLE = 2;
+/** Candidates fetched per rebalance cycle, so a guest-IP skip (reconciler) has a stand-in. */
+export const REBALANCE_GUEST_IP_OVERFETCH = 4;
 
 /**
  * The critical safety property.
@@ -97,18 +99,28 @@ export type RebalanceHost = {
   region?: string | null;
   /** 0–100, filesystem used percent, from hosts.metadata.diskUsage. */
   diskPct: number;
+  /**
+   * May GIVE sandboxes but never receive them. Set by the caller for a host
+   * cordoned for disk_pressure: a cordon means "no new load", and that is
+   * exactly the host that most needs relieving. Prod 2026-09-16 19:2x: node-5
+   * crossed the 90% cordon and was excluded from both ends, so the one
+   * mechanism that could have moved its 2,173 stopped sandboxes to a 70% peer
+   * went idle; an operator drain had to do it by hand.
+   */
+  sourceOnly?: boolean;
 };
 
 export type RebalancePlan =
   | { move: false; reason: string; spreadPct: number | null }
-  | { move: true; source: RebalanceHost; target: RebalanceHost; spreadPct: number; describe: string };
+  | { move: true; source: RebalanceHost; target: RebalanceHost; receivers: RebalanceHost[]; spreadPct: number; describe: string };
 
 /**
  * Decide whether to move sandboxes, and between which two hosts.
  *
- * `hosts` must already be filtered to viable participants — ready, uncordoned,
- * heartbeating, in region. A cordoned host is excluded at BOTH ends by the
- * caller: it must not receive load (that is what cordon means), and pulling from
+ * `hosts` must already be filtered to viable participants — ready,
+ * heartbeating, in region, and either uncordoned or cordoned for disk_pressure
+ * (passed with `sourceOnly`: it may give, never receive). Any other cordon is
+ * excluded at BOTH ends by the caller: it must not receive load, and pulling from
  * it is the drain pass's job, not this one's.
  *
  * `force` bypasses the trigger threshold and the min-source floor for an
@@ -132,7 +144,11 @@ export function planRebalance(
   // whole decision and must not depend on how the query happened to come back.
   const ranked = [...hosts].sort((a, b) => b.diskPct - a.diskPct);
   const source = ranked[0];
-  const target = ranked[ranked.length - 1];
+  const receivers = ranked.filter((h) => !h.sourceOnly);
+  const target = receivers[receivers.length - 1];
+  if (!target || target.id === source.id) {
+    return { move: false, reason: `no uncordoned host can receive (fullest is ${source.publicIp ?? source.id} at ${source.diskPct.toFixed(0)}%)`, spreadPct: null };
+  }
   const spreadPct = source.diskPct - target.diskPct;
   const pct = (h: RebalanceHost) => `${h.publicIp ?? h.id} ${h.diskPct.toFixed(0)}%`;
   const describe = `${pct(source)} → ${pct(target)}`;
@@ -166,5 +182,40 @@ export function planRebalance(
     return { move: false, reason: `hosts are snapshot-incompatible: ${incompat}`, spreadPct };
   }
 
-  return { move: true, source, target, spreadPct, describe };
+  // Every disk-relief target, emptiest first, filtered to those a snapshot from
+  // `source` can actually resume on. The caller moves each sandbox to the
+  // emptiest of these that does NOT already claim its guest IP
+  // (pickTargetAvoidingGuestIp) — so an address the single emptiest host holds
+  // no longer skips the sandbox and stalls the whole rebalance, exactly as the
+  // drain pass already falls back. `target` (the emptiest) is always the head:
+  // it is non-sourceOnly, not the source, and just passed the compat guard.
+  const reliefTargets = ranked
+    .filter((h) => !h.sourceOnly && h.id !== source.id && !migrationCompatReason(source as any, h as any))
+    .sort((a, b) => a.diskPct - b.diskPct);
+
+  return { move: true, source, target, receivers: reliefTargets, spreadPct, describe };
+}
+
+/**
+ * After a rebalance cycle, what should happen before the next one?
+ *
+ * - `retry`  — a move threw (transient S3/host hiccup); the gradient is still
+ *   there, so re-run next cycle. Never back off on a transient failure.
+ * - `backoff` — nothing moved and the ONLY reason was guest-IP collisions on
+ *   every relief target. Re-scanning immediately would repeat an identical
+ *   skip, so wait out the cooldown; a freed address (archive/delete/resume)
+ *   makes the row movable and the next scan takes it. This is the shared-IP
+ *   residual that surfaces once the movable-with-a-free-target rows have
+ *   drained (prod node-1 2026-09-18: 1,576 skip lines / 45 min, zero moves).
+ * - `none`   — progress was made (or nothing was blocked); clear any backoff.
+ *
+ * Pure so the precedence — a transient failure outranks a block — is asserted
+ * directly rather than inferred from the reconciler that drives it.
+ */
+export function rebalanceBackoffDecision(a: { moved: number; blocked: number; failed: number }):
+  'none' | 'retry' | 'backoff' {
+  if (a.moved > 0) return 'none';
+  if (a.failed > 0) return 'retry';
+  if (a.blocked > 0) return 'backoff';
+  return 'none';
 }

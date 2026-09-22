@@ -2157,6 +2157,10 @@ func publishSecretsCapability() error {
 		// left this out would retract the quarantine-reader capability and
 		// close the chunk sweep's gate every time secrets are republished.
 		"casTrashV": cas.TrashWireVersion,
+		// The CP deletes metadata.runnerKinds from a beat that omits it, so a
+		// secret republish dropped this host to microVM-only placement until
+		// the next 5 s beat.
+		"runnerKinds": advertisedRunnerKinds(),
 	}
 	sharedCapabilityReason := addSharedVolumeCapability(body)
 	// juicefs_volume_v is replaced from the beat with absent⇒0 exactly like

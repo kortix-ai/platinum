@@ -66,7 +66,7 @@ async function readyHost(family: string, o: { alive?: boolean; s3?: boolean } = 
       public_ip = ${`198.51.100.${(hostIds.length % 200) + 10}`},
       last_heartbeat = ${o.alive === false ? pg!`now() - interval '10 minutes'` : pg!`now()`},
       metadata = jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5,
-                                    's3Configured', ${o.s3 !== false}, 'dataRoot', '/var/platinum/data')
+                                    's3Configured', ${o.s3 !== false}::boolean, 'dataRoot', '/var/platinum/data')
     WHERE id = ${id}`;
   return id;
 }
@@ -94,6 +94,7 @@ async function stoppedSbx(
       snap_refs_descriptor_key = ${o.refs === false ? null : `${prefix}/resume-v2.json`},
       snap_refs_descriptor_etag = ${o.refs === false ? null : 'descriptor-etag'},
       snap_refs_generation = ${o.refs === false ? null : generation},
+      snap_capture_token = ${o.refs === false ? null : `cmd_capture_${id}`},
       snap_refs_uploaded_at = ${o.refs === false ? null : pg!`now()`}
     WHERE id = ${id}`;
   return id;
@@ -172,6 +173,10 @@ const hostAlloc = async (id: string) =>
 const cmdOps = async (hostId: string): Promise<string[]> =>
   (await pg!`SELECT op FROM host_commands WHERE host_id = ${hostId} ORDER BY created_at`).map((r: any) => r.op);
 
+const commandPayload = async (hostId: string, op: string): Promise<any> =>
+  (await pg!`SELECT payload FROM host_commands WHERE host_id = ${hostId} AND op = ${op}
+             ORDER BY created_at DESC LIMIT 1`)[0]?.payload;
+
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(8);
@@ -222,6 +227,12 @@ describe('cross-host resume: the migrate actually runs', () => {
           && (await cmdOps(tgt)).includes('sandbox.start');
       });
       expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
+      await waitUntil('source cleanup command with incarnation fence', async () =>
+        (await cmdOps(src)).includes('sandbox.delete_dir'));
+      expect(await commandPayload(src, 'sandbox.delete_dir')).toMatchObject({
+        sandboxId: id,
+        expectedCaptureToken: `cmd_capture_${id}`,
+      });
       // migrateSandbox's claim stamps this; it is only reachable from
       // 'running'/'stopped', so its presence is the state transition that used
       // to be impossible.

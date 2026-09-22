@@ -12,6 +12,7 @@
 // dashboard renders deliveries.
 
 import { db } from './db/client';
+import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
 import { eq, sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
@@ -226,15 +227,37 @@ async function deliver(
 // Insert delivery rows for every matching subscription, then attempt each.
 // The row exists from t=0 so even a process crash before fetch() leaves a
 // trace the retry loop will pick up.
+// SUBSCRIPTION CACHE. fireWebhook runs on every sandbox state transition, and
+// the first thing it did was SELECT the org's subscriptions — one statement per
+// event whether or not the org has a single webhook, and almost no org does.
+// Traced on the us-east CP: four of these per create/stop/start/delete cycle,
+// each holding a pool connection for one round trip to the database. The row
+// set changes only through api/webhooks.ts, which evicts here on every write,
+// so the TTL is a backstop for a second CP process during a swap, not the
+// coherence mechanism. Empty results are cached too — that is the common case.
+const SUBS_TTL_MS = 10_000;
+const subsCache = new Map<string, { rows: any[]; expires: number }>();
+export function invalidateWebhookSubs(orgId: string): void { subsCache.delete(orgId); }
+export function __resetWebhookSubsCacheForTests(): void { subsCache.clear(); }
+export async function enabledSubscriptions(orgId: string): Promise<any[]> {
+  const now = Date.now();
+  const hit = subsCache.get(orgId);
+  if (hit && hit.expires > now) return hit.rows;
+  const rows = await db.execute(sql`
+    SELECT id, url, secret, secret_enc, events FROM ${webhooks}
+     WHERE org_id = ${orgId} AND enabled = true
+  `) as any;
+  subsCache.set(orgId, { rows, expires: now + SUBS_TTL_MS });
+  if (subsCache.size > 10_000) {
+    for (const [k, v] of subsCache) { if (v.expires < now) subsCache.delete(k); if (subsCache.size < 5_000) break; }
+  }
+  return rows;
+}
+
 export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<string, unknown>): void {
   (async () => {
     let subs: any[];
-    try {
-      subs = await db.execute(sql`
-        SELECT id, url, secret, secret_enc, events FROM ${webhooks}
-         WHERE org_id = ${orgId} AND enabled = true
-      `) as any;
-    } catch { return; }
+    try { subs = await enabledSubscriptions(orgId); } catch { return; }
     const matching = subs.filter(s => {
       const ev = s.events ?? [];
       return ev.length === 0 || ev.includes('*') || ev.includes(event);
@@ -255,14 +278,14 @@ export async function deliverToHook(
   const dlvId = `whd_${ulid()}`;
   const body = JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), data: payload });
   try {
-    await db.insert(webhookDeliveries).values({
+    await dbGlobal.insert(webhookDeliveries).values({
       id: dlvId, webhookId: sub.id, orgId, event, payload,
       status: 'pending', attempt: 0,
     });
   } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
   const r = await deliver(sub.id, sub.url, whSecret(sub), event, body);
   if (r.ok) {
-    await db.update(webhookDeliveries).set({
+    await dbGlobal.update(webhookDeliveries).set({
       status: 'success', responseCode: r.code,
       responseBodySample: sample(r.body), finishedAt: new Date(),
     }).where(eq(webhookDeliveries.id, dlvId)).catch(() => {});
@@ -270,7 +293,7 @@ export async function deliverToHook(
     // First failure → schedule the FIRST retry. attempt remains 0; the
     // retry loop bumps it before the next try.
     const retryAt = new Date(Date.now() + BACKOFF_S[0] * 1000);
-    await db.update(webhookDeliveries).set({
+    await dbGlobal.update(webhookDeliveries).set({
       status: 'failed', responseCode: r.code,
       responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
       nextRetryAt: retryAt,
@@ -335,7 +358,7 @@ async function retryDueOnce(): Promise<void> {
     const sub = subById.get(d.webhook_id);
     if (!sub || !sub.enabled) {
       // Subscription gone or disabled — mark dead_letter so we don't loop.
-      await db.update(webhookDeliveries).set({
+      await dbGlobal.update(webhookDeliveries).set({
         status: 'dead_letter', errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
         nextRetryAt: null, finishedAt: new Date(),
       }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
@@ -345,7 +368,7 @@ async function retryDueOnce(): Promise<void> {
     const body = JSON.stringify({ event: d.event, org_id: d.org_id, ts: new Date().toISOString(), data: d.payload });
     const r = await deliver(sub.id, sub.url, whSecret(sub), d.event, body);
     if (r.ok) {
-      await db.update(webhookDeliveries).set({
+      await dbGlobal.update(webhookDeliveries).set({
         status: 'success', attempt: nextAttempt, responseCode: r.code,
         responseBodySample: sample(r.body), errorMessage: null,
         nextRetryAt: null, finishedAt: new Date(),
@@ -353,14 +376,14 @@ async function retryDueOnce(): Promise<void> {
       continue;
     }
     if (nextAttempt >= MAX_ATTEMPTS) {
-      await db.update(webhookDeliveries).set({
+      await dbGlobal.update(webhookDeliveries).set({
         status: 'dead_letter', attempt: nextAttempt, responseCode: r.code,
         responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
         nextRetryAt: null, finishedAt: new Date(),
       }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
     } else {
       const retryAt = new Date(Date.now() + (BACKOFF_S[nextAttempt] ?? BACKOFF_S[BACKOFF_S.length - 1]) * 1000);
-      await db.update(webhookDeliveries).set({
+      await dbGlobal.update(webhookDeliveries).set({
         status: 'failed', attempt: nextAttempt, responseCode: r.code,
         responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
         nextRetryAt: retryAt,

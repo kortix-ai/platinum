@@ -102,6 +102,11 @@ const MIRRORS: Array<{
     host: 'isGuestIPConflictRefusal',
     incident: '2026-09-02 — a resume refusal filed twice at warn still raised a production Error',
   },
+  {
+    cp: 'isDataDiskHeadroomDeferral',
+    host: 'isDataDiskHeadroomDeferral',
+    incident: '2026-09-16/17 — node-6 filled to 100% under running guests; a backup deferred for headroom must not page from either side',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */

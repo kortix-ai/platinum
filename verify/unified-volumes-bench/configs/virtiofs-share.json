@@ -1,0 +1,19 @@
+{
+  "schema": "uvbench/config/v1",
+  "id": "virtiofs-share",
+  "label": "virtiofs share (carson) — backend UNVERIFIED",
+  "hosts": ["carson"],
+  "volume_type": "shared",
+  "close_implies": "D1",
+  "failure_domain": "UNVERIFIED",
+  "failure_domain_verified": false,
+  "failure_domain_note": "virtiofs backend not traced to physical media; treat every durability claim here as unproven",
+  "rungs": {
+    "D0": { "state": "measurable", "observer": "fsload" },
+    "D1": { "state": "measurable", "observer": "fsload", "caveat": "fsync returns from the virtiofs daemon; what it reached is UNVERIFIED" },
+    "D2": { "state": "unavailable", "reason": "failure domain unverified; a replica count cannot be claimed over an unverified domain" },
+    "D3": { "state": "unavailable", "reason": "no object-store tier behind this share" },
+    "V1": { "state": "measurable", "observer": "k6" },
+    "V2": { "state": "measurable", "observer": "k6" }
+  }
+}

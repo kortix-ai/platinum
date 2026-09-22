@@ -1,6 +1,27 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.6.0
+
+### Added
+- **Atomic file replace** — `sbx.files.replaceFile(path, body)` writes a temporary file
+  in the same directory, fsyncs it, then renames it over the target, so a reader on any
+  host sees either the old file or the complete new one, never a partial write. It uses
+  its own route, so a control plane that predates it raises
+  `AtomicReplaceUnsupportedError` rather than silently doing an ordinary write; a sandbox
+  whose agent predates it answers `409 atomic_write_unsupported`.
+- **`volumes.getOrCreate(name, spec)`** returns the volume with that name, or creates it
+  and waits for the create to finish. A concurrent create that wins the race is returned
+  rather than raised.
+
+### Changed
+- **Volume mutations no longer need an idempotency key from the caller.** The client
+  generates one per call when none is supplied, and never retries a request itself. The
+  key a call used is on a failed request's error as `err.idempotencyKey`, and on a
+  durability barrier's receipt; pass it back to recover that same request. Supply your
+  own key only when a retry must survive a process restart. `volumes.sync.barrier()` no
+  longer throws without one.
+
+## 0.5.0
 
 ### Added
 - **Managed processes** — `sbx.process.*`, a process that outlives the call that started

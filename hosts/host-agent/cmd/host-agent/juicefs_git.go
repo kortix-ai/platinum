@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -291,6 +292,283 @@ type juicefsGitWorkspace struct {
 	UpdatedAt                                                   time.Time
 }
 
+// juicefsGitWorkspaceRegistry is the shared, host-only ownership record for a
+// workspace.  It deliberately lives inside the hidden normal Git directory,
+// never under the guest-exported `live` tree: a guest can create arbitrary
+// files named workspaces but cannot mint or retain this deletion authority.
+// Local workspace JSON is a cache/recovery aid only; this record is what a
+// different host can inspect after the creating host has crashed.
+type juicefsGitWorkspaceRegistry struct {
+	WorkspaceID, ProjectID, OrganizationID, VolumeID, SandboxID, OperationID string
+}
+
+const juicefsGitWorkspaceRegistryName = ".platinum-workspace"
+
+func juicefsGitWorkspaceRegistryForRequest(p juicefsGitRequest) juicefsGitWorkspaceRegistry {
+	return juicefsGitWorkspaceRegistry{
+		WorkspaceID: p.WorkspaceID, ProjectID: p.ProjectID, OrganizationID: p.OrganizationID,
+		VolumeID: p.VolumeID, SandboxID: p.SandboxID, OperationID: p.OperationID,
+	}
+}
+
+func (r juicefsGitWorkspaceRegistry) valid() bool {
+	return validateJuiceFSIDs(map[string]string{
+		"workspace_id": r.WorkspaceID, "project_id": r.ProjectID, "organization_id": r.OrganizationID,
+		"volume_id": r.VolumeID, "sandbox_id": r.SandboxID, "operation_id": r.OperationID,
+	}) == nil
+}
+
+func juicefsGitReadWorkspaceRegistry(path string) (juicefsGitWorkspaceRegistry, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return juicefsGitWorkspaceRegistry{}, err
+	}
+	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 || st.Size() > 4096 {
+		return juicefsGitWorkspaceRegistry{}, errors.New("Git workspace registry is unsafe")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return juicefsGitWorkspaceRegistry{}, errors.New("Git workspace registry is unavailable")
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(b) > 4096 {
+		return juicefsGitWorkspaceRegistry{}, errors.New("Git workspace registry cannot be read")
+	}
+	var registry juicefsGitWorkspaceRegistry
+	if err := json.Unmarshal(b, &registry); err != nil || !registry.valid() {
+		return juicefsGitWorkspaceRegistry{}, errors.New("Git workspace registry is invalid")
+	}
+	return registry, nil
+}
+
+func juicefsGitWorkspaceRegistryMatchesIdentity(registry juicefsGitWorkspaceRegistry, p juicefsGitRequest) bool {
+	return registry.WorkspaceID == p.WorkspaceID &&
+		registry.ProjectID == p.ProjectID &&
+		registry.OrganizationID == p.OrganizationID &&
+		registry.VolumeID == p.VolumeID &&
+		registry.SandboxID == p.SandboxID
+}
+
+func juicefsGitWorkspaceRegistryMatchesCreate(registry juicefsGitWorkspaceRegistry, p juicefsGitRequest) bool {
+	return juicefsGitWorkspaceRegistryMatchesIdentity(registry, p) && registry.OperationID == p.OperationID
+}
+
+// juicefsGitPublishWorkspaceRegistry publishes the shared ownership tuple
+// before creating a guest worktree.  link(2) makes competing hosts observe a
+// complete immutable record; a conflicting CP tuple cannot replace it.
+func juicefsGitPublishWorkspaceRegistry(dir string, p juicefsGitRequest) error {
+	registry := juicefsGitWorkspaceRegistryForRequest(p)
+	if !registry.valid() {
+		return errors.New("Git workspace registry identity is invalid")
+	}
+	path := filepath.Join(dir, juicefsGitWorkspaceRegistryName)
+	if existing, err := juicefsGitReadWorkspaceRegistry(path); err == nil {
+		if !juicefsGitWorkspaceRegistryMatchesCreate(existing, p) {
+			return errors.New("Git workspace registry conflicts with request")
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	b, err := json.Marshal(registry)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, juicefsGitWorkspaceRegistryName+".*.tmp")
+	if err != nil {
+		return errors.New("Git workspace registry cannot be staged")
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(b); err != nil || f.Sync() != nil || f.Close() != nil {
+		_ = f.Close()
+		return errors.New("Git workspace registry cannot be written")
+	}
+	if err := os.Link(tmp, path); err != nil {
+		if !os.IsExist(err) {
+			return errors.New("Git workspace registry cannot be published")
+		}
+		existing, readErr := juicefsGitReadWorkspaceRegistry(path)
+		if readErr != nil || !juicefsGitWorkspaceRegistryMatchesCreate(existing, p) {
+			return errors.New("Git workspace registry conflicts with request")
+		}
+		return nil
+	}
+	dirF, err := os.Open(dir)
+	if err != nil {
+		return errors.New("Git workspace registry cannot be synchronized")
+	}
+	defer dirF.Close()
+	if err := dirF.Sync(); err != nil {
+		return juicefsPostEffectUncertain("Git workspace registry", err)
+	}
+	return nil
+}
+
+// juicefsGitAdoptWorkspaceRegistry backfills the shared registry only when
+// CP supplied the full immutable tuple and both existing guest and hidden Git
+// state prove that tuple is a real workspace.  This keeps legacy workspaces
+// usable without treating a random guest directory as authority.
+func juicefsGitAdoptWorkspaceRegistry(c juicefsConfig, p juicefsGitRequest) (string, error) {
+	dir, err := juicefsGitExistingWorkspaceDir(c, p.ProjectID, p.WorkspaceID)
+	if err != nil {
+		return "", err
+	}
+	registry, err := juicefsGitReadWorkspaceRegistry(filepath.Join(dir, juicefsGitWorkspaceRegistryName))
+	if err == nil {
+		if !juicefsGitWorkspaceRegistryMatchesIdentity(registry, p) {
+			return "", errors.New("Git workspace registry conflicts with request")
+		}
+		return dir, nil
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	export, err := openJuiceFSGitWorkspace(c, p.OrganizationID, p.VolumeID, p.WorkspaceID)
+	if err != nil {
+		return "", errors.New("legacy Git workspace cannot be adopted without its exact guest tree")
+	}
+	defer export.Close()
+	worktree, err := juicefsGitWorkspacePath(export)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(filepath.Join(worktree, ".git")); err == nil || !os.IsNotExist(err) {
+		return "", errors.New("legacy Git workspace cannot be adopted with guest metadata")
+	}
+	ctx, cancel := juicefsGitBoundedContext(juicefsGitReadBound)
+	defer cancel()
+	head, err := juicefsGitRun(ctx, dir, worktree, nil, "rev-parse", "HEAD")
+	if err != nil || strings.TrimSpace(string(head)) == "" {
+		return "", errors.New("legacy Git workspace cannot be adopted without hidden head evidence")
+	}
+	branch, err := juicefsGitRun(ctx, dir, worktree, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil || strings.TrimSpace(string(branch)) != p.Branch {
+		return "", errors.New("legacy Git workspace cannot be adopted with a different branch")
+	}
+	if err := juicefsGitPublishWorkspaceRegistry(dir, p); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func juicefsGitEnsureWorkspaceRegistry(c juicefsConfig, p juicefsGitRequest) (string, error) {
+	if err := validateJuiceFSIDs(map[string]string{"workspace_id": p.WorkspaceID, "project_id": p.ProjectID}); err != nil {
+		return "", err
+	}
+	path := filepath.Join(c.MountRoot, "system", "git", p.ProjectID+".git", "workspaces", p.WorkspaceID+".git")
+	if _, err := os.Lstat(path); err == nil {
+		dir, err := juicefsGitAdoptWorkspaceRegistry(c, p)
+		if err != nil {
+			return "", err
+		}
+		registry, err := juicefsGitReadWorkspaceRegistry(filepath.Join(dir, juicefsGitWorkspaceRegistryName))
+		if err != nil || !juicefsGitWorkspaceRegistryMatchesCreate(registry, p) {
+			return "", errors.New("Git workspace registry conflicts with create request")
+		}
+		return dir, nil
+	} else if !os.IsNotExist(err) {
+		return "", errors.New("Git workspace registry directory is unavailable")
+	}
+	dir, err := juicefsGitWorkspaceDir(c, p.ProjectID, p.WorkspaceID)
+	if err != nil {
+		return "", err
+	}
+	// Publish a fully fsync'd staging directory into workspaces atomically. A
+	// killed creator therefore leaves no final directory that a replay could
+	// mistake for legacy Git state and then require an impossible guest/HEAD
+	// adoption proof for. Staging is outside workspaces, hence never deletion
+	// authority and never an entry the final fence needs to interpret.
+	stagingRoot := filepath.Join(filepath.Dir(filepath.Dir(dir)), ".platinum-workspace-staging")
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		return "", errors.New("Git workspace registry staging cannot be prepared")
+	}
+	staging, err := os.MkdirTemp(stagingRoot, p.WorkspaceID+".")
+	if err != nil {
+		return "", errors.New("Git workspace registry staging cannot be prepared")
+	}
+	defer os.RemoveAll(staging)
+	if err := juicefsGitPublishWorkspaceRegistry(staging, p); err != nil {
+		return "", err
+	}
+	if err := os.Rename(staging, dir); err != nil {
+		if _, statErr := os.Lstat(dir); statErr == nil {
+			dir, adoptErr := juicefsGitAdoptWorkspaceRegistry(c, p)
+			if adoptErr != nil {
+				return "", adoptErr
+			}
+			registry, readErr := juicefsGitReadWorkspaceRegistry(filepath.Join(dir, juicefsGitWorkspaceRegistryName))
+			if readErr != nil || !juicefsGitWorkspaceRegistryMatchesCreate(registry, p) {
+				return "", errors.New("Git workspace registry conflicts with create request")
+			}
+			return dir, nil
+		}
+		return "", errors.New("Git workspace registry cannot be published")
+	}
+	parent, err := os.Open(filepath.Dir(dir))
+	if err != nil {
+		return "", juicefsPostEffectUncertain("Git workspace registry", err)
+	}
+	defer parent.Close()
+	if err := parent.Sync(); err != nil {
+		return "", juicefsPostEffectUncertain("Git workspace registry", err)
+	}
+	return dir, nil
+}
+
+func juicefsGitWorkspaceMatchesDeleteRequest(state juicefsGitWorkspace, p juicefsGitRequest) bool {
+	return state.WorkspaceID == p.WorkspaceID && state.ProjectID == p.ProjectID &&
+		state.OrganizationID == p.OrganizationID && state.VolumeID == p.VolumeID &&
+		state.SandboxID == p.SandboxID && state.Branch == p.Branch
+}
+
+// juicefsGitDeleteRegistryPreflight keeps retained deletion independent from
+// an old guest tree. A purge needs registry/adoption evidence only while its
+// hidden workspace still exists; once that exact root-only directory is gone,
+// a post-effect retry must re-run descriptor-confined deletion idempotently.
+//
+// A legacy hidden directory predates the registry.  It may be purged without
+// guest/HEAD adoption only after the caller has opened the exact org-bound
+// canonical project and read a matching local workspace mapping.  That lets a
+// CP-authorized retry finish an old partial purge whose guest tree is already
+// gone, without treating an unmarked hidden directory as shared authority.
+func juicefsGitDeleteRegistryPreflight(c juicefsConfig, p juicefsGitRequest, state *juicefsGitWorkspace) error {
+	if !p.Purge {
+		return nil
+	}
+	absent, err := juicefsConfinedRelativeAbsent(c, []string{"system", "git", p.ProjectID + ".git", "workspaces", p.WorkspaceID + ".git"})
+	if err != nil {
+		return err
+	}
+	if absent {
+		return nil
+	}
+	dir, err := juicefsGitExistingWorkspaceDir(c, p.ProjectID, p.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	registry, err := juicefsGitReadWorkspaceRegistry(filepath.Join(dir, juicefsGitWorkspaceRegistryName))
+	if err == nil {
+		if !juicefsGitWorkspaceRegistryMatchesIdentity(registry, p) {
+			return errors.New("Git workspace registry conflicts with delete request")
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if state == nil || !juicefsGitWorkspaceMatchesDeleteRequest(*state, p) {
+		return errors.New("legacy Git workspace purge lacks exact durable mapping")
+	}
+	return nil
+}
+
+func juicefsGitRequireWorkspaceRegistry(c juicefsConfig, p juicefsGitRequest) error {
+	_, err := juicefsGitAdoptWorkspaceRegistry(c, p)
+	return err
+}
+
 type juicefsGitRequest struct {
 	WorkspaceID, ProjectID, OrganizationID, VolumeID, SandboxID string
 	Branch, BaseCommit, ExpectedHead, ActorID, OperationID      string
@@ -472,6 +750,9 @@ func juicefsGitWorkspaceReadProof(p juicefsGitRequest, wantHead string) (juicefs
 		return juicefsGitWorkspace{}, "", juicefsGitSharedFSUncertain(bareCtx, "Git workspace read proof", err)
 	}
 	cancelBare()
+	if err := juicefsGitRequireWorkspaceRegistry(c, p); err != nil {
+		return juicefsGitWorkspace{}, "", err
+	}
 	export, err := openJuiceFSGitWorkspace(c, p.OrganizationID, p.VolumeID, p.WorkspaceID)
 	if err != nil {
 		return juicefsGitWorkspace{}, "", err
@@ -745,23 +1026,18 @@ func juicefsGitProjectEvidence(c juicefsConfig, p juicefsGitRequest) (map[string
 	if err != nil {
 		return nil, err
 	}
-	bytes, err := strconv.ParseInt(row[0], 10, 64)
-	if err != nil || bytes < 0 {
-		return nil, errors.New("Git project logical bytes are invalid")
-	}
-	dirs, err := strconv.ParseInt(row[1], 10, 64)
-	if err != nil || dirs < 0 {
-		return nil, errors.New("Git project logical directories are invalid")
-	}
-	files, err := strconv.ParseInt(row[2], 10, 64)
-	if err != nil || files < 0 {
-		return nil, errors.New("Git project logical files are invalid")
+	// Same convention as juicefsUsage: subtract the directory summary always
+	// attributes to the target itself, so a Git project's reported usage
+	// agrees with a volume's.
+	logicalBytes, logicalInodes, err := juicefsSummaryLogicalUsage(row)
+	if err != nil {
+		return nil, err
 	}
 	quota, err := juicefsQuotaObservationForPath(c, path)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"projectId": p.ProjectID, "projectLogicalBytes": bytes, "projectLogicalInodes": dirs + files, "projectQuotaBytes": quota.QuotaBytes, "projectInodeQuota": quota.InodeQuota}, nil
+	return map[string]any{"projectId": p.ProjectID, "projectLogicalBytes": logicalBytes, "projectLogicalInodes": logicalInodes, "projectQuotaBytes": quota.QuotaBytes, "projectInodeQuota": quota.InodeQuota}, nil
 }
 
 // juicefsGitProjectUsage emits only the authoritative, bounded JuiceFS
@@ -824,6 +1100,17 @@ func juicefsGitProjectDelete(p juicefsGitRequest) (map[string]any, error) {
 	if err := juicefsGitVerifyProjectQuota(c, p); err != nil {
 		return nil, err
 	}
+	// The quota must be cleared and verified while the bare repository
+	// directory it is scoped to still resolves -- as in deleteJuiceFSVolume,
+	// a check issued after rmr can never succeed. The preflight and quota
+	// verification above have already proven there is no live workspace to
+	// race against this project's namespace.
+	if err := juicefsDeleteQuotaPath(c, internalPath); err != nil {
+		return nil, err
+	}
+	if err := juicefsQuotaPathRemoved(c, internalPath); err != nil {
+		return nil, err
+	}
 	// This is the host-side flush boundary before a destructive `rmr`. The
 	// target is derived solely from the validated project ID and root-owned
 	// mount configuration; the following rmr still reopens it by descriptor so
@@ -832,9 +1119,6 @@ func juicefsGitProjectDelete(p juicefsGitRequest) (map[string]any, error) {
 		return nil, err
 	}
 	if err := juicefsRmrSkipTrashRelative(c, parts); err != nil {
-		return nil, err
-	}
-	if err := juicefsQuotaPathRemoved(c, internalPath); err != nil {
 		return nil, err
 	}
 	return map[string]any{"projectId": p.ProjectID, "deleted": true, "quotaReleased": true}, nil
@@ -1160,6 +1444,14 @@ func createJuiceFSGitWorkspace(p juicefsGitRequest) (juicefsGitWorkspace, error)
 	if err != nil {
 		return juicefsGitWorkspace{}, juicefsGitSharedFSUncertain(bareCtx, "canonical Git project preparation", err)
 	}
+	// Publish shared workspace ownership before either the guest worktree or
+	// the hidden normal repository can be initialized.  A crash therefore
+	// leaves a conservative, cross-host deletion fence rather than a guest
+	// path being mistaken for ownership.
+	gitDir, err := juicefsGitEnsureWorkspaceRegistry(c, p)
+	if err != nil {
+		return juicefsGitWorkspace{}, err
+	}
 	statePath := juicefsGitWorkspaceStatePath(p.WorkspaceID)
 	var existing juicefsGitWorkspace
 	if err := readJuiceFSJSON(statePath, &existing); err == nil {
@@ -1218,11 +1510,9 @@ func createJuiceFSGitWorkspace(p juicefsGitRequest) (juicefsGitWorkspace, error)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	gitDir, err := juicefsGitWorkspaceDir(c, p.ProjectID, p.WorkspaceID)
-	if err != nil {
-		return juicefsGitWorkspace{}, err
-	}
-	if _, err = os.Stat(gitDir); os.IsNotExist(err) {
+	// The registry file intentionally makes gitDir exist before initialization;
+	// HEAD, not directory existence, is the durable bare-repository proof.
+	if _, err = os.Stat(filepath.Join(gitDir, "HEAD")); os.IsNotExist(err) {
 		init := juicefsGitBoundedCommand(ctx, "init", "--bare", "--initial-branch="+p.Branch, gitDir)
 		init.Env = juicefsGitEnvironment(nil)
 		if err = init.Run(); err != nil {
@@ -1231,18 +1521,52 @@ func createJuiceFSGitWorkspace(p juicefsGitRequest) (juicefsGitWorkspace, error)
 		if _, err = juicefsGitRun(ctx, gitDir, dir, nil, "config", "core.bare", "false"); err != nil {
 			return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace metadata configuration", err)
 		}
+	} else if err != nil {
+		return juicefsGitWorkspace{}, errors.New("Git workspace metadata cannot be verified")
 	}
 	// Fetch by an ephemeral path argument, never `remote add`: guest-readable
 	// .git/config has no usable host remote or JuiceFS root.
+	//
+	// A workspace's branch is a canonical project branch, so when one already
+	// exists the workspace continues it rather than silently rewinding it to
+	// the default branch. That is also what keeps the first checkpoint's
+	// force-with-lease truthful: the lease names where the workspace believes
+	// the canonical branch is, and a workspace that started from somewhere
+	// else would never satisfy it.
+	canonicalBranchRef := "refs/heads/" + p.Branch
+	canonicalBranchExists := false
+	if _, refErr := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", canonicalBranchRef+"^{commit}"); refErr == nil {
+		canonicalBranchExists = true
+	}
 	baseCommit := p.BaseCommit
 	if baseCommit == "" {
 		baseCommit = "refs/heads/main"
+		if canonicalBranchExists {
+			baseCommit = canonicalBranchRef
+		}
 	}
 	if _, err = juicefsGitRun(ctx, gitDir, dir, []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=protocol.file.allow", "GIT_CONFIG_VALUE_0=always"}, "fetch", "--", bare, baseCommit); err != nil {
 		return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace fetch", err)
 	}
 	if _, err = juicefsGitRun(ctx, gitDir, dir, nil, "checkout", "-B", p.Branch, "FETCH_HEAD", "--"); err != nil {
 		return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace checkout", err)
+	}
+	// Publish the branch into the canonical repository. Until it exists there,
+	// the project has no record of the branch — it is missing from the branch
+	// listing, it cannot be merged, and every first checkpoint is rejected and
+	// reported as a conflict because its force-with-lease names a commit for a
+	// ref the canonical repository has never had. A branch resumed above is
+	// already published, so this only ever creates a new one.
+	if !canonicalBranchExists {
+		publishEnv := []string{"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=remote.platinum.url", "GIT_CONFIG_VALUE_0=" + bare, "GIT_CONFIG_KEY_1=protocol.file.allow", "GIT_CONFIG_VALUE_1=always"}
+		if _, err = juicefsGitRun(ctx, gitDir, dir, publishEnv, "push", "--atomic", "platinum", "HEAD:"+canonicalBranchRef, "--force-with-lease="+canonicalBranchRef+":"); err != nil {
+			// The lease expects the branch to still be absent, so a concurrent
+			// creator of the same branch loses here rather than overwriting it.
+			if _, refErr := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", canonicalBranchRef+"^{commit}"); refErr != nil {
+				return juicefsGitWorkspace{}, juicefsPostEffectUncertain("Git workspace branch publication", err)
+			}
+			return juicefsGitWorkspace{}, errors.New("Git workspace branch was published by another writer")
+		}
 	}
 	state := juicefsGitWorkspace{WorkspaceID: p.WorkspaceID, ProjectID: p.ProjectID, OrganizationID: p.OrganizationID, VolumeID: p.VolumeID, SandboxID: p.SandboxID, Branch: p.Branch, BaseCommit: p.BaseCommit, State: "active", OperationID: p.OperationID, UpdatedAt: time.Now().UTC()}
 	if head, headErr := juicefsGitRun(ctx, gitDir, dir, nil, "rev-parse", "HEAD"); headErr == nil {
@@ -1277,6 +1601,9 @@ func withJuiceFSGitWorkspace(p juicefsGitRequest, fn func(context.Context, strin
 	c, err := juicefsConfigFromEnv()
 	if err != nil || !juicefsGitRuntimeHealthy(c) || juicefsReady(c, p.NamespaceFingerprint) != nil {
 		return nil, errors.New("Development JuiceFS Git capability is unavailable")
+	}
+	if err := juicefsGitRequireWorkspaceRegistry(c, p); err != nil {
+		return nil, err
 	}
 	export, err := openJuiceFSGitWorkspace(c, p.OrganizationID, p.VolumeID, p.WorkspaceID)
 	if err != nil {
@@ -1369,7 +1696,10 @@ func juicefsGitProjectRead(p juicefsGitRequest, mode string) (map[string]any, er
 	case "log":
 		args = []string{"log", "--format=%H%x09%ct%x09%s", "-n", "50", "refs/heads/" + p.Branch}
 	case "branches":
-		args = []string{"for-each-ref", "--format=%(refname:short)%x09%(objectname)", "refs/heads"}
+		// `for-each-ref` has its own format language, and %x09 is not part of
+		// it: the branch listing carried the four characters "%x09" where every
+		// caller expects the separator `log` above really does produce.
+		args = []string{"for-each-ref", "--format=%(refname:short)\t%(objectname)", "refs/heads"}
 	default:
 		return nil, errors.New("invalid canonical Git read mode")
 	}
@@ -1820,18 +2150,40 @@ func juicefsGitDelete(p juicefsGitRequest, retainUntil time.Time) (map[string]an
 	bareCtx, cancelBare := juicefsGitBoundedContext(juicefsGitReadBound)
 	_, bareErr := juicefsGitOpenBare(bareCtx, c, p.ProjectID, p.OrganizationID)
 	cancelBare()
+	// A workspace whose create failed before the canonical repository existed
+	// has no bare identity to prove, and demanding one made it undeletable
+	// forever — which permanently strands its sandbox, because a sandbox may
+	// own only one live workspace. Accept the missing project only when the
+	// whole project namespace is positively absent: there is then no hidden
+	// metadata to reach, no other tenant's repository to confuse it with, and
+	// no project quota to account against. Any other identity failure, an
+	// absence that cannot be proven included, still refuses.
+	uninitializedProject := false
 	if bareErr != nil {
-		return nil, bareErr
+		absent, absentErr := juicefsConfinedRelativeAbsent(c, []string{"system", "git", p.ProjectID + ".git"})
+		if absentErr != nil || !absent {
+			return nil, bareErr
+		}
+		uninitializedProject = true
 	}
 	var state juicefsGitWorkspace
+	stateLoaded := true
 	if err := readJuiceFSJSON(juicefsGitWorkspaceStatePath(p.WorkspaceID), &state); err != nil {
 		if !os.IsNotExist(err) {
 			return nil, errors.New("Git workspace mapping is unavailable")
 		}
+		stateLoaded = false
 		state = juicefsGitWorkspace{WorkspaceID: p.WorkspaceID, ProjectID: p.ProjectID, OrganizationID: p.OrganizationID, VolumeID: p.VolumeID, SandboxID: p.SandboxID, Branch: p.Branch, BaseCommit: p.BaseCommit, HeadCommit: p.ExpectedHead, State: "retained"}
 	}
-	if state.ProjectID != p.ProjectID || state.OrganizationID != p.OrganizationID || state.VolumeID != p.VolumeID || state.SandboxID != p.SandboxID || state.Branch != p.Branch {
+	if !juicefsGitWorkspaceMatchesDeleteRequest(state, p) {
 		return nil, errors.New("Git workspace identity conflicts with request")
+	}
+	var durableState *juicefsGitWorkspace
+	if stateLoaded {
+		durableState = &state
+	}
+	if err := juicefsGitDeleteRegistryPreflight(c, p, durableState); err != nil {
+		return nil, err
 	}
 	if p.Purge {
 		// CP dispatches purge only after the exact dedicated virtio-fs
@@ -1845,8 +2197,12 @@ func juicefsGitDelete(p juicefsGitRequest, retainUntil time.Time) (map[string]an
 		// confined skip-trash cleanup above is followed by an exact quota/summary
 		// readback. We deliberately do not put these values in the delete result;
 		// CP consumes project usage only through the separate evidence command.
-		if _, err := juicefsGitProjectEvidence(c, p); err != nil {
-			return nil, juicefsPostEffectUncertain("Git workspace purge accounting", err)
+		// An absent project has no directory to summarize and no quota to read
+		// back, so requiring the readback would only reintroduce the refusal.
+		if !uninitializedProject {
+			if _, err := juicefsGitProjectEvidence(c, p); err != nil {
+				return nil, juicefsPostEffectUncertain("Git workspace purge accounting", err)
+			}
 		}
 		if err := os.Remove(juicefsGitWorkspaceStatePath(p.WorkspaceID)); err != nil && !os.IsNotExist(err) {
 			return nil, juicefsPostEffectUncertain("Git workspace purge durable evidence", err)
@@ -1933,7 +2289,15 @@ func juicefsGitMerge(p juicefsGitRequest, sourceBranch, targetBranch, expectedTa
 	// the canonical commit before it is pushed. A simple post-merge ref is not
 	// enough: a crash between branch push and ref update would otherwise make
 	// the next retry report a false conflict.
-	if _, err = juicefsGitHostRun(ctx, base, nil, "merge", "--no-ff", "--no-commit", "refs/remotes/platinum/"+sourceBranch); err != nil {
+	//
+	// `merge` needs the identity too, even with --no-commit: Git resolves the
+	// committer before it will record a merge at all, and the environment here
+	// deliberately has no system, global or user config to fall back on. Giving
+	// it only to `commit` made every merge die on "unable to auto-detect email
+	// address" — and that failure is indistinguishable here from a real
+	// conflict, so every merge was reported to the caller as conflicted.
+	identity := []string{"-c", "user.name=" + name, "-c", "user.email=" + email}
+	if _, err = juicefsGitHostRun(ctx, base, nil, append(identity, "merge", "--no-ff", "--no-commit", "refs/remotes/platinum/"+sourceBranch)...); err != nil {
 		_, _ = juicefsGitHostRun(ctx, base, nil, "merge", "--abort")
 		return map[string]any{"projectId": p.ProjectID, "mergeId": p.MergeID, "sourceBranch": sourceBranch, "targetBranch": targetBranch, "conflicted": true}, nil
 	}
@@ -1979,16 +2343,64 @@ func juicefsGitMerge(p juicefsGitRequest, sourceBranch, targetBranch, expectedTa
 	return map[string]any{"projectId": p.ProjectID, "mergeId": p.MergeID, "sourceBranch": sourceBranch, "targetBranch": targetBranch, "commit": strings.TrimSpace(string(merged)), "tree": strings.TrimSpace(string(tree)), "merged": true}, nil
 }
 
+// errJuiceFSGitBranchMoved reports that the canonical branch is neither where
+// the workspace last left it nor already at the requested commit. That is a
+// product-visible conflict for the caller to resolve, never a host fault.
+var errJuiceFSGitBranchMoved = errors.New("canonical Git branch moved under the workspace")
+
+// juicefsGitRewindCanonicalBranch points the project's branch at an earlier
+// checkpoint, under a lease on the exact commit the workspace believes the
+// branch holds. Already being at the target is success, so a replayed restore
+// is idempotent rather than a false conflict.
+func juicefsGitRewindCanonicalBranch(ctx context.Context, gitDir, dir, bare string, state juicefsGitWorkspace, commit string) error {
+	ref := "refs/heads/" + state.Branch
+	current, err := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return errors.New("canonical Git branch is unavailable for restore")
+	}
+	canonical := strings.TrimSpace(string(current))
+	if canonical == commit {
+		return nil
+	}
+	if canonical != state.HeadCommit {
+		return errJuiceFSGitBranchMoved
+	}
+	env := []string{"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=remote.platinum.url", "GIT_CONFIG_VALUE_0=" + bare, "GIT_CONFIG_KEY_1=protocol.file.allow", "GIT_CONFIG_VALUE_1=always"}
+	if _, err := juicefsGitRun(ctx, gitDir, dir, env, "push", "--atomic", "platinum", commit+":"+ref, "--force-with-lease="+ref+":"+canonical); err != nil {
+		readback, readErr := juicefsGitHostRun(ctx, bare, nil, "rev-parse", "--verify", ref+"^{commit}")
+		if readErr != nil {
+			return juicefsPostEffectUncertain("Git workspace restore canonical rewind", err)
+		}
+		if strings.TrimSpace(string(readback)) == commit {
+			return nil
+		}
+		return errJuiceFSGitBranchMoved
+	}
+	return nil
+}
+
 func juicefsGitRestore(p juicefsGitRequest, commit string) (map[string]any, error) {
 	if commit == "" || len(commit) > 128 || strings.ContainsAny(commit, "\r\n\x00 ") {
 		return nil, errors.New("invalid Git checkpoint commit")
 	}
-	return withJuiceFSGitWorkspace(p, func(ctx context.Context, gitDir, dir string, state juicefsGitWorkspace, _ string) (map[string]any, error) {
+	return withJuiceFSGitWorkspace(p, func(ctx context.Context, gitDir, dir string, state juicefsGitWorkspace, bare string) (map[string]any, error) {
 		if p.ExpectedHead != "" && p.ExpectedHead != state.HeadCommit {
 			return map[string]any{"workspaceId": state.WorkspaceID, "projectId": state.ProjectID, "checkpointId": p.CheckpointID, "conflicted": true}, nil
 		}
 		if _, err := juicefsGitRun(ctx, gitDir, dir, nil, "cat-file", "-e", commit+"^{commit}"); err != nil {
 			return nil, errors.New("Git checkpoint commit is unavailable")
+		}
+		// Move the canonical branch back with the worktree. A restore that only
+		// rewound local HEAD left the project's branch ahead of the workspace,
+		// and every later checkpoint was then rejected and reported as a
+		// conflict, because its force-with-lease named a commit the branch no
+		// longer pointed at. The rewound checkpoints are not lost: each one is
+		// pinned by the durable operation ref its push wrote atomically.
+		if err := juicefsGitRewindCanonicalBranch(ctx, gitDir, dir, bare, state, commit); err != nil {
+			if errors.Is(err, errJuiceFSGitBranchMoved) {
+				return map[string]any{"workspaceId": state.WorkspaceID, "projectId": state.ProjectID, "checkpointId": p.CheckpointID, "conflicted": true}, nil
+			}
+			return nil, err
 		}
 		if _, err := juicefsGitRun(ctx, gitDir, dir, nil, "reset", "--hard", commit); err != nil {
 			return nil, juicefsPostEffectUncertain("Git workspace restore reset", err)

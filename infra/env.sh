@@ -20,7 +20,7 @@
 #   diff    <profile>      compare the profile against the LIVE box (names only)
 #   render  <profile> [--apply]   install the profile as /etc/platinum.env
 #   host-volume <profile> <file>  render the six host-only volume keys (0600)
-#   host-juicefs <profile> <file> render a Development-only JuiceFS carrier
+#   host-juicefs <profile> <file> render a lane-specific JuiceFS carrier
 #   keys    push|pull [profile]  share keys through the team vault (Dotenv Armor)
 #   keys    <dev|staging|prod|all>  print/copy a raw key — only when Armor isn't an option
 #
@@ -293,7 +293,7 @@ if (new Set(volumeNamespaces).size !== volumeNamespaces.length) {
 }
 // JuiceFS CE 1.4.1 does not honor a synthetic third `--bucket` path segment:
 // its real physical object namespace is the formatted filesystem name. Check
-// that representation where the decrypted Development profile is available,
+// that representation where the decrypted lane profile is available,
 // and reject overlap with the CAS or object-FUSE namespace in the same store.
 const overlapsNamespace = (a, b) => !!a && !!b && (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
 const juicefsKeys = [
@@ -309,8 +309,8 @@ for (let i = 0; i < envs.length; i++) {
   const enabled = String(env.PT_JUICEFS_VOLUMES_ENABLED ?? '0');
   if (!['0', '1'].includes(enabled)) errors.push(`${name}.PT_JUICEFS_VOLUMES_ENABLED must be 0 or 1`);
   if (enabled !== '1') continue;
-  if (name !== 'dev' || env.PT_JUICEFS_ENVIRONMENT !== 'development') {
-    errors.push(`${name}.JuiceFS may be enabled only in Development`);
+  if (env.PT_JUICEFS_ENVIRONMENT !== ({dev: 'development', staging: 'staging', prod: 'production'})[name]) {
+    errors.push(`${name}.JuiceFS environment must match its profile`);
     continue;
   }
   const missing = juicefsKeys.filter((key) => !String(env[key] ?? ''));
@@ -443,7 +443,7 @@ cmd_pull() {
 
 # Decrypted profile → the exact bytes /etc/platinum.env should contain.
 # JuiceFS has a split carrier by design: the control plane receives only a
-# Development marker, display name and precomputed bootstrap fingerprint. Raw
+# Deployment marker, display name and precomputed bootstrap fingerprint. Raw
 # metadata/object-store/mount/cache configuration—and especially passwords and
 # access keys—are rendered solely by `host-juicefs` into the root-only host
 # carrier. Keep this filter at the deploy boundary, not just in TypeScript.
@@ -582,14 +582,14 @@ NODE
 # never by a fleet-wide environment file.
 cmd_host_juicefs() {
   local p="$1" out="$2" json rc
-  [ "$p" = dev ] || die "host-juicefs may render only the Development profile"
+  case "$p" in dev|staging|prod) ;; *) die "unknown JuiceFS profile";; esac
   need_key "$p"
   json="$(mktmp)"
   dx get -f "$(profile_file "$p")" --format json > "$json"
   umask 077
-  if node - "$json" "$out" <<'NODE'
+  if node - "$json" "$out" "$p" <<'NODE'
 const fs = require('fs');
-const [input, output] = process.argv.slice(2);
+const [input, output, profile] = process.argv.slice(2);
 const env = JSON.parse(fs.readFileSync(input, 'utf8'));
 const enabled = String(env.PT_JUICEFS_VOLUMES_ENABLED ?? '0');
 if (!['0', '1'].includes(enabled)) throw new Error('PT_JUICEFS_VOLUMES_ENABLED must be 0 or 1');
@@ -609,10 +609,33 @@ const keys = [
   'PT_JUICEFS_FILESYSTEM_NAME',
 ];
 const missing = keys.filter((key) => !String(env[key] ?? ''));
-if (missing.length) throw new Error(`incomplete Development JuiceFS config; missing ${missing.join(', ')}`);
-if (String(env.PT_JUICEFS_ENVIRONMENT) !== 'development') throw new Error('PT_JUICEFS_ENVIRONMENT must be development');
+if (missing.length) throw new Error(`incomplete JuiceFS config; missing ${missing.join(', ')}`);
+if (String(env.PT_JUICEFS_ENVIRONMENT) !== ({dev: 'development', staging: 'staging', prod: 'production'})[profile]) throw new Error('JuiceFS environment must match the deployment profile');
+if (String(env.PT_JUICEFS_MOUNT_ROOT) !== `/var/lib/platinum/juicefs/${profile}` || !String(env.PT_JUICEFS_META_URL).includes(`/juicefs_${profile}?`)) throw new Error('JuiceFS database and mount root must match the deployment profile');
 if (String(env.PT_JUICEFS_BOOTSTRAP_OWNER ?? '0') !== '0') throw new Error('PT_JUICEFS_BOOTSTRAP_OWNER must be 0 in the shared carrier');
 if (!['', '0', '1'].includes(String(env.PT_JUICEFS_GIT_WORKSPACES_ENABLED ?? ''))) throw new Error('PT_JUICEFS_GIT_WORKSPACES_ENABLED must be 0 or 1');
+// JuiceFS Trash retention is optional in the profile: omitting it takes the
+// declared default (1 day) that juicefs-bootstrap.sh and the host agent share.
+// It is validated here so a typo cannot reach a host and silently widen the
+// window in which deleted tenant bytes sit outside every volume's quota.
+if (!/^(|0|[1-9]|[12][0-9]|30)$/.test(String(env.PT_JUICEFS_TRASH_DAYS ?? ''))) throw new Error('PT_JUICEFS_TRASH_DAYS must be an integer between 0 and 30');
+// The apply gate is never rendered into the shared carrier: re-configuring a
+// live filesystem's retention is a deliberate, operator-run action on the
+// bootstrap owner, not fleet configuration.
+if (String(env.PT_JUICEFS_TRASH_DAYS_APPLY ?? '')) throw new Error('PT_JUICEFS_TRASH_DAYS_APPLY must not be set in the shared carrier');
+// The metadata backup: optional in the profile, off unless explicitly enabled.
+// The OWNER flag is deliberately NOT renderable, for the same reason
+// PT_JUICEFS_BOOTSTRAP_OWNER is forced to 0 below — which host takes the
+// authoritative dump is a per-host designation, and the backup script already
+// defaults it to the bootstrap owner.
+if (String(env.PT_JUICEFS_META_BACKUP_OWNER ?? '')) throw new Error('PT_JUICEFS_META_BACKUP_OWNER must not be set in the shared carrier; it follows PT_JUICEFS_BOOTSTRAP_OWNER');
+if (!['', '0', '1'].includes(String(env.PT_JUICEFS_META_BACKUP_ENABLED ?? ''))) throw new Error('PT_JUICEFS_META_BACKUP_ENABLED must be 0 or 1');
+if (!/^(|0|[1-9][0-9]{0,3})$/.test(String(env.PT_JUICEFS_META_BACKUP_RETENTION_DAYS ?? '')) || Number(env.PT_JUICEFS_META_BACKUP_RETENTION_DAYS ?? 0) > 3650) {
+  throw new Error('PT_JUICEFS_META_BACKUP_RETENTION_DAYS must be an integer between 0 and 3650');
+}
+if (!/^(|[1-9][0-9]{0,3})$/.test(String(env.PT_JUICEFS_META_BACKUP_RETENTION_MIN ?? '')) || Number(env.PT_JUICEFS_META_BACKUP_RETENTION_MIN ?? 1) > 1000) {
+  throw new Error('PT_JUICEFS_META_BACKUP_RETENTION_MIN must be an integer between 1 and 1000');
+}
 if (String(env.PT_JUICEFS_S3_PREFIX).trim().replace(/^\/+|\/+$/g, '') !== String(env.PT_JUICEFS_FILESYSTEM_NAME).trim()) {
   throw new Error('PT_JUICEFS_S3_PREFIX must equal PT_JUICEFS_FILESYSTEM_NAME for JuiceFS CE physical object isolation');
 }
@@ -633,6 +656,21 @@ if (String(env.PT_JUICEFS_S3_BUCKET) === String(env.PT_S3_BUCKET) && String(env.
 if (sameStore(env.PT_S3_ENDPOINT, env.PT_S3_BUCKET) && namespacesOverlap(jfsPrefix, trimPrefix(env.PT_S3_PREFIX))) {
   throw new Error('JuiceFS physical filesystem-name prefix overlaps the CAS namespace');
 }
+// A metadata backup stored inside the namespace it describes shares that
+// namespace's blast radius, which is the whole reason it is written elsewhere.
+const metaBackupPrefix = trimPrefix(env.PT_JUICEFS_META_BACKUP_PREFIX);
+const metaBackupBucket = String(env.PT_JUICEFS_META_BACKUP_BUCKET ?? '') || String(env.PT_JUICEFS_S3_BUCKET);
+if (metaBackupPrefix) {
+  if (metaBackupBucket === String(env.PT_JUICEFS_S3_BUCKET) && namespacesOverlap(metaBackupPrefix, jfsPrefix)) {
+    throw new Error('PT_JUICEFS_META_BACKUP_PREFIX overlaps the JuiceFS object-data namespace');
+  }
+  if (String(env.PT_S3_BUCKET ?? '') && metaBackupBucket === String(env.PT_S3_BUCKET)) {
+    throw new Error('JuiceFS metadata backups must not be written to the CAS bucket');
+  }
+  if (String(env.PT_VOLUME_S3_BUCKET ?? '') && metaBackupBucket === String(env.PT_VOLUME_S3_BUCKET)) {
+    throw new Error('JuiceFS metadata backups must not be written to the object-FUSE Shared Volume bucket');
+  }
+}
 const volumeKeys = ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_PREFIX'];
 const configuredVolume = volumeKeys.filter((key) => String(env[key] ?? '')).length;
 if (configuredVolume !== 0 && configuredVolume !== volumeKeys.length) throw new Error('PT_VOLUME_S3 namespace is incomplete while rendering JuiceFS carrier');
@@ -642,7 +680,8 @@ if (configuredVolume === volumeKeys.length && String(env.PT_JUICEFS_S3_BUCKET) =
 if (configuredVolume === volumeKeys.length && sameStore(env.PT_VOLUME_S3_ENDPOINT, env.PT_VOLUME_S3_BUCKET) && namespacesOverlap(jfsPrefix, trimPrefix(env.PT_VOLUME_S3_PREFIX))) {
   throw new Error('JuiceFS physical filesystem-name prefix overlaps the object-FUSE Shared Volume namespace');
 }
-for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID']) {
+const metaBackupKeys = ['PT_JUICEFS_META_BACKUP_ENABLED', 'PT_JUICEFS_META_BACKUP_BUCKET', 'PT_JUICEFS_META_BACKUP_PREFIX', 'PT_JUICEFS_META_BACKUP_RETENTION_DAYS', 'PT_JUICEFS_META_BACKUP_RETENTION_MIN'];
+for (const key of [...keys, 'PT_JUICEFS_FILESYSTEM_UUID', 'PT_JUICEFS_TRASH_DAYS', ...metaBackupKeys]) {
   const value = String(env[key] ?? '');
   if (value && /[\r\n\0]/.test(value)) throw new Error(`${key} contains an unsafe control character`);
 }
@@ -650,11 +689,13 @@ const lines = keys.map((key) => `${key}=${env[key]}`);
 lines.splice(2, 0, 'PT_JUICEFS_BOOTSTRAP_OWNER=0');
 if (String(env.PT_JUICEFS_FILESYSTEM_UUID ?? '')) lines.push(`PT_JUICEFS_FILESYSTEM_UUID=${env.PT_JUICEFS_FILESYSTEM_UUID}`);
 if (String(env.PT_JUICEFS_GIT_WORKSPACES_ENABLED ?? '')) lines.push(`PT_JUICEFS_GIT_WORKSPACES_ENABLED=${env.PT_JUICEFS_GIT_WORKSPACES_ENABLED}`);
+if (String(env.PT_JUICEFS_TRASH_DAYS ?? '')) lines.push(`PT_JUICEFS_TRASH_DAYS=${env.PT_JUICEFS_TRASH_DAYS}`);
+for (const key of metaBackupKeys) { if (String(env[key] ?? '')) lines.push(`${key}=${env[key]}`); }
 fs.writeFileSync(output, `${lines.join('\n')}\n`, { mode: 0o600 });
 fs.chmodSync(output, 0o600);
 NODE
   then
-    echo "rendered Development JuiceFS carrier to a 0600 file (values redacted)"
+    echo "rendered lane-specific JuiceFS carrier to a 0600 file (values redacted)"
     return 0
   else
     rc=$?

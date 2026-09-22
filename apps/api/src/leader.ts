@@ -46,7 +46,7 @@ import { hostname } from 'node:os';
 // loop to a standby (or to nobody). `sql` is still imported for the shutdown
 // drain of the REQUEST pool, which is a different concern.
 import { sql, sqlControl } from './db/client';
-import { PT_REGION } from './cpRegion';
+import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 
 export { PT_REGION };
 
@@ -172,7 +172,24 @@ export function createLeader(scope: string): Leader {
 // Unset ⇒ single-region legacy: regionLeader === globalLeader, so ALL singletons
 // run on one elected CP exactly as before. Also accept a legacy
 // PT_LEADER_SCOPE='region:<x>' as the region source for backwards-compat.
-export const globalLeader: Leader = createLeader('global');
+/**
+ * A scope this process may never lead. The global scope on a control plane
+ * outside the home region: its database holds read-only copies of the tables
+ * the global workers write, so winning that lease here would only make those
+ * workers fail loudly against REVOKEd grants — or, before the grants, fork the
+ * data. Regional work (regionLeader) is unaffected.
+ */
+function neverLeader(scope: string, why: string): Leader {
+  let said = false;
+  return {
+    isLeader: () => false,
+    runAsLeader: () => { if (!said) { said = true; console.log(`[leader] scope=${scope} not eligible here: ${why}`); } },
+    release: async () => {},
+  };
+}
+export const globalLeader: Leader = isHomeRegion()
+  ? createLeader('global')
+  : neverLeader('global', `PT_REGION=${PT_REGION} is not the home region ${PT_HOME_REGION} (PT_HOME_REGION)`);
 export const regionLeader: Leader = PT_REGION ? createLeader(`region:${PT_REGION}`) : globalLeader;
 
 // Backward-compat: the 'global' leader is the canonical "am I THE leader" signal

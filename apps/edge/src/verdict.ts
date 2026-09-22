@@ -10,6 +10,8 @@
 // lets the control plane tell the two apart. Mirrored by name in
 // apps/api/src/sandboxProxy.ts (EDGE_VERDICT_HEADER) — a test there pins it.
 export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
+/** Positive proof that the edge forwarded this response to a guest. */
+export const EDGE_SERVED_HEADER = 'x-pt-edge-served';
 
 /** A response from the edge itself, carrying the reason it was not proxied. */
 export function edgeVerdict(body: string, status: number, reason: string, headers: Record<string, string> = {}): Response {
@@ -24,5 +26,15 @@ export function edgeVerdict(body: string, status: number, reason: string, header
  * sends back.
  */
 export function isEdgeOnlyResponseHeader(lowerName: string): boolean {
-  return lowerName === EDGE_VERDICT_HEADER;
+  return lowerName === EDGE_VERDICT_HEADER || lowerName === EDGE_SERVED_HEADER;
+}
+
+/** Copy one guest header only when it cannot impersonate an edge protocol fact. */
+export function appendGuestResponseHeader(headers: Headers, name: string, value: string): void {
+  if (!isEdgeOnlyResponseHeader(name.toLowerCase())) headers.append(name, value);
+}
+
+/** Stamp the proof after guest-controlled headers have been removed. */
+export function stampGuestResponse(headers: Headers): void {
+  headers.set(EDGE_SERVED_HEADER, '1');
 }

@@ -44,6 +44,9 @@ const SECRET_ENV = [
   'PT_VOLUME_S3_SECRET_KEY',
   'PT_VSOCK_PROXY_TOKEN',
   'PT_MIGRATE_SSH_KEY_B64',
+  'EDGE_HMAC_SECRET',
+  'PT_EDGE_DATABASE_URL',
+  'DATABASE_URL',
 ];
 
 const GATE = 'denyUnlessBootstrapped';
@@ -158,4 +161,49 @@ test('the minted install command authenticates with an Authorization header', ()
   expect(line, 'installCmd not found in cluster.ts').toBeDefined();
   expect(line).toContain('Authorization: Bearer');
   expect(line).toContain('/install.sh');
+});
+
+// The edge proxy (:80) is what every preview URL and exposed port on a host
+// goes through. The one-command path shipped none (prod node-4, 2026-08-03:
+// a schedulable host with a dead :80), so pin the three parts that make a
+// fresh host complete: the edge sources travel in the bundle, the install
+// gates on :80 BEFORE the host-agent unit is enabled, and the per-host key
+// the agent adopts post-register is synced into the edge env.
+test('/install.sh brings up the edge proxy before the host-agent is enabled', () => {
+  const body = handlerBody('/install.sh');
+  const edgeAt = body.indexOf('stage "6c/10 edge-proxy');
+  const agentAt = body.indexOf('stage "7/10 systemd unit + enable');
+  expect(edgeAt).toBeGreaterThan(-1);
+  expect(agentAt).toBeGreaterThan(edgeAt);
+  const edgeStage = body.slice(edgeAt, agentAt);
+  expect(edgeStage).toContain('infra/scripts/install-host-bun.sh');
+  expect(edgeStage).toContain('--frozen-lockfile');
+  expect(edgeStage).toContain('render-edge-env.sh');
+  expect(edgeStage).toContain('platinum-edge-env-sync.service');
+  expect(edgeStage).toContain('exit 15');
+  expect(edgeStage).toContain("ss -ltn | grep -qE ':80[[:space:]]'");
+});
+
+test('/install.sh forwards the CP observability env into host.env', () => {
+  const body = handlerBody('/install.sh');
+  for (const k of ['PT_SENTRY_DSN', 'PT_SENTRY_ENV', 'PT_ONFAILURE_URL']) {
+    expect(body).toContain(`['${k}',`);
+  }
+});
+
+test('the host bundle carries the edge proxy sources', () => {
+  const src = SRC;
+  const tar = src.slice(src.indexOf("'tar', '-czf', bundlePath"), src.indexOf("if (proc.exitCode !== 0) throw new Error(`tar exited"));
+  expect(tar).toContain("'./apps/edge/package.json', './apps/edge/bun.lock', './apps/edge/tsconfig.json', './apps/edge/src'");
+});
+
+// A one-command host must enforce anti-spoof from its first boot: without the
+// line, l2Mode() reads 'audit', secretsCapability() is false and every
+// /secrets/lease on the host answers 503 (prod node-5/6, 2026-09-16).
+test('/install.sh writes PT_L2_ISOLATION=enforce into host.env', () => {
+  const body = handlerBody('/install.sh');
+  const envAt = body.indexOf('cat > /etc/platinum/host.env <<EOF');
+  const envEnd = body.indexOf('EOF', envAt + 40);
+  expect(envAt).toBeGreaterThan(-1);
+  expect(body.slice(envAt, envEnd)).toContain('PT_L2_ISOLATION=enforce');
 });

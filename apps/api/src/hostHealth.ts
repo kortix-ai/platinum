@@ -22,6 +22,10 @@ import { regionScope } from './regionSql';
 // Flags a newly-added DC that someone forgot to map, loudly, in the CP log.
 const _warnedUnmappedDcs = new Set<string>();
 
+// Which address last answered each host's edge probe, so the fallback is
+// reported as a TRANSITION and not once per probe cycle. See edgeViaTransition.
+const lastEdgeVia = new Map<string, 'public' | 'internal' | null>();
+
 const PROBE_INTERVAL_MS = 30_000;
 let started = false;
 
@@ -82,6 +86,34 @@ const announcedProxyDown = new Set<string>();
  * host_lost both cover the same condition independently. One missed alert in a
  * narrow race beats a hundred spurious ones.
  */
+/**
+ * Whether this probe's edge verdict is worth a line.
+ *
+ * The private-address fallback is a persistent condition, not an event: a host
+ * whose public address is firewalled from this vantage point answers on the
+ * private one on EVERY cycle, and the warning was printing every 30s per host
+ * for as long as that stayed true. A condition logged at its own rate is how a
+ * channel stops being read.
+ *
+ * So: speak on the change. The fallback announces once when it starts, and the
+ * return to the public address announces once when it ends — which is the line
+ * an operator actually wants and which the unconditional version never printed,
+ * because a recovery looks exactly like every quiet cycle before the fault.
+ *
+ * A dead edge (via null) is UNKNOWN here, not a third state to transition
+ * through: it is a different fault with its own cordon path and its own event.
+ * Recording it would re-announce the fallback every time a host with a
+ * firewalled public address flapped, and a host that went dark from the
+ * fallback would come back claiming it had recovered.
+ */
+export function edgeViaTransition(hostId: string, via: 'public' | 'internal' | null): 'entered' | 'recovered' | null {
+  if (via === null) return null;
+  const prev = lastEdgeVia.get(hostId) ?? null;
+  lastEdgeVia.set(hostId, via);
+  if (via === 'internal') return prev === 'internal' ? null : 'entered';
+  return prev === 'internal' ? 'recovered' : null;
+}
+
 export function decideProxySpeak(hostId: string, reachable: boolean, prevReachable: boolean): boolean {
   if (!consecProxyFail.has(hostId) && !prevReachable) {
     consecProxyFail.set(hostId, UNREACHABLE_PROBES_TO_ALERT);
@@ -103,6 +135,7 @@ export function decideProxySpeak(hostId: string, reachable: boolean, prevReachab
 export function __resetProxyDebounce(): void {
   consecProxyFail.clear();
   announcedProxyDown.clear();
+  lastEdgeVia.clear();
 }
 
 /**
@@ -234,9 +267,9 @@ async function reconcileEdgeHealth(
 //
 // Any HTTP status counts as alive: the edge answers 404 for an unrouted Host
 // header, which is a healthy answer. Only a connection failure/timeout is dead.
-async function probeHostEdge(publicIp: string, timeoutMs = 4000): Promise<boolean> {
+async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolean> {
   try {
-    const res = await fetch(`http://${publicIp}/`, {
+    const res = await fetch(`http://${address}/`, {
       method: 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
@@ -246,6 +279,35 @@ async function probeHostEdge(publicIp: string, timeoutMs = 4000): Promise<boolea
   } catch {
     return false;
   }
+}
+
+/**
+ * Which addresses count as "the edge answered", and why there are two.
+ *
+ * This probe only ever tried public_ip, while the :18048 probe next to it
+ * PREFERS internal_ip precisely because the public address is not always a path
+ * the control plane has (probeHostProxy in invmAgent.ts). So a host whose edge
+ * process was perfectly healthy, but that this control plane reaches over a
+ * private/tailnet path, failed the edge probe, was cordoned `edge_down`, was
+ * dropped by hostHealthGate, and produced exactly one symptom anywhere:
+ * {"error":"no capacity"}. Measured on the two-host rig — the second host was
+ * unschedulable for that reason alone.
+ *
+ * The cordon exists to stop placing work on a host whose edge is DEAD. An edge
+ * that answers on any address this control plane can reach is not dead, so
+ * either address clears it. The public probe still runs FIRST and its result is
+ * still what `edgeOk` reports when it succeeds, so the original signal — a host
+ * serving nothing on :80, which is what this was built for — is unchanged.
+ */
+export async function probeHostEdgeAddresses(
+  publicIp: string | null, internalIp: string | null, timeoutMs = 4000,
+  probe: (address: string, timeoutMs: number) => Promise<boolean> = edgeAnswersAt,
+): Promise<{ ok: boolean; via: 'public' | 'internal' | null }> {
+  if (publicIp && await probe(publicIp, timeoutMs)) return { ok: true, via: 'public' };
+  if (internalIp && internalIp !== publicIp && await probe(internalIp, timeoutMs)) {
+    return { ok: true, via: 'internal' };
+  }
+  return { ok: false, via: null };
 }
 
 async function probeAllHosts(): Promise<void> {
@@ -288,9 +350,23 @@ async function probeAllHosts(): Promise<void> {
   // deploy that breaks every host at once must not cordon the entire fleet and
   // turn a degradation into a total outage.
   const edgeOk = new Map<string, boolean>();
+  const edgeVia = new Map<string, 'public' | 'internal' | null>();
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
-    edgeOk.set(h.id, await probeHostEdge(h.public_ip));
+    const verdict = await probeHostEdgeAddresses(h.public_ip, h.internal_ip);
+    edgeOk.set(h.id, verdict.ok);
+    edgeVia.set(h.id, verdict.via);
+    // Worth one line: the edge is up, but this control plane could not reach it
+    // on the address that serves public preview URLs. That is real information
+    // about the datapath, and it used to be indistinguishable from a dead edge
+    // because both simply cordoned the host. One line per transition, not per
+    // 30s cycle for as long as the condition lasts.
+    const transition = edgeViaTransition(h.id, verdict.via);
+    if (transition === 'entered') {
+      console.warn(`[host-health] host ${h.id} edge answered on its private address but not on ${h.public_ip} — public preview URLs from this vantage point may be unreachable; NOT cordoning a live edge`);
+    } else if (transition === 'recovered') {
+      console.log(`[host-health] host ${h.id} edge answers on ${h.public_ip} again — public preview URLs are reachable from this vantage point`);
+    }
   }));
   const anyEdgeHealthy = [...edgeOk.values()].some(Boolean);
 

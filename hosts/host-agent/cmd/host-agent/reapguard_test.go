@@ -114,10 +114,15 @@ func TestSourceGuardReaperConsultsTheHold(t *testing.T) {
 	// a guard that reads prose instead of code measures the wrong thing.
 	loop := stripGoComments(src[i:reapMin(i+2500, len(src))])
 	if !strings.Contains(loop, "sandboxBusy(sid)") {
-		t.Fatal("the reaper deletes without checking for in-flight commands")
+		t.Fatal("the reaper removes jail dirs without checking for in-flight commands")
 	}
-	if strings.Index(loop, "sandboxBusy(sid)") > strings.Index(loop, "os.RemoveAll") {
-		t.Fatal("the check runs AFTER the delete — it must gate it")
+	// Anchor on the jaildir call itself: the ReapTemplates RemoveAll further down
+	// the same window must not satisfy this guard by accident.
+	if !strings.Contains(loop, "trashJailDir(sid)") || strings.Contains(loop, "os.RemoveAll(dir)") {
+		t.Fatal("the reaper no longer moves the jail dir out through trashJailDir")
+	}
+	if strings.Index(loop, "sandboxBusy(sid)") > strings.Index(loop, "trashJailDir(sid)") {
+		t.Fatal("the check runs AFTER the jail dir is moved out — it must gate it")
 	}
 }
 

@@ -16,15 +16,17 @@
 // else. Per-org role (owner/admin/member) lives in `orgRole`.
 
 import { db } from './db/client';
-import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
+import { dbGlobal } from './db/global';
+import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, storageNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
-import { cached, evict, evictPrefix, authCacheKey } from './authCache';
+import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
-import { withAuthSlot, type AuthLane } from './authSemaphore';
+import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
+import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
@@ -184,7 +186,11 @@ export type AuthCtx = {
   //   'org'   — everyone else.
   // 'host' exists precisely so the ~68 `role === 'admin'` checks fail CLOSED
   // for a stolen host key without each one needing to remember `&& !hostId`.
-  role: 'admin' | 'host' | 'cache' | 'org';
+  //   'storage' — a machine credential belonging to ONE storage node (a
+  //             `storage:*`-scoped key bound to api_keys.storage_node_id, or a
+  //             single-use `stok_` enrollment token). Same posture as 'cache':
+  //             confined by storageConfinement, fails every admin gate.
+  role: 'admin' | 'host' | 'cache' | 'storage' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
   // API-key permission scopes (see scopes.ts). Set for user-minted pt_live_
   // keys AND for host keys (which carry their literal ['host:*'], matching no
@@ -211,6 +217,11 @@ export type AuthCtx = {
   // Structural identity for a `cache:*` machine credential. Never inferred
   // from a display name; registration stamps api_keys.cache_node_id once.
   cacheNodeId?: string;
+  // Structural identity for a `storage:*` machine credential, on the same
+  // terms: stamped once by /internal/storage-nodes/register, never derived
+  // from `name`, and the thing the heartbeat route pins a beat to so one
+  // node's key cannot report as another's.
+  storageNodeId?: string;
   // Set when a platform admin is impersonating this session's user (better-auth
   // admin plugin stamps bauth_session.impersonated_by). Audit rows written
   // during impersonation carry it in metadata so "who really did this" is
@@ -236,8 +247,64 @@ export type AuthCtx = {
  */
 export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user'): Promise<AuthCtx | null> {
   if (!token) return null;
-  const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_')) ? 'internal' : laneHint;
+  const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_') || token.startsWith('stok_'))
+    ? 'internal' : laneHint;
   return withAuthSlot(lane, () => authenticateInner(token));
+}
+
+/**
+ * WHY A BOOTSTRAP TOKEN WAS REFUSED, for the operator staring at a crash-loop.
+ *
+ * A host bootstrap token is single-use and short-lived, and authenticateInner
+ * collapses unknown / already-used / expired into one `null`, which the auth
+ * middleware renders as a bare `401 unauthorized`. That is the entire message a
+ * host-agent gets, and it prints it once per restart forever:
+ *
+ *   ALERT where=register err=status=401 body={"error":"unauthorized"}
+ *
+ * There IS a good message for this — bootstrapClaimDenied's 409 names the
+ * revoke-and-reinstall path — but it lives in the /register HANDLER, and a token
+ * that cannot authenticate never reaches a handler. Seen on a real host whose
+ * api-key file was gone and whose install token had long since been used: an
+ * unbounded restart loop with nothing anywhere saying "mint a new token".
+ *
+ * IT HOLDS AN AUTH SLOT, like every other credential lookup. This is a second
+ * database round trip on a path an unauthenticated caller controls, so running
+ * it outside withAuthSlot would let refused bootstrap traffic create auth-lane
+ * database work the limiter never counted — the limiter exists precisely to stop
+ * authentication crowding the shared pool. Bootstrap tokens take the 'internal'
+ * lane, matching authenticate().
+ *
+ * Distinguishing the three answers does not weaken anything: all of them require
+ * the caller to already hold the exact token, a 128-bit secret, so knowing it is
+ * spent tells an attacker who has it nothing they could not learn by using it.
+ * Ordinary api keys are deliberately NOT described — those are guessable in a way
+ * this is not, and they keep the generic 401.
+ */
+export type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
+
+export async function classifyBootstrapToken(token: string): Promise<BootstrapRejection | null> {
+  if (!token.startsWith('htok_')) return null;
+  return withAuthSlot('internal', async () => {
+    let row: { usedAt: Date | null; expiresAt: Date } | undefined;
+    try {
+      const tokenHash = await sha256Hex(token);
+      [row] = await db.select({ usedAt: hostBootstrapTokens.usedAt, expiresAt: hostBootstrapTokens.expiresAt })
+        .from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
+    } catch {
+      return null;                     // a lookup failure must not invent a reason
+    }
+    if (!row) {
+      return { reason: 'unknown' as const, hint: 'this bootstrap token is not recognised — mint a fresh one from the admin panel (Hosts → Add host) and re-run the installer' };
+    }
+    if (row.usedAt) {
+      return { reason: 'used' as const, hint: 'this bootstrap token was already used to register a host and is single-use. If this host lost its credential, revoke its api key (or delete the host) and re-run the installer with a NEW token from Hosts → Add host' };
+    }
+    if (row.expiresAt.getTime() < Date.now()) {
+      return { reason: 'expired' as const, hint: `this bootstrap token expired at ${row.expiresAt.toISOString()} — mint a fresh one from Hosts → Add host and re-run the installer` };
+    }
+    return null;                        // valid; the refusal came from somewhere else
+  });
 }
 
 async function authenticateInner(token: string): Promise<AuthCtx | null> {
@@ -271,6 +338,27 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       role: 'cache',
       scopes: ['cache:*'],
       cacheNodeId: row.nodeId,
+    };
+  }
+  // Storage-node enrollment credentials. Same construction as `ctok_` above,
+  // deliberately duplicated rather than factored into a shared helper: the two
+  // fleets have separate tables, separate confinement allow-lists and separate
+  // roles precisely so that a change to one cannot silently widen the other,
+  // and a shared helper would put them back on one code path.
+  if (token.startsWith('stok_')) {
+    // Minted tokens are exactly stok_ + 39 Crockford-base32 characters. Reject
+    // malformed/oversized attacker input before hashing or touching Postgres.
+    if (!/^stok_[0-9a-hjkmnp-tv-z]{39}$/i.test(token)) return null;
+    const tokenHash = await sha256Hex(token);
+    const [row] = await db.select().from(storageNodeBootstrapTokens)
+      .where(eq(storageNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
+    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
+    return {
+      orgId: await getAdminOrgId(),
+      apiKeyId: `bootstrap-storage:${row.id}`,
+      role: 'storage',
+      scopes: ['storage:*'],
+      storageNodeId: row.nodeId,
     };
   }
   if (ctEq(token, ADMIN_TOKEN)) {
@@ -314,7 +402,7 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       orgRole = m.role as AuthCtx['orgRole'];
     }
     if (shouldTouch('key:' + key.id)) {
-      db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
+      dbGlobal.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
         .execute().catch(() => {});  // UX hint, not load-bearing
     }
     // Host-bound keys (minted by /register when authed by a bootstrap token,
@@ -327,12 +415,22 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     const scopes = (key.scopes ?? []) as string[];
     const isHostKey = scopes.includes('host:*') || scopes.includes('host');
     const hasCacheScope = scopes.includes('cache:*') || scopes.includes('cache');
-    // A cache role is granted only by BOTH the structural DB binding and its
-    // machine scope. A user-created key labelled/scoped "cache" cannot turn
-    // itself into a cache node. Contradictory machine bindings fail closed.
+    const hasStorageScope = scopes.includes('storage:*') || scopes.includes('storage');
+    // A cache or storage role is granted only by BOTH the structural DB binding
+    // and its machine scope. A user-created key labelled/scoped "storage"
+    // cannot turn itself into a storage node, and a key carrying the binding
+    // without the scope is a half-written row rather than a credential.
     const isCacheKey = hasCacheScope && !!key.cacheNodeId;
-    if (key.hostId && key.cacheNodeId) return null;
-    if ((isHostKey && isCacheKey) || (!!key.cacheNodeId && !hasCacheScope)) return null;
+    const isStorageKey = hasStorageScope && !!key.storageNodeId;
+    // AT MOST ONE machine binding, enforced here as well as by the
+    // api_keys_one_machine_binding_ck CHECK. The CHECK cannot describe rows
+    // written before it existed, and this is the gate that decides what a
+    // credential IS — so it fails closed independently rather than trusting a
+    // constraint added by an expand-only migration.
+    const bindings = [key.hostId, key.cacheNodeId, key.storageNodeId].filter(Boolean).length;
+    if (bindings > 1) return null;
+    if ((isHostKey && isCacheKey) || (isHostKey && isStorageKey) || (isCacheKey && isStorageKey)) return null;
+    if ((!!key.cacheNodeId && !hasCacheScope) || (!!key.storageNodeId && !hasStorageScope)) return null;
     // Bound host id, so the /internal/hosts/:id/* handlers can pin the
     // credential to one host. `api_keys.host_id` is the real binding: it is
     // stamped once at mint time by /internal/hosts/register and nothing
@@ -353,11 +451,12 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       orgId: key.orgId,
       apiKeyId: key.id,
       userId: key.userId ?? undefined,
-      role: isHostKey ? 'host' : isCacheKey ? 'cache' : 'org',
+      role: isHostKey ? 'host' : isCacheKey ? 'cache' : isStorageKey ? 'storage' : 'org',
       orgRole,
       hostId,
       hostIdSource: boundHostId ? 'binding' : legacyHostId ? 'legacy-name' : undefined,
       cacheNodeId: isCacheKey ? key.cacheNodeId! : undefined,
+      storageNodeId: isStorageKey ? key.storageNodeId! : undefined,
       // Host keys keep their literal ['host:*'] rather than `undefined`. The
       // scope gate (server.ts) and terminalScopeAllowed/compat dispatch both
       // treat a non-array `scopes` as "unscoped ⇒ full access", so handing a
@@ -367,7 +466,9 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
         ? (scopes.length ? scopes : ['host:*'])
         : isCacheKey
           ? (scopes.length ? scopes : ['cache:*'])
-          : (scopes.length ? scopes : ['*']),
+          : isStorageKey
+            ? (scopes.length ? scopes : ['storage:*'])
+            : (scopes.length ? scopes : ['*']),
     };
   }
   return null;
@@ -427,7 +528,7 @@ function logAdminTokenUse(req: Request | undefined): void {
   }
   // Fire-and-forget; we can't (and shouldn't) block auth on an audit row.
   getAdminOrgId().then((orgId) =>
-    db.insert(auditEvents).values({
+    dbGlobal.insert(auditEvents).values({
       id: `aud_${ulid()}`,
       orgId,
       apiKeyId: null,
@@ -568,10 +669,22 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     let resolvedOrgId = session.activeOrganizationId as string | null;
     let impersonatedBy: string | undefined = (session.impersonatedBy as string | null) ?? undefined;
     if (session.id) {
-      const [fresh] = await db.select({
-        activeOrganizationId: bauthSession.activeOrganizationId,
-        impersonatedBy: bauthSession.impersonatedBy,
-      }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
+      // Remembered for TTL_SESSION_MS, positive only (authCache.ts explains why a
+      // missing row is never cached). Every write to active_organization_id in
+      // api/auth.ts evicts this key, so a switch made HERE is still visible on
+      // the very next request; one made on another control plane lands within
+      // the TTL. From a US control plane this is the difference between one
+      // transatlantic round trip per dashboard request and none.
+      const loadSession = async () => {
+        const [row] = await db.select({
+          activeOrganizationId: bauthSession.activeOrganizationId,
+          impersonatedBy: bauthSession.impersonatedBy,
+        }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
+        return row ?? null;
+      };
+      const fresh = SESSION_CACHE_ENABLED
+        ? await cachedPositive(authCacheKey.session(session.id), TTL_SESSION_MS, loadSession)
+        : await loadSession();
       // A session that names a row we cannot find is a session that has been
       // REVOKED (signed out everywhere, admin-revoked, or deleted alongside a
       // membership) — the cookie cache above will keep serving its signed
@@ -585,10 +698,16 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     }
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
-      const [m] = await db.select().from(bauthMember).where(and(
-        eq(bauthMember.organizationId, resolvedOrgId),
-        eq(bauthMember.userId, user.id),
-      )).limit(1);
+      // Same key and same row shape as the API-key path above, so the member
+      // removal / role change paths that evict it cover both credential kinds.
+      const orgId = resolvedOrgId;
+      const m = await cached(authCacheKey.member(orgId, user.id), async () => {
+        const [row] = await db.select().from(bauthMember).where(and(
+          eq(bauthMember.organizationId, orgId),
+          eq(bauthMember.userId, user.id),
+        )).limit(1);
+        return row ?? null;
+      });
       orgRole = m?.role as AuthCtx['orgRole'];
     }
     if (!orgRole) {
@@ -623,6 +742,32 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';
     return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole, impersonatedBy };
   } catch (e: any) {
+    // AN INFRASTRUCTURE FAILURE IS NOT A BAD CREDENTIAL.
+    //
+    // Returning null here means 401, and a browser handles 401 by logging the
+    // user out — so a starved pool, a reaped pooler connection, a failover or a
+    // statement_timeout signed every dashboard user out for the duration. The
+    // acquire was already moved outside this try for exactly this reason (see
+    // authBetterAuth above): an overload raised inside it would have been
+    // reported as a bad credential. The database half stayed in.
+    //
+    // Narrow on purpose. Only the classes the application cannot cause and
+    // cannot fix are re-raised — connection, insufficient-resources,
+    // operator-intervention and system-error SQLSTATEs, read-only nodes, and
+    // dropped pooled connections (dbErrors.ts, the same predicate the request
+    // path and the background workers use). Everything else still reads as "no
+    // such credential", so a genuinely unauthenticated caller is unaffected.
+    //
+    // It only reaches here intact because of auth/dbAdapterInfra.ts: Better
+    // Auth's get-session catch replaces anything that is not an APIError with a
+    // bare FAILED_TO_GET_SESSION and keeps NO reference to what was thrown, so
+    // the SQLSTATE would be gone by this line. Read that file before changing
+    // either side — including why matching the library's wrapper directly is
+    // not the fix.
+    if (isInfrastructureDbError(e)) {
+      console.warn(`[bauth] session lookup failed on infrastructure (${e?.code ?? e?.message}) — 503, not 401`);
+      throw new AuthUnavailableError(e);
+    }
     if (process.env.PT_AUTH_DEBUG === '1') console.warn('[bauth] getSession err:', e?.message);
     return null;
   }

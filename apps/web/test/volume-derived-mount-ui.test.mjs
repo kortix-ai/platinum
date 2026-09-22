@@ -13,7 +13,7 @@ const attachDrawer = dashboard.slice(
 
 test('the dashboard never imports the removed name-slug deriver', () => {
   expect(dashboard).not.toContain('deriveVolumeMountPath');
-  expect(dashboard).toContain("import { volumeMountPath, volumeMountPathsCollide, mountRootBlockedBy } from '@/lib/volume-mount-path'");
+  expect(dashboard).toContain("import { volumeMountPath, mountRootBlockedBy } from '@/lib/volume-mount-path'");
 });
 
 test('create drawer sends mount_path_policy for every driver and never sends mount_path', () => {
@@ -28,7 +28,7 @@ test('create drawer sends mount_path_policy for every driver and never sends mou
 test('create drawer never renders the literal string "null" for the unknown path', () => {
   expect(createDrawer).toContain("'aria-describedby': 'new-volume-mount-location'");
   expect(createDrawer).toContain("id: 'new-volume-mount-location'");
-  expect(createDrawer).toContain('Assigned at create: /mnt/<volume id>');
+  expect(createDrawer).toContain('Storage location is assigned automatically.');
   expect(createDrawer).not.toMatch(/available at \$\{mount\}/);
   // The hint renders a fixed string, not an interpolation — there is nothing
   // in scope yet to interpolate into "/mnt/null" or similar.
@@ -45,7 +45,9 @@ test('create drawer computes the real path from the create response id, inside s
   expect(createDrawer).not.toMatch(/const mount = volumeMountPath\(name\)/);
   expect(createDrawer).toContain("const attachBody = { sandbox_id: t.id, mount_path: mount, subpath: '', mode: t.mode }");
   expect(createDrawer).toContain('volume-attach:${r.id}:${t.id}:${mount}::${t.mode}');
-  expect(createDrawer).toContain('Local Volume created · attached at ${mount}');
+  // The create flow no longer names a storage type at the customer: one
+  // volume, one toast.
+  expect(createDrawer).toContain('Volume created and attached');
 });
 
 test('create drawer pre-create conflict check uses only the mount-root guard, never an exact-path check', () => {
@@ -54,17 +56,14 @@ test('create drawer pre-create conflict check uses only the mount-root guard, ne
   expect(createDrawer).toContain('Choose another sandbox or detach the existing volume first.');
 });
 
-test('attach drawer resolves the settled path via the real settledMountPath helper', () => {
-  expect(dashboard).toContain("import { loadOccupiedVolumeMounts, settledMountPath } from '@/lib/volume-mount-lookup'");
-  expect(attachDrawer).toContain('const mount = settledMountPath({');
-  expect(attachDrawer).toContain('volumeId: volume.id, shared,');
+test('attach drawer uses automatic allocation without exposing path-conflict instructions', () => {
+  expect(attachDrawer).toContain('const mountPlan = automaticMountPlan({');
+  expect(attachDrawer).toContain('attachVolumeAutomatically({');
   expect(attachDrawer).toContain('localMountPath: volume.mountPath ?? volume.mount_path,');
-  expect(attachDrawer).toContain('byVolume: mountsByVolume,');
-  // Once the id is known, the full exact/parent/child collision check applies.
-  expect(attachDrawer).toContain('volumeMountPathsCollide(entry.path, mount)');
-  expect(attachDrawer).toContain('Detach it first or choose another sandbox.');
-  expect(attachDrawer).toContain('disabled: busy || mountsLoading || mountsLoadFailed || !!mountConflict');
-  expect(attachDrawer).toContain("if (e?.status === 409) toast.error(apiErrorSummary(e?.body)");
+  expect(attachDrawer).toContain("mountPlan.kind !== 'available'");
+  expect(attachDrawer).not.toContain('Detach it first or choose another sandbox.');
+  expect(attachDrawer).not.toContain('This volume will be available at');
+  expect(attachDrawer).toContain('Storage location is assigned automatically.');
 });
 
 test('attach drawer still sends an explicit mount_path on the attach call', () => {

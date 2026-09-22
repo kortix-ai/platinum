@@ -67,8 +67,8 @@ REPO_DIR="${PT_REPO:-/opt/platinum}"
 # because this repository contains the feature.
 JUICEFS_DEVELOPMENT_ENABLED="${PT_JUICEFS_VOLUMES_ENABLED:-0}"
 case "$JUICEFS_DEVELOPMENT_ENABLED" in 0|1) ;; *) echo "FATAL: PT_JUICEFS_VOLUMES_ENABLED must be 0 or 1" >&2; exit 1;; esac
-if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ] && [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
-  echo "FATAL: JuiceFS may be enabled only with PT_JUICEFS_ENVIRONMENT=development" >&2
+if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ] && ! [[ "${PT_JUICEFS_ENVIRONMENT:-}" =~ ^(development|staging|production)$ ]]; then
+  echo "FATAL: JuiceFS may be enabled only with an explicit JuiceFS deployment environment" >&2
   exit 1
 fi
 
@@ -211,6 +211,10 @@ PT_REPO="$REPO_DIR" DATA_ROOT="${DATA_ROOT:-/var/platinum/data}" \
 if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   "$REPO_DIR/infra/scripts/install-juicefs.sh"
   /usr/local/bin/juicefs version | sed -n '1p'
+  # The helpers arrive by rsync owned by the deploy user; the agent runs them
+  # as root and the closure inventory refuses one it does not own
+  # (juicefs_closure_inventory.go rejects st.Uid != 0).
+  PT_REPO="$REPO_DIR" "$REPO_DIR/infra/scripts/own-root-juicefs-scripts.sh"
 fi
 
 # Ubuntu 24.04 confines fusermount3. Reconcile its supported local include on
@@ -364,8 +368,8 @@ if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   )
   juicefs_set=0
   for key in "${JUICEFS_KEYS[@]}"; do [ -n "${!key:-}" ] && juicefs_set=$((juicefs_set + 1)); done
-  if [ "$juicefs_set" -ne "${#JUICEFS_KEYS[@]}" ] || [ -z "${PT_JUICEFS_META_PASSWORD:-}" ] || [ "${PT_JUICEFS_ENVIRONMENT:-}" != development ]; then
-    echo "FATAL: enabling JuiceFS requires its complete Development-only configuration and metadata password" >&2; exit 1
+  if [ "$juicefs_set" -ne "${#JUICEFS_KEYS[@]}" ] || [ -z "${PT_JUICEFS_META_PASSWORD:-}" ] || ! [[ "${PT_JUICEFS_ENVIRONMENT:-}" =~ ^(development|staging|production)$ ]]; then
+    echo "FATAL: enabling JuiceFS requires its complete deployment-specific configuration and metadata password" >&2; exit 1
   fi
   if [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 0 ] && [ "${PT_JUICEFS_BOOTSTRAP_OWNER:-}" != 1 ]; then
     echo "FATAL: PT_JUICEFS_BOOTSTRAP_OWNER must be explicitly 0 or 1" >&2; exit 1
@@ -381,7 +385,7 @@ if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   trap cleanup_juicefs_carrier EXIT
   {
     printf 'PT_JUICEFS_VOLUMES_ENABLED=1\n'
-    printf 'PT_JUICEFS_ENVIRONMENT=development\n'
+    printf 'PT_JUICEFS_ENVIRONMENT=%s\n' "$PT_JUICEFS_ENVIRONMENT"
     printf 'PT_JUICEFS_META_PASSWORD=%s\n' "$PT_JUICEFS_META_PASSWORD"
     for key in "${JUICEFS_KEYS[@]}"; do
       value="${!key}"
@@ -542,8 +546,14 @@ systemctl daemon-reload
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
 if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   install -m 0644 infra/systemd/platinum-juicefs-bootstrap.service infra/systemd/platinum-juicefs-mount.service infra/systemd/platinum-juicefs-health.service infra/systemd/platinum-juicefs-health.timer /etc/systemd/system/
+  # The metadata backup is a separate timer from the health check on purpose:
+  # health answers "is this host's mount usable right now", the backup answers
+  # "could this filesystem be rebuilt at all if the metadata engine were lost".
+  # Its alert unit must be installed too or the OnFailure= reference silently
+  # no-ops.
+  install -m 0644 infra/systemd/platinum-juicefs-meta-backup.service infra/systemd/platinum-juicefs-meta-backup.timer infra/systemd/platinum-juicefs-meta-backup-alert.service /etc/systemd/system/
   install -m 0644 infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
-  install -m 0755 infra/scripts/juicefs-bootstrap.sh infra/scripts/juicefs-identity.sh infra/scripts/juicefs-mount.sh infra/scripts/juicefs-umount.sh infra/scripts/juicefs-health.sh infra/scripts/juicefs-safe-log.sh infra/scripts/juicefs-with-meta-password.sh /opt/platinum/infra/scripts/
+  install -m 0755 infra/scripts/juicefs-bootstrap.sh infra/scripts/juicefs-identity.sh infra/scripts/juicefs-mount.sh infra/scripts/juicefs-umount.sh infra/scripts/juicefs-health.sh infra/scripts/juicefs-safe-log.sh infra/scripts/juicefs-with-meta-password.sh infra/scripts/juicefs-meta-backup.sh infra/scripts/juicefs-restore-set-object-secret.sh /opt/platinum/infra/scripts/
 fi
 # OnFailure alert unit (oneshot). Referenced by platinum-host-agent.service's
 # OnFailure=; must be present or the failed-state alert silently does nothing.
@@ -560,6 +570,10 @@ systemctl enable platinum-host-agent
 if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
   systemctl enable platinum-juicefs-mount
   systemctl enable platinum-juicefs-health.timer
+  # Enabled, not started, here: the first dump is taken by the timer once the
+  # host has actually bootstrapped. Starting it before bootstrap would dump a
+  # filesystem this host has not yet joined.
+  systemctl enable platinum-juicefs-meta-backup.timer
 fi
 # A freshly provisioned enabled Development host must prove the root-only
 # JuiceFS mount before it registers and can advertise v1. Disabled carriers
@@ -569,6 +583,7 @@ if [ "$JUICEFS_DEVELOPMENT_ENABLED" = 1 ]; then
     systemctl start platinum-juicefs-mount
     systemctl is-active --quiet platinum-juicefs-mount || { echo 'FATAL: JuiceFS mount did not become active before host registration' >&2; exit 1; }
     systemctl start platinum-juicefs-health.timer
+    systemctl start platinum-juicefs-meta-backup.timer
   else
     # The first host still needs to register at v0 so the CP can deliver its
     # one-shot bootstrap lease. No sandbox can be placed until that command

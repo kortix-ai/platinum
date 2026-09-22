@@ -148,10 +148,15 @@ export async function makeSandbox(
  * a cascade either. Safe to call for an org that has no billing rows.
  */
 export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
+  await pg`DELETE FROM billing_request_watermarks WHERE org_id = ${orgId}`;
   // audit_events references the org NO ACTION too, so it must go first or the
   // org DELETE raises 23503 and the fixture leaks into the dev DB, where the
   // next suite's auto-topup sweep happily treats it as a live candidate.
   await pg`DELETE FROM audit_events             WHERE org_id = ${orgId}`;
+  // Settlement rows the org's flushes/receipts left behind (billingSettlementShip):
+  // an unshipped row for a deleted org would fail every shipper pass forever.
+  await pg`DELETE FROM billing_settlement_outbox WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_settlement_claims WHERE org_id = ${orgId}`;
   await pg`DELETE FROM credit_ledger            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_events           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_notifications    WHERE org_id = ${orgId}`;
@@ -172,6 +177,12 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // final DELETE fails on the FK and every suite that settles a sandbox leaks
   // its fixture org.
   await pg`DELETE FROM billing_usage_period_user WHERE org_id = ${orgId}`;
+  // Segments carry the same NO ACTION key for the same reason. Added when the
+  // sampler started writing them: any suite that settles a sandbox in 'dual' or
+  // 'accumulators' now leaves segment rows behind, and without this the org
+  // DELETE below raises 23503 and the fixture leaks -- the exact failure the
+  // period accumulators above already caused once.
+  await pg`DELETE FROM billing_usage_segments    WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
   // AGAIN, immediately before the org row. The first delete above runs before
   // fifteen others, and an in-process audit writer flushing a late event for

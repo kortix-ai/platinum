@@ -5,8 +5,15 @@ package main
 // Per-host IP allocator over the full /16 (10.42.x.y):
 //   .0/24 reserved for host (gateway, infra). Skip .0 and .255 octets on
 //   each /24 (broadcast/network). nextIPNum advances; usedIPs is the
-//   bitmap. IP_OFFSET env shifts the start so multi-host on a shared
-//   bridge can be disjoint.
+//   bitmap. IP_OFFSET shifts the start and IP_SLICE_SIZE bounds the
+//   window, so each host can own a disjoint slice of the /16.
+//
+// WHY A DISJOINT SLICE MATTERS, beyond tidiness: a stopped sandbox carries
+// its address inside its memory snapshot and cannot be re-addressed on
+// restore (reclaimGuestIP's header explains why). So a cross-host resume
+// arrives holding a fixed address, and succeeds only if THAT address is
+// free on the target. With every host allocating from the same start, the
+// low addresses are taken everywhere and there is no host to steer to.
 //
 // MAC encodes the last two octets of the IP (02:42:00:00:HI:LO) so the
 // reverse mapping is recoverable on snapshot restore without a lookup.
@@ -36,11 +43,50 @@ const (
 )
 
 var (
-	ipMu      sync.Mutex
-	ipOffset  = parseEnvInt("IP_OFFSET", 0)
-	nextIPNum = ((1 << 8) | 1) + ipOffset
-	usedIPs   = map[int]bool{}
+	ipMu     sync.Mutex
+	ipOffset = parseEnvInt("IP_OFFSET", 0)
+	// IP_SLICE_SIZE bounds how far past IP_OFFSET this host may allocate.
+	//
+	// IP_OFFSET alone only moves the START. nextIPNum wraps at ipMaxNum back to
+	// ipMinNum, so a host that outlives its offset walks straight into the range
+	// of the host below it — which is the one thing the offset exists to prevent.
+	// A window makes the slice an actual slice: allocation wraps inside it, and
+	// exhaustion is an error rather than a silent trespass.
+	//
+	// 0 (the default, and what every host runs today) means "the whole pool" and
+	// leaves allocation byte-for-byte as it was.
+	ipSliceSize = parseEnvInt("IP_SLICE_SIZE", 0)
+	ipSliceMin  = sliceMinFor(ipOffset)
+	ipSliceMax  = sliceMaxFor(ipOffset, ipSliceSize)
+	nextIPNum   = ipSliceMin
+	usedIPs     = map[int]bool{}
 )
+
+// sliceMinFor/sliceMaxFor resolve the window this host allocates from. Both
+// clamp into the pool: host.env is edited by hand, and a typo must not push
+// allocation outside 10.42.0.0/16 or invert the window — either one ends in
+// addresses the bridge does not route, or a host that cannot start a sandbox.
+//
+// Taken as arguments rather than read off the globals so the clamping is
+// testable without reaching through the environment.
+func sliceMinFor(offset int) int {
+	n := ipMinNum + offset
+	if n < ipMinNum || n > ipMaxNum {
+		return ipMinNum
+	}
+	return n
+}
+
+func sliceMaxFor(offset, size int) int {
+	if size <= 0 {
+		return ipMaxNum
+	}
+	n := sliceMinFor(offset) + size - 1
+	if n > ipMaxNum || n < sliceMinFor(offset) {
+		return ipMaxNum
+	}
+	return n
+}
 
 // encodeIP returns the dotted-quad for a numeric position in 10.42.X.Y.
 func encodeIP(n int) string {
@@ -53,12 +99,13 @@ func encodeIP(n int) string {
 func allocIP() (int, string, string, error) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
-	// Try up to a wide window so we don't loop forever on a near-full pool.
-	for tries := 0; tries < (ipMaxNum - ipMinNum + 1); tries++ {
+	// Try every address in THIS HOST'S window, not the whole pool: a slice that
+	// spills over on exhaustion is not a slice.
+	for tries := 0; tries < (ipSliceMax - ipSliceMin + 1); tries++ {
 		n := nextIPNum
 		nextIPNum++
-		if nextIPNum > ipMaxNum {
-			nextIPNum = ipMinNum
+		if nextIPNum > ipSliceMax {
+			nextIPNum = ipSliceMin
 		}
 		// Skip .0 and .255 host octets (broadcast/network addresses).
 		lo := n & 0xff
@@ -74,7 +121,7 @@ func allocIP() (int, string, string, error) {
 		mac := fmt.Sprintf("02:42:00:00:%02x:%02x", hi, lo)
 		return n, ip, mac, nil
 	}
-	return 0, "", "", fmt.Errorf("no free IPs in pool (/16 exhausted)")
+	return 0, "", "", fmt.Errorf("no free IPs in this host's slice (%s-%s, IP_OFFSET=%d IP_SLICE_SIZE=%d)", encodeIP(ipSliceMin), encodeIP(ipSliceMax), ipOffset, ipSliceSize)
 }
 
 func releaseIP(o int) {

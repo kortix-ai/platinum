@@ -17,6 +17,7 @@ import { createAuthMiddleware, APIError } from 'better-auth/api';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
@@ -30,6 +31,7 @@ import {
   oauthResource,
 } from '../oauth';
 import * as schema from './schema';
+import { surfaceInfrastructureFailures } from './dbAdapterInfra';
 
 const isProd = process.env.PT_PRODUCTION === '1';
 
@@ -228,7 +230,12 @@ export const auth = betterAuth({
   secret: SECRET,
   trustedOrigins: TRUSTED_ORIGINS,
 
-  database: drizzleAdapter(db, {
+  // Wrapped so a Postgres outage is still recognisable after Better Auth has
+  // handled it. `/api/auth/get-session` replaces any non-APIError with a bare
+  // FAILED_TO_GET_SESSION and drops the original — SQLSTATE and all — which
+  // reaches auth.ts looking exactly like "no such credential" and signs every
+  // dashboard user out for the duration. See dbAdapterInfra.ts.
+  database: surfaceInfrastructureFailures(drizzleAdapter(db, {
     provider: 'pg',
     schema: {
       user:         schema.bauthUser,
@@ -244,7 +251,7 @@ export const auth = betterAuth({
       oauthConsent:      schema.bauthOAuthConsent,
       jwks:              schema.bauthJwks,
     },
-  }),
+  })),
 
   // Email/password — argon2id via Bun.password. Wired as a custom hasher so:
   //   (a) freshly migrated legacy users keep their existing $argon2id$… hashes
@@ -926,7 +933,7 @@ export async function reconcileAdminEmails(): Promise<void> {
     .toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
   if (!admins.length) return;
   try {
-    const promoted = await db
+    const promoted = await dbGlobal   // bauth_user is a global table (db/ownership.ts)
       .update(schema.bauthUser)
       .set({ role: 'admin' })
       .where(and(

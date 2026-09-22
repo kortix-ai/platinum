@@ -202,8 +202,15 @@ describe('the host side', () => {
     expect(fn, 'reapStaleVM must not delete the customer disk').not.toContain('os.RemoveAll');
     expect(fn, 'the resource half stays: process, TAP, IP, GPUs').toContain('teardownTAP');
     // reapDisk is still the path that DOES delete, and it is CP-proof-carrying.
+    // The beat moves the jaildir out of vms/; the delete itself runs off the beat.
     expect(main).toContain('resp.ReapDisk');
-    expect(main.slice(main.indexOf('resp.ReapDisk'), main.indexOf('resp.ReapDisk') + 900)).toContain('os.RemoveAll');
+    const reap = main.slice(main.indexOf('resp.ReapDisk'), main.indexOf('resp.ReapDisk') + 900);
+    expect(reap).toContain('trashJailDir(');
+    expect(reap).not.toContain('os.RemoveAll(dir)');
+    const trash = stripped(join(HOST_AGENT, 'jail_trash.go'));
+    const sweep = trash.slice(trash.indexOf('func sweepJailTrash'));
+    expect(sweep).toContain('os.RemoveAll');
+    expect(sweep, 'only tombstones the reaper wrote are deleted').toContain('jailTombstoneRe');
   });
 
   test('the phantom reaper reads ids case-insensitively, like the stale set', () => {

@@ -19,9 +19,11 @@ import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
+import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
 import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
+import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -42,6 +44,34 @@ export type ImmutableResumeRefs = {
   snapRefsDescriptorEtag?: string | null;
   snapRefsGeneration?: string | null;
 };
+
+/**
+ * The S3 refs describe the CURRENT stop, so a start or relocation may hand them
+ * to a host. A stop's upload is asynchronous: a start issued before it lands
+ * still sees the previous generation's refs next to the new stop's capture
+ * token, and those must not ride along (the host would resume the older
+ * generation, a silent rollback to before the last stop).
+ *
+ * Identity first: the refs POST records the stop epoch it published under
+ * (snap_refs_capture_token), and a matching snap_capture_token means these are
+ * that stop's refs no matter how often stopped_at was restamped since. The
+ * reconciler restamps stopped_at when it converges a start that never ran,
+ * which on the time predicate alone voided the snapshot of every such box.
+ * Once the guest runs again the column reads 'ran:<token>' and never matches.
+ *
+ * Time is the fallback for rows the column cannot vouch for (older hosts post
+ * no token; refs published before the column existed): the upload landed at or
+ * after the stop.
+ */
+export function snapRefsFreshForCurrentStop(row: {
+  snapRefsUploadedAt: Date | null;
+  stoppedAt: Date | null;
+  snapRefsCaptureToken?: string | null;
+  snapCaptureToken?: string | null;
+}): boolean {
+  if (row.snapRefsCaptureToken && row.snapCaptureToken && row.snapRefsCaptureToken === row.snapCaptureToken) return true;
+  return !!(row.snapRefsUploadedAt && (!row.stoppedAt || row.snapRefsUploadedAt >= row.stoppedAt));
+}
 
 export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
   const generation = refs.snapRefsGeneration ?? '';
@@ -300,6 +330,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   let fastPathOk = false;
   let fetchMs = 0;
   let fetchResult: any = null;
+  let cleanupCaptureToken = sbx.snapCaptureToken ?? '';
 
   // Wrap the byte-moving steps: any failure after we flip to a transient state
   // ('migrating'/'starting') would otherwise strand the row there forever — no
@@ -322,11 +353,66 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // on rows STILL 'migrating' past a generous deadline; the next migrate's claim
   // overwrites it.
   const claim = await db.execute(sql`
+    WITH prev AS (SELECT state FROM ${sandboxes} WHERE id=${sandboxId})
     UPDATE ${sandboxes} SET state='migrating',
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
      WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
-    RETURNING id`);
-  if (!(claim as any[]).length) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state`);
+  const claimed = (claim as any[])[0];
+  if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
+  // FLUSH COMPUTE AT THE CLAIM, using the state the claim overwrote.
+  //
+  // 'migrating' is not a compute state, so the moment this UPDATE lands the
+  // sampler stops billing cpu+ram — and the stop that Step 1 enqueues does not
+  // recover it either: the host's completion handler derives computeUntil from
+  // the state it reads, which by then is 'migrating', so it settles storage only.
+  // Everything a running box did since its last 60 s sample was forfeited, and
+  // forfeited permanently, because the start on the target re-stamps started_at.
+  //
+  // Settling here rather than enqueueing the stop first is the smaller change:
+  // the claim is one atomic UPDATE that exists precisely to serialize concurrent
+  // migrations, and moving the stop in front of it would reopen that race for
+  // the sake of a handoff the stop path cannot express anyway. The cost is that
+  // the seconds between this claim and the host actually halting the guest go
+  // unbilled — an under-bill of a few seconds, which is the right direction.
+  //
+  // NO INTERVAL IS BILLED TWICE — but not because storage is left alone here.
+  // It is not: finalizeInterval settles BOTH halves whenever bill_storage is on,
+  // so this call advances storage_billed_through to the claim instant as well
+  // (the flush log below reads `compute=Ns storage=Ns`, not storage=0s). What
+  // makes the double-bill impossible is the shared anchor: the stop completion
+  // that Step 1 drives settles from the watermark this call just advanced, so it
+  // can only ever charge for the seconds AFTER the claim.
+  //
+  // computeUntil:true is still the only judgement call here. Storage would be
+  // settled to the same instant by any flush; compute would not, because the
+  // state the completion handler re-reads by then says 'migrating'.
+  if (isComputeState(claimed.prev_state)) {
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        endAt: new Date(claimed.claimed_at),
+        computeUntil: true,
+        terminal: false,
+      });
+      // A deferral settles NOTHING and the migration proceeds anyway, so the
+      // residual is owed with nothing coming back for it — and the start on the
+      // target re-stamps started_at, which puts it out of reach for good. Say so
+      // and count it (shared with every other flush site).
+      if (flush.deferred) {
+        noteDeferredSettlement(sandboxId, 'migrate claim');
+      } else if (flush.billed) {
+        console.log(`[billing] migrate claim flush ${sandboxId}: compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      // Never fatal to the migration: a box wedged mid-migrate costs far more
+      // than the residual. The savepoint left the interval claimable, but
+      // nothing else will come for it.
+      console.error(`[billing] migrate claim flush FAILED for ${sandboxId} — residual unbilled: ${e?.message ?? e}`);
+    }
+  }
   let flipped = false;
   try {
   // Step 1: stop on source if needed.
@@ -424,7 +510,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // immediately to the source-host transfer. A running migration (or stale
     // refs after a new stop) still waits for the new immutable upload.
     const currentLegacyRefs = !startedRunning
-      && !!(sbx.snapRefsUploadedAt && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt))
+      && snapRefsFreshForCurrentStop(sbx)
       && !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)
       && !hasCompleteImmutableResumeRefs(sbx);
     const deadline = Date.now() + (!srcS3Capable || currentLegacyRefs
@@ -432,13 +518,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r) cur = r;
-      const ok = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt)
-        && hasCompleteImmutableResumeRefs(cur));
+      const ok = snapRefsFreshForCurrentStop(cur) && hasCompleteImmutableResumeRefs(cur);
       if (ok || Date.now() >= deadline) break;
       await Bun.sleep(250);
     }
   }
-  const refsFresh = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt));
+  cleanupCaptureToken = cur.snapCaptureToken ?? '';
+  const refsFresh = snapRefsFreshForCurrentStop(cur);
   const haveS3Refs = hasCompleteImmutableResumeRefs(cur) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   if (haveS3Refs && tgtS3Capable) {
@@ -457,6 +543,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
           descriptorKey:     cur.snapRefsDescriptorKey ?? '',
           descriptorETag:    cur.snapRefsDescriptorEtag ?? '',
           generation:        cur.snapRefsGeneration ?? '',
+          captureToken:      cur.snapCaptureToken ?? '',
         },
       },
     });
@@ -517,10 +604,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // booting a sandbox whose credential transform cannot be enforced.
   const requiredNow = await requiredSecretPolicyVForSandbox(sandboxId);
   const [targetNow] = await db.select({ secretPolicyV: hosts.secretPolicyV })
-    .from(hosts).where(eq(hosts.id, tgt.id)).limit(1);
+    .from(hosts).where(and(eq(hosts.id, tgt.id), juicefsRecoveryMaintenanceHostGate(hosts.id))).limit(1);
   if (Number(targetNow?.secretPolicyV ?? 0) < requiredNow) {
     throw new Error(
-      `target host ${tgt.id} lost required secrets capability during migration `
+      `target host ${tgt.id} is unavailable for migration because it lost required secrets capability or entered recovery maintenance `
       + `(requires secret_policy_v >= ${requiredNow}, advertises ${targetNow?.secretPolicyV ?? 0})`,
     );
   }
@@ -563,7 +650,15 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       // holding the SOURCE host's credential and the target's gateway answers
       // 403 to every storage request. This is the cross-host path those fields
       // exist for.
-      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
+      payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+        ...(fastPathOk ? { snapRefs: {
+          rootfsManifestKey: cur.snapRefsRootfsKey, rootfsSizeBytes: cur.snapRefsRootfsSize ?? 0,
+          memManifestKey: cur.snapRefsMemKey, memSizeBytes: cur.snapRefsMemSize ?? 0,
+          sidecarS3Key: cur.snapRefsSidecarKey ?? '', sidecarSizeBytes: cur.snapRefsSidecarSize ?? 0,
+          s3Bucket: cur.snapRefsBucket ?? '', descriptorKey: cur.snapRefsDescriptorKey ?? '',
+          descriptorETag: cur.snapRefsDescriptorEtag ?? '', generation: cur.snapRefsGeneration ?? '',
+          captureToken: cur.snapCaptureToken ?? '',
+        } } : {}) },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
@@ -614,7 +709,14 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // host-agent skips the delete if the dir's rootfs was (re)written after it.
   await enqueueHostCommand({
     hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
-    payload: { sandboxId, notAfterMs: Date.now() },
+    payload: {
+      sandboxId,
+      notAfterMs: Date.now(),
+      // A delayed at-least-once cleanup may arrive after A -> B -> A and a
+      // second stop. The source agent deletes only if its durable local marker
+      // still names this exact stopped incarnation.
+      expectedCaptureToken: cleanupCaptureToken,
+    },
   });
 
   const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);

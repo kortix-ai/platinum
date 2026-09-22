@@ -1,3 +1,4 @@
+import { juicefsNamespace, juicefsEnvironmentEnabled } from '../juicefsEnvironment';
 // Admin endpoints under /internal/admin/. All routes return JSON — the React
 // dashboard in apps/web/index.html consumes the .json variants exclusively.
 // The earlier htmx-style HTML fragment endpoints (/hosts, /sandboxes, /billing,
@@ -21,15 +22,23 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, volumesEnabled, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, VOLUME_CAPACITY_HARD_CEILINGS, K } from '../config';
+import { meteringSourceStatus } from '../openmeter/meteringSource';
+import { WIRED_METERS } from '../openmeter/contract';
+import { usageExportDiagnostics } from '../openmeter/runtime';
 import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
 import { JuicefsHeartbeatMetrics } from './hosts';
 import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
+import { juicefsMetaBackupFreshness } from '../juicefsMetaBackupFreshness';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
+import { usageWindow, usageSeries } from '../usageSource';
+import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
+         fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
 import { proveBackupObject } from '../s3';
@@ -359,13 +368,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
-  // Development-only JuiceFS operator projection. This endpoint intentionally
+  // Lane-specific JuiceFS operator projection. This endpoint intentionally
   // has no metadata URL, database role/credentials, object storage coordinate,
   // host filesystem root, cache directory or tenant file/path. The browser
   // receives only admission state and bounded aggregate health.
   .get('/juicefs.json', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) {
-      return c.json({ development_only: true, state: 'unavailable', reason: 'development_environment_required' });
+    if (!juicefsEnvironmentEnabled()) {
+      return c.json({ environment: null, state: 'unavailable', reason: 'juicefs_environment_required' });
     }
     const [bootstrap] = await db.select({
       state: juicefsFilesystemBootstraps.state,
@@ -378,7 +387,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       updatedAt: juicefsFilesystemBootstraps.updatedAt,
       completedAt: juicefsFilesystemBootstraps.completedAt,
     }).from(juicefsFilesystemBootstraps)
-      .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+      .where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
     const expectedFingerprint = await readyJuicefsConfigFingerprint();
     const expectedBootstrapFingerprint = juicefsBootstrapConfigFingerprint();
     const expectedStorageIdentityHash = bootstrap?.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap.storageIdentityHash)
@@ -400,6 +409,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const parsed = JuicefsHeartbeatMetrics.safeParse(raw);
       if (!parsed.success) return null;
       const metrics = parsed.data;
+      // A v3 host is a v2 host plus the trash block. This used to be
+      // `metrics.version === 2`, which would have projected EVERY v2 field as
+      // null the moment a host shipped v3 — the panel would have looked like a
+      // fleet-wide capability regression caused by adding a field.
+      const v2 = metrics.version === 2 || metrics.version === 3 ? metrics : null;
+      const v3 = metrics.version === 3 ? metrics : null;
+      // Unmeasured trash is unavailable, not zero. Zero is what the defect
+      // looked like from here for the whole of its life.
+      const trashOk = v3 !== null && v3.trashMeasured;
       return {
         wire_version: metrics.version,
         mount_healthy: metrics.mountHealthy, cache_pressure: metrics.cachePressure, cache_free_bytes: metrics.cacheFreeBytes,
@@ -411,23 +429,37 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         quota_reconciliations: metrics.quotaReconciliations, quota_drift: metrics.quotaDrift,
         attach_ops: metrics.attachOps, detach_ops: metrics.detachOps, snapshot_ops: metrics.snapshotOps,
         git_ops: metrics.gitOps, recovery_failures: metrics.recoveryFailures,
-        active_clients: metrics.version === 2 ? metrics.activeClients : null,
-        cache_used_bytes: metrics.version === 2 ? metrics.cacheUsedBytes : null,
-        cache_configured_bytes: metrics.version === 2 ? metrics.cacheConfiguredBytes : null,
-        metadata_db_healthy: metrics.version === 2 ? metrics.metadataDbHealthy : null,
-        metadata_db_age_ms: metrics.version === 2 ? metrics.metadataDbAgeMillis : null,
-        object_store_healthy: metrics.version === 2 ? metrics.objectStoreHealthy : null,
-        object_store_age_ms: metrics.version === 2 ? metrics.objectStoreAgeMillis : null,
-        mount_recovery_attempts: metrics.version === 2 ? metrics.mountRecoveryAttempts : null,
-        mount_recovery_successes: metrics.version === 2 ? metrics.mountRecoverySuccesses : null,
-        attach_latency_micros: metrics.version === 2 ? metrics.attachLatencyMicros : null,
-        attach_failures: metrics.version === 2 ? metrics.attachFailures : null,
-        detach_latency_micros: metrics.version === 2 ? metrics.detachLatencyMicros : null,
-        detach_failures: metrics.version === 2 ? metrics.detachFailures : null,
-        snapshot_latency_micros: metrics.version === 2 ? metrics.snapshotLatencyMicros : null,
-        snapshot_failures: metrics.version === 2 ? metrics.snapshotFailures : null,
-        git_latency_micros: metrics.version === 2 ? metrics.gitLatencyMicros : null,
-        git_failures: metrics.version === 2 ? metrics.gitFailures : null,
+        active_clients: v2 ? v2.activeClients : null,
+        cache_used_bytes: v2 ? v2.cacheUsedBytes : null,
+        cache_configured_bytes: v2 ? v2.cacheConfiguredBytes : null,
+        metadata_db_healthy: v2 ? v2.metadataDbHealthy : null,
+        metadata_db_age_ms: v2 ? v2.metadataDbAgeMillis : null,
+        object_store_healthy: v2 ? v2.objectStoreHealthy : null,
+        object_store_age_ms: v2 ? v2.objectStoreAgeMillis : null,
+        mount_recovery_attempts: v2 ? v2.mountRecoveryAttempts : null,
+        mount_recovery_successes: v2 ? v2.mountRecoverySuccesses : null,
+        attach_latency_micros: v2 ? v2.attachLatencyMicros : null,
+        attach_failures: v2 ? v2.attachFailures : null,
+        detach_latency_micros: v2 ? v2.detachLatencyMicros : null,
+        detach_failures: v2 ? v2.detachFailures : null,
+        snapshot_latency_micros: v2 ? v2.snapshotLatencyMicros : null,
+        snapshot_failures: v2 ? v2.snapshotFailures : null,
+        git_latency_micros: v2 ? v2.gitLatencyMicros : null,
+        git_failures: v2 ? v2.gitFailures : null,
+        // The retained-but-deleted reservoir. `declared` is what this fleet
+        // configured; `observed` is what the filesystem's format record
+        // actually says. A gap between them means a declared retention was
+        // never applied, which is the state this whole change exists to make
+        // visible. Neither is attributed to an org or a volume, on purpose.
+        trash_measured: v3 ? v3.trashMeasured : null,
+        trash_present: v3 ? v3.trashPresent : null,
+        trash_retention_days_declared: v3 ? v3.trashRetentionDaysDeclared : null,
+        trash_retention_days_observed: v3 ? (v3.trashRetentionDaysObserved ?? null) : null,
+        trash_bytes: trashOk ? v3!.trashBytes : null,
+        trash_inodes: trashOk ? v3!.trashInodes : null,
+        trash_buckets: trashOk ? v3!.trashBuckets : null,
+        trash_oldest_bucket_age_hours: trashOk ? (v3!.trashOldestBucketAgeHours ?? null) : null,
+        trash_observation_age_ms: v3 ? v3.trashObservationAgeMillis : null,
       };
     };
     const hostProjection = (rawHosts as any[]).map((host) => {
@@ -467,6 +499,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // storage endpoint, bucket, physical prefix, project ID, or secret is
         // read by or returned from the control plane.
         storage_identity_hash: storageIdentityHash,
+        // The host's own mount fingerprint, beside the expected one below.
+        //
+        // WHY IT IS RETURNED. `compatibility: 'mismatched'` used to be the end
+        // of the trail: an operator learned THAT a host disagreed and nothing
+        // more. The host does not log it either — a host whose configuration is
+        // valid and self-consistent but different believes it is perfectly
+        // healthy and says nothing — so the only remaining move was to read
+        // juicefsConfigFingerprint in Go and diff env by hand across the fleet.
+        // Meanwhile the host is silently unschedulable for shared volumes.
+        //
+        // Non-secret by construction, which is the point of the design: the
+        // metadata URL is reduced to a digest of a REBUILT identity with the
+        // password excluded, and every other framed field is a filesystem name,
+        // a UUID, an endpoint, a region, a bucket, a prefix, a mount root, a
+        // cache size or a CA digest. Super-admin only, like the rest of this
+        // route.
+        juicefs_config_fingerprint: typeof host.juicefs_config_fingerprint === 'string' ? host.juicefs_config_fingerprint : null,
         compatibility, metrics_age_s: metricsAgeS, metrics,
       };
     });
@@ -485,7 +534,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         attachOps: host.metrics.attach_ops, detachOps: host.metrics.detach_ops, snapshotOps: host.metrics.snapshot_ops, gitOps: host.metrics.git_ops,
         recoveryFailures: host.metrics.recovery_failures, activeAttachments: host.metrics.active_attachments, cacheFreeBytes: host.metrics.cache_free_bytes,
         cachePressure: host.metrics.cache_pressure, mountHealthy: host.metrics.mount_healthy,
-        ...(host.metrics.wire_version === 2 ? {
+        ...(host.metrics.wire_version >= 2 ? {
           cacheUsedBytes: host.metrics.cache_used_bytes, cacheConfiguredBytes: host.metrics.cache_configured_bytes,
           metadataDbHealthy: host.metrics.metadata_db_healthy, metadataDbAgeMillis: host.metrics.metadata_db_age_ms,
           objectStoreHealthy: host.metrics.object_store_healthy, objectStoreAgeMillis: host.metrics.object_store_age_ms,
@@ -495,12 +544,71 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           detachFailures: host.metrics.detach_failures, snapshotLatencyMicros: host.metrics.snapshot_latency_micros,
           snapshotFailures: host.metrics.snapshot_failures, gitLatencyMicros: host.metrics.git_latency_micros, gitFailures: host.metrics.git_failures,
         } : {}),
+        ...(host.metrics.wire_version >= 3 ? {
+          trashMeasured: host.metrics.trash_measured, trashPresent: host.metrics.trash_present,
+          trashRetentionDaysDeclared: host.metrics.trash_retention_days_declared,
+          trashRetentionDaysObserved: host.metrics.trash_retention_days_observed ?? undefined,
+          trashBytes: host.metrics.trash_bytes ?? 0, trashInodes: host.metrics.trash_inodes ?? 0,
+          trashBuckets: host.metrics.trash_buckets ?? 0,
+          trashOldestBucketAgeHours: host.metrics.trash_oldest_bucket_age_hours ?? undefined,
+          trashObservationAgeMillis: host.metrics.trash_observation_age_ms ?? 0,
+        } : {}),
       } as any : null,
     })));
     const aggregateProbe = (field: 'metadata_db_healthy' | 'object_store_healthy', age: 'metadata_db_age_ms' | 'object_store_age_ms') => {
       return aggregateJuicefsDependencyProbe(freshV2Metrics,
         field === 'metadata_db_healthy' ? 'metadataDbHealthy' : 'objectStoreHealthy',
         age === 'metadata_db_age_ms' ? 'metadataDbAgeMillis' : 'objectStoreAgeMillis');
+    };
+    // JuiceFS Trash is ONE tree shared by every host that mounts the
+    // filesystem, so this is deliberately NOT a sum over hosts — that would
+    // multiply the reservoir by the fleet size. Each fresh v3 host is an
+    // independent observation of the same thing; take the most recently
+    // measured one and report how many hosts agreed, so a real disagreement is
+    // visible as a disagreement rather than as extra bytes.
+    //
+    // These bytes are not attributed to any organization or volume, and are not
+    // billed. JuiceFS records only `<parentInode>-<inode>-<name>` per trashed
+    // entry and `rm -rf` trashes the parent directories too, so the path back
+    // to a volume is usually already gone; see the host agent's
+    // juicefsTrashAttributionVerdict.
+    const trashObservers = hostProjection.filter((host) => host.metrics?.wire_version === 3
+      && host.heartbeat_age_s !== null && host.heartbeat_age_s <= 60
+      && host.metrics_age_s !== null && host.metrics_age_s <= 60);
+    const trashMeasuredObservers = trashObservers.filter((host) => host.metrics?.trash_measured === true);
+    const freshestTrash = trashMeasuredObservers
+      .slice()
+      .sort((a, b) => (a.metrics?.trash_observation_age_ms ?? 0) - (b.metrics?.trash_observation_age_ms ?? 0))[0]?.metrics ?? null;
+    const declaredRetentions = [...new Set(trashObservers
+      .map((host) => host.metrics?.trash_retention_days_declared)
+      .filter((days): days is number => typeof days === 'number'))];
+    const observedRetentions = [...new Set(trashObservers
+      .map((host) => host.metrics?.trash_retention_days_observed)
+      .filter((days): days is number => typeof days === 'number'))];
+    const filesystemTrash = {
+      // `state` is what an operator reads first. `unavailable` means no host
+      // could look, which is a different and more urgent thing than an empty
+      // reservoir.
+      state: !trashObservers.length ? 'unavailable' : freshestTrash ? 'measured' : 'unmeasured',
+      observing_hosts: trashObservers.length,
+      measuring_hosts: trashMeasuredObservers.length,
+      bytes: freshestTrash?.trash_bytes ?? null,
+      inodes: freshestTrash?.trash_inodes ?? null,
+      hour_buckets: freshestTrash?.trash_buckets ?? null,
+      oldest_bucket_age_hours: freshestTrash?.trash_oldest_bucket_age_hours ?? null,
+      observation_age_ms: freshestTrash?.trash_observation_age_ms ?? null,
+      // Declared is what the fleet configured; observed is what the filesystem
+      // format record actually says. They must be equal. A gap means a declared
+      // retention was never applied, which is the state that let an unexamined
+      // default govern every tenant's deleted bytes in the first place.
+      retention_days_declared: declaredRetentions.length === 1 ? declaredRetentions[0] : null,
+      retention_days_observed: observedRetentions.length === 1 ? observedRetentions[0] : null,
+      retention_converged: declaredRetentions.length === 1 && observedRetentions.length === 1
+        && declaredRetentions[0] === observedRetentions[0],
+      // A fleet whose hosts declare different retentions is misconfigured and
+      // must not be shown one number.
+      retention_declaration_split: declaredRetentions.length > 1,
+      attribution: 'filesystem-wide: not attributed to an organization or volume, and not billed',
     };
     const summaryRows: any = await db.execute(sql`
       SELECT
@@ -523,6 +631,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         (SELECT COALESCE(sum(logical_bytes), 0)::bigint FROM volume_snapshots WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS snapshot_logical_bytes,
         (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain') AS uncertain_operations,
         (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain' AND manual_required_at IS NOT NULL) AS manual_required_operations,
+        -- Broken out of manual_required_operations on purpose. An operation
+        -- that ran out of bounded retries is a different signal from a host
+        -- receipt that asked for manual recovery: it means the re-drive loop
+        -- gave up, which is the one thing that used to happen silently.
+        (SELECT count(*)::int FROM juicefs_volume_operations
+          WHERE state = 'uncertain' AND manual_required_at IS NOT NULL
+            AND error = 'JuiceFS operation exhausted its bounded retries and requires manual recovery')
+          AS retry_exhausted_operations,
+        -- Terminal failures that are no longer being re-driven. Before bounded
+        -- retry existed every one of these was invisible: nothing selected
+        -- 'failed', and deletion_error reached only a client still polling.
+        (SELECT count(*)::int FROM juicefs_volume_operations
+          WHERE state = 'failed' AND completed_at > NOW() - INTERVAL '24 hours') AS failed_operations_24h,
         (SELECT count(*)::int FROM juicefs_host_enrollments WHERE state = 'uncertain') AS uncertain_enrollments,
         (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state <> 'deleted') AS git_workspaces,
         (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state IN ('retained', 'deleting')) AS git_retained_workspaces,
@@ -552,6 +673,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         (SELECT max(observed_at) FROM juicefs_git_usage_evidence_samples) AS git_billing_evidence_last_observed_at,
         (SELECT count(*)::int FROM juicefs_git_usage_evidence_watermarks WHERE cleanup_confirmed_at IS NOT NULL) AS git_billing_evidence_cleanup_confirmed`);
     const summary = summaryRows?.[0] ?? {};
+    // Read live, on every request, from the backup prefix itself. There is no
+    // stored verdict to go stale and nothing to clear after a fix: a dump that
+    // lands one second before this call is already reported as healthy.
+    const metadataBackup = await juicefsMetaBackupFreshness();
     const uncertain: any = await db.execute(sql`
       SELECT id, kind, state, volume_id, target_volume_id, attachment_id, snapshot_id,
              host_id, attempt, manual_required_at, manual_resolution, created_at, updated_at
@@ -560,7 +685,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ORDER BY updated_at DESC
        LIMIT 50`);
     return c.json({
-      development_only: true,
+      environment: juicefsNamespace(),
       flags: {
         juicefs_volumes_enabled: cfgBool(K.JUICEFS_VOLUMES_ENABLED),
         juicefs_multi_rw_enabled: cfgBool(K.JUICEFS_MULTI_RW_ENABLED),
@@ -583,7 +708,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // host-global health/age—not a URL, database role, bucket or endpoint.
       metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
       object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
+      // Whether this filesystem could be rebuilt at all. The two probes above
+      // answer "are the halves reachable right now"; this answers "if the
+      // metadata half were lost, is there anything to restore it from". A
+      // healthy metadata_database with a missing metadata_backup is object data
+      // that is present and not recoverable.
+      metadata_backup: metadataBackup,
+      trash: filesystemTrash,
       expected_fingerprint_recorded: Boolean(expectedFingerprint),
+      // The value each host's own fingerprint above is compared against: what
+      // the host that formatted this filesystem recorded at bootstrap. A
+      // boolean alone cannot be diffed against anything.
+      expected_config_fingerprint: expectedFingerprint ?? null,
       hosts: hostProjection,
       summary,
       uncertain_operations: uncertain,
@@ -620,7 +756,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/flags', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     let body: z.infer<typeof JuicefsFlagsBody>;
     try { body = JuicefsFlagsBody.parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
     const auth = c.get('auth'); const actor = auth?.apiKeyId ?? auth?.role ?? 'admin';
@@ -640,7 +776,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/emergency-write-lock', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     let body: { enabled: boolean };
     try { body = z.object({ enabled: z.boolean() }).strict().parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
     const auth = c.get('auth');
@@ -652,7 +788,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/tiers/:tier', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     const tier = c.req.param('tier');
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(tier)) return c.json({ error: 'invalid tier' }, 400);
     let patch: JuicefsLimitPatch;
@@ -666,7 +802,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .put('/juicefs/orgs/:orgId', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
+    if (!juicefsEnvironmentEnabled()) return c.json({ error: 'JuiceFS environment is not configured' }, 404);
     const orgId = c.req.param('orgId');
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid organization id' }, 400);
     let body: z.infer<typeof JuicefsOrgBody>;
@@ -833,8 +969,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
              SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
                       ELSE quantity * unit_price_micros END)::bigint AS micros_total
-      FROM billing_events
-      WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
+      FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
     return c.json(camelizeAll(r as any[]));
@@ -1080,6 +1215,183 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //         the gate exempts
   //   MINUS soft-deleted tenants (org_tombstones)
   //   SCOPED to billing.enforce_org_allowlist when it is non-empty.
+  // GET /internal/admin/billing/reconcile — does the accounting still add up?
+  //
+  // Read-only, and deliberately so. A repair is an auditable adjustment made
+  // through POST /internal/admin/credits with a reason, which lands as an
+  // `admin_adjustment` ledger row. A reconciler that could fix its own findings
+  // would erase the evidence of what it was fixing.
+  //
+  // The provider half is opt-in (?provider=stripe): it walks a bounded number of
+  // pages per object type, and an admin endpoint that always reaches for the
+  // network is one that fails when the network does.
+  //
+  // It reports its own coverage rather than implying it. A comparison between
+  // two samples can only accuse the rows it actually read on BOTH sides; where
+  // either side stopped short, the answer is `unknown`, not missing money.
+  .get('/billing/reconcile', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '100'), 1), 1000);
+    const hours = Math.min(Math.max(parseInt(c.req.query('hours') ?? '168'), 1), 24 * 90);
+    const sinceMs = Date.now() - hours * 3_600_000;
+
+    // `periods` bounds the segment half's scan of billing_events; see
+    // reconcileSegments. Capped at 6 rather than 36 here because this runs on a
+    // REQUEST: a wider history is a legitimate question, and an admin HTTP
+    // handler that can be asked to aggregate a year of the largest table in the
+    // database is a denial of service with a query parameter. Measured on a
+    // fleet-shaped fixture: 1.40 s per 3.02M in-window uptime rows, so widening
+    // this is a deliberate act with a stated price, not a free knob.
+    const periods = Math.min(Math.max(parseInt(c.req.query('periods') ?? '2'), 1), 6);
+    const [wallets, accruals, segments] = await Promise.all([
+      reconcileWallets(db, { limit }),
+      reconcileAccruals(db, { limit }),
+      // THE CUTOVER GATE, surfaced. It is the only check that can answer whether
+      // the compact segments and the raw rows agree, and the window in which it
+      // is answerable at all is exactly the window in which both are written —
+      // once the raw rows stop there is no second record to compare against.
+      // Reported unconditionally rather than behind a flag: an operator running
+      // "does the accounting still add up" during a dual-write rollout is asking
+      // precisely this, and it was the one answer this endpoint did not give.
+      reconcileSegments(db, { limit, sincePeriods: periods }),
+    ]);
+
+    let payments: any = null;
+    if (c.req.query('provider') === 'stripe') {
+      try {
+        const { getStripe, billingConfigured } = await import('../stripe');
+        if (!billingConfigured()) {
+          payments = { error: 'no payment provider is configured on this control plane' };
+        } else {
+          const ours = await cashLedgerRows(db, sinceMs, 500);
+          const theirs = await fetchProviderCashTxns(getStripe() as any, sinceMs,
+            { pageSize: 100, maxPages: 10 });
+          // Coverage is an input to the comparison, not a note on the output.
+          // A verdict of "unbacked"/"ungranted" is only meaningful where the
+          // OTHER side was read to the end; where it was not, the comparator
+          // returns `unknown` instead of accusing an unread page.
+          const coverage = {
+            kinds: COMPARED_KINDS,
+            providerComplete: theirs.complete.charge && theirs.complete.refund,
+            ledgerComplete: ours.complete,
+          };
+          const cmp = reconcilePayments(theirs.txns, ours.rows, coverage);
+          const counts = { ungranted: 0, unbacked: 0, amount: 0, duplicated: 0, unknown: 0 };
+          for (const f of cmp.findings) counts[f.kind]++;
+          payments = {
+            window_hours: hours,
+            covered_kinds: [...coverage.kinds].sort(),
+            provider_transactions: theirs.txns.length,
+            provider_complete: theirs.complete,
+            provider_pages_read: theirs.pagesRead,
+            provider_page_truncated: theirs.truncated,
+            provider_skipped_unkeyed: theirs.skippedUnkeyed,
+            ledger_cash_rows: ours.rows.length,
+            ledger_complete: ours.complete,
+            not_covered_ledger_rows: cmp.notCoveredLedgerRows,
+            not_covered_provider_transactions: cmp.notCoveredProviderTxns,
+            unattributable_ledger_rows: cmp.unattributableLedgerRows,
+            matched: cmp.matched,
+            // `unknown` is listed alongside the rest and counted apart from
+            // them: it is the absence of evidence, not evidence of loss, and
+            // summing it into the others would restore the false alarm.
+            finding_counts: counts,
+            findings: cmp.findings,
+          };
+        }
+      } catch (e: any) {
+        // A provider outage must not fail the two checks that need no network.
+        payments = { error: String(e?.message ?? e) };
+      }
+    }
+
+    return c.json({
+      generated_at: new Date().toISOString(),
+      wallets: {
+        checked: wallets.checked,
+        finding_count: wallets.findingCount,
+        truncated: wallets.truncated,
+        findings: wallets.findings,
+      },
+      accruals: {
+        periods_checked: accruals.checked,
+        finding_count: accruals.findingCount,
+        truncated: accruals.truncated,
+        findings: accruals.findings,
+      },
+      segments: {
+        periods_checked: segments.checked,
+        periods_scanned: segments.periodsScanned,
+        window_start: segments.windowStart,
+        finding_count: segments.findings.length,
+        truncated: segments.truncated,
+        findings: segments.findings,
+        // The writer invariants, alongside the parity rows rather than in a
+        // separate call: a quantity difference and a malformed segment have the
+        // same cause often enough that seeing one without the other sends the
+        // reader looking in the wrong place.
+        invariant_breaches: segments.invariants.reduce((a, i) => a + i.count, 0),
+        invariants: segments.invariants,
+      },
+      payments,
+      // Stated rather than implied: a clean report is not proof of correctness
+      // for anything these three checks do not cover.
+      not_covered: [
+        'wallets with no ledger rows are reported as `unbacked`, not repaired — an account predating the ledger looks identical to one whose rows were removed',
+        'accrued-and-not-debited is not a finding: enforcement is scoped, so it is the normal state for most organizations',
+        'ledger rows with no external_ref cannot be matched to a provider transaction and are counted, not reported',
+        'the provider half walks up to 10 pages of 100 per object type; a longer window reports `provider_complete: false` and every unmatched row becomes `unknown` rather than `unbacked`',
+        'the ledger half reads at most 500 cash rows; a busier window reports `ledger_complete: false` and every unmatched provider transaction becomes `unknown` rather than `ungranted`',
+        'disputes are excluded from the payment comparison: one dispute writes two ledger rows — the withdrawal and the reinstatement — under a single `dp_` external_ref, which no one-ref-one-transaction comparison can read as anything but a duplicate. That the two halves net to zero is asserted where they are written, in refunds.test.ts ("withdrawn + reinstated NET TO ZERO under two distinct keys")',
+        `the segment half compares only the last ${periods} accrual month(s) (?periods=, max 6) and only from the first segment onward — an earlier period is not examined, and the same bound is applied to both sides so the comparison stays exact`,
+        'the segment half can only answer at all while BOTH representations are written (billing.write_mode = dual). Under `accumulators` the raw rows have stopped, there is nothing left to compare against, and a clean answer here means only that nothing new disagreed',
+      ],
+    });
+  })
+
+  // GET /internal/admin/billing/metering-source
+  //
+  // What the ONE SWITCH needs, in one read: which system is authoritative for
+  // metering and billing, which values the switch will accept, why it is locked
+  // when it is, and what the shadow export is actually doing underneath so the
+  // panel can say "observing" rather than implying "billing".
+  //
+  // Deliberately carries no endpoint and no token. The panel shows what is in
+  // charge, not how to reach anything.
+  .get('/billing/metering-source', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const status = meteringSourceStatus({
+      source: meteringSource(),
+      captureEnabled: cfgBool(K.USAGE_EXPORT_CAPTURE_ENABLED),
+      deliveryEnabled: cfgBool(K.USAGE_EXPORT_DELIVERY_ENABLED),
+      reconcileEnabled: cfgBool(K.USAGE_EXPORT_RECONCILE_ENABLED),
+      meters: WIRED_METERS,
+    });
+    // The diagnostics are this PROCESS's view. Said plainly rather than
+    // presented as a fleet number, because the sampler is per process by
+    // design and a reader who assumes otherwise would mis-read `shedding`.
+    const ux = usageExportDiagnostics();
+    return c.json({
+      ...status,
+      key: K.METERING_SOURCE,
+      export: {
+        process: `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`,
+        samplerRunning: ux.samplerRunning,
+        exporterRunning: ux.exporterRunning,
+        endpointConfigured: ux.endpointConfigured,
+        pending: ux.pending,
+        pendingCapped: ux.pendingCapped,
+        oldestPendingSec: ux.oldestPendingSec,
+        quarantined: ux.quarantined,
+        shedding: ux.shedding,
+        delivered: ux.delivered,
+        reconcile: ux.reconcile,
+      },
+    });
+  })
+
   .get('/billing/blast-radius', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -1189,10 +1501,81 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /internal/admin/billing/cutover — the pre-flight read: everything an
+  // operator needs before deciding to move billing.compact_read_from (see
+  // billingCutover.ts for why the move itself cannot go through PUT
+  // /config/:key). Read-only, safe to poll at any time.
+  .get('/billing/cutover', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const [blockers, verify] = await Promise.all([cutoverBlockers(), verifyCutover()]);
+    return c.json({
+      blockers,
+      boundary: cfgString(K.COMPACT_READ_FROM) || null,
+      verify,
+    });
+  })
+
+  // POST /internal/admin/billing/cutover — moves the boundary. One atomic
+  // transaction (fence watermarks, close open segments, stamp the boundary);
+  // see billingCutover.ts's header for why the order is the whole correctness
+  // argument. `force` is deliberately NOT accepted on this route: it would let
+  // any admin-token holder skip the invariant checks (misaligned segments,
+  // over-span billing, duplicate opens, a stale writer) with a bare JSON flag
+  // and no confirmation step, for an operation that is expensive to reverse.
+  // An operator who has actually verified a blocker is safe to override runs
+  // `bun scripts/billing-cutover.ts --commit --force` by hand, where the
+  // blockers are printed first and the flag has to be typed, not toggled.
+  .post('/billing/cutover', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const actorId = (auth.userId as string | undefined) ?? `admin_token:${auth.apiKeyId ?? 'env'}`;
+
+    let res: Awaited<ReturnType<typeof performCutover>>;
+    try {
+      res = await performCutover(cutoverActor(actorId));
+    } catch (e: any) {
+      // performCutover only throws for blockers (see cutoverBlockers) when force
+      // is not passed — this route never passes force, so every throw here is a
+      // caller-facing refusal, not a fault. Anything else keeps its 500.
+      const m = String(e?.message ?? e);
+      if (m.startsWith('cutover refused:')) return c.json({ error: m, code: 'cutover_refused' }, 409);
+      throw e;
+    }
+
+    (c as any).set('audited', true);
+    await auditRaw({
+      orgId: null, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'billing.cutover_performed',
+      resourceType: 'config', resourceId: K.COMPACT_READ_FROM, status: 'ok',
+      metadata: {
+        boundary: res.boundary, segments_closed: res.segmentsClosed, watermarks_fenced: res.watermarksFenced,
+        actor_id: actorId, actor_role: auth.role ?? null,
+      },
+    }, { sync: true });
+
+    return c.json({
+      ok: true,
+      boundary: res.boundary,
+      segments_closed: res.segmentsClosed,
+      watermarks_fenced: res.watermarksFenced,
+    });
+  })
+
+  // GET /internal/admin/billing/cutover/verify — just the post-cutover
+  // invariant check (no segment with settled_through >= C created before C),
+  // for a monitor that wants to poll this alone without paying for
+  // cutoverBlockers()'s heavier queries.
+  .get('/billing/cutover/verify', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    return c.json(await verifyCutover());
+  })
+
   // ── finance: pricing-vs-competitor + profitability P&L. Read-only model — joins
   // revenue (billing_events, cluster-wide) with infra cost (hosts burn). Nothing
   // here touches live billing; the "target" column just models pricing.* =
-  // competitor reference × pricing.platinum_target_factor (default ⅓). ?hours
+  // competitor reference × pricing.platinum_target_factor (default 0.67). ?hours
   // window (default 30d).
   .get('/profitability.json', async (c) => {
     // WINDOW CAP. This handler runs FOUR separate aggregations over
@@ -1292,23 +1675,47 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `)) as any[];
     const internalPred = sql`(org_id = 'org_pool_warm_internal' OR org_id IN (
       SELECT id FROM bauth_organization WHERE COALESCE((metadata->>'internal')::boolean, false)))`;
+    // usageWindow(...)/usageSeries(...), not billing_events. Every reader of
+    // metered usage goes through one of usageSource.ts's three builders (see
+    // that file's header): the raw rows plus the request receipts captured with
+    // the raw-row sink off. Reading the table directly is how this panel came to
+    // be the only surface that could not see request revenue at all — requests
+    // were metered, priced, charged and shown on the customer's dashboard, and
+    // reported here as nothing.
+    const toMs = Date.now();
+    const fromMs = toMs - hours * 3600_000;
     const usageQ = (pred: any) => sql`
       SELECT
         COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
         COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                           WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
-      FROM billing_events
-      WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${pred}`;
+        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+        -- Requests are priced per request, not per unit-second, so they cannot be
+        -- recomputed from a quantity and a current rate the way cpu/ram/storage
+        -- are. The µ$ the receipt froze is the only honest figure, and it is
+        -- summed here rather than modelled.
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+      FROM ${usageWindow(fromMs)} usage_events
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
-    const useOf = (r: any) => ({ cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s) });
+    const useOf = (r: any) => ({
+      cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
+      requests: Number(r.requests ?? 0),
+      // Already in µ$ at the price each receipt froze — never re-priced.
+      requestMicros: Number(r.request_micros ?? 0),
+    });
+    type Usage = ReturnType<typeof useOf>;
     const extUse = useOf(u), intUse = useOf(uin);
     const cpuS = extUse.cpu, ramGibS = extUse.ram, storGibS = extUse.storage;
     // cost = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
-    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6.
-    const costOf = (us: { cpu: number; ram: number; storage: number }, p: { cpu: number; ram: number; storage: number }) =>
-      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600) / 1e6;
+    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6. Request revenue is
+    // added at its frozen price, so a what-if against competitor/target rates
+    // moves the three unit-priced resources and leaves requests where they are —
+    // which is honest: this panel has no request price to model against.
+    const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
+      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros) / 1e6;
     const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
     const internalSpendUsd = costOf(intUse, cur);
     // per-internal-org spend at current rates, for the finance panel breakdown.
@@ -1317,9 +1724,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
              COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                                WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
-        FROM billing_events
-       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${internalPred}
+             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+        FROM ${usageWindow(fromMs)} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1337,8 +1746,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT date_trunc(${bucket}, ts) AS bucket,
              SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
                       ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
-        FROM billing_events
-       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND NOT ${internalPred}
+        FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`
@@ -1371,7 +1780,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // capacity rejections on a fleet whose CPU looks idle.
         capacity_shape: capacityShape,
       },
-      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600 },
+      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600,
+               requests: extUse.requests, request_revenue_usd: extUse.requestMicros / 1e6 },
       internal: {
         spend_usd: internalSpendUsd,
         org_count: internalRows.length,
@@ -1858,7 +2268,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const r = await db.execute(sql`
       UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled})
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled}::boolean)
        WHERE id = ${id}
    RETURNING id, name,
              COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled
@@ -1891,7 +2301,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const r = await db.execute(sql`
       UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled})
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled}::boolean)
        WHERE id = ${id}
    RETURNING id, name,
              COALESCE((metadata->>'internal')::boolean, false) AS internal
@@ -2282,6 +2692,46 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // The engine-independent capacity policy for one organization, resolved by
+  // the SAME function admission calls, plus what that organization is holding.
+  //
+  // The panel exists so an operator can see the consequence of lowering the
+  // maximum BEFORE a customer does. `over_limit_count` is that consequence:
+  // volumes already larger than the new ceiling. They are untouched — they keep
+  // working, stay attachable, and can still be resized down — but no new volume
+  // may be created at their size, and an operator who cannot see the number
+  // finds that out from a support ticket.
+  //
+  // Read-only, and deliberately no write path of its own: changes go through
+  // the audited generic PUT /internal/admin/config/:key, which records old and
+  // new, so this surface can never become a second, unaudited way to move the
+  // same number.
+  .get('/volume-capacity.json', async (c) => {
+    const orgId = c.req.query('org_id')?.trim();
+    if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
+    const { volumeCapacityUsage } = await import('../volumeCapacity');
+    const usage = await volumeCapacityUsage(orgId);
+    return c.json({
+      org_id: orgId,
+      granted: volumesEnabled(orgId, false),
+      effective: {
+        default_gib: usage.limits.defaultGib,
+        max_gib: usage.limits.maxGib,
+        unit: 'GiB',
+        // Operator-only: which layer supplied max_gib. Never published to a
+        // tenant, who has no action to take on the answer.
+        source: usage.limits.source,
+      },
+      hard_ceilings: VOLUME_CAPACITY_HARD_CEILINGS,
+      usage: {
+        volume_count: usage.volumeCount,
+        total_declared_gib: usage.totalDeclaredGib,
+        largest_gib: usage.largestGib,
+        over_limit_count: usage.overLimitCount,
+      },
+    });
+  })
+
   // Per-host Local Volume capacity, so an operator can see WHY admission is
   // refusing before a customer reports it. Deliberately admin-only: it exposes
   // fleet disk topology that no tenant response ever includes.
@@ -2463,6 +2913,52 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
       now: new Date().toISOString(),
     });
+  })
+
+  // POST /internal/admin/templates/:id/replicate?region=<public region> — copy a
+  // template's manifest + chunks into that region's bucket and record it in
+  // template_regions, so sandboxes can be placed there (templateResidency.ts).
+  // Runs IN this process against the two configured buckets (PT_S3_* and
+  // PT_S3_PEER_*), so call it on a control plane that has both; the 400 says
+  // which buckets this one can see. Synchronous: a template is a few GB and a
+  // few thousand chunks, and chunks already in the target are skipped, so a
+  // re-run after a failure resumes rather than restarts. GET the same path
+  // to read the row without copying.
+  .get('/templates/:id/replicate', async (c) => {
+    const id = c.req.param('id');
+    const rows = await db.execute(sql`
+      SELECT region, bucket, state, chunks_total, chunks_copied, bytes_copied, error, started_at, updated_at
+        FROM template_regions WHERE template_id = ${id} ORDER BY region
+    `);
+    return c.json({ template: id, regions: rows });
+  })
+  .post('/templates/:id/replicate', async (c) => {
+    const id = c.req.param('id');
+    const region = (c.req.query('region') ?? '').trim();
+    const { templates } = await import('../db/schema');
+    const { eq } = await import('drizzle-orm');
+    const { isPublicRegion, regionKeys, bucketForRegion } = await import('../regions');
+    const { replicateTemplate } = await import('../templateResidency');
+    if (!region || !isPublicRegion(region)) {
+      return c.json({ error: `region must be one of ${regionKeys().join(', ')}`, code: 'bad_request' }, 400);
+    }
+    if (!bucketForRegion(region)) {
+      return c.json({ error: `region '${region}' declares no bucket (RegionDef.bucket in placement.regions) — nothing to copy into`, code: 'region_has_no_bucket' }, 400);
+    }
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl)                  return c.json({ error: 'template not found' }, 404);
+    if (tpl.state !== 'ready') return c.json({ error: `template not ready (state=${tpl.state})` }, 409);
+    if (!tpl.manifestS3Key)    return c.json({ error: 'template is not chunked — POST .../chunkify first', code: 'template_not_chunked' }, 409);
+    try {
+      const r = await replicateTemplate({ id: tpl.id, manifestS3Key: tpl.manifestS3Key, manifestS3Bucket: tpl.manifestS3Bucket ?? null }, region);
+      await audit(c, 'template.replicated', { resourceType: 'template', resourceId: tpl.id,
+        metadata: { region, bucket: r.bucket, chunksCopied: r.chunksCopied, chunksSkipped: r.chunksSkipped, bytesCopied: r.bytesCopied, ms: r.ms } });
+      return c.json({ ok: true, ...r });
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      const status = /cannot copy|already lives|no bucket configured|has no home bucket/.test(msg) ? 400 : 500;
+      return c.json({ ok: false, error: msg, code: 'replicate_failed' }, status);
+    }
   })
 
   // POST /internal/admin/templates/:id/chunkify — migrate a legacy template

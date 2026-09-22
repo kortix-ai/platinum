@@ -44,6 +44,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      # This job RUNS bun (the JuiceFS verifier guards below execute `bun test`,
+      # and one shell guard drives a runner that requires it), and it had no
+      # toolchain. So that step could not pass on any branch, in any run, since
+      # the day it was added — the exact failure it was written to prevent, one
+      # level up. Pinned to the same version as the suites: 'latest' would let a
+      # bun point-release turn a BLOCKING job red with no repo change.
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
       - name: no committed focused tests (.only)
         # grep exits 1 on no match (= clean for us), 0 on match, >=2 on error.
         run: |
@@ -84,6 +92,39 @@ jobs:
           done
           [ "$ran" -gt 0 ] || { echo "::error::no infra shell tests were discovered — the glob is wrong"; exit 1; }
           echo "host deployment guards: $ran suite(s) passed"
+      - name: scoped JuiceFS verifier guards
+        # DISCOVERED, never listed. A hardcoded list is a silent opt-out: two of
+        # these suites (the Development runner's source guard and the local
+        # lifecycle driver's, 366 lines between them) shipped with no CI entry
+        # at all and had therefore never run anywhere. A test that never runs is
+        # worse than no test, because it reads as coverage. Every guard below is
+        # source-only or fixture-only — no Development tokens, no network, no
+        # host — so discovery cannot drag a live-rig suite into this job.
+        run: |
+          set -euo pipefail
+          # Say it here, once, rather than letting it surface 100 lines deep in
+          # a runner as "required local tool missing: bun" — which reads as a
+          # defect in the runner instead of a missing toolchain in this job.
+          command -v bun >/dev/null || { echo "::error::bun is not installed in the test-guards job; the JuiceFS verifier guards cannot run"; exit 1; }
+          python3 -m unittest discover -s verify -p 'test_*.py'
+          bash -n verify/juicefs-outage-vm/*.sh
+          ran=0
+          for t in verify/juicefs-outage-vm/test-*.sh verify/juicefs-*.test.sh; do
+            [ -e "$t" ] || continue
+            echo "--- $t"
+            bash "$t" || exit 1
+            ran=$((ran+1))
+          done
+          [ "$ran" -ge 3 ] || { echo "::error::only $ran JuiceFS shell guards were discovered — the glob is wrong"; exit 1; }
+          ts=0
+          for t in verify/juicefs-*.test.ts; do
+            [ -e "$t" ] || continue
+            echo "--- $t"
+            bun test "$t" || exit 1
+            ts=$((ts+1))
+          done
+          [ "$ts" -ge 1 ] || { echo "::error::no JuiceFS verifier bun suites were discovered — the glob is wrong"; exit 1; }
+          echo "JuiceFS verifier guards: $ran shell + $ts bun suite(s) passed"
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
@@ -98,7 +139,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.3.14 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
+        with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: apps/api unit tests (no DB)
         working-directory: apps/api
         # One bun process PER FILE: bun's mock.module is process-global and
@@ -148,10 +189,14 @@ jobs:
       PT_INT_S3_BUCKET: pt-int
       PT_INT_S3_ACCESS_KEY: platinum
       PT_INT_S3_SECRET_KEY: platinum-int-secret
+      # The two JuiceFS absence-evidence suites run in their own databases
+      # below, not in this sweep's DB — see that step for why.
+      PT_ABSENCE_ROUTE_DB: platinum_test_absence_route
+      PT_ABSENCE_COLLECTOR_DB: platinum_test_absence_collector
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.3.14 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
+        with: { bun-version: 1.4.2 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
       - name: install
         working-directory: apps/api
         run: bun install
@@ -183,6 +228,25 @@ jobs:
           n=$(find src scripts -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
           find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
+      - name: absence-evidence suites (one empty database each)
+        working-directory: apps/api
+        # Both suites assert over recovery evidence that is immutable by design
+        # and never cleared by a test. The collector refuses to start unless its
+        # database has none; the route suite writes epochs and evidence rows that
+        # break nine downstream suites if left in a shared DB (measured: 22
+        # failures). So each gets its own database instead of a weakened guard.
+        # Until 2026-09-07 both were gated on a hand-made dated database name, so
+        # they skipped in silence and this intake path shipped with no CI cover.
+        run: |
+          set -euo pipefail
+          for db in "$PT_ABSENCE_ROUTE_DB" "$PT_ABSENCE_COLLECTOR_DB"; do
+            PGPASSWORD=platinum createdb -h localhost -U platinum "$db"
+            DATABASE_URL="postgres://platinum:platinum@localhost:5432/$db" bun run db:migrate
+          done
+          DATABASE_URL="postgres://platinum:platinum@localhost:5432/$PT_ABSENCE_ROUTE_DB" \
+            PT_ABSENCE_ROUTE_DB_TEST=1 bun test src/api/hosts.juicefsRecoveryAbsence.int.test.ts
+          DATABASE_URL="postgres://platinum:platinum@localhost:5432/$PT_ABSENCE_COLLECTOR_DB" \
+            PT_ABSENCE_COLLECTOR_DB_TEST=1 bun test src/juicefsRecoveryAbsenceCollector.int.test.ts
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -197,7 +261,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: 1.3.14 }
+        with: { bun-version: 1.4.2 }
       - name: apps/edge tests
         working-directory: apps/edge
         run: |

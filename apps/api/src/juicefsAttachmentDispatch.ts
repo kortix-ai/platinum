@@ -1,7 +1,8 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Desired-state replay for JuiceFS attachments, separate from object-FUSE.
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { hosts, juicefsFilesystemRecoveryEpochs, juicefsVolumeOperations, sandboxes, volumeAttachments, volumes } from './db/schema';
+import { hosts, juicefsFilesystemRecoveryEpochs, juicefsGitWorkspaces, juicefsVolumeOperations, sandboxes, volumeAttachments, volumes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, juicefsHostSqlGate } from './juicefsHostCapability';
 import { wakeHost } from './commandWake';
@@ -159,12 +160,59 @@ export async function moveJuicefsVolumeAttachmentsToHost(tx: any, sandboxId: str
   return expected.map((row) => row.id);
 }
 
-export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<number> {
+/**
+ * States in which a Git workspace's exported worktree must exist. Creating,
+ * and every live post-create state, are the only ones an attach may bring a
+ * directory back for: a deleting, retained or deleted workspace has had, or is
+ * having, that directory purged, and a re-attach must not resurrect an empty
+ * one behind the cleanup it would then have to redo.
+ */
+const JUICEFS_GIT_LIVE_WORKSPACE_STATES = ['creating', 'ready', 'checkpointing', 'restoring', 'conflicted'];
+
+/**
+ * Resolve the Git workspace an attachment exports, or null for an ordinary
+ * JuiceFS attachment. Every field is re-read under the same transaction locks
+ * the attach dispatch already holds, and the subpath must be exactly the one
+ * the control plane derives from the workspace ID: a mismatch is a corrupted
+ * pairing, so it yields no declaration rather than a guessed one.
+ */
+export async function juicefsGitWorkspaceAttachmentIdentity(
+  tx: any,
+  attachment: Pick<typeof volumeAttachments.$inferSelect, 'id' | 'mode' | 'subpath' | 'volumeId' | 'sandboxId'>,
+  orgId: string,
+  hostId: string,
+): Promise<string | null> {
+  if (attachment.mode !== 'rw' || !attachment.subpath.startsWith('workspaces/')) return null;
+  const [workspace] = await tx.select().from(juicefsGitWorkspaces).where(and(
+    eq(juicefsGitWorkspaces.attachmentId, attachment.id),
+    eq(juicefsGitWorkspaces.orgId, orgId),
+    isNull(juicefsGitWorkspaces.deletedAt),
+  )).limit(1).for('update');
+  if (!workspace || workspace.volumeId !== attachment.volumeId || workspace.sandboxId !== attachment.sandboxId
+    || workspace.hostId !== hostId || attachment.subpath !== `workspaces/${workspace.id}`
+    || !JUICEFS_GIT_LIVE_WORKSPACE_STATES.includes(workspace.state)) return null;
+  return workspace.id;
+}
+
+/**
+ * Dispatch the desired attachments a caller already owns, without waiting for
+ * the reconciler's next pass.
+ *
+ * The public attach route publishes its own host command inside the admission
+ * transaction; a Git workspace's attachment is the one that does not, and the
+ * whole workspace create then stalls for a full reconciler cycle before
+ * anything reaches a host. Admitting one and dispatching it here is the same
+ * work the reconciler would do — the same candidate scan, locks, idempotent
+ * operation key and attachment CAS — so the reconciler remains the recovery
+ * path for a control plane that dies between the two.
+ */
+export async function dispatchPendingJuicefsAttachments(limit = 50, onlyAttachmentId?: string): Promise<number> {
   const fingerprint = await readyJuicefsConfigFingerprint();
   if (!fingerprint) return 0;
   const rows = await db.select({ attachment: volumeAttachments, volume: volumes, sandbox: sandboxes, host: hosts })
     .from(volumeAttachments).innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId)).innerJoin(sandboxes, eq(sandboxes.id, volumeAttachments.sandboxId)).innerJoin(hosts, eq(hosts.id, volumeAttachments.hostId))
-    .where(and(eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), eq(sandboxes.hostId, volumeAttachments.hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`)).limit(limit);
+    .where(and(eq(volumeAttachments.driver, 'juicefs'), eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), eq(sandboxes.hostId, volumeAttachments.hostId), eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+      ...(onlyAttachmentId ? [eq(volumeAttachments.id, onlyAttachmentId)] : []))).limit(limit);
   let dispatched = 0;
   for (const row of rows) {
     const committed = await db.transaction(async (tx) => {
@@ -173,6 +221,17 @@ export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<num
       // Reversing these two row locks deadlocks a busy desired-state replay
       // against a clone barrier.
       await lockJuicefsVolumeOrgInTransaction(tx, row.volume.orgId);
+      // The candidate scan is not admission authority. A public delete, stop,
+      // or relocation may have won while this dispatcher waited for the org.
+      // Pin the current guest before its storage rows, matching sandbox
+      // lifecycle's org -> sandbox -> volume/attachment lock order. The share
+      // lock also prevents a tombstone from committing between this read and
+      // publishing a new host command.
+      const [guest] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+        eq(sandboxes.id, row.sandbox.id), eq(sandboxes.orgId, row.volume.orgId), eq(sandboxes.state, 'running'),
+        isNull(sandboxes.deletedAt), eq(sandboxes.hostId, row.host.id),
+      )).limit(1).for('share');
+      if (!guest) return false;
       const [v] = await tx.select().from(volumes).where(eq(volumes.id, row.volume.id)).limit(1).for('update');
       const [a] = await tx.select().from(volumeAttachments).where(eq(volumeAttachments.id, row.attachment.id)).limit(1).for('update');
       // Do not lock the epoch after org/resource locks: normal public
@@ -180,7 +239,7 @@ export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<num
       // inverse edge. A committed root incident is still revalidated through
       // every exact incident/lease/generation field below.
       const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
       const rootEpochActive = !!epoch && epoch.state === 'reattaching' && !!epoch.rootsFencedAt
         && !!epoch.sourceHostId && !!epoch.previousRootGeneration && !!epoch.rootGeneration && !!epoch.agentGeneration;
       const sourceRecoveryHost = rootEpochActive && epoch!.sourceHostId === row.host.id;
@@ -217,7 +276,7 @@ export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<num
       const recoveryAttachCommand = sourceRecoveryHost
         ? 'volume.juicefs_root_recovery_attach'
         : 'volume.juicefs_recovery_attach';
-      if (!a || !v || a.state !== 'pending' || a.operationCommandId || a.hostId !== row.host.id || a.detachedAt
+      if (!a || !v || a.sandboxId !== guest.id || a.state !== 'pending' || a.operationCommandId || a.hostId !== row.host.id || a.detachedAt
         || a.driver !== 'juicefs' || v.driver !== 'juicefs' || v.deletedAt || v.state !== 'available'
         || (!recoveryReattach && v.writeLocked) || v.snapshottingAt || v.generation !== row.volume.generation
         || v.storageConfigFingerprint !== fingerprint) return false;
@@ -225,11 +284,21 @@ export async function dispatchPendingJuicefsAttachments(limit = 50): Promise<num
       // The global emergency lock has to stop not-yet-exported RW state too.
       // RO recovery remains available for diagnostics and evacuation.
       if (a.mode === 'rw' && juicefsVolumeLimits(v.orgId).emergencyWriteLock) return false;
+      // A Git worktree exports `workspaces/<workspace id>`, and nothing has
+      // created that directory yet: the host only bootstraps a workspace once
+      // the CP can prove a live guest export, so the export has to come first.
+      // Naming the workspace on the attach lets the host make exactly that one
+      // CP-derived directory beneath the authorized volume. It is read from the
+      // locked workspace row, never from the caller-supplied subpath, so an
+      // ordinary attach that happens to use a `workspaces/...` subpath stays an
+      // ordinary attach.
+      const gitWorkspaceId = await juicefsGitWorkspaceAttachmentIdentity(tx, a, v.orgId, row.host.id);
       const request = {
         attachmentId: a.id, volumeId: v.id, sandboxId: a.sandboxId,
         mountPath: a.mountPath, subpath: a.subpath, mode: a.mode,
         quotaBytes: v.sizeGb * 1024 ** 3, inodeQuota: v.inodeQuota, volumeGeneration: v.generation,
         attachEpoch: a.attachEpoch, quotaRepairLeaseId: recoveryReattach ? epoch!.leaseId : null,
+        ...(gitWorkspaceId ? { gitWorkspaceId } : {}),
       };
       const created = await getOrCreateJuicefsOperation(tx, {
         orgId: v.orgId, kind: 'attach', idempotencyKey: `desired:${a.id}:${v.generation}:${a.attachEpoch}`,

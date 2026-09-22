@@ -1,0 +1,4 @@
+1	PASS	stopped→running; /mnt/data remounted; sha256 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 unchanged
+2	PASS	volume returned to 'available' 1 s after the sandbox delete; re-mounted in sbx_01M2VT6ERWHVFVEPQHPRB9S4M4, sha256 420c3a9bc51b11007103aa9f4dd6a1ca22c7809254461c82cee8483a1cb470f0 unchanged
+3	FAIL	state=attached count=1 sha=
+4	SKIPPED	harness: the in-guest writer was not demonstrably running at detach time ( ->  lines); a detach issued against an idle mount would not test this case

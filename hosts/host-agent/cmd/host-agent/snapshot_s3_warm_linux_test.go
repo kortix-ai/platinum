@@ -116,10 +116,11 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 		t.Fatalf("write rootfs: %v", err)
 	}
 
-	// The descriptor and sidecar are fetched normally. The rootfs and memory
-	// manifests permit only freshness HEADs, answered with the ETags and pinned
-	// manifest hashes already recorded beside the local images, so Materialize
-	// takes its already-materialized fast return and never writes either image.
+	// The complete local generation (sidecar, identity marker, rootfs and memory)
+	// matches the immutable refs, so the restore takes its local fast return
+	// before acquiring a transfer slot or contacting S3 and never rewrites the
+	// memory image. The marker was itself written only after descriptor-validated
+	// materialization and durable publication.
 	// That return is exactly the cold-memory state under test: the bytes are on
 	// disk and nothing put them in this inode's page cache.
 	//
@@ -142,9 +143,9 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 		typeflag byte
 		body     string
 	}{
-		{"config.json", tar.TypeReg, `{}`},
-		{"state.json", tar.TypeReg, `{}`},
-		{"stop-meta.json", tar.TypeReg, `{}`},
+		{"config.json", tar.TypeReg, `{"cpus":{"boot_vcpus":1},"memory":{"size":1048576}}`},
+		{"state.json", tar.TypeReg, `{"device_manager":{"id":"fixture"}}`},
+		{"stop-meta.json", tar.TypeReg, `{"ip":"10.42.0.2","mac":"02:00:00:00:00:02","tap":"pt-tap-2","rootfs":"/var/platinum/data/vms/sbx-warm/rootfs.ext4"}`},
 	})
 	sidecarSum := sha256.Sum256(sidecarBody)
 	refs := SnapRefs{
@@ -227,6 +228,19 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 			t.Fatalf("write sha sidecar: %v", err)
 		}
 	}
+	if err := untarBytesInto(sidecarBody, snapDir); err != nil {
+		t.Fatalf("install complete local sidecar: %v", err)
+	}
+	if err := writeStopSnapIncarnation(snapDir, refs); err != nil {
+		t.Fatalf("write incarnation: %v", err)
+	}
+	if !stopSnapshotMatchesRefs(jailDir, refs) {
+		marker, markerErr := readStopSnapIncarnation(snapDir)
+		rootInfo, rootErr := os.Lstat(rootfsPath)
+		memoryInfo, memoryErr := os.Lstat(memPath)
+		t.Fatalf("complete local snapshot does not match immutable refs: marker=%#v markerErr=%v root=%v rootErr=%v memory=%v memoryErr=%v sidecarErr=%v",
+			marker, markerErr, rootInfo, rootErr, memoryInfo, memoryErr, validateResumeSidecarDir(snapDir))
+	}
 	prevS3, prevMat := s3Client, casMat
 	t.Cleanup(func() { s3Client, casMat = prevS3, prevMat })
 	s3Client = c
@@ -245,8 +259,8 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 			"taking the already-materialized fast return, so page-cache residency here would "+
 			"prove nothing about the path that leaves the image cold", n)
 	}
-	if descriptorGets.Load() == 0 || sidecarGets.Load() == 0 {
-		t.Fatalf("immutable restore did not fetch descriptor and sidecar (descriptor=%d sidecar=%d)", descriptorGets.Load(), sidecarGets.Load())
+	if descriptorGets.Load() != 0 || sidecarGets.Load() != 0 {
+		t.Fatalf("local immutable restore contacted S3 (descriptor=%d sidecar=%d)", descriptorGets.Load(), sidecarGets.Load())
 	}
 
 	if after := residentFraction(t, memPath); after < 0.95 {

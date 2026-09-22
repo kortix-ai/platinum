@@ -22,7 +22,8 @@
 // buffer on every blue-green deploy.
 
 import { db } from './db/client';
-import { auditEvents } from './db/schema';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
 import { clientIpFromHeaders } from './rateLimit';
 import type { AuthCtx } from './auth';
@@ -95,7 +96,7 @@ export function flushAudit(): Promise<void> {
       while (buffer.length > 0) {
         const batch = buffer.splice(0, 500);
         try {
-          await db.insert(auditEvents).values(batch);
+          await dbGlobal.insert(auditEvents).values(batch);
         } catch {
           // The batch failed as a unit. Retry per-row so one poison/constraint
           // row can't take out its 499 neighbours; on a connection-level fault
@@ -103,7 +104,7 @@ export function flushAudit(): Promise<void> {
           // if the outage is long).
           let dropped = 0;
           for (let i = 0; i < batch.length; i++) {
-            try { await db.insert(auditEvents).values(batch[i]); }
+            try { await dbGlobal.insert(auditEvents).values(batch[i]); }
             catch (e2: any) {
               if (isTransient(e2)) { buffer.unshift(...batch.slice(i)); return; }
               dropped++;
@@ -161,17 +162,45 @@ function toInsert(r: AuditRow): PendingRow {
 export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promise<void> {
   const insert = toInsert(row);
   if (opts?.sync) {
-    try { await db.insert(auditEvents).values(insert); }
+    // The guarantee a sync audit buys is "durably recorded before the response".
+    // In the home region that is one local INSERT. In ANY OTHER region the same
+    // INSERT is a transatlantic round trip on the request path — ~90 ms per
+    // create/stop/start/delete when the link is healthy, and a 5 s stall per
+    // call when it is not (us-east, 2026-09-17, Frankfurt firewalled off:
+    // create 50 s, stop 5.1 s). So keep the guarantee and move where it is
+    // paid: commit the row HERE, durably, and let auditOutboxShip.ts carry it
+    // to the global audit_events. The id travels with it, so shipping is
+    // idempotent and the event can be neither lost nor duplicated.
+    if (GLOBAL_DB_IS_SEPARATE) {
+      try {
+        await db.insert(auditOutbox).values({ id: insert.id as string, payload: insert as unknown as Record<string, unknown> });
+        nudgeAuditShipper();
+        return;
+      } catch (e: any) {
+        // The REGIONAL database failing is this region's own outage; fall
+        // through to the global write rather than dropping a security event.
+        console.warn('[audit] regional outbox write failed, trying the global database:', e?.message);
+      }
+    }
+    try { await dbGlobal.insert(auditEvents).values(insert); }
     catch (e: any) { console.warn('[audit] sync write failed:', e?.message); }
     return;
   }
   enqueue(insert);
 }
 
+// Set by auditOutboxShip.startAuditOutboxShipper() so a sync audit can wake the
+// shipper instead of waiting up to its poll interval. A no-op on a control
+// plane that is not the region leader, and before the shipper starts.
+let nudgeAuditShipper: () => void = () => {};
+export function setAuditShipperNudge(fn: () => void) { nudgeAuditShipper = fn; }
+
 export function actorTypeOf(auth: AuthCtx): ActorType {
   if (auth.sessionId) return 'user';
-  if (auth.apiKeyId?.startsWith('bootstrap:') || auth.apiKeyId?.startsWith('bootstrap-cache:')) return 'system';
-  if (auth.hostId || auth.cacheNodeId) return 'system';
+  if (auth.apiKeyId?.startsWith('bootstrap:')
+    || auth.apiKeyId?.startsWith('bootstrap-cache:')
+    || auth.apiKeyId?.startsWith('bootstrap-storage:')) return 'system';
+  if (auth.hostId || auth.cacheNodeId || auth.storageNodeId) return 'system';
   if (auth.apiKeyId) return 'api_key';
   if (auth.role === 'admin') return 'admin_token';
   return 'system';

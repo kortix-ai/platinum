@@ -42,16 +42,39 @@ type Manager struct {
 	// missing route, a broken pin, a dead node), not background noise — it
 	// alerts ONCE per continuous breakage and re-arms on the first success.
 	// alertFn is captureErr in the host-agent; nil in tests and library use.
+	//
+	// A count alone is not deadness: suppressed fills at stop-snapshot burst
+	// rate cross 512 inside one 30 s fill window on a healthy node, which paged
+	// 124 times in 3 days on paths whose fills succeeded seconds later. A run
+	// must also span producerDeadMinSpan, and a silence longer than that span
+	// starts a new run, so an upload that ended inside a window is not stitched
+	// to the next upload's slot-busy prefix (64 workers vs 8 write slots).
 	alertFn             func(error)
 	consecFillErrs      int64
+	consecFillErrsSince time.Time // first counted failure of the current run
+	lastFillErrAt       time.Time // most recent counted failure
 	producerPathAlerted bool
+	now                 func() time.Time // nil = time.Now; tests pin it
 }
 
-// producerDeadAfter is how many CONSECUTIVE failed producer fills declare the
-// path dead. One big memory manifest is ~2000 fills, so a fully-broken path
+// producerDeadAfter is how many CONSECUTIVE failed producer fills, spanning at
+// least producerDeadMinSpan, declare the path dead. One big memory manifest is ~2000 fills, so a fully-broken path
 // crosses this inside its first upload; a healthy path with a few-percent
 // error rate has a success long before 512 and keeps resetting.
 const producerDeadAfter = 512
+
+// producerDeadMinSpan is how long a run of failed fills must last before it
+// counts as a dead path. It is longer than any jittered fill/read suppression
+// window (max 39 s), the 45 s grant TTL and a heartbeat stall; a host missing
+// its private-network VLAN still pages within minutes of L2 being enabled.
+const producerDeadMinSpan = 5 * time.Minute
+
+func (m *Manager) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
 
 func NewManager(static *Client) *Manager { return &Manager{static: static} }
 
@@ -77,8 +100,20 @@ func (m *Manager) noteProducerOutcome(err error) {
 		m.consecFillErrs = 0
 		m.producerPathAlerted = false
 	} else {
+		now := m.clock()
+		// A silence longer than the span ends the run. producerPathAlerted is
+		// deliberately kept: only a success re-arms, or a long outage with
+		// sparse uploads would page once per gap.
+		if m.consecFillErrs > 0 && now.Sub(m.lastFillErrAt) > producerDeadMinSpan {
+			m.consecFillErrs = 0
+		}
+		if m.consecFillErrs == 0 {
+			m.consecFillErrsSince = now
+		}
+		m.lastFillErrAt = now
 		m.consecFillErrs++
-		if m.consecFillErrs >= producerDeadAfter && !m.producerPathAlerted && m.alertFn != nil {
+		if m.consecFillErrs >= producerDeadAfter && now.Sub(m.consecFillErrsSince) >= producerDeadMinSpan &&
+			!m.producerPathAlerted && m.alertFn != nil {
 			m.producerPathAlerted = true
 			fire = m.alertFn
 		}
@@ -320,6 +355,7 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsStored:  a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
 		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
+		FillTimeouts:    a.FillTimeouts + b.FillTimeouts,
 		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
 	}
 }

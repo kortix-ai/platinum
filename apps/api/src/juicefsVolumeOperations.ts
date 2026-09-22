@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Durable idempotency for JuiceFS lifecycle requests.
 //
 // An HTTP response can be lost after the database commits or while a host is
@@ -12,7 +13,7 @@ import { juicefsFilesystemRecoveryEpochs, juicefsVolumeOperations } from './db/s
 
 export type JuicefsOperationKind =
   | 'bootstrap' | 'create' | 'resize' | 'attach' | 'detach' | 'quiesce' | 'quota_repair' | 'root_recovery_ack' | 'delete' | 'usage' | 'checkpoint' | 'snapshot_delete' | 'restore'
-  | 'git_workspace_create' | 'git_checkpoint' | 'git_restore' | 'git_workspace_delete' | 'git_merge' | 'git_project_usage' | 'git_project_delete' | 'git_project_quota_repair';
+  | 'git_workspace_create' | 'git_checkpoint' | 'git_restore' | 'git_workspace_delete' | 'git_merge' | 'git_project_usage' | 'git_project_delete' | 'git_project_quota_repair' | 'runtime_recovery_probe' | 'runtime_recovery_abort';
 
 export class JuicefsOperationIdempotencyError extends Error {
   constructor(readonly code: 'idempotency_key_required' | 'idempotency_key_invalid' | 'idempotency_key_reused', message: string) {
@@ -129,7 +130,7 @@ export async function getOrCreateJuicefsOperation(tx: any, input: {
   // desired row before any later recovery release; any committed incident is
   // rejected here. The durable operation replay above remains authoritative.
   const [recovery] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
   if (recovery && recovery.state !== 'completed' && !mayRunDuringFilesystemRecovery(input.kind)) {
     // Desired reattach is the one normal lifecycle command that can run in a
     // recovery epoch, but only after the exact global lease comparison. An

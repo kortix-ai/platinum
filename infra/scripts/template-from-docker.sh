@@ -27,6 +27,8 @@
 # Reference: BUILD.md §8.1.
 
 set -euo pipefail
+
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kernel-lib.sh"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
@@ -487,7 +489,7 @@ chmod +x "$WORK/rfs/sbin/pt-netconf"
 # live 2026-06-10; the canonical dir is now shipped to every host and a
 # version mismatch FAILS THE BUILD instead of shipping a brick.
 GUEST_KERNEL_IMG=/var/platinum/data/templates/_kernel/vmlinux
-WANT_KVER=$(file -b "$GUEST_KERNEL_IMG" 2>/dev/null | grep -oE 'version [^ ]+' | awk '{print $2}' || true)
+WANT_KVER=$(pt_guest_kver "$GUEST_KERNEL_IMG" || true)
 GUEST_MODROOT=""
 if [ -n "$WANT_KVER" ]; then
   for cand in "/var/platinum/data/templates/_kernel/modules/$WANT_KVER" "/lib/modules/$WANT_KVER"; do
