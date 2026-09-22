@@ -1262,6 +1262,12 @@ export const volumes = pgTable('volumes', {
   juicefsQuotaRecoveryOperationId: text('juicefs_quota_recovery_operation_id'),
   juicefsQuotaRecoveryState: text('juicefs_quota_recovery_state'), // quiescing | repairing | reattaching | manual_required
   juicefsQuotaRecoveryStartedAt: timestamp('juicefs_quota_recovery_started_at', { withTimezone: true }),
+  // A create, delete or resize the /v2 API started through the host file
+  // gateway and has not yet seen succeed: { op, ...target, host_id?, attempts,
+  // next_at, error? }. NULL once it completes. The reconciler retries it (the
+  // host side of each is idempotent), so a lost response never strands a row
+  // in creating/deleting. Volumes managed by durable operations never set it.
+  gatewayOp: jsonb('gateway_op'),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
   orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
@@ -1581,8 +1587,14 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
+  // Optional caller-chosen label (the /v2 API). A repeated create with the
+  // same name returns the existing snapshot instead of taking another.
+  name: text('name'),
 }, (t) => ({
   volumeCreatedIdx: index('volume_snapshots_volume_created_idx').on(t.volumeId, t.createdAt.desc()),
+  volumeLiveNameUq: uniqueIndex('volume_snapshots_volume_live_name_uq')
+    .on(t.volumeId, sql`lower(${t.name})`)
+    .where(sql`${t.deletedAt} is null and ${t.name} is not null`),
   stateCk: check('volume_snapshots_state_ck', sql`${t.state} in ('creating', 'ready', 'deleting', 'failed', 'deleted')`),
   typeCk: check('volume_snapshots_type_ck', sql`${t.type} in ('local', 'shared')`),
   driverCk: check('volume_snapshots_driver_ck', sql`${t.driver} is null or ${t.driver} in ('local', 'object_fuse', 'juicefs')`),
@@ -2619,6 +2631,60 @@ export const volumeUploadParts = pgTable('volume_upload_parts', {
   receivedAt: timestamp('received_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.sessionId, t.partNumber] }),
+}));
+
+// Batch upload sessions of the /v2 volumes API (api/v2/volumeUploads.ts).
+// One session holds ONE write lease (volume_write_leases row lease_id, no FK,
+// expiry mirrored from expires_at), so it counts as a single writer however
+// many files it carries. Small files arrive as tar entries and land at once;
+// large files arrive as fixed-size parts into a staging file per path and are
+// renamed into place when the session closes. host_id pins the parts to one
+// host so one JuiceFS client writes each staging file.
+export const volumeBatchUploads = pgTable('volume_batch_uploads', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  force: boolean('force').notNull().default(false),
+  leaseId: text('lease_id'),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  hostGeneration: integer('host_generation').notNull().default(1),
+  // open | closing | closed | aborted | expired
+  state: text('state').notNull().default('open'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  deadlineAt: timestamp('deadline_at', { withTimezone: true }).notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+  // Set once every staging file of a terminal session is known to be gone.
+  cleanedAt: timestamp('cleaned_at', { withTimezone: true }),
+}, (t) => ({
+  volumeStateIdx: index('volume_batch_uploads_volume_state_idx').on(t.volumeId, t.state),
+  openExpiresIdx: index('volume_batch_uploads_open_expires_idx').on(t.expiresAt).where(sql`state IN ('open', 'closing')`),
+  stateCleanedIdx: index('volume_batch_uploads_state_cleaned_idx').on(t.state, t.cleanedAt),
+}));
+
+// A large file of a batch upload: declared by its first part, completed by close.
+export const volumeBatchUploadFiles = pgTable('volume_batch_upload_files', {
+  uploadId: text('upload_id').notNull().references(() => volumeBatchUploads.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+  partSize: integer('part_size').notNull(),
+  partCount: integer('part_count').notNull(),
+  sha256: text('sha256'),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.uploadId, t.path] }),
+}));
+
+export const volumeBatchUploadParts = pgTable('volume_batch_upload_parts', {
+  uploadId: text('upload_id').notNull().references(() => volumeBatchUploads.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),
+  partNumber: integer('part_number').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  sha256: text('sha256').notNull(),
+  receivedAt: timestamp('received_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.uploadId, t.path, t.partNumber] }),
 }));
 
 // Per-user spend caps within an org (userSpendLimits.ts). Mirrors the per-org
