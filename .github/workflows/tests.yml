@@ -14,6 +14,8 @@ name: Tests
 #   mcp  — packages/mcp tool + anti-drift suite.
 #   cli  — packages/cli command suite. These tests existed but nothing ran
 #          them, so a red CLI change could merge unnoticed.
+#   web-unit — apps/web unit suite. Same hole: quality.yml lints and typechecks it,
+#          but the dashboard pages are @ts-nocheck so neither could see a break.
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
@@ -362,6 +364,34 @@ jobs:
         with:
           name: cli-test-logs
           path: ${{ runner.temp }}/cli-tests.log
+          retention-days: 14
+
+  # apps/web's 256 tests existed and NOTHING ran them: quality.yml does lint and
+  # typecheck only, and page.tsx + the admin pages are @ts-nocheck, so typecheck
+  # cannot see them either. A red web change merged unnoticed — the same hole
+  # this file already closed for the cli, for the same reason.
+  # NOT `web:` — quality.yml already publishes a check by that name (its
+  # lint+typecheck step), and two checks with one name is unreadable on the PR:
+  # a red quality run and a green test run both appear as "web".
+  web-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: apps/web unit tests
+        working-directory: apps/web
+        run: |
+          set -o pipefail
+          bun install
+          bun test test 2>&1 | tee "$RUNNER_TEMP/web-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-test-logs
+          path: ${{ runner.temp }}/web-tests.log
           retention-days: 14
 
   go:

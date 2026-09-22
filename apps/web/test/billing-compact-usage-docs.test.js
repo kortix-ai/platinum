@@ -1,6 +1,12 @@
 import { expect, test } from 'bun:test';
 import { readFileSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+
+// Each test here spawns `node scripts/sync-docs.mjs`. bun's default test timeout
+// is 5s with no margin for a cold node start on a loaded CI runner: the sync
+// takes ~0.2s locally, and the blocking suite still saw 5003ms and went red on
+// work that had not failed. Give the spawn room.
+const SYNC_TIMEOUT_MS = 60_000;
 const root = new URL('../', import.meta.url);
 
 // Same contract as billing-accounting-docs.test.js. The compact-usage notes name
@@ -19,7 +25,7 @@ test('internal compact-usage notes stay outside published docs and the LLM corpu
   // not to have copied yet would pass the check above on its own.
   const exclude = readFileSync(new URL('docs-site-exclude.txt', root), 'utf8');
   expect(exclude).toContain('billing-compact-usage-internal.md');
-});
+}, SYNC_TIMEOUT_MS);
 
 // The document must not leak operational detail into a repo that also ships to
 // customers: no hosts, no keys, no local paths, no connection strings.
@@ -35,7 +41,7 @@ test('the internal compact-usage notes carry no infrastructure identifiers or se
   ]) {
     expect(pattern.test(doc), `internal notes must not contain ${pattern}`).toBe(false);
   }
-});
+}, SYNC_TIMEOUT_MS);
 
 // The limitations section is the reason this file exists. A future edit that
 // quietly drops one of these should fail rather than ship a document that reads
@@ -64,4 +70,4 @@ test('the internal notes still name the blockers that keep accumulators refused'
   ]) {
     expect(doc, `the notes must keep stating: ${claim}`).toContain(claim);
   }
-});
+}, SYNC_TIMEOUT_MS);
