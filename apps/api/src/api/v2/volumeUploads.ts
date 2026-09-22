@@ -228,8 +228,10 @@ export const volumeUploadsRoute = new Hono<Env>()
     });
   }))
 
-  // 14. A tar of small files and directories.
+  // 14. A tar of small files and directories. Data-plane I/O inside a
+  // session whose open and close are audited: no row per batch.
   .put('/:id/entries', handle(async (c) => {
+    c.set('audited', true);
     const volume = await resolveVolume(c);
     const s = await loadSession(volume, c.req.param('id'));
     if (s.state !== 'open') throw notOpen(s);
@@ -251,7 +253,9 @@ export const volumeUploadsRoute = new Hono<Env>()
   }))
 
   // 15. One part of a large file. Parts are 32 MiB, the last one shorter.
+  // Data-plane I/O like an entries batch: no audit row per part.
   .put('/:id/parts', handle(async (c) => {
+    c.set('audited', true);
     const volume = await resolveVolume(c);
     const s = await loadSession(volume, c.req.param('id'));
     const path = v2Path(c.req.query('path'), false);

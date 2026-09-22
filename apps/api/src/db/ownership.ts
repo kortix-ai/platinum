@@ -76,6 +76,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'template_regions',
   // storage
   'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases',
+  'volume_upload_sessions', 'volume_upload_parts',
+  'volume_batch_uploads', 'volume_batch_upload_files', 'volume_batch_upload_parts',
   'local_volume_quota_reservations', 'local_volume_rate_events',
   'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
   'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',
