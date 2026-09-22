@@ -27,8 +27,8 @@ export function ToastHost() {
                 <span className="sr-only">, {item.count} occurrences</span>
                 <span
                   aria-hidden="true"
-                  className={'absolute -top-2.5 right-2 inline-flex h-5 min-w-5 items-center justify-center border px-1.5 text-[10px] font-semibold tabular-nums ring-2 ring-zinc-950 ' +
-                    (item.kind === 'error' ? 'border-red-700 bg-red-950 text-red-200' : 'border-zinc-600 bg-zinc-950 text-zinc-200')}
+                  className={'absolute -top-2.5 right-2 inline-flex h-5 min-w-5 items-center justify-center border px-1.5 text-[10px] font-semibold tabular-nums ' +
+                    (item.kind === 'error' ? 'border-red-900/60 bg-red-950 text-red-200' : 'border-zinc-600 bg-zinc-950 text-zinc-200')}
                 >
                   {item.count}
                 </span>
