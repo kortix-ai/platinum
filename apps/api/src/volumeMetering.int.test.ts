@@ -9,6 +9,19 @@ import { setConfig } from './config';
 import { sampleVolumeBilling } from './volumeMetering';
 import { getVolumeUsage } from './volumeMeteringUsage';
 
+// amount_micros is div(cost_numerator, GIB_HOUR_DIVISOR) — Postgres `div` is
+// TRUNCATING integer division, so a receipt is a FLOOR and can only ever be <=
+// the ideal figure. It lands exactly on it only when the billed span is at least
+// the full interval, and the span is clock-derived: `started_at` is written by
+// one statement and measured by sampleVolumeBilling() on a later read. A
+// sub-millisecond shortfall floors one micro low and reds the BLOCKING suite —
+// which it did on all three runs of #1214, while main happened to land the other
+// way. `gib_hours` is already asserted with toBeCloseTo for the same reason.
+//
+// The regression these guard is a wrong capacity or rate: off by thousands, not
+// by one. A single micro of truncation cannot hide it.
+const MICROS_TRUNCATION_SLOP = 1;
+
 const GIB = 1073741824;
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', hostId = '';
@@ -133,20 +146,20 @@ dbTest('a settled day produces an exact receipt, and re-running does not double 
   const total = await pg!`SELECT SUM(gib_hours)::float8 AS h, SUM(amount_micros)::bigint AS m
                             FROM volume_billing_usage WHERE org_id=${orgId} AND resource_id='vol_bill'`;
   expect(Number(total[0]!.h)).toBeCloseTo(30, 3);
-  expect(Number(total[0]!.m)).toBe(30_000);
+  expect(Math.abs(Number(total[0]!.m) - 30_000)).toBeLessThanOrEqual(MICROS_TRUNCATION_SLOP);
 
   // Replay: the watermark has advanced, so a second pass adds nothing.
   await sampleVolumeBilling();
   const again = await pg!`SELECT SUM(amount_micros)::bigint AS m FROM volume_billing_usage
                             WHERE org_id=${orgId} AND resource_id='vol_bill'`;
-  expect(Number(again[0]!.m)).toBe(30_000);
+  expect(Math.abs(Number(again[0]!.m) - 30_000)).toBeLessThanOrEqual(MICROS_TRUNCATION_SLOP);
 });
 
 dbTest('metered and debited stay separate while enforcement is off', async () => {
   const usage = await getVolumeUsage(orgId, { sinceMs: Date.now() - 3 * 86_400_000 });
   const billed = usage.resources.find((r) => r.resource_id === 'vol_bill');
   expect(billed).toBeTruthy();
-  expect(billed!.metered_micros).toBe(30_000);
+  expect(Math.abs(billed!.metered_micros - 30_000)).toBeLessThanOrEqual(MICROS_TRUNCATION_SLOP);
   // flags.billing_enforced is off in this database, so nothing was taken from
   // a wallet. Collapsing these two into one number would hide a dry run.
   expect(billed!.debited_micros).toBe(0);
@@ -172,5 +185,5 @@ dbTest('turning the meter off stops new intervals without erasing receipts', asy
   expect(open[0]!.n).toBe(0);
   const kept = await pg!`SELECT SUM(amount_micros)::bigint AS m FROM volume_billing_usage
                            WHERE org_id=${orgId} AND resource_id='vol_bill'`;
-  expect(Number(kept[0]!.m)).toBe(30_000);   // history survives the switch
+  expect(Math.abs(Number(kept[0]!.m) - 30_000)).toBeLessThanOrEqual(MICROS_TRUNCATION_SLOP);   // history survives the switch
 });
