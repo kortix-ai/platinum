@@ -1604,3 +1604,191 @@ export const HEADER_PARAMS: Record<string, JSON[]> = {
   'DELETE /v1/git-projects/{projectId}': [juicefsIdempotencyHeader(true)],
   'POST /v1/git-projects/{projectId}/merge': [juicefsIdempotencyHeader(true)],
 };
+
+// ── /v2/volumes: one JuiceFS-backed volume type ──
+// {ref} is a volume id (vol_…) or its name. Every failure is one of ten codes.
+const V2_REF = '/v2/volumes/{ref}';
+const v2Err = (description: string): JSON => ({ description, ...ref('V2Error') });
+Object.assign(COMPONENTS, {
+  V2Error: {
+    type: 'object',
+    properties: {
+      error: { type: 'string' },
+      code: { type: 'string', enum: ['unauthenticated', 'forbidden', 'not_found', 'invalid_argument', 'already_exists', 'in_use', 'busy', 'quota_exceeded', 'unavailable', 'internal'] },
+      limit: { type: 'integer', description: 'quota_exceeded: the limit that applies.' },
+      requested: { type: 'integer', description: 'quota_exceeded: what the request would have needed.' },
+      path: { type: 'string', description: 'already_exists on an upload: the path that exists.' },
+      incomplete: { type: 'array', items: { type: 'string' }, description: 'invalid_argument on close: files still missing parts.' },
+    },
+    required: ['error', 'code'],
+  },
+  V2Volume: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' },
+      status: { type: 'string', enum: ['creating', 'ready', 'deleting', 'failed'] },
+      size_gib: { type: 'integer', minimum: 1 },
+      used_bytes: { type: ['integer', 'null'], description: 'Bytes stored, null until the volume has been measured.' },
+      created_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'status', 'size_gib', 'used_bytes', 'created_at'],
+    additionalProperties: false,
+  },
+  V2Mount: {
+    type: 'object',
+    properties: {
+      volume_id: { type: 'string' }, sandbox_id: { type: 'string' }, mount_path: { type: 'string' },
+      read_only: { type: 'boolean' }, sub_path: { type: 'string' },
+      status: { type: 'string', enum: ['attaching', 'attached', 'detaching', 'failed'] },
+    },
+    required: ['volume_id', 'sandbox_id', 'mount_path', 'read_only', 'sub_path', 'status'],
+    additionalProperties: false,
+  },
+  V2Snapshot: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: ['string', 'null'] }, volume_id: { type: 'string' },
+      status: { type: 'string', enum: ['creating', 'ready', 'deleting', 'failed'] }, created_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'volume_id', 'status', 'created_at'],
+    additionalProperties: false,
+  },
+  V2FileEntry: {
+    type: 'object',
+    properties: {
+      path: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory', 'symlink', 'other'] },
+      size: { type: 'integer', minimum: 0 }, mtime: { type: 'string' },
+    },
+    required: ['path', 'type', 'size', 'mtime'],
+    additionalProperties: false,
+  },
+  V2Upload: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, state: { type: 'string', enum: ['open', 'closing', 'closed', 'aborted', 'expired'] },
+      force: { type: 'boolean' }, expires_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'state', 'force', 'expires_at'],
+  },
+});
+
+Object.assign(REQUEST_BODIES, {
+  'POST /v2/volumes': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,64}$', description: 'Unique per organization, case-insensitive; must not start with vol_.' },
+      size_gib: { type: 'integer', minimum: 1, maximum: 8192, description: 'Defaults to the organization\'s default size. Omit with from_snapshot.' },
+      from_snapshot: { type: 'string', description: 'Create the volume from this snapshot (vsnap_…), with its source\'s size.' },
+      if_exists: { type: 'string', enum: ['error', 'return'], default: 'error', description: 'return: answer 200 with the existing volume of this name.' },
+    },
+    required: ['name'], additionalProperties: false,
+  },
+  [`PATCH ${V2_REF}`]: {
+    type: 'object',
+    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,64}$' }, size_gib: { type: 'integer', minimum: 1, maximum: 8192 } },
+    additionalProperties: false,
+  },
+  [`POST ${V2_REF}/mounts`]: {
+    type: 'object',
+    properties: {
+      sandbox_id: { type: 'string' }, mount_path: { type: 'string', description: 'Absolute guest path.' },
+      read_only: { type: 'boolean', default: false }, sub_path: { type: 'string', default: '', description: 'Mount only this directory of the volume.' },
+    },
+    required: ['sandbox_id', 'mount_path'], additionalProperties: false,
+  },
+  [`POST ${V2_REF}/files/copy`]: {
+    type: 'object',
+    properties: {
+      src_paths: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 1000 },
+      dst: { type: 'string', description: 'With several sources, or an existing directory: copy into it. Otherwise the new path.' },
+      recursive: { type: 'boolean', default: false },
+    },
+    required: ['src_paths', 'dst'], additionalProperties: false,
+  },
+  [`POST ${V2_REF}/snapshots`]: {
+    type: 'object', properties: { name: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,64}$', description: 'A repeated create with the same name returns the existing snapshot.' } },
+    additionalProperties: false,
+  },
+  [`POST ${V2_REF}/uploads`]: {
+    type: 'object', properties: { force: { type: 'boolean', default: false, description: 'Overwrite paths that already exist. Without it nothing is replaced.' } },
+    additionalProperties: false,
+  },
+  [`PUT ${V2_REF}/uploads/{id}/entries`]: {
+    type: 'string', format: 'binary',
+    description: 'A tar of regular files (each at most 64 MiB) and directories. Each file lands atomically. Requires Content-Length.',
+  },
+  [`PUT ${V2_REF}/uploads/{id}/parts`]: {
+    type: 'string', format: 'binary',
+    description: 'Part n of the file at path: bytes [n*32 MiB, min((n+1)*32 MiB, size)). Any order, in parallel.',
+  },
+});
+
+Object.assign(REQUEST_MEDIA_TYPES, {
+  [`PUT ${V2_REF}/uploads/{id}/entries`]: 'application/x-tar',
+  [`PUT ${V2_REF}/uploads/{id}/parts`]: 'application/octet-stream',
+});
+
+Object.assign(RESPONSE_MEDIA_TYPES, {
+  [`GET ${V2_REF}/files/content`]: { '200': 'application/octet-stream', '206': 'application/octet-stream' },
+});
+
+const v2Volumes = { type: 'object', properties: { volumes: { type: 'array', items: ref('V2Volume') } }, required: ['volumes'] };
+Object.assign(RESPONSES, {
+  'POST /v2/volumes': { '200': ref('V2Volume'), '201': ref('V2Volume'), '202': ref('V2Volume'), '409': v2Err('already_exists'), '413': v2Err('quota_exceeded'), '503': v2Err('unavailable') },
+  'GET /v2/volumes': { '200': v2Volumes },
+  [`GET ${V2_REF}`]: { '200': ref('V2Volume'), '404': v2Err('not_found') },
+  [`PATCH ${V2_REF}`]: { '200': ref('V2Volume'), '202': ref('V2Volume'), '409': v2Err('already_exists or busy'), '413': v2Err('quota_exceeded') },
+  [`DELETE ${V2_REF}`]: { '204': { type: 'null', description: 'Deleted, with its snapshots.' }, '202': ref('V2Volume'), '409': v2Err('in_use while mounted') },
+  [`GET ${V2_REF}/mounts`]: { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('V2Mount') } }, required: ['mounts'] } },
+  [`POST ${V2_REF}/mounts`]: { '200': ref('V2Mount'), '202': ref('V2Mount'), '409': v2Err('in_use or busy'), '413': v2Err('quota_exceeded') },
+  [`DELETE ${V2_REF}/mounts/{sandboxId}`]: { '204': { type: 'null' }, '202': ref('V2Mount') },
+  [`GET ${V2_REF}/files`]: { '200': { type: 'object', properties: { entries: { type: 'array', items: ref('V2FileEntry') } }, required: ['entries'] } },
+  [`GET ${V2_REF}/files/content`]: {
+    '200': { type: 'string', format: 'binary', description: 'Streamed file bytes with a strong ETag.' },
+    '206': { type: 'string', format: 'binary', description: 'The requested Range.' },
+    '412': v2Err('If-Match did not match: the file changed'),
+  },
+  [`DELETE ${V2_REF}/files`]: { '204': { type: 'null' }, '409': v2Err('in_use: a non-empty directory without recursive') },
+  [`POST ${V2_REF}/files/copy`]: { '204': { type: 'null' } },
+  [`POST ${V2_REF}/snapshots`]: { '200': ref('V2Snapshot'), '201': ref('V2Snapshot'), '202': ref('V2Snapshot'), '413': v2Err('quota_exceeded') },
+  [`GET ${V2_REF}/snapshots`]: { '200': { type: 'object', properties: { snapshots: { type: 'array', items: ref('V2Snapshot') } }, required: ['snapshots'] } },
+  [`DELETE ${V2_REF}/snapshots/{snapshotId}`]: { '204': { type: 'null' }, '202': ref('V2Snapshot') },
+  [`POST ${V2_REF}/uploads`]: { '201': ref('V2Upload'), '409': v2Err('busy'), '413': v2Err('quota_exceeded: the volume has no free writer') },
+  [`GET ${V2_REF}/uploads/{id}`]: {
+    '200': {
+      allOf: [ref('V2Upload'), {
+        type: 'object',
+        properties: { files: { type: 'array', items: { type: 'object', properties: {
+          path: { type: 'string' }, size: { type: 'integer' }, part_count: { type: 'integer' },
+          received_parts: { type: 'array', items: { type: 'integer' } }, completed: { type: 'boolean' },
+        }, required: ['path', 'size', 'part_count', 'received_parts', 'completed'] } } },
+        required: ['files'],
+      }],
+    },
+  },
+  [`PUT ${V2_REF}/uploads/{id}/entries`]: {
+    '200': { type: 'object', properties: { written: { type: 'integer' }, directories: { type: 'integer' }, bytes: { type: 'integer' } }, required: ['written', 'directories', 'bytes'] },
+    '409': v2Err('already_exists: names the path; nothing after it was written'),
+  },
+  [`PUT ${V2_REF}/uploads/{id}/parts`]: { '200': { type: 'object', properties: { sha256: { type: 'string' } }, required: ['sha256'] } },
+  [`POST ${V2_REF}/uploads/{id}/close`]: {
+    '200': { allOf: [ref('V2Upload'), { type: 'object', properties: { completed: { type: 'array', items: { type: 'string' } } }, required: ['completed'] }] },
+    '400': v2Err('invalid_argument: incomplete lists files missing parts'),
+    '409': v2Err('already_exists: names the path'),
+  },
+  [`DELETE ${V2_REF}/uploads/{id}`]: { '204': { type: 'null' } },
+});
+
+Object.assign(QUERY_PARAMS, {
+  'GET /v2/volumes': [q('name')],
+  [`DELETE ${V2_REF}/mounts/{sandboxId}`]: [q('mount_path')],
+  [`GET ${V2_REF}/files`]: [q('path'), q('recursive', 'boolean')],
+  [`GET ${V2_REF}/files/content`]: [q('path', 'string', true)],
+  [`DELETE ${V2_REF}/files`]: [q('path', 'string', true), q('recursive', 'boolean')],
+  [`PUT ${V2_REF}/uploads/{id}/parts`]: [q('path', 'string', true), q('n', 'integer', true), q('size', 'integer', true)],
+});
+
+Object.assign(HEADER_PARAMS, {
+  [`GET ${V2_REF}/files/content`]: [h('Range', false, { maxLength: 256 }), h('If-Match', false, { maxLength: 256 })],
+  [`PUT ${V2_REF}/uploads/{id}/parts`]: [h('x-pt-sha256', false, { pattern: '^[0-9a-fA-F]{64}$' })],
+});

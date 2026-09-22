@@ -1233,6 +1233,109 @@ class SandboxSecrets(BaseModel):
     secrets: list[AttachedSecret]
 
 
+class Code1(Enum):
+    unauthenticated = 'unauthenticated'
+    forbidden = 'forbidden'
+    not_found = 'not_found'
+    invalid_argument = 'invalid_argument'
+    already_exists = 'already_exists'
+    in_use = 'in_use'
+    busy = 'busy'
+    quota_exceeded = 'quota_exceeded'
+    unavailable = 'unavailable'
+    internal = 'internal'
+
+
+class V2Error(BaseModel):
+    error: str
+    code: Code1
+    limit: int | None = Field(None, description='quota_exceeded: the limit that applies.')
+    requested: int | None = Field(None, description='quota_exceeded: what the request would have needed.')
+    path: str | None = Field(None, description='already_exists on an upload: the path that exists.')
+    incomplete: list[str] | None = Field(None, description='invalid_argument on close: files still missing parts.')
+
+
+class Status1(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    deleting = 'deleting'
+    failed = 'failed'
+
+
+class V2Volume(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str
+    status: Status1
+    size_gib: conint(ge=1)
+    used_bytes: int | None = Field(..., description='Bytes stored, null until the volume has been measured.')
+    created_at: str
+
+
+class Status2(Enum):
+    attaching = 'attaching'
+    attached = 'attached'
+    detaching = 'detaching'
+    failed = 'failed'
+
+
+class V2Mount(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    volume_id: str
+    sandbox_id: str
+    mount_path: str
+    read_only: bool
+    sub_path: str
+    status: Status2
+
+
+class Status3(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    deleting = 'deleting'
+    failed = 'failed'
+
+
+class V2Snapshot(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    id: str
+    name: str | None
+    volume_id: str
+    status: Status3
+    created_at: str
+
+
+class V2FileEntry(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    path: str
+    type: Type7
+    size: conint(ge=0)
+    mtime: str
+
+
+class State19(Enum):
+    open = 'open'
+    closing = 'closing'
+    closed = 'closed'
+    aborted = 'aborted'
+    expired = 'expired'
+
+
+class V2Upload(BaseModel):
+    id: str
+    state: State19
+    force: bool
+    expires_at: str | None
+
+
 class SandboxState(BaseModel):
     id: str
     name: str | None
