@@ -4205,6 +4205,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// back wide open. loadAndResume applies it to the new TAP before CH
 			// runs.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The sandbox's own env, replayed by the control plane. A resume is a
+			// COLD BOOT: the guest's environment comes from the kernel cmdline this
+			// agent writes, and pendingEnvVars is in-memory and filled by
+			// sandbox.create. Without this a stopped sandbox comes back with none
+			// of what the caller set. Absent on an older CP, which reads as the
+			// pre-fix behaviour.
+			EnvVars map[string]string `json:"envVars,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Cell storage on the RESUME path, and it matters most when this host has
@@ -4222,15 +4229,33 @@ func handle(ctx context.Context, c hostCommand) {
 		// already running with the old environment — so a cell that must move
 		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
 		// says so.
+		//
+		// The caller's env FIRST and the managed storage settings ON TOP — the
+		// same order sandbox.create uses, and for the same reason: the runner
+		// reads its configuration from the environment, so a caller-set AWS_* or
+		// CELLD_ENDPOINT must not displace the gateway that scopes it to its
+		// org's prefix. This used to ASSIGN `managed`, which threw the caller's
+		// own env away on every resume.
+		startEnv := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
 			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {
-				envVarsMu.Lock()
-				pendingEnvVars[p.SandboxID] = managed
-				envVarsMu.Unlock()
+				if startEnv == nil {
+					startEnv = map[string]string{}
+				} else {
+					startEnv = cloneStringMap(startEnv)
+				}
+				for k, v := range managed {
+					startEnv[k] = v
+				}
 			}
+		}
+		if startEnv != nil {
+			envVarsMu.Lock()
+			pendingEnvVars[p.SandboxID] = startEnv
+			envVarsMu.Unlock()
 		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),

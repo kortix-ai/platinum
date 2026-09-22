@@ -1584,7 +1584,8 @@ func TestResumePreparesCellStorageBeforeTheDiskFetch(t *testing.T) {
 		`OrgID   string `,                      // …and the org
 		"cellRuntimeManagesStorage(p.Runtime)", // …and acts on it
 		"prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)",
-		"pendingEnvVars[p.SandboxID] = managed", // staged for the overlay writer
+		"for k, v := range managed {",            // …merged ON TOP of the caller's env
+		"pendingEnvVars[p.SandboxID] = startEnv", // …and staged for the overlay writer
 	} {
 		if !strings.Contains(block, want) {
 			t.Fatalf("sandbox.start no longer %q — a cell resumed on another host loses storage silently", want)
