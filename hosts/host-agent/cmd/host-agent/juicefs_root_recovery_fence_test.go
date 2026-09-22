@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A root-recovery incident is not a local matter: the control plane turns it
@@ -577,4 +578,91 @@ func TestJuiceFSRootRecoveryNeverFabricatesAGenerationFromAgentStart(t *testing.
 	if strings.Contains(observe, "juicefsRootMountState.generation = generation") {
 		t.Fatal("the supervisor adopts a first observed generation without reconciling persisted inventory")
 	}
+}
+
+// A systemctl that hangs says nothing about the mount unit. On 9/11 and 9/14 a
+// stalled `systemctl is-active` fenced two hosts whose mount units had been
+// active for days with zero restarts and an unchanged root generation. The
+// probe must answer "unknown" there, fall back to kernel-side proof, and only
+// consecutive definitive losses may reach a teardown.
+func TestJuiceFSHungSystemctlIsNotARootClientLoss(t *testing.T) {
+	const generation, replacement = "53\x000:48\x00fuse.juicefs", "57\x000:52\x00fuse.juicefs"
+	setup := func(t *testing.T, direct ...juicefsRootProbeClass) *juicefsSupervisorRig {
+		rig := newJuiceFSSupervisorRig(t)
+		oldTimeout, oldDirect := juicefsRootProbeSystemctlTimeout, juicefsRootMountDirectProbe
+		t.Cleanup(func() { juicefsRootProbeSystemctlTimeout, juicefsRootMountDirectProbe = oldTimeout, oldDirect })
+		juicefsRootProbeSystemctlTimeout = 20 * time.Millisecond
+		juicefsSystemctl = func(ctx context.Context, args ...string) error {
+			if len(args) > 0 && args[0] == "is-active" {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(60 * time.Second):
+					return nil
+				}
+			}
+			return errors.New("mount unit restart failed")
+		}
+		calls := 0
+		juicefsRootMountDirectProbe = func(string) (juicefsRootProbeClass, string) {
+			i := calls
+			calls++
+			if i >= len(direct) {
+				i = len(direct) - 1
+			}
+			if direct[i] == juicefsRootProbeLost {
+				return direct[i], "root mount is not connected"
+			}
+			return direct[i], ""
+		}
+		rig.script(juicefsProbeResult{generation: generation})
+		rig.setState(generation, false)
+		return rig
+	}
+
+	t.Run("healthy mount behind a hung systemctl never fences", func(t *testing.T) {
+		rig := setup(t, juicefsRootProbeHealthy)
+		before := juicefsMetricCounters.mountRecoveryAttempts.Load()
+		for i := 0; i < 6; i++ {
+			juicefsObserveRootMountGeneration()
+		}
+		if _, incidentID, recovering, fenced := rig.state(); fenced || recovering || incidentID != "" {
+			t.Fatalf("a hung systemctl fenced a healthy root client: fenced=%v recovering=%v incident=%q", fenced, recovering, incidentID)
+		}
+		rig.assertNoRecoveryRecords()
+		if got := juicefsMetricCounters.mountRecoveryAttempts.Load(); got != before {
+			t.Fatalf("a hung systemctl attempted %d mount recoveries", got-before)
+		}
+	})
+
+	t.Run("ENOTCONN still fences after three consecutive losses; unknown resets", func(t *testing.T) {
+		rig := setup(t,
+			juicefsRootProbeLost, juicefsRootProbeLost, juicefsRootProbeUnknown,
+			juicefsRootProbeLost, juicefsRootProbeLost, juicefsRootProbeLost)
+		for i := 0; i < 5; i++ {
+			juicefsObserveRootMountGeneration()
+			if _, _, _, fenced := rig.state(); fenced {
+				t.Fatalf("fenced after tick %d; an unknown probe must reset the run", i+1)
+			}
+		}
+		juicefsObserveRootMountGeneration()
+		if _, _, _, fenced := rig.state(); !fenced {
+			t.Fatal("three consecutive ENOTCONN observations left the host unfenced")
+		}
+		if n := len(rig.incidents()); n != 1 {
+			t.Fatalf("a dead client opened %d incidents, want exactly 1", n)
+		}
+	})
+
+	t.Run("a root generation change fences at once", func(t *testing.T) {
+		rig := setup(t, juicefsRootProbeHealthy)
+		rig.script(juicefsProbeResult{generation: replacement})
+		juicefsObserveRootMountGeneration()
+		if _, _, _, fenced := rig.state(); !fenced {
+			t.Fatal("a root generation change left the host unfenced")
+		}
+		if n := len(rig.incidents()); n != 1 {
+			t.Fatalf("a generation change opened %d incidents, want exactly 1", n)
+		}
+	})
 }
