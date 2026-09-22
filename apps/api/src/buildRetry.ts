@@ -286,7 +286,23 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // Narrow on purpose — it must name the vanished JAIL PATH. A resize2fs that
   // fails for any other reason (ENOSPC, a corrupt fs) is still a real failure
   // that cost a user their sandbox.
-  if (op === 'sandbox.create' || op === 'sandbox.restore_clone' || op === 'sandbox.fork') {
+  //
+  // START LOSES THE SAME RACE, and was not in this list. A stop writes
+  // stop-snap/stop-meta.json into the jail; a delete removes the jail; a start
+  // already queued behind both then reads a path that is gone:
+  //
+  //   read stop-meta: open /var/platinum/data/vms/sbx_.../stop-snap/stop-meta.json:
+  //   no such file or directory
+  //
+  // Prod 2026-09-22 21:36:51 — one preview box was created, exposed, stopped,
+  // started and deleted inside four seconds. delete and start were enqueued in
+  // the SAME second, delete ran first, and the start failed 20 s later against
+  // a directory that no longer existed. Nothing is broken: the sandbox was
+  // deliberately destroyed and nobody wanted it started. Exactly the omission
+  // the egress_policy note below describes — the arm covered the identical
+  // message for create since it was written, and start simply was not listed.
+  if (op === 'sandbox.create' || op === 'sandbox.restore_clone' || op === 'sandbox.fork'
+    || op === 'sandbox.start' || op === 'sandbox.resume') {
     if (/no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg)) return true;
   }
 

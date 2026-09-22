@@ -108,3 +108,55 @@ describe('a create whose sandbox was deleted while it was still building', () =>
     expect(isBenignCommandFailure('sandbox.exec', REAL)).toBe(false);
   });
 });
+
+// ── a START that lost the race to its own DELETE (prod 2026-09-22) ──────────
+//
+// The same shape as the create above, one op further along. A stop writes
+// stop-snap/stop-meta.json into the jail; a delete removes the jail; a start
+// already sitting in the queue behind both then reads a path that is gone.
+//
+// The whole life of the sandbox that produced this was four seconds:
+//
+//   21:36:47  create
+//   21:36:50  stop                      ok
+//   21:36:51  start   enqueued  ─┐  same second
+//   21:36:51  delete  enqueued  ─┘
+//   21:36:51  host.sandbox.delete.done  ok   ← delete ran first, wiped the jail
+//   21:37:11  host.sandbox.start.failed      ← start ran 20 s later
+//
+// One in seven days, and it needs a caller to issue start and delete inside the
+// same second — which the preview CI suite does on every run.
+describe('a start whose sandbox was deleted before the command ran', () => {
+  // Verbatim from the Better Stack page.
+  const REAL = 'read stop-meta: open /var/platinum/data/vms/'
+    + 'sbx_01M359XV97TH3WWJAZABYVY479/stop-snap/stop-meta.json: no such file or directory';
+
+  test('the verbatim production error is benign', () => {
+    expect(isBenignCommandFailure('sandbox.start', REAL)).toBe(true);
+  });
+
+  test('resume loses the identical race', () => {
+    expect(isBenignCommandFailure('sandbox.resume', REAL)).toBe(true);
+  });
+
+  test('a start that failed for a REAL reason still pages', () => {
+    // The line this must not cross. These cost a user a running box.
+    expect(isBenignCommandFailure('sandbox.start',
+      'boot cloud-hypervisor: exit status 1: Error booting VM')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.start',
+      'restore stop-snap: memory image truncated')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.start',
+      'no space left on device')).toBe(false);
+  });
+
+  test('"no such file" WITHOUT a sandbox jail path still pages', () => {
+    // A missing kernel is a broken host, not a cancelled start.
+    expect(isBenignCommandFailure('sandbox.start',
+      'open /var/platinum/data/kernels/vmlinux: no such file or directory')).toBe(false);
+  });
+
+  test('exec and archive are still never benign on this message', () => {
+    expect(isBenignCommandFailure('sandbox.exec', REAL)).toBe(false);
+    expect(isBenignCommandFailure('sandbox.archive', REAL)).toBe(false);
+  });
+});
