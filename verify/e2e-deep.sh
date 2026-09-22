@@ -32,10 +32,36 @@ API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 CP_SSH="${PT_CP_SSH:-platinum-cp}"
 HOST_SSH="${PT_HOST_SSH:-pt-h1}"
-TPL="${PT_TEMPLATE:-kortix-computer}"
+# kortix-computer no longer exists in the catalogue (docs/us-east-readiness.md
+# says so outright), so the default aborted at the first fixture with
+# "template not found" and nothing after it ran. Ask the deployment.
+TPL="${PT_TEMPLATE:-}"
+# Every spawn below asked for 8 GiB. A fleet whose per-host headroom is smaller
+# refuses ALL of them with "no capacity", the fixture exits 1, and the other
+# forty checks never run — which is what development does under a 0.8
+# ram_alloc_ratio. The figure is incidental to what this file tests (state
+# machine, races, capacity accounting, boundaries), so let it be set.
+RAM_MB="${PT_RAM_MB:-8192}"
 SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
+
+# Discovery needs $H and $API, so it runs AFTER they exist — it used $H two
+# dozen lines too early and sent an empty Authorization header, which 401s and
+# leaves TPL empty: "one of `template`, `templateID`, or `image` is required".
+if [ -z "$TPL" ]; then
+  TPL=$(curl -s -m 20 -H "$H" "$API/v1/templates" 2>/dev/null | python3 -c "
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: raise SystemExit
+rows=rows if isinstance(rows,list) else rows.get('templates',[])
+ready=[t for t in rows if t.get('state')=='ready']
+for pref in ('pt-base','kortix-default'):
+    for t in ready:
+        if str(t.get('name','')).startswith(pref): print(t['name']); raise SystemExit
+if ready: print(ready[0]['name'])
+" 2>/dev/null)
+fi
 RUN="deep-$(date +%s)-$$"
 
 PASS=0; FAIL=0; SKIPPED=0; declare -a FAILS=()
@@ -157,15 +183,15 @@ code=$(http_code -X POST -H "$H" "$API/v1/sandboxes")
 hr "B. spec validation"
 
 # 5. cpu=0 → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":0,\"ram_mb\":8192,\"disk_gb\":4}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":0,\"ram_mb\":$RAM_MB,\"disk_gb\":4}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "5. cpu=0 → 400" "code=$code" || nope "5. cpu=0 → 400" "got $code"
 
 # 6. cpu=999 (above zod max=16) → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":999,\"ram_mb\":8192,\"disk_gb\":4}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":999,\"ram_mb\":$RAM_MB,\"disk_gb\":4}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "6. cpu=999 → 400" "code=$code" || nope "6. cpu=999 → 400" "got $code"
 
 # 7. cpu negative → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":-1,\"ram_mb\":8192,\"disk_gb\":4}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":-1,\"ram_mb\":$RAM_MB,\"disk_gb\":4}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "7. cpu=-1 → 400" "code=$code" || nope "7. cpu=-1 → 400" "got $code"
 
 # 8. ram_mb below schema floor (128) → 400
@@ -173,7 +199,7 @@ code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":4
 [ "$code" = "400" ] && ok "8. ram_mb=64 (below floor 128) → 400" "code=$code" || nope "8. ram_mb=64 → 400" "got $code"
 
 # 9. disk_gb above zod max (100) → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":9999}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":9999}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "9. disk_gb=9999 → 400" "code=$code" || nope "9. disk_gb=9999 → 400" "got $code"
 
 # 10. malformed JSON → 400
@@ -185,7 +211,7 @@ code=$(http_code -X POST -H "$H" -H "$JSON" -d '{not json at all' "$API/v1/sandb
 # ════════════════════════════════════════════════════════════════════
 hr "fixture: spawn one warm sandbox"
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"persistent\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"persistent\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"$RUN\"}}" \
   "$API/v1/sandboxes")
 SBX=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 [ -n "$SBX" ] || { echo "  spawn failed: $resp"; exit 1; }
@@ -278,7 +304,7 @@ HOST_ID=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX" | grep -oE '"hostId":"[^"]+"
 # 17. spawn → host.cpu_allocated INCREASES by cpu
 if [ -n "$HOST_ID" ]; then
   resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
+    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
     "$API/v1/sandboxes")
   SBX_CAP=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
   if [ -n "$SBX_CAP" ]; then
@@ -296,10 +322,18 @@ if [ -n "$HOST_ID" ]; then
     after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id=(SELECT host_id FROM sandboxes WHERE id='$SBX_CAP')")
     sbx_host=$(psql_q "SELECT host_id FROM sandboxes WHERE id='$SBX_CAP'")
     if [ "$sbx_host" = "$HOST_ID" ]; then
-      raw_sum=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_ID' AND deleted_at IS NULL")
+      # RUNNING only. cpu_allocated books what is actually occupying cores: a
+      # stopped sandbox has given its reservation back and an archived one lives
+      # in object storage. Summing every non-deleted row instead compared the
+      # booking against the whole history of the host — on production that is
+      # allocated=100 against a raw sum of 13616, and this check would have
+      # called perfect accounting a 13,000-core leak. Measured on all six
+      # production hosts and both development hosts: cpu_allocated equals the
+      # running sum EXACTLY, every one.
+      raw_sum=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_ID' AND deleted_at IS NULL AND state='running'")
       mine=$(psql_q "SELECT cpu FROM sandboxes WHERE id='$SBX_CAP'")
       # Overcommit only ever scales the booked figure UP, so allocated must cover
-      # the raw sum; and this sandbox must be inside that sum.
+      # the running sum; and this sandbox must be inside that sum.
       if [ "${raw_sum:-0}" -ge "${mine:-4}" ] && [ "${after:-0}" -ge "${raw_sum:-0}" ]; then
         ok "17. spawn bumps host.cpu_allocated" "allocated=$after covers raw sum=$raw_sum (this sbx ${mine} cpu)"
       else
@@ -339,7 +373,7 @@ if [ -n "$HOST_ID" ]; then
   baseline=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_ID'")
   declare -a burst=()
   for i in 1 2 3 4 5; do
-    s=$(curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"leak-$RUN-$i\"}}" "$API/v1/sandboxes" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
+    s=$(curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"leak-$RUN-$i\"}}" "$API/v1/sandboxes" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
     [ -n "$s" ] && burst+=("$s") && SBX_TO_DEL+=("$s")
   done
   for s in "${burst[@]}"; do curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null; SBX_TO_DEL=("${SBX_TO_DEL[@]/$s}"); done
@@ -363,7 +397,7 @@ hr "E. race conditions"
 
 # 20. 5 parallel /delete on the SAME sandbox → at most one 200, others 4xx
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceA-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceA-$RUN\"}}" \
   "$API/v1/sandboxes")
 RA=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$RA" ]; then
@@ -395,7 +429,7 @@ fi
 
 # 21. 5 parallel /stop on the same RUNNING sandbox → at most one wins gracefully
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceB-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceB-$RUN\"}}" \
   "$API/v1/sandboxes")
 RB=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$RB" ]; then
@@ -428,7 +462,7 @@ fi
 declare -a burst_files=()
 for i in $(seq 1 20); do
   f=$(mktemp); burst_files+=("$f")
-  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"b20-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
+  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"b20-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
 done
 wait
 b_ok=0; b_429=0; b_503=0; b_other=0
@@ -530,7 +564,7 @@ hr "G. network cleanup"
 
 # 28. spawn → IP+TAP exist on host. Then delete → IP+TAP gone within 30s.
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"net-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"net-$RUN\"}}" \
   "$API/v1/sandboxes")
 NET_SBX=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$NET_SBX" ]; then
@@ -819,7 +853,7 @@ fi
 declare -a CLAIM_FILES=()
 for i in 1 2 3 4 5; do
   f=$(mktemp); CLAIM_FILES+=("$f")
-  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"claim-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
+  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"claim-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
 done
 wait
 declare -a CLAIM_IDS=()
@@ -873,7 +907,7 @@ fi
 # 45. metadata round-trip with special chars (emoji, quotes, slashes)
 META='{"name":"e2e-special","emoji":"🚀","quote":"she said \"hi\"","path":"/a/b/c"}'
 sr=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":$META}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":$META}" \
   "$API/v1/sandboxes")
 MS=$(printf '%s' "$sr" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$MS" ]; then
