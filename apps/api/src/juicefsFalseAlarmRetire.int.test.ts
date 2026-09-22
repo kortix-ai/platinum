@@ -65,8 +65,11 @@ async function seed(source: Local, peer: Local): Promise<{ lease: string; volume
   await p`DELETE FROM juicefs_filesystem_recovery_participants WHERE namespace = 'development'`;
   const lease = `jffr_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   for (const local of [source, peer]) {
+    // Captured with a complete transport manifest; the live envelope has since
+    // downgraded it to incomplete, exactly as a required incident may.
+    const live = { ...incident(local), rootTransportRecoveryManifestComplete: false };
     await p`UPDATE hosts SET state = 'ready', last_heartbeat = now(),
-              metadata = ${p.json({ juicefsRootRecoveryObservation: { observedAt: new Date().toISOString(), reported: true, incident: incident(local) } })}
+              metadata = ${p.json({ juicefsRootRecoveryObservation: { observedAt: new Date().toISOString(), reported: true, incident: live } })}
             WHERE id = ${local.host}`;
     await p`INSERT INTO juicefs_filesystem_recovery_participants (id, namespace, global_incident_id, recovery_lease_id, host_id,
               local_incident_id, local_previous_root_generation, local_root_generation, original_agent_generation,
@@ -74,7 +77,7 @@ async function seed(source: Local, peer: Local): Promise<{ lease: string; volume
               quota_recovery_count, root_transport_recovery_count, git_quota_recovery_count,
               quota_recovery_digest, root_transport_recovery_digest, git_quota_recovery_digest, bootstrap_config_fingerprint)
             VALUES (${`jffrp_${local.incident.slice(0, 20)}`}, 'development', ${source.incident}, ${lease}, ${local.host},
-              ${local.incident}, ${local.previous}, ${local.root}, '17', true, false, true, 1, 0, 0, ${ZERO}, ${ZERO}, ${ZERO}, ${ZERO})`;
+              ${local.incident}, ${local.previous}, ${local.root}, '17', true, true, true, 1, 0, 0, ${ZERO}, ${ZERO}, ${ZERO}, ${ZERO})`;
   }
   await p`INSERT INTO juicefs_filesystem_recovery_epochs (namespace, incident_id, source_host_id, lease_id, state,
             manual_required_at, manual_resolution, previous_root_generation, root_generation, agent_generation)

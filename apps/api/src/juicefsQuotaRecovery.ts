@@ -587,7 +587,7 @@ function participantRoundIdentity(row: typeof juicefsFilesystemRecoveryParticipa
   };
 }
 
-export function participantMatchesIncident(row: typeof juicefsFilesystemRecoveryParticipants.$inferSelect, incident: JuicefsFilesystemRecoveryIncident): boolean {
+function participantMatchesIncident(row: typeof juicefsFilesystemRecoveryParticipants.$inferSelect, incident: JuicefsFilesystemRecoveryIncident): boolean {
   return row.localIncidentId === incident.incidentId
     && row.localPreviousRootGeneration === incident.previousRootGeneration
     && row.localRootGeneration === incident.rootGeneration

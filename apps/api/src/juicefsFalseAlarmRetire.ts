@@ -32,7 +32,7 @@ import { hostCommands, hosts, juicefsFilesystemRecoveryEpochs, juicefsFilesystem
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { juicefsNamespace } from './juicefsEnvironment';
-import { lockAllFilesystemRecoveryOrgs, participantMatchesIncident, releaseQuotaRecoveryAttachmentLeases, validFilesystemIncident, type JuicefsFilesystemRecoveryIncident } from './juicefsQuotaRecovery';
+import { lockAllFilesystemRecoveryOrgs, releaseQuotaRecoveryAttachmentLeases, validFilesystemIncident, type JuicefsFilesystemRecoveryIncident } from './juicefsQuotaRecovery';
 
 export const JUICEFS_FALSE_ALARM_RETIRE_OP = 'volume.juicefs_root_recovery_false_alarm_retire';
 export const JUICEFS_FALSE_ALARM_RETIRED = 'false_alarm_retired';
@@ -53,6 +53,22 @@ export type JuicefsFalseAlarmRetireResult = {
   lease_id: string;
   participants: Array<{ host_id: string; incident_id: string; retire: 'not_requested' | 'pending' | 'acknowledged' | 'refused'; command_id: string | null }>;
 };
+
+/** The host still reports this participant's incident with the same identity
+ * and the same quota/Git child manifests the retire command will bind. The
+ * manifest-completeness flags are deliberately not compared: a required
+ * envelope may later downgrade its transport flag to incomplete, and the host
+ * refuses the retire itself if any transport record is outstanding. */
+function reportsSameIncident(participant: Participant, reported: JuicefsFilesystemRecoveryIncident): boolean {
+  return reported.incidentId === participant.localIncidentId
+    && reported.previousRootGeneration === participant.localPreviousRootGeneration
+    && reported.rootGeneration === participant.localRootGeneration
+    && reported.agentGeneration === participant.originalAgentGeneration
+    && reported.quotaRecoveryCount === participant.quotaRecoveryCount
+    && reported.quotaRecoveryDigest === participant.quotaRecoveryDigest
+    && reported.gitQuotaRecoveryCount === participant.gitQuotaRecoveryCount
+    && reported.gitQuotaRecoveryDigest === participant.gitQuotaRecoveryDigest;
+}
 
 function retireOperationId(leaseId: string, participant: Participant): string {
   return `${leaseId}-false-alarm-${participant.id}`;
@@ -176,7 +192,7 @@ async function admitRetire(input: { incidentId: string; hostId: string; expected
     if (!host || host.state !== 'ready' || !fresh(host.lastHeartbeat) || observation?.reported !== true || !fresh(observation?.observedAt)) {
       return refuse('juicefs_recovery_host_stale', 'the incident host has no fresh authenticated heartbeat');
     }
-    if (!reported || !validFilesystemIncident(reported) || !participantMatchesIncident(target, reported)) {
+    if (!reported || !validFilesystemIncident(reported) || !reportsSameIncident(target, reported)) {
       return refuse('juicefs_recovery_incident_changed', 'the host no longer reports exactly this incident');
     }
     const commandId = await enqueueHostCommand({ hostId: target.hostId, sandboxId: null, op: JUICEFS_FALSE_ALARM_RETIRE_OP, payload: {
