@@ -337,6 +337,10 @@ func juicefsGatewayDeclaredLength(r *http.Request) (int64, error) {
 }
 
 func juicefsFileGatewayServe(w http.ResponseWriter, r *http.Request, c juicefsConfig, orgID, volumeID, op string) {
+	if juicefsGatewayLifecycleOps[op] {
+		juicefsGatewayLifecycleServe(w, r, c, orgID, volumeID, op)
+		return
+	}
 	liveFD, err := juicefsGatewayOpenLive(c, orgID, volumeID)
 	if err != nil {
 		writeGatewayError(w, err)
@@ -571,6 +575,9 @@ func juicefsGatewayServeAt(w http.ResponseWriter, r *http.Request, liveFD int, o
 
 	case "mpu-create", "mpu-part", "mpu-complete", "mpu-abort":
 		juicefsGatewayMultipartServe(w, r, liveFD, op, &owner)
+
+	default:
+		juicefsGatewayV3Serve(w, r, liveFD, op, &owner)
 	}
 }
 
@@ -724,6 +731,7 @@ const (
 type juicefsGatewayArchiveJob struct {
 	parentFD int
 	name     string
+	rel      string // volume-relative path, for a refusal that names it
 	data     []byte
 }
 

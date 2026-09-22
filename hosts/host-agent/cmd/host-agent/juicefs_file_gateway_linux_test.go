@@ -343,3 +343,203 @@ func TestJuiceFSFileGatewayMultipart(t *testing.T) {
 	}
 	e.assertOutsideUntouched(t)
 }
+
+// Every wire-3 operation stays below the pinned live directory: traversal and
+// reserved names are refused, a planted link is never followed, and nothing
+// outside is read or written.
+func TestJuiceFSFileGatewayV3Confinement(t *testing.T) {
+	e := newGatewayEnv(t)
+	const batch = "vbu_01J9Z3K4M5N6P7Q8R9S0T1V2W3"
+	if err := os.Symlink(filepath.Join(e.outside, "secret"), filepath.Join(e.live, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(e.outside, filepath.Join(e.live, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(e.live, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.live, "d/f"), []byte("inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jsonBody := func(v any) []byte { b, _ := json.Marshal(v); return b }
+	bq := func(kv ...string) url.Values {
+		q := url.Values{"upload": {batch}}
+		for i := 0; i+1 < len(kv); i += 2 {
+			q.Set(kv[i], kv[i+1])
+		}
+		return q
+	}
+	tarOf := func(name string, typ byte) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: typ, Size: 1, Mode: 0o644, Linkname: e.outside})
+		if typ == tar.TypeReg {
+			_, _ = tw.Write([]byte("x"))
+		}
+		_ = tw.Close()
+		return buf.Bytes()
+	}
+	for _, bad := range []string{"../outside/secret", "a/../../outside/secret", "/etc/passwd", "./x", "a//b", ".pt-upload-x", ".pt-mpu-x", "d/.pt-mpu-" + batch} {
+		for _, c := range []struct {
+			method, op string
+			q          url.Values
+			body       []byte
+		}{
+			{http.MethodGet, "ls", p(bad), nil},
+			{http.MethodGet, "read", p(bad), nil},
+			{http.MethodDelete, "rm", p(bad), nil},
+			{http.MethodPost, "cp", nil, jsonBody(map[string]any{"sources": []string{bad}, "destination": "copied"})},
+			{http.MethodPost, "cp", nil, jsonBody(map[string]any{"sources": []string{"d/f"}, "destination": bad})},
+			{http.MethodPut, "entries", bq(), tarOf(bad, tar.TypeReg)},
+			{http.MethodPut, "part", bq("path", bad, "offset", "0", "size", "1"), []byte("x")},
+			{http.MethodPost, "close", bq(), jsonBody(map[string]any{"files": []map[string]any{{"path": bad, "size": 1}}})},
+			{http.MethodPost, "abort", bq(), jsonBody(map[string]any{"paths": []string{bad}})},
+		} {
+			if c.op == "entries" && bad == "./x" {
+				continue // a leading "./" is ordinary tar spelling for "x"
+			}
+			if code, out := e.do(t, c.method, c.op, c.q, c.body); code != http.StatusBadRequest {
+				t.Errorf("%s %q: status %d %v, want 400", c.op, bad, code, out)
+			}
+		}
+	}
+	// Through a planted link: refused, never followed.
+	for _, c := range []struct {
+		method, op string
+		q          url.Values
+		body       []byte
+	}{
+		{http.MethodGet, "read", p("link"), nil},
+		{http.MethodGet, "read", p("dirlink/secret"), nil},
+		{http.MethodGet, "ls", p("dirlink/secret"), nil},
+		{http.MethodDelete, "rm", p("dirlink/secret"), nil},
+		{http.MethodPost, "cp", nil, jsonBody(map[string]any{"sources": []string{"link"}, "destination": "stolen"})},
+		{http.MethodPost, "cp", nil, jsonBody(map[string]any{"sources": []string{"dirlink/secret"}, "destination": "stolen"})},
+		{http.MethodPost, "cp", nil, jsonBody(map[string]any{"sources": []string{"d/f"}, "destination": "dirlink/planted"})},
+		{http.MethodPut, "entries", bq(), tarOf("dirlink/planted", tar.TypeReg)},
+		{http.MethodPut, "entries", bq(), tarOf("evil", tar.TypeSymlink)},
+		{http.MethodPut, "part", bq("path", "dirlink/planted", "offset", "0", "size", "1"), []byte("x")},
+		{http.MethodPost, "close", bq(), jsonBody(map[string]any{"files": []map[string]any{{"path": "dirlink/secret", "size": 11}}})},
+	} {
+		code, out := e.do(t, c.method, c.op, c.q, c.body)
+		if code < 400 {
+			t.Errorf("%s %v: status %d %v, want a refusal", c.op, c.q, code, out)
+		}
+	}
+	// A recursive listing reports the links as links and does not descend.
+	code, out := e.do(t, http.MethodGet, "ls", url.Values{"path": {""}, "recursive": {"1"}}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("ls -r: %d %v", code, out)
+	}
+	for _, raw := range out["entries"].([]any) {
+		entry := raw.(map[string]any)
+		if strings.HasPrefix(entry["path"].(string), "dirlink/") || strings.HasPrefix(entry["path"].(string), "link/") {
+			t.Errorf("listing descended through a link: %v", entry)
+		}
+		if (entry["path"] == "link" || entry["path"] == "dirlink") && entry["type"] != "symlink" {
+			t.Errorf("link reported as %v", entry["type"])
+		}
+	}
+	// A recursive copy of a tree holding links copies no link target.
+	if err := os.Symlink(e.outside, filepath.Join(e.live, "d/inner")); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.do(t, http.MethodPost, "cp", nil, jsonBody(map[string]any{"sources": []string{"d"}, "destination": "d2", "recursive": true})); code != http.StatusOK {
+		t.Fatalf("cp -r: %d %v", code, out)
+	}
+	if _, err := os.Lstat(filepath.Join(e.live, "d2/inner")); !os.IsNotExist(err) {
+		t.Fatalf("recursive copy reproduced a link: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.live, "d2/f")); string(b) != "inside" {
+		t.Fatalf("recursive copy: %q", b)
+	}
+	// Removing a link removes the link, never its target; the root is refused.
+	if code, _ := e.do(t, http.MethodDelete, "rm", url.Values{"path": {"dirlink"}, "recursive": {"1"}}, nil); code != http.StatusOK {
+		t.Fatalf("rm dirlink: %d", code)
+	}
+	if code, _ := e.do(t, http.MethodDelete, "rm", url.Values{"path": {""}, "recursive": {"1"}}, nil); code != http.StatusBadRequest {
+		t.Fatalf("rm root: %d", code)
+	}
+	e.assertOutsideUntouched(t)
+	e.assertNoTemp(t)
+}
+
+// An upload without force never replaces an existing path, and a large file
+// appears only at close, whole, in one rename.
+func TestJuiceFSFileGatewayBatchCreateOnlyAndAtomicClose(t *testing.T) {
+	e := newGatewayEnv(t)
+	const batch = "vbu_01J9Z3K4M5N6P7Q8R9S0T1V2W4"
+	if err := os.WriteFile(filepath.Join(e.live, "keep.txt"), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.live, "big.bin"), []byte("old big"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q := func(force bool, kv ...string) url.Values {
+		v := url.Values{"upload": {batch}}
+		if force {
+			v.Set("force", "1")
+		}
+		for i := 0; i+1 < len(kv); i += 2 {
+			v.Set(kv[i], kv[i+1])
+		}
+		return v
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, f := range []struct{ name, body string }{{"new.txt", "fresh"}, {"keep.txt", "clobbered"}} {
+		_ = tw.WriteHeader(&tar.Header{Name: f.name, Typeflag: tar.TypeReg, Size: int64(len(f.body)), Mode: 0o644})
+		_, _ = tw.Write([]byte(f.body))
+	}
+	_ = tw.Close()
+	code, out := e.do(t, http.MethodPut, "entries", q(false), buf.Bytes())
+	if code != http.StatusConflict || out["code"] != "already_exists" || out["path"] != "keep.txt" {
+		t.Fatalf("entries onto an existing path: %d %v", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.live, "keep.txt")); string(b) != "original" {
+		t.Fatalf("create-only entries replaced a file: %q", b)
+	}
+	// Two parts of a new big.bin, in reverse order.
+	data := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	half := len(data) / 2
+	size := strconv.Itoa(len(data))
+	for _, part := range []struct {
+		off  int
+		body []byte
+	}{{half, data[half:]}, {0, data[:half]}} {
+		if code, out := e.do(t, http.MethodPut, "part", q(false, "path", "big.bin", "offset", strconv.Itoa(part.off), "size", size), part.body); code != http.StatusOK {
+			t.Fatalf("part at %d: %d %v", part.off, code, out)
+		}
+		// Until close the target is exactly what it was.
+		if b, _ := os.ReadFile(filepath.Join(e.live, "big.bin")); string(b) != "old big" {
+			t.Fatalf("a part changed the target before close: %q", b)
+		}
+	}
+	files := map[string]any{"files": []map[string]any{{"path": "big.bin", "size": len(data)}}}
+	body, _ := json.Marshal(files)
+	code, out = e.do(t, http.MethodPost, "close", q(false), body)
+	if code != http.StatusConflict || out["code"] != "already_exists" || out["path"] != "big.bin" {
+		t.Fatalf("close onto an existing path without force: %d %v", code, out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.live, "big.bin")); string(b) != "old big" {
+		t.Fatalf("create-only close replaced a file: %q", b)
+	}
+	// With force the whole new file replaces the old one in one rename; a
+	// replayed close is answered as done.
+	for i := 0; i < 2; i++ {
+		if code, out := e.do(t, http.MethodPost, "close", q(true), body); code != http.StatusOK {
+			t.Fatalf("close %d with force: %d %v", i, code, out)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.live, "big.bin")); !bytes.Equal(b, data) {
+		t.Fatalf("closed file differs (len %d)", len(b))
+	}
+	entries, _ := os.ReadDir(e.live)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), juicefsGatewayMultipartPrefix) || strings.HasPrefix(entry.Name(), juicefsGatewayTempPrefix) {
+			t.Fatalf("staging left behind: %s", entry.Name())
+		}
+	}
+	e.assertOutsideUntouched(t)
+}
