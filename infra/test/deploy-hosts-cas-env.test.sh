@@ -69,6 +69,8 @@ esac
 grep -Fq 'apply-host-cas-env.sh' "$DEPLOY" || {
   echo 'deploy-hosts does not apply the CAS codec; it would drift back to unset' >&2; exit 1; }
 grep -Fq 'PT_CAS_CODEC' "$DEPLOY" || { echo 'no per-lane codec selector in deploy-hosts' >&2; exit 1; }
+grep -Fq "cas_codec='\${PT_CAS_CODEC:-zstd}'" "$DEPLOY" || {
+  echo 'deploy-hosts no longer defaults to zstd; a roll without the lane variable writes raw' >&2; exit 1; }
 grep -Fq 'GATE FAIL: PT_CAS_COMPRESS' "$DEPLOY" || {
   echo 'deploy-hosts applies the codec without gating that it landed' >&2; exit 1; }
 
@@ -77,6 +79,8 @@ grep -Fq 'GATE FAIL: PT_CAS_COMPRESS' "$DEPLOY" || {
 # be edited and never rolled, which is the same silent-no-op failure this whole
 # script exists to prevent.
 WF="$ROOT/.github/workflows/deploy-hosts.yml"
+grep -Fq 'PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}' "$WF" || {
+  echo 'deploy-hosts.yml does not forward the lane codec; the per-lane override is dead' >&2; exit 1; }
 for p in 'infra/scripts/apply-host-cas-env.sh' 'infra/test/deploy-hosts-cas-env.test.sh'; do
   grep -Fq "$p" "$WF" || {
     echo "deploy-hosts.yml does not watch $p; changing it alone would never roll" >&2

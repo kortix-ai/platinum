@@ -243,7 +243,7 @@ for H in "${HOSTS[@]}"; do
     set -e
     volume_carrier='$remote_volume_env'
     volume_mode='$VOLUME_ENV_MODE'
-    cas_codec='${PT_CAS_CODEC:-raw}'
+    cas_codec='${PT_CAS_CODEC:-zstd}'
     juicefs_carrier='$remote_juicefs_env'
     # Interpolate the caller-selected lane once, outside the remote shell's
     # environment. Every JuiceFS mutation below is then explicitly confined to
@@ -311,7 +311,8 @@ for H in "${HOSTS[@]}"; do
     # CAS chunk codec. Written explicitly on every roll so the value can never
     # be ambient: codec.go treats anything it does not recognise as raw, so an
     # absent or misspelled key is a silent no-op rather than a visible error.
-    # Default stays raw; the rollout flips PT_CAS_CODEC per lane.
+    # Default is zstd; every reader decodes both formats. PT_CAS_CODEC=raw
+    # (the lane's GitHub variable) turns new uploads back to uncompressed.
     sudo /opt/platinum/infra/scripts/apply-host-cas-env.sh \"\$cas_codec\" /etc/platinum/host.env
     codec_now=\$(sudo sed -n 's/^PT_CAS_COMPRESS=//p' /etc/platinum/host.env | tail -1)
     mode=\$(sudo stat -c '%a' /etc/platinum/host.env)

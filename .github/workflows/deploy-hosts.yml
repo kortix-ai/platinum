@@ -402,6 +402,7 @@ jobs:
           PT_HOST_JUICEFS_ENV_FILE: ${{ steps.juicefs-config.outputs.path }}
           PT_HOST_DEPLOY_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
           PT_HOST_DEPLOY_BRANCH: ${{ github.ref_name }}
+          PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
           # The gateway is never armed by this normal rollout. Its v0/null
           # state is itself a post-restart gate; a separately reviewed canary
           # workflow must provide an exact host-scoped root-owned change first.
