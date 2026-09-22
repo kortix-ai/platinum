@@ -54,6 +54,8 @@ import { startJuicefsParkedVolumeNotices } from './juicefsParkedRecovery';
 import { providersRoute } from './api/providers';
 import { volumesRoute, juicefsVolumeOperationsRoute } from './api/volumes';
 import { juicefsGitWorkspacesRoute } from './api/juicefsGitWorkspaces';
+import { volumesV2Route } from './api/v2/volumes';
+import { v2ErrorEnvelope } from './api/v2/volumeErrors';
 import { sharedVolumeWriteGatewayMetricSnapshot } from './sharedVolumeWriteGateway';
 import { secretsRoute } from './api/secrets';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
@@ -1734,7 +1736,11 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
 
+// /v2 answers in its own closed error set; this outermost wrapper rewrites
+// whatever the shared gates below answer before a v2 handler runs.
+app.use('/v2/*', v2ErrorEnvelope);
 app.use('/v1/*', authMiddleware);
+app.use('/v2/*', authMiddleware);
 
 // Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
 // and the spend gate (so the gate's 402 denials are captured as status
@@ -1742,6 +1748,7 @@ app.use('/v1/*', authMiddleware);
 // call gets a generic `unaudited_mutation` row — new endpoints can't
 // silently skip auditing. See src/audit.ts for the skip rules.
 app.use('/v1/*', auditSafetyNet);
+app.use('/v2/*', auditSafetyNet);
 
 // Spend-limit gate. When an org is over its hard usage limit, refuse
 // spend-INCREASING requests (POST/PUT/PATCH) with 402. Deliberately NOT a
@@ -1763,7 +1770,7 @@ const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
 // exactly the member this allowlist exists to rescue.
 // Both allowlists live in writeGatePolicy.ts so they can be asserted without
 // booting the control plane. See that module for why each entry is there.
-app.use('/v1/*', async (c: any, next: any) => {
+const writeGate = async (c: any, next: any) => {
   const method = c.req.method;
   const auth = c.get('auth') as AuthCtx | undefined;
   // Per-org mutation ceiling. The only layer here that constrains an
@@ -1845,7 +1852,9 @@ app.use('/v1/*', async (c: any, next: any) => {
     }, 402);
   }
   return next();
-});
+};
+app.use('/v1/*', writeGate);
+app.use('/v2/*', writeGate);
 
 // API-key scope gate. Only user-minted pt_live_ keys carry a scope set (see
 // scopes.ts); this enforces it on the resource route groups (sandboxes /
@@ -1854,7 +1863,7 @@ app.use('/v1/*', async (c: any, next: any) => {
 // key (default ['*']) is unaffected and there is NO regression. A scoped key may
 // still read its own identity (GET /v1/auth/me), but account-level routes
 // (billing/org/admin/audit/key-management) require full access.
-app.use('/v1/*', async (c: any, next: any) => {
+const scopeGate = async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
   // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
@@ -1909,7 +1918,9 @@ app.use('/v1/*', async (c: any, next: any) => {
     code: 'insufficient_scope',
     required: resource ? `${resource}:${action}` : '*',
   }, 403);
-});
+};
+app.use('/v1/*', scopeGate);
+app.use('/v2/*', scopeGate);
 
 app.use('/internal/*', authMiddleware);
 // /internal/* must additionally be an operator or a positively confined
@@ -2002,6 +2013,10 @@ app.route('/v1', juicefsGitWorkspacesRoute);
 app.use('/v1/volume-operations', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/volume-operations/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/volume-operations', juicefsVolumeOperationsRoute);
+// Volumes v2: one JuiceFS-backed volume type. Behind the same master flag.
+app.use('/v2/volumes', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v2/volumes/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/v2/volumes', volumesV2Route);
 // Org secrets — a TOP-LEVEL namespace on purpose, never a subtree of
 // /v1/sandboxes. sandboxesRoute is mounted by four dispatch planes and two of
 // them (the apps rollout loopback and the apps route loopback) run no scope
@@ -3280,7 +3295,7 @@ let bootOpenApiJSON: string | null = null;
 // Feature-flagged namespaces are OMITTED from the spec (+ generated SDKs) when
 // their flag is off — a disabled feature is invisible, not merely 404.
 const hiddenApiPrefixes = (): string[] => [
-  ...(cfgBool(K.VOLUMES_ENABLED) ? [] : ['/v1/volumes']),
+  ...(cfgBool(K.VOLUMES_ENABLED) ? [] : ['/v1/volumes', '/v2/volumes']),
   // The Local endpoints remain available under the master gate. Direct object
   // file operations exist only for Shared Volumes and disappear from the
   // generated contract when the global rollout gate is off.
