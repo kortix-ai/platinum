@@ -33,7 +33,7 @@
 
 import { db } from './db/client';
 import { sandboxes, templates, hosts } from './db/schema';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, sql, notInArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { scheduleOnHost, releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
@@ -77,7 +77,28 @@ type ProbeRow = {
   ram_mb: number;
   disk_gb: number;
   age_ms: number;
+  template_id: string;
+  error_message: string | null;
 };
+
+// A probe that dies because the TEMPLATE's published objects are gone says
+// nothing about the host. PROD 2026-09-22: node-1 came back from 'lost' and
+// failed six probes in a row with "cas.materialize manifest read: The specified
+// key does not exist." — the smallest ready template's manifest was missing
+// from S3, so every probe on every host would have failed the same way and the
+// host stayed cordoned for no host-side reason.
+const TEMPLATE_FAULT = /manifest read|NoSuchKey|specified key does not exist|no such key/i;
+
+// Templates that produced a TEMPLATE_FAULT, skipped by the selector until the
+// entry expires. In-process only: a CP restart re-tries them once, which costs
+// one probe, not a false cordon.
+const TEMPLATE_SKIP_MS = 6 * 60 * 60_000;
+const skippedTemplates = new Map<string, number>();
+
+function activeSkips(now = Date.now()): string[] {
+  for (const [id, until] of skippedTemplates) if (until <= now) skippedTemplates.delete(id);
+  return [...skippedTemplates.keys()];
+}
 
 // Tear a probe down: stop the guest, free the reservation, tombstone the row.
 // Best-effort by design — if the delete command never lands, the orphan reaper
@@ -159,10 +180,25 @@ async function failHost(hostId: string, probeId: string, why: string): Promise<v
   });
 }
 
+// The probe template, not the host, is broken: skip that template, take the
+// attempt back so the host is re-probed with another template on the next
+// pass instead of after RETRY_BACKOFF_MS, and do not count a failure.
+async function discardTemplateFault(p: ProbeRow): Promise<void> {
+  skippedTemplates.set(p.template_id, Date.now() + TEMPLATE_SKIP_MS);
+  console.warn(`[probation] probe ${p.id} on ${p.host_id} failed on template ${p.template_id}, not the host `
+    + `(${(p.error_message ?? '').slice(0, 200)}) — skipping that template and re-probing`);
+  await teardownProbe(p);
+  await db.execute(sql`
+    UPDATE ${hosts}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) - 'probationAttemptAt'
+     WHERE id = ${p.host_id}
+       AND COALESCE(metadata->>'cordonReason', '') = 'probation'`);
+}
+
 // Evaluate probes already in flight.
 async function evaluateInFlight(): Promise<void> {
   const probes = await db.execute(sql`
-    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb,
+    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.template_id, s.error_message,
            (extract(epoch from now() - s.created_at) * 1000)::bigint AS age_ms
       FROM ${sandboxes} s
      WHERE s.deleted_at IS NULL
@@ -173,6 +209,7 @@ async function evaluateInFlight(): Promise<void> {
       id: raw.id, host_id: raw.host_id, state: raw.state,
       cpu: Number(raw.cpu), ram_mb: Number(raw.ram_mb), disk_gb: Number(raw.disk_gb),
       age_ms: Number(raw.age_ms),
+      template_id: raw.template_id, error_message: raw.error_message ?? null,
     };
     if (p.state === 'running') {
       await passHost(p.host_id, p.id, p.age_ms);
@@ -181,6 +218,10 @@ async function evaluateInFlight(): Promise<void> {
     }
     // Terminal failure states from the create path.
     if (p.state === 'failed-start' || p.state === 'failed' || p.state === 'error') {
+      if (p.error_message && TEMPLATE_FAULT.test(p.error_message)) {
+        await discardTemplateFault(p);
+        continue;
+      }
       await failHost(p.host_id, p.id, `probe sandbox reached state '${p.state}'`);
       await teardownProbe(p);
       continue;
@@ -221,10 +262,24 @@ async function startVerifications(): Promise<void> {
   // Smallest ready chunked template in the fleet: the cheapest full exercise of
   // S3 → CAS → local rootfs → boot. It must have a manifest, or the host-agent's
   // CAS materializer is bypassed entirely and the probe proves nothing about
-  // the subsystem that actually failed.
+  // the subsystem that actually failed. 'ready' alone does not prove the
+  // manifest is still in the bucket, so a template another host created a
+  // running sandbox from in the last week ranks first; size breaks ties.
+  const skip = activeSkips();
   const [tpl] = await db.select().from(templates)
-    .where(and(eq(templates.state, 'ready'), sql`${templates.manifestS3Key} IS NOT NULL`))
-    .orderBy(sql`COALESCE(total_size_bytes, 9223372036854775807) ASC`)
+    .where(and(
+      eq(templates.state, 'ready'),
+      sql`${templates.manifestS3Key} IS NOT NULL`,
+      skip.length ? notInArray(templates.id, skip) : undefined,
+    ))
+    .orderBy(
+      sql`EXISTS (SELECT 1 FROM ${sandboxes} s
+                   WHERE s.template_id = ${templates.id}
+                     AND s.state = 'running' AND s.deleted_at IS NULL
+                     AND s.org_id <> ${PROBATION_ORG_ID}
+                     AND s.created_at > now() - interval '7 days') DESC`,
+      sql`COALESCE(total_size_bytes, 9223372036854775807) ASC`,
+    )
     .limit(1);
   if (!tpl) {
     console.warn('[probation] no chunked ready template available — cannot verify any host');
