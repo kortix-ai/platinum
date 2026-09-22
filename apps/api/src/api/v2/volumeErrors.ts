@@ -11,7 +11,6 @@
 import { ZodError } from 'zod';
 import { JuicefsVolumeLimitError } from '../../juicefsVolumeQuota';
 import { JuicefsFilesystemRecoveryFenceError } from '../../juicefsVolumeOperations';
-import { SharedVolumePathError } from '../../sharedVolumeStorage';
 
 export const V2_ERROR_STATUS = {
   unauthenticated: 401,
@@ -151,7 +150,6 @@ export function toV2Error(error: unknown): V2Error {
   if (error instanceof JuicefsVolumeLimitError) return v2ErrorFromLimit(error);
   // Every recovery fence reads the same to a caller: not now, try again.
   if (error instanceof JuicefsFilesystemRecoveryFenceError) return v2.unavailable();
-  if (error instanceof SharedVolumePathError) return v2.invalid(error.message);
   if (error instanceof ZodError) {
     const issue = error.issues[0];
     return v2.invalid(issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'invalid request body');
