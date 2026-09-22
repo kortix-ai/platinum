@@ -19,6 +19,8 @@ name: Tests
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
+#   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
+#          Caddy sandbox edge. 48 suites, of which CI ran one.
 #   test-guards — fast repo grep: fails on committed focused tests
 #          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
 # Each test job tees its output to a log and uploads it as an artifact on
@@ -392,6 +394,47 @@ jobs:
         with:
           name: web-test-logs
           path: ${{ runner.temp }}/web-tests.log
+          retention-days: 14
+
+  # infra/test holds 48 shell suites over the deploy scripts, the host
+  # installers and the Caddy sandbox edge, and CI ran exactly ONE of them
+  # (secret-gate, from secret-scan.yml). The other 47 were dead letters: the
+  # sandbox-edge suite asserted that a main Caddyfile serving the bare wildcard
+  # should be left alone, which skipped the *.<region>.<domain> blocks entirely
+  # — staging served *.sbx-staging.platinum.dev while every regional preview URL
+  # answered "tlsv1 alert internal error", and no run could have said so. Same
+  # hole as cli and web-unit above, third instance.
+  # Each suite exits nonzero on a failed claim; the loop reports every file and
+  # fails the job if any did, so one red suite cannot hide behind the others.
+  infra-sh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # Some suites drive `bun test` or a bun runner; pinned like every other job.
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: infra shell suites
+        run: |
+          set -o pipefail
+          {
+            ok=0; bad=0; failed=""
+            for f in infra/test/*.test.sh; do
+              printf '\n=== %s ===\n' "$f"
+              # </dev/null: at least one suite reads stdin (deploy-cache-nodes
+              # blocks forever on an inherited one) and no suite needs input.
+              if bash "$f" </dev/null; then printf 'OK   %s\n' "$f"; ok=$((ok+1))
+              else rc=$?; printf 'FAIL %s (exit %s)\n' "$f" "$rc"; bad=$((bad+1)); failed="$failed $f"; fi
+            done
+            printf '\ninfra shell suites: %s passed, %s failed\n' "$ok" "$bad"
+            [ "$bad" -eq 0 ] || { printf 'failed:%s\n' "$failed"; exit 1; }
+          } 2>&1 | tee "$RUNNER_TEMP/infra-sh.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: infra-sh-logs
+          path: ${{ runner.temp }}/infra-sh.log
           retention-days: 14
 
   go:
