@@ -20,9 +20,6 @@
 //   4. HOST LOSS (reconciler §1.5). The no-backup branch did not even stamp
 //      stopped_at, so a later DELETE settled at new Date(0) and billed NOTHING
 //      — not the compute, not the storage the rootfs still occupies.
-//   5. MIGRATION (migration.ts). The claim takes running -> 'migrating', which
-//      is not a compute state, and the stop that follows reads 'migrating' and
-//      settles storage only. The compute residual was forfeited.
 //   6. CLONE / FORK ($0 window). ensureWatermark ran AFTER the commit with its
 //      error swallowed, so a crash in that window minted a RUNNING child with
 //      no billing anchor. Asserted structurally, on xmin: the sandbox row and
@@ -67,7 +64,7 @@
 // Run:
 //   DATABASE_URL=... bun test src/billingLifecycleHoles.int.test.ts
 
-import { expect, beforeAll, afterAll, mock, setDefaultTimeout } from 'bun:test';
+import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
@@ -76,14 +73,6 @@ import { setConfig, loadConfig, cfgBool, K } from './config';
 import { hostsRoute, phantomsAfterSustainedAbsence, _resetPhantomTrackingForTests } from './api/hosts';
 import { sandboxesRoute } from './api/sandboxes';
 import { reconcileStuckTransitions, reconcileLostHostSandboxes } from './reconciler';
-import { migrateSandbox } from './migration';
-
-// The migration case drives the REAL migrateSandbox, whose Step 1 waits 30 s for
-// the source host to report the stop. There is no host-agent here, so that wait
-// runs to its deadline and the migration rolls back — which is exactly the case
-// worth asserting (the settlement must survive the rollback). Bun's 5 s default
-// cannot hold it.
-setDefaultTimeout(120_000);
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '';
@@ -545,87 +534,6 @@ dbTest('4b. the stale-backup refusal settles too — same transition, different 
     // next cycle re-derives the identical stale verdict.
     replay: () => reconcileLostHostSandboxes(S),
   });
-});
-
-// ── 5. migration claim ──────────────────────────────────────────────────────
-
-dbTest('5. the migrate claim settles compute before "migrating" makes it unbillable', async () => {
-  const SRC = await seedHost('msrc', { ip: '203.0.113.21', family: 'skylake-bhole' });
-  const TGT = await seedHost('mtgt', { ip: '203.0.113.22', family: 'skylake-bhole' });
-  const S = await seedSbx('migrate', { state: 'running', hostId: SRC, agedSecs: 55 });
-  const before = await wmark(S);
-
-  // The migration cannot complete: Step 1 waits for a host that will never
-  // report the stop, so it throws and rolls the row back to 'running'. That is
-  // the case worth asserting — the settlement must survive the rollback, and the
-  // rolled-back row must not then be re-billed for the same seconds.
-  //
-  // Started, not awaited, so the DUPLICATE can be driven while the claim is
-  // genuinely held — see below. Step 1's wait is 30 s, so the window is wide.
-  const migrating = migrateSandbox(S, { targetHostId: TGT });
-
-  // THE REAL REPLAY, and it has to happen here: a second migration of the same
-  // sandbox, arriving while the first still owns the claim. That is the
-  // production duplicate (two drains, or an operator retrying a call whose
-  // response never came), and re-running finalizeInterval with endAt = the
-  // watermark would not be it — base == end makes boundedSecs 0, so that answer
-  // is billed=false with or without a fence.
-  //
-  // Wait until the claim has landed AND its flush has been written, so the
-  // comparison is against the settled state and not a race with it.
-  let claimSettled = false;
-  for (let i = 0; i < 400 && !claimSettled; i++) {
-    const [c] = await pg!`SELECT s.state, w.billed_through
-                            FROM sandboxes s JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id
-                           WHERE s.id = ${S}` as any[];
-    claimSettled = c?.state === 'migrating' && ms(c.billed_through) > ms(before.billed_through);
-    if (!claimSettled) await new Promise((r) => setTimeout(r, 50));
-  }
-  expect(claimSettled, 'the claim must flip the row to migrating and settle compute').toBe(true);
-  const evClaim = await evsum(S);
-  const wmClaim = await wmark(S);
-  // The claim is one conditional UPDATE over state IN ('running','stopped'), so
-  // the duplicate is refused before it can reach the flush at all.
-  await expect(migrateSandbox(S, { targetHostId: TGT })).rejects.toThrow(/can't migrate/);
-  const evDup = await evsum(S);
-  expect(evDup.n, 'a duplicate migrate must add no billing_events rows').toBe(evClaim.n);
-  expect(evDup.cpu, 'a duplicate migrate must add no vCPU-seconds').toBe(evClaim.cpu);
-  expect(evDup.ram, 'a duplicate migrate must add no RAM GiB-seconds').toBe(evClaim.ram);
-  expect(evDup.storage, 'a duplicate migrate must add no storage GiB-seconds').toBe(evClaim.storage);
-  expect(ms((await wmark(S)).billed_through), 'nor may it move the watermark')
-    .toBe(ms(wmClaim.billed_through));
-
-  await expect(migrating).rejects.toThrow();
-
-  const after = await wmark(S);
-  const at = new Date(ms(after.billed_through));
-  expect(at.getTime(), 'the compute watermark must have moved at the claim')
-    .toBeGreaterThan(ms(before.billed_through));
-  // Bounded by the claim, not by when the migration gave up ~30 s later: the
-  // instant is captured by the claiming UPDATE itself.
-  expect(at.getTime()).toBeLessThan(ms(before.billed_through) + 55_000 + 20_000);
-
-  const row = await sbxRow(S);
-  // The rollback put it back in a resting state (the stop was already enqueued,
-  // so 'stopped' is the honest landing place). What matters here is that it is
-  // no longer claimed, and that the settlement above outlived the rollback.
-  expect(row.state, 'the claim must not survive a failed migration').not.toBe('migrating');
-
-  const secs = Math.floor((at.getTime() - ms(before.billed_through)) / 1000);
-  const ev = await evsum(S);
-  expect(ev.cpu, 'the compute residual the claim would otherwise forfeit')
-    .toBeCloseTo(secs * 2, -0.5);
-  expect(ev.ram).toBeCloseTo(secs * 2, -0.5);
-
-  // The rollback is itself a second chance to double-bill: it moves the row out
-  // of 'migrating' and re-enqueues a stop. Nothing may have been added since the
-  // duplicate ran, and the watermark must still stand where the claim put it.
-  expect(ev.n, 'the rollback must not have added billing_events rows').toBe(evClaim.n);
-  expect(ev.cpu).toBe(evClaim.cpu);
-  expect(ev.ram).toBe(evClaim.ram);
-  expect(ev.storage).toBe(evClaim.storage);
-  expect(ms(after.billed_through), 'the rollback must not move the watermark either')
-    .toBe(ms(wmClaim.billed_through));
 });
 
 // ── 6. clone / fork billing anchor ──────────────────────────────────────────

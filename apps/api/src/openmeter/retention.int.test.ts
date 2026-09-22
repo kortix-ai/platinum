@@ -48,7 +48,7 @@ async function row(o: {
   const state = o.state ?? 'delivered';
   // An ISO STRING, not a Date. `drizzle(pg)` on this same client rewires how
   // that connection encodes parameters, and a Date then reaches postgres.js's
-  // bind encoder as an object it refuses. Same trap as exporter.int.test.ts.
+  // bind encoder as an object it refuses.
   const deliveredAt = state === 'delivered' ? new Date(NOW - o.ageDays * DAY).toISOString() : null;
   await pg`INSERT INTO billing_usage_outbox (id, schema_version, meter, org_id, sandbox_id, user_id,
       usage_ts, quantity, unit, settlement_ref, settlement_from, settlement_to, payload, state, delivered_at)

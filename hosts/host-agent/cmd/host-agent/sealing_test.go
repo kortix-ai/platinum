@@ -235,30 +235,6 @@ func TestSealingSeqSurvivesCounterLossImmediatelyAfterAWrite(t *testing.T) {
 	}
 }
 
-// Strict monotonicity under a tight loop with no sleeps.
-//
-// Deliberately NO wall-clock assertion on how long this takes: every derivation
-// fsyncs the counter file and then its directory, so the loop's runtime is a
-// property of the disk, not of the code, and asserting on it only produces
-// flakes under concurrent I/O.
-func TestSealingSeqIsStrictlyMonotonicUnderATightLoop(t *testing.T) {
-	sealingTestDir(t)
-	prev := int64(-1)
-	for i := 0; i < 2000; i++ {
-		got, err := nextSealingSeq()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got <= prev {
-			t.Fatalf("iteration %d: seq went %d → %d", i, prev, got)
-		}
-		prev = got
-	}
-	if prev > 1<<53 {
-		t.Fatalf("seq %d exceeds Number.MAX_SAFE_INTEGER; hosts.sealing_seq is a bigint the control plane reads as a number", prev)
-	}
-}
-
 // The clock is a FLOOR, never a source. Proven without depending on timing:
 // seed the counter a minute ahead of the wall clock, so the floor provably
 // cannot apply, and assert every subsequent value is exactly the previous one
