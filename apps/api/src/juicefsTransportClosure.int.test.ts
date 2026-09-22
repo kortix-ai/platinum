@@ -18,7 +18,7 @@ const previousEnvironment = process.env.PT_JUICEFS_ENVIRONMENT;
 function adminApp(role: 'admin' | 'member' = 'admin') {
   const app = new Hono();
   app.use('*', async (c: any, next) => { c.set('auth', { role, orgId: null, apiKeyId: null }); await next(); });
-  app.route('/v1/admin', juicefsRecoveryAdminRoute);
+  app.route('/internal/admin/volumes/recovery', juicefsRecoveryAdminRoute);
   return app;
 }
 
@@ -214,22 +214,22 @@ dbTest('admin supersede route authenticates, binds the exact closure tuple, audi
   await prove(first); expect(await reconcileJuicefsTransportClosure()).toBe(1);
   await freeze(first);
   const body = { incident_id:incident, source_host_id:source, lease_id:lease };
-  const denied = await adminApp('member').request(`/v1/admin/juicefs/filesystem-recovery/transport-closure/${closure.id}/supersede`, {
+  const denied = await adminApp('member').request(`/internal/admin/volumes/recovery/transport-closure/${closure.id}/supersede`, {
     method:'POST', headers:{ 'content-type':'application/json' }, body:JSON.stringify(body),
   });
   expect(denied.status).toBe(403);
-  const mismatch = await adminApp().request(`/v1/admin/juicefs/filesystem-recovery/transport-closure/${closure.id}/supersede`, {
+  const mismatch = await adminApp().request(`/internal/admin/volumes/recovery/transport-closure/${closure.id}/supersede`, {
     method:'POST', headers:{ 'content-type':'application/json' }, body:JSON.stringify({ ...body, lease_id:`wrong_${lease}` }),
   });
   expect(mismatch.status).toBe(409);
   expect((await mismatch.json() as any).code).toBe('juicefs_transport_closure_identity_changed');
-  const accepted = await adminApp().request(`/v1/admin/juicefs/filesystem-recovery/transport-closure/${closure.id}/supersede`, {
+  const accepted = await adminApp().request(`/internal/admin/volumes/recovery/transport-closure/${closure.id}/supersede`, {
     method:'POST', headers:{ 'content-type':'application/json' }, body:JSON.stringify(body),
   });
   expect(accepted.status).toBe(202);
   const action = await accepted.json() as { closure: { id:string; aggregate:string; hosts:string[]; replay:boolean } };
   expect(action.closure).toMatchObject({ id:closure.id, hosts:[source,peer], replay:false });
-  const replay = await adminApp().request(`/v1/admin/juicefs/filesystem-recovery/transport-closure/${closure.id}/supersede`, {
+  const replay = await adminApp().request(`/internal/admin/volumes/recovery/transport-closure/${closure.id}/supersede`, {
     method:'POST', headers:{ 'content-type':'application/json' }, body:JSON.stringify(body),
   });
   expect(replay.status).toBe(202);

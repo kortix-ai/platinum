@@ -91,7 +91,7 @@ async function held(volumeId: string) {
 function app() {
   const result = new Hono();
   result.use('*', async (c: any, next) => { c.set('auth', { role: 'admin', orgId, apiKeyId: null }); await next(); });
-  result.route('/v1/admin', juicefsRecoveryAdminRoute); return result;
+  result.route('/internal/admin/volumes/recovery', juicefsRecoveryAdminRoute); return result;
 }
 
 dbTest('the ordinary direct final ACK still completes without a status lookup', async () => {
@@ -137,7 +137,7 @@ dbTest('automatic status recovery is bounded and explicit manual verification pr
   await held(f.volumeId);
   const before = await currentCommand();
   expect(await finalizeJuicefsFilesystemRecoveryEpoch()).toBe(false); expect((await currentCommand()).id).toBe(before.id);
-  const response = await app().request('/v1/admin/juicefs/filesystem-recovery/verify-ack', { method: 'POST',
+  const response = await app().request('/internal/admin/volumes/recovery/verify-ack', { method: 'POST',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify({ incident_id: incidentId, source_host_id: hostId, lease_id: leaseId }) });
   expect(response.status).toBe(202);
   const manual = await currentCommand();

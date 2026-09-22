@@ -23,7 +23,7 @@ test('historical checkpoint recovery is a separate failed-parent path', () => {
 
 test('cleanup retry is authenticated by the existing development admin gate', () => {
   expect(admin).toContain("c.get('auth')?.role !== 'admin'");
-  expect(admin).toContain("/juicefs/filesystem-recovery/sandboxes/:id/delete-retry");
+  expect(admin).toContain("'/sandboxes/:id/delete-retry");
 });
 
 test('retained join recovery reuses the original operation and exact bootstrap identity', () => {
@@ -33,5 +33,5 @@ test('retained join recovery reuses the original operation and exact bootstrap i
   expect(recovery).toContain("payload.bootstrapFingerprint !== bootstrap.bootstrapConfigFingerprint");
   expect(recovery).toContain("payload.configFingerprint !== bootstrap.configFingerprint");
   expect(recovery).toContain("state: 'dispatched'");
-  expect(admin).toContain('/juicefs/filesystem-recovery/hosts/:id/join-retry');
+  expect(admin).toContain("'/hosts/:id/join-retry");
 });

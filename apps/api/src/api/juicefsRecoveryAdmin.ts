@@ -11,6 +11,7 @@ import { hostCommands, hosts, juicefsFilesystemBootstraps, juicefsFilesystemReco
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { JuicefsRecoveryResumeError, juicefsRecoveryRoundAllowsWork, resumeJuicefsFilesystemRecovery } from '../juicefsQuotaRecovery';
+import { JuicefsFalseAlarmRetireError, retireJuicefsFalseAlarmIncident } from '../juicefsFalseAlarmRetire';
 import { JuicefsFilesystemAckRecoveryError, verifyJuicefsFilesystemRecoveryAck } from '../juicefsFilesystemAckRecovery';
 import { JuicefsRecoveryHandoffError, requestJuicefsQuotaRecoveryHandoff } from '../juicefsQuotaRecoveryHandoff';
 import { admitJuicefsTransportClosure, JuicefsTransportClosureError, supersedeJuicefsTransportClosure } from '../juicefsTransportClosure';
@@ -29,6 +30,7 @@ const Abort = Probe.extend({ probe_operation_id: identity }).strict();
 const SandboxCleanup = z.object({ sandbox_id: identity }).strict();
 const JoinRecovery = z.object({ operation_id: identity }).strict();
 const hash = /^[a-f0-9]{64}$/;
+const Retire = z.object({ host_id: identity, expected_root_generation: z.string().regex(/^[1-9][0-9]{0,18}$/) }).strict();
 
 type RecoveryEpoch = typeof juicefsFilesystemRecoveryEpochs.$inferSelect;
 
@@ -54,12 +56,12 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
     if (!juicefsEnvironmentEnabled()) return c.json({ error: 'no such route', code: 'not_found' }, 404);
     await next();
   })
-  .get('/juicefs/filesystem-recovery', async c => {
+  .get('/', async c => {
     const [epoch] = await db.select().from(juicefsFilesystemRecoveryEpochs)
       .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
     return c.json({ recovery: epoch ?? null });
   })
-  .post('/juicefs/filesystem-recovery/sandboxes/:id/delete-retry', async c => {
+  .post('/sandboxes/:id/delete-retry', async c => {
     const sandboxId = c.req.param('id');
     if (!identity.safeParse(sandboxId).success) return c.json({ error: 'exact sandbox id is required', code: 'bad_request' }, 400);
     try {
@@ -72,7 +74,7 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .post('/juicefs/filesystem-recovery/hosts/:id/join-retry', async c => {
+  .post('/hosts/:id/join-retry', async c => {
     const hostId = c.req.param('id');
     const parsed = JoinRecovery.safeParse(await c.req.json().catch(() => null));
     if (!identity.safeParse(hostId).success || !parsed.success) return c.json({ error: 'exact host and original operation id are required', code: 'bad_request' }, 400);
@@ -85,11 +87,11 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .get('/juicefs/filesystem-recovery/volumes/:id/handoff', async c => {
+  .get('/volumes/:id/handoff', async c => {
     const handoffs = await db.select().from(juicefsRecoveryHandoffs).where(eq(juicefsRecoveryHandoffs.volumeId, c.req.param('id')));
     return c.json({ handoffs });
   })
-  .post('/juicefs/filesystem-recovery/volumes/:id/handoff', async c => {
+  .post('/volumes/:id/handoff', async c => {
     const parsed = Handoff.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success || !identity.safeParse(c.req.param('id')).success) return c.json({ error: 'exact previous operation and current recovery tuple are required', code: 'bad_request' }, 400);
     try {
@@ -104,7 +106,7 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .post('/juicefs/filesystem-recovery/verify-ack', async c => {
+  .post('/verify-ack', async c => {
     const parsed = Resume.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'exact incident_id, source_host_id and lease_id are required', code: 'bad_request' }, 400);
     try {
@@ -118,7 +120,7 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .post('/juicefs/filesystem-recovery/transport-closure', async c => {
+  .post('/transport-closure', async c => {
     const parsed = Resume.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'exact incident_id, source_host_id and lease_id are required', code: 'bad_request' }, 400);
     try {
@@ -132,7 +134,7 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .post('/juicefs/filesystem-recovery/transport-closure/:closureId/supersede', async c => {
+  .post('/transport-closure/:closureId/supersede', async c => {
     const parsed = Resume.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success || !identity.safeParse(c.req.param('closureId')).success) {
       return c.json({ error: 'exact closure_id path and active incident_id, source_host_id and lease_id are required', code: 'bad_request' }, 400);
@@ -150,7 +152,7 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .post('/juicefs/filesystem-recovery/runtime-abort/prepare', async c => {
+  .post('/runtime-abort/prepare', async c => {
     const parsed = Probe.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'exact source epoch, target host and checkpoint operation are required', code: 'bad_request' }, 400);
     const body = parsed.data;
@@ -211,12 +213,12 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .get('/juicefs/filesystem-recovery/runtime-abort/:operationId', async c => {
+  .get('/runtime-abort/:operationId', async c => {
     const [operation] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, c.req.param('operationId'))).limit(1);
     if (!operation || !['runtime_recovery_probe', 'runtime_recovery_abort'].includes(operation.kind)) return c.json({ error: 'not found', code: 'not_found' }, 404);
     return c.json({ operation });
   })
-  .post('/juicefs/filesystem-recovery/runtime-abort', async c => {
+  .post('/runtime-abort', async c => {
     const parsed = Abort.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'exact source epoch, checkpoint and completed probe are required', code: 'bad_request' }, 400);
     const body = parsed.data;
@@ -299,7 +301,29 @@ export const juicefsRecoveryAdminRoute = new Hono<{ Variables: { auth: AuthCtx }
       throw error;
     }
   })
-  .post('/juicefs/filesystem-recovery/resume', async c => {
+  // Retire one participant incident of the current recovery as a false alarm:
+  // its root client never moved. The host re-proves that locally before it
+  // acknowledges; the recovery completes once every participant has.
+  .post('/incidents/:incidentId/retire', async c => {
+    const incidentId = c.req.param('incidentId');
+    const parsed = Retire.safeParse(await c.req.json().catch(() => null));
+    if (!identity.safeParse(incidentId).success || !parsed.success) {
+      return c.json({ error: 'host_id and a positive expected_root_generation are required', code: 'bad_request' }, 400);
+    }
+    try {
+      const result = await retireJuicefsFalseAlarmIncident({ incidentId, hostId: parsed.data.host_id, expectedRootGeneration: parsed.data.expected_root_generation });
+      await audit(c, 'juicefs.filesystem_recovery_false_alarm_retire', { resourceType: 'juicefs_recovery', resourceId: incidentId,
+        metadata: { host_id: parsed.data.host_id, expected_root_generation: parsed.data.expected_root_generation, recovery_incident_id: result.incident_id,
+          lease_id: result.lease_id, state: result.state, command_id: result.command_id,
+          participants: result.participants.map(row => ({ host_id: row.host_id, incident_id: row.incident_id, retire: row.retire })) },
+        sync: true });
+      return c.json(result, result.state === 'completed' ? 200 : 202);
+    } catch (error) {
+      if (error instanceof JuicefsFalseAlarmRetireError) return c.json({ error: error.message, code: error.code }, error.status);
+      throw error;
+    }
+  })
+  .post('/resume', async c => {
     const parsed = Resume.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'exact incident_id, source_host_id and lease_id are required', code: 'bad_request' }, 400);
     try {

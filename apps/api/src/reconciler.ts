@@ -4017,7 +4017,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
               stuckJoinLogged.set(host.id, Date.now());
               console.warn(`[juicefs] host ${host.id} enrollment is stuck in dispatched after `
                 + `${enrollment.attempt} attempts; its join receipt cannot complete and automatic `
-                + 're-drive is exhausted. Operator action: POST /v1/admin/juicefs/filesystem-recovery/hosts/'
+                + 're-drive is exhausted. Operator action: POST /internal/admin/volumes/recovery/hosts/'
                 + `${host.id}/join-retry`);
             }
             return;

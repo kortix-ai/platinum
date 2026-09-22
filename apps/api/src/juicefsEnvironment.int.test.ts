@@ -105,10 +105,10 @@ dbTest('staging and production recovery routes retain their authorization and in
     for (const role of ['admin', 'owner']) {
       const app = new Hono();
       app.use('*', async (c: any, next) => { c.set('auth', { role }); await next(); });
-      app.route('/admin', juicefsRecoveryAdminRoute);
-      const response = await app.request('/admin/juicefs/filesystem-recovery');
+      app.route('/admin/recovery', juicefsRecoveryAdminRoute);
+      const response = await app.request('/admin/recovery');
       expect(response.status).toBe(role === 'admin' ? 200 : 403);
-      const invalidResume = await app.request('/admin/juicefs/filesystem-recovery/resume', {
+      const invalidResume = await app.request('/admin/recovery/resume', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
       expect(invalidResume.status).toBe(role === 'admin' ? 400 : 403);

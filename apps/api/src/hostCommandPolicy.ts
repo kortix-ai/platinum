@@ -134,6 +134,10 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.juicefs_recovery_attach': { visibilityTimeoutS: 300, maxAttempts: 1 },
   'volume.juicefs_root_recovery_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
   'volume.juicefs_root_recovery_incident_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
+  // Retires a root incident whose client never moved. The host re-proves the
+  // unchanged mount identity itself; a lost response is answered by the same
+  // stable operation id, never by a blind retry.
+  'volume.juicefs_root_recovery_false_alarm_retire': { visibilityTimeoutS: 120, maxAttempts: 1 },
   // Never retry an all-host closure action blindly. Lost responses are checked
   // by its stable closure/status identity and there is intentionally no
   // timeout-driven unfence.
@@ -830,6 +834,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.juicefs_recovery_attach': 'no-tap',
   'volume.juicefs_root_recovery_ack': 'no-tap',
   'volume.juicefs_root_recovery_incident_ack': 'no-tap',
+  'volume.juicefs_root_recovery_false_alarm_retire': 'no-tap',
   'volume.juicefs_transport_closure': 'no-tap',
   'volume.juicefs_git_project_quota_repair': 'no-tap',
   'volume.juicefs_git_project_quota_repair_ack': 'no-tap',

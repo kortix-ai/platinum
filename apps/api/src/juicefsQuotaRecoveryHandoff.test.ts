@@ -50,7 +50,7 @@ test('journal authority and drain proofs are immutable in the database', () => {
 });
 
 test('operator route requires exact prior operation plus current recovery tuple', () => {
-  expect(admin).toContain(".post('/juicefs/filesystem-recovery/volumes/:id/handoff'");
+  expect(admin).toContain(".post('/volumes/:id/handoff'");
   expect(admin).toContain('previous_operation_id: identity');
   expect(admin).toContain('incident_id: identity');
   expect(admin).toContain('source_host_id: identity');

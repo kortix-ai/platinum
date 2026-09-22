@@ -134,7 +134,7 @@ function validGitSignal(value: unknown): boolean {
     && ['required', 'repairing', 'ready', 'acknowledged', 'manual_required'].includes(signal.state);
 }
 
-function validFilesystemIncident(value: unknown): boolean {
+export function validFilesystemIncident(value: unknown): boolean {
   const record = recoveryRecord(value);
   if (!record) return false;
   const incident = record as JuicefsFilesystemRecoveryIncident;
@@ -216,7 +216,7 @@ async function lockJuicefsRecoveryOrgs(tx: any, orgIds: Iterable<string>): Promi
  * take the complete (bounded Development) advisory set in stable order so a
  * public admission cannot hold one org/resource while recovery holds operation
  * rows and waits on another org. */
-async function lockAllFilesystemRecoveryOrgs(tx: any): Promise<void> {
+export async function lockAllFilesystemRecoveryOrgs(tx: any): Promise<void> {
   const volumeOrgs = await tx.select({ orgId: volumes.orgId }).from(volumes).where(and(
     eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
   ));
@@ -587,7 +587,7 @@ function participantRoundIdentity(row: typeof juicefsFilesystemRecoveryParticipa
   };
 }
 
-function participantMatchesIncident(row: typeof juicefsFilesystemRecoveryParticipants.$inferSelect, incident: JuicefsFilesystemRecoveryIncident): boolean {
+export function participantMatchesIncident(row: typeof juicefsFilesystemRecoveryParticipants.$inferSelect, incident: JuicefsFilesystemRecoveryIncident): boolean {
   return row.localIncidentId === incident.incidentId
     && row.localPreviousRootGeneration === incident.previousRootGeneration
     && row.localRootGeneration === incident.rootGeneration

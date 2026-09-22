@@ -26,7 +26,7 @@ const drain = (lease: string) => ({ protocolVersion: 2, runtimeAbi: 'platinum-ju
 function app() {
   const root = new Hono();
   root.use('*', async (c: any, next) => { c.set('auth', { role: 'admin', orgId, apiKeyId: null }); await next(); });
-  root.route('/v1/admin', juicefsRecoveryAdminRoute);
+  root.route('/internal/admin/volumes/recovery', juicefsRecoveryAdminRoute);
   return root;
 }
 function hostApp(hostId: string) {
@@ -95,10 +95,10 @@ dbTest('admin runtime abort is a durable source-epoch to target-witness recovery
     VALUES ('development', ${incidentId}, ${sourceHostId}, ${leaseId}, 'reattaching', now(), now(), true, true, true)`;
 
   const body = { incident_id: incidentId, source_host_id: sourceHostId, lease_id: leaseId, target_host_id: targetHostId, checkpoint_operation_id: checkpointId };
-  const prepared = await app().request('/v1/admin/juicefs/filesystem-recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const prepared = await app().request('/internal/admin/volumes/recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   expect(prepared.status).toBe(202);
   const probe = await prepared.json() as { id: string; commandId: string };
-  const preparedReplay = await app().request('/v1/admin/juicefs/filesystem-recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const preparedReplay = await app().request('/internal/admin/volumes/recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   expect(await preparedReplay.json()).toMatchObject(probe);
   const [probeCommand] = await pg`SELECT op, payload FROM host_commands WHERE id=${probe.commandId}`;
   expect(probeCommand).toEqual({ op: 'volume.juicefs_runtime_recover_probe', payload: { operationId: probe.id } });
@@ -118,7 +118,7 @@ dbTest('admin runtime abort is a durable source-epoch to target-witness recovery
 
   // A stale witness is retained for audit/status, but a caller can explicitly
   // mint one immutable next generation and bind abort to that fresh result.
-  const refreshed = await app().request('/v1/admin/juicefs/filesystem-recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_refresh_id: `refresh_${suffix}` }) });
+  const refreshed = await app().request('/internal/admin/volumes/recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_refresh_id: `refresh_${suffix}` }) });
   expect(refreshed.status).toBe(202);
   const freshProbe = await refreshed.json() as { id: string; commandId: string };
   expect(freshProbe.id).not.toBe(probe.id);
@@ -128,10 +128,10 @@ dbTest('admin runtime abort is a durable source-epoch to target-witness recovery
   const [storedFreshProbe] = await pg`SELECT state, expected FROM juicefs_volume_operations WHERE id=${freshProbe.id}`;
   expect(storedFreshProbe).toMatchObject({ state: 'succeeded', expected: { probeRefreshId: `refresh_${suffix}`, probeGeneration: 1 } });
 
-  const aborted = await app().request('/v1/admin/juicefs/filesystem-recovery/runtime-abort', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_operation_id: freshProbe.id }) });
+  const aborted = await app().request('/internal/admin/volumes/recovery/runtime-abort', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_operation_id: freshProbe.id }) });
   expect(aborted.status).toBe(202);
   const abort = await aborted.json() as { id: string; commandId: string };
-  const abortedReplay = await app().request('/v1/admin/juicefs/filesystem-recovery/runtime-abort', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_operation_id: freshProbe.id }) });
+  const abortedReplay = await app().request('/internal/admin/volumes/recovery/runtime-abort', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_operation_id: freshProbe.id }) });
   expect(await abortedReplay.json()).toMatchObject(abort);
   const [abortCommand] = await pg`SELECT op, payload FROM host_commands WHERE id=${abort.commandId}`;
   expect(abortCommand.op).toBe('volume.juicefs_runtime_recover_abort');
@@ -145,7 +145,7 @@ dbTest('admin runtime abort is a durable source-epoch to target-witness recovery
   await reconcileJuicefsVolumeOperations();
   const [failedAbort] = await pg`SELECT state FROM juicefs_volume_operations WHERE id=${abort.id}`;
   expect(failedAbort.state).toBe('failed');
-  const retried = await app().request('/v1/admin/juicefs/filesystem-recovery/runtime-abort', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_operation_id: freshProbe.id }) });
+  const retried = await app().request('/internal/admin/volumes/recovery/runtime-abort', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, probe_operation_id: freshProbe.id }) });
   expect(retried.status).toBe(202);
   const retry = await retried.json() as { id: string; commandId: string };
   expect(retry.id).toBe(abort.id); expect(retry.commandId).not.toBe(abort.commandId);
@@ -153,7 +153,7 @@ dbTest('admin runtime abort is a durable source-epoch to target-witness recovery
   expect(retryCommand).toEqual(abortCommand);
   await pg`UPDATE host_commands SET status='done', result=${pg.json({ ...retryCommand.payload, aborted: true })}, finished_at=now() WHERE id=${retry.commandId}`;
   await reconcileJuicefsVolumeOperations();
-  const status = await app().request(`/v1/admin/juicefs/filesystem-recovery/runtime-abort/${abort.id}`);
+  const status = await app().request(`/internal/admin/volumes/recovery/runtime-abort/${abort.id}`);
   expect(status.status).toBe(200);
   const response = await status.json() as { operation: { state: string; result: Record<string, unknown> } };
   expect(response.operation.state).toBe('succeeded');
@@ -177,7 +177,7 @@ dbTest('a second authenticated fenced-v0 host heartbeat makes the singleton manu
   expect(epoch).toEqual({ state: 'manual_required', manual_resolution: 'namespace_mutation' });
   const [target] = await pg`SELECT juicefs_volume_v, juicefs_bootstrap_v, juicefs_bootstrap_config_fingerprint FROM hosts WHERE id=${targetHostId}`;
   expect(target).toEqual({ juicefs_volume_v: 0, juicefs_bootstrap_v: 1, juicefs_bootstrap_config_fingerprint: bootstrapFingerprint });
-  const blocked = await app().request('/v1/admin/juicefs/filesystem-recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' },
+  const blocked = await app().request('/internal/admin/volumes/recovery/runtime-abort/prepare', { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ incident_id: incidentA, source_host_id: sourceHostId, lease_id: 'irrelevant', target_host_id: targetHostId, checkpoint_operation_id: `checkpoint_${suffix}` }) });
   expect(blocked.status).toBe(409);
   await pg`DELETE FROM juicefs_filesystem_recovery_epochs WHERE incident_id=${incidentA}`;
