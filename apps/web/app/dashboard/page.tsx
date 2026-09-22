@@ -1582,8 +1582,12 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // is purely presentational.) The whole section only renders when
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
-    // Workers: what a cell boots from. Not flag-gated — GET /v1/workers answers for every org.
-    ['Workers', [['workers', 'Workers', 'worker']]],
+    // Workers: what a cell boots from. Gated on flags.cell_runtime_enabled
+    // (me.features.cellRuntimeEnabled) — the same flag POST /v1/sandboxes
+    // refuses a runtime:cell create with. It used to render unconditionally, so
+    // a deployment with the runtime off still advertised the tab and every
+    // create behind it answered 501 runtime_not_enabled.
+    ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -10796,10 +10800,21 @@ function App() {
     }
   }
   else if (tab === 'workers') {
-    // The Sandboxes list's own primitives, handed over so the two lists cannot
-    // drift apart: search box, skeleton rows + remembered row count, the badge
-    // tone map, the client-side pager, and the shared Drawer.
-    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, stateColour, EmptyState, EaArt, IconBtn, Drawer, Segmented } });
+    // Flag-gated (flags.cell_runtime_enabled). A deep-link #workers while the
+    // runtime is off bounces to sandboxes, mirroring the volumes and apps
+    // guards — and the same pre-probe `!me` guard, so a refresh on #workers
+    // does not bounce just because the flag reads false while `me` is null.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.cellRuntimeEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'The cell runtime is not enabled for this deployment.');
+    } else {
+      // The Sandboxes list's own primitives, handed over so the two lists cannot
+      // drift apart: search box, skeleton rows + remembered row count, the badge
+      // tone map, the client-side pager, and the shared Drawer.
+      body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, stateColour, EmptyState, EaArt, IconBtn, Drawer, Segmented } });
+    }
   }
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled
