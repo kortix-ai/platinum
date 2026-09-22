@@ -78,6 +78,10 @@ main; printf 'api-dev.example {\n\ttls {\n\t\tdns cloudflare {env.CF_API_TOKEN}\
 OUT=$(CADDY=true bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west 2>&1); RC=$?
 [ $RC -eq 0 ] && grep -q 'dns cloudflare {env.CF_API_TOKEN}' "$T/conf.d/sbx.caddy" && ! grep -q 'on_demand' "$T/conf.d/sbx.caddy" \
   && pass "a per-site dns provider in the main file is copied into the sandbox block — wildcard mode with its own tls { dns … }" || fail "per-site dns: exit $RC $(grep -E 'dns|on_demand' "$T/conf.d/sbx.caddy" 2>/dev/null | tr '\n' ' ') $OUT"
-EXPECTED_PASSES=13
+# +2 on 2026-09-22: the bare wildcard no longer swallows the whole install, so
+# a main file serving it still gets its region blocks — two claims for that,
+# one replacing the claim that asserted the bug. The guard caught the drift
+# first (INCOMPLETE 15 of 13), which is what it is for.
+EXPECTED_PASSES=15
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]
