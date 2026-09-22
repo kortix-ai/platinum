@@ -2389,6 +2389,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    // Local and object-storage volumes can no longer be mounted anywhere.
+    if (volumeDriver(v) !== 'juicefs') {
+      await audit(auth, 'volume.attach_refused', v.id, c, { reason: 'volume_driver_removed' });
+      return c.json({ error: 'this volume is a Local or object-storage volume, which can no longer be mounted; use a volume created with POST /v2/volumes', code: 'volume_driver_removed' }, 410);
+    }
     if (volumeDriver(v) === 'juicefs') {
       try { validateGuestMountPath(body.mount_path); if (body.subpath) validateRelativePath(body.subpath); }
       catch (error) { return sharedFileError(c, error); }

@@ -146,6 +146,7 @@ dbTest('direct file and hot-attach APIs reject a persisted volume namespace drif
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ sandbox_id: sandboxId, mount_path: '/mnt/project', subpath: '', mode: 'rw' }),
   });
-  expect(attach.status).toBe(503);
-  expect((await attach.json() as any).code).toBe('shared_volume_storage_mismatch');
+  // Object-storage volumes can no longer be mounted at all.
+  expect(attach.status).toBe(410);
+  expect((await attach.json() as any).code).toBe('volume_driver_removed');
 });
