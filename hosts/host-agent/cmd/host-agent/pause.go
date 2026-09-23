@@ -783,22 +783,8 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 			}
 		}
 	}
-	if err := os.RemoveAll(snapDir); err != nil {
+	if err := writeDiskOnlyStopMeta(sandboxID, v, snapDir, cpu, ramMb, token); err != nil {
 		return err
-	}
-	if err := os.MkdirAll(snapDir, 0755); err != nil {
-		return err
-	}
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, Cid: v.vsockCid, DiskOnly: true}
-	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
-		return err
-	}
-	if err := writeLocalStopCapture(snapDir, token); err != nil {
-		// Disk-only has no remote RAM generation to confuse this with, and the CP
-		// clears any prior refs below. Keep completing the coherent cold-stop
-		// instead of returning with a still-running guest and a replaced snap dir.
-		log.Printf("[host-agent] sandbox %s: disk-only stop capture marker unavailable (continuing safe local stop): %v", sandboxID, err)
 	}
 	stopVMKeepDisk(sandboxID)
 	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
@@ -820,6 +806,76 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 	}
 	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s)", sandboxID, reason)
 	return nil
+}
+
+// writeDiskOnlyStopMeta replaces snapDir with a disk-only stop-meta.json: no
+// memory image, so the next start cold-boots the kept rootfs.
+func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ramMb int, token string) error {
+	if err := os.RemoveAll(snapDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return err
+	}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, Cid: v.vsockCid, DiskOnly: true}
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		return err
+	}
+	if err := writeLocalStopCapture(snapDir, token); err != nil {
+		// Disk-only has no remote RAM generation to confuse this with, and the
+		// caller clears any prior refs. Keep completing the coherent cold-stop
+		// instead of returning with a still-running guest and a replaced snap dir.
+		log.Printf("[host-agent] sandbox %s: disk-only stop capture marker unavailable (continuing safe local stop): %v", sandboxID, err)
+	}
+	return nil
+}
+
+// stopWedgedDiskOnly force-tears-down a VM whose VMM stopped answering mid-stop
+// and leaves it resumable as a disk-only stop.
+//
+// The guest's RAM is lost, but the rootfs is kept and is exactly as current as
+// the moment CH died: a cold boot of it is the same outcome as any other
+// disk-only stop. Leaving NO stop-meta instead (prod 2026-09-23, node-4) made
+// every later start fail on "read stop-meta: no such file or directory", and
+// the only way back was a backup restore that discards everything since.
+//
+// The meta is written BEFORE the teardown so settleStoppedIP holds the guest
+// IP exactly as it does for stopDiskOnly. A wedged CH may still be writing its
+// snapshot into the fresh dir until it is killed, so anything it left there is
+// swept afterwards.
+func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
+	snapDir := filepath.Join(v.jailDir, "stop-snap")
+	metaErr := errors.New("vm entry has no cpu/ram to cold-boot with")
+	if v.cpu > 0 && v.ramMb > 0 {
+		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
+	}
+	stopVMKeepDisk(sandboxID)
+	if metaErr != nil {
+		_ = os.RemoveAll(snapDir)
+		log.Printf("[host-agent] sandbox %s: %s; torn down with NO stop snapshot (disk-only meta: %v)", sandboxID, reason, metaErr)
+		if perr := postStoppedWithoutSnapshot(sandboxID, reason+", so it was torn down without a snapshot"); perr != nil {
+			log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
+		}
+		return
+	}
+	keep := map[string]bool{"stop-meta.json": true, filepath.Base(snapshotIncarnationPath(snapDir)): true}
+	if ents, err := os.ReadDir(snapDir); err == nil {
+		for _, e := range ents {
+			if !keep[e.Name()] {
+				_ = os.RemoveAll(filepath.Join(snapDir, e.Name()))
+			}
+		}
+	}
+	_ = os.Remove(ondemandMarkerPath(v.jailDir))
+	// Same as stopDiskOnly: refs from an earlier stop now name stale RAM.
+	if err := postSnapRefsCleared(sandboxID); err != nil {
+		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed (CP freshness guard still protects cross-host resume): %v", sandboxID, err)
+	}
+	if err := postJuiceFSTransportEvent(sandboxID, "vmm-wedged-on-stop", reason); err != nil {
+		log.Printf("[host-agent] sandbox %s: could not report the discarded memory image: %v", sandboxID, err)
+	}
+	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s; force-torn down, disk kept)", sandboxID, reason)
 }
 
 // guestWedged reports whether a guest is too wedged to memory-snapshot safely:
@@ -1267,20 +1323,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
 		// the VM is unusable. Force it down (bounded SIGTERM→SIGKILL via
 		// killCHAndWait) so the host frees the slot and the row converges to
-		// 'stopped' instead of stranding 'stopping'. Disk is preserved (keepDisk)
-		// so the sandbox isn't destroyed — the missing stop-snap just means a
-		// later /start fails cleanly rather than the VM leaking forever.
+		// 'stopped' instead of stranding 'stopping'. The disk is kept and the
+		// stop becomes disk-only, so the next /start cold-boots it.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
 		restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
 		sharedVolumeSnapshotMu.Unlock()
 		snapshotVolumeFenceHeld = false
-		stopVMKeepDisk(sandboxID)
-		// Say so. The VM is down and the disk is intact, but there is no
-		// snapshot, so this sandbox CANNOT resume — and until now nothing told
-		// the CP that. See postStoppedWithoutSnapshot.
-		if perr := postStoppedWithoutSnapshot(sandboxID, "the VM could not be paused (VMM wedged), so no snapshot could be taken"); perr != nil {
-			log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
-		}
+		stopWedgedDiskOnly(sandboxID, v, "the VM could not be paused (VMM wedged)", token)
 		return nil
 	}
 	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
@@ -1292,10 +1341,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
 			sharedVolumeSnapshotMu.Unlock()
 			snapshotVolumeFenceHeld = false
-			stopVMKeepDisk(sandboxID)
-			if perr := postStoppedWithoutSnapshot(sandboxID, "the snapshot failed and the VM could not be resumed, so it was torn down without one"); perr != nil {
-				log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
-			}
+			stopWedgedDiskOnly(sandboxID, v, "the snapshot failed and the VM could not be resumed (VMM wedged)", token)
 			return nil
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)

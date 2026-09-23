@@ -5013,7 +5013,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // snapshot-state-quarantined rides the same map for the same reason: the
     // host changed the sandbox's snapshot state underneath the tenant, and this
     // route is already allowed.
-    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned' | 'snapshot_state_quarantined'; severity: 'warn' | 'error'; message: string }> = {
+    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned' | 'snapshot_state_quarantined' | 'wedged_stop_memory_image_discarded'; severity: 'warn' | 'error'; message: string }> = {
       'juicefs-device-unplug-unproven': {
         kind: 'juicefs_memory_image_discarded', severity: 'warn',
         message: 'guest RAM discarded on stop — the sandbox\'s JuiceFS virtio-fs device could not be proven removed from the guest before the snapshot, and a memory image that still carries one restores a mount that never answers. The disk is intact and the next start cold-boots; process state is lost',
@@ -5025,6 +5025,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       'juicefs-transport-poisoned': {
         kind: 'juicefs_transport_poisoned', severity: 'error',
         message: 'the restored guest held a dead virtio-fs binding for its JuiceFS volume and could not be made to re-probe it. The memory image has been DISCARDED so the next start cold-boots with the disk intact; the attachment is failed in place until then',
+      },
+      'vmm-wedged-on-stop': {
+        kind: 'wedged_stop_memory_image_discarded', severity: 'warn',
+        message: 'guest RAM discarded on stop — the hypervisor stopped answering mid-snapshot and was force-torn down. The disk is intact and the next start cold-boots; process state is lost',
       },
       'snapshot-state-quarantined': {
         kind: 'snapshot_state_quarantined', severity: 'error',
