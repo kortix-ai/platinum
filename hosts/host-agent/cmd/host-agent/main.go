@@ -1972,6 +1972,8 @@ func heartbeatLoop(ctx context.Context) {
 				// would never be leased again.
 				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
 				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
+				// Public keys the volume gateway verifies X-Pt-Vol-Grant with.
+				VolGrantKeys *volGrantKeyring `json:"volGrantKeys"`
 				// Sandbox groups the CP authorises to talk to each other on the
 				// guest bridge (infra/celld/PEERING.md). ABSENT MEANS NONE here,
 				// unlike SecretsEpochs two fields up where absent means "no
@@ -2005,6 +2007,7 @@ func heartbeatLoop(ctx context.Context) {
 					volNoteL2Topology(*resp.RegionalCacheConfig)
 				}
 			}
+			volNoteGrantKeys(resp.VolGrantKeys)
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
 			// to re-form is the expensive failure mode here (PEERING.md), so the

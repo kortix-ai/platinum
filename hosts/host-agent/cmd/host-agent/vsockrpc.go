@@ -429,6 +429,10 @@ func startVsockRPCProxy(addr string) {
 		<-done
 	})
 
+	// Volume gateway (vol_gateway.go): file access to volumes with no
+	// sandbox, same bearer, plus a per-request signed grant.
+	mux.HandleFunc("/v1/vol-gw/", volGatewayHTTP(expectedHeader))
+
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,

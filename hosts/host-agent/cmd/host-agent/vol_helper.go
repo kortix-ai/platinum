@@ -209,6 +209,7 @@ func volHelperServe(sandboxID string, req volHelperReq) volHelperResp {
 // volStartup runs before command polling: it brings up the daemon (which
 // recovers every device) and the helper sockets of running VMs with mounts.
 func volStartup(ctx context.Context) {
+	volGatewayInit()
 	startVolSupervisor(ctx)
 	if volClient() == nil {
 		return

@@ -49,6 +49,8 @@ import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
+import { cacheGrantPublicKeys } from '../cacheGrant';
+import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostReportMount, hostCompleteMerge, onVolCommandComplete } from '../vol/hostApi';
@@ -2480,6 +2482,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reading of the wire, and it is the fail-closed one.
     const peerGroups = await peerGroupsForHost(id);
 
+    // Volume gateway trust roots: the public half of the grant keys the CP
+    // signs X-Pt-Vol-Grant with (vol/gateway.ts). Public keys only, so there is
+    // nothing to protect; sent on every beat so a key rotation reaches every
+    // gateway within one beat. Omitted when no signer is configured, in which
+    // case the CP cannot mint a grant either.
+    let volGrantKeys: { purpose: string; active_kid: string; keys: Array<{ kid: string; public_key: string }> } | undefined;
+    try {
+      const keys = cacheGrantPublicKeys();
+      if (keys.length) volGrantKeys = { purpose: VOL_GRANT_PURPOSE, active_kid: keys[0]!.kid, keys };
+    } catch (e: any) {
+      console.warn(`[vol] grant keyring unavailable for host ${id}: ${e?.message ?? e}`);
+    }
+
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
@@ -2487,6 +2502,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // the host narrows its reconcile on it. Absent means "no opinion".
       ...(secretsEpochs === undefined ? {} : { secretsEpochs, secretsEpochsTruncated }),
       ...(regionalCacheConfig === undefined ? {} : { regionalCacheConfig }),
+      ...(volGrantKeys === undefined ? {} : { volGrantKeys }),
     });
   })
 

@@ -185,8 +185,8 @@ func volParseMounts(raw json.RawMessage) []vold.VolMount {
 
 type volCommandFunc func(ctx context.Context, payload json.RawMessage) (any, error)
 
-// volCommandHandlers are the volume.* host commands. The gateway ops register
-// themselves here from their own file.
+// volCommandHandlers are the mount-side volume.* host commands. The
+// volume.gateway.* ops are dispatched by volGatewayCommand (vol_gateway.go).
 var volCommandHandlers = map[string]volCommandFunc{
 	"volume.mount":   volCmdMount,
 	"volume.unmount": volCmdUnmount,
@@ -197,6 +197,9 @@ var volCommandHandlers = map[string]volCommandFunc{
 // handleVolCommand runs a volume.* command. A coded failure puts its code in
 // the result, which the control plane turns into the API error.
 func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg string, ok bool) {
+	if res, msg, ok := volGatewayCommand(ctx, c); ok {
+		return res, msg, true
+	}
 	h := volCommandHandlers[c.Op]
 	if h == nil {
 		return nil, "", false

@@ -177,10 +177,11 @@ func writeErr(w http.ResponseWriter, err error) {
 // authorize verifies the grant and returns the org and volume it covers. The
 // grant is the authority: a request may repeat org/volume, but they must match.
 func (g *Gateway) authorize(r *http.Request, org, vol, op string) (string, string, error) {
-	if g.cfg.Grants == nil {
+	gv := g.grants.Load()
+	if gv == nil {
 		return "", "", apiErr(403, "forbidden", "volume gateway grants are not configured on this host", nil)
 	}
-	c, err := g.cfg.Grants.Verify(r.Header.Get("X-Pt-Vol-Grant"))
+	c, err := gv.Verify(r.Header.Get("X-Pt-Vol-Grant"))
 	if err != nil {
 		return "", "", apiErr(403, "forbidden", err.Error(), nil)
 	}

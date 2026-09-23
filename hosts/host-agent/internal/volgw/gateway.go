@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,7 +31,8 @@ type Config struct {
 	ScratchLimit   int64  // copied-up bytes per mutation; default 2 GiB
 	SubdirMaxBytes int64  // default 10 GiB
 	CP             CPClient
-	// Grants verifies X-Pt-Vol-Grant. Nil refuses every HTTP request.
+	// Grants verifies X-Pt-Vol-Grant. Nil refuses every HTTP request until
+	// SetGrantKeys installs the keys.
 	Grants *GrantVerifier
 	Logf   func(format string, args ...any)
 }
@@ -45,6 +47,7 @@ type Gateway struct {
 	cfg     Config
 	locks   sync.Map // volumeID -> *sync.Mutex
 	uploads *uploadTable
+	grants  atomic.Pointer[GrantVerifier]
 }
 
 // New builds a gateway.
@@ -67,7 +70,26 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
-	return &Gateway{cfg: cfg, uploads: newUploadTable(cfg.ScratchDir)}, nil
+	g := &Gateway{cfg: cfg, uploads: newUploadTable(cfg.ScratchDir)}
+	if cfg.Grants != nil {
+		g.grants.Store(cfg.Grants)
+	}
+	return g, nil
+}
+
+// SetGrantKeys installs (or rotates) the keys grants are verified with, for
+// grants addressed to hostID. The control plane sends them on every
+// heartbeat; until the first one arrives every HTTP request is refused.
+func (g *Gateway) SetGrantKeys(keys map[string][]byte, hostID string) error {
+	if v := g.grants.Load(); v != nil && v.hostID == hostID {
+		return v.SetKeys(keys)
+	}
+	v, err := NewGrantVerifier(keys, hostID)
+	if err != nil {
+		return err
+	}
+	g.grants.Store(v)
+	return nil
 }
 
 func (g *Gateway) lock(volumeID string) func() {
