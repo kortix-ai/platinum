@@ -199,6 +199,11 @@ for H in "${HOSTS[@]}"; do
     if [ -s /tmp/pt-staging/dist/pt-ka ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/pt-ka /var/platinum/data/builds/pt-ka
     fi
+    # Volume helper (userspace ext4). Its presence is part of the host's
+    # volV=1 capability. Optional: older bundles don't carry it.
+    if [ -s /tmp/pt-staging/dist/pt-volfs ]; then
+      sudo install -m 0755 /tmp/pt-staging/dist/pt-volfs /usr/local/bin/pt-volfs
+    fi
     # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
     # in lockstep with the source tree under /opt/platinum, otherwise the
     # running daemon stays on an older build (silent drift) while every

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the host binaries (host-agent, cache-agent, invm-agent, pt-ka) for linux/amd64 via
+# Build the host binaries (host-agent, cache-agent, invm-agent, pt-ka, pt-volfs) for linux/amd64 via
 # docker, statically linked (CGO disabled), with the host-agent stamped with the
 # git version so `hosts.agent_version` reports a real sha (not "dev") and CP↔host
 # drift is visible. Output → dist/.
@@ -37,10 +37,22 @@ docker run --rm \
     cd /src/hosts/pt-ka && go build -buildvcs=false -ldflags="-s -w" -o /out/pt-ka .
   '
 
-for binary in host-agent cache-agent invm-agent pt-ka; do
+# pt-volfs: the volume helper (userspace ext4 through libext2fs), C, linked
+# statically so hosts need no e2fsprogs dev package. A host without it
+# advertises volV=0 and never receives a volume mount or gateway role.
+docker run --rm --platform linux/amd64 \
+  -v "$REPO_ROOT/hosts/host-agent/cmd/pt-volfs":/src:ro \
+  -v "$BUILD_OUT":/out \
+  debian:trixie-slim sh -ec '
+    apt-get update -qq >/dev/null
+    apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
+    cp /src/main.c /src/Makefile /tmp/ && cd /tmp && make -s OUT=/out/pt-volfs
+  '
+
+for binary in host-agent cache-agent invm-agent pt-ka pt-volfs; do
   test -s "$BUILD_OUT/$binary"
   mv "$BUILD_OUT/$binary" "dist/$binary"
 done
 
 sz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
-echo "✓ host-agent ($(sz dist/host-agent) bytes), cache-agent ($(sz dist/cache-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), pt-ka ($(sz dist/pt-ka) bytes)"
+echo "✓ host-agent ($(sz dist/host-agent) bytes), cache-agent ($(sz dist/cache-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), pt-ka ($(sz dist/pt-ka) bytes), pt-volfs ($(sz dist/pt-volfs) bytes)"
