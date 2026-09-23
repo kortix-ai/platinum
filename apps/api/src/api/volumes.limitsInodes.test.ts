@@ -20,7 +20,8 @@ mock.module('../db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { K, loadConfig, juicefsVolumeLimits, effectiveVolumeInodeLimits } = await import('../config');
+const { K, loadConfig, juicefsVolumeLimits } = await import('../config');
+const { volumeInodeQuota, volumesEntitlement } = await import('../volumesEntitlement');
 const { volumesRoute } = await import('./volumes');
 
 const ORG = 'org_inode_limits_test';
@@ -99,15 +100,20 @@ describe('the default is a pre-fill, and always a usable one', () => {
     expect(body.inodes.default).toBe(100_000);
   });
 
-  test('an explicit per-organization default is honoured below the ceiling', async () => {
-    await seed(granted({ juicefsVolumeDefaultInodes: 40_000 }));
-    expect(await limits().then((b) => b.inodes.default)).toBe(40_000);
+  test('the default is the inode quota a default-size volume is given', async () => {
+    await seed(granted({ juicefsVolumeMaxInodes: 5_000_000 }));
+    const ent = volumesEntitlement(ORG);
+    const body = await limits();
+    expect(body.inodes.default).toBe(volumeInodeQuota(ent.default_size_gib, ent));
+    expect(body.capacity.default_gib).toBe(ent.default_size_gib);
   });
 
-  test('the resolver and the response agree', async () => {
-    await seed(granted({ juicefsVolumeDefaultInodes: 40_000 }));
+  test('the response is the entitlement the volumes API enforces', async () => {
+    await seed(granted({ juicefsVolumeMaxSizeGiB: 40 }));
+    const ent = volumesEntitlement(ORG);
     const body = await limits();
-    expect({ default: body.inodes.default, max: body.inodes.max }).toEqual(effectiveVolumeInodeLimits(ORG));
+    expect(ent.max_size_gib).toBe(40);
+    expect({ max_gib: body.capacity.max_gib, inodes: body.inodes.max }).toEqual({ max_gib: ent.max_size_gib, inodes: ent.max_inodes });
   });
 });
 

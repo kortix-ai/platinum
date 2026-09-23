@@ -188,6 +188,7 @@ export const COMPONENTS: Record<string, JSON> = {
       via: { type: 'string' },
       warm: { type: 'boolean' },
       exposed: { type: 'array', items: ref('ExposedPort') },
+      volume_attachments: { type: 'array', items: ref('SandboxVolumeAttachment'), description: 'Present only when the request waited for running and a requested volume mount failed while it waited. Each entry has state `failed`; the sandbox is running without that mount.' },
     },
     required: ['id', 'state'],
   },
@@ -539,7 +540,14 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       local: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
       shared: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
-      juicefs: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
+      juicefs: {
+        type: 'object',
+        properties: {
+          enabled: { type: 'boolean' }, available: { type: 'boolean' },
+          snapshots_available: { type: 'boolean', description: 'Whether a volume snapshot (and a volume created from one) can be taken now.' },
+        },
+        required: ['enabled', 'available'], additionalProperties: false,
+      },
     },
     required: ['local', 'shared', 'juicefs'],
     additionalProperties: false,
@@ -1390,6 +1398,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       properties: {
         id: { type: 'string' }, state: { type: 'string' },
         host_id: { type: ['string', 'null'] },
+        volume_attachments: { type: 'array', items: ref('SandboxVolumeAttachment'), description: 'Present only when a volume mount failed while the request waited for running.' },
       },
       required: ['id', 'state'],
     },
@@ -1611,6 +1620,7 @@ Object.assign(COMPONENTS, {
       requested: { type: 'integer', description: 'quota_exceeded: what the request would have needed.' },
       path: { type: 'string', description: 'already_exists on an upload: the path that exists.' },
       incomplete: { type: 'array', items: { type: 'string' }, description: 'invalid_argument on close: files still missing parts.' },
+      retryable: { type: 'boolean', description: 'unavailable: false when the feature is not enabled on this deployment or organization, so no retry will succeed (no Retry-After is sent).' },
     },
     required: ['error', 'code'],
   },
@@ -1618,10 +1628,11 @@ Object.assign(COMPONENTS, {
     type: 'object',
     properties: {
       id: { type: 'string' }, name: { type: 'string' },
-      status: { type: 'string', enum: ['creating', 'ready', 'deleting', 'failed'] },
+      status: { type: 'string', enum: ['creating', 'ready', 'resizing', 'deleting', 'failed'], description: 'creating, resizing and deleting are transitional. While resizing, size_gib is still the previous size.' },
       size_gib: { type: 'integer', minimum: 1 },
       used_bytes: { type: ['integer', 'null'], description: 'Bytes stored, null until the volume has been measured.' },
       created_at: { type: 'string' },
+      mountable: { type: 'boolean', description: 'false for an older Local or object-storage volume: it can still be read and deleted, but not mounted.' },
     },
     required: ['id', 'name', 'status', 'size_gib', 'used_bytes', 'created_at'],
     additionalProperties: false,

@@ -537,6 +537,13 @@
             "items": {
               "$ref": "#/components/schemas/ExposedPort"
             }
+          },
+          "volume_attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SandboxVolumeAttachment"
+            },
+            "description": "Present only when the request waited for running and a requested volume mount failed while it waited. Each entry has state `failed`; the sandbox is running without that mount."
           }
         },
         "required": [
@@ -1756,6 +1763,10 @@
               },
               "available": {
                 "type": "boolean"
+              },
+              "snapshots_available": {
+                "type": "boolean",
+                "description": "Whether a volume snapshot (and a volume created from one) can be taken now."
               }
             },
             "required": [
@@ -3236,6 +3247,10 @@
               "type": "string"
             },
             "description": "invalid_argument on close: files still missing parts."
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "unavailable: false when the feature is not enabled on this deployment or organization, so no retry will succeed (no Retry-After is sent)."
           }
         },
         "required": [
@@ -3257,9 +3272,11 @@
             "enum": [
               "creating",
               "ready",
+              "resizing",
               "deleting",
               "failed"
-            ]
+            ],
+            "description": "creating, resizing and deleting are transitional. While resizing, size_gib is still the previous size."
           },
           "size_gib": {
             "type": "integer",
@@ -3274,6 +3291,10 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "mountable": {
+            "type": "boolean",
+            "description": "false for an older Local or object-storage volume: it can still be read and deleted, but not mounted."
           }
         },
         "required": [
@@ -8701,6 +8722,13 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "volume_attachments": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SandboxVolumeAttachment"
+                      },
+                      "description": "Present only when a volume mount failed while the request waited for running."
                     }
                   },
                   "required": [

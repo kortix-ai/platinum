@@ -25,7 +25,11 @@ const tx: any = {
   execute: async () => [{ count: 0, declared_gib: 0 }],
   delete: () => ({ where: async () => undefined }),
   insert: () => ({ values: async () => undefined }),
-  select: () => ({ from: () => ({ innerJoin: () => ({ where: async () => existingWriters }) }) }),
+  // The live writers read ends at where(); the write-lease count adds a
+  // groupBy(), and there are no leases here.
+  select: () => ({ from: () => ({ innerJoin: () => ({
+    where: () => Object.assign(Promise.resolve(existingWriters), { groupBy: async () => [] }),
+  }) }) }),
 };
 mock.module('./db/client', () => {
   const chain: any = { from() { return Promise.resolve(cfgRows); } };

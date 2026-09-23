@@ -456,15 +456,22 @@ describe('POST / create gate', () => {
     expect(createSpecs.length).toBe(0);     // no create attempted → no dangling-reference failure
   });
 
-  it('legacy ids and explicit descriptors reach the create once the flag is on', async () => {
+  it('explicit descriptors reach the create once the flag is on', async () => {
     volumesOn = true;
     const res = await post('/', {
       snapshot: 'pt-base',
-      volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'alice', mode: 'ro' }, 'vol_2'],
+      volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'alice', mode: 'ro' }],
     });
     expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeIds).toEqual(['vol_2']);
+    expect(createSpecs[0].volumeIds).toBeUndefined();
     expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'alice', mode: 'ro' }]);
+  });
+
+  it('refuses a bare volume id with a validation error, before any create', async () => {
+    volumesOn = true;
+    const res = await post('/', { snapshot: 'pt-base', volumes: ['vol_2'] });
+    expect(res.status).toBe(400);
+    expect(createSpecs).toHaveLength(0);
   });
 
   it('forwards a subpath mount instead of silently widening it', async () => {

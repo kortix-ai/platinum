@@ -29,7 +29,7 @@ import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { volumeAttachmentConflictError, volumeAttachmentConflictResponse } from './volumeAttachmentConflicts';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
+import { desc, inArray, ne, or, getTableColumns, isNull, gte } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, shareRequest, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
 import {
@@ -1229,11 +1229,68 @@ const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
 // With it, the first read is skipped unless the sandbox has been notified
 // since then — the caller just wrote that state, so nothing this process
 // knows of can have moved it. Without it the loop reads first, as before.
-async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: { since?: number } = {}): Promise<string> {
+/**
+ * A running sandbox's volumes are mounted just after it starts (the
+ * reconciler dispatches the pending attachments once it is running). Until
+ * then the mount path is absent in the guest and a write there lands on the
+ * root filesystem, so a wait for `running` also waits, within its deadline,
+ * for every mount to be attached or failed.
+ *
+ * A mount that fails to attach is closed (detached_at set), so it drops out of
+ * GET /v1/sandboxes/:id. The wait therefore returns the ones that failed while
+ * it ran, and the create/start/resume response lists them: without that a
+ * sandbox reported `running` with a requested mount silently missing.
+ */
+type FailedVolumeMount = {
+  volume_id: string; type: string; driver: string; mount_path: string; subpath: string;
+  mode: string; state: 'failed'; error: string | null;
+};
+
+async function waitForPendingVolumeMounts(sbxId: string, deadline: number, since: Date): Promise<FailedVolumeMount[]> {
+  while (Date.now() < deadline) {
+    const [pending] = await db.select({ id: volumeAttachments.id }).from(volumeAttachments).where(and(
+      eq(volumeAttachments.sandboxId, sbxId), isNull(volumeAttachments.detachedAt), eq(volumeAttachments.state, 'pending'),
+    )).limit(1);
+    if (!pending) break;
+    await Bun.sleep(Math.min(250, Math.max(1, deadline - Date.now())));
+  }
+  const failed = await db.select({
+    volumeId: volumeAttachments.volumeId, type: volumes.type, driver: volumeAttachments.driver,
+    mountPath: volumeAttachments.mountPath, subpath: volumeAttachments.subpath, mode: volumeAttachments.mode,
+    error: volumeAttachments.error,
+  }).from(volumeAttachments)
+    .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
+    .where(and(
+      eq(volumeAttachments.sandboxId, sbxId), eq(volumeAttachments.state, 'failed'),
+      gte(volumeAttachments.updatedAt, since),
+    ));
+  return failed.map((row) => ({
+    volume_id: row.volumeId, type: row.type, driver: row.driver ?? (row.type === 'local' ? 'local' : 'object_fuse'),
+    mount_path: row.mountPath, subpath: row.subpath ?? '', mode: row.mode, state: 'failed' as const,
+    error: row.error ?? 'the volume could not be mounted in the sandbox',
+  }));
+}
+
+type WaitOutcome = { state: string; failedVolumeMounts: FailedVolumeMount[] };
+
+async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: { since?: number } = {}): Promise<WaitOutcome> {
   const target = c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined);
-  if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
+  if (!target || TERMINAL_FAIL_STATES.has(currentState)) return { state: currentState, failedVolumeMounts: [] };
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
+  const since = new Date(opts.since ?? Date.now());
   const deadline = Date.now() + timeoutMs;
+  const state = await waitForSandboxTarget(sbxId, currentState, target, deadline, opts);
+  const failedVolumeMounts = state === 'running' && target === 'running' ? await waitForPendingVolumeMounts(sbxId, deadline, since) : [];
+  return { state, failedVolumeMounts };
+}
+
+/** Response fields for mounts that failed during the wait; nothing when none did. */
+function failedMountFields(outcome: WaitOutcome): { volume_attachments?: FailedVolumeMount[] } {
+  return outcome.failedVolumeMounts.length ? { volume_attachments: outcome.failedVolumeMounts } : {};
+}
+
+async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, deadline: number, opts: { since?: number }): Promise<string> {
+  if (target === currentState) return currentState;
   let state = currentState;
   let skipRead = opts.since !== undefined && !sandboxNotifiedSince(sbxId, opts.since);
   // One sleep, shared by both branches. A completion that commits a state
@@ -1771,6 +1828,12 @@ async function preAdmitSharedRestoreAttachments(
     } catch (error) { throw volumeAttachmentConflictError(error) ?? error; }
   }
   return supersededAttachmentIds;
+}
+
+/** The placement fields of a manifest, in its sorted order. The live
+ *  `state`/`error` that currentVolumeAttachmentManifest adds are not part of it. */
+function manifestIdentity(entries: VolumeAttachmentManifestEntry[]): string {
+  return JSON.stringify(entries.map(({ volumeId, type, driver, mountPath, subpath, mode }) => ({ volumeId, type, driver, mountPath, subpath, mode })));
 }
 
 function manifestsConflict(current: VolumeAttachmentManifestEntry[], target: VolumeAttachmentManifestEntry[]) {
@@ -2576,13 +2639,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt,
       }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (!row || row.deletedAt || TERMINAL_FAIL_STATES.has(row.state)) return null;
-      const state = await maybeWait(c, row.id, row.state, raw.wait);
+      const waited = await maybeWait(c, row.id, row.state, raw.wait);
+      const state = waited.state;
       // MANDATORY: /v1/sandboxes is not in the audit safety net's skip list, so
       // a mutation that returns without audit() lands an unaudited_mutation row.
       await audit(auth, 'sandbox.create.replayed', row.id, c);
       return c.json({
         ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }),
-        id: row.id, state, replayed: true,
+        id: row.id, state, replayed: true, ...failedMountFields(waited),
       }, 200);
     };
     if (idemKey) {
@@ -3876,7 +3940,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
         via: useRestore ? 'restore' : 'cold-boot',
       })));
-    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince });
+    const waited = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince });
+    const finalState = waited.state;
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init
@@ -3945,7 +4010,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // idempotency record: a replay re-reads it, which is the only way it can be
     // current.
     const attached = attachSet.length ? await sandboxSecretsState(sbxId) : undefined;
-    return c.json({ ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) }, 201);
+    return c.json({ ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}), ...failedMountFields(waited) }, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -4137,10 +4202,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // `state` and `error` are here because without them a hung mount was
       // indistinguishable from a working one: the host can now fail an
       // attachment in place (state `failed`, detached_at still NULL, so the row
-      // stays in this list), and this is where the tenant reads that.
+      // stays in this list), and this is where the tenant reads that. `driver`
+      // says which unmount serves an attachment: `juicefs` the volumes API, the
+      // older `local` and `object_fuse` POST /v1/volumes/:id/detach.
       volume_attachments: volumeAttachments.map((attachment) => ({
         volume_id: attachment.volumeId,
         type: attachment.type,
+        driver: manifestStorageDriver(attachment),
         mount_path: attachment.mountPath,
         subpath: attachment.subpath,
         mode: attachment.mode,
@@ -5712,7 +5780,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ?wait_for_state=stopped holds the response until the host confirms
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
-    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
+    const finalState = (await maybeWait(c, id, 'stopping', undefined, { since: waitSince })).state;
     return c.json({ id, state: finalState });
   })
   .post('/:id/start', async (c) => {
@@ -6242,8 +6310,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
     await audit(auth, 'sandbox.start', id, c);
-    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return c.json({ id, state: finalState, host_id: fresh!.hostId });
+    const waited = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
+    return c.json({ id, state: waited.state, host_id: fresh!.hostId, ...failedMountFields(waited) });
   })
 
   // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and
@@ -6937,7 +7005,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           throw new VolumePolicyError('sandbox_not_running', 'sandbox is no longer running');
         }
         const lockedManifest = await lockedVolumeAttachmentManifest(tx, id);
-        if (JSON.stringify(lockedManifest) !== JSON.stringify(sourceManifest)) {
+        if (manifestIdentity(lockedManifest) !== manifestIdentity(sourceManifest)) {
           throw new VolumePolicyError('attachment_busy', 'the volume attachment set changed during fork admission; retry with a fresh volume policy');
         }
         const cmdId = await enqueueHostCommand({
@@ -7668,8 +7736,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
-    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return c.json({ id, state: finalState, host_id: fresh!.hostId });
+    const waited = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
+    return c.json({ id, state: waited.state, host_id: fresh!.hostId, ...failedMountFields(waited) });
   })
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to

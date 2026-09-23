@@ -31,10 +31,12 @@ import {
 import { sandboxVolumeMountPathCollision } from '../../volumeMountPaths';
 import { volumeInodeQuota, volumesEntitlement, type VolumesEntitlement } from '../../volumesEntitlement';
 import {
-  activeLifecycleOperation, admitCascadeSnapshotDeletes, assertNoFilesystemRecovery, liveWriters, newGatewayOp, volumeNamespace,
+  activeLifecycleOperation, admitCascadeSnapshotDeletes, assertNoFilesystemRecovery, liveWriters, newGatewayOp, volumeNamespace, waitFor,
   type GatewayOp, type Volume,
 } from '../../volumeGateway';
-import { volErr, VolumeError } from './volumeErrors';
+import { LegacyVolumeRef, volErr, VolumeError } from './volumeErrors';
+
+export { LegacyVolumeRef };
 import { VOLUME_ID, VOLUME_NAME } from './volumeModels';
 import { juicefsEnvironmentEnabled } from '../../juicefsEnvironment';
 
@@ -63,20 +65,24 @@ export async function resolveVolumeRef(auth: AuthCtx, ref: string): Promise<Volu
   assertVolumesEnabled(auth);
   if (!VOLUME_ID.test(ref) && !VOLUME_NAME.test(ref)) throw volErr.notFound();
   const volume = await findVolume(auth, ref);
-  if (!volume) throw volErr.notFound();
-  return volume;
+  if (volume) return volume;
+  const legacy = await findVolume(auth, ref, true);
+  if (legacy) throw new LegacyVolumeRef(legacy);
+  throw volErr.notFound();
 }
 
-/** One of the caller's live volumes by id or name. Never another tenant's. */
-export async function findVolume(auth: AuthCtx, ref: string): Promise<Volume | null> {
+/** One of the caller's live volumes by id or name. Never another tenant's.
+ *  `legacy` looks for an older Local or object-storage volume instead. */
+export async function findVolume(auth: AuthCtx, ref: string, legacy = false): Promise<Volume | null> {
+  const driver = legacy ? sql`${volumes.driver} IS DISTINCT FROM 'juicefs'` : eq(volumes.driver, 'juicefs');
   if (/^vol_/i.test(ref)) {
     const [row] = await db.select().from(volumes).where(and(
-      eq(volumes.id, ref), orgScope(auth, volumes), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+      eq(volumes.id, ref), orgScope(auth, volumes), driver, isNull(volumes.deletedAt),
     )).limit(1);
     return row ?? null;
   }
   const [row] = await db.select().from(volumes).where(and(
-    eq(volumes.orgId, auth.orgId), sql`lower(${volumes.name}) = lower(${ref})`, eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+    eq(volumes.orgId, auth.orgId), sql`lower(${volumes.name}) = lower(${ref})`, driver, isNull(volumes.deletedAt),
   )).limit(1);
   return row ?? null;
 }
@@ -179,10 +185,18 @@ export async function renameVolume(volume: Volume, name: string): Promise<void> 
   }
 }
 
+/** A background usage measurement is short; let it finish rather than
+ *  refuse the resize or delete that arrived during it. */
+async function settleUsageSample(volume: Volume): Promise<void> {
+  if (!volume.juicefsUsageOperationId) return;
+  await waitFor(() => reloadVolume(volume.id), (v) => !v?.juicefsUsageOperationId, 15_000);
+}
+
 /** Record a resize (grow or shrink) and fence the volume until the host applies it. */
 export async function admitResize(volume: Volume, sizeGib: number): Promise<boolean> {
   const ent = volumesEntitlement(volume.orgId);
   await volumeNamespace(volume);
+  await settleUsageSample(volume);
   return db.transaction(async (tx) => {
     await lockJuicefsVolumeOrgInTransaction(tx, volume.orgId);
     const row = await lockVolume(tx, volume.id);
@@ -219,6 +233,7 @@ export async function admitResize(volume: Volume, sizeGib: number): Promise<bool
 export async function admitDelete(volume: Volume): Promise<void> {
   if (volume.state === 'deleting' && volume.gatewayOp) return; // already on its way
   await volumeNamespace(volume);
+  await settleUsageSample(volume);
   await db.transaction(async (tx) => {
     await lockJuicefsVolumeOrgInTransaction(tx, volume.orgId);
     const row = await lockVolume(tx, volume.id);
@@ -413,7 +428,13 @@ async function snapshotHost(fingerprint: string): Promise<string> {
   const [host] = await db.select({ id: hosts.id, juicefsVolumeV: hosts.juicefsVolumeV, juicefsConfigFingerprint: hosts.juicefsConfigFingerprint, juicefsSnapshotV: hosts.juicefsSnapshotV })
     .from(hosts).where(and(eq(hosts.state, 'ready'), sql`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`, juicefsSnapshotHostSqlGate(fingerprint)))
     .orderBy(sql`${hosts.lastHeartbeat} DESC`).limit(1);
-  if (!host || !hostSupportsJuicefsSnapshots(host, fingerprint)) throw volErr.unavailable('no host can take snapshots right now');
+  if (!host || !hostSupportsJuicefsSnapshots(host, fingerprint)) {
+    // No host that has ever advertised snapshots is a deployment without
+    // them, not a passing outage; say so instead of "retry shortly".
+    const [any] = await db.select({ id: hosts.id }).from(hosts).where(juicefsSnapshotHostSqlGate(fingerprint)).limit(1);
+    if (!any) throw volErr.notEnabled('volume snapshots are not available on this deployment yet');
+    throw volErr.unavailable('no host can take snapshots right now');
+  }
   return host.id;
 }
 

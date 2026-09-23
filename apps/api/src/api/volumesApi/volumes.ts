@@ -21,11 +21,11 @@ import {
 } from '../../volumeGateway';
 import { toVolumeError, volErr, volumeErrorEnvelope, volumeErrorResponse } from './volumeErrors';
 import {
-  toMountJson, toSnapshotJson, toVolumeJson, SNAPSHOT_ID, SNAPSHOT_NAME, parseMountPath, parseVolumePath, parseSizeGib, parseVolumeName, VOLUME_NAME,
+  toMountJson, toSnapshotJson, toVolumeJson, SNAPSHOT_ID, SNAPSHOT_NAME, parseMountPath, parseVolumePath, parseSizeGib, parseVolumeName, VOLUME_NAME, RESERVED_VOLUME_NAMES,
 } from './volumeModels';
 import {
   admitCreate, admitDelete, admitMount, admitResize, admitRestore, admitSnapshot, admitSnapshotDelete, admitUnmount, findLiveMounts,
-  assertVolumesEnabled, reloadMount, reloadSnapshot, reloadVolume, renameVolume, resolveVolumeRef,
+  assertVolumesEnabled, LegacyVolumeRef, reloadMount, reloadSnapshot, reloadVolume, renameVolume, resolveVolumeRef,
 } from './volumeLifecycle';
 import { volumeUploadsRoute } from './volumeUploads';
 
@@ -33,18 +33,24 @@ type Env = { Variables: { auth: AuthCtx; volume: Volume } };
 
 // Older /v1/volumes routes at a single static segment. The volumes API is
 // mounted first, so its GET /:id lets these names fall through to them.
-const OLDER_STATIC_PATHS = new Set(['limits', 'availability', 'by-name']);
+const OLDER_STATIC_PATHS = new Set<string>(RESERVED_VOLUME_NAMES);
 
 async function audit(c: any, action: string, volumeId: string, metadata: Record<string, unknown> = {}, orgId?: string): Promise<void> {
   await writeAudit(c, action, { resourceType: 'volume', resourceId: volumeId, metadata, orgId, sync: true });
 }
 
-/** Run a handler; any throw becomes its one public error. */
+/** Run a handler; any throw becomes its one public error. A ref to an older
+ *  Local or object-storage volume goes on to the older route instead, which
+ *  still serves (and above all deletes) those. */
 function handle(fn: (c: any) => Promise<Response>) {
-  return async (c: any) => {
+  return async (c: any, next: any) => {
     try {
       return await fn(c);
     } catch (error) {
+      if (error instanceof LegacyVolumeRef) {
+        c.set('volume_legacy', true);
+        return next();
+      }
       return volumeErrorResponse(c, toVolumeError(error));
     }
   };
@@ -97,7 +103,15 @@ function volumeAnswer(c: any, volume: Volume | null, doneStatus: 200 | 201): Res
   return c.json(body, body.status === 'ready' ? doneStatus : 202);
 }
 
-const getVolume = handle(async (c) => c.json(toVolumeJson(await resolveRef(c))));
+const getVolume = handle(async (c) => {
+  try {
+    return c.json(toVolumeJson(await resolveRef(c)));
+  } catch (error) {
+    // An older volume reads in the same shape, so a list entry can be fetched.
+    if (error instanceof LegacyVolumeRef) return c.json(toVolumeJson(error.volume));
+    throw error;
+  }
+});
 
 export const volumesApiRoute = new Hono<Env>()
 
@@ -132,15 +146,17 @@ export const volumesApiRoute = new Hono<Env>()
     assertVolumesEnabled(auth);
     const name = c.req.query('name');
     if (name !== undefined && !VOLUME_NAME.test(name)) return c.json({ volumes: [] });
+    // Older Local and object-storage volumes are listed too, so they can
+    // still be found and deleted; they cannot be mounted any more.
     const rows = await db.select().from(volumes).where(and(
-      eq(volumes.orgId, auth.orgId), eq(volumes.driver, 'juicefs'), isNull(volumes.deletedAt),
+      eq(volumes.orgId, auth.orgId), isNull(volumes.deletedAt),
       name !== undefined ? sql`lower(${volumes.name}) = lower(${name})` : undefined,
     )).orderBy(asc(volumes.createdAt)).limit(1000);
     return c.json({ volumes: rows.map(toVolumeJson) });
   }))
 
   // 3. Get.
-  .get('/:id', (c, next) => OLDER_STATIC_PATHS.has(c.req.param('id')) ? next() : getVolume(c))
+  .get('/:id', (c, next) => OLDER_STATIC_PATHS.has(c.req.param('id')) ? next() : getVolume(c, next))
 
   // 4. Rename and/or resize.
   .patch('/:id', handle(async (c) => {
@@ -178,7 +194,14 @@ export const volumesApiRoute = new Hono<Env>()
 
   // 6. Mounts.
   .get('/:id/mounts', handle(async (c) => {
-    const volume = await resolveRef(c);
+    let volume: Volume;
+    try {
+      volume = await resolveRef(c);
+    } catch (error) {
+      // An older volume's mounts read the same way, so its details still load.
+      if (!(error instanceof LegacyVolumeRef)) throw error;
+      volume = error.volume;
+    }
     return c.json({ mounts: (await findLiveMounts(volume.id)).map(toMountJson) });
   }))
 
@@ -292,8 +315,10 @@ export const volumesApiRoute = new Hono<Env>()
     const body = CopyBody.parse(await json(c));
     const sources = body.src_paths.map((p) => parseVolumePath(p, false, 'src_paths[]'));
     const destination = parseVolumePath(body.dst, true, 'dst');
+    // `dir/` names a directory: copy into it (created if missing), never onto a file called `dir`.
+    const into = /\/$/.test(body.dst);
     const fingerprint = await volumeNamespace(volume);
-    const payload = new TextEncoder().encode(JSON.stringify({ sources, destination, recursive: body.recursive }));
+    const payload = new TextEncoder().encode(JSON.stringify({ sources, destination, recursive: body.recursive, ...(into ? { into } : {}) }));
     await withWriteLease(volume, async () => {
       const { res } = await callVolumeGateway(volume, fingerprint, {
         op: 'cp', method: 'POST', body: new Blob([payload]).stream(), contentLength: payload.byteLength, contentType: 'application/json',

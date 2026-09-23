@@ -9,9 +9,12 @@
 //   VOLUME_TIER_DEFAULTS.free
 //
 // A key absent at one level inherits from the next, so an override that only
-// raises `max_count` keeps every other number of its tier. Only an explicit
+// raises `max_count` keeps every other number of its tier. Within one level a
+// key missing from `volumes` falls back to that level's older juicefsVolume*
+// key (LEGACY_KEYS), so limits an operator already set that way keep holding. Only an explicit
 // `volumes: false` disables the product for an organization; a missing entry
-// never does. The deployment switch flags.volumes_enabled still decides
+// never does, and neither does anything but an explicit `juicefsVolumes:
+// false` on the organization. The deployment switch flags.volumes_enabled still decides
 // whether the product is live at all, and flags.juicefs_emergency_write_lock
 // still stops every write.
 
@@ -77,6 +80,34 @@ export const VOLUME_TIER_DEFAULTS: Record<string, VolumesEntitlementLimits> = {
 
 type Layer = Record<string, unknown> | false | undefined;
 
+/** The older per-org / per-tier keys each limit was configured by, most
+ *  specific first. The engine-independent capacity keys count only when
+ *  positive, as they always have (effectiveVolumeCapacityLimits). */
+const LEGACY_KEYS: Partial<Record<keyof VolumesEntitlementLimits, string[]>> = {
+  max_count: ['juicefsVolumeMaxCount'],
+  max_size_gib: ['juicefsVolumeMaxSizeGiB', 'volumeCapacityMaxGib'],
+  default_size_gib: ['volumeCapacityDefaultGib'],
+  max_total_gib: ['juicefsVolumeMaxTotalGiB'],
+  max_inodes: ['juicefsVolumeMaxInodes'],
+  max_snapshots_per_volume: ['juicefsVolumeMaxSnapshotsPerVolume'],
+  max_mounts_per_sandbox: ['juicefsVolumeMaxMountedPerSandbox'],
+  create_per_hour: ['juicefsVolumeCreatePerHour'],
+  snapshot_per_day: ['juicefsVolumeSnapshotPerDay'],
+};
+
+function legacyValue(entry: Record<string, unknown> | undefined, keys: string[] | undefined): number | undefined {
+  if (!entry || !keys) return undefined;
+  for (const key of keys) {
+    const value = limitValue(entry[key]);
+    if (value !== undefined && (value > 0 || !key.startsWith('volumeCapacity'))) return value;
+  }
+  return undefined;
+}
+
+function asEntry(raw: unknown): Record<string, unknown> | undefined {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
+}
+
 function layerOf(raw: unknown): Layer {
   if (raw === false) return false;
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
@@ -96,17 +127,25 @@ export function resolveVolumesEntitlement(input: {
   tier?: string | null;
   override?: unknown;
   tierVolumes?: unknown;
+  /** The whole org override / tier bundle, for the older juicefsVolume* keys. */
+  overrideEntry?: unknown;
+  tierEntry?: unknown;
   globallyEnabled: boolean;
   emergencyWriteLock?: boolean;
 }): VolumesEntitlement {
   const tier = input.tier || 'free';
   const override = layerOf(input.override);
   const tierLayer = layerOf(input.tierVolumes);
+  const overrideEntry = asEntry(input.overrideEntry);
+  const tierEntry = asEntry(input.tierEntry);
   const defaults = VOLUME_TIER_DEFAULTS[tier] ?? VOLUME_TIER_DEFAULTS.free!;
   const out = {} as VolumesEntitlementLimits;
   for (const key of VOLUMES_ENTITLEMENT_KEYS as readonly (keyof VolumesEntitlementLimits)[]) {
+    const legacy = LEGACY_KEYS[key];
     out[key] = limitValue(override ? override[key] : undefined)
+      ?? (override !== false ? legacyValue(overrideEntry, legacy) : undefined)
       ?? limitValue(tierLayer ? tierLayer[key] : undefined)
+      ?? (tierLayer !== false ? legacyValue(tierEntry, legacy) : undefined)
       ?? defaults[key]
       ?? VOLUME_TIER_DEFAULTS.free![key];
   }
@@ -115,7 +154,8 @@ export function resolveVolumesEntitlement(input: {
   return {
     ...out,
     tier,
-    enabled: input.globallyEnabled && override !== false && tierLayer !== false,
+    // The older per-org grant: an organization explicitly withheld JuiceFS stays off.
+    enabled: input.globallyEnabled && override !== false && tierLayer !== false && overrideEntry?.juicefsVolumes !== false,
     emergency_write_lock: input.emergencyWriteLock === true,
   };
 }
@@ -123,17 +163,19 @@ export function resolveVolumesEntitlement(input: {
 /** The live entitlement of one organization. Never throws. */
 export function volumesEntitlement(orgId: string): VolumesEntitlement {
   let entry: Record<string, unknown> = {};
-  let tierVolumes: unknown;
+  let tierEntry: Record<string, unknown> | undefined;
   try {
     entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown>;
     const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
     const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
-    tierVolumes = tiers[tier]?.volumes;
+    tierEntry = tiers[tier];
   } catch { /* configuration unreadable: tier defaults */ }
   return resolveVolumesEntitlement({
     tier: typeof entry.tier === 'string' ? entry.tier : null,
     override: entry.volumes,
-    tierVolumes,
+    tierVolumes: tierEntry?.volumes,
+    overrideEntry: entry,
+    tierEntry,
     globallyEnabled: cfgBool(K.VOLUMES_ENABLED),
     emergencyWriteLock: cfgBool(K.JUICEFS_EMERGENCY_WRITE_LOCK),
   });

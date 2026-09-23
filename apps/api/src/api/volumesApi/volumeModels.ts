@@ -20,11 +20,14 @@ function iso(d: Date | string | null | undefined): string | null {
   return d ? new Date(d).toISOString() : null;
 }
 
-export type VolumeStatus = 'creating' | 'ready' | 'deleting' | 'failed';
+export type VolumeStatus = 'creating' | 'ready' | 'resizing' | 'deleting' | 'failed';
 
-export function volumeStatus(row: Pick<VolumeRow, 'state' | 'deletionStartedAt'>): VolumeStatus {
+export function volumeStatus(row: Pick<VolumeRow, 'state' | 'deletionStartedAt' | 'juicefsResizeOperationId'>): VolumeStatus {
   if (row.state === 'deleting' || row.state === 'deleted' || row.deletionStartedAt) return 'deleting';
-  if (row.state === 'available') return 'ready';
+  // size_gib stays the old size until the new one is applied.
+  if (row.state === 'available' && row.juicefsResizeOperationId) return 'resizing';
+  // `attached` is an older Local volume in use; it is still a finished volume.
+  if (row.state === 'available' || row.state === 'attached') return 'ready';
   if (row.state === 'failed') return 'failed';
   return 'creating'; // pending, restoring
 }
@@ -38,6 +41,9 @@ export function toVolumeJson(row: VolumeRow) {
     // null until the filesystem has been measured, never a made-up 0.
     used_bytes: row.usageReconciledAt ? Number(row.usageBytes) : null,
     created_at: iso(row.createdAt),
+    // An older Local or object-storage volume is still listed so it can be
+    // read and deleted, but it can no longer be mounted.
+    mountable: row.driver === 'juicefs',
   };
 }
 
@@ -68,9 +74,15 @@ export function toSnapshotJson(row: SnapshotRow) {
   };
 }
 
+/** Names that are also fixed /v1/volumes/<segment> routes, so a volume by
+ *  that name could never be addressed by it. */
+export const RESERVED_VOLUME_NAMES = ['limits', 'availability', 'by-name'] as const;
+
 export function parseVolumeName(raw: unknown): string {
   if (typeof raw !== 'string' || !VOLUME_NAME.test(raw)) throw volErr.invalid('name must be 1-64 characters of A-Z a-z 0-9 . _ -');
   if (/^vol_/i.test(raw)) throw volErr.invalid('name must not start with vol_');
+  if (raw === '.' || raw === '..') throw volErr.invalid('name must not be . or ..');
+  if ((RESERVED_VOLUME_NAMES as readonly string[]).includes(raw.toLowerCase())) throw volErr.invalid(`name must not be ${RESERVED_VOLUME_NAMES.join(', ')}`);
   return raw;
 }
 

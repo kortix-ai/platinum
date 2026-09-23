@@ -4,11 +4,14 @@
 // Everything the host file gateway, the durable lifecycle operations or the
 // admission checks can say collapses into these in ONE place (this file):
 // no route invents a code, and no host or recovery vocabulary reaches a
-// caller. An `unavailable` answer always carries Retry-After.
+// caller. An `unavailable` answer carries Retry-After, except one that no
+// retry can fix (a feature this deployment or organization does not have),
+// which says `retryable: false` instead.
 //
 // Body: { error: <human message>, code: <one of the ten>, ...details }.
 
 import { ZodError } from 'zod';
+import type { volumes } from '../../db/schema';
 import { JuicefsVolumeLimitError } from '../../juicefsVolumeQuota';
 import { JuicefsFilesystemRecoveryFenceError } from '../../juicefsVolumeOperations';
 
@@ -37,6 +40,13 @@ export class VolumeError extends Error {
   get status(): number { return this.httpStatus ?? VOLUME_ERROR_STATUS[this.code]; }
 }
 
+/** A route's ref names one of the caller's older Local or object-storage
+ *  volumes, which the older /v1/volumes routes still serve (delete above
+ *  all). A route that has no older twin answers it as not found. */
+export class LegacyVolumeRef extends Error {
+  constructor(readonly volume: typeof volumes.$inferSelect) { super('legacy volume'); }
+}
+
 export const volErr = {
   notFound: (what = 'volume') => new VolumeError('not_found', `${what} not found`),
   invalid: (message: string, details?: Record<string, unknown>) => new VolumeError('invalid_argument', message, details),
@@ -45,12 +55,14 @@ export const volErr = {
   exists: (message: string, details?: Record<string, unknown>) => new VolumeError('already_exists', message, details),
   quota: (message: string, limit: number, requested: number) => new VolumeError('quota_exceeded', message, { limit, requested }),
   unavailable: (message = 'volume storage is temporarily unavailable; retry shortly') => new VolumeError('unavailable', message),
+  /** Unavailable until an operator changes something: no Retry-After. */
+  notEnabled: (message: string) => new VolumeError('unavailable', message, { retryable: false }),
   internal: (message = 'volume operation failed') => new VolumeError('internal', message),
 };
 
 export function volumeErrorResponse(c: any, error: VolumeError): Response {
   c.set('volume_answered', true);
-  if (error.code === 'unavailable') c.header('Retry-After', String(VOLUME_RETRY_AFTER_SECONDS));
+  if (error.code === 'unavailable' && error.details.retryable !== false) c.header('Retry-After', String(VOLUME_RETRY_AFTER_SECONDS));
   return c.json({ error: error.message, code: error.code, ...error.details }, error.status as any);
 }
 
@@ -138,7 +150,11 @@ const LIMIT_CODES: Record<string, VolumeErrorCode> = {
   juicefs_snapshot_invalid_reservation: 'invalid_argument',
 };
 
+/** Limit refusals that are organization configuration, not a passing condition. */
+const NOT_ENABLED_LIMITS = new Set(['juicefs_snapshots_disabled', 'juicefs_volume_creation_disabled']);
+
 export function volumeErrorFromLimit(error: JuicefsVolumeLimitError): VolumeError {
+  if (NOT_ENABLED_LIMITS.has(error.code)) return volErr.notEnabled(error.message);
   const code = LIMIT_CODES[error.code]
     ?? (error.status === 503 ? 'unavailable' : error.status === 429 ? 'quota_exceeded' : error.status === 413 ? 'quota_exceeded' : 'busy');
   return new VolumeError(code, error.message);
@@ -147,6 +163,7 @@ export function volumeErrorFromLimit(error: JuicefsVolumeLimitError): VolumeErro
 /** Anything a volumes handler throws, as a VolumeError. Unknown errors are logged, never echoed. */
 export function toVolumeError(error: unknown): VolumeError {
   if (error instanceof VolumeError) return error;
+  if (error instanceof LegacyVolumeRef) return volErr.notFound();
   if (error instanceof JuicefsVolumeLimitError) return volumeErrorFromLimit(error);
   // Every recovery fence reads the same to a caller: not now, try again.
   if (error instanceof JuicefsFilesystemRecoveryFenceError) return volErr.unavailable();
@@ -171,7 +188,8 @@ export async function volumeErrorEnvelope(c: any, next: any): Promise<void> {
   await next();
   try {
     const status: number = c.res?.status ?? 200;
-    if (status < 400 || c.get('volume_answered')) return;
+    // An older volume handed on to its older route keeps that route's answer.
+    if (status < 400 || c.get('volume_answered') || c.get('volume_legacy')) return;
     const ct = c.res.headers.get('content-type') ?? '';
     const body = ct.includes('application/json') ? await c.res.clone().json().catch(() => null) : null;
     const code = AUTH_CODES[status] ?? (status >= 500 ? 'internal' : 'invalid_argument');

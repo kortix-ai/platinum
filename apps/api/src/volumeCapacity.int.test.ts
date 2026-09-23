@@ -353,10 +353,11 @@ dbTest('GET /v1/volumes/limits answers per organization and leaks no internals',
     default_gib: 16, max_gib: 64, unit: 'GiB',
     default_bytes: 17179869184, max_bytes: 68719476736,
   });
-  // The grants this organization actually holds. JuiceFS additionally requires
-  // a development environment, so assert its shape rather than its value.
-  expect(a.body.permitted.local).toBe(true);
-  expect(a.body.permitted.shared).toBe(true);
+  // Only JuiceFS volumes can be created or mounted now, whatever the older
+  // grants say. JuiceFS additionally requires a development environment, so
+  // assert its shape rather than its value.
+  expect(a.body.permitted.local).toBe(false);
+  expect(a.body.permitted.shared).toBe(false);
   expect(typeof a.body.permitted.juicefs).toBe('boolean');
 
   // The SAME endpoint, a different organization, a different answer. One

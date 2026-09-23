@@ -84,6 +84,7 @@ import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
 import { reapJuicefsUploadSessions } from './api/juicefsVolumeUploads';
 import { reapVolumeBatchUploads } from './api/volumesApi/volumeUploads';
 import { reconcileVolumeGatewayOps } from './volumeGateway';
+import { volumesEntitlement } from './volumesEntitlement';
 import { validJuicefsCheckpointDrain } from './juicefsCheckpointProtocol';
 import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
 import { readyJuicefsConfigFingerprint, hostSupportsJuicefs, hostSupportsJuicefsBootstrap, hostSupportsJuicefsSnapshots, hostSupportsJuicefsUsageBatch, juicefsBootstrapHostSqlGate, juicefsHostSqlGate, juicefsSnapshotHostSqlGate, juicefsUsageBatchHostSqlGate, JUICEFS_USAGE_BATCH_WIRE_VERSION } from './juicefsHostCapability';
@@ -3594,6 +3595,14 @@ export function juicefsUsageSamplingPlan(volumeCount: number): { intervalMinutes
  * volume. This is rate control, not a fence: correctness never depends on it.
  */
 const juicefsUsageDeferredUntil = new Map<string, number>();
+
+/** Whether an organization's volumes are measured at all. The public
+ *  used_bytes needs it wherever volumes are on; the billing evidence the same
+ *  sample may also record keeps its own default-off gate
+ *  (recordVerifiedJuicefsUsageEvidence). */
+function juicefsUsageSampled(orgId: string): boolean {
+  return volumesEntitlement(orgId).enabled || juicefsBillingEvidenceEnabled(orgId);
+}
 const JUICEFS_USAGE_FAILURE_BACKOFF_MS = 15 * 60_000;
 
 export function deferJuicefsUsageSample(volumeId: string, nowMs = Date.now()): void {
@@ -3648,7 +3657,7 @@ async function dispatchJuicefsUsagePerVolume(
     // long as that volume stayed there, starving every eligible tenant behind it.
     .limit(Math.max(Math.min(Math.max(limit, 0), plan.perCycleLimit), JUICEFS_USAGE_BATCH_HEAD_SCAN));
   const eligible = candidates
-    .filter((candidate) => juicefsBillingEvidenceEnabled(candidate.orgId)
+    .filter((candidate) => juicefsUsageSampled(candidate.orgId)
       && candidate.storageConfigFingerprint === fingerprint && candidate.inodeQuota)
     .slice(0, Math.min(Math.max(limit, 0), plan.perCycleLimit));
   const bucket = Math.floor(Date.now() / (15 * 60_000));
@@ -3734,7 +3743,7 @@ async function dispatchJuicefsUsageBatch(
   // behind it, indefinitely.
   const heads = await db.select().from(volumes).where(stale())
     .orderBy(sql`${volumes.usageReconciledAt} ASC NULLS FIRST`).limit(JUICEFS_USAGE_BATCH_HEAD_SCAN);
-  const head = heads.find((candidate) => juicefsBillingEvidenceEnabled(candidate.orgId));
+  const head = heads.find((candidate) => juicefsUsageSampled(candidate.orgId));
   if (!head) return 0;
   const bucket = Math.floor(Date.now() / (15 * 60_000));
 
@@ -3761,7 +3770,7 @@ async function dispatchJuicefsUsageBatch(
     const entries: Array<Record<string, unknown>> = [];
     const operationIds: string[] = [];
     for (const candidate of candidates) {
-      if (!juicefsBillingEvidenceEnabled(candidate.orgId) || candidate.storageConfigFingerprint !== fingerprint || !candidate.inodeQuota) continue;
+      if (!juicefsUsageSampled(candidate.orgId) || candidate.storageConfigFingerprint !== fingerprint || !candidate.inodeQuota) continue;
       if (juicefsUsageSampleDeferred(candidate.id)) continue;
       // Re-read under the row lock. A volume that moved on is SKIPPED, never a
       // reason to abandon the batch: the others are still worth sampling.

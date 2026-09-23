@@ -145,7 +145,11 @@ function toCreateEgress(body: any): { allow_out: string[] } | null {
 async function assertVolumeMountsHonorable(_auth: AuthCtx, volumes: unknown): Promise<void> {
   if (!Array.isArray(volumes)) return;
   for (const v of volumes) {
-    if (typeof v === 'string') continue; // legacy Local Volume shorthand
+    // A bare id was the Local Volume shorthand, and Local Volumes can no
+    // longer be attached; a volume needs its mount path.
+    if (typeof v === 'string') {
+      throw new CompatError(400, `volume ${v}: pass an object with volumeId and mountPath; a bare volume id is no longer accepted`, 'validation_error');
+    }
     if (!v || typeof v !== 'object' || Array.isArray(v)) {
       throw new CompatError(400, 'volume attachment must be a volume id or an object with volumeId and mountPath', 'validation_error');
     }
@@ -169,13 +173,6 @@ async function assertVolumeMountsHonorable(_auth: AuthCtx, volumes: unknown): Pr
       );
     }
   }
-}
-
-function toCreateVolumeIds(volumes: unknown): string[] {
-  if (!Array.isArray(volumes)) return [];
-  return volumes
-    .filter((v): v is string => typeof v === 'string')
-    .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0);
 }
 
 daytonaCompatRoute.use('*', async (c, next) => {
@@ -217,10 +214,6 @@ daytonaCompatRoute.post('/', async (c) => {
     if (spec.network === undefined && spec.allowInternetAccess === undefined) {
       const egress = toCreateEgress(body);
       if (egress) { spec.allowInternetAccess = false; spec.network = egress; }
-    }
-    if (!spec.volumeIds?.length) {
-      const volumeIds = toCreateVolumeIds(body.volumes);
-      if (volumeIds.length) spec.volumeIds = volumeIds;
     }
     const sbx = await svc.createSandbox(auth, spec);
     return c.json(mapped(c, sbx), 200);

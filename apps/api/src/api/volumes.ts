@@ -14,8 +14,10 @@ import { eq, and, or, sql as sqlExpr, desc, inArray, isNull, getTableColumns } f
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
+import { RESERVED_VOLUME_NAMES, VOLUME_NAME } from './volumesApi/volumeModels';
 import { openSharedVolumeStorage, SharedVolumeDirectoryTooLargeError, SharedVolumeNotFoundError, SharedVolumePathError, SharedVolumeSnapshotTooLargeError, validateRelativePath } from '../sharedVolumeStorage';
-import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, juicefsVolumesEnabled, juicefsVolumeLimits, effectiveVolumeInodeLimits } from '../config';
+import { sharedVolumesEnabled, sharedVolumeLimits, localVolumesEnabled, juicefsVolumesEnabled, juicefsVolumeLimits } from '../config';
+import { volumeInodeQuota, volumesEntitlement } from '../volumesEntitlement';
 import {
   admitLocalVolumeCreate,
   assertLocalSnapshotAdmissionInTransaction,
@@ -94,7 +96,6 @@ import {
 } from '../volumeDurability';
 import {
   assertVolumeCapacityWithinMax,
-  effectiveVolumeCapacityLimits,
   volumeCapacityBytes,
   volumeCapacityLimitResponse,
 } from '../volumeCapacity';
@@ -508,7 +509,30 @@ const CreateBody = z.object({
   host_id:    z.string().optional(),
 });
 
+/**
+ * The volumes API addresses a volume by id or by name. The older routes it
+ * hands off to (stat, mkdir, move, PUT, archive, uploads) look the row up by
+ * id only, so a name there answered 404. Resolve an unambiguous name to its id
+ * once, up front, so every route under /:id accepts either.
+ */
+async function resolveVolumeNameParam(c: any, next: any) {
+  const ref = c.req.param('id');
+  if (!ref || /^vol_/i.test(ref) || !VOLUME_NAME.test(ref) || (RESERVED_VOLUME_NAMES as readonly string[]).includes(ref)) return next();
+  const auth = c.get('auth') as AuthCtx | undefined;
+  if (!auth?.orgId) return next();
+  const rows = await db.select({ id: volumes.id }).from(volumes).where(and(
+    eq(volumes.orgId, auth.orgId), sqlExpr`lower(${volumes.name}) = lower(${ref})`, isNull(volumes.deletedAt),
+  )).limit(2);
+  if (rows.length === 1) {
+    const id = rows[0]!.id;
+    const param = c.req.param.bind(c.req);
+    c.req.param = (key?: string) => key === 'id' ? id : key === undefined ? { ...param(), id } : param(key);
+  }
+  return next();
+}
+
 export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .use('/:id/*', resolveVolumeNameParam)
 
   // THE EFFECTIVE CAPACITY POLICY, read by the thing that has to obey it.
   //
@@ -530,16 +554,18 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // alongside so no client has to perform the multiplication itself.
   .get('/limits', (c) => {
     const auth = c.get('auth');
-    const isAdmin = auth.role === 'admin';
-    const capacity = effectiveVolumeCapacityLimits(auth.orgId);
-    const inodes = effectiveVolumeInodeLimits(auth.orgId);
+    // The numbers the volumes API enforces (volumesEntitlement.ts), so a
+    // client's local check can never refuse what the server would accept.
+    const ent = volumesEntitlement(auth.orgId);
+    // `default` is the inode quota a volume of the default size is given.
+    const inodes = { default: ent.default_size_gib > 0 && ent.max_inodes > 0 ? volumeInodeQuota(ent.default_size_gib, ent) : 0, max: ent.max_inodes };
     return c.json({
       capacity: {
-        default_gib: capacity.defaultGib,
-        max_gib: capacity.maxGib,
+        default_gib: ent.default_size_gib,
+        max_gib: ent.max_size_gib,
         unit: 'GiB' as const,
-        default_bytes: volumeCapacityBytes(capacity.defaultGib),
-        max_bytes: volumeCapacityBytes(capacity.maxGib),
+        default_bytes: volumeCapacityBytes(ent.default_size_gib),
+        max_bytes: volumeCapacityBytes(ent.max_size_gib),
       },
       // The OTHER number a create is forced to supply. `inode_quota` is
       // required for every Shared Volume create and is refused above a per-org
@@ -557,10 +583,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // What this organization is permitted to create at all. Same booleans
       // GET /availability publishes as `enabled`, repeated here so a client
       // that only wants policy does not have to probe backing-service health.
+      // Local and object-storage volumes can no longer be created or mounted
+      // (only JuiceFS volumes can), so neither is permitted; existing ones are
+      // still listed, read and deleted.
       permitted: {
-        local: localVolumesEnabled(auth.orgId, isAdmin),
-        shared: sharedVolumesEnabled(auth.orgId, isAdmin),
-        juicefs: juicefsVolumesEnabled(auth.orgId, isAdmin),
+        local: false,
+        shared: false,
+        juicefs: ent.enabled,
       },
     });
   })
@@ -578,6 +607,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const juicefsEnabled = juicefsVolumesEnabled(auth.orgId, isAdmin);
     const sharedAvailable = sharedEnabled && Boolean(configuredSharedVolumeFingerprint());
     let juicefsAvailable = false;
+    let snapshotsAvailable = false;
 
     if (juicefsEnabled) {
       const namespaceFingerprint = await readyJuicefsConfigFingerprint();
@@ -595,13 +625,25 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           juicefsHostSqlGate(namespaceFingerprint),
         )).orderBy(desc(hosts.lastHeartbeat)).limit(1);
         juicefsAvailable = hostSupportsJuicefs(host, namespaceFingerprint);
+        // Volume snapshots need a host that advertises the snapshot protocol;
+        // until one does, every snapshot request is refused.
+        const [snapshotHost] = await db.select({
+          juicefsVolumeV: hosts.juicefsVolumeV,
+          juicefsConfigFingerprint: hosts.juicefsConfigFingerprint,
+          juicefsSnapshotV: hosts.juicefsSnapshotV,
+        }).from(hosts).where(and(
+          eq(hosts.state, 'ready'),
+          sqlExpr`${hosts.lastHeartbeat} > NOW() - INTERVAL '60 seconds'`,
+          juicefsSnapshotHostSqlGate(namespaceFingerprint),
+        )).limit(1);
+        snapshotsAvailable = hostSupportsJuicefsSnapshots(snapshotHost, namespaceFingerprint);
       }
     }
 
     return c.json({
       local: { enabled: localEnabled, available: localEnabled },
       shared: { enabled: sharedEnabled, available: sharedAvailable },
-      juicefs: { enabled: juicefsEnabled, available: juicefsAvailable },
+      juicefs: { enabled: juicefsEnabled, available: juicefsAvailable, snapshots_available: snapshotsAvailable },
     });
   })
 
