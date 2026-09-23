@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -51,11 +52,34 @@ func TestOffloadUploadIsRefusedWhenStagingSpentTheWindow(t *testing.T) {
 	received := time.Now()
 	c := offloadCmd(1800, received)
 	_, _, err := offloadUploadContext(c, received.Add(1800*time.Second-offloadCompletionMargin))
-	if err == nil {
-		t.Fatal("an upload with no time left must be refused before it starts")
+	if !errors.Is(err, errOffloadWindowSpent) {
+		t.Fatalf("an upload with no time left must be refused before it starts, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "1800s deadline") {
-		t.Fatalf("the refusal should name the deadline it honoured: %v", err)
+}
+
+// The page groups by message, so the refusal must read the same however late it
+// is and whatever deadline it missed. With the durations in it, prod paged once
+// per failure: ~1,500 distinct "errors" for one backlog.
+func TestOffloadRefusalIsOneMessage(t *testing.T) {
+	received := time.Now().Add(-3 * time.Hour)
+	a := offloadWindowSpent(offloadCmd(3180, received), received.Add(50*time.Minute))
+	b := offloadWindowSpent(offloadCmd(2849, received), received.Add(2*time.Hour+19*time.Minute))
+	if a == nil || b == nil || a.Error() != b.Error() {
+		t.Fatalf("refusals differ: %q vs %q", a, b)
+	}
+}
+
+// Checked when the slot is granted, so a command that waited out its window in
+// the slot queue is refused before it clones or tars anything.
+func TestOffloadExpiredOnSlot(t *testing.T) {
+	if err := offloadExpiredOnSlot(offloadCmd(3180, time.Now().Add(-2*time.Hour))); !errors.Is(err, errOffloadWindowSpent) {
+		t.Fatalf("an expired command must be refused on its slot, got %v", err)
+	}
+	if err := offloadExpiredOnSlot(offloadCmd(3180, time.Now())); err != nil {
+		t.Fatalf("a command with time left must proceed, got %v", err)
+	}
+	if err := offloadExpiredOnSlot(hostCommand{ID: "cmd_1", receivedAt: time.Now()}); err != nil {
+		t.Fatalf("a command with no deadline must proceed, got %v", err)
 	}
 }
 
@@ -93,6 +117,9 @@ func TestOffloadDeadlineReadsTheClaimColumn(t *testing.T) {
 	}
 	if !strings.Contains(string(src), "c.receivedAt = receivedAt") {
 		t.Fatal("the poll loop no longer stamps receivedAt")
+	}
+	if n := strings.Count(string(src), "offloadExpiredOnSlot(c)"); n != 2 {
+		t.Fatalf("archive and backup must each refuse an expired command on their slot, found %d checks", n)
 	}
 	for _, call := range []string{"offloadUploadContext(c, time.Now())", "offloadUploadContext(c, uploadStart)"} {
 		if !strings.Contains(string(src), call) {

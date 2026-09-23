@@ -3181,6 +3181,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// gone. Fall through so tar produces the "Cannot stat" the CP
 			// terminalizes on; that path is still correct.
 		}
+		// After the idempotence check above, which is cheap and must still report a
+		// redelivered archive that already landed: failing it would revert a row
+		// whose local files are gone to 'stopped'.
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("archive s3 upload: %v", err)
+			break
+		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
 		out, err := exec.Command("nice", archiveTarArgs(archPath, filepath.Join(dataRoot, "vms"), p.SandboxID, archiveExcludes)...).CombinedOutput()
@@ -3405,6 +3412,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// saturate the NIC and stall every S3 upload past its deadline (2026-07-21).
 		acquireArchiveSlot()
 		defer releaseArchiveSlot()
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", err)
+			break
+		}
 		// Local staging (reflink rootfs copy + tar + meta) is always transient (S3 is
 		// the store). A failed upload used to strand the multi-GB rootfs copy here,
 		// filling disk — always clean it up on exit.
