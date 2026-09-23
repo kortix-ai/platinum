@@ -1005,6 +1005,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
 				return killErr
 			}
+			if stampErr := stampForceTerminatedStop(filepath.Join(dataRoot, "vms", sandboxID), token); stampErr != nil {
+				log.Printf("[host-agent] sandbox %s: force-terminated stop could not restamp its local capture: %v", sandboxID, stampErr)
+			}
 			return nil
 		}
 		v = recovered
@@ -1629,6 +1632,30 @@ func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
 // memory image), so a later /start fails cleanly rather than resuming garbage.
 // Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
 // CH / absent tap all no-op.
+// stampForceTerminatedStop makes the jail's local stop capture describe the
+// stop that just force-terminated a wedged hypervisor. That stop completes as
+// 'stopped' with its own command id as the row's capture token, but it wrote
+// no snapshot, so the stop-snap left on disk still carries the marker of an
+// earlier capture. The next start cold-boots the kept rootfs and would report
+// that earlier token as what it resumed.
+//
+// The old marker goes first, so a failure below leaves no identity claim
+// rather than a wrong one. Any memory image is downgraded to disk-only: the
+// guest ran past it, so it no longer matches the disk.
+func stampForceTerminatedStop(jailDir, captureToken string) error {
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	if err := os.Remove(snapshotIncarnationPath(snapDir)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(snapDir, "stop-meta.json")); os.IsNotExist(err) {
+		return nil
+	}
+	if _, err := consumeStopSnapMemoryImage(snapDir); err != nil {
+		return err
+	}
+	return writeLocalStopCapture(snapDir, captureToken)
+}
+
 func forceKillWedgedCHFromDisk(sandboxID string) error {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
