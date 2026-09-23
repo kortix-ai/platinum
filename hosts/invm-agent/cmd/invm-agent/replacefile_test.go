@@ -12,12 +12,14 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -87,6 +89,13 @@ func (r *replaceClient) payload(b []byte) {
 		return
 	}
 	if _, err := r.conn.Write(b); err != nil {
+		// The agent refuses some requests (a directory target, no free temp
+		// name) straight after the header: it answers and closes without
+		// reading the payload. Whether this write lands before that close is
+		// scheduling, so a closed peer here is not a failure; the ack decides.
+		if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+			return
+		}
 		r.t.Fatalf("write payload: %v", err)
 	}
 }
