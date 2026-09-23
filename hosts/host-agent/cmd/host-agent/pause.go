@@ -689,6 +689,58 @@ type stopSnapMeta struct {
 // sandbox 'stopping' ~11h; see pauseAndSave). The context kill guarantees the
 // handler always returns; a DeadlineExceeded is surfaced as a distinct
 // "(VMM wedged)" error so callers can fail fast instead of falling through.
+// The VMM thread answers no API request until --restore finishes, and on a
+// loaded host that restore can run many times its usual ~200 ms (prod node-4,
+// 2026-09-23: load 70, still creating vCPUs at 9.7 s). A fixed deadline killed
+// such VMs mid-restore, after their memory image was already consumed, so the
+// retry cold-booted and lost the guest's RAM. CH logs every restore step at
+// -v, so ch.log growth separates a slow restore from a stuck one.
+const (
+	chAPIReadyStallWindow = 10 * time.Second // no ch.log growth for this long = stuck
+	chAPIReadyMax         = 60 * time.Second // hard cap even while CH keeps logging
+)
+
+// chAPIReadyGiveUp says why the wait should stop, or "" to keep waiting.
+func chAPIReadyGiveUp(elapsed, sinceProgress time.Duration) string {
+	if elapsed >= chAPIReadyMax {
+		return fmt.Sprintf("no API after %s", elapsed.Round(time.Millisecond))
+	}
+	if sinceProgress >= chAPIReadyStallWindow {
+		return fmt.Sprintf("no restore progress in ch.log for %s, %s elapsed", sinceProgress.Round(time.Millisecond), elapsed.Round(time.Millisecond))
+	}
+	return ""
+}
+
+func waitCHAPIReady(sandboxID, apiSock, chLogPath string, chPid int) error {
+	logSize := func() int64 {
+		if info, err := os.Stat(chLogPath); err == nil {
+			return info.Size()
+		}
+		return -1
+	}
+	start := time.Now()
+	lastProgress, lastSize := start, logSize()
+	for {
+		if _, err := chRemoteCtx(apiSock, 3*time.Second, "ping"); err == nil {
+			if elapsed := time.Since(start); elapsed > chAPIReadyStallWindow {
+				log.Printf("[host-agent] resume %s: hypervisor API answered after a slow restore (%s)", sandboxID, elapsed.Round(time.Millisecond))
+			}
+			return nil
+		}
+		now := time.Now()
+		if size := logSize(); size != lastSize {
+			lastSize, lastProgress = size, now
+		}
+		if syscall.Kill(chPid, 0) == syscall.ESRCH {
+			return fmt.Errorf("ch api.sock never reached pingable state (cloud-hypervisor exited after %s)", now.Sub(start).Round(time.Millisecond))
+		}
+		if why := chAPIReadyGiveUp(now.Sub(start), now.Sub(lastProgress)); why != "" {
+			return fmt.Errorf("ch api.sock never reached pingable state (%s)", why)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -2027,20 +2079,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
 	// ready to handle requests. A simple file-existence poll lets ch-remote
 	// connect into a half-initialized server and the client returns
-	// HttpApiClient(MissingProtocol). Poll with ping until 2xx, capped at 10 s.
+	// HttpApiClient(MissingProtocol). Poll with ping until 2xx.
 	timing.begin("hypervisor_api_ready")
-	{
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			if _, perr := chRemoteCtx(apiSock, 3*time.Second, "ping"); perr == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				stopVMKeepDisk(sandboxID)
-				return "", fmt.Errorf("ch api.sock never reached pingable state")
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
+		stopVMKeepDisk(sandboxID)
+		return "", err
 	}
 	step("api-pingable")
 	timing.begin("hypervisor_resume")
