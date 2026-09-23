@@ -167,7 +167,7 @@ export class Admin {
 export async function expectError(fn: () => Promise<unknown>, status: number, code: string): Promise<ApiError> {
   try { await fn(); } catch (e) {
     if (e instanceof ApiError && e.status === status && e.code === code) return e;
-    throw new Error(`expected ${status} ${code}, got ${e instanceof ApiError ? `${e.status} ${e.code}` : String(e)}`);
+    throw new Error(`expected ${status} ${code}, got ${e instanceof ApiError ? `${e.status} ${e.code}: ${JSON.stringify(e.body).slice(0, 300)}` : String(e)}`);
   }
   throw new Error(`expected ${status} ${code}, the call succeeded`);
 }

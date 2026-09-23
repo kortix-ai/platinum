@@ -56,7 +56,16 @@ export class Ctx {
   eq<T>(got: T, want: T, msg: string) {
     this.checks++;
     const g = JSON.stringify(got), w = JSON.stringify(want);
-    if (g !== w) throw new Error(`check failed: ${msg}\n  got:  ${g.slice(0, 600)}\n  want: ${w.slice(0, 600)}`);
+    if (g === w) return;
+    // Two maps: name the keys that differ instead of printing both halves.
+    if (got && want && typeof got === 'object' && typeof want === 'object' && !Array.isArray(got)) {
+      const a = got as Record<string, unknown>, b = want as Record<string, unknown>;
+      const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+      const diff = keys.filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]))
+        .map((k) => `${k}: got ${JSON.stringify(a[k] ?? null).slice(0, 40)} want ${JSON.stringify(b[k] ?? null).slice(0, 40)}`);
+      throw new Error(`check failed: ${msg}\n  ${diff.length} key(s) differ:\n  ${diff.slice(0, 20).join('\n  ')}`);
+    }
+    throw new Error(`check failed: ${msg}\n  got:  ${g.slice(0, 600)}\n  want: ${w.slice(0, 600)}`);
   }
   metric(name: string, v: number) { (this.metrics[name] ??= []).push(v); }
   async timed<T>(name: string, fn: () => Promise<T>): Promise<T> {

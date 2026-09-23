@@ -47,14 +47,15 @@ const checkpoint: Scenario = {
     const loop = `mkdir -p ${D}/ckpt; s=0; [ -f ${D}/ckpt/latest ] && s=$(cat ${D}/ckpt/latest);
       while :; do s=$((s+1)); head -c 4194304 /dev/urandom > ${D}/ckpt/.tmp && sha256sum ${D}/ckpt/.tmp | cut -c1-64 > ${D}/ckpt/step-$s.sha &&
       mv ${D}/ckpt/.tmp ${D}/ckpt/step-$s && echo $s > ${D}/ckpt/latest; sleep 1; done`;
-    await a.sh(`nohup sh -c ${q(loop)} >/dev/null 2>&1 &`);
+    // A managed process: an exec's background children die with the exec.
+    await ctx.api.startProcess(a.id, loop);
     await Bun.sleep(env('GV_TRAIN_SECS', 20) * 1000);
     await ctx.api.deleteSandbox(a.id);   // mid-run; no explicit commit anywhere
     const b = await ctx.sandbox({ host: 1, volumes: { [D]: { volume: v.name } } });
     const latest = Number(await b.out(`cat ${D}/ckpt/latest`));
     ctx.check(latest >= 5, `training reached step ${latest} before the kill`);
     ctx.eq(await b.out(`sha256sum ${D}/ckpt/step-${latest} | cut -c1-64`), await b.out(`cat ${D}/ckpt/step-${latest}.sha`), 'the latest committed checkpoint is complete');
-    await b.sh(`nohup sh -c ${q(loop)} >/dev/null 2>&1 &`);
+    await ctx.api.startProcess(b.id, loop);
     await ctx.until('training continues from the checkpoint', async () => Number(await b.out(`cat ${D}/ckpt/latest`)) > latest, 20_000, 1000);
   },
 };
@@ -117,6 +118,7 @@ const swarm: Scenario = {
     await awaitFolded(ctx.api, v.id, authored.keys());
     const res = await replayAndCompare(ctx.api, v.id, authored);
     ctx.eq(res.lost, [], 'every commit landed');
+    ctx.eq(res.uncovered, [], 'every write landed in a commit of its mount');
     ctx.eq(res.got, res.want, 'final state is exactly the per-file LWW replay');
   },
 };

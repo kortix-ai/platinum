@@ -140,6 +140,7 @@ const manyWriters: Scenario = {
     await awaitFolded(ctx.api, v.id, authored.keys(), 300_000);
     const r = await replayAndCompare(ctx.api, v.id, authored);
     ctx.eq(r.lost, [], 'every commit is on the head chain or folded into a merge');
+    ctx.eq(r.uncovered, [], 'every write landed in a commit of its mount');
     ctx.eq(r.got, r.want, 'final head equals the model replay');
     ctx.bar('commit_ms', 99, 3000);
   },
@@ -252,14 +253,16 @@ const commitPull: Scenario = {
     ctx.eq(await ctx.api.readText(v.id, '/durable.txt'), 'yes', 'durable as soon as pt-vol commit returns');
 
     // Holders run as managed processes: an exec's children die with the exec.
-    for (const [kind, hold, cwd] of [['fd', `exec sleep 600 < ${D}/synced.txt`, undefined], ['cwd', 'exec sleep 600', D]] as const) {
+    // B has not pulled yet, so it holds a file of its own.
+    await guestWrite(b, `${D}/hold.txt`, 'held');
+    for (const [kind, hold, cwd] of [['fd', `exec sleep 600 < ${D}/hold.txt`, undefined], ['cwd', 'exec sleep 600', D]] as const) {
       const proc = await ctx.api.startProcess(b.id, hold, cwd);
-      await ctx.until('holder running', async () => (await b.sh(`kill -0 ${proc.pid}`, { allowFail: true })).exit_code === 0, 5_000);
+      await ctx.until('holder running', async () => (await b.sh(`test -d /proc/${proc.pid}`, { allowFail: true })).exit_code === 0, 5_000);
       const e = await expectError(() => b.pull(D), 409, 'volume_busy');
       const holders: any[] = e.body?.holders ?? [];
       ctx.check(holders.some((h) => h.kind === kind && h.pid > 0), `volume_busy names a ${kind} holder with a PID (${JSON.stringify(holders)})`);
       await ctx.api.killProcess(b.id, proc.handle).catch(() => {});
-      await ctx.until('holder gone', async () => (await b.sh(`kill -0 ${proc.pid}`, { allowFail: true })).exit_code !== 0, 5_000);
+      await ctx.until('holder gone', async () => (await b.sh(`test -d /proc/${proc.pid}`, { allowFail: true })).exit_code !== 0, 5_000);
     }
     const p = await ctx.timed('pull_ms', () => b.pull(D));
     ctx.check(p.generation >= 2, 'pull swaps to a new device generation');
