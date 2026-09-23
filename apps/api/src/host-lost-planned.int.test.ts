@@ -18,6 +18,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 let pg: ReturnType<typeof postgres> | null = null;
 const H_PLANNED = 'host_lostplanned_test';
 const H_CRASH   = 'host_lostcrash_test';
+const H_GONE    = 'host_lostgone_test';
 
 // Verbatim from reconciler §0. The self-join is what exposes the PRE-update
 // state, which is the whole mechanism under test.
@@ -25,9 +26,9 @@ const markLost = (p: any) => p`
   UPDATE hosts h SET state = 'lost'
     FROM hosts prev
    WHERE prev.id = h.id
-     AND h.state != 'lost'
+     AND h.state NOT IN ('lost', 'gone')
      AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
-     AND h.id IN (${H_PLANNED}, ${H_CRASH})
+     AND h.id IN (${H_PLANNED}, ${H_CRASH}, ${H_GONE})
    RETURNING h.id, prev.state AS prev_state`;
 
 async function seed(id: string, state: string) {
@@ -39,8 +40,8 @@ async function seed(id: string, state: string) {
 beforeAll(async () => { if (DB_READY) pg = intPg(); });
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM host_events WHERE host_id IN (${H_PLANNED}, ${H_CRASH})`;
-  await pg`DELETE FROM hosts WHERE id IN (${H_PLANNED}, ${H_CRASH})`;
+  await pg`DELETE FROM host_events WHERE host_id IN (${H_PLANNED}, ${H_CRASH}, ${H_GONE})`;
+  await pg`DELETE FROM hosts WHERE id IN (${H_PLANNED}, ${H_CRASH}, ${H_GONE})`;
   await pg.end();
 });
 
@@ -76,6 +77,23 @@ describe('planned vs unplanned silence', () => {
     await seed(H_PLANNED, 'quarantined');
     expect((await markLost(pg!)).map((r: any) => r.id)).toContain(H_PLANNED);
     expect((await markLost(pg!)).map((r: any) => r.id)).not.toContain(H_PLANNED);
+  });
+
+  dbTest('a RETIRED host stays gone — the demotion must not drag it back to lost', async () => {
+    // Retirement was unreachable before this. 'gone' is silent by definition --
+    // the machine is switched off -- so it satisfied every clause of
+    // SILENT_HOST and the very next reconciler cycle rewrote it to 'lost'.
+    //
+    // That is not cosmetic. status.ts counts the fleet as `state <> 'gone'`, so
+    // a host that cannot STAY gone is counted forever and holds the public
+    // Compute component at 'degraded' with nothing actually wrong. Seen on prod
+    // 2026-09-21: 51.158.248.119, cordoned with zero running sandboxes, set to
+    // 'gone' and reading 'lost' again seconds later.
+    await seed(H_GONE, 'gone');
+    const rows = await markLost(pg!);
+    expect(rows.map((r: any) => r.id)).not.toContain(H_GONE);
+    const [row] = await pg!`SELECT state FROM hosts WHERE id = ${H_GONE}`;
+    expect(row.state).toBe('gone');
   });
 
   dbTest("host_lost is writable at 'info' as well as 'error'", async () => {

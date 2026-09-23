@@ -588,9 +588,29 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/hosts/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
+    // ARCHIVED is excluded, and only archived. An archived sandbox's bytes are
+    // in object storage (sandboxes.archive_s3_key / _bucket) and unarchive
+    // re-places it through the scheduler — api/sandboxes.ts sets
+    // `{ hostId: targetHostId, state: 'unarchiving' }`, so the old host_id is
+    // never read. Counting them made a host undeletable by anything an operator
+    // could do: production keeps 24,500 archived rows and retains them
+    // indefinitely, so ANY box that ever served a sandbox is blocked forever.
+    // One production host has sat `gone` since 2026-08-05 for exactly this —
+    // 30 archived rows from two orgs, 0 cpu and 0 ram booked, still in the
+    // fleet list and still re-firing host_lost every reconciler pass.
+    //
+    // This grants nothing the schema did not already allow: sandboxes.host_id
+    // is `references(() => hosts.id, { onDelete: 'set null' })`, so the column
+    // is nulled by the delete itself and every reader already handles null.
+    //
+    // RUNNING and STOPPED still block. A stopped box can be re-placed from its
+    // S3 stop-snap, but only when it carries complete snap_refs — without them
+    // the local jaildir on that host is the only copy, and 'failed-start' is
+    // what a resume without one produces.
     const [{ n: sbxN }] = await db.execute(sql`
       SELECT count(*)::int AS n FROM ${sandboxes}
-       WHERE host_id = ${id} AND deleted_at IS NULL AND state <> 'deleted'
+       WHERE host_id = ${id} AND deleted_at IS NULL
+         AND state <> 'deleted' AND state <> 'archived'
     `) as any;
     if (Number(sbxN) > 0) {
       return c.json({ error: `host still has ${sbxN} sandbox(es); drain + delete first`, sandbox_count: Number(sbxN) }, 409);

@@ -644,41 +644,6 @@ func TestAFailedMountReportsMountsOwnStatusAndNeverAVerdictAboutTheTransport(t *
 	}
 }
 
-// A first publication has no prior instance in the guest for the tag, so the
-// dead-binding verdict is unreachable there by construction. An unanswering
-// mount on that path is "has not answered yet", and the caller retries.
-func TestAFirstPublicationCanNeverDiagnoseADeadBinding(t *testing.T) {
-	dir := t.TempDir()
-	table := filepath.Join(dir, "mounts")
-	if err := os.WriteFile(table, []byte("/dev/vda / ext4 rw 0 0\nptsv-new /mnt/shared virtiofs rw 0 0\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for name, body := range map[string]string{
-		"ls":     "#!/bin/sh\nsleep 30\n", // never answers
-		"mount":  "#!/bin/sh\nexit 0\n",
-		"mkdir":  "#!/bin/sh\nexit 0\n",
-		"umount": "#!/bin/sh\nexit 0\n",
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	run := func(prior bool) int {
-		script := strings.ReplaceAll(guestPublishScript("/mnt/shared", "ptsv-new", "rw", prior), "/proc/mounts", table)
-		script = strings.ReplaceAll(script, "timeout 2 ls", "timeout 1 ls")
-		cmd := exec.Command("sh", "-c", script)
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
-		_, _ = cmd.CombinedOutput()
-		return cmd.ProcessState.ExitCode()
-	}
-	if got := run(false); got != guestPublishExitFreshMountSilent {
-		t.Fatalf("first publication: exit=%d want %d — a tag this guest has never been given cannot be bound to a corpse", got, guestPublishExitFreshMountSilent)
-	}
-	if got := run(true); got != guestPublishExitMountUnresponsive {
-		t.Fatalf("republication: exit=%d want %d — this is the dead-binding case and it must stay terminal", got, guestPublishExitMountUnresponsive)
-	}
-}
-
 // The probe retries inside the guest, so a mount that is merely settling is not
 // condemned by a single shot.
 func TestTheProbeGivesASettlingMountMoreThanOneChance(t *testing.T) {

@@ -47,6 +47,7 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
+import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { collectJuicefsRecoveryAbsenceCompletion } from '../juicefsRecoveryAbsenceCollector';
 import { JUICEFS_RECOVERY_ABSENCE_COMMAND_OP } from '../juicefsRecoveryAbsenceEvidence';
@@ -3187,42 +3188,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const max = parseInt(c.req.query('max') ?? '8');
 
-    // The claim. Unchanged, and still the ONLY thing that hands a command to a host —
-    // long-polling below only decides WHEN to run it, never what it returns.
-    const claim = () => db.execute(sql`
-      WITH picked AS (
-        SELECT hc.id FROM ${hostCommands} hc
-         WHERE hc.host_id = ${id} AND hc.finished_at IS NULL AND (
-           hc.status = 'pending'
-           OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
-               AND hc.picked_at < now() - interval '3 seconds')
-         )
-         -- A delete is a terminal fence for one sandbox, not just another
-         -- host-wide queue item.  It must wait for earlier work on that
-         -- sandbox; conversely, work queued after it must wait for the delete.
-         -- Without this, a poll could hand a live backup and sandbox.delete to
-         -- two goroutines at once.  The host guard then has to refuse the
-         -- delete (correctly), but immediate retries only race the same backup.
-         AND (hc.sandbox_id IS NULL OR NOT EXISTS (
-           SELECT 1 FROM ${hostCommands} barrier
-            WHERE barrier.host_id = hc.host_id
-              AND barrier.sandbox_id = hc.sandbox_id
-              AND barrier.finished_at IS NULL
-              AND (barrier.created_at, barrier.id) < (hc.created_at, hc.id)
-              AND (
-                hc.op = 'sandbox.delete'
-                OR barrier.op = 'sandbox.delete'
-              )
-         ))
-         ORDER BY hc.created_at ASC
-         LIMIT ${max}
-         FOR UPDATE SKIP LOCKED
-      )
-      UPDATE ${hostCommands}
-         SET status = 'in_progress', picked_at = now()
-       WHERE id IN (SELECT id FROM picked)
-       RETURNING *
-    `);
+    // The claim is the ONLY thing that hands a command to a host — long-polling
+    // below only decides WHEN to run it, never what it returns.
+    const claim = () => claimHostCommands(id, max);
 
     const rows = await claim();
     if ((rows as any[]).length) return c.json(rows);

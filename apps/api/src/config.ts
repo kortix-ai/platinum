@@ -194,6 +194,10 @@ const TIER_BOOLEAN_FIELDS = new Set([
 // patch never deletes or overwrites an unknown field.
 export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'tier',
+  // A region is granted per org (orgGrantedRegions). Without this the grant can
+  // only be written by replacing limits.org_overrides whole — a read-modify-write
+  // across every org's settings — so the capability existed and was unusable.
+  'regions',
   'apps', 'volumes', 'sharedVolumes', 'localVolumes',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
@@ -1043,7 +1047,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   //
   // It has never run on a real Platinum host. Turn this on deliberately, per
   // environment, after it has.
-  'flags.region_picker_fanout': { type: 'boolean', default: false, category: 'flags', description: 'GET /v1/regions merges the regions its siblings report, instead of only the ones this control plane has placeable hosts for. OFF until a create can ROUTE cross-region: crossRegionProxy covers the per-sandbox routes under /v1/sandboxes/:id and not the create, so a caller who picks a region this control plane does not serve is refused for no capacity. Turning this on before then advertises a region nobody here can place into.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
@@ -1236,6 +1239,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // the pool. orgMaxSandboxes() derives the display value from pool ÷ min.
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org — a burst/stampede guard on the create pipeline, NOT a resource cap (the pool governs total resources).' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Template RETENTION. 0 = OFF, and OFF is the default on purpose: this sweep
+  // deprecates templates a customer built, so turning it on fleet-wide is an
+  // operator decision made after a dry run, not a deploy-time surprise. Flip it
+  // with PUT /internal/admin/config/limits.template_retention_days (no deploy,
+  // live in ~20s) once POST /internal/gc/template-retention?dryRun=1 shows a
+  // set you are happy to lose. Recoverable either way: the sweep only ever sets
+  // state='deprecated' and frees the name, so the template can be rebuilt under
+  // the same name, exactly like DELETE /v1/templates/:id.
+  'limits.template_retention_days': { type: 'number', default: parseInt(process.env.PT_TEMPLATE_RETENTION_DAYS ?? '0'), min: 0, max: 3650, category: 'limits', description: 'Days a SUPERSEDED base template (ready, not derived, org-owned, unused, pinned by no live sandbox) is kept before the reconciler deprecates it. 0 = OFF (default) — nothing is ever reaped for age.' },
   // Max BUILT SIZE of one template rootfs, per org. Previously a hardcoded 20480
   // constant in api/templates.ts, which meant an enterprise org building a large
   // image got the same ceiling as a free workspace. Now resolved override > tier >
@@ -1593,6 +1605,7 @@ export const K = {
   COMPACT_READ_FROM: 'billing.compact_read_from',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
+  TEMPLATE_RETENTION_DAYS: 'limits.template_retention_days',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',
   ORG_MAX_CPU:      'limits.org_max_cpu',
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
@@ -1640,7 +1653,6 @@ export const K = {
   PURCHASE_INVOICES:     'flags.purchase_invoices',
   TOPUP_INVOICES:        'flags.topup_invoices',
   REGIONS:          'placement.regions',
-  REGION_PICKER_FANOUT: 'flags.region_picker_fanout',
 } as const;
 
 const REFRESH_MS = 20_000;
@@ -2679,7 +2691,13 @@ export async function patchOrgOverride(
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
   }
 
-  const result = await db.transaction(async (tx) => {
+  // app_config is a GLOBAL table. This was the fourth writer of it still on the
+  // regional client, and the only one a test caught rather than a reader: from a
+  // regional control plane every org-override patch died on "permission denied
+  // for table app_config", because the regional copy is REVOKEd (see
+  // scripts/regional-grants.ts). dbGlobal IS db in a single-database
+  // deployment, so nothing changes there.
+  const result = await dbGlobal.transaction(async (tx) => {
     // hashtext is available on every PostgreSQL version Platinum supports.
     // A collision can only serialize two unrelated config writers; it cannot
     // weaken the lock for this key.

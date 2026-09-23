@@ -3181,6 +3181,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// gone. Fall through so tar produces the "Cannot stat" the CP
 			// terminalizes on; that path is still correct.
 		}
+		// After the idempotence check above, which is cheap and must still report a
+		// redelivered archive that already landed: failing it would revert a row
+		// whose local files are gone to 'stopped'.
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("archive s3 upload: %v", err)
+			break
+		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
 		out, err := exec.Command("nice", archiveTarArgs(archPath, filepath.Join(dataRoot, "vms"), p.SandboxID, archiveExcludes)...).CombinedOutput()
@@ -3405,6 +3412,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// saturate the NIC and stall every S3 upload past its deadline (2026-07-21).
 		acquireArchiveSlot()
 		defer releaseArchiveSlot()
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", err)
+			break
+		}
 		// Local staging (reflink rootfs copy + tar + meta) is always transient (S3 is
 		// the store). A failed upload used to strand the multi-GB rootfs copy here,
 		// filling disk — always clean it up on exit.
@@ -4205,6 +4216,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// back wide open. loadAndResume applies it to the new TAP before CH
 			// runs.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The sandbox's own env, replayed by the control plane. A resume is a
+			// COLD BOOT: the guest's environment comes from the kernel cmdline this
+			// agent writes, and pendingEnvVars is in-memory and filled by
+			// sandbox.create. Without this a stopped sandbox comes back with none
+			// of what the caller set. Absent on an older CP, which reads as the
+			// pre-fix behaviour.
+			EnvVars map[string]string `json:"envVars,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Cell storage on the RESUME path, and it matters most when this host has
@@ -4222,15 +4240,33 @@ func handle(ctx context.Context, c hostCommand) {
 		// already running with the old environment — so a cell that must move
 		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
 		// says so.
+		//
+		// The caller's env FIRST and the managed storage settings ON TOP — the
+		// same order sandbox.create uses, and for the same reason: the runner
+		// reads its configuration from the environment, so a caller-set AWS_* or
+		// CELLD_ENDPOINT must not displace the gateway that scopes it to its
+		// org's prefix. This used to ASSIGN `managed`, which threw the caller's
+		// own env away on every resume.
+		startEnv := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
 			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {
-				envVarsMu.Lock()
-				pendingEnvVars[p.SandboxID] = managed
-				envVarsMu.Unlock()
+				if startEnv == nil {
+					startEnv = map[string]string{}
+				} else {
+					startEnv = cloneStringMap(startEnv)
+				}
+				for k, v := range managed {
+					startEnv[k] = v
+				}
 			}
+		}
+		if startEnv != nil {
+			envVarsMu.Lock()
+			pendingEnvVars[p.SandboxID] = startEnv
+			envVarsMu.Unlock()
 		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),

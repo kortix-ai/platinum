@@ -14,6 +14,8 @@ import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DatePicker } from '@/components/date-picker';
+import { ToastHost } from '@/components/toast-host';
+import { toast } from '@/lib/toast';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -397,48 +399,6 @@ async function copyToClipboard(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
 }
 
-// ── toasts ────────────────────────────────────────────────────────
-// Tiny global queue so any handler can `toast.error('boom')` without
-// threading state. Subscribers (the <ToastHost />) render the queue.
-const _toastSubs = new Set();
-let _toastSeq = 0;
-const toast = {
-  push(kind, msg, ttl = 4000) {
-    const id = ++_toastSeq;
-    const t = { id, kind, msg };
-    _toastSubs.forEach(fn => fn({ type: 'add', t }));
-    setTimeout(() => _toastSubs.forEach(fn => fn({ type: 'rm', id })), ttl);
-    return id;
-  },
-  info:    (m, ttl) => toast.push('info', m, ttl),
-  success: (m, ttl) => toast.push('success', m, ttl),
-  error:   (m, ttl) => toast.push('error', m, ttl ?? 6000),
-};
-function ToastHost() {
-  const [items, setItems] = useState([]);
-  useEffect(() => {
-    const sub = (e) => setItems(xs => e.type === 'add' ? [...xs, e.t] : xs.filter(x => x.id !== e.id));
-    _toastSubs.add(sub);
-    return () => { _toastSubs.delete(sub); };
-  }, []);
-  return h('div', { className: 'fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none' },
-    items.map(t => h('div', {
-      key: t.id,
-      className: 'pointer-events-auto frame px-3 py-2 text-[13px] max-w-md shadow-lg ' +
-        (t.kind === 'error'   ? 'bg-red-950/90 border-red-900 text-red-200'   :
-         t.kind === 'success' ? 'bg-zinc-950/90 border-brand-700 text-brand-300' :
-                                'bg-zinc-950/90 text-zinc-200'),
-    },
-      h('div', { className: 'flex items-start gap-3' },
-        h('span', null, t.msg),
-        h('button', {
-          onClick: () => _toastSubs.forEach(fn => fn({ type: 'rm', id: t.id })),
-          className: 'text-zinc-500 hover:text-zinc-200 ml-2',
-        }, '×'),
-      ),
-    )),
-  );
-}
 // ── confirm modal ─────────────────────────────────────────────────
 // Drop-in replacement for window.confirm() — returns a Promise<boolean>.
 // Native confirm() is jarring (system-default styling, blocks every event
@@ -1582,8 +1542,12 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // is purely presentational.) The whole section only renders when
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
-    // Workers: what a cell boots from. Not flag-gated — GET /v1/workers answers for every org.
-    ['Workers', [['workers', 'Workers', 'worker']]],
+    // Workers: what a cell boots from. Gated on flags.cell_runtime_enabled
+    // (me.features.cellRuntimeEnabled) — the same flag POST /v1/sandboxes
+    // refuses a runtime:cell create with. It used to render unconditionally, so
+    // a deployment with the runtime off still advertised the tab and every
+    // create behind it answered 501 runtime_not_enabled.
+    ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -10796,10 +10760,21 @@ function App() {
     }
   }
   else if (tab === 'workers') {
-    // The Sandboxes list's own primitives, handed over so the two lists cannot
-    // drift apart: search box, skeleton rows + remembered row count, the badge
-    // tone map, the client-side pager, and the shared Drawer.
-    body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, stateColour, EmptyState, EaArt, IconBtn, Drawer, Segmented } });
+    // Flag-gated (flags.cell_runtime_enabled). A deep-link #workers while the
+    // runtime is off bounces to sandboxes, mirroring the volumes and apps
+    // guards — and the same pre-probe `!me` guard, so a refresh on #workers
+    // does not bounce just because the flag reads false while `me` is null.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.cellRuntimeEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'The cell runtime is not enabled for this deployment.');
+    } else {
+      // The Sandboxes list's own primitives, handed over so the two lists cannot
+      // drift apart: search box, skeleton rows + remembered row count, the badge
+      // tone map, the client-side pager, and the shared Drawer.
+      body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, stateColour, EmptyState, EaArt, IconBtn, Drawer, Segmented } });
+    }
   }
   else if (tab === 'volumes')   {
     // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled

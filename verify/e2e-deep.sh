@@ -32,10 +32,36 @@ API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 CP_SSH="${PT_CP_SSH:-platinum-cp}"
 HOST_SSH="${PT_HOST_SSH:-pt-h1}"
-TPL="${PT_TEMPLATE:-kortix-computer}"
+# kortix-computer no longer exists in the catalogue (docs/us-east-readiness.md
+# says so outright), so the default aborted at the first fixture with
+# "template not found" and nothing after it ran. Ask the deployment.
+TPL="${PT_TEMPLATE:-}"
+# Every spawn below asked for 8 GiB. A fleet whose per-host headroom is smaller
+# refuses ALL of them with "no capacity", the fixture exits 1, and the other
+# forty checks never run — which is what development does under a 0.8
+# ram_alloc_ratio. The figure is incidental to what this file tests (state
+# machine, races, capacity accounting, boundaries), so let it be set.
+RAM_MB="${PT_RAM_MB:-8192}"
 SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
+
+# Discovery needs $H and $API, so it runs AFTER they exist — it used $H two
+# dozen lines too early and sent an empty Authorization header, which 401s and
+# leaves TPL empty: "one of `template`, `templateID`, or `image` is required".
+if [ -z "$TPL" ]; then
+  TPL=$(curl -s -m 20 -H "$H" "$API/v1/templates" 2>/dev/null | python3 -c "
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: raise SystemExit
+rows=rows if isinstance(rows,list) else rows.get('templates',[])
+ready=[t for t in rows if t.get('state')=='ready']
+for pref in ('pt-base','kortix-default'):
+    for t in ready:
+        if str(t.get('name','')).startswith(pref): print(t['name']); raise SystemExit
+if ready: print(ready[0]['name'])
+" 2>/dev/null)
+fi
 RUN="deep-$(date +%s)-$$"
 
 PASS=0; FAIL=0; SKIPPED=0; declare -a FAILS=()
@@ -85,16 +111,45 @@ psql_q() {
   if [ -z "$PT_DB_URL" ]; then
     PT_DB_URL=$(ssh "$CP_SSH" "sudo grep -h -m1 '^DATABASE_URL=' /etc/platinum/node.env /etc/platinum.env 2>/dev/null | head -1 | cut -d= -f2-")
   fi
+  # A dotenv value is frequently QUOTED and the quotes are NOT part of the URL.
+  # `cut` leaves them on; libpq then reads `"postgresql` as the scheme and every
+  # query in this file silently returns the empty string.
+  PT_DB_URL=${PT_DB_URL#[\"\']}; PT_DB_URL=${PT_DB_URL%[\"\']}
   if [ -n "$PT_DB_URL" ]; then
     # A managed endpoint needs the system trust store, and the URL usually
     # already carries a query string.
     local url="$PT_DB_URL"
-    case "$url" in *sslrootcert=*) : ;; *\?*) url="$url&sslrootcert=system" ;; *) url="$url?sslrootcert=system" ;; esac
-    ssh "$CP_SSH" "PGSSLMODE=require psql '$url' -A -t -F '|' -c \"$1\""
+    # This exported PGSSLMODE=require AND appended sslrootcert=system, which
+    # libpq REFUSES: `weak sslmode "require" may not be used with
+    # sslrootcert=system`. Every psql_q returned the empty string, so
+    # `[ "$x" = "0" ]` was false for every database assertion here and checks
+    # 18-19 and 29-33 reported "IP REUSE BUG"/"capacity LEAK"/"ghosts" against a
+    # database they had never reached. Those seven have never once executed.
+    # A CP-local endpoint has no TLS to verify; a managed one needs verify-full.
+    case "$url" in
+      *sslmode=*|*sslrootcert=*) : ;;
+      *127.0.0.1*|*localhost*)   : ;;
+      *\?*) url="$url&sslmode=verify-full&sslrootcert=system" ;;
+      *)    url="$url?sslmode=verify-full&sslrootcert=system" ;;
+    esac
+    ssh "$CP_SSH" "psql '$url' -A -t -F '|' -c \"$1\""
   else
     local pw; pw=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
     ssh "$CP_SSH" "PGPASSWORD=$pw psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
   fi
+}
+
+# A DB side-check that could not REACH the database is UNKNOWN, not a finding.
+# psql_q echoes the empty string on any failure, so `[ "$x" = "0" ]` is FALSE and
+# the check reports a product bug. Probe once; let each check SKIP, not accuse.
+DB_REACHABLE=
+DB_WHY="no database reachable — set PT_DB_URL, or PT_CP_SSH to a host that can reach it"
+db_count() {
+  if [ -z "$DB_REACHABLE" ]; then
+    if [ -n "$(psql_q 'SELECT 1' 2>/dev/null)" ]; then DB_REACHABLE=yes; else DB_REACHABLE=no; fi
+  fi
+  [ "$DB_REACHABLE" = yes ] || return 1
+  psql_q "$1"
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -128,15 +183,15 @@ code=$(http_code -X POST -H "$H" "$API/v1/sandboxes")
 hr "B. spec validation"
 
 # 5. cpu=0 → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":0,\"ram_mb\":8192,\"disk_gb\":4}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":0,\"ram_mb\":$RAM_MB,\"disk_gb\":4}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "5. cpu=0 → 400" "code=$code" || nope "5. cpu=0 → 400" "got $code"
 
 # 6. cpu=999 (above zod max=16) → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":999,\"ram_mb\":8192,\"disk_gb\":4}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":999,\"ram_mb\":$RAM_MB,\"disk_gb\":4}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "6. cpu=999 → 400" "code=$code" || nope "6. cpu=999 → 400" "got $code"
 
 # 7. cpu negative → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":-1,\"ram_mb\":8192,\"disk_gb\":4}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":-1,\"ram_mb\":$RAM_MB,\"disk_gb\":4}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "7. cpu=-1 → 400" "code=$code" || nope "7. cpu=-1 → 400" "got $code"
 
 # 8. ram_mb below schema floor (128) → 400
@@ -144,7 +199,7 @@ code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":4
 [ "$code" = "400" ] && ok "8. ram_mb=64 (below floor 128) → 400" "code=$code" || nope "8. ram_mb=64 → 400" "got $code"
 
 # 9. disk_gb above zod max (100) → 400
-code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":9999}" "$API/v1/sandboxes")
+code=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":9999}" "$API/v1/sandboxes")
 [ "$code" = "400" ] && ok "9. disk_gb=9999 → 400" "code=$code" || nope "9. disk_gb=9999 → 400" "got $code"
 
 # 10. malformed JSON → 400
@@ -156,7 +211,7 @@ code=$(http_code -X POST -H "$H" -H "$JSON" -d '{not json at all' "$API/v1/sandb
 # ════════════════════════════════════════════════════════════════════
 hr "fixture: spawn one warm sandbox"
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"persistent\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"persistent\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"$RUN\"}}" \
   "$API/v1/sandboxes")
 SBX=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 [ -n "$SBX" ] || { echo "  spawn failed: $resp"; exit 1; }
@@ -249,7 +304,7 @@ HOST_ID=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX" | grep -oE '"hostId":"[^"]+"
 # 17. spawn → host.cpu_allocated INCREASES by cpu
 if [ -n "$HOST_ID" ]; then
   resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
+    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
     "$API/v1/sandboxes")
   SBX_CAP=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
   if [ -n "$SBX_CAP" ]; then
@@ -267,10 +322,18 @@ if [ -n "$HOST_ID" ]; then
     after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id=(SELECT host_id FROM sandboxes WHERE id='$SBX_CAP')")
     sbx_host=$(psql_q "SELECT host_id FROM sandboxes WHERE id='$SBX_CAP'")
     if [ "$sbx_host" = "$HOST_ID" ]; then
-      raw_sum=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_ID' AND deleted_at IS NULL")
+      # RUNNING only. cpu_allocated books what is actually occupying cores: a
+      # stopped sandbox has given its reservation back and an archived one lives
+      # in object storage. Summing every non-deleted row instead compared the
+      # booking against the whole history of the host — on production that is
+      # allocated=100 against a raw sum of 13616, and this check would have
+      # called perfect accounting a 13,000-core leak. Measured on all six
+      # production hosts and both development hosts: cpu_allocated equals the
+      # running sum EXACTLY, every one.
+      raw_sum=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_ID' AND deleted_at IS NULL AND state='running'")
       mine=$(psql_q "SELECT cpu FROM sandboxes WHERE id='$SBX_CAP'")
       # Overcommit only ever scales the booked figure UP, so allocated must cover
-      # the raw sum; and this sandbox must be inside that sum.
+      # the running sum; and this sandbox must be inside that sum.
       if [ "${raw_sum:-0}" -ge "${mine:-4}" ] && [ "${after:-0}" -ge "${raw_sum:-0}" ]; then
         ok "17. spawn bumps host.cpu_allocated" "allocated=$after covers raw sum=$raw_sum (this sbx ${mine} cpu)"
       else
@@ -310,7 +373,7 @@ if [ -n "$HOST_ID" ]; then
   baseline=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_ID'")
   declare -a burst=()
   for i in 1 2 3 4 5; do
-    s=$(curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"leak-$RUN-$i\"}}" "$API/v1/sandboxes" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
+    s=$(curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"leak-$RUN-$i\"}}" "$API/v1/sandboxes" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
     [ -n "$s" ] && burst+=("$s") && SBX_TO_DEL+=("$s")
   done
   for s in "${burst[@]}"; do curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null; SBX_TO_DEL=("${SBX_TO_DEL[@]/$s}"); done
@@ -334,7 +397,7 @@ hr "E. race conditions"
 
 # 20. 5 parallel /delete on the SAME sandbox → at most one 200, others 4xx
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceA-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceA-$RUN\"}}" \
   "$API/v1/sandboxes")
 RA=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$RA" ]; then
@@ -366,7 +429,7 @@ fi
 
 # 21. 5 parallel /stop on the same RUNNING sandbox → at most one wins gracefully
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceB-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceB-$RUN\"}}" \
   "$API/v1/sandboxes")
 RB=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$RB" ]; then
@@ -399,7 +462,7 @@ fi
 declare -a burst_files=()
 for i in $(seq 1 20); do
   f=$(mktemp); burst_files+=("$f")
-  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"b20-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
+  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"b20-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
 done
 wait
 b_ok=0; b_429=0; b_503=0; b_other=0
@@ -501,7 +564,7 @@ hr "G. network cleanup"
 
 # 28. spawn → IP+TAP exist on host. Then delete → IP+TAP gone within 30s.
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"net-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"net-$RUN\"}}" \
   "$API/v1/sandboxes")
 NET_SBX=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$NET_SBX" ]; then
@@ -530,11 +593,14 @@ fi
 
 # 29. internal IPs unique PER HOST (cross-host duplicates OK — each host
 #     has its own bridge / L2 segment, so 10.42.x.y on host A != on host B).
-dup_per_host=$(psql_q "SELECT count(*) FROM (SELECT host_id, internal_ip, count(*) c FROM sandboxes WHERE state='running' AND deleted_at IS NULL AND internal_ip IS NOT NULL GROUP BY host_id, internal_ip HAVING count(*) > 1) t")
-if [ "$dup_per_host" = "0" ]; then
-  ok "29. internal IPs unique per host" "0 duplicates"
+if dup_per_host=$(db_count "SELECT count(*) FROM (SELECT host_id, internal_ip, count(*) c FROM sandboxes WHERE state='running' AND deleted_at IS NULL AND internal_ip IS NOT NULL GROUP BY host_id, internal_ip HAVING count(*) > 1) t"); then
+  if [ "$dup_per_host" = "0" ]; then
+    ok "29. internal IPs unique per host" "0 duplicates"
+  else
+    nope "29. internal IPs unique per host" "$dup_per_host (host,ip) duplicates — IP REUSE BUG"
+  fi
 else
-  nope "29. internal IPs unique per host" "$dup_per_host (host,ip) duplicates — IP REUSE BUG"
+  skip "29. internal IPs unique per host" "$DB_WHY"
 fi
 
 # ════════════════════════════════════════════════════════════════════
@@ -543,20 +609,24 @@ fi
 hr "H. database integrity"
 
 # 30. no host_commands with sandbox_id pointing to a non-existent sandbox
-ghosts=$(psql_q "SELECT count(*) FROM host_commands c WHERE c.sandbox_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = c.sandbox_id)")
-[ "$ghosts" = "0" ] && ok "30. no ghost host_commands" "count=0" || nope "30. no ghost host_commands" "$ghosts ghosts (reconciler should sweep)"
+if ghosts=$(db_count "SELECT count(*) FROM host_commands c WHERE c.sandbox_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = c.sandbox_id)"); then
+  [ "$ghosts" = "0" ] && ok "30. no ghost host_commands" "count=0" || nope "30. no ghost host_commands" "$ghosts ghosts (reconciler should sweep)"
+else skip "30. no ghost host_commands" "$DB_WHY"; fi
 
 # 31. no volumes stuck in 'pending' older than 10 min
-stuck_vols=$(psql_q "SELECT count(*) FROM volumes WHERE state='pending' AND created_at < now() - interval '10 minutes'")
-[ "$stuck_vols" = "0" ] && ok "31. no orphan pending volumes" "count=0" || nope "31. no orphan pending volumes" "$stuck_vols stuck"
+if stuck_vols=$(db_count "SELECT count(*) FROM volumes WHERE state='pending' AND created_at < now() - interval '10 minutes'"); then
+  [ "$stuck_vols" = "0" ] && ok "31. no orphan pending volumes" "count=0" || nope "31. no orphan pending volumes" "$stuck_vols stuck"
+else skip "31. no orphan pending volumes" "$DB_WHY"; fi
 
 # 32. no in_progress host_commands older than 2 * max(visibility_timeout_s)
-stuck_cmd=$(psql_q "SELECT count(*) FROM host_commands WHERE status='in_progress' AND COALESCE(picked_at, created_at) < now() - interval '1 hour'")
-[ "$stuck_cmd" = "0" ] && ok "32. no host_commands stuck >1h in_progress" "count=0" || nope "32. host_commands stuck >1h" "$stuck_cmd stuck"
+if stuck_cmd=$(db_count "SELECT count(*) FROM host_commands WHERE status='in_progress' AND COALESCE(picked_at, created_at) < now() - interval '1 hour'"); then
+  [ "$stuck_cmd" = "0" ] && ok "32. no host_commands stuck >1h in_progress" "count=0" || nope "32. host_commands stuck >1h" "$stuck_cmd stuck"
+else skip "32. no host_commands stuck >1h in_progress" "$DB_WHY"; fi
 
 # 33. host cpu_allocated should NOT exceed cpu_total * 25 (overcommit max)
-bad_hosts=$(psql_q "SELECT count(*) FROM hosts WHERE cpu_allocated > cpu_total * 25 AND state='ready'")
-[ "$bad_hosts" = "0" ] && ok "33. no hosts with crazy cpu_allocated" "count=0" || nope "33. hosts with insane allocation" "$bad_hosts hosts"
+if bad_hosts=$(db_count "SELECT count(*) FROM hosts WHERE cpu_allocated > cpu_total * 25 AND state='ready'"); then
+  [ "$bad_hosts" = "0" ] && ok "33. no hosts with crazy cpu_allocated" "count=0" || nope "33. hosts with insane allocation" "$bad_hosts hosts"
+else skip "33. no hosts with crazy cpu_allocated" "$DB_WHY"; fi
 
 # ════════════════════════════════════════════════════════════════════
 # I. DATA PERSISTENCE (3) — across snapshot/pause/stop+start
@@ -783,7 +853,7 @@ fi
 declare -a CLAIM_FILES=()
 for i in 1 2 3 4 5; do
   f=$(mktemp); CLAIM_FILES+=("$f")
-  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"claim-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
+  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":{\"e2e\":\"claim-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
 done
 wait
 declare -a CLAIM_IDS=()
@@ -837,7 +907,7 @@ fi
 # 45. metadata round-trip with special chars (emoji, quotes, slashes)
 META='{"name":"e2e-special","emoji":"🚀","quote":"she said \"hi\"","path":"/a/b/c"}'
 sr=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":$META}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":$RAM_MB,\"disk_gb\":4,\"metadata\":$META}" \
   "$API/v1/sandboxes")
 MS=$(printf '%s' "$sr" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$MS" ]; then

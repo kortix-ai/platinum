@@ -2,7 +2,8 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"log"
 	"time"
 )
 
@@ -38,6 +39,34 @@ func offloadUploadDeadline(c hostCommand) (time.Time, bool) {
 	return c.receivedAt.Add(time.Duration(*c.VisibilityTimeoutS)*time.Second - offloadCompletionMargin), true
 }
 
+// errOffloadWindowSpent is the whole message on purpose. The durations that
+// explain one occurrence go to the journal, not into the error: the page groups
+// by message, and prod 2026-09-23 paged once per failure (~1,500 in a few hours)
+// because every "staging took 2h19m56s" was a new error.
+var errOffloadWindowSpent = errors.New("no time left to upload inside the control plane's deadline; the next due cycle retries")
+
+// offloadWindowSpent returns errOffloadWindowSpent once the upload deadline has
+// passed, and logs by how much. nil when there is time left or no deadline.
+func offloadWindowSpent(c hostCommand, now time.Time) error {
+	deadline, ok := offloadUploadDeadline(c)
+	if !ok || now.Before(deadline) {
+		return nil
+	}
+	log.Printf("[host-agent] cmd %s op=%s: offload window spent — %s since receipt of a %ds deadline, %s reserved to report",
+		c.ID, c.Op, now.Sub(c.receivedAt).Round(time.Second), *c.VisibilityTimeoutS, offloadCompletionMargin)
+	return errOffloadWindowSpent
+}
+
+// offloadExpiredOnSlot is checked the moment an offload gets its archive slot,
+// BEFORE the clone and tar. A command that waited out its whole window in the
+// slot queue can only be refused at upload time, so staging it first spends
+// minutes of a slot the commands behind it are waiting for. Prod 2026-09-23:
+// ~300 such commands per host, each tarring ~2 min and then discarding it, held
+// the backlog - and every backup queued behind it - for hours.
+func offloadExpiredOnSlot(c hostCommand) error {
+	return offloadWindowSpent(c, time.Now())
+}
+
 // offloadUploadContext bounds an offload upload by offloadUploadDeadline. The
 // upload's own size-derived budget still applies inside it (s3.Client.Upload
 // takes the earlier of the two). When staging has already consumed the window
@@ -49,10 +78,8 @@ func offloadUploadContext(c hostCommand, now time.Time) (context.Context, contex
 		ctx, cancel := context.WithCancel(context.Background())
 		return ctx, cancel, nil
 	}
-	if !now.Before(deadline) {
-		return nil, nil, fmt.Errorf("no time left to upload inside the control plane's %ds deadline "+
-			"(staging took %s of it, %s is reserved to report); the next due cycle retries",
-			*c.VisibilityTimeoutS, now.Sub(c.receivedAt).Round(time.Second), offloadCompletionMargin)
+	if err := offloadWindowSpent(c, now); err != nil {
+		return nil, nil, err
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	return ctx, cancel, nil

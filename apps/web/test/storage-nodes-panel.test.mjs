@@ -17,7 +17,9 @@
 // Run: cd apps/web && bun test test/storage-nodes-panel.test.mjs
 
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import React from 'react';
 import htm from 'htm';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -287,7 +289,21 @@ const module_ = `const { ${Object.keys(harness).join(', ')} } = globalThis.__SN_
   + panelSource
   + `\nexport { ${exported.join(', ')} };\n`;
 globalThis.__SN_HARNESS__ = harness;
-const panel = await import(`data:text/javascript;base64,${Buffer.from(module_, 'utf8').toString('base64')}`);
+// A data: URL carries the WHOLE module in its specifier, and this panel is tens
+// of kilobytes — the resolver rejects it outright:
+//     error: NameTooLong while resolving package 'data:text/javascript;base64,…'
+// That is not a macOS limit; it fails on the CI runners too, which is why this
+// file's one failure survived for as long as nothing ran the suite. Write it to
+// a real file and import that: the specifier is then a path, not the payload.
+const __snDir = mkdtempSync(join(tmpdir(), 'sn-panel-'));
+const __snFile = join(__snDir, 'panel.mjs');
+writeFileSync(__snFile, module_, 'utf8');
+let panel;
+try {
+  panel = await import(`file://${__snFile}`);
+} finally {
+  rmSync(__snDir, { recursive: true, force: true });
+}
 
 const render = (component, props) => renderToStaticMarkup(React.createElement(component, props));
 
