@@ -87,6 +87,10 @@ type req struct {
 	// which is the safe direction — a freeze with no deadline is the one thing
 	// this verb must never be able to express.
 	FreezeTimeoutMs int `json:"freeze_timeout_ms,omitempty"`
+	// vol_* verbs (vol.go): the volume disk is named by its virtio serial.
+	Serial    string `json:"serial,omitempty"`
+	MountPath string `json:"mount_path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -175,6 +179,9 @@ type resp struct {
 	Caps         []string `json:"caps,omitempty"`
 	UptimeSec    int64    `json:"uptime_sec,omitempty"`
 	ProcCount    int      `json:"proc_count,omitempty"`
+	// vol_* verbs. omitempty like everything added after the first release.
+	Holders []holder `json:"holders,omitempty"`
+	Device  string   `json:"device,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -204,6 +211,9 @@ func main() {
 	// live guest — see verifyStagedAgent — so the flag must be answered by a
 	// process that has touched nothing.
 	maybePrintVersion()
+	// The same binary is the in-guest `pt vol` helper (volhelper.go). Also
+	// answered before any side effect: it is a short-lived client, not an agent.
+	maybeRunVolHelper()
 
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -231,6 +241,10 @@ func main() {
 	// any connection: records must expire whether or not anyone is still
 	// talking to us.
 	startProcJanitor()
+
+	// Put `pt-vol` (and `pt`, when free) on PATH. Off the accept path: a slow
+	// or read-only rootfs must not delay the control channel.
+	go installVolHelper()
 
 	log.Printf("[invm-agent] ready on vsock:%d (cid=any) version=%s", guestPort, agentVersion)
 
@@ -453,6 +467,17 @@ func handle(c net.Conn) {
 			out = doProcWait(r)
 		case "agent_info":
 			out = doAgentInfo()
+		// Volume disks, addressed by serial. See vol.go.
+		case "vol_mount":
+			out = doVolMount(r)
+		case "vol_unmount":
+			out = doVolUnmount(r)
+		case "vol_busy":
+			out = doVolBusy(r)
+		case "vol_freeze":
+			out = doVolFreeze(r)
+		case "vol_thaw":
+			out = doVolThaw(r)
 		default:
 			out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
