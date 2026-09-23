@@ -163,15 +163,6 @@ applies both migration systems, and starts the inactive color. It only swaps
 traffic after health and exact-version checks pass. A broken incoming color
 leaves the old color serving.
 
-Normal host binary rolls preserve optional Shared Volume state. A watched
-manual roll selects `shared_volume_mode=configure` to render the complete
-six-key `PT_VOLUME_S3_*` carrier from the lane profile, transfer it root-only,
-merge it into `/etc/platinum/host.env`, and enforce the exact capability
-receipt. `shared_volume_mode=disable` is the only removal path; it requires the
-control-plane feature flag to be off and refuses removal under a live mount.
-Neither path copies the rest of the control-plane environment or enables the RW
-gateway advertisement. Partial configuration fails before a host is touched.
-
 The post-deploy smoke checks:
 
 - `/health` returns `200` with `status: ok`;

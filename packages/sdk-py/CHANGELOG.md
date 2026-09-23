@@ -1,5 +1,14 @@
 # platinum-sdk changelog
 
+## Unreleased
+
+### Removed
+- **`client.volumes`** (sync and async), its Git workspace helpers,
+  `JuicefsManualRecoveryRequiredError`, the `VOLUME_GIB_BYTES` / `volume_gib_to_bytes` /
+  `volume_size_gib` helpers, the `volume_ids` / `volumes` create arguments, and the
+  `volume_policy` argument on `fork()` / `clone()`. The volume API they wrapped is gone;
+  a new volumes surface replaces it in a later release.
+
 ## 0.4.0
 
 ### Added

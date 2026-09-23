@@ -1,10 +1,10 @@
 ---
 icon: SquareTerminal
 title: CLI
-description: The pt command. Manage sandboxes, templates, volumes, apps, and webhooks from your terminal.
+description: The pt command. Manage sandboxes, templates, apps, and webhooks from your terminal.
 ---
 
-The Platinum CLI is the `pt` command. It creates sandboxes, builds templates, and manages volumes, apps, and webhooks. Use it for interactive work, scripts, and CI.
+The Platinum CLI is the `pt` command. It creates sandboxes, builds templates, and manages apps and webhooks. Use it for interactive work, scripts, and CI.
 
 ```bash
 npm install -g @platinum-dev/cli
@@ -137,17 +137,6 @@ See [Templates](templates.md).
 | `pt template rm <id>` | Delete. |
 
 Build flags: `--cpu`, `--ram`, and `--disk` set the template's sandbox defaults. `--size-mb` caps the rootfs. `--region` pins the build. `--wait` blocks until ready (`--timeout`, default 1800 s).
-
-## Manage volumes
-
-`pt volume` is feature-gated per org. If the API reports the feature is not enabled, it is not available for your org yet. See [Volumes](volumes.md).
-
-| Command | What it does |
-|---|---|
-| `pt volume create --size <GB> [--mount-path p] [--sandbox id] [--host id]` | Create a volume. Pin to a sandbox (hot-attaches if running) or a host. |
-| `pt volume attach <id> --sandbox <id> [--mount-path p]` | Attach a volume to a running sandbox on the same host. |
-| `pt volume detach <id>` | Detach a volume from its sandbox. |
-| `pt volume list` / `get <id>` / `rm <id>` | List / show / delete. |
 
 ## Deploy apps
 

@@ -26,10 +26,9 @@ export class PlatinumError extends Error {
     this.name = 'PlatinumError';
   }
 
-  /** The Idempotency-Key the failed request carried (volume lifecycle calls
-   *  always send one, minted by the SDK when you pass none). When the outcome
-   *  is unknown (a lost response, timeout or 5xx), resend the call with
-   *  `{ idempotencyKey: err.idempotencyKey }` to recover the same operation. */
+  /** The Idempotency-Key the failed request carried, when it sent one. When
+   *  the outcome is unknown (a lost response, timeout or 5xx), resend the call
+   *  with the same key to recover the same operation. */
   idempotencyKey?: string;
 }
 
@@ -100,17 +99,6 @@ export class PlatinumTimeoutError extends PlatinumError {
   constructor(body: unknown, message: string, code = 'client_timeout') {
     super(0, body, message, code);
     this.name = 'PlatinumTimeoutError';
-  }
-}
-
-/** A host has exhausted bounded same-operation recovery without proving a
- * completion or absence. The control-plane operation remains fenced; callers
- * must surface the attached safe operation record to an operator, not retry a
- * new mutation or assume rollback. */
-export class JuicefsManualRecoveryRequiredError extends PlatinumError {
-  constructor(public readonly operation: unknown) {
-    super(0, operation, 'JuiceFS operation requires manual recovery; its lifecycle fence remains active', 'juicefs_manual_recovery_required');
-    this.name = 'JuicefsManualRecoveryRequiredError';
   }
 }
 

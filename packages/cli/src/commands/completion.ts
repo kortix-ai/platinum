@@ -5,7 +5,7 @@
 import { defineCommand } from 'citty';
 import { fail } from '../util';
 
-const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'volume', 'app', 'key', 'secret', 'webhook', 'api', 'completion'];
+const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'app', 'key', 'secret', 'webhook', 'api', 'completion'];
 
 // Second-level completions. `pt secret` is enumerated because its subcommands
 // are how a credential is managed WITHOUT it ever touching a shell history —

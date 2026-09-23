@@ -66,7 +66,7 @@ const sbx = await client.sandboxes.create(
 );
 ```
 
-The spec also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
+The spec also accepts lifecycle timers, `ssh_keys`, `gpus`, and `metadata`. See [regions](../regions.md) and [networking](../networking.md).
 
 | `client.sandboxes` | |
 |---|---|
@@ -117,7 +117,7 @@ See [managed processes](../processes.md) for when to use this API and the
 
 ## Work with files
 
-Keep `write` bodies under 16 MiB. For bulk data, attach a [volume](../volumes.md) or fetch it inside the guest with `exec`.
+Keep `write` bodies under 16 MiB. For bulk data, fetch it inside the guest with `exec`.
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
@@ -263,7 +263,6 @@ The allowlist is the security boundary: a sandbox can spend the credential again
 
 | Method | |
 |---|---|
-| `client.volumes` | `create` / `list` / `get` / `delete` / `attach` / `detach` (feature-gated, see [volumes](../volumes.md)) |
 | `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retryDelivery` (see [webhooks](../webhooks.md)) |
 | `client.regions.list()` | Regions that can place a sandbox now |
 | `client.me()` | Identity and role of the current bearer |
@@ -291,7 +290,7 @@ try {
 | `ValidationError` | The request was rejected as invalid |
 | `AuthenticationError` | The key is missing, invalid, or revoked |
 | `ForbiddenError` | The key lacks the scope for that call |
-| `NotFoundError` | The sandbox, template, or volume does not exist |
+| `NotFoundError` | The sandbox or template does not exist |
 | `ConflictError` | The resource is in the wrong state for the call |
 | `RateLimitError` | Too many requests, back off with `.retryAfterSeconds` |
 | `ServerError` | The API failed |

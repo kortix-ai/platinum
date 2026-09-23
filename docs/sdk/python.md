@@ -4,7 +4,7 @@ title: Python SDK
 description: The typed Python client for Platinum, in sync and async form.
 ---
 
-`platinum-sdk` is the typed Python client for the Platinum API. It covers sandboxes, templates, volumes, and webhooks. Use it in server-side Python; the [TypeScript SDK](typescript.md) has the same surface.
+`platinum-sdk` is the typed Python client for the Platinum API. It covers sandboxes, templates, and webhooks. Use it in server-side Python; the [TypeScript SDK](typescript.md) has the same surface.
 
 ## Install
 
@@ -70,7 +70,7 @@ sbx = client.sandboxes.create(
 )
 ```
 
-`create` also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
+`create` also accepts lifecycle timers, `ssh_keys`, `gpus`, and `metadata`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md) and [networking](../networking.md).
 
 Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the handle with `sbx.exposed_url(port)`.
 
@@ -268,7 +268,6 @@ The allowlist is the security boundary: a sandbox can spend the credential again
 
 | Method | |
 |---|---|
-| `client.volumes` | `create` / `list` / `get` / `delete` / `attach` / `detach` (see [volumes](../volumes.md)) |
 | `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retry_delivery` (see [webhooks](../webhooks.md)) |
 | `client.templates` | `build` / `list` / `get` / `delete` (see [templates](../templates.md)) |
 | `client.regions.list()` | regions that can place a sandbox now |
@@ -288,7 +287,7 @@ Every SDK exception subclasses `PlatinumError`. It carries `.status`, `.body`, a
 | `ValidationError` | the request is invalid |
 | `AuthenticationError` | the API key is missing, invalid, or revoked |
 | `ForbiddenError` | the API key lacks the scope for that call |
-| `NotFoundError` | the sandbox, template, or volume does not exist |
+| `NotFoundError` | the sandbox or template does not exist |
 | `ConflictError` | the resource is in the wrong state for the call |
 | `RateLimitError` | too many requests; back off with `.retry_after_seconds` |
 | `ServerError` | the API failed |

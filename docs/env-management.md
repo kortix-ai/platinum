@@ -116,16 +116,6 @@ Adding a *new* key: set it in the profile, add it to `.env.example` with a
 one-line description, and use it in code. `env:set` on a key that isn't in
 `.env.example` is fine but leaves the surface undocumented.
 
-Mounted-RW Shared Volumes additionally require `PT_GATEWAY_OBJECT_HASH_KEY` on
-the control plane. It is an independent, stable HMAC key used to blind object
-targets in the accounting ledger; it is not an S3 credential and must not be
-reused for auth, CAS, or `PT_VOLUME_S3_*`. A missing key keeps write-gateway v1
-fail-closed. Rotate by moving the old value into the JSON array in
-`PT_GATEWAY_OBJECT_HASH_PREVIOUS_KEYS` while installing the new active key,
-closing every old capability, then removing the previous key only after no
-operation or recovery row references its version. Never replace it in place
-while a mounted writer or ambiguous reservation exists.
-
 ## How prod gets it
 
 `infra/deploy-bundle.sh` renders the profile onto the box before the blue-green
@@ -152,22 +142,6 @@ Guards, in order:
 Each GitHub Environment holds one `DOTENV_PRIVATE_KEY` secret.
 `deploy-cp.yml` maps `main → dev`, `staging → staging`, and `prod → prod`.
 The workflow never guesses an environment from a host alias.
-
-The same encrypted lane profile is also the source of truth for the six
-`PT_VOLUME_S3_*` values used by host agents, but ordinary binary rolls preserve
-that optional state. A watched `deploy-hosts.yml` dispatch with
-`shared_volume_mode=configure` decrypts only those six values into a temporary
-0600 carrier, sends it over the authenticated SSH channel, and atomically
-merges only those keys into `/etc/platinum/host.env` before the gated agent
-restart. Values are never printed, unrelated per-host settings are preserved,
-and a partial configuration aborts the rollout. Explicit
-`shared_volume_mode=disable` requires the control-plane feature flag to be off,
-refuses removal under a live attachment, and retracts only those six keys.
-
-Fresh hosts receive the same complete six-key set through the authenticated
-bootstrap installer. Both paths leave
-`PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0`; storage readiness never enables
-RW admission. A watched, explicit canary rollout remains required for that.
 
 ## Per-node values (a second region)
 
@@ -265,8 +239,7 @@ genuinely exposed, rotate the **values** too.
 
 - **Other per-host settings.** Enrollment identity, control-plane URL, region,
   zone, and machine-specific values still come from the bootstrap-token install
-  flow. Only the six Shared Volume object-storage values are refreshed from the
-  encrypted lane profile during later canonical host rollouts.
+  flow.
 - **The web app.** `apps/web` has no secrets. Vercel sets public API and site
   origins per branch. Add a separate encrypted profile if the web app gains secrets.
 

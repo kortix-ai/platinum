@@ -86,13 +86,12 @@ For local dev, `pt login` mints a key and stores it in your OS keychain. In CI, 
 
 ## Scope a key
 
-Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Five resources are scopeable, each matching its `/v1/<resource>` route group:
+Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Four resources are scopeable, each matching its `/v1/<resource>` route group:
 
 | Resource | Covers | Actions |
 |---|---|---|
 | `sandboxes` | Create and drive sandboxes — [sandboxes](sandboxes.md) | `read`, `write` |
 | `templates` | Build and version templates — [templates](templates.md) | `read`, `write` |
-| `volumes` | Persistent disks to mount — [volumes](volumes.md) | `read`, `write` |
 | `apps` | Long-running deployments | `read`, `write` |
 | `secrets` | Organization secrets the egress proxy injects — [secrets](secrets.md) | `read`, `write`, `use` |
 
@@ -173,7 +172,7 @@ The key grants these, and nothing more:
 | Any call on a direct child of it | Allowed |
 | Create a sandbox | Allowed, as a child of the scoped sandbox |
 | Any call on another sandbox | 403 `sandbox_out_of_scope` |
-| Templates, volumes, apps, secrets | 403 — add those scopes separately |
+| Templates, apps, secrets | 403 — add those scopes separately |
 
 **Warning:** the scope covers one level. A grandchild is out of scope.
 

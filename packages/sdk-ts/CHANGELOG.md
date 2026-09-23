@@ -1,5 +1,13 @@
 # @platinum-dev/sdk changelog
 
+## Unreleased
+
+### Removed
+- **`volumes.*`** and every type behind it (`Volume*`, `Juicefs*`, `SharedVolume*`),
+  `JuicefsManualRecoveryRequiredError`, the `volume_ids` / `volumes` create fields, and
+  the `volumePolicy` option on `fork()` / `clone()`. The volume API they wrapped is
+  gone; a new volumes surface replaces it in a later release.
+
 ## 0.6.0
 
 ### Added

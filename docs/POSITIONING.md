@@ -21,7 +21,7 @@ Platinum is the only thing in bucket 5 you can `git clone` and run on a fresh Ub
 - **API shape:** existing sandbox SDKs work with a base-URL + key swap. We ship `/pause`, `/resume`, `/files/watch`, and more.
 - **Isolation:** microVM per sandbox on your own hardware. Same security class, no managed cloud markup.
 - **What we don't do:** managed multi-region routing and marketplace ecosystems. If you want SaaS, stay on a managed provider.
-- **What we add:** signed Ed25519 snapshots, host fleet you can audit, hot volume attach.
+- **What we add:** signed Ed25519 snapshots, host fleet you can audit.
 
 ### Vs "just run Docker / Kubernetes"
 - Containers share the host kernel. A kernel CVE inside one container is potentially a CVE for every container on the box. A microVM gives you a separate kernel per sandbox.

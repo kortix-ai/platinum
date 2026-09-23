@@ -15,7 +15,7 @@ Every table has exactly one writer side. `apps/api/src/db/ownership.ts` is the l
 | | written by | lives in | read by a regional CP |
 |---|---|---|---|
 | **GLOBAL** — accounts, keys, orgs, template catalogue, config, webhooks, audit, money | home-region CPs, or any CP through `dbGlobal` | the home database | a local **read-only copy**, kept current by Postgres logical replication, same table name |
-| **REGIONAL** — hosts, commands, sandboxes, volumes, snapshots, metering | that region's CPs | that region's database | directly |
+| **REGIONAL** — hosts, commands, sandboxes, snapshots, metering | that region's CPs | that region's database | directly |
 
 One writer per row is what makes this a plain replication setup and not a sync problem: there is nothing to merge.
 

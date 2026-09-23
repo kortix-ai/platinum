@@ -10,17 +10,16 @@ import { resolve } from 'node:path';
 import { orderVersions, activationHint, filterWorkers, detailTabs, defaultDetailTab } from '../app/dashboard/WorkersTab';
 
 // THE DRAWER DOES NOT OFFER A CELL WHAT ANSWERS 501. A cell has no terminal,
-// files, volumes or snapshots (runtimeGate.int.test.ts pins the 501s); until
+// files or snapshots (runtimeGate.int.test.ts pins the 501s); until
 // 2026-09-05 the sandbox drawer opened every cell on a Terminal tab that could
 // only fail, and its logs — the one thing an operator opens a cell for — were
 // reachable from the Workers tab alone (owner: "i told you if we have some
 // access like logs or console for the cell thing").
 test('a cell\'s drawer opens on Logs and lists nothing that 501s; a microVM keeps Terminal/Files/Snapshots', () => {
   const ids = (o: Parameters<typeof detailTabs>[0]) => detailTabs(o).map((t) => t.id);
-  assert.deepEqual(ids({ isCell: true, mobile: false, volumesEnabled: true }), ['logs', 'ports', 'settings']);
-  assert.deepEqual(ids({ isCell: false, mobile: false, volumesEnabled: true }), ['terminal', 'files', 'volumes', 'ports', 'snapshots', 'settings']);
-  assert.deepEqual(ids({ isCell: false, mobile: false, volumesEnabled: false }), ['terminal', 'files', 'ports', 'snapshots', 'settings']);
-  assert.deepEqual(ids({ isCell: true, mobile: true, volumesEnabled: true }), ['overview', 'logs', 'ports', 'settings']);
+  assert.deepEqual(ids({ isCell: true, mobile: false }), ['logs', 'ports', 'settings']);
+  assert.deepEqual(ids({ isCell: false, mobile: false }), ['terminal', 'files', 'ports', 'snapshots', 'settings']);
+  assert.deepEqual(ids({ isCell: true, mobile: true }), ['overview', 'logs', 'ports', 'settings']);
   assert.equal(defaultDetailTab({ isCell: true, mobile: false }), 'logs');
   assert.equal(defaultDetailTab({ isCell: false, mobile: false }), 'terminal');
   assert.equal(defaultDetailTab({ isCell: true, mobile: true }), 'overview');

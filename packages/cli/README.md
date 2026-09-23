@@ -1,6 +1,6 @@
 # `pt` — the Platinum CLI
 
-Create and drive Platinum sandboxes, templates, volumes, apps and webhooks from your terminal.
+Create and drive Platinum sandboxes, templates, apps and webhooks from your terminal.
 
 ```sh
 npm i -g @platinum-dev/cli    # provides the `pt` command
@@ -43,29 +43,11 @@ pt sandbox get <id> -o yaml     # YAML
 |---|---|
 | `pt sandbox create/list/get/exec/wait/expose/stop/start/rm` | sandboxes (create auto-waits for `running`) |
 | `pt template list/get/rm` | VM templates |
-| `pt volume list/get/create/rm` | persistent volumes |
 | `pt app list/get/deploy/logs/rm` | on-demand apps |
 | `pt key list/create/rm/scopes` | API keys |
 | `pt webhook list/create/test/rm` | webhooks |
 | `pt api <METHOD> <path>` | authenticated passthrough to **any** endpoint |
 | `pt completion bash\|zsh\|fish` | shell completion |
-
-### JuiceFS Shared Volumes
-
-Use `pt volume create --type shared --driver juicefs --size 20 --inode-quota 100000`.
-Lifecycle commands generate an idempotency key per run when `--idempotency-key`
-is omitted. If a run fails with an unknown outcome (network error or 5xx), the
-key is printed on stderr; rerun with `--idempotency-key <key>` to recover the
-same request instead of starting a second one. `pt volume sync barrier` prints
-the key it used as `idempotency_key` on the receipt. Pass your own key when a
-script must be safe to rerun from the start. `pt volume usage
-reconcile`, `pt volume operations get/wait`, and `pt volume checkpoints` cover
-the async workflow. `checkpoints restore --wait` preserves the fork target in
-its output. With Git-v1 capability discovery enabled, `pt volume git` mirrors
-project/workspace lifecycle, project usage reconciliation, and bounded Git
-reads that return retryable 503 when the host does not finish; it accepts no
-repository path, remote, gitdir, or credential. See
-the [JuiceFS client parity guide](../../docs/juicefs-client-parity.md).
 
 ### Waiters
 

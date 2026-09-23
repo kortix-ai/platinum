@@ -5,9 +5,8 @@ import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
-  serializeVolumeCreateSpec, volumeGiBToBytes, volumeSizeGiB,
   MAX_EXEC_TIMEOUT_MS,
 } from '../src/index.js';
 
@@ -24,8 +23,6 @@ function mockFetch(routes: (call: Call) => Response | Promise<Response>) {
   return { calls, fetch: f };
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-
 const json = (status: number, body: unknown, headers?: Record<string, string>) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
@@ -35,7 +32,7 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
 }
 
 describe('resource ids stay inside one URL segment', () => {
-  const invalid = ['.', '..', '../volumes/vol_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
+  const invalid = ['.', '..', '../templates/tpl_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
 
   for (const id of invalid) {
     test(`rejects ${JSON.stringify(id)} before fetch`, async () => {
@@ -51,10 +48,6 @@ describe('resource ids stay inside one URL segment', () => {
     const { dn, calls } = client(() => json(200, {}));
     await expect(dn.webhooks.retryDelivery('wh_1', '../sandboxes/sbx_victim'))
       .rejects.toMatchObject({ code: 'invalid_resource_id' });
-    await expect(dn.volumes.snapshots.delete('vol_1', '..'))
-      .rejects.toMatchObject({ code: 'invalid_resource_id' });
-    await expect(dn.volumes.git.projects.delete('../volumes/vol_victim'))
-      .rejects.toMatchObject({ code: 'invalid_resource_id' });
     await expect(dn.secrets.get('..'))
       .rejects.toMatchObject({ code: 'invalid_resource_id' });
     await expect(new Sandbox(dn, 'sbx_1').secrets.detach('..'))
@@ -67,8 +60,8 @@ describe('resource ids stay inside one URL segment', () => {
     expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_valid-1');
 
     // The expert escape hatch still accepts a complete caller-owned path.
-    await dn.request('GET', '/v1/volumes/by-name', undefined, { query: { name: 'x' } });
-    expect(calls[1].url.pathname).toBe('/v1/volumes/by-name');
+    await dn.request('GET', '/v1/templates/by-name', undefined, { query: { name: 'x' } });
+    expect(calls[1].url.pathname).toBe('/v1/templates/by-name');
   });
 });
 
@@ -113,265 +106,6 @@ describe('constructor', () => {
     } finally {
       if (prev === undefined) delete process.env.PT_API_URL; else process.env.PT_API_URL = prev;
     }
-  });
-});
-
-describe('Volume capacity', () => {
-  test('reads the server policy instead of assuming a maximum', async () => {
-    const { dn, calls } = client(() => json(200, {
-      capacity: { default_gib: 5, max_gib: 64, unit: 'GiB', default_bytes: 5368709120, max_bytes: 68719476736 },
-      permitted: { local: true, shared: true, juicefs: false },
-    }));
-    const policy = await dn.volumes.limits();
-    expect(calls[0].url.pathname).toBe('/v1/volumes/limits');
-    expect(policy.capacity.max_gib).toBe(64);
-    // A GiB is 2^30 bytes. A single place where 10^9 crept in would
-    // under-provision every volume by 7% and nothing would report it.
-    expect(policy.capacity.default_bytes).toBe(volumeGiBToBytes(policy.capacity.default_gib));
-    expect(volumeGiBToBytes(5)).toBe(5_368_709_120);
-  });
-
-  test('sizeGiB serializes to the frozen size_gb wire field', async () => {
-    const { dn, calls } = client(() => json(201, { id: 'vol_1', name: 'data', type: 'local', size_gb: 5, state: 'available' }));
-    await dn.volumes.create({ name: 'data', type: 'local', sizeGiB: 5 });
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'data', type: 'local', size_gb: 5 });
-    // Both spellings, disagreeing, is a volume of the wrong size. Refuse it
-    // rather than silently picking a winner.
-    expect(() => serializeVolumeCreateSpec({ size_gb: 4, sizeGiB: 5 })).toThrow(ValidationError);
-    expect(serializeVolumeCreateSpec({ size_gb: 5, sizeGiB: 5 })).toEqual({ size_gb: 5 });
-  });
-
-  test('capacity is readable under a name that states its unit', () => {
-    expect(volumeSizeGiB({ size_gb: 20, capacity: { gib: 20 } })).toBe(20);
-    // An older control plane sends only the frozen field; it means the same.
-    expect(volumeSizeGiB({ size_gb: 20 })).toBe(20);
-  });
-
-  test('a refusal above the maximum arrives with the numbers on the body', async () => {
-    const { dn } = client(() => json(413, {
-      error: 'volume capacity of 64 GiB exceeds the 5 GiB maximum for this organization',
-      code: 'volume_capacity_above_max', requested_gib: 64, max_gib: 5, unit: 'GiB',
-    }));
-    try {
-      await dn.volumes.create({ name: 'too-big', type: 'local', sizeGiB: 64 });
-      throw new Error('expected a refusal');
-    } catch (error: any) {
-      expect(error).toBeInstanceOf(PlatinumError);
-      expect(error.code).toBe('volume_capacity_above_max');
-      expect(error.body.max_gib).toBe(5);
-      expect(error.body.unit).toBe('GiB');
-    }
-  });
-});
-
-describe('Shared Volumes', () => {
-  test('serializes named create, explicit create-time attachment, and direct file APIs without dropping subpath/mode', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/vol_1/files/download') return new Response('dataset', { status: 200 });
-      return json(200, { id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available' });
-    });
-    await dn.volumes.create({ name: 'project-data', type: 'shared', size_gb: 20 });
-    await dn.volumes.resize('vol_1', 25);
-    await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' }] });
-    await dn.volumes.attach('vol_1', 'sbx_1', { mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    await dn.volumes.files.mkdir('vol_1', 'datasets');
-    const response = await dn.volumes.files.download('vol_1', 'datasets/a.txt');
-    expect(await response.text()).toBe('dataset');
-
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'project-data', type: 'shared', size_gb: 20 });
-    expect(JSON.parse(String(calls[1].body))).toEqual({ size_gb: 25 });
-    expect(JSON.parse(String(calls[2].body)).volumes).toEqual([
-      { volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' },
-    ]);
-    expect(JSON.parse(String(calls[3].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    // Every lifecycle mutation carries a key; the server ignores it for
-    // Local/object-FUSE volumes. Each logical call gets its own.
-    const keys = [calls[0], calls[1], calls[3]].map((c) => c.headers?.get('idempotency-key'));
-    for (const k of keys) expect(k).toMatch(UUID);
-    expect(new Set(keys).size).toBe(3);
-    expect(calls[5].url.searchParams.get('path')).toBe('datasets/a.txt');
-  });
-
-  test('streaming download preserves typed errors instead of returning a failed Response', async () => {
-    const { dn } = client(() => json(404, { error: 'file not found', code: 'not_found' }));
-    await expect(dn.volumes.files.download('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
-  });
-
-  test('adds the known length without buffering byte-like uploads and rejects unbounded streams', async () => {
-    const { dn, calls } = client(() => json(200, { path: 'datasets/a.bin', size_bytes: 3 }));
-    const body = new Uint8Array([1, 2, 3]);
-    await dn.volumes.files.upload('vol_1', 'datasets/a.bin', body);
-    expect(calls[0].headers?.get('content-length')).toBe('3');
-    expect(calls[0].body).toBe(body);
-
-    const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(body); controller.close(); } });
-    await expect(dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream))
-      .rejects.toMatchObject({ code: 'content_length_required' });
-    await dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream, { contentLength: 3 });
-    expect(calls[1].headers?.get('content-length')).toBe('3');
-    expect(calls[1].body).toBe(stream);
-  });
-
-  test('serializes explicit volume snapshot create, restore, list, and delete', async () => {
-    const { dn, calls } = client(() => json(200, { id: 'vsnap_1', volume_id: 'vol_1', state: 'ready' }));
-    await dn.volumes.snapshots.create('vol_1');
-    await dn.volumes.snapshots.list('vol_1');
-    await dn.volumes.snapshots.restore('vol_1', 'vsnap_1');
-    await dn.volumes.snapshots.delete('vol_1', 'vsnap_1');
-    expect(calls.map((call) => [call.method, call.url.pathname])).toEqual([
-      ['POST', '/v1/volumes/vol_1/snapshots'],
-      ['GET', '/v1/volumes/vol_1/snapshots'],
-      ['POST', '/v1/volumes/vol_1/snapshots/vsnap_1/restore'],
-      ['DELETE', '/v1/volumes/vol_1/snapshots/vsnap_1'],
-    ]);
-  });
-
-  test('surfaces asynchronous deletion and can request only in-progress tombstones', async () => {
-    const { dn, calls } = client((call) => call.method === 'DELETE'
-      ? json(202, { id: 'vol_1', state: 'deleting' })
-      : json(200, [{ id: 'vol_1', name: 'project', type: 'shared', state: 'deleting', deletion_started_at: '2026-08-24T00:00:00Z' }]));
-    await dn.volumes.list({ includeDeleting: true });
-    const deletion = await dn.volumes.delete('vol_1');
-    expect(calls[0].url.searchParams.get('include_deleting')).toBe('true');
-    expect(calls[0].url.searchParams.has('include_deleted')).toBe(false);
-    expect(deletion).toEqual({ id: 'vol_1', state: 'deleting' });
-  });
-
-  test('models JuiceFS create/reconcile/restore-fork operations with one stable caller recovery key', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volume-operations/op_1') {
-        return json(200, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'succeeded', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', completed_at: '2026-08-28T00:00:01Z', poll_after_ms: null });
-      }
-      if (call.url.pathname.endsWith('/usage/reconcile')) {
-        return json(202, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'dispatched', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', poll_after_ms: 1 });
-      }
-      if (call.url.pathname.endsWith('/restore')) {
-        return json(202, { operation: { id: 'op_restore', operation_id: 'op_restore', kind: 'restore', state: 'dispatched', created_at: '2026-08-28T00:00:00Z' }, target_volume_id: 'vol_fork', source_volume_id: 'vol_j', snapshot_id: 'vsnap_1' });
-      }
-      return json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' });
-    });
-    const created = await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 }, { idempotencyKey: 'recover-create-1' });
-    expect(created).toMatchObject({ driver: 'juicefs', inode_quota: 1000, operation_id: 'op_create' });
-    const reconcile = await dn.volumes.usage.reconcile('vol_j', { idempotencyKey: 'recover-usage-1' });
-    expect(reconcile.operation_id).toBe('op_1');
-    const finished = await dn.volumes.operations.wait('op_1', { timeoutMs: 100 });
-    expect(finished.state).toBe('succeeded');
-    const restored = await dn.volumes.snapshots.restore('vol_j', 'vsnap_1', { name: 'j-fork', idempotencyKey: 'recover-restore-1' });
-    expect(restored).toMatchObject({ target_volume_id: 'vol_fork', source_volume_id: 'vol_j' });
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-    expect(calls[0].headers?.get('idempotency-key')).toBe('recover-create-1');
-    expect(calls[1].headers?.get('idempotency-key')).toBe('recover-usage-1');
-    expect(calls[3].headers?.get('idempotency-key')).toBe('recover-restore-1');
-  });
-
-  test('a JuiceFS create without a key sends a minted UUID; each logical call gets its own', async () => {
-    const { dn, calls } = client(() => json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' }));
-    await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', sizeGiB: 4, inode_quota: 1000 });
-    await dn.volumes.attach('vol_j', 'sbx_1', { mountPath: '/mnt/j' });
-    await dn.volumes.detach('vol_j', { sandboxId: 'sbx_1', mountPath: '/mnt/j' });
-    await dn.volumes.resize('vol_j', 8);
-    await dn.volumes.snapshots.create('vol_j');
-    await dn.volumes.snapshots.restore('vol_j', 'vsnap_1');
-    await dn.volumes.snapshots.delete('vol_j', 'vsnap_1');
-    await dn.volumes.usage.reconcile('vol_j');
-    await dn.volumes.delete('vol_j');
-    // No hidden retry: exactly one request per call, each with one key.
-    expect(calls).toHaveLength(9);
-    const keys = calls.map((c) => c.headers?.get('idempotency-key'));
-    for (const k of keys) expect(k).toMatch(UUID);
-    expect(new Set(keys).size).toBe(9);
-  });
-
-  test('mints a v4 UUID from getRandomValues where randomUUID is missing, and omits the header with no Web Crypto', async () => {
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto')!;
-    const real = globalThis.crypto;
-    const { dn, calls } = client(() => json(200, { id: 'vol_1' }));
-    try {
-      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { getRandomValues: (a: Uint8Array) => real.getRandomValues(a) } });
-      await dn.volumes.resize('vol_1', 2);
-      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: undefined });
-      await dn.volumes.resize('vol_1', 3);
-    } finally {
-      Object.defineProperty(globalThis, 'crypto', original);
-    }
-    expect(calls[0]!.headers?.get('idempotency-key')).toMatch(UUID);
-    expect(calls[1]!.headers?.get('idempotency-key')).toBeNull();
-  });
-
-  test('a caller-supplied key is sent verbatim instead of a minted one', async () => {
-    const { dn, calls } = client(() => json(202, { id: 'vol_j', operation_id: 'op_create' }));
-    await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', sizeGiB: 4, inode_quota: 1000 }, { idempotencyKey: 'order-42:create-volume' });
-    expect(calls[0]!.headers?.get('idempotency-key')).toBe('order-42:create-volume');
-  });
-
-  test('a failed create carries its minted key; resending it recovers the same operation', async () => {
-    let n = 0;
-    const { dn, calls } = client(() => (n++ === 0
-      ? json(503, { error: 'upstream reset', code: 'unavailable' })
-      : json(202, { id: 'vol_j', operation_id: 'op_create' })));
-    const spec = { name: 'j', type: 'shared' as const, driver: 'juicefs' as const, sizeGiB: 4, inode_quota: 1000 };
-    const err = await dn.volumes.create(spec).catch((e) => e);
-    expect(err).toBeInstanceOf(ServerError);
-    expect(err.idempotencyKey).toMatch(UUID);
-    // The SDK did not retry on its own: one request so far.
-    expect(calls).toHaveLength(1);
-    await dn.volumes.create(spec, { idempotencyKey: err.idempotencyKey });
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.headers?.get('idempotency-key')).toBe(calls[0]!.headers?.get('idempotency-key')!);
-  });
-
-  test('a request without an idempotency key leaves the error field unset', async () => {
-    const { dn } = client(() => json(404, { error: 'nope', code: 'not_found' }));
-    const err = await dn.volumes.get('vol_x').catch((e) => e);
-    expect(err).toBeInstanceOf(NotFoundError);
-    expect(err.idempotencyKey).toBeUndefined();
-  });
-
-  test('stops polling on a manual-required JuiceFS receipt without treating it as a completed mutation', async () => {
-    const { dn } = client(() => json(200, {
-      id: 'op_manual', operation_id: 'op_manual', kind: 'attach', state: 'uncertain',
-      manual_required: true, manual_resolution: 'attachment_transport', poll_after_ms: null,
-      created_at: '2026-08-28T00:00:00Z',
-    }));
-    await expect(dn.volumes.operations.wait('op_manual', { timeoutMs: 100 }))
-      .rejects.toMatchObject({ name: 'JuicefsManualRecoveryRequiredError', code: 'juicefs_manual_recovery_required', operation: { id: 'op_manual', manual_required: true } });
-  });
-
-  test('models the complete public JuiceFS Git workspace lifecycle without a path or remote', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/git-projects') return json(200, [{ id: 'proj_1', default_branch: 'main', quota_bytes: 1, inode_quota: 1, logical_bytes: 4, logical_inodes: 1, usage_reconciled_at: null, state: 'ready', created_at: 't', updated_at: 't' }]);
-      if (call.url.pathname === '/v1/git-projects/proj_1/usage/reconcile') return json(202, { project_id: 'proj_1', operation: { id: 'op_git_usage', kind: 'git_project_usage', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/workspaces') && call.method === 'GET') return json(200, [{ id: 'jfgw_1', state: 'ready' }]);
-      if (call.url.pathname.endsWith('/merges') && call.method === 'GET') return json(200, [{ id: 'jfgm_1', state: 'conflicted', conflict_code: 'git_conflict' }]);
-      if (call.url.pathname === '/v1/volumes/vol_j/git/workspaces') return json(202, { workspace_id: 'jfgw_1', operation: { id: 'op_git_create', kind: 'git_workspace_create', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'GET') return json(200, { id: 'jfgw_1', project_id: 'proj_1', volume_id: 'vol_j', sandbox_id: 'sbx_1', attachment_id: 'vatt_1', branch: 'feature', base_commit: null, head_commit: null, head_tree: null, state: 'ready', generation: 1, retention_until: null, last_checkpoint_at: null, created_at: 't', updated_at: 't' });
-      if (call.url.pathname.endsWith('/status')) return json(503, { error: 'Git workspace read did not complete within the bounded host wait', code: 'git_read_unavailable' });
-      if (/\/v1\/git-workspaces\/jfgw_1\/(diff|log|branches)$/.test(call.url.pathname)) return json(200, { [call.url.pathname.split('/').at(-1)!]: 'safe-output' });
-      if (call.url.pathname.endsWith('/checkpoints') && call.method === 'GET') return json(200, [{ id: 'jfgcp_1', state: 'ready' }]);
-      if (call.url.pathname.endsWith('/checkpoints')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_checkpoint', kind: 'git_checkpoint', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/restore')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_restore', kind: 'git_restore', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'DELETE') return json(202, { operation: { id: 'op_git_delete', kind: 'git_workspace_delete', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/merge')) return json(202, { merge_id: 'jfgm_1', operation: { id: 'op_git_merge', kind: 'git_merge', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      throw new Error(`unexpected ${call.method} ${call.url.pathname}`);
-    });
-    expect((await dn.volumes.git.projects.list())[0].logical_bytes).toBe(4);
-    const usage = await dn.volumes.git.projects.usage.reconcile('proj_1', { idempotencyKey: 'git-usage' });
-    expect(usage).toMatchObject({ project_id: 'proj_1', operation: { kind: 'git_project_usage' } });
-    expect((await dn.volumes.git.projects.workspaces('proj_1'))[0].id).toBe('jfgw_1');
-    expect((await dn.volumes.git.projects.merges('proj_1'))[0].conflict_code).toBe('git_conflict');
-    expect((await dn.volumes.git.workspaces.create('vol_j', { projectId: 'proj_1', sandboxId: 'sbx_1', branch: 'feature', mountPath: '/mnt/git' }, { idempotencyKey: 'git-create' })).workspace_id).toBe('jfgw_1');
-    await dn.volumes.git.workspaces.get('jfgw_1');
-    await expect(dn.volumes.git.workspaces.status('jfgw_1')).rejects.toMatchObject({ status: 503, code: 'git_read_unavailable' });
-    await dn.volumes.git.workspaces.diff('jfgw_1'); await dn.volumes.git.workspaces.log('jfgw_1'); await dn.volumes.git.workspaces.branches('jfgw_1');
-    await dn.volumes.git.workspaces.checkpoints.list('jfgw_1');
-    await dn.volumes.git.workspaces.checkpoints.create('jfgw_1', { message: 'checkpoint' }, { idempotencyKey: 'git-checkpoint' });
-    await dn.volumes.git.workspaces.restore('jfgw_1', 'jfgcp_1', { idempotencyKey: 'git-restore' });
-    await dn.volumes.git.workspaces.delete('jfgw_1', { retentionDays: 0, idempotencyKey: 'git-delete' });
-    await dn.volumes.git.projects.merge('proj_1', { sourceBranch: 'feature', targetBranch: 'main' }, { idempotencyKey: 'git-merge' });
-    expect(calls.filter((c) => c.method !== 'GET').map((c) => c.headers?.get('idempotency-key'))).toEqual(['git-usage', 'git-create', 'git-checkpoint', 'git-restore', 'git-delete', 'git-merge']);
-    expect(JSON.stringify(calls)).not.toContain('remote');
-    expect(JSON.stringify(calls)).not.toContain('gitdir');
-    expect(JSON.stringify(calls)).not.toContain('command_id');
   });
 });
 
@@ -1238,131 +972,4 @@ test('sandboxes.create({ runtime }) sends runtime in the body, and omits it when
   expect(JSON.parse(String(calls[0].body)).runtime).toBe('cell');
   await dn.sandboxes.create({ template: 'pt-base' });
   expect('runtime' in JSON.parse(String(calls[1].body))).toBe(false);
-});
-
-describe('durability barriers', () => {
-  const receipt = {
-    barrier_id: 'vbar_1', volume_id: 'vol_1', generation: 1, state: 'settled',
-    covers: { writes: 'closed-or-fsynced-before-accepted-at', accepted_at: '2026-09-19T00:00:00.000Z' },
-    attachments_at_barrier: [], reason: null, created_at: '2026-09-19T00:00:00.000Z',
-    settled_at: '2026-09-19T00:00:00.000Z',
-  };
-
-  test('a blank caller key is rejected before any I/O', async () => {
-    const { dn, calls } = client(() => json(201, receipt));
-    await expect(dn.volumes.sync.barrier('vol_1', { idempotencyKey: '  ' }))
-      .rejects.toMatchObject({ name: 'ValidationError' });
-    expect(calls).toHaveLength(0);
-  });
-
-  test('a barrier sends the key as a header and returns the receipt with it', async () => {
-    const { dn, calls } = client(() => json(201, receipt));
-    const got = await dn.volumes.sync.barrier('vol_1', { idempotencyKey: 'keep-this-key-01' });
-    expect(got.barrier_id).toBe('vbar_1');
-    expect(got.idempotency_key).toBe('keep-this-key-01');
-    expect(calls[0]!.method).toBe('POST');
-    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers');
-    expect(calls[0]!.headers?.get('idempotency-key')).toBe('keep-this-key-01');
-  });
-
-  test('a barrier without a key mints one and returns it for recovery', async () => {
-    const { dn, calls } = client(() => json(201, receipt));
-    const got = await dn.volumes.sync.barrier('vol_1');
-    const sent = calls[0]!.headers?.get('idempotency-key');
-    expect(sent).toMatch(UUID);
-    expect(got.idempotency_key).toBe(sent!);
-    // Resending the returned key is how a caller recovers the same receipt.
-    await dn.volumes.sync.barrier('vol_1', { idempotencyKey: got.idempotency_key });
-    expect(calls[1]!.headers?.get('idempotency-key')).toBe(sent!);
-  });
-
-  test('a barrier whose response is lost exposes the minted key on the error', async () => {
-    let n = 0;
-    const { dn, calls } = client(() => {
-      if (n++ === 0) throw new TypeError('socket hang up');
-      return json(200, receipt);
-    });
-    const err = await dn.volumes.sync.barrier('vol_1').catch((e) => e);
-    expect(err).toBeInstanceOf(PlatinumConnectionError);
-    expect(err.idempotencyKey).toMatch(UUID);
-    expect(err.idempotencyKey).toBe(calls[0]!.headers?.get('idempotency-key'));
-    const recovered = await dn.volumes.sync.barrier('vol_1', { idempotencyKey: err.idempotencyKey });
-    expect(recovered.barrier_id).toBe('vbar_1');
-    expect(calls[1]!.headers?.get('idempotency-key')).toBe(err.idempotencyKey);
-  });
-
-  test('a receipt poll is capped at the server long-poll limit', async () => {
-    const { dn, calls } = client(() => json(200, { ...receipt, state: 'pending', settled_at: null }));
-    await expect(dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 9_000 }))
-      .rejects.toMatchObject({ code: 'invalid_wait_ms' });
-    const pending = await dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 2_000 });
-    // `pending` is not a failure and must not be thrown: the caller polls.
-    expect(pending.state).toBe('pending');
-    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers/vbar_1');
-    expect(calls[0]!.url.searchParams.get('wait_ms')).toBe('2000');
-  });
-
-  test('sync status is a plain read', async () => {
-    const { dn, calls } = client(() => json(200, { volume_id: 'vol_1', generation: 1, state: 'unverified', attachments: [], durability: {} }));
-    const status = await dn.volumes.sync.status('vol_1');
-    expect(status.state).toBe('unverified');
-    expect(calls[0]!.method).toBe('GET');
-    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/sync');
-  });
-});
-
-describe('volumes.getOrCreate', () => {
-  const vol = { id: 'vol_j', name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'available' };
-  const spec = { type: 'shared' as const, driver: 'juicefs' as const, sizeGiB: 4, inode_quota: 1000 };
-
-  test('returns the existing volume without creating', async () => {
-    const { dn, calls } = client(() => json(200, vol));
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got.id).toBe('vol_j');
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual(['GET /v1/volumes/by-name']);
-    expect(calls[0]!.url.searchParams.get('name')).toBe('data');
-  });
-
-  test('creates when absent, waits on the durable operation, and returns the volume', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return json(404, { error: 'volume not found' });
-      if (call.method === 'POST') return json(202, { ...vol, state: 'pending', operation_id: 'op_c' });
-      if (call.url.pathname === '/v1/volume-operations/op_c') return json(200, { id: 'op_c', operation_id: 'op_c', kind: 'create', state: 'succeeded', volume_id: 'vol_j', poll_after_ms: null });
-      return json(200, vol);
-    });
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got).toMatchObject({ id: 'vol_j', state: 'available' });
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
-      'GET /v1/volumes/by-name', 'POST /v1/volumes', 'GET /v1/volume-operations/op_c', 'GET /v1/volumes/vol_j',
-    ]);
-    expect(JSON.parse(String(calls[1]!.body))).toEqual({ name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-    expect(calls[1]!.headers?.get('idempotency-key')).toMatch(UUID);
-  });
-
-  test('a concurrent creator winning the race (409 duplicate_name) resolves to its volume', async () => {
-    let lookups = 0;
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return lookups++ === 0 ? json(404, { error: 'volume not found' }) : json(200, vol);
-      return json(409, { error: 'a volume with this name already exists', code: 'duplicate_name' });
-    });
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got.id).toBe('vol_j');
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual(['GET /v1/volumes/by-name', 'POST /v1/volumes', 'GET /v1/volumes/by-name']);
-  });
-
-  test('a failed create operation throws instead of returning a broken volume', async () => {
-    const { dn } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return json(404, { error: 'volume not found' });
-      if (call.method === 'POST') return json(202, { ...vol, state: 'pending', operation_id: 'op_c' });
-      return json(200, { id: 'op_c', operation_id: 'op_c', kind: 'create', state: 'failed', error: 'format failed', poll_after_ms: null });
-    });
-    await expect(dn.volumes.getOrCreate('data', spec)).rejects.toMatchObject({ code: 'volume_create_failed' });
-  });
-
-  test('other create errors propagate', async () => {
-    const { dn } = client((call) => (call.url.pathname === '/v1/volumes/by-name'
-      ? json(404, { error: 'volume not found' })
-      : json(409, { error: 'busy', code: 'something_else' })));
-    await expect(dn.volumes.getOrCreate('data', spec)).rejects.toMatchObject({ code: 'something_else' });
-  });
 });

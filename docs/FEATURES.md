@@ -37,7 +37,7 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 
 | Feature | Endpoint | How / Why |
 |---|---|---|
-| **Warm-claim create** | `POST /v1/sandboxes` | Fast path: atomic `UPDATE` re-owns a pre-booted pool VM (`tryWarmClaim`, sandboxes.ts:602). Skipped when `volume_ids`, `gpus>0`, or `skipWarmPool`. ~sub-200 ms. |
+| **Warm-claim create** | `POST /v1/sandboxes` | Fast path: atomic `UPDATE` re-owns a pre-booted pool VM (`tryWarmClaim`, sandboxes.ts:602). Skipped when `gpus>0` or `skipWarmPool`. ~sub-200 ms. |
 | **Cold-boot create** | `POST /v1/sandboxes` | Fallback: `schedule()` host pick → enqueue `sandbox.create`; env injected via pre-boot overlay `/etc/pt-env`; guest CID allocated. |
 | **Inline image build** | `POST /v1/sandboxes {image}` | Declarative spec hashed to `inline-<hash>` template; dedupes identical specs; waits on build (templates.ts). |
 | **from-image / from-snapshot / from-spec** | `POST /v1/sandboxes/from-*` | Alternate create entrypoints. |
@@ -109,10 +109,9 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 
 ---
 
-## 5. Templates & volumes
+## 5. Templates
 
 - **Templates**: states `building→ready|failed|deprecated`; admin-global (no limits) vs org-scoped (`ORG_MAX_SIZE_MB` 8 GB, `ORG_MAX_TEMPLATES` 10). Floating-tag rejection (`latest`/`lts`/…). Build via `/from-image` (Docker), `/from-spec` (declarative), or direct register. Chunked CAS distribution (`manifestS3Key`) makes them location-independent; legacy host-pinned templates keep `hostId`. `readyCmd` lets the template signal readiness.
-- **Volumes**: `pending→available→attached→deleted`; single-host (backing file is host-local ext4); hot-attach/detach on a running VM; size 1–500 GB; create failure hard-deletes the row (avoids stuck-pending).
 
 ---
 
@@ -145,7 +144,7 @@ State: `running → migrating → starting → running` (migration.ts).
 - **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
 - **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent network-interface setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
 - **Guest RPC proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), and PTY upgrade. Lets the CP run on a separate box.
-- **Startup flow**: CID collision check → template preflight → rootfs clone → inject env into overlay (avoids the ~1 KB kernel-cmdline limit) → network interface → volumes → GPU claim → VM start → fix up the guest socket.
+- **Startup flow**: CID collision check → template preflight → rootfs clone → inject env into overlay (avoids the ~1 KB kernel-cmdline limit) → network interface → GPU claim → VM start → fix up the guest socket.
 - **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). Memory-dedup tuned aggressively (`ksm.go`).
 
 ---

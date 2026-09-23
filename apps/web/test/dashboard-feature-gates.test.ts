@@ -41,7 +41,6 @@ function bodyArm(tab: string): string {
 // tab id → the me.features field that governs it
 const GATED: Array<[string, string]> = [
   ['workers', 'cellRuntimeEnabled'],
-  ['volumes', 'volumesEnabled'],
   ['apps', 'appsEnabled'],
 ];
 
@@ -64,7 +63,7 @@ describe('a flag-gated tab is conditional in the sidebar', () => {
 
     test(`#${tab} does not bounce while \`me\` is still null`, () => {
       // The flag reads false before the probe resolves. Without this guard a
-      // refresh on the tab lands on Sandboxes — a bug the volumes and apps arms
+      // refresh on the tab lands on Sandboxes — a bug the apps arm
       // already carry a comment about.
       const arm = bodyArm(tab);
       const meGuard = arm.indexOf('if (!me)');

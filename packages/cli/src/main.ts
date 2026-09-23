@@ -20,7 +20,6 @@ import { configCommand } from './commands/config';
 import { whoamiCommand } from './commands/whoami';
 import { sandboxCommand } from './commands/sandbox';
 import { templateCommand } from './commands/template';
-import { volumeCommand } from './commands/volume';
 import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
@@ -46,7 +45,6 @@ const main = defineCommand({
     whoami: whoamiCommand,
     sandbox: sandboxCommand,
     template: templateCommand,
-    volume: volumeCommand,
     worker: workerCommand,
     regions: regionsCommand,
     app: appCommand,
@@ -101,13 +99,6 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt template build my-tpl --image ubuntu:24.04 --wait', 'build from a container image'],
     ['pt template build my-tpl --repo https://github.com/me/app --wait', 'build from a git repo (Dockerfile)'],
     ['pt template list', 'see what you can `pt sandbox create -t`'],
-  ],
-  'pt volume': [
-    ['pt volume create --size 10 --sandbox <id>', 'create a 10 GB volume + hot-attach to a running sandbox'],
-    ['pt volume attach <vol> --sandbox <id>', 'attach an existing volume'],
-    ['pt volume list', 'list volumes'],
-    ['pt volume sync status <vol>', 'what is durable, and whether a receipt proves it'],
-    ['pt volume sync barrier <vol> --idempotency-key <key>', 'take a verifiable durability barrier'],
   ],
   'pt app': [
     ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],

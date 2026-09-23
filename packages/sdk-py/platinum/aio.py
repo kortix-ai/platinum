@@ -20,7 +20,7 @@ import asyncio
 import json as _json
 import os
 import time
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union, cast
+from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 
 import httpx
 
@@ -32,21 +32,15 @@ from . import (
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
-    JuicefsManualRecoveryRequiredError,
     ProcessEvent,
     ProcessLogs,
     Template,
     _atomic_route_missing,
     _attach_idempotency_key,
     _compact,
-    _created_volume_id,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
-    _SHARE_TIMEOUT,
-    _shared_volume_upload_headers,
-    _volume_create_size_gib,
-    _volume_idempotency_headers,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
     # table (_ProcStreamer), shared with the sync client so the two halves
@@ -98,7 +92,6 @@ class AsyncPlatinum:
         self.regions = _AsyncRegions(self)
         self.health = _AsyncHealth(self)
         self.webhooks = _AsyncWebhooks(self)
-        self.volumes = _AsyncVolumes(self)
         self.secrets = _AsyncSecrets(self)
 
     def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
@@ -197,8 +190,6 @@ class _AsyncSandboxes:
                      gpus: Optional[int] = None,
                      env: Optional[dict[str, Any]] = None,
                      env_vars: Optional[dict[str, Any]] = None,
-                     volume_ids: Optional[List[str]] = None,
-                     volumes: Optional[List[dict[str, Any]]] = None,
                      ssh_keys: Optional[List[str]] = None,
                      language: Optional[str] = None,
                      parent_id: Optional[str] = None,
@@ -228,7 +219,7 @@ class _AsyncSandboxes:
         for k, v in (
             ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
-            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
+            ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
@@ -505,356 +496,6 @@ class _AsyncWebhooks:
             "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
 
-class _AsyncVolumes:
-    def __init__(self, client: "AsyncPlatinum"):
-        self._c = client
-        self.git = _AsyncGitWorkspaces(client)
-
-    async def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-                     size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
-                     mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
-                     host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """``size_gib`` and ``size_gb`` are the same field: GiB (2**30 bytes)."""
-        return cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes",
-                                     json=_compact({"name": name, "type": type, "driver": driver,
-                                                    "size_gb": _volume_create_size_gib(size_gb, size_gib),
-                                                    "inode_quota": inode_quota, "mount_path": mount_path,
-                                                    "sandbox_id": sandbox_id, "host_id": host_id}),
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def get_or_create(self, name: str, *, type: str = "local", driver: Optional[str] = None,
-                            size_gb: Optional[int] = None, size_gib: Optional[int] = None,
-                            inode_quota: Optional[int] = None, mount_path: Optional[str] = None,
-                            sandbox_id: Optional[str] = None, host_id: Optional[str] = None,
-                            idempotency_key: Optional[str] = None, timeout: float = 60.0) -> dict[str, Any]:
-        """Async twin of ``Platinum.volumes.get_or_create``."""
-        try:
-            return await self.get_by_name(name)
-        except NotFoundError:
-            pass
-        try:
-            created = await self.create(name, type=type, driver=driver, size_gb=size_gb, size_gib=size_gib,
-                                        inode_quota=inode_quota, mount_path=mount_path, sandbox_id=sandbox_id,
-                                        host_id=host_id, idempotency_key=idempotency_key)
-        except ConflictError as e:
-            if e.code != "duplicate_name":
-                raise
-            return await self.get_by_name(name)
-        operation_id = created.get("operation_id")
-        if not isinstance(operation_id, str):
-            return created
-        operation = await self.wait_operation(operation_id, timeout=timeout)
-        return await self.get(_created_volume_id(name, created, operation))
-
-    async def limits(self) -> dict[str, Any]:
-        """The effective capacity policy for this organization.
-
-        Mirrors :meth:`platinum.Platinum.volumes.limits`. Read it instead of
-        hardcoding a maximum; capacity is in GiB (2**30 bytes) and exceeding
-        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max``.
-        """
-        return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/limits"))
-
-    async def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/volumes",
-                                     query={"include_deleted": "true" if include_deleted else None,
-                                            "include_deleting": "true" if include_deleting else None}))
-
-    async def get(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}"))
-
-    async def get_by_name(self, name: str) -> dict[str, Any]:
-        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
-        return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
-
-    async def rename(self, volume_id: str, name: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("PATCH", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}", json={"name": name}))
-
-    async def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Resize a Shared Volume cap; shrinking below physical usage is rejected."""
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/resize", json={"size_gb": size_gib},
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}",
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def attachments(self, volume_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attachments"))
-
-    async def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
-                     subpath: Optional[str] = None, mode: Optional[str] = None,
-                     *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attach",
-                                     json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
-                                                    "subpath": subpath, "mode": mode}),
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
-                     mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/detach", json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def create_snapshot(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots", json={},
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots"))
-
-    async def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
-                               idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
-                                     json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}",
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    # ── Durability: what is safe, and how you would know ──────────────────
-    #
-    # A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
-    # is already accepted by the durable store, so there is nothing to drain:
-    # the receipt names exactly what it covers and records whether that
-    # coverage could be confirmed. It takes no lock and blocks no writer.
-
-    async def sync_status(self, volume_id: str) -> dict[str, Any]:
-        """Durability status: per-attachment write state and the last receipt.
-
-        ``state`` is ``verified`` if and ONLY if a SETTLED barrier receipt of
-        the volume's CURRENT generation proves it. A healthy attachment is not
-        proof, and a receipt taken before a restore replaced the contents is
-        reported as superseded (``last_settled_barrier.current`` false) rather
-        than as proof. ``unverifiable`` means this volume has no remote durable
-        store to verify against.
-
-        Every write state uses the same three words: ``buffered``
-        (``not-observable`` — nothing in the API can see a sandbox's page
-        cache), ``durable``, and ``replicated`` (``unavailable``: one region,
-        one bucket, one copy, reported as a state rather than as 0 or by
-        omission).
-        """
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
-
-    async def barrier(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Take a durability barrier and return its receipt.
-
-        A receipt is something you keep and quote later, so a lost response
-        has to recover the SAME receipt instead of taking a second one covering
-        a different instant: resend the same key. Pass ``idempotency_key`` to
-        choose it yourself (store it first if a retry must survive a restart).
-        Without one the SDK mints a key; the receipt returns it as
-        ``idempotency_key``, and if the call fails it is on the error as
-        ``err.idempotency_key``.
-
-        A ``pending`` receipt is not a failure — poll it with
-        :meth:`get_barrier`. An ``uncertain`` one means the check could not be
-        completed; it is neither success nor failure, and taking another
-        barrier will not turn it into either.
-        """
-        headers = _volume_idempotency_headers(idempotency_key)
-        receipt = cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
-                               json={}, headers=headers))
-        return {**receipt, "idempotency_key": headers["idempotency-key"]}
-
-    async def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
-        """Read one barrier receipt; the server-side wait is capped at 5 s."""
-        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
-            raise ValueError("wait_ms must be an integer from 0 through 5000")
-        return cast("dict[str, Any]", await self._c.request(
-            "GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
-            query={"wait_ms": wait_ms}))
-
-    async def get_operation(self, operation_id: str, *, wait_ms: int = 0,
-                            timeout: Optional[float] = None) -> dict[str, Any]:
-        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
-            raise ValueError("wait_ms must be an integer from 0 through 5000")
-        return cast("dict[str, Any]", await self._c.request(
-            "GET", f"/v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')}",
-            query={"wait_ms": wait_ms}, timeout=timeout))
-
-    async def wait_operation(self, operation_id: str, *, timeout: float = 60.0) -> dict[str, Any]:
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0 or timeout > 3600:
-            raise ValueError("timeout must be a number from 0 through 3600 seconds")
-        deadline = time.monotonic() + float(timeout)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise PlatinumTimeoutError(None, f"GET /v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')} did not reach a terminal state within {timeout}s")
-            operation = await self.get_operation(
-                operation_id, wait_ms=min(5_000, max(0, int(remaining * 1000))),
-                timeout=max(0.001, remaining),
-            )
-            if operation.get("state") == "uncertain" and operation.get("manual_required") is True:
-                raise JuicefsManualRecoveryRequiredError(operation)
-            if operation.get("state") in {"succeeded", "failed", "cancelled"}:
-                return operation
-            delay = min(max(float(operation.get("poll_after_ms") or 500) / 1000.0, 0.025), deadline - time.monotonic())
-            if delay > 0:
-                await asyncio.sleep(delay)
-
-    async def upload(self, volume_id: str, path: str, content: Any, *,
-                     content_type: Optional[str] = None, content_length: Optional[int] = None,
-                     timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
-        """Upload bytes or an async stream without SDK buffering.
-
-        Byte payloads infer their length. Async iterators must pass
-        ``content_length`` because HTTP chunking cannot satisfy the server's
-        pre-admission quota check.
-        """
-        return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                                     query={"path": path}, content=content,
-                                     headers=_shared_volume_upload_headers(content, content_type, content_length),
-                                     timeout=timeout))
-
-    async def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        return cast(bytes, await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
-                                                 query={"path": path}, raw=True, timeout=timeout))
-
-    async def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
-                              timeout: float = _SHARE_TIMEOUT) -> AsyncIterator[bytes]:
-        """Yield a Shared Volume file without buffering it in the SDK."""
-        try:
-            async with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
-                                             params={"path": path}, timeout=timeout) as response:
-                if response.status_code >= 400:
-                    try: body: Any = response.json()
-                    except Exception: body = response.text
-                    raise _error_from_response("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download", response.status_code, body)
-                async for chunk in response.aiter_bytes(chunk_size=chunk_size):
-                    yield chunk
-        except PlatinumError:
-            raise
-        except httpx.TimeoutException as e:
-            raise PlatinumTimeoutError(None, "Shared Volume download timed out client-side") from e
-        except httpx.HTTPError as e:
-            raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
-
-    async def stat(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/stat", query={"path": path}))
-
-    async def list_files(self, volume_id: str, *, path: Optional[str] = None,
-                         cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                                     query={"path": path, "cursor": cursor, "limit": limit}))
-
-    async def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/mkdir", json={"path": path}))
-
-    async def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                                     json={"path": path, "recursive": recursive}))
-
-    async def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/copy",
-                                     json={"source_path": source_path, "destination_path": destination_path}))
-
-    async def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/move",
-                                     json={"source_path": source_path, "destination_path": destination_path}))
-
-    async def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
-                      content_type: Optional[str] = None) -> dict[str, Any]:
-        if operation != "download":
-            raise ValueError("Shared Volume upload presigns are disabled; use upload()")
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/presign",
-                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
-                                                    "content_type": content_type})))
-
-
-class _AsyncGitWorkspaces:
-    """Async mirror of ``volumes.git``. It exposes no filesystem coordinate,
-    remote, credential, or gitdir; those remain host-only implementation data.
-    Project usage reconciliation is an explicit observe-only durable operation
-    over the hidden canonical bare repository."""
-
-    def __init__(self, client: "AsyncPlatinum"):
-        self._c = client
-
-    async def list_projects(self) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/git-projects"))
-
-    async def project_workspaces(self, project_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/workspaces"))
-
-    async def project_merges(self, project_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merges"))
-
-    async def reconcile_project_usage(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/usage/reconcile", json={},
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def delete_project(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Purges a project only after the host proves bare-repo quota release."""
-        return cast("dict[str, Any]", await self._c.request(
-            "DELETE", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}", json={},
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def create_workspace(self, volume_id: str, project_id: str, sandbox_id: str, *,
-                               branch: Optional[str] = None, base_commit: Optional[str] = None,
-                               mount_path: Optional[str] = None,
-                               idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/git/workspaces",
-            json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
-                           "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def get_workspace(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}"))
-
-    async def status(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/status"))
-
-    async def diff(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/diff"))
-
-    async def log(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/log"))
-
-    async def branches(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/branches"))
-
-    async def list_checkpoints(self, workspace_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints"))
-
-    async def checkpoint(self, workspace_id: str, *, expected_head: Optional[str] = None,
-                         message: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints",
-            json=_compact({"expected_head": expected_head, "message": message}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def restore(self, workspace_id: str, checkpoint_id: str, *, expected_head: Optional[str] = None,
-                      idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/restore",
-            json=_compact({"checkpoint_id": checkpoint_id, "expected_head": expected_head}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def delete_workspace(self, workspace_id: str, *, retention_days: Optional[int] = None,
-                               idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "DELETE", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}",
-            json=_compact({"retention_days": retention_days}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def merge(self, project_id: str, source_branch: str, target_branch: str, *,
-                    expected_target: Optional[str] = None, message: Optional[str] = None,
-                    idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merge",
-            json=_compact({"source_branch": source_branch, "target_branch": target_branch,
-                           "expected_target": expected_target, "message": message}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-
 # ───────────────────────── sandbox handle ─────────────────────────
 
 
@@ -873,7 +514,6 @@ class AsyncSandbox:
         self.secrets = _AsyncSandboxSecrets(self)
         # Managed processes — async twin of Sandbox.process.
         self.process = _AsyncSandboxProcesses(self)
-        # share (virtio-fs) disabled 2026-07-15 — see sync _SandboxShare in __init__.py
 
     def exposed_url(self, port: int) -> Optional[str]:
         for e in self.exposed:
@@ -944,13 +584,13 @@ class AsyncSandbox:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resize",
                                      json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    async def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
+    async def fork(self) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json=_compact({"volume_policy": volume_policy})))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json={}))
 
-    async def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
+    async def clone(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/clone",
-                                     json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
+                                     json=_compact({"snapshot_id": snapshot_id})))
 
     async def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                        clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
@@ -1081,8 +721,7 @@ class _AsyncSandboxFiles:
         ``atomic=True`` goes to a DIFFERENT endpoint
         (``PUT /:id/files/atomic``), where the guest streams the bytes into a
         sibling temp file, fsyncs it and renames it over the destination, so a
-        concurrent reader — another sandbox on the same shared volume, possibly
-        on another host — sees the whole old file or the whole new one and never
+        concurrent reader sees the whole old file or the whole new one and never
         the zero-length window a plain write opens.
 
         The separate endpoint IS the guarantee: a query flag would be ignored by
