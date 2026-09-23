@@ -2076,6 +2076,32 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
 
+  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?}
+  // Volumes v1 GC on demand: the retention pass (hourly on the region leader)
+  // then the block sweep (daily) for one org, or every org under the sweep
+  // lease. now_ms runs this pass at another clock (a rig proving the 48 h
+  // trash cycle); the sweep still keeps anything an active intent or the live
+  // set holds, so it can only reclaim what is unreachable.
+  .post('/vol/gc/run', async (c) => {
+    const body = z.object({
+      org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),
+      dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs } = body.data;
+    const gc = await import('../vol/gc');
+    const retained = retention && !dryRun ? await gc.runRetention(nowMs ?? Date.now()) : null;
+    const sweeps = orgId ? [await gc.sweepOrg(orgId, { dryRun, now: nowMs })] : await gc.runBlockSweep({ dryRun });
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: orgId ?? null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.gc.run', resourceType: 'volume', resourceId: orgId ?? '*',
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: dryRun, retention, now_ms: nowMs ?? null, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ retention: retained, sweeps });
+  })
+
   // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}
   // Validated against the registry (type + bounds); unknown keys / out-of-bounds
   // values are rejected 400. Audited (records old → new). Applies fleet-wide

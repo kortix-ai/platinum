@@ -155,7 +155,7 @@ export class Admin {
   constructor(base: string, token: string) { this.http = new Http(base, token); }
   hosts() { return this.http.json<any>('GET', '/v1/admin/hosts').then((r) => (Array.isArray(r) ? r : r.hosts ?? [])); }
   setConfig(key: string, value: unknown) { return this.http.json('PUT', `/internal/admin/config/${enc(key)}`, { body: { value } }); }
-  orgOverride(orgId: string, patch: Record<string, unknown>) { return this.http.json('PATCH', `/internal/admin/org-overrides/${enc(orgId)}`, { body: patch }); }
+  orgOverride(orgId: string, patch: Record<string, unknown>) { return this.http.json('PATCH', `/internal/admin/org-overrides/${enc(orgId)}`, { body: { set: patch } }); }
 }
 
 /** Runs fn and returns the ApiError it threw, or fails when it did not throw. */

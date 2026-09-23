@@ -41,8 +41,8 @@ Concurrency bars (API mix 50 to 500 VUs, commit storm, mount storm) are in `../k
 ## Not wired yet (the proving phase fills these in)
 
 - `lib/hostctl.ts` is an interface. Every chaos call raises Skip with the fault it needs (kill the agent, block S3 with nft, hard reset, kill the vold backend, wait for a log line). The implementation needs root on the dev hosts.
-- c11f posts to `/internal/admin/vol/gc/run`. The contract defines no GC trigger, so the CP lane has to add one, or the case has to run inside the daily sweep window.
-- Retention thinning and the 48 h trash in c09 need a clock hook on the CP.
+- c11f posts to `/internal/admin/vol/gc/run` (`{org_id?, retention?, dry_run?, now_ms?}`), which runs the retention pass and the block sweep on demand.
+- Retention thinning and the 48 h trash in c09 can use `now_ms` on that route to run one GC pass at a later clock.
 - The destructive half of c14 (drop PG rows in a scratch DB, rebuild, compare) needs a rebuild tool. Set `GV_REBUILD_CMD` once one exists.
 - Cross-host portable RAM resume (c08) needs a way to force the resume host.
 - The `gv-base` template (Ubuntu, from seqtest-ubuntu) has no `fio`, `sqlite3` or `python3`. `ensureGuestTool` tries apt, and the scenario skips if it cannot install them. Bake them into a template for perf runs.
