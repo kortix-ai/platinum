@@ -14,6 +14,14 @@ API=${PT_API_URL:-http://127.0.0.1:3000}
 TOKEN=${PT_TOKEN:-dev_admin_token_change_me}
 H="Authorization: Bearer $TOKEN"
 J="Content-Type: application/json"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 # ROOT auto-detection: walk up from the script's dir until we find the repo root.
 # Override via PT_REPO=/path/to/platinum if running from a copied script.
 detect_root() {
@@ -86,7 +94,7 @@ wait_state() {
 # Ensure a running sandbox exists; export $ID and $IP.
 ensure_sandbox() {
   local resp
-  resp=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":512,"cpu":1,"disk_gb":2}')
+  resp=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"'"$TPL"'","ram_mb":512,"cpu":1,"disk_gb":2}')
   ID=$(echo "$resp" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   wait_state "$ID" running 600 || { red "failed to create sandbox"; exit 1; }
   local info; info=$(curl -fsS "$API/v1/sandboxes/$ID" -H "$H")
@@ -233,7 +241,7 @@ code_grep apps/api/src/warmPool.ts "sub-50ms\|sub-10ms\|MAP_PRIVATE" \
   || fail "Warm pool"
 
 # Sub-1s start/resume
-RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}')
+RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"'"$TPL"'","ram_mb":256,"cpu":1,"disk_gb":2}')
 SUB_ID=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 SUB_STATE=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("state","?"))')
 [ "$SUB_STATE" = "running" ] \
@@ -321,7 +329,7 @@ section "ARCHIVE / OFFLOAD"
 # ═══════════════════════════════════════════════════════════════════
 
 # We use a separate test sandbox so we don't tear down the audit one mid-flow.
-A_RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":512,"cpu":1,"disk_gb":2}')
+A_RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"'"$TPL"'","ram_mb":512,"cpu":1,"disk_gb":2}')
 A_ID=$(echo "$A_RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 wait_state "$A_ID" running 600 && {
   echo -n "archive-marker-$(date +%s)" | curl -fsS -X PUT "$API/v1/sandboxes/$A_ID/files?path=/root/m.txt" -H "$H" --data-binary @- >/dev/null
