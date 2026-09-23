@@ -56,13 +56,6 @@ code="$(sed 's/[[:space:]]*#.*$//' "$fixture/remote.sh")"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 has() { grep -qF "$1" <<<"$code" || fail "$2"; }
 
-# The Shared Volume capability line contains spaces. Its non-empty poll must
-# keep the expansion quoted in the reconstructed remote script; otherwise `[`
-# receives every log word as a separate argument, emits "too many arguments"
-# on every iteration, and delays a healthy rollout until the poll expires.
-has '[ -n "$shared_cap_line" ] && break' \
-  'the Shared Volume capability poll loses quoting in the remote script'
-
 # ssh runs the whole reconstructed program as bash -c text. A pgrep -f scan
 # therefore sees both that shell and the command-substitution shell as matches
 # for words that occur anywhere in the program, yielding the observed phantom

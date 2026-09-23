@@ -885,20 +885,15 @@ func postPrefaultRAMDiscarded(sandboxID string, ramMb int, budgetS, waitedS int,
 	}, nil)
 }
 
-// postJuiceFSTransportEvent rides the same endpoint deliberately.
+// postGuestStateEvent rides the same endpoint deliberately.
 //
 // It is already in hostConfinement.ts ALLOWED, and a new host->CP route that is
 // not in that list 403s silently -- which is how a previous fix shipped dead.
 // The endpoint's contract is "this stop/start did something to the guest's
-// memory or transport that the tenant will notice and nothing else records", and
-// these causes are exactly that. The CP maps `cause` to the event kind, so the
-// two JuiceFS causes below land as juicefs_memory_image_discarded (warn) and
-// juicefs_transport_poisoned (error) rather than as prefault_ram_discarded.
-//
-// It is the generic "guest state changed underneath the tenant" poster, not a
-// JuiceFS-only one: snapshot-state-quarantined (stop_snapshot_sweep.go) uses the
-// same endpoint through transportEventPath.
-func postJuiceFSTransportEvent(sandboxID, cause, detail string) error {
+// memory that the tenant will notice and nothing else records"; the CP maps
+// `cause` to the event kind. snapshot-state-quarantined
+// (stop_snapshot_sweep.go) uses the same endpoint through transportEventPath.
+func postGuestStateEvent(sandboxID, cause, detail string) error {
 	return postJSON(transportEventPath(sandboxID), map[string]any{"cause": cause, "detail": detail}, nil)
 }
 

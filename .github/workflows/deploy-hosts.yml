@@ -33,17 +33,10 @@ on:
     paths:
       - 'hosts/**'
       - 'apps/edge/**'
-      - 'apps/api/src/sharedVolumeHostCapability.ts'
-      - 'apps/api/src/sharedVolumeWriteGateway.ts'
-      - 'apps/api/src/sharedVolumeAttachmentDispatch.ts'
-      # apps/api/src/api/sandboxes.ts is DELIBERATELY NOT HERE. It arrived in
-      # 6d023843 ("complete the Shared Volumes rollout") beside the three
-      # sharedVolume*.ts files, which really do carry a host capability
-      # contract — it was swept in with them. Nothing in the host build reads
-      # it: build-host-binaries.sh, deploy-hosts.sh, host-install.sh and every
-      # infra/scripts/* shared-volume script reference it zero times. The tests
-      # that DO read it are CP-side source fences run by api-unit, which
-      # deploy-cp gates.
+      # apps/api/src/api/sandboxes.ts is DELIBERATELY NOT HERE. Nothing in the
+      # host build reads it: build-host-binaries.sh, deploy-hosts.sh and
+      # host-install.sh reference it zero times. The tests that DO read it are
+      # CP-side source fences run by api-unit, which deploy-cp gates.
       #
       # What it cost. sandboxes.ts is the most-edited file in the repo, so a
       # control-plane-only PR rolled the ENTIRE host fleet. Measured 2026-09-23:
@@ -64,36 +57,20 @@ on:
       # ever lands in this file, extract the contract to its own module and list
       # THAT here — do not re-add the route file.
       - 'infra/build-host-binaries.sh'
-      - 'infra/build-juicefs-runtime.sh'
-      - 'infra/juicefs-runtime/**'
       - 'infra/deploy-hosts.sh'
       - 'infra/env.sh'
-      - 'infra/scripts/apply-host-volume-env.sh'
       - 'infra/scripts/apply-host-cas-env.sh'
       - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
-      - 'infra/scripts/apply-host-juicefs-env.sh'
-      - 'infra/scripts/reconcile-shared-volume-runtime.sh'
       - 'infra/scripts/verify-control-plane-manifest.sh'
-      - 'infra/scripts/verify-shared-volume-capability-readback.sh'
-      - 'infra/test/apply-host-volume-env.test.sh'
+      - 'infra/scripts/verify-host-agent-readback.sh'
+      - 'infra/test/verify-host-agent-readback.test.sh'
+      - 'infra/scripts/cleanup-legacy-volume-units.sh'
+      - 'infra/test/cleanup-legacy-volume-units.test.sh'
       - 'infra/test/deploy-hosts-cas-env.test.sh'
-      - 'infra/test/shared-volume-runtime-delivery.test.sh'
-      - 'infra/test/verify-shared-volume-rollout-gates.test.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
-      - 'infra/scripts/install-juicefs.sh'
-      - 'infra/scripts/install-juicefs-runtime.sh'
-      - 'infra/scripts/juicefs-bootstrap.sh'
-      - 'infra/scripts/juicefs-identity.sh'
-      - 'infra/scripts/juicefs-health.sh'
-      - 'infra/scripts/juicefs-meta-backup.sh'
-      - 'infra/scripts/juicefs-restore-set-object-secret.sh'
-      - 'infra/scripts/juicefs-mount.sh'
-      - 'infra/scripts/juicefs-safe-log.sh'
-      - 'infra/scripts/juicefs-umount.sh'
       - 'infra/scripts/verify-fleet-list.sh'
       - 'infra/test/verify-fleet-list.test.sh'
-      - 'infra/test/juicefs-host-foundation.test.sh'
       - 'infra/scripts/ensure-host-netfilter.sh'
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
@@ -102,14 +79,6 @@ on:
       - 'infra/scripts/template-from-docker.sh'
       - 'infra/scripts/build-guest-rootfs.sh'
       - 'infra/systemd/platinum-host-agent.service'
-      - 'infra/systemd/platinum-juicefs-bootstrap.service'
-      - 'infra/systemd/platinum-juicefs-health.service'
-      - 'infra/systemd/platinum-juicefs-health.timer'
-      - 'infra/systemd/platinum-juicefs-meta-backup.service'
-      - 'infra/systemd/platinum-juicefs-meta-backup.timer'
-      - 'infra/systemd/platinum-juicefs-meta-backup-alert.service'
-      - 'infra/systemd/platinum-juicefs-mount.service'
-      - 'infra/systemd/platinum-juicefs.logrotate'
       - 'infra/systemd/platinum-edge-proxy.service'
       - '.github/workflows/deploy-hosts.yml'
   workflow_dispatch:
@@ -123,12 +92,11 @@ on:
       hosts:
         description: 'Optional explicit space-separated public IPs; blank uses that GitHub Environment HOSTS variable'
         required: false
-      shared_volume_mode:
-        description: 'Shared Volume state: preserve host state, configure from this lane, or disable after the CP flag is off.'
-        type: choice
-        options: [preserve, configure, disable]
-        default: preserve
-        required: true
+      legacy_volume_cleanup:
+        description: 'Stop and disable retired volume units (JuiceFS, storage node, object-FUSE) on each rolled host.'
+        type: boolean
+        required: false
+        default: false
       edge_only:
         description: 'Emergency repair: restart and health-gate only platinum-edge-proxy; do not sync source or restart host-agent.'
         required: false
@@ -312,85 +280,6 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' }}
         run: infra/build-host-binaries.sh
 
-      - uses: oven-sh/setup-bun@v2
-        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
-        with: { bun-version: 1.4.2 }
-
-      - name: Render encrypted Shared Volume host config
-        id: volume-config
-        # Normal binary rolls preserve optional capability state. Credentials
-        # change only during an explicit, watched configure operation.
-        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
-        env:
-          FLEET_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
-          DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
-        run: |
-          case "$FLEET_ENVIRONMENT" in
-            Development) profile=dev ;;
-            Staging) profile=staging ;;
-            Production) profile=prod ;;
-            *) echo "::error::unsupported fleet environment $FLEET_ENVIRONMENT"; exit 1 ;;
-          esac
-          [ -n "$DOTENV_PRIVATE_KEY" ] || {
-            echo "::error::DOTENV_PRIVATE_KEY is missing from the selected GitHub Environment"; exit 1;
-          }
-          upper=$(printf %s "$profile" | tr '[:lower:]' '[:upper:]')
-          export "DOTENV_PRIVATE_KEY_${upper}=$DOTENV_PRIVATE_KEY"
-          carrier="$RUNNER_TEMP/platinum-host-volume.env"
-          set +e
-          PT_ENV_NO_ARMOR=1 infra/env.sh host-volume "$profile" "$carrier"
-          rc=$?
-          set -e
-          if [ "$rc" -eq 3 ]; then
-            echo "::error::Shared Volume configure mode was requested, but storage is not configured for $FLEET_ENVIRONMENT"
-            exit 1
-          elif [ "$rc" -ne 0 ]; then
-            echo "::error::failed to render complete Shared Volume host config"
-            exit "$rc"
-          else
-            fingerprint=$(infra/scripts/apply-host-volume-env.sh --fingerprint "$carrier")
-            [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || {
-              echo "::error::could not derive a valid non-secret Shared Volume fingerprint"; exit 1;
-            }
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-            echo "path=$carrier" >> "$GITHUB_OUTPUT"
-            echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Render lane-specific JuiceFS host config
-        id: juicefs-config
-        # Optional-capability credentials move only during an explicit, watched
-        # configure operation — never on an ordinary binary roll.
-        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
-        env:
-          FLEET_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
-          DEPLOY_BRANCH: ${{ github.ref_name }}
-          DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
-        run: |
-          case "$FLEET_ENVIRONMENT:$DEPLOY_BRANCH" in
-            Development:main) profile=dev; export DOTENV_PRIVATE_KEY_DEV="$DOTENV_PRIVATE_KEY" ;;
-            Staging:staging) profile=staging; export DOTENV_PRIVATE_KEY_STAGING="$DOTENV_PRIVATE_KEY" ;;
-            Production:prod) profile=prod; export DOTENV_PRIVATE_KEY_PROD="$DOTENV_PRIVATE_KEY" ;;
-            *) echo "::error::JuiceFS environment/release branch mismatch"; exit 1 ;;
-          esac
-          [ -n "$DOTENV_PRIVATE_KEY" ] || { echo "::error::environment decryption key missing"; exit 1; }
-          carrier="$RUNNER_TEMP/platinum-host-juicefs.env"
-          PT_ENV_NO_ARMOR=1 infra/env.sh host-juicefs "$profile" "$carrier"
-          if ! grep -qx 'PT_JUICEFS_VOLUMES_ENABLED=1' "$carrier"; then
-            rm -f "$carrier"
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "configured=true" >> "$GITHUB_OUTPUT"
-          echo "path=$carrier" >> "$GITHUB_OUTPUT"
-
-      - name: Build pinned Platinum JuiceFS runtime (linux/amd64)
-        # This is intentionally before the first host mutation. Configure rolls
-        # fail closed unless every fresh/existing host receives the exact ABI
-        # artifact that the new mount flag requires.
-        if: ${{ github.event.inputs.edge_only != 'true' && inputs.shared_volume_mode == 'configure' }}
-        run: infra/build-juicefs-runtime.sh
-
       - name: Verify exact control-plane candidate before host mutation
         # The host bundle/config must not outrun the control-plane protocol.
         # Read the active listener's manifest, never branch state or an
@@ -404,9 +293,6 @@ jobs:
           # main deployment to finish rather than racing it on the same push.
           PT_MANIFEST_VERIFY_ATTEMPTS: '180'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
-          # Removing capability is safe only after the CP kill-switch is off.
-          # Preserve/configure rolls do not couple core deployment to the flag.
-          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ inputs.shared_volume_mode == 'disable' && '1' || '0' }}
         run: |
           set -euo pipefail
           [ -n "$(printf %s "${CP_HOSTS:-}" | tr -d '[:space:]')" ] || {
@@ -425,8 +311,7 @@ jobs:
           done
 
       - name: Roll one host at a time and read back core health
-        # Version/readiness/heartbeat always fail closed. Shared Volume fields
-        # are exact only for an explicit configure/disable operation.
+        # Version/readiness/heartbeat always fail closed.
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
@@ -434,25 +319,14 @@ jobs:
           CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
           PT_MANIFEST_VERIFY_ATTEMPTS: '180'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
-          PT_REQUIRE_SHARED_VOLUMES_DISABLED: ${{ inputs.shared_volume_mode == 'disable' && '1' || '0' }}
           PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || 'https://api.platinum.dev') }}
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
-          PT_HOST_VOLUME_ENV_FILE: ${{ steps.volume-config.outputs.path }}
-          PT_HOST_VOLUME_ENV_MODE: ${{ github.event_name == 'push' && 'preserve' || inputs.shared_volume_mode }}
-          PT_SHARED_VOLUME_DISABLE_CONFIRMED: ${{ inputs.shared_volume_mode == 'disable' && '1' || '0' }}
-          PT_SHARED_VOLUME_READBACK_MODE: ${{ (inputs.shared_volume_mode == 'configure' || inputs.shared_volume_mode == 'disable') && 'enforce' || 'observe' }}
-          PT_HOST_JUICEFS_ENV_FILE: ${{ steps.juicefs-config.outputs.path }}
-          PT_HOST_DEPLOY_ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
-          PT_HOST_DEPLOY_BRANCH: ${{ github.ref_name }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
-          # The gateway is never armed by this normal rollout. Its v0/null
-          # state is itself a post-restart gate; a separately reviewed canary
-          # workflow must provide an exact host-scoped root-owned change first.
-          PT_EXPECT_SHARED_VOLUME_FINGERPRINT: ${{ steps.volume-config.outputs.fingerprint }}
-          PT_EXPECT_SHARED_VOLUME_V: ${{ inputs.shared_volume_mode == 'configure' && '1' || '0' }}
-          PT_EXPECT_SHARED_VOLUME_GATEWAY_V: '0'
+          # Retired volume units are stopped only on an explicit dispatch; a
+          # push roll never touches them.
+          PT_LEGACY_VOLUME_CLEANUP: ${{ (github.event_name == 'workflow_dispatch' && inputs.legacy_volume_cleanup) && '1' || '0' }}
         run: |
           set -euo pipefail
           read -r -a target_hosts <<< "$HOSTS_INPUT"
@@ -478,11 +352,8 @@ jobs:
             infra/deploy-hosts.sh "$host"
             verify_all_cp
             CP_TARGET="$cp_target" HOST_TARGET="$host" EXPECTED_AGENT_VERSION="$expected_agent" \
-              EXPECTED_FINGERPRINT="$PT_EXPECT_SHARED_VOLUME_FINGERPRINT" \
-              EXPECTED_SHARED_VOLUME_V="$PT_EXPECT_SHARED_VOLUME_V" \
-              EXPECTED_GATEWAY_V=0 ROLLOUT_STARTED_AT="$rollout_started_at" \
-              PT_SHARED_VOLUME_READBACK_MODE="$PT_SHARED_VOLUME_READBACK_MODE" \
-              infra/scripts/verify-shared-volume-capability-readback.sh
+              ROLLOUT_STARTED_AT="$rollout_started_at" \
+              infra/scripts/verify-host-agent-readback.sh
             verify_all_cp
           done
           verify_all_cp

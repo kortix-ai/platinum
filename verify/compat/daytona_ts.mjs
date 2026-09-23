@@ -15,10 +15,6 @@
 import { Daytona } from '@daytona/sdk';
 
 const API = (process.env.DAYTONA_API_URL ?? '').replace(/\/+$/, '');
-// The /v1 root. Fixtures the compatibility surface does not expose (volumes)
-// have to be created natively; hanging /v1/... off API would address
-// /api/daytona/v1/... — a 404 that silently downgrades those checks to skips.
-const NATIVE_API = (process.env.PT_NATIVE_API_URL ?? '').replace(/\/+$/, '');
 const KEY = process.env.DAYTONA_API_KEY ?? '';
 
 const results = [];
@@ -46,11 +42,6 @@ async function viaSdk(op, owner, method, fn) {
  */
 async function api(method, path, init = {}) {
   return request(API, method, path, init);
-}
-
-/** Same, against the native /v1 root — see NATIVE_API. */
-async function nativeApi(method, path, init = {}) {
-  return request(NATIVE_API, method, path, init);
 }
 
 async function request(base, method, path, init = {}) {
@@ -242,42 +233,6 @@ async function checkSessions(box) {
   }
 }
 
-/**
- * A volume mount carries volumeId + mountPath + subpath and only the id can be
- * honored. Both of the others must be REFUSED rather than dropped: a subpath is
- * an isolation boundary, and a disagreeing mountPath sends the caller's writes
- * to ephemeral overlay. Neither was exercised before, which is why dropping them
- * never showed up here.
- */
-async function checkVolumeMounts() {
-  const snapshot = process.env.PT_TEMPLATE ?? 'pt-base';
-  if (!NATIVE_API) {
-    // Loud, because the alternative is a silent skip of a data-loss guard.
-    return warn('volumes mount guards', 'PT_NATIVE_API_URL unset — cannot create the volume fixture');
-  }
-  // Native: the compatibility surface has no volume-management endpoints.
-  const vol = await nativeApi('POST', '/v1/volumes', { body: { size_gb: 1, mount_path: '/mnt/data' } });
-  if (vol.status === 404) return warn('volumes mount guards', 'volumes are not enabled on this deployment');
-  if (vol.status >= 300) return warn('volumes mount guards', `volume create → ${vol.status} ${JSON.stringify(vol.body)}`);
-  const volumeId = vol.body?.id;
-  try {
-    for (const [label, mount] of [
-      ['subpath', { volumeId, mountPath: '/mnt/data', subpath: 'tenant-a' }],
-      ['mismatched mountPath', { volumeId, mountPath: '/somewhere/else' }],
-    ]) {
-      const r = await api('POST', '/sandbox', { body: { snapshot, volumes: [mount] } });
-      record(`volumes.${label} refused (documented GAP)`, r.status === 501, `${r.status} ${JSON.stringify(r.body)}`);
-      // A 200 here is the dangerous outcome: the box booted with a mount the
-      // caller did not ask for. Clean it up so the run does not leak a sandbox.
-      if (r.status < 300 && r.body?.id) {
-        try { await api('DELETE', `/sandbox/${r.body.id}`); } catch { /* best effort */ }
-      }
-    }
-  } finally {
-    try { await nativeApi('DELETE', `/v1/volumes/${volumeId}`); } catch { /* best effort */ }
-  }
-}
-
 const daytona = new Daytona();   // reads DAYTONA_API_KEY / DAYTONA_API_URL
 
 let sandbox;
@@ -453,7 +408,6 @@ try {
   }
 
   // ── documented gaps: a typed 501, never a false success ────────────────
-  await checkVolumeMounts();
   // process.sessions is SERVED — see checkSessions() above. What is still a gap
   // on that surface is the per-command stdin write, which no route claims and so
   // reaches the catch-all.
@@ -471,8 +425,7 @@ try {
   await assertGap('computer-use',     'POST', `/toolbox/${sandbox.id}/computer-use/start`, { body: {} });
   await assertGap('labels',           'PUT',  `/sandbox/${sandbox.id}/labels`,          { body: { labels: { a: 'b' } } });
 
-  // Inline image builds stay refused even though volumes and network fields no
-  // longer are — see packages/compat-matrix.json.
+  // Inline image builds stay refused — see packages/compat-matrix.json.
   const build = await api('POST', '/sandbox', { body: { buildInfo: { dockerfileContent: 'FROM alpine' } } });
   record('GAP create buildInfo → 501', build.status === 501, `${build.status}`);
   // If it ever stops being refused, do not leak the box it just made.

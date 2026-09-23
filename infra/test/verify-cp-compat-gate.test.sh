@@ -66,7 +66,7 @@ jobs:
     runs-on: ubuntu-latest
 EOF
 
-manifest() { printf '{"status":"ok","version":"git:%s","sharedVolumesEnabled":%s}' "$1" "${2:-false}" > "$TMP/manifest.json"; }
+manifest() { printf '{"status":"ok","version":"git:%s"}' "$1" > "$TMP/manifest.json"; }
 run_gate() { # <candidate> [extra env assignments...]
   local cand="$1"; shift
   : > "$TMP/calls"
@@ -78,13 +78,12 @@ run_gate() { # <candidate> [extra env assignments...]
 calls() { wc -l < "$TMP/calls" | tr -d ' '; }
 fails() { if "$@" >"$TMP/out" 2>&1; then echo "expected failure: $*" >&2; exit 1; fi; }
 
-# 1. Exact match still passes, with and without the volume assertion.
+# 1. Exact match still passes.
 manifest "$D"; run_gate "$D" >/dev/null
-manifest "$D"; run_gate "$D" PT_REQUIRE_SHARED_VOLUMES_DISABLED=1 >/dev/null
 
 # 2. THE REGRESSION. Control plane behind by a host-only delta (B -> D touches
 #    only hosts/ and infra/deploy-hosts.sh). Must pass on the FIRST probe.
-manifest "$B"; run_gate "$D" PT_REQUIRE_SHARED_VOLUMES_DISABLED=1 > "$TMP/out"
+manifest "$B"; run_gate "$D" > "$TMP/out"
 grep -Fq 'no control-plane-relevant change' "$TMP/out"
 [ "$(calls)" = 1 ] || { echo 'host-only delta must pass without waiting' >&2; exit 1; }
 
@@ -125,12 +124,7 @@ grep -Fq 'divergent-history' "$TMP/out"
 manifest "$B"; fails run_gate "$D" PT_MANIFEST_REQUIRE_EXACT=1
 grep -Fq 'exact-required-version-mismatch' "$TMP/out"
 
-# 9. A COMPATIBLE version must still prove Shared Volumes are off in a lane
-#    that ships no host carrier. Compatibility must not become a bypass.
-manifest "$B" true; fails run_gate "$D" PT_REQUIRE_SHARED_VOLUMES_DISABLED=1
-grep -Fq 'shared-volumes-enabled-without-host-carrier' "$TMP/out"
-
-# 10. A parser that matched nothing would wave every protocol change through,
+# 9. A parser that matched nothing would wave every protocol change through,
 #     so an unparseable trigger list must fail closed, not open.
 printf 'name: x\non:\n  workflow_dispatch:\n' > "$TMP/wf/empty.yml"
 manifest "$B"; fails run_gate "$D" PT_DEPLOY_CP_WORKFLOW="$TMP/wf/empty.yml"

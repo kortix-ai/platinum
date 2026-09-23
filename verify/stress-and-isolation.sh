@@ -103,18 +103,6 @@ BACK=$(curl -fsS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/m.txt" 2>/dev/n
 [ "$BACK" = "$MARKER" ] && pass "1.3 files PUT/GET roundtrip" "$MARKER" \
                        || fail "1.3 files PUT/GET roundtrip" "got '$BACK'"
 
-# 1.4 share PUT/GET roundtrip (virtio-fs path, bypasses vsock)
-curl -fsS -X POST "$API/v1/sandboxes/$SBX/share/put?path=hello.txt" -H "$H" \
-  --data-binary "$MARKER" -o /dev/null 2>/dev/null
-BACK=$(curl -fsS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=hello.txt" 2>/dev/null)
-[ "$BACK" = "$MARKER" ] && pass "1.4 share PUT/GET (virtio-fs)" "$MARKER" \
-                       || fail "1.4 share PUT/GET (virtio-fs)" "got '$BACK'"
-
-# 1.5 host→guest share visibility (write via API, read inside guest)
-R=$(exec_in "$SBX" '["cat","/mnt/pt-share/hello.txt"]')
-echo "$R" | grep -q "\"stdout\":\"$MARKER\"" && pass "1.5 share host→guest" "guest sees what API wrote" \
-                                             || fail "1.5 share host→guest" "$(echo "$R" | head -c120)"
-
 # 1.6 snapshot
 SNAP_RESP=$(curl -fsS -X POST "$API/v1/sandboxes/$SBX/snapshot" -H "$H" -H "$J" -d '{}' --max-time 60 2>/dev/null)
 SNAP=$(echo "$SNAP_RESP" | grep -oE 'snap_[A-Z0-9]+' | head -1)

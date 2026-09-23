@@ -16,27 +16,27 @@ Before=slices.target
 #   Putting every build subprocess tree (host-agent wraps its build commands
 #   with `systemd-run --slice=pt-builds.slice`) under this slice gives builds a
 #   HARD, bounded share of host CPU that can never win against the VM workload
-#   (pt-vms.slice, CPUWeight=10000, which now also shelters virtiofsd).
+#   (pt-vms.slice, CPUWeight=10000).
 
 [Slice]
 # CPUWeight=50 (vs pt-vms.slice's 10000, vs system.slice's default 100): under
 # contention the entire build workload gets a tiny proportional share — a VM's
-# CH + virtiofsd always out-compete it. Proportional (not a hard quota) so builds
+# CH always out-competes it. Proportional (not a hard quota) so builds
 # still run at FULL speed when the host is otherwise idle (the common case) and
 # only yield when a VM actually needs the CPU.
 CPUWeight=50
 
 # Hard ceiling as a second layer. CPUWeight above is the LOAD-BEARING guarantee
 # (proportional: under contention builds get ~0.5% share vs pt-vms.slice's 10000,
-# so a booting VM's virtiofsd always wins). This absolute cap is belt-and-braces
+# so a booting VM always wins). This absolute cap is belt-and-braces
 # for the NON-contended edge: CPUWeight only redistributes when something else
-# wants the CPU, but a VM that is mid-boot needs its virtiofsd/CH handshake CPU
+# wants the CPU, but a VM that is mid-boot needs its CH boot CPU
 # *immediately* — so we also stop a build storm from ever grabbing the WHOLE host.
 #
 # systemd CPUQuota=N% is N% of a SINGLE core (NOT scaled by nproc). This host has
 # 48 logical CPUs; 2400% = 24 cores = half the machine. Builds may burst to 24
 # cores when the host is otherwise idle (podman/mkfs finish fast), but 24 cores
-# are ALWAYS reserved for the VM workload + its virtiofsd handshakes — a storm can
+# are ALWAYS reserved for the VM workload — a storm can
 # never monopolise the box. Generous enough that builds are never the bottleneck
 # on a healthy host, bounded enough that they can't starve a co-resident boot.
 CPUQuota=2400%

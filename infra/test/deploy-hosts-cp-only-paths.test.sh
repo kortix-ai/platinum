@@ -43,13 +43,6 @@ else
   pass "no apps/api/src/api/* route file triggers a host roll"
 fi
 
-# The shared-volume capability modules are a REAL contract and must stay.
-for keep in sharedVolumeHostCapability.ts sharedVolumeWriteGateway.ts sharedVolumeAttachmentDispatch.ts; do
-  printf '%s\n' "$PATHS" | grep -q "$keep" \
-    && pass "still rolls on the host contract module $keep" \
-    || fail "$keep dropped from deploy-hosts paths — a real CP<->host contract stopped triggering a roll"
-done
-
 # And the things that obviously must roll. grep -F: "hosts/**" is a glob, and
 # as a regex the ** is a repetition operator that makes grep error out.
 for keep in 'hosts/**' 'apps/edge/**' 'infra/build-host-binaries.sh'; do

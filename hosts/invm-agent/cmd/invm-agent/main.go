@@ -212,7 +212,7 @@ func main() {
 
 	// An agent_upgrade re-execs THIS pid with PT_AGENT_HANDOFF pointing at a
 	// state file. On that path the guest is already configured — modules
-	// loaded, eth0 up, virtio-fs mounted — and the vsock listener is an
+	// loaded, eth0 up — and the vsock listener is an
 	// inherited descriptor. Redoing the boot work would at best waste time and
 	// at worst try to re-bind a port this very process still holds, so the
 	// whole cold-start block below is skipped when adoption succeeds.
@@ -256,14 +256,6 @@ func coldListen() net.Listener {
 	// (ip / pt-ip / python) all failed — slim images ship none of them.
 	// Native netlink, idempotent (no-op when an IPv4 is already present).
 	bootNetconf()
-	// Backstop the virtio-fs mount in case pt-init didn't run (custom PID 1
-	// images that exec straight into uvicorn/etc. and skip our init script).
-	// Idempotent — if already mounted by pt-init, syscall.Mount returns
-	// EBUSY which we swallow. Tag matches host-agent's --fs tag=pt-share.
-	_ = os.MkdirAll("/mnt/pt-share", 0o755)
-	if err := syscall.Mount("pt-share", "/mnt/pt-share", "virtiofs", 0, ""); err != nil && err != syscall.EBUSY {
-		log.Printf("[invm-agent] virtiofs mount (best-effort): %v", err)
-	}
 
 	// Vsock listen. Retries cover the boot-time race where the kernel hasn't
 	// finished probing virtio-vsock yet (/dev/vsock appears after the device is
@@ -320,10 +312,8 @@ func loadKernelModules() {
 		base + "/net/vmw_vsock/vmw_vsock_virtio_transport.ko",
 		base + "/drivers/net/virtio_net.ko",
 		base + "/drivers/block/virtio_blk.ko",
-		// virtio-fs: fuse first (virtiofs depends on it), then virtiofs itself.
-		// Mount is done by pt-init right after; this is just the module load
-		// so an image that skips pt-init still ends up with the modules
-		// in-kernel (the agent runs in either case).
+		// FUSE + virtio-fs: fuse first (virtiofs depends on it). Only the module
+		// load, so an image that skips pt-init still has them in-kernel.
 		base + "/fs/fuse/fuse.ko",
 		base + "/fs/fuse/virtiofs.ko",
 	}
@@ -997,7 +987,7 @@ const replaceTempAttempts = 8
 // Same wire shape as write_file (JSON header, then exactly r.Size raw bytes),
 // but the destination is NEVER opened in place. The bytes land in a sibling
 // temp file, which is fsynced and then renamed over the target. A concurrent
-// reader — on a shared volume that is another sandbox, possibly on another host —
+// reader — possibly another sandbox on a shared mount —
 // therefore observes either the whole old file or the whole new one. write_file
 // opens O_TRUNC first, so the same reader can observe a zero-length or
 // half-written file, and two writers to one path tear each other's bytes, with
@@ -1027,8 +1017,8 @@ const replaceTempAttempts = 8
 // stays in the directory. Cleaning those up is the CALLER's job in this
 // version; the naming convention is fixed precisely so a sweep can be added
 // later. No sweep is done here on purpose — a guest that deleted temp files it
-// did not create would race a replace in flight from another sandbox mounting
-// the same volume.
+// did not create would race a replace in flight from another writer to the
+// same directory.
 func handleReplaceFile(c net.Conn, r req) {
 	defer c.Close()
 	fail := func(err error) {
@@ -1066,7 +1056,7 @@ func handleReplaceFile(c net.Conn, r req) {
 	// The temp file MUST live in the destination's own directory: rename() is
 	// only the metadata-only, atomic operation we are relying on within one
 	// directory of one filesystem. A cross-directory temp risks EXDEV (and on a
-	// shared volume, a copy that is exactly the torn write we are removing).
+	// network mount, a copy that is exactly the torn write we are removing).
 	var tmp *os.File
 	var tmpPath string
 	for attempt := 0; ; attempt++ {

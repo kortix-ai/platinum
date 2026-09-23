@@ -25,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -54,13 +55,13 @@ type launchMode struct {
 // pre-fix nice/ionice-only path.
 //
 // Both are atomics because the 30s capability watcher re-probes and writes them
-// while launchCH / launchVirtiofsd / the build path read them concurrently.
+// while launchCH / the build path read them concurrently.
 var (
 	useSystemdRunV atomic.Bool
 	useBuildSliceV atomic.Bool
 )
 
-// useSystemdRun reports whether CH/virtiofsd are wrapped in pt-vms.slice scopes.
+// useSystemdRun reports whether CH is wrapped in pt-vms.slice scopes.
 func useSystemdRun() bool { return useSystemdRunV.Load() }
 
 // useBuildSlice reports whether build subprocess trees are wrapped in pt-builds.slice.
@@ -177,7 +178,7 @@ func logLaunchMode(m launchMode) {
 		log.Printf("[host-agent] pt-vms.slice not loaded; per-VM cgroup isolation DISABLED " +
 			"(install infra/systemd/pt-vms.slice and `systemctl daemon-reload` to enable)")
 	} else {
-		log.Printf("[host-agent] per-VM cgroup isolation ENABLED (pt-vms.slice loaded — CH + virtiofsd sheltered)")
+		log.Printf("[host-agent] per-VM cgroup isolation ENABLED (pt-vms.slice loaded — CH sheltered)")
 		if m.BuildSlice {
 			log.Printf("[host-agent] build CPU cap ENABLED (pt-builds.slice loaded)")
 		} else {
@@ -228,12 +229,9 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
 		noteUncappedVM()
 		cmd := exec.Command(chBinary, chArgs...)
-		// The host-agent itself loads the root-only JuiceFS carrier.  Cloud
-		// Hypervisor inherits its environment by default, so leaving Env nil
-		// would make metadata/S3 credentials readable through the guest VMM.
-		// Keep only the benign process locale/path allowlist used by the other
-		// sandbox child launchers.
-		cmd.Env = sharedVolumeProcessEnv()
+		// Cloud Hypervisor inherits its environment by default, so leaving Env
+		// nil would make the agent's credentials readable through the guest VMM.
+		cmd.Env = sandboxChildProcessEnv()
 		return cmd
 	}
 	weight := cpu * 100
@@ -267,7 +265,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
 	args := append(wrap, chArgs...)
 	cmd := exec.Command("systemd-run", args...)
-	cmd.Env = sharedVolumeProcessEnv()
+	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }
 
@@ -352,99 +350,22 @@ func verifyLaunchScopeAccepted() error {
 	return nil
 }
 
-// launchVirtiofsd spawns the per-sandbox virtio-fs daemon INSIDE pt-vms.slice —
-// the same CPU-protected slice launchCH puts the VM's Cloud Hypervisor process in
-// — instead of the host-agent's own service cgroup.
-//
-// WHY (root cause of the 2026-07-07 boot-failure-under-build-storm): a bare
-// exec.Command inherits the host-agent's cgroup (system.slice, CPUWeight=100,
-// nice 0). A podman build CPU-storm then out-competes virtiofsd for CPU; virtiofsd
-// stalls answering CH's virtio-fs vhost-user handshake, and CH v52 blocks on that
-// handshake BEFORE it binds the --vsock socket. The guest never reaches vsock-ready
-// → 31s waitForGuestReady timeout → failed-start. CH itself is shielded (it's in
-// pt-vms.slice, CPUWeight=10000) but virtiofsd was not — so protecting only CH left
-// the handshake's OTHER end exposed. This puts virtiofsd under the same shield.
-//
-// virtiofsd is a thin FUSE-over-vhost-user relay; it doesn't need the VM's full
-// per-vCPU quota, only enough CPU to always beat the build slice. We give it a
-// modest fixed CPUWeight (200 — 2× a default task, far above pt-builds.slice's
-// low weight, well below CH's cpu*100) and no CPUQuota (it must never be throttled
-// mid-handshake). No MemoryMax: virtiofsd's RSS is tiny and bounding it risks an
-// OOM on a large --cache=auto working set; the slice-level MemoryMax already caps
-// the whole VM workload.
-//
-// Fallback identical to launchCH: no systemd-run / slice not loaded → bare exec so
-// dev boxes and un-provisioned hosts still work (just without the CPU shield).
-func launchVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
-	return launchVirtiofsdWithPolicy(sandboxID, cpu, ramMb, sockPath, shareDir, "none", true, true)
-}
-
-// launchSharedVolumeVirtiofsd exports an object-backed attachment rather than
-// the host's generic share. It can safely chroot to that single attachment
-// directory and does not need POSIX ACL or xattr passthrough (neither maps onto
-// object-store semantics). This reduces the host filesystem surface visible to
-// a compromised guest while retaining the same protected supervisor/cgroup
-// contract as launchVirtiofsd.
-func launchSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
-	return launchSharedVolumeVirtiofsdWithScope(sandboxID, cpu, ramMb, sockPath, shareDir, "")
-}
-
-// launchSharedVolumeVirtiofsdWithScope is the Shared Volume variant whose
-// transient systemd scope was committed to attachment metadata before spawn.
-// An empty unit is retained only for capability/unit tests; real attachment
-// admission supplies a durable, generation-specific name.
-func launchSharedVolumeVirtiofsdWithScope(sandboxID string, cpu, ramMb int, sockPath, shareDir, unitName string) *exec.Cmd {
-	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false, unitName, sharedVolumeVirtiofsdMemoryMaxMiB, true)
-}
-
-func launchVirtiofsdWithPolicy(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool) *exec.Cmd {
-	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, sandbox, xattr, posixACL, "", 0, false)
-}
-
-func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool, unitName string, memoryMaxMiB int64, requireScope bool) *exec.Cmd {
-	vfsdArgs := []string{
-		"--socket-path", sockPath,
-		"--shared-dir", shareDir,
-		"--sandbox", sandbox,
-		"--cache", "auto",
+// sandboxChildProcessEnv gives sandbox child processes (Cloud Hypervisor) a
+// deliberately tiny ambient environment. The host agent carries control-plane,
+// CAS, vsock and provider credentials in its systemd EnvironmentFiles; a nil
+// cmd.Env would hand all of them to the guest VMM. The allowlist covers
+// executable lookup, locale, time zone, temporary files and TLS trust stores.
+func sandboxChildProcessEnv() []string {
+	allowed := map[string]bool{
+		"PATH": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+		"TZ": true, "TMPDIR": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
 	}
-	if xattr {
-		vfsdArgs = append(vfsdArgs, "--xattr")
+	env := make([]string, 0, len(allowed))
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && allowed[key] {
+			env = append(env, entry)
+		}
 	}
-	if posixACL {
-		vfsdArgs = append(vfsdArgs, "--posix-acl")
-	}
-	if !requireScope && !useSystemdRun() {
-		cmd := exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
-		cmd.Env = sharedVolumeProcessEnv()
-		return cmd
-	}
-	// Per-launch unique unit name (same nanosecond-suffix rationale as launchCH:
-	// systemd frees a scope's unit name a few seconds AFTER the process exits, so
-	// a stop+start round-trip inside that window would collide on a fixed name).
-	// Distinct `pt-vfsd-` prefix (not pt-vm-) so cgroupResStatsFor's `pt-vm-*`
-	// glob never mistakes the daemon's scope for the VM's and mis-reports CPU/mem.
-	if unitName == "" {
-		unitName = fmt.Sprintf("pt-vfsd-%s-%d", sandboxID, time.Now().UnixNano())
-	}
-	args := []string{
-		"--scope", "--quiet", "--collect",
-		"--unit=" + unitName,
-		"--slice=pt-vms.slice",
-		"--property=CPUWeight=200",
-		"--property=IOWeight=100",
-		"--property=TasksMax=64",
-	}
-	if memoryMaxMiB > 0 {
-		// Shared virtiofsd switches to cache=never before start, so unlike the
-		// generic cache=auto daemon it can carry a fixed tenant-facing hard cap.
-		// Keep this hard-only: MemoryHigh throttling can wedge the vhost-user
-		// handshake and is not needed for containment.
-		args = append(args, fmt.Sprintf("--property=MemoryMax=%dM", memoryMaxMiB))
-	}
-	args = append(args, "--", "/usr/local/bin/virtiofsd")
-	args = append(args, vfsdArgs...)
-	cmd := exec.Command("systemd-run", args...)
-	cmd.Env = sharedVolumeProcessEnv()
-	return cmd
+	return env
 }

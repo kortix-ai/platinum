@@ -1,2 +1,0 @@
-202
-{"id":"vol_01M2VX3FM7BSKPY4S8PZVZ6J7S","name":"uvfail-fr06-c6vol","type":"shared","driver":"juicefs","size_gb":1,"inode_quota":10000,"state":"pending","operation_id":"jfop_01M2VX3FMA4127HFECXDJ3AW81"}

@@ -17,12 +17,9 @@ E2B_DOMAIN=e2b.127.0.0.1.nip.io \
   ./verify/compat/run.sh
 ```
 
-`run.sh` derives two bases from `PT_API_URL`: `DAYTONA_API_URL` for the
-compatibility surface, and `PT_NATIVE_API_URL` for the `/v1` root. A few checks
-need fixtures the compatibility surface does not expose — a volume, for one —
-and addressing those through the compatibility base would produce
-`/api/daytona/v1/...`, a 404 that turns the assertion into a skip. Run the
-driver directly rather than through `run.sh` and both must be set.
+`run.sh` derives `DAYTONA_API_URL` for the compatibility surface from
+`PT_API_URL`. Run the driver directly rather than through `run.sh` and it must
+be set.
 
 The drivers cover lifecycle, pagination entry points, foreground execution,
 file round-trips, timers, and preview links. `daytona_ts.mjs` additionally
@@ -30,9 +27,8 @@ covers fork, archive, network settings, metrics, the filename/content search
 split, replace, move, permissions, the upload aliases, and the sandbox-info
 endpoints — and asserts that every documented gap answers a typed `501` rather
 than a false success. `codeRun` is exercised per language (each needs its own
-sandbox, since the language comes from the sandbox rather than the call), and
-both unhonorable volume mounts — a `subpath`, and a `mountPath` that disagrees
-with the volume's own — are asserted to be refused rather than dropped. Control-plane unit tests do not replace this run because
+sandbox, since the language comes from the sandbox rather than the call).
+Control-plane unit tests do not replace this run because
 guest operations require the Linux data plane.
 
 Row kinds printed by `daytona_ts.mjs`:

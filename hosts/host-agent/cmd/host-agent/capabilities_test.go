@@ -188,7 +188,7 @@ func TestCapabilityGuardHealsThenVerifies(t *testing.T) {
 func TestCapabilityGuardEnforcesRealDeviceDepsOnly(t *testing.T) {
 	src := capabilitiesSrc(t)
 	// Every critical capability CH actually needs must be enforced by name.
-	for _, want := range []string{"/dev/kvm", "/dev/net/tun", "cloud-hypervisor", "virtiofsd", "invm-agent", "vmlinux"} {
+	for _, want := range []string{"/dev/kvm", "/dev/net/tun", "cloud-hypervisor", "invm-agent", "vmlinux"} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("capability guard must enforce %q", want)
 		}

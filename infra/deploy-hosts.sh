@@ -64,64 +64,16 @@ fi
 [ "${#HOSTS[@]}" -gt 0 ] || { echo "no hosts to roll (empty fleet)"; exit 1; }
 log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 
-VOLUME_ENV_FILE="${PT_HOST_VOLUME_ENV_FILE:-}"
-VOLUME_ENV_MODE="${PT_HOST_VOLUME_ENV_MODE:-}"
-if [ -z "$VOLUME_ENV_MODE" ]; then
-  # Preserve direct-call compatibility: a supplied carrier historically meant
-  # configure; an ordinary roll without one left host state untouched.
-  [ -n "$VOLUME_ENV_FILE" ] && VOLUME_ENV_MODE=configure || VOLUME_ENV_MODE=preserve
-fi
-case "$VOLUME_ENV_MODE" in
-  preserve|configure|disable) ;;
-  *) echo "PT_HOST_VOLUME_ENV_MODE must be preserve, configure, or disable"; exit 2 ;;
+# Retired volume stacks (JuiceFS, storage nodes, object-FUSE shared volumes)
+# can leave units running on hosts rolled before their removal. Stopping them is
+# never implicit: PT_LEGACY_VOLUME_CLEANUP=1 opts one roll into a best-effort,
+# idempotent stop+disable of whatever of those units a host still has.
+LEGACY_VOLUME_CLEANUP="${PT_LEGACY_VOLUME_CLEANUP:-0}"
+case "$LEGACY_VOLUME_CLEANUP" in
+  0|1) ;;
+  *) echo "PT_LEGACY_VOLUME_CLEANUP must be 0 or 1"; exit 2 ;;
 esac
-if [ "$VOLUME_ENV_MODE" = configure ] && [ -z "$VOLUME_ENV_FILE" ]; then
-  echo "PT_HOST_VOLUME_ENV_MODE=configure requires PT_HOST_VOLUME_ENV_FILE"; exit 2
-fi
-if [ "$VOLUME_ENV_MODE" != configure ] && [ -n "$VOLUME_ENV_FILE" ]; then
-  echo "PT_HOST_VOLUME_ENV_FILE is valid only in configure mode"; exit 2
-fi
-if [ "$VOLUME_ENV_MODE" = disable ] && [ "${PT_SHARED_VOLUME_DISABLE_CONFIRMED:-0}" != 1 ]; then
-  echo "disable mode requires PT_SHARED_VOLUME_DISABLE_CONFIRMED=1 after proving the CP feature flag is off"; exit 2
-fi
-if [ -n "$VOLUME_ENV_FILE" ]; then
-  [ -f "$VOLUME_ENV_FILE" ] && [ ! -L "$VOLUME_ENV_FILE" ] \
-    || { echo "PT_HOST_VOLUME_ENV_FILE must be a regular, non-symlink file"; exit 2; }
-  "$REPO_ROOT/infra/scripts/apply-host-volume-env.sh" --validate "$VOLUME_ENV_FILE" >/dev/null
-  log "Shared Volume host config carrier present (values redacted)"
-fi
-
-JUICEFS_ENV_FILE="${PT_HOST_JUICEFS_ENV_FILE:-}"
-# JuiceFS shares the Shared Volume mode contract: a carrier is an explicit,
-# watched configure operation, and retraction is disable mode's job. Anything
-# else would let an ordinary binary roll rewrite optional-capability state.
-if [ "$VOLUME_ENV_MODE" != configure ] && [ -n "$JUICEFS_ENV_FILE" ]; then
-  echo "PT_HOST_JUICEFS_ENV_FILE is valid only in configure mode"; exit 2
-fi
-if [ -n "$JUICEFS_ENV_FILE" ]; then
-  case "${PT_HOST_DEPLOY_ENVIRONMENT:-}:${PT_HOST_DEPLOY_BRANCH:-}" in
-    Development:main) juicefs_expected_environment=development ;;
-    Staging:staging) juicefs_expected_environment=staging ;;
-    Production:prod) juicefs_expected_environment=production ;;
-    *) echo "JuiceFS carrier environment/release branch mismatch"; exit 2 ;;
-  esac
-  [ -f "$JUICEFS_ENV_FILE" ] && [ ! -L "$JUICEFS_ENV_FILE" ] \
-    || { echo "PT_HOST_JUICEFS_ENV_FILE must be a regular, non-symlink file"; exit 2; }
-  grep -qx "PT_JUICEFS_ENVIRONMENT=$juicefs_expected_environment" "$JUICEFS_ENV_FILE" || { echo "JuiceFS carrier lane mismatch"; exit 2; }
-  "$REPO_ROOT/infra/scripts/apply-host-juicefs-env.sh" --validate "$JUICEFS_ENV_FILE" >/dev/null
-  if [ "$(sed -n 's/^PT_JUICEFS_VOLUMES_ENABLED=//p' "$JUICEFS_ENV_FILE" | tail -1)" != 1 ]; then
-    echo "a configure carrier must enable JuiceFS; retraction belongs to disable mode"; exit 2
-  fi
-  log "JuiceFS host config carrier present (values redacted)"
-	[ -x dist/juicefs ] && [ -f dist/juicefs.sha256 ] && [ ! -L dist/juicefs.sha256 ] \
-	  || { echo "dist/juicefs and its digest are required for a JuiceFS configure roll"; exit 2; }
-	grep -Eq '^[0-9a-f]{64}[[:space:]]+' dist/juicefs.sha256 \
-	  || { echo "dist/juicefs.sha256 is invalid"; exit 2; }
-	actual_juicefs_digest=$(sha256sum dist/juicefs | awk '{print $1}')
-	expected_juicefs_digest=$(awk 'NF == 2 { print $1; exit }' dist/juicefs.sha256)
-	[ "$actual_juicefs_digest" = "$expected_juicefs_digest" ] \
-	  || { echo "dist/juicefs checksum does not match its digest file"; exit 2; }
-fi
+[ "$LEGACY_VOLUME_CLEANUP" = 1 ] && log "legacy volume unit cleanup enabled for this roll"
 
 # Pre-flight: dist binaries must be the linux/amd64 ones that
 # deploy-bundle.sh built. If they're missing or wrong-arch, refuse —
@@ -175,37 +127,6 @@ fi
 # build across the fleet).
 abort() { warn "$*"; echo; echo "✗ ABORTING roll — fleet left partially rolled; investigate before continuing."; exit 1; }
 
-# Host config carriers contain root-only object/metadata credentials. The
-# transfer is intentionally stdin rather than scp, but an SSH loss can still
-# leave a partially-written 0600 file in /tmp before the later remote session
-# has installed its cleanup trap. Keep the exact locally generated paths in an
-# EXIT handler from before the first byte is sent. This handler never expands a
-# caller-supplied remote pathname, and only clears its local record after the
-# remote absence check succeeds.
-active_carrier_host=""
-remote_volume_env=""
-remote_juicefs_env=""
-cleanup_active_remote_carriers() {
-  local paths=() remote_cleanup
-  [ -n "$active_carrier_host" ] || return 0
-  [ -n "$remote_volume_env" ] && paths+=("$remote_volume_env")
-  [ -n "$remote_juicefs_env" ] && paths+=("$remote_juicefs_env")
-  [ "${#paths[@]}" -gt 0 ] || return 0
-  remote_cleanup='set -e;'
-  local path
-  for path in "${paths[@]}"; do
-    remote_cleanup+=" sudo rm -f -- '$path'; test ! -e '$path';"
-  done
-  if ssh "$active_carrier_host" "$remote_cleanup" >/dev/null 2>&1; then
-    remote_volume_env=""
-    remote_juicefs_env=""
-  else
-    warn "$active_carrier_host carrier cleanup could not be proved after rollout failure"
-  fi
-  return 0
-}
-trap cleanup_active_remote_carriers EXIT
-
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"
   rsync -aqz --delete \
@@ -217,19 +138,6 @@ for H in "${HOSTS[@]}"; do
     --exclude 'verify/' \
     "$REPO_ROOT/" "$H:/tmp/pt-staging/" \
     || abort "$H rsync FAILED"
-  active_carrier_host="$H"
-  remote_volume_env=""
-  if [ -n "$VOLUME_ENV_FILE" ]; then
-    remote_volume_env="/tmp/platinum-host-volume-env-$$-$RANDOM"
-    ssh "$H" "umask 077; cat > '$remote_volume_env'" < "$VOLUME_ENV_FILE" \
-      || { cleanup_active_remote_carriers; abort "$H Shared Volume config transfer FAILED"; }
-  fi
-  remote_juicefs_env=""
-  if [ -n "$JUICEFS_ENV_FILE" ]; then
-    remote_juicefs_env="/tmp/platinum-host-juicefs-env-$$-$RANDOM"
-    ssh "$H" "umask 077; cat > '$remote_juicefs_env'" < "$JUICEFS_ENV_FILE" \
-      || { cleanup_active_remote_carriers; abort "$H JuiceFS config transfer FAILED"; }
-  fi
   # Keepalives are load-bearing, not hygiene. This one SSH session stays open
   # across the WHOLE roll, including the drain that waits up to 300s for
   # archives/backups/builds to finish — 300s of total silence on the channel.
@@ -241,29 +149,9 @@ for H in "${HOSTS[@]}"; do
   # lies, which is how a real failure gets waved through later.
   ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
-    volume_carrier='$remote_volume_env'
-    volume_mode='$VOLUME_ENV_MODE'
     cas_codec='${PT_CAS_CODEC:-zstd}'
-    juicefs_carrier='$remote_juicefs_env'
-    # Interpolate the caller-selected lane once, outside the remote shell's
-    # environment. Every JuiceFS mutation below is then explicitly confined to
-    # its explicitly configured deployment lane. Preserve rolls leave units
-    # and credentials untouched.
-    juicefs_deployment_roll='${PT_HOST_DEPLOY_ENVIRONMENT:-}'
+    legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
     expected_agent='${want:-}'
-    expected_shared_fingerprint='${PT_EXPECT_SHARED_VOLUME_FINGERPRINT:-}'
-    expected_shared_gateway_v='${PT_EXPECT_SHARED_VOLUME_GATEWAY_V:-0}'
-    cleanup_volume_carrier() {
-      if [ -n \"\$volume_carrier\" ]; then
-        sudo rm -f -- \"\$volume_carrier\"
-        sudo test ! -e \"\$volume_carrier\"
-      fi
-      if [ -n \"\$juicefs_carrier\" ]; then
-        sudo rm -f -- \"\$juicefs_carrier\"
-        sudo test ! -e \"\$juicefs_carrier\"
-      fi
-    }
-    trap cleanup_volume_carrier EXIT
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
     if [ -n \"\$expected_cp\" ]; then
       actual_cp=\$(sudo sed -n 's/^CONTROL_PLANE_URL=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
@@ -284,30 +172,6 @@ for H in "${HOSTS[@]}"; do
       --filter='protect node_modules' \
       --filter='protect dist' \
       /tmp/pt-staging/ /opt/platinum/
-    if [ \"\$volume_mode\" = configure ]; then
-      sudo /opt/platinum/infra/scripts/apply-host-volume-env.sh \"\$volume_carrier\" /etc/platinum/host.env
-      sudo rm -f -- \"\$volume_carrier\"
-      sudo test ! -e \"\$volume_carrier\"
-      volume_carrier=''
-      mode=\$(sudo stat -c '%a' /etc/platinum/host.env)
-      keys=\$(sudo grep -c '^PT_VOLUME_S3_' /etc/platinum/host.env)
-      [ \"\$mode\" = 600 ] && [ \"\$keys\" -eq 6 ] || {
-        echo \"    GATE FAIL: Shared Volume host config is incomplete or not mode 0600\"; exit 27;
-      }
-      echo \"    Shared Volume config gate: six keys installed; host.env mode 0600\"
-    elif [ \"\$volume_mode\" = disable ]; then
-      # Deconfiguration is explicit and feature-flag-gated by the workflow.
-      # The helper refuses to remove credentials under a live attachment.
-      sudo /opt/platinum/infra/scripts/apply-host-volume-env.sh --clear /etc/platinum/host.env
-      residual=\$(sudo grep -c '^PT_VOLUME_S3_' /etc/platinum/host.env || true)
-      mode=\$(sudo stat -c '%a' /etc/platinum/host.env)
-      [ \"\$residual\" -eq 0 ] && [ \"\$mode\" = 600 ] || {
-        echo \"    GATE FAIL: Shared Volume config still present after explicit disable\"; exit 28;
-      }
-      echo \"    Shared Volume config gate: explicitly disabled; host.env carries no volume keys\"
-    else
-      echo \"    Shared Volume config: preserved (optional capability is outside this roll)\"
-    fi
     # CAS chunk codec. Written explicitly on every roll so the value can never
     # be ambient: codec.go treats anything it does not recognise as raw, so an
     # absent or misspelled key is a silent no-op rather than a visible error.
@@ -320,102 +184,6 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: PT_CAS_COMPRESS is '\$codec_now', wanted '\$cas_codec'\"; exit 29;
     }
     echo \"    CAS codec gate: PT_CAS_COMPRESS=\$codec_now; host.env mode 0600\"
-    if [ \"\$volume_mode\" = configure ]; then
-      # Optional runtime mutation belongs only to an explicit configure roll.
-      # A normal agent update must not acquire a new apt/rclone failure mode.
-      shared_data_root=\$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
-      shared_data_root=\${shared_data_root:-/var/platinum/data}
-      sudo env PT_REPO=/opt/platinum DATA_ROOT=\"\$shared_data_root\" \
-        /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
-      echo \"    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready\"
-    fi
-    # JuiceFS is an optional capability and obeys the same
-    # preserve/configure/disable contract as the Shared Volume config above.
-    # An ordinary binary roll carries no carrier, changes no unit and no
-    # credential: it lands here only to say so.
-    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_carrier\" ]; then
-      desired_juicefs_enabled=\$(sudo sed -n 's/^PT_JUICEFS_VOLUMES_ENABLED=//p' \"\$juicefs_carrier\" | tail -1)
-      case \"\$desired_juicefs_enabled\" in 0|1) ;; *) echo \"    GATE FAIL: JuiceFS carrier enabled flag is invalid\"; exit 28;; esac
-      if [ \"\$desired_juicefs_enabled\" != 1 ]; then
-        echo \"    GATE FAIL: a configure carrier must enable JuiceFS; retraction belongs to disable mode\"; exit 28
-      fi
-      sudo /opt/platinum/infra/scripts/apply-host-juicefs-env.sh \"\$juicefs_carrier\" /etc/platinum/juicefs.env
-      sudo rm -f -- \"\$juicefs_carrier\"
-      sudo test ! -e \"\$juicefs_carrier\"
-      juicefs_carrier=''
-      mode=\$(sudo stat -c '%a' /etc/platinum/juicefs.env)
-      [ \"\$mode\" = 600 ] || { echo \"    GATE FAIL: JuiceFS env is not mode 0600\"; exit 28; }
-      echo \"    JuiceFS config gate: root-only carrier installed\"
-      # Read the gate back from the file that was just written, on the host.
-      # The deploy runner's copy is already gone by here, and a host that
-      # refused part of the carrier must not be converged as if it had not.
-      juicefs_enabled=\$(sudo sed -n 's/^PT_JUICEFS_VOLUMES_ENABLED=//p' /etc/platinum/juicefs.env 2>/dev/null | tail -1)
-      if [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
-        # Prerequisites converge BEFORE either agent binary is replaced, so a
-        # first-enable failure leaves the running process and its on-disk
-        # executable on the old known-good version.
-        #
-        # Bootstrap/join invokes the verified client itself. Install it before
-        # the bootstrap identity gate so an existing host's first Development
-        # enable can receive the CP-owned format/enrollment command.
-        sudo bash /opt/platinum/infra/scripts/install-juicefs.sh
-        # Existing Ubuntu 24.04 hosts did not run the fresh installer after the
-        # JuiceFS feature was introduced. Reconcile and prove the narrow
-        # fusermount3 local include before any mount unit is enabled.
-        sudo env PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=${juicefs_expected_environment:-} DATA_ROOT=/var/platinum/data \
-          /opt/platinum/infra/scripts/configure-fusermount-apparmor.sh
-      fi
-    elif [ \"\$volume_mode\" = disable ] && sudo test -f /etc/platinum/juicefs.env; then
-      # A feature-off roll must not strand a guest-visible export while deleting
-      # its credentials. Any attachment state, scoped virtiofsd, or bind beneath
-      # this dedicated root is a fail-closed recovery fence.
-      juicefs_attachment_root=/var/lib/platinum/juicefs/attachments
-      if sudo test -d \"\$juicefs_attachment_root\" && sudo find \"\$juicefs_attachment_root\" -mindepth 1 -maxdepth 2 -type f -name '*.json' -print -quit | grep -q .; then
-        echo \"    GATE FAIL: JuiceFS attachment evidence remains; refusing disable and credential removal\"; exit 28
-      fi
-      if sudo systemctl list-units --all --type=scope --no-legend 'pt-svjfs-*' 2>/dev/null | grep -q .; then
-        echo \"    GATE FAIL: JuiceFS virtiofsd scope remains; refusing disable and credential removal\"; exit 28
-      fi
-      if sudo findmnt -R -n -o TARGET \"\$juicefs_attachment_root\" 2>/dev/null | grep -F \"\$juicefs_attachment_root/\" -q; then
-        echo \"    GATE FAIL: JuiceFS bind export remains; refusing disable and credential removal\"; exit 28
-      fi
-      # Stop with the OLD EnvironmentFile still in place, before it is replaced
-      # by the retracted one. Otherwise ExecStop skips the JuiceFS flush unmount
-      # and a credential-bearing FUSE client could survive feature disable.
-      if sudo systemctl list-unit-files --no-legend platinum-juicefs-health.timer 2>/dev/null | grep -q '^platinum-juicefs-health.timer'; then
-        sudo systemctl stop platinum-juicefs-health.timer
-        sudo systemctl disable platinum-juicefs-health.timer
-      fi
-      # The metadata backup timer holds the same credentials and must stop
-      # before they are retracted, for the same reason.
-      if sudo systemctl list-unit-files --no-legend platinum-juicefs-meta-backup.timer 2>/dev/null | grep -q '^platinum-juicefs-meta-backup.timer'; then
-        sudo systemctl stop platinum-juicefs-meta-backup.timer
-        sudo systemctl disable platinum-juicefs-meta-backup.timer
-      fi
-      if sudo systemctl list-unit-files --no-legend platinum-juicefs-mount.service 2>/dev/null | grep -q '^platinum-juicefs-mount.service'; then
-        sudo systemctl stop platinum-juicefs-mount.service || { echo \"    GATE FAIL: JuiceFS flush/unmount did not complete; credentials retained\"; exit 28; }
-        sudo systemctl is-active --quiet platinum-juicefs-mount.service && { echo \"    GATE FAIL: JuiceFS mount is still active after bounded stop\"; exit 28; }
-        sudo systemctl disable platinum-juicefs-mount.service
-      fi
-      # apply-host-juicefs-env.sh has no --clear: its retraction path accepts a
-      # carrier holding exactly PT_JUICEFS_VOLUMES_ENABLED=0. Build that one
-      # line root-only, in the root-only config directory.
-      juicefs_retraction=\$(sudo mktemp /etc/platinum/juicefs-retract.XXXXXX)
-      sudo chmod 0600 \"\$juicefs_retraction\"
-      printf 'PT_JUICEFS_VOLUMES_ENABLED=0\n' | sudo tee \"\$juicefs_retraction\" >/dev/null
-      sudo /opt/platinum/infra/scripts/apply-host-juicefs-env.sh \"\$juicefs_retraction\" /etc/platinum/juicefs.env
-      sudo rm -f -- \"\$juicefs_retraction\"
-      sudo test ! -e \"\$juicefs_retraction\"
-      mode=\$(sudo stat -c '%a' /etc/platinum/juicefs.env)
-      [ \"\$mode\" = 600 ] || { echo \"    GATE FAIL: JuiceFS env is not mode 0600\"; exit 28; }
-      residual=\$(sudo grep -c '^PT_JUICEFS_' /etc/platinum/juicefs.env)
-      [ \"\$residual\" -eq 1 ] || { echo \"    GATE FAIL: JuiceFS config still present after explicit disable\"; exit 28; }
-      sudo rm -f /etc/platinum/juicefs-meta-password
-      echo \"    JuiceFS disabled: mount/timer stopped and host credentials removed\"
-    else
-      echo \"    JuiceFS config: preserved (optional capability is outside this roll)\"
-    fi
-
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was
@@ -473,7 +241,7 @@ for H in "${HOSTS[@]}"; do
     fi
     sudo rm -rf /tmp/pt-staging
 
-    # cgroup CPU-protection slices (pt-vms.slice shelters CH+virtiofsd, pt-builds.slice
+    # cgroup CPU-protection slices (pt-vms.slice shelters CH, pt-builds.slice
     # caps build CPU). The host-agent's initLaunchMode() probes these at startup and
     # falls back to NO protection (the #73 virtiofsd-starvation boot bug) if they're
     # not loaded. They were hand-installed on node-1 and never wired into bring-up, so
@@ -499,42 +267,11 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /etc/systemd/system/
-    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
-      sudo install -m 0644 \
-        /opt/platinum/infra/systemd/platinum-juicefs-bootstrap.service \
-        /opt/platinum/infra/systemd/platinum-juicefs-mount.service \
-        /opt/platinum/infra/systemd/platinum-juicefs-health.service \
-        /opt/platinum/infra/systemd/platinum-juicefs-health.timer \
-        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup.service \
-        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup.timer \
-        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup-alert.service /etc/systemd/system/
-      sudo install -m 0644 /opt/platinum/infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
-      # The units ExecStart these helpers straight out of the synced tree, and
-      # rsync reproduces their non-executable repository mode and the deploy
-      # user's ownership. GNU install cannot fix that here: source and
-      # destination are the same path, which it refuses outright as the same
-      # file, aborting the whole roll. The helper below owns the one list of
-      # root-executed scripts, shared with the fresh-host installer.
-      sudo PT_REPO=/opt/platinum /opt/platinum/infra/scripts/own-root-juicefs-scripts.sh
-    fi
     sudo systemctl daemon-reload
-    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
-      sudo systemctl enable platinum-juicefs-mount >/dev/null
-      sudo systemctl enable --now platinum-juicefs-health.timer >/dev/null
-      sudo systemctl enable --now platinum-juicefs-meta-backup.timer >/dev/null
-    fi
-    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ] && sudo test -s /var/lib/platinum/juicefs/bootstrap.json; then
-      # Never restart the shared root FUSE client from a host roll. A live
-      # bind export and virtiofs transport are pinned to the exact mount
-      # generation; only the host-agent's fenced CP recovery protocol may
-      # quiesce, repair and rebuild it.
-      if sudo systemctl is-active --quiet platinum-juicefs-mount; then
-        echo \"    JuiceFS mount gate: existing root client retained without restart\"
-      else
-        echo \"    JuiceFS root mount is inactive: host remains v0 pending CP-owned guarded recovery\"
-      fi
-    elif [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
-      echo \"    JuiceFS bootstrap pending: host remains v0 until the CP-owned bootstrap command succeeds\"
+    if [ \"\$legacy_volume_cleanup\" = 1 ]; then
+      # Opt-in only (PT_LEGACY_VOLUME_CLEANUP=1): best-effort, idempotent
+      # stop+disable of retired volume units this host may still carry.
+      sudo bash /opt/platinum/infra/scripts/cleanup-legacy-volume-units.sh | sed 's/^/    /'
     fi
 
     # The same rsync above updates apps/edge source. Keep its lockfile-pinned
@@ -733,25 +470,6 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: host-agent could not publish protected-secret capability\"; exit 20
     fi
     echo \"    secret carrier process gate: LimitCORE=0 MemorySwapMax=0; credential arena armed; initial capability heartbeat accepted\"
-    if [ -n \"\$expected_shared_fingerprint\" ]; then
-      shared_cap_line=\"\"
-      for _ in \$(seq 1 24); do
-        shared_cap_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \\
-          | grep '\[shared-volume\] capability heartbeat accepted:' | tail -1)
-        [ -n \"\$shared_cap_line\" ] && break
-        sleep 1
-      done
-      expected_shared_line=\"sharedVolumeV=1 storageFingerprint=\$expected_shared_fingerprint gatewayV=\$expected_shared_gateway_v\"
-      if ! printf '%s\n' \"\$shared_cap_line\" | grep -Fq \"\$expected_shared_line\"; then
-        printf '%s\n' \"\$shared_cap_line\"
-        echo \"    GATE FAIL: control plane did not accept the exact fresh Shared Volume capability\"; exit 29
-      fi
-      if [ \"\$expected_shared_gateway_v\" = 0 ] && ! printf '%s\n' \"\$shared_cap_line\" | grep -Fq 'gatewayFingerprint=null'; then
-        printf '%s\n' \"\$shared_cap_line\"
-        echo \"    GATE FAIL: Shared Volume gateway advertised unexpectedly while the rollout requires v0\"; exit 30
-      fi
-      echo \"    Shared Volume capability gate: CP accepted v1 with exact storage fingerprint; gateway v\$expected_shared_gateway_v\"
-    fi
     # recoverRunningVMs() re-scans /var/platinum/data/vms/sbx_*/api.sock and re-adopts
     # every LIVE session VM; its count is authoritative. Detect that the recovery
     # actually RAN (line present) vs crashed (line absent) — separately from the
@@ -764,7 +482,7 @@ for H in "${HOSTS[@]}"; do
     # 2026-08-08: this aborted a completely healthy roll of pt-host-ams-3. The
     # agent restarted at 22:32:45 and logged recovery at 22:32:58 — thirteen
     # seconds later, because recovery runs AFTER the self-test (kvm, tap, data,
-    # cloud-hypervisor, virtiofsd, invm-agent, kernel, builder, podman, zstd,
+    # cloud-hypervisor, invm-agent, kernel, builder, podman, zstd,
     # host modules). The single-shot grep ran in the gap, saw nothing, printed
     # \`recovered=?\` and exited 13. All 31 VMs had in fact been re-adopted, and
     # the abort left the fleet half-rolled needing a human to confirm.
@@ -919,15 +637,7 @@ for H in "${HOSTS[@]}"; do
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
-  " || {
-    cleanup_active_remote_carriers
-    abort "$H failed health gate (ssh/gate exit non-zero)"
-  }
-  # The remote apply block deletes each carrier and verifies its absence before
-  # returning success. Only then may this process forget the exact /tmp names.
-  remote_volume_env=""
-  remote_juicefs_env=""
-  active_carrier_host=""
+  " || abort "$H failed health gate (ssh/gate exit non-zero)"
   ok "$H rolled and gated healthy"
   echo
 done

@@ -107,8 +107,7 @@ func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
 // isolation failure wearing different clothes, and the more likely one, because
 // it needs no malice at all. A cell in a hot loop is enough.
 //
-// The shape is borrowed from the shared-volume gateway next door, which bounds
-// host-wide active uploads for exactly this reason. Two limits, because one is
+// Host-wide active uploads are bounded for exactly this reason. Two limits, because one is
 // not enough: a per-sandbox cap keeps one cell from taking the host, and a
 // host-wide cap keeps the sum of well-behaved cells from doing it between them.
 const (
@@ -316,7 +315,7 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // buildProviderRequest is the outbound half: scope the key, scope the
 // key-valued query parameters, drop the guest's signature, and sign as the host.
 func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity, key string) (*http.Request, error) {
-	endpoint, err := canonicalSharedVolumeEndpoint(g.config.Endpoint)
+	endpoint, err := canonicalS3Endpoint(g.config.Endpoint)
 	if err != nil {
 		return nil, err
 	}

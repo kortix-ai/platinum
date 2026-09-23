@@ -13,8 +13,6 @@ package main
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
 //   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe
-//   GET  /v1/share/<sbx>/<op>          per-sandbox virtio-fs share (skips vsock)
-//                                       list / stat / get / put / mkdir / delete
 //
 // The function lives in its own file so main.go doesn't have to host ~400
 // lines of HTTP routing + auth + hijack logic.
@@ -33,12 +31,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // execVsockDeadline backstops the framed-JSON RPC connection (exec and friends).
@@ -435,25 +429,6 @@ func startVsockRPCProxy(addr string) {
 		<-done
 	})
 
-	// /v1/share/<sbx>/<op>?path=...
-	//
-	// Direct file ops on the per-sandbox virtio-fs share — bypasses vsock
-	// entirely. The same dir is mounted in the guest at /mnt/pt-share, so
-	// a PUT here is instantly visible to a process inside the VM and a write
-	// from inside the VM is instantly visible to a GET here.
-	//
-	// ops:
-	//   GET    list?path=<rel>             → JSON {entries:[{name,size,is_dir,mode,mtime_ms}]}
-	//   GET    stat?path=<rel>             → JSON {size,is_dir,mode,mtime_ms}
-	//   GET    get?path=<rel>              → raw bytes
-	//   POST   put?path=<rel>              → body = raw bytes
-	//   POST   mkdir?path=<rel>            → {}
-	//   DELETE delete?path=<rel>           → {}
-	//
-	// path is always relative to the share root. Empty/"" = share root.
-	// We reject any path that, after Clean, escapes the share root (`..`).
-	mux.HandleFunc("/v1/share/", shareHandler(expectedHeader))
-
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -562,221 +537,4 @@ func writeAll(writer io.Writer, data []byte) error {
 		}
 	}
 	return nil
-}
-
-// shareBeforeOpHook, when set by a test, runs after the share root is opened and
-// before the requested op touches the path: the window in which a hostile guest
-// can rewrite the share. Always nil in production.
-var shareBeforeOpHook func(shareRoot string)
-
-// shareHandler serves the per-sandbox virtio-fs share file ops
-// (/v1/share/<sbx>/<op>?path=). Extracted verbatim from startVsockRPCProxy so the
-// path-containment + per-op logic can be exercised directly via httptest without
-// standing up the full TLS vsock-rpc proxy. Behaviour is unchanged.
-func shareHandler(expectedHeader []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Parse /v1/share/<sbx>/<op>
-		tail := strings.TrimPrefix(r.URL.Path, "/v1/share/")
-		parts := strings.SplitN(tail, "/", 2)
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			http.Error(w, "bad path: expect /v1/share/<sbx>/<op>", http.StatusBadRequest)
-			return
-		}
-		sandboxID, op := parts[0], parts[1]
-		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
-			http.Error(w, "bad sandbox id", http.StatusBadRequest)
-			return
-		}
-		// Method whitelist by op
-		methodOK := map[string]string{
-			"list": "GET", "stat": "GET", "get": "GET",
-			"put": "POST", "mkdir": "POST", "delete": "DELETE",
-		}
-		want, known := methodOK[op]
-		if !known {
-			http.Error(w, "unknown op", http.StatusNotFound)
-			return
-		}
-		if r.Method != want {
-			w.Header().Set("Allow", want)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		// Auth: same bearer as the other host-agent routes.
-		got := []byte(r.Header.Get("Authorization"))
-		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
-			http.Error(w, "bad token", http.StatusUnauthorized)
-			return
-		}
-		// put uploads a raw body straight to disk (io.Copy(f, r.Body) below)
-		// with no size cap. It used to be bounded only by the vsock-rpc
-		// server's blanket ReadTimeout; now that that field is gone (see
-		// startVsockRPCProxy), give this handler its own absolute read
-		// deadline so a slow-body drip can't hold the connection open
-		// forever. Harmless on the other ops, which read no body. Ignoring
-		// the error is deliberate: it is only ever non-nil when the
-		// ResponseWriter doesn't support deadlines at all, in which case
-		// there is nothing more restrictive to fall back to here.
-		rc := http.NewResponseController(w)
-		_ = rc.SetReadDeadline(time.Now().Add(execVsockDeadline))
-		// Resolve share root for this sandbox. We don't require the VM to be
-		// running — share/ is on disk under the jailDir even when stopped, so
-		// out-of-band uploads to a paused sandbox just work.
-		shareRoot := filepath.Join(dataRoot, "vms", sandboxID, "share")
-		if _, err := os.Stat(shareRoot); err != nil {
-			if os.IsNotExist(err) {
-				// Lazily create — host-agent might not have spawned the VM
-				// (cold-bind to share before first start is a valid pattern).
-				if err := os.MkdirAll(shareRoot, 0o775); err != nil {
-					http.Error(w, "share root mkdir: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-			} else {
-				http.Error(w, "share root stat: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		// Resolve and constrain the user-supplied path under shareRoot.
-		// Clean("/"+rel) collapses every `..` lexically, so the only remaining
-		// way out is a symlink. The guest can plant or swap symlinks in its own
-		// share at any moment, so there is deliberately NO check-then-open here:
-		// every op below resolves the path against an fd of the share root with
-		// the kernel enforcing containment at open time (share_fs.go). In-share
-		// symlinks still resolve; one that leaves the share is refused with 400.
-		rel := r.URL.Query().Get("path")
-		clean := filepath.Clean("/" + rel) // forces leading slash + no ..
-		comps := shareComponents(clean)
-		rootFd, err := openShareRoot(shareRoot)
-		if err != nil {
-			http.Error(w, "share root open: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		defer unix.Close(rootFd)
-		if shareBeforeOpHook != nil {
-			shareBeforeOpHook(shareRoot)
-		}
-		fsErr := func(err error) {
-			if errors.Is(err, errShareEscape) {
-				http.Error(w, errShareEscape.Error(), http.StatusBadRequest)
-				return
-			}
-			http.Error(w, err.Error(), httpStatusForFsErr(err))
-		}
-
-		switch op {
-		case "list":
-			entries, err := listBeneath(rootFd, comps)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			type ent struct {
-				Name    string `json:"name"`
-				Size    int64  `json:"size"`
-				IsDir   bool   `json:"is_dir"`
-				Mode    string `json:"mode"`
-				MtimeMs int64  `json:"mtime_ms"`
-			}
-			out := make([]ent, 0, len(entries))
-			for _, e := range entries {
-				out = append(out, ent{
-					Name: e.Name, Size: e.Size, IsDir: e.IsDir(),
-					Mode: e.Mode.String(), MtimeMs: e.Mtime.UnixMilli(),
-				})
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"entries": out, "path": clean})
-
-		case "stat":
-			fi, err := statBeneath(rootFd, comps)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"size": fi.Size, "is_dir": fi.IsDir(),
-				"mode": fi.Mode.String(), "mtime_ms": fi.Mtime.UnixMilli(),
-			})
-
-		case "get":
-			fd, err := openBeneath(rootFd, comps, unix.O_RDONLY|unix.O_NONBLOCK, 0)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			f := os.NewFile(uintptr(fd), clean)
-			defer f.Close()
-			fi, _ := f.Stat()
-			if fi != nil && fi.IsDir() {
-				http.Error(w, "is a directory", http.StatusBadRequest)
-				return
-			}
-			if fi != nil && !fi.Mode().IsRegular() {
-				http.Error(w, "not a regular file", http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/octet-stream")
-			if fi != nil {
-				w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-			}
-			_, _ = io.Copy(w, f)
-
-		case "put":
-			// Ensure parent exists.
-			if len(comps) > 0 {
-				if err := mkdirAllBeneath(rootFd, comps[:len(comps)-1], 0o775); err != nil {
-					fsErr(err)
-					return
-				}
-			}
-			fd, err := openBeneath(rootFd, comps, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC, 0o664)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			f := os.NewFile(uintptr(fd), clean)
-			defer f.Close()
-			n, err := io.Copy(f, r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"path": clean, "bytes": n})
-
-		case "mkdir":
-			if err := mkdirAllBeneath(rootFd, comps, 0o775); err != nil {
-				fsErr(err)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
-
-		case "delete":
-			// Allow files or empty dirs. Recursive deletes require ?recursive=1
-			// so a one-character typo doesn't nuke a whole agent run.
-			recursive := r.URL.Query().Get("recursive") == "1"
-			var derr error
-			switch {
-			case len(comps) == 0 && recursive:
-				// The share root itself: its path is host-built (no guest
-				// component to swap), and os.RemoveAll descends by fd with
-				// O_NOFOLLOW.
-				derr = os.RemoveAll(shareRoot)
-			case len(comps) == 0:
-				derr = os.Remove(shareRoot)
-			case recursive:
-				derr = removeAllBeneath(rootFd, comps)
-			default:
-				derr = removeBeneath(rootFd, comps)
-			}
-			if derr != nil {
-				fsErr(derr)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
-		}
-	}
 }

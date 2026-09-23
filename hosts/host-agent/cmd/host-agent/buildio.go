@@ -911,7 +911,7 @@ func podmanCgroupParentArgs() []string {
 //	    virtiofsd's answer to CH's vhost-user handshake → CH stalled before binding
 //	    --vsock → the guest never went vsock-ready → 31s timeout → failed-start.
 //	    pt-builds.slice pins the ENTIRE build workload to CPUWeight=50 + CPUQuota=50%
-//	    (vs pt-vms.slice's CPUWeight=10000 that now also shelters virtiofsd), so a
+//	    (vs pt-vms.slice's CPUWeight=10000), so a
 //	    build can never win CPU against a booting VM. The scope is transient +
 //	    --collect (auto-GC'd on exit); a unique per-launch unit name avoids the
 //	    systemd deactivation-window name collision (same reason launchCH suffixes).

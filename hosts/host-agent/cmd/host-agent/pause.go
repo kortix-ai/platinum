@@ -8,8 +8,7 @@ package main
 // sandbox row stays in the DB; only state moves to 'stopped'.
 //
 // loadAndResume: re-reserve the IP slot, recreate the TAP with the
-// same name + MAC, restart virtiofsd at the same socket path, then
-// CH --restore from stop-snap. Same IP comes back, same vsock CID,
+// same name + MAC, then CH --restore from stop-snap. Same IP comes back, same vsock CID,
 // same memory state. From the guest's perspective: like a host reboot
 // where it kept its disk + identity.
 //
@@ -19,9 +18,7 @@ package main
 //   3. Unlink stale api.sock + vsock.sock (kernel doesn't auto-unlink
 //      on process death; new bind() fails EADDRINUSE → CH silent exit
 //      → failed-start)
-//   4. Restart virtiofsd at same socket — snapshot config has its path
-//      baked in; without this CH dies at restore with vhost-user error
-//   5. CH --restore → resume → wait for guest ready
+//   4. CH --restore → resume → wait for guest ready
 
 import (
 	"context"
@@ -314,8 +311,8 @@ func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
 // barrier. sandbox.start takes it before choosing between the
 // local pair and the authoritative generation and keeps it through
 // the fetch, the journaled publication and CH's restore, then
-// releases it as soon as the guest is restored, before the CA sync
-// and volume replays. Cleanup that could remove the files CH is
+// releases it as soon as the guest is restored, before the CA sync.
+// Cleanup that could remove the files CH is
 // about to open (sandbox.delete, stop-snap eviction, delete_dir,
 // archive, transfer, the restore candidate sweep) takes the same
 // lock, so none of it can enter between publication and CH
@@ -549,74 +546,6 @@ func ramMbFromStopMeta(jailDir string) int {
 		return 0
 	}
 	return prev.RamMb
-}
-
-// markStopSnapDiskOnly rewrites a sandbox's stop-meta so its NEXT start cold-
-// boots the kept rootfs instead of restoring the memory image, AND tells the
-// control plane to forget its pointers to that image.
-//
-// It is called on exactly one path: a start that restored an image whose guest
-// turned out to hold a dead virtio-fs binding that could not be repaired. That
-// image is not going to become resumable -- the binding is in guest RAM and
-// only a fresh kernel clears it -- so leaving the pointer in place would make
-// the tenant's retry fail identically, for ever. Discarding it makes the retry
-// work. The disk is untouched: the memory is what is thrown away, and the
-// caller says so in a host event and in the sandbox's error message.
-//
-// THE LOCAL FLAG ONLY BINDS THE NEXT START ON THIS HOST. stop-meta.json lives
-// in this host's jail directory, so a start scheduled onto a DIFFERENT host
-// never reads it: that host is handed the control plane's snap-refs and pulls
-// the image out of object storage with sandbox.fetch_snap. Condemning an image
-// locally while leaving those pointers live is how the poisoned image comes
-// back -- on a fresh host, where the same dead binding is restored again.
-//
-// The freshness guard does not cover this. It compares snap_refs_uploaded_at
-// against stopped_at, and a failed start keeps the existing stopped_at
-// (COALESCE, api/hosts.ts), so refs written by the last SUCCESSFUL stop still
-// read as fresh afterwards. Clearing the pointers is the only thing that ends
-// it. Nulling them is a DB-column clear only: no S3 object is deleted, because
-// CAS chunks are content-addressed and shared across sandboxes, templates and
-// orgs, so deleting one is never safe from a per-sandbox path.
-func markStopSnapDiskOnly(sandboxID string) error {
-	// Best-effort and FIRST: a failure here must not stop the local flag from
-	// being written, and the pointers are the half with the cross-host blast
-	// radius. The CP owns the fence -- only this sandbox's current host may
-	// clear them -- so an unauthorised or stale clear is refused there.
-	if err := postSnapRefsCleared(sandboxID); err != nil {
-		log.Printf("[host-agent] sandbox %s: could not clear the poisoned memory image's snap-refs; a cross-host start may still fetch it: %v", sandboxID, err)
-	}
-	path := filepath.Join(dataRoot, "vms", sandboxID, "stop-snap", "stop-meta.json")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var meta stopSnapMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		return err
-	}
-	if meta.DiskOnly {
-		return nil
-	}
-	meta.DiskOnly = true
-	out, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, out, 0644)
-}
-
-// reportJuiceFSMemoryImageDiscarded makes a JuiceFS-caused disk-only degrade
-// visible somewhere other than this host's journal.
-//
-// Both causes it carries destroy tenant process state on purpose, and until now
-// both were silent: stopDiskOnly logs its reason and nothing else, so the whole
-// event reached the database as a clean `stopped` row. The tenant met it as a
-// start where every process in the guest was gone, with the explanation sitting
-// in one host's journal.
-func reportJuiceFSMemoryImageDiscarded(sandboxID, cause string) {
-	if err := postJuiceFSTransportEvent(sandboxID, cause, ""); err != nil {
-		log.Printf("[juicefs] sandbox %s: could not report the discarded memory image (%s): %v", sandboxID, cause, err)
-	}
 }
 
 // prefaultUnpatchedOnce keeps the unpatched-CH report to one per process. That
@@ -902,7 +831,7 @@ func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
 	if err := postSnapRefsCleared(sandboxID); err != nil {
 		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed (CP freshness guard still protects cross-host resume): %v", sandboxID, err)
 	}
-	if err := postJuiceFSTransportEvent(sandboxID, "vmm-wedged-on-stop", reason); err != nil {
+	if err := postGuestStateEvent(sandboxID, "vmm-wedged-on-stop", reason); err != nil {
 		log.Printf("[host-agent] sandbox %s: could not report the discarded memory image: %v", sandboxID, err)
 	}
 	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s; force-torn down, disk kept)", sandboxID, reason)
@@ -1249,121 +1178,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start", token)
 	}
 
-	// A stop snapshot must not capture a live shared virtio-fs device. Its
-	// vhost-user peer is a host process, so restoring that frozen session later
-	// yields a stale socket/EIO even if a new daemon happens to bind the path.
-	// Quiesce guest writes, wait for rclone's VFS upload queue, and remove the
-	// hotplug device before CH pauses. Metadata survives for clean post-resume
-	// attach; any pause/snapshot failure below reattaches BOTH families before returning.
-	sharedVolumeSnapshotMu.Lock()
-	snapshotVolumeFenceHeld := true
-	// JuiceFS attachments first: they are a separate registry and, unlike the
-	// object-FUSE mounts below, were never taken out of the guest before the
-	// snapshot. See quiesceJuiceFSVolumesForPause for what that cost.
-	juicefsTouched, err := quiesceJuiceFSVolumesForPause(sandboxID, v)
-	if err != nil {
-		sharedVolumeSnapshotMu.Unlock()
-		// A GUEST THAT NEVER ANSWERED IS NOT A REFUSAL, AND MUST NOT BRICK THE STOP.
-		//
-		// sandbox.stop is max_attempts=1 (hostCommandPolicy.ts). Returning an
-		// error here is therefore permanent: the row reverts to `running` with
-		// the redacted message the tenant never sees, and every later stop takes
-		// the identical path. Reproduced on allen-metal 2026-09-13 11:26:53 —
-		// cmd_01M2D8AAP1DH9YQ5ZZMWA9HNCQ, "the guest produced no mount verdict",
-		// sandbox unstoppable from then on.
-		//
-		// What is actually wrong in that state is the guest's virtio-fs stack,
-		// not the volume: after a --restore Cloud Hypervisor brings the old fs
-		// device's IDENTIFIER back without its PCI device, the replacement is
-		// add-fs'd with pci_device_id null, the guest never enumerates it, and
-		// the guest's mount stays bound to the dead device. Every I/O to the
-		// mount path then blocks in the kernel for ever — which is exactly why
-		// no exec can ever produce a verdict, and why asking again cannot help
-		// once the retry budget in quiesceJuiceFSVolumesForPause is spent.
-		//
-		// So take the answer the D-state wedge gate above already gives a guest
-		// whose I/O stack is stuck: stop DISK-ONLY. The memory image is poisoned
-		// — it would restore the same wedged mount — and discarding it makes the
-		// next /start cold-boot from the intact overlay, where the attachment is
-		// replayed onto a freshly enumerated device. Nothing is lost that a
-		// successful flush would have saved: the transport those bytes would
-		// have travelled is precisely the one that is gone.
-		//
-		// A DETERMINATE refusal (exit 82-86: umount(8) said no, the barrier
-		// could not be mounted, the mount table was unreadable) still fails the
-		// pause. That is the fence against snapshotting a live RW transport, and
-		// it is untouched.
-		if errors.Is(err, errJuiceFSGuestUnmountIndeterminate) {
-			log.Printf("[juicefs] pause quiesce got no mount verdict from %s: %v; stopping disk-only so the next start cold-boots a clean transport", sandboxID, err)
-			reportJuiceFSMemoryImageDiscarded(sandboxID, "juicefs-guest-no-verdict")
-			return stopDiskOnly(sandboxID, v,
-				"guest gave no JuiceFS mount verdict (virtio-fs transport wedged); memory snap would restore the same dead mount — cold-boot on next start", token)
-		}
-		// THE DEVICE COULD NOT BE PROVEN OUT OF THE GUEST, SO THERE IS NO IMAGE
-		// TO TAKE. Every memory restore of an image that still advertises a
-		// ptsv-* device wedges: the guest comes back bound to a device Cloud
-		// Hypervisor did not re-create, the replacement lands on that same PCI
-		// slot, the guest never re-probes it, and every I/O on the mount hangs.
-		// Measured 8/8 on a gated harness. A cold boot costs the tenant process
-		// state and says so; a poisoned image costs them a mount that never
-		// answers and says nothing.
-		if errors.Is(err, errJuiceFSDeviceUnplugUnproven) {
-			log.Printf("[juicefs] pause could not prove the virtio-fs device gone for %s: %v; stopping disk-only so no memory image carries it", sandboxID, err)
-			reportJuiceFSMemoryImageDiscarded(sandboxID, "juicefs-device-unplug-unproven")
-			// No rollback: the VM is coming down. Republishing an attachment
-			// into a guest that is about to be torn down would spend a guest
-			// exec and an add-fs out of the stop's own budget to build a
-			// transport nothing will use, and teardown cleans up whatever this
-			// quiesce already took away.
-			return stopDiskOnly(sandboxID, v,
-				"the JuiceFS virtio-fs device could not be proven removed before the snapshot; a memory image carrying it restores a dead binding — cold-boot on next start", token)
-		}
-		if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "JuiceFS pause quiesce failed"); rollbackErr != nil {
-			return fmt.Errorf("JuiceFS pause quiesce failed: %w; %v", err, rollbackErr)
-		}
-		return err
-	}
-	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
-		sharedVolumeSnapshotMu.Unlock()
-		// The JuiceFS attachments above are already unmounted and unplugged;
-		// this guest is about to keep running, so they have to come back too.
-		// Reported, not merely logged: a guest still holding placeholders over
-		// its volumes is the tenant's problem, not just the journal's.
-		juicefsRollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "shared-volume pause quiesce failed")
-		if juicefsRollbackErr != nil {
-			log.Printf("[juicefs] pause rollback after a shared-volume quiesce failure for %s: %v", sandboxID, juicefsRollbackErr)
-		}
-		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
-			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, rollbackErr)
-		}
-		if juicefsRollbackErr != nil {
-			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, juicefsRollbackErr)
-		}
-		return err
-	}
-	restoreQuiescedVolumes := true
-	defer func() {
-		if snapshotVolumeFenceHeld {
-			sharedVolumeSnapshotMu.Unlock()
-		}
-		if restoreQuiescedVolumes {
-			if rollbackErr := reattachQuiescedJuiceFSVolumes(sandboxID, v, juicefsTouched, "pause/snapshot did not complete"); rollbackErr != nil {
-				if retErr == nil {
-					retErr = rollbackErr
-				} else {
-					retErr = fmt.Errorf("%v; %w", retErr, rollbackErr)
-				}
-			}
-			if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "pause/snapshot did not complete"); rollbackErr != nil {
-				if retErr == nil {
-					retErr = fmt.Errorf("shared-volume pause rollback left attachment degraded: %w", rollbackErr)
-				} else {
-					retErr = fmt.Errorf("%v; shared-volume pause rollback left attachment degraded: %w", retErr, rollbackErr)
-				}
-			}
-		}
-	}()
-
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil {
 		return err
@@ -1404,9 +1218,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	switch quiesce {
 	case stopQuiesceRefused:
 		log.Printf("[host-agent] sandbox %s: guest fs would not freeze for the stop snapshot (%v); a memory image with block I/O in flight restores a wedged guest — stopping disk-only", sandboxID, qerr)
-		restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
-		sharedVolumeSnapshotMu.Unlock()
-		snapshotVolumeFenceHeld = false
 		return stopDiskOnly(sandboxID, v, fmt.Sprintf("guest fs would not freeze (%v); a memory image with block I/O in flight restores a wedged guest — cold-boot on next start", qerr), token)
 	case stopQuiesceUnsupported:
 		log.Printf("[host-agent] sandbox %s: guest agent has no fs_freeze (%v); synced instead — this memory image is not I/O-quiescent", sandboxID, qerr)
@@ -1430,9 +1241,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// 'stopped' instead of stranding 'stopping'. The disk is kept and the
 		// stop becomes disk-only, so the next /start cold-boots it.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
-		restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
-		sharedVolumeSnapshotMu.Unlock()
-		snapshotVolumeFenceHeld = false
 		stopWedgedDiskOnly(sandboxID, v, "the VM could not be paused (VMM wedged)", token)
 		return nil
 	}
@@ -1442,33 +1250,27 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// the VM is wedged in a paused state: force it down rather than strand it.
 		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
-			restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
-			sharedVolumeSnapshotMu.Unlock()
-			snapshotVolumeFenceHeld = false
 			stopWedgedDiskOnly(sandboxID, v, "the snapshot failed and the VM could not be resumed (VMM wedged)", token)
 			return nil
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
 	}
-	// Quiesce already made a new snapshot fs-free. Strip a shared device from a
-	// historical/ambiguous config as a final defense: patchSnapshotConfig must
-	// never rewrite its socket to the generic share daemon on a later clone or
-	// restore. If this durable config rewrite fails, resume the live VM and
-	// return an explicit error instead of leaving a stale FUSE session captured
-	// in something callers could treat as a usable stop snapshot.
-	if _, err := sanitizeSharedVolumeSnapshotConfig(filepath.Join(snapDir, "config.json")); err != nil {
+	// A VM launched by an older agent may still carry a hot-plugged virtio-fs
+	// device. Strip it so the published snapshot never depends on a daemon this
+	// agent does not run. If the durable rewrite fails, resume the live VM and
+	// return an explicit error instead of publishing the snapshot.
+	if _, err := stripSnapshotFSDevices(filepath.Join(snapDir, "config.json")); err != nil {
 		if _, rerr := resumeVM(); rerr != nil {
-			log.Printf("[host-agent] sandbox %s: shared-volume snapshot config sanitize and resume failed: %v", sandboxID, rerr)
+			log.Printf("[host-agent] sandbox %s: snapshot config fs strip and resume failed: %v", sandboxID, rerr)
 		}
-		return fmt.Errorf("sanitize shared-volume snapshot config: %w", err)
+		return fmt.Errorf("strip snapshot fs devices: %w", err)
 	}
 
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, FsFrozen: fsFrozen}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
-		// Keep the guest runnable so the deferred shared-volume reattach can
-		// establish a fresh session; returning while CH stays paused would make
-		// that recovery hang behind a frozen guest.
+		// Keep the guest runnable; returning while CH stays paused would strand
+		// a frozen guest.
 		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: stop metadata write failed and resume failed: %v", sandboxID, rerr)
 		}
@@ -1490,9 +1292,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
-	restoreQuiescedVolumes = false // clean snapshot; metadata replays on next start
-	sharedVolumeSnapshotMu.Unlock()
-	snapshotVolumeFenceHeld = false
 	stopVMKeepDisk(sandboxID)
 	// Full snapshot taken (either a cold-booted VM, or an ondemand restore
 	// whose prefault CONFIRMED full residency) — the new stop-snap is
@@ -1800,12 +1599,6 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 			"(uninterruptible I/O wedge); guest IP %q and tap %q NOT released because the VM is still running",
 			sandboxID, survivors, chKillVerifyTimeout, ip, tap)
 	}
-	// This path has no vmEntry (the VMM was never re-adopted), but persisted
-	// Shared Volume metadata is sufficient to drain its host FUSE cache.  Run it
-	// only after CH death is proven: an unkillable VMM can still be the writer
-	// behind an acknowledged rclone cache entry.
-	cleanupSharedVolumesForSandboxFromDisk(sandboxID, "wedged CH cleanup")
-
 	// Reclaim the network resources the dead CH was holding.
 	if tap != "" {
 		teardownTAP(tap)
@@ -1991,11 +1784,6 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string
 // generation under the same lock, so cleanup cannot enter between publication
 // and CH readiness.
 func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
-	leaveAdmission, err := juicefsClosureAdmissionBegin()
-	if err != nil {
-		return "", err
-	}
-	defer leaveAdmission()
 	resumeStartedAt := time.Now()
 	// The caller owns the fence before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live
@@ -2006,12 +1794,6 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// The barrier is the FIRST statement deliberately: a fence with statements
 	// above it is one edit away from being useless, and the next thing added to a
 	// resume is as likely to go at the top as anywhere else.
-	// Serialize the stopped -> live transition with attachment recovery's guest
-	// namespace fence. A host-only legacy Shared Volume drain may proceed only
-	// after proving this sandbox has no CH; without this lock, a resume could
-	// launch CH in the gap between that /proc proof and helper teardown.
-	unlockVolumeNamespace := lockGuestVolumeMountNamespace(sandboxID)
-	defer unlockVolumeNamespace()
 	timing := newResumePhaseRecorder("stop_snapshot_resume", sandboxID, "metadata_read")
 	timing.startedAt = resumeStartedAt
 	timing.setPhaseMS("snapshot_fence", time.Since(resumeStartedAt))
@@ -2072,7 +1854,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			cid = uint32(100 + rand.Int31n(1000000))
 		}
 		timing.begin("disk_only_boot")
-		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, nil, egress)
+		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, egress)
 		if err != nil {
 			_ = os.Rename(src, live) // restore the disk for a retry
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
@@ -2093,7 +1875,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 
 	t := time.Now()
 	// Per-step breadcrumb: each step logs elapsed-from-t0 so the next
-	// failure points at the exact stuck phase (TAP / vfsd / CH start /
+	// failure points at the exact stuck phase (TAP / CH start /
 	// api.sock-ready / resume / guest-ready) without strace.
 	step := func(name string) {
 		log.Printf("[host-agent] resume %s step=%s elapsed=%dms", sandboxID, name, time.Since(t).Milliseconds())
@@ -2148,22 +1930,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	_ = os.Remove(apiSock)
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 
-	// DROP the virtio-fs device from the restore config. Since #81 the share is
-	// hot-plugged post-boot, so this stop-snapshot captured a VM that HAS an fs
-	// device — and CH v52's --restore BLOCKS its api-socket HTTP thread while it
-	// restores that vhost-user-fs device (the backend handshake against a fresh
-	// virtiofsd never completes during restore). api.sock then never becomes
-	// pingable, the resume ch-remote call below never lands, the guest never
-	// reaches ready, and the CP reaps at ~16 s → failed-start. This broke resume
-	// fleet-wide (proven on node-1 2026-07-08 by an A/B restore of the SAME
-	// stop-snap: WITH fs = api never pingable in 10 s / guest never up in 25 s;
-	// fs STRIPPED = api-pingable in 27 ms / guest vsock OK in 58 ms). So we do
-	// NOT start virtiofsd here and we do NOT keep the fs device — the restore
-	// topology becomes identical to the working cold-boot / pool-template-restore
-	// paths (both fs-free). The share is re-attached exactly like every other
-	// path: hot-plugged post-ready via attachShareHotplug (below, after
-	// waitForGuestReady). rewriteSnapConfigForRestore also clears mergeable so
-	// legacy v51 stop-snaps restore.
+	// Drop any virtio-fs device from the restore config (see
+	// rewriteSnapConfigForRestore for the CH --restore stall it causes) and
+	// clear mergeable so legacy v51 stop-snaps restore.
 	timing.begin("snapshot_config")
 	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
 		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
@@ -2241,13 +2010,10 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		log.Printf("[host-agent] resume %s: could not persist resumed-ondemand marker (gate still covered in-memory until agent restart): %v", sandboxID, werr)
 	}
 	// Track immediately so sweepOrphanCH doesn't reap us during the
-	// api.sock-wait + resume window. virtiofsdCmd is nil — the share is
-	// hot-plugged post-ready (see the fs-drop rationale above). wantShare=true
-	// so the hot-plug fires below; epoch guards the async attach against a
-	// stop→start that reuses this id landing onto the wrong VM.
+	// api.sock-wait + resume window.
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, wantShare: true, epoch: epoch}
+	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, epoch: epoch}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd, epoch)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
@@ -2313,16 +2079,6 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// readiness. Launch it and let the resume return (same shape as the sweep at
 	// the bottom of snapshot.go, which has always started it in a goroutine).
 	go startGuestNetKeepalive(sandboxID)
-	// Re-attach the virtio-fs share we dropped from the restore config. Async +
-	// best-effort (attachShareHotplug self-waits for guest readiness); the
-	// sandbox is already fully usable — a hot-plug against a broken backend
-	// leaves CH alive, never fails the resume.
-	vmsMu.Lock()
-	rv, rok := vms[sandboxID]
-	vmsMu.Unlock()
-	if rok && rv != nil && rv.wantShare {
-		go attachShareHotplug(sandboxID, jailDir, meta.Cpu, meta.RamMb, epoch)
-	}
 	timing.begin("post_ready")
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil

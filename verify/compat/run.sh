@@ -28,12 +28,7 @@ cp "$HERE"/*.mjs "$SCRATCH"/ 2>/dev/null || true
 rc=0
 
 echo; echo "== Daytona (real @daytona/sdk) =="
-# PT_NATIVE_API_URL is the /v1 root. A few checks have to set up fixtures the
-# compatibility surface does not expose (volumes, for one), and hanging /v1/... off
-# DAYTONA_API_URL would address /api/daytona/v1/... — a path that answers 404 and
-# quietly turns those assertions into skips.
 DAYTONA_API_KEY="$PT_TOKEN" DAYTONA_API_URL="${PT_API_URL%/}/api/daytona" \
-  PT_NATIVE_API_URL="${PT_API_URL%/}" \
   node "$SCRATCH/daytona_ts.mjs" || rc=1
 
 echo; echo "== e2b (real e2b SDK) =="

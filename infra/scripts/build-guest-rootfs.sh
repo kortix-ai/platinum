@@ -65,7 +65,7 @@ ip link set lo up 2>/dev/null
 modprobe vsock 2>/dev/null
 modprobe vmw_vsock_virtio_transport_common 2>/dev/null
 modprobe vmw_vsock_virtio_transport 2>/dev/null
-# virtio-fs (mounted below) needs fuse + virtiofs. Both are modular on Ubuntu.
+# FUSE + virtio-fs modules (modular on Ubuntu).
 modprobe fuse 2>/dev/null
 modprobe virtiofs 2>/dev/null
 
@@ -93,31 +93,11 @@ if [ -n "$PT_IP" ]; then
   done
 fi
 
-# Mount any volumes (only if any present in cmdline)
-case "$CMDLINE" in
-  *pt_vol*)
-    for tok in $CMDLINE; do
-      case "$tok" in
-        pt_vol*=*)
-          spec="${tok#pt_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
-          for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 0.05; done
-          mkdir -p "$mnt"; mount -t ext4 "$dev" "$mnt" 2>/dev/null
-          ;;
-      esac
-    done
-    ;;
-esac
 
 # /dev/pts for terminal pty support (lazy — only matters when terminal opens)
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
-
-# Mount the virtio-fs share from the host. Tag matches what host-agent passes
-# to CH via `--fs tag=pt-share,...`. If no --fs device is attached (older
-# host-agent, or stripped-down spawn), this is a silent no-op.
-mkdir -p /mnt/pt-share
-mount -t virtiofs pt-share /mnt/pt-share 2>/dev/null || true
 
 # Hand off to invm-agent (it logs to its own file; no tee fork)
 exec /usr/local/bin/invm-agent

@@ -533,11 +533,9 @@ copy_mod 'vmw_vsock_virtio_transport_common'
 copy_mod 'vmw_vsock_virtio_transport'
 copy_mod 'virtio' && copy_mod 'virtio_ring' && copy_mod 'virtio_pci'
 copy_mod 'virtio_blk' && copy_mod 'virtio_net'
-# virtio-fs (host→guest live share at /mnt/pt-share). fuse is usually
-# built-in on Ubuntu's cloud kernels, but copy it anyway so invm-agent's
-# init_module(2) loader has a real file to point at on kernels that ship
-# fuse as a module. Without virtiofs.ko the guest mount silently fails
-# and /mnt/pt-share doesn't exist — verified live on pt-base @ k 6.8.0-88.
+# FUSE + virtio-fs. fuse is usually built-in on Ubuntu's cloud kernels, but
+# copy it anyway so invm-agent's init_module(2) loader has a real file to
+# point at on kernels that ship fuse as a module.
 copy_mod 'fuse'
 copy_mod 'virtiofs'
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
@@ -702,34 +700,6 @@ if grep -q '^[0-9a-f]\+	10de' /proc/bus/pci/devices 2>/dev/null; then
     mknod -m 666 /dev/nvidia-uvm c "$UVM_MAJ" 0 2>/dev/null
   fi
 fi
-
-case "$CMDLINE" in
-  *pt_vol*)
-    for tok in $CMDLINE; do
-      case "$tok" in
-        pt_vol*=*)
-          spec="${tok#pt_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
-          for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 0.05; done
-          mkdir -p "$mnt"; mount -t ext4 "$dev" "$mnt" 2>/dev/null
-          ;;
-      esac
-    done
-    ;;
-esac
-
-# virtio-fs share: mount the host-side jail dir at /mnt/pt-share. The
-# virtiofsd daemon on the host exports <jailDir>/share with the FS tag
-# "pt-share" (see host-agent's launchCH args). Without this mount, the
-# /v1/sandboxes/:id/share/* file ops still work because the host-agent reads
-# the share dir directly, but the guest can't see uploaded files at
-# /mnt/pt-share.
-#
-# busybox's modprobe in slim Alpine rootfs is fussy with manually-injected
-# .ko files (modules.dep isn't regenerated); fall back to explicit insmod
-# against the .ko path so virtiofs always loads.
-mkdir -p /mnt/pt-share
-modprobe virtiofs 2>/dev/null || insmod /lib/modules/$(uname -r)/kernel/fs/fuse/virtiofs.ko 2>/dev/null
-mount -t virtiofs pt-share /mnt/pt-share 2>/dev/null || true
 
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null

@@ -1,7 +1,0 @@
-Personalities : [raid1]
-md0 : active raid1 nvme1n1p3[1] nvme0n1p3[0]
-      1874716672 blocks super 1.2 [2/2] [UU]
-      [==>..................]  resync = 11.4% (214560128/1874716672) finish=188.3min speed=146872K/sec
-      bitmap: 14/14 pages [56KB], 65536KB chunk
-
-unused devices: <none>
