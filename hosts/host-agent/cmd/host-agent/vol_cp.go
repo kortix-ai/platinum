@@ -68,7 +68,7 @@ func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.
 		return out, err
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := (&http.Client{Transport: cpTransport}).Do(req)
 	if err != nil {
 		return out, err
 	}

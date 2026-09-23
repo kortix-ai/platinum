@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"syscall"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -52,16 +53,19 @@ func (g *Gateway) Write(ctx context.Context, r WriteReq, body io.Reader) (*Write
 	}
 	// Store the full chunks first, in parallel: the file is then placed so
 	// that each one is an image block and nothing is copied twice.
+	t0 := time.Now()
 	stored, err := g.storeChunks(ctx, r.Org, data)
 	if err != nil {
 		return nil, err
 	}
+	tChunks := time.Since(t0)
 	unlock := g.lock(r.Volume)
 	defer unlock()
 	s, err := g.open(ctx, r.Org, r.Volume, r.Base, r.CommitID)
 	if err != nil {
 		return nil, err
 	}
+	s.steps.b = fmt.Appendf(nil, " write=%dB chunks=%dms%s", len(data), tChunks.Milliseconds(), s.steps.b)
 	defer s.abort()
 	if err := s.mkdirs(volimg.ParentOf(r.Path)); err != nil {
 		return nil, err

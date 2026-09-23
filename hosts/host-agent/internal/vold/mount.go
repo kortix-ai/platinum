@@ -117,6 +117,9 @@ type Mount struct {
 	lastThaw atomic.Int64 // unix nanos
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
+	// pendingJob is the merge job of this mount's last side commit until a
+	// wait sees it done.
+	pendingJob atomic.Pointer[string]
 
 	ra readahead
 
@@ -197,32 +200,26 @@ func (m *Mount) saveState() error {
 	return m.saveStateLocked()
 }
 
-func writeFileDurable(p string, b []byte) error {
-	tmp := p + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
+// writeFile replaces p atomically without the fsyncs: for local caches whose
+// entries are checked against their sha on every read.
+func writeFile(p string, b []byte) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", p, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
 		return err
-	}
-	if d, err := os.Open(filepath.Dir(p)); err == nil {
-		_ = d.Sync()
-		d.Close()
 	}
 	return nil
 }
+
+// writeFileDurable replaces p atomically, durable across a daemon crash or
+// handoff, which is all vold's state has to survive: a host crash discards it
+// anyway (Recover drops state from an earlier boot, and the volume is its
+// last commit by contract). So there is no fsync; on the data filesystem one
+// costs 5 to 10 ms, and state.json is written inside the commit pause.
+func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
 
 // ---- block I/O ----
 
@@ -449,9 +446,8 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open epoch %d: %w", next, err)
 	}
-	if err := cur.active.bm.sync(); err != nil {
-		log.Printf("[vold] %s msync epoch %d: %v", m.key(), cur.active.id, err)
-	}
+	// No msync: the bitmap is a shared mapping, so the page cache carries it
+	// across a daemon crash, and a host crash discards the epoch anyway.
 	frozen := cur.active
 	frozen.commitID = NewID("vc")
 	frozen.crash = crash

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -71,6 +72,8 @@ type S3Store struct {
 
 	meta   *lru
 	blocks *lru
+
+	puts atomic.Int64 // PUTs in flight
 }
 
 type knownKey struct {
@@ -83,9 +86,16 @@ const (
 	knownTTL        = 12 * time.Hour
 	knownMax        = 2 << 20
 	hedgeAfter      = 250 * time.Millisecond
-	getTimeout      = 20 * time.Second
-	putTimeout      = 60 * time.Second
-	statTimeout     = 5 * time.Second
+	hedgePutAfter   = 200 * time.Millisecond
+	// metaPutWithoutHead: maps and index pages up to this size skip the
+	// dedup HEAD.
+	metaPutWithoutHead = 256 << 10
+	// hedgePutMaxInFlight: above this many PUTs in flight the host is
+	// bandwidth bound and a hedge would compete with the upload it hedges.
+	hedgePutMaxInFlight = 16
+	getTimeout          = 20 * time.Second
+	putTimeout          = 60 * time.Second
+	statTimeout         = 5 * time.Second
 )
 
 // NewS3Store builds a store over an existing minio client.
@@ -220,20 +230,63 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
 	var err error
 	for attempt := 0; attempt < 4; attempt++ {
-		if err = s.acquire(ctx); err != nil {
-			return err
-		}
-		cctx, cancel := context.WithTimeout(ctx, putTimeout)
-		_, err = s.mc.PutObject(cctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
-			minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
-		cancel()
-		s.release()
-		if err == nil || ctx.Err() != nil {
+		if err = s.putHedged(ctx, key, body); err == nil || ctx.Err() != nil {
 			return err
 		}
 		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
 	}
 	return err
+}
+
+// putHedged is one PUT with a single hedge: a commit waits on its slowest
+// object, and one S3 PUT in a few stalls for 0.5 to several seconds. A PUT
+// still running after hedgePutAfter gets a twin, and the first to finish
+// wins; both write the same bytes to the same key. Only while few PUTs are in
+// flight: a bulk upload is bandwidth bound, and twins would only slow it.
+func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error {
+	cctx, cancel := context.WithTimeout(ctx, putTimeout)
+	defer cancel()
+	ch := make(chan error, 2)
+	one := func() {
+		if err := s.acquire(cctx); err != nil {
+			ch <- err
+			return
+		}
+		s.puts.Add(1)
+		_, err := s.mc.PutObject(cctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
+			minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
+		s.puts.Add(-1)
+		s.release()
+		ch <- err
+	}
+	go one()
+	// Rechecked every tick rather than once: in a bulk upload the stragglers
+	// are hedged as soon as the rest have finished and the host is no longer
+	// bandwidth bound.
+	tick := time.NewTicker(hedgePutAfter / 2)
+	defer tick.Stop()
+	start := time.Now()
+	pending, hedged := 1, false
+	var lastErr error
+	for {
+		select {
+		case <-tick.C:
+			if !hedged && pending == 1 && time.Since(start) >= hedgePutAfter && s.puts.Load() <= hedgePutMaxInFlight {
+				hedged = true
+				pending++
+				go one()
+			}
+		case err := <-ch:
+			pending--
+			if err == nil {
+				return nil
+			}
+			lastErr = err
+			if pending == 0 {
+				return lastErr
+			}
+		}
+	}
 }
 
 func (s *S3Store) stat(ctx context.Context, key string) (minio.ObjectInfo, bool, error) {
@@ -306,6 +359,16 @@ func (s *S3Store) putObject(ctx context.Context, kind Kind, org string, raw []by
 		return sha, false, nil
 	}
 	key := s.key(ObjectKey(org, kind, sha.String()))
+	if kind != KindBlocks && len(raw) <= metaPutWithoutHead {
+		// A small map segment or index page costs less to PUT again than a
+		// HEAD round trip saves, and a PUT is itself a claim: it sets
+		// LastModified to now.
+		if err := s.put(ctx, key, Encode(raw)); err != nil {
+			return sha, false, err
+		}
+		s.markKnown(org, sha)
+		return sha, true, nil
+	}
 	oi, ok, err := s.stat(ctx, key)
 	if err != nil {
 		return sha, false, err
@@ -349,6 +412,30 @@ func (s *S3Store) Put(ctx context.Context, org string, raw []byte) (string, bool
 		s.blocks.put(knownKey{org, sha}, raw)
 	}
 	return sha.String(), up, nil
+}
+
+// PutFresh stores a block that is most likely new, such as a block a guest
+// just wrote: it skips the dedup HEAD unless the sha is already known, and
+// PUTs. A PUT over an existing object is a claim too (LastModified moves to
+// now), so the uploader rules hold; the cost of a wrong guess is one
+// redundant upload, and the saving is a HEAD per block, which on a
+// request-rate-capped bucket halves the requests of a large commit.
+func (s *S3Store) PutFresh(ctx context.Context, org string, raw []byte) (string, bool, error) {
+	if IsZero(raw) {
+		return "", false, nil
+	}
+	sha := Sum(raw)
+	if s.isKnown(org, sha) {
+		return sha.String(), false, nil
+	}
+	if err := s.put(ctx, s.key(ObjectKey(org, KindBlocks, sha.String())), Encode(raw)); err != nil {
+		return "", false, err
+	}
+	s.markKnown(org, sha)
+	if s.blocks != nil && len(raw) == BlockSize {
+		s.blocks.put(knownKey{org, sha}, raw)
+	}
+	return sha.String(), true, nil
 }
 
 func (s *S3Store) PutMeta(ctx context.Context, kind Kind, org string, raw []byte) (string, bool, error) {

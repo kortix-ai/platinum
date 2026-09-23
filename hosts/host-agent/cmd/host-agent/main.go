@@ -6554,7 +6554,7 @@ func postJSONClient(client *http.Client, path string, body, out any) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		return &httpStatusError{status: resp.StatusCode, body: string(b)}
@@ -6564,6 +6564,25 @@ func postJSONClient(client *http.Client, path string, body, out any) error {
 	}
 	return nil
 }
+
+// drainClose reads what is left of a response body before closing it: a
+// connection goes back to the idle pool only once its body hit EOF, and a
+// JSON decoder stops short of the trailing newline.
+func drainClose(b io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(b, 64<<10))
+	_ = b.Close()
+}
+
+// cpTransport carries the agent's plain requests to the control plane. The
+// default transport keeps two idle connections per host, and command
+// completions, heartbeats and volume calls all share this one host, so most
+// requests dialled afresh and paid a TCP handshake: a full extra round trip
+// to a control plane that is not next door.
+var cpTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 32
+	return t
+}()
 
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	var buf bytes.Buffer
@@ -6576,11 +6595,11 @@ func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	resp, err := (&http.Client{Transport: cpTransport, Timeout: timeout}).Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		return &httpStatusError{status: resp.StatusCode, body: string(b)}

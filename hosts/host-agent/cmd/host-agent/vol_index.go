@@ -121,15 +121,21 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	} else if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
 		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 	}
-	idx, err := volimg.WriteIndex(ctx, x.st, r.Org, base, ops)
-	if err != nil {
-		return vold.IndexResult{}, fmt.Errorf("write index: %w", err)
-	}
 	sfs, err := fs.StatFS()
 	if err != nil {
 		return vold.IndexResult{}, err
 	}
-	return vold.IndexResult{Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
+	idx, ups, err := volimg.BuildIndex(ctx, x.st, r.Org, base, ops)
+	if err != nil {
+		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
+	}
+	// The pages and the root go up in one wave: nothing reads index.bin
+	// before the head CAS makes the commit visible.
+	ups = append(ups, volimg.Upload{File: volimg.CommitDir(r.Org, r.VolumeID, r.CommitID) + "/index.bin", Raw: idx.Raw})
+	if _, err := volimg.UploadAll(ctx, x.st, r.Org, ups, 64); err != nil {
+		return vold.IndexResult{}, fmt.Errorf("write index: %w", err)
+	}
+	return vold.IndexResult{Root: idx.Raw, RootStored: true, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}, nil
 }
 

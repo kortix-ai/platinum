@@ -122,7 +122,8 @@ func ptr[T any](v T) *T { return &v }
 
 // drainFrozen commits frozen epochs oldest first. Callers hold commitMu.
 func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
-	res := CommitResult{Outcome: "noop", HeadCommitID: m.BaseRef().CommitID}
+	base := m.BaseRef().CommitID
+	res := CommitResult{CommitID: base, Outcome: "noop", HeadCommitID: base, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
 	for {
 		e := m.oldestFrozen()
 		if e == nil {
@@ -162,27 +163,50 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		return nil, 0, nil
 	}
 	defer m.freezeMu.Unlock()
+	// The superblock alone never counts: a freeze, a thaw and an unmount
+	// each rewrite it, and it holds no file data.
 	if o.Unmounted {
+		if m.activeClean(true) {
+			return nil, 0, nil
+		}
 		e, err := m.switchEpoch(false)
 		return e, 0, err
 	}
 	g := m.d.guest()
 	if o.NoFreeze || g == nil || m.closed.Load() || !m.hasCap(ctx, g) {
+		if m.activeClean(true) {
+			return nil, 0, nil
+		}
 		e, err := m.switchEpoch(true)
 		return e, 0, err
 	}
 	t0 := time.Now()
 	if err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, CommitFreezeHold); err != nil {
 		log.Printf("[vold] %s freeze: %v; taking a crash-consistent epoch", m.key(), err)
+		if m.activeClean(true) {
+			return nil, 0, nil
+		}
 		e, serr := m.switchEpoch(true)
 		return e, 0, serr
 	}
-	e, err := m.switchEpoch(false)
+	// The freeze wrote back the guest's dirty pages, so only now does the
+	// active epoch say whether there is anything to commit.
+	tFrozen := time.Since(t0)
+	var e *epoch
+	var err error
+	if !m.activeClean(true) {
+		e, err = m.switchEpoch(false)
+	}
+	tSwitched := time.Since(t0)
 	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
 	cancel()
 	m.lastThaw.Store(time.Now().UnixNano())
 	pause := time.Since(t0)
+	if pause > 30*time.Millisecond {
+		log.Printf("[vold] %s pause %s: freeze=%s switch=%s thaw=%s", m.key(), pause.Round(time.Millisecond),
+			tFrozen.Round(time.Millisecond), (tSwitched - tFrozen).Round(time.Millisecond), (pause - tSwitched).Round(time.Millisecond))
+	}
 	if terr != nil {
 		log.Printf("[vold] %s thaw: %v (the guest watchdog thaws it)", m.key(), terr)
 	}
@@ -198,8 +222,10 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (CommitResult, erro
 	if err != nil {
 		return res, err
 	}
-	ls := m.ls.Load()
-	if ls.active == nil || ls.active.bm.empty() || (onlyThawNoise(ls.active) && !o.NoFreeze && !o.Unmounted) {
+	// A background commit looks at the active epoch as it stands. An explicit
+	// one must not: whatever the guest wrote may still sit in its page cache,
+	// and only the freeze inside freezeSwitch writes it back.
+	if !o.explicit() && m.activeClean(true) {
 		return res, nil
 	}
 	t0 := time.Now()
@@ -207,18 +233,28 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (CommitResult, erro
 	if err != nil {
 		return res, err
 	}
-	if e == nil {
-		return res, nil
+	if e != nil {
+		e.pause = pause
+		if res, err = m.commitEpoch(ctx, e); err != nil {
+			return res, err
+		}
 	}
-	e.pause = pause
-	r, err := m.commitEpoch(ctx, e)
-	if err == nil && r.Outcome == "queued" && o.WaitMerge {
-		r, err = m.awaitMerge(ctx, r)
+	if o.WaitMerge {
+		// A caller that waits for the merge waits for every side commit of
+		// this mount, not only its own: a background commit may have queued
+		// one moments ago, and a pull that opened head before that merge
+		// landed would hide the mount's own writes.
+		if res.Outcome == "queued" {
+			res, err = m.awaitMerge(ctx, res)
+		} else if pj := m.pendingJob.Load(); pj != nil && res.Outcome == "noop" {
+			res.MergeJobID = *pj
+			res, err = m.awaitMerge(ctx, res)
+		}
 	}
-	if err == nil {
-		r.DurationMs = time.Since(t0).Milliseconds()
+	if err == nil && e != nil {
+		res.DurationMs = time.Since(t0).Milliseconds()
 	}
-	return r, err
+	return res, err
 }
 
 // commitEpoch uploads one frozen epoch and swaps the head. Retrying it after
@@ -243,8 +279,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
-	// The intent is taken while the blocks hash locally; nothing reaches
-	// the store before it exists.
+	// The intent is taken while the blocks hash and upload; only the head
+	// CAS waits for it. An upload needs no intent to be safe from the sweep:
+	// a PUT or a dedup claim leaves the object's LastModified within 24 h,
+	// and the sweep only takes objects older than 48 h.
 	type intentRes struct {
 		in  Intent
 		err error
@@ -267,6 +305,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			e.bm.touch(u / unitsPerBlock)
 		}
 	}
+	tReplay := time.Since(t0)
 	dirty := e.bm.dirtyBlocks()
 	stats := CommitStats{DirtyBlocks: len(dirty), PauseMs: e.pause.Milliseconds(), CrashConsistent: e.crash}
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil
@@ -291,11 +330,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	desc, bodies := newMap.Describe(dirtySegs)
 	imgJSON := desc.Canonical()
 	imageSha := sum(imgJSON).String()
-	ir := <-intentCh
-	if ir.err != nil {
-		return fail(fmt.Errorf("begin intent: %w", ir.err))
-	}
-	intent := ir.in
+	tCompose := time.Since(t0)
 
 	// 2. Blocks, the map and the index go to the store at the same time: the
 	// commit is invisible until the head CAS below, so their order is free.
@@ -319,10 +354,12 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	indexSha := st.BaseRef.IndexSha
 	var logical, files int64
 	var wg sync.WaitGroup
+	var tBlocks, tMeta, tIndex time.Duration
 	errs := make(chan error, 3)
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
+		defer func() { tBlocks = time.Since(t0) }()
 		errs <- m.parallel(ctx, len(jobs), func(i int, buf []byte) error {
 			up, err := m.uploadBlock(ctx, e, base, jobs[i].blk, jobs[i].sha, buf, fastAck)
 			if up {
@@ -333,19 +370,28 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	go func() {
 		defer wg.Done()
-		if err := m.putSegments(ctx, st.OrgID, bodies); err != nil {
-			errs <- err
-			return
-		}
-		if err := m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, e.commitID, "image.json", imgJSON); err != nil {
+		defer func() { tMeta = time.Since(t0) }()
+		// The segments and image.json go up together: nothing reads the
+		// image before the head CAS makes the commit visible.
+		imgErr := make(chan error, 1)
+		go func() {
+			imgErr <- m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, e.commitID, "image.json", imgJSON)
+		}()
+		segErr := m.putSegments(ctx, st.OrgID, bodies)
+		if err := <-imgErr; err != nil {
 			errs <- fmt.Errorf("put image.json: %w", err)
 			return
 		}
-		_ = writeFileDurable(filepath.Join(m.d.cfg.DataDir, "images", imageSha), imgJSON)
+		if segErr != nil {
+			errs <- segErr
+			return
+		}
+		_ = writeFile(filepath.Join(m.d.cfg.DataDir, "images", imageSha), imgJSON)
 		errs <- nil
 	}()
 	go func() {
 		defer wg.Done()
+		defer func() { tIndex = time.Since(t0) }()
 		// The file index, from the frozen image in userspace.
 		if imageSha == st.BaseRef.ImageSha {
 			errs <- nil
@@ -362,9 +408,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			errs <- fmt.Errorf("index: %w", err)
 			return
 		}
-		if err := m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, e.commitID, "index.bin", r.Root); err != nil {
-			errs <- fmt.Errorf("put index.bin: %w", err)
-			return
+		if !r.RootStored {
+			if err := m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, e.commitID, "index.bin", r.Root); err != nil {
+				errs <- fmt.Errorf("put index.bin: %w", err)
+				return
+			}
 		}
 		indexSha = sum(r.Root).String()
 		logical, files = r.LogicalBytes, r.FileCount
@@ -373,11 +421,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	wg.Wait()
 	close(errs)
+	ir := <-intentCh
+	tIntent := time.Since(t0)
 	for err := range errs {
 		if err != nil {
 			return fail(err)
 		}
 	}
+	if ir.err != nil {
+		return fail(fmt.Errorf("begin intent: %w", ir.err))
+	}
+	intent := ir.in
 	newMap.adoptSegments(desc)
 	stats.UploadedBlocks = int(uploaded.Load())
 	stats.UploadedBytes = uploaded.Load() * BlockSize
@@ -425,7 +479,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	res.Outcome = resp.Outcome
 	res.HeadCommitID = resp.HeadCommitID
 	res.MergeJobID = resp.MergeJobID
+	switch {
+	case resp.Outcome == "queued" && resp.MergeJobID != "":
+		m.pendingJob.Store(&resp.MergeJobID)
+	case resp.Outcome == "fast":
+		m.pendingJob.Store(nil) // fast means head was our base: nothing of ours is pending
+	}
 	res.DurationMs = time.Since(t0).Milliseconds()
+	log.Printf("[vold] %s commit %s %s: dirty=%d uploaded=%d pause=%s replay=%s compose=%s intent=%s blocks=%s meta=%s index=%s submitted=%s",
+		m.key(), e.commitID, resp.Outcome, len(dirty), stats.UploadedBlocks, e.pause.Round(time.Millisecond), tReplay.Round(time.Millisecond),
+		tCompose.Round(time.Millisecond), tIntent.Round(time.Millisecond), tBlocks.Round(time.Millisecond), tMeta.Round(time.Millisecond),
+		tIndex.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
 	return res, nil
 }
@@ -503,11 +567,21 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 			return true, nil
 		}
 	}
+	if fs, ok := m.d.cfg.Store.(freshPutter); ok {
+		_, up, err := fs.PutFresh(ctx, org, buf)
+		return up, err
+	}
 	_, up, err := m.d.cfg.Store.Put(ctx, org, buf)
 	return up, err
 }
 
 var errRecompose = errors.New("vold: block left L1; composing it again")
+
+// freshPutter is a store that can skip the dedup HEAD for a block that is
+// most likely new (volimg.S3Store.PutFresh).
+type freshPutter interface {
+	PutFresh(ctx context.Context, org string, raw []byte) (string, bool, error)
+}
 
 // commitBlock composes and stores one block.
 func (m *Mount) commitBlock(ctx context.Context, e *epoch, base *ImageMap, blk int64, buf []byte, fastAck bool) (Sha, bool, error) {
@@ -571,7 +645,7 @@ func (m *Mount) putSegments(ctx context.Context, org string, bodies map[int][]by
 				errc <- fmt.Errorf("put map segment: %w", err)
 				return
 			}
-			_ = writeFileDurable(filepath.Join(m.d.cfg.DataDir, "maps", sum(b).String()), b)
+			_ = writeFile(filepath.Join(m.d.cfg.DataDir, "maps", sum(b).String()), b)
 		}(b)
 	}
 	wg.Wait()
@@ -594,9 +668,15 @@ func (m *Mount) awaitMerge(ctx context.Context, r CommitResult) (CommitResult, e
 		}
 		switch hr.JobState {
 		case "done":
+			if pj := m.pendingJob.Load(); pj != nil && *pj == r.MergeJobID {
+				m.pendingJob.CompareAndSwap(pj, nil)
+			}
 			out := r
 			out.Outcome = "merged"
 			out.HeadCommitID = hr.Head.CommitID
+			if hr.Head.ImageSha != "" {
+				out.HeadRef = ptr(hr.Head)
+			}
 			if hr.JobResult != nil {
 				out.Overwritten = hr.JobResult.Overwritten
 				out.Skipped = hr.JobResult.Skipped
@@ -617,15 +697,21 @@ func (m *Mount) snapshotState() mountState {
 	return st
 }
 
+// setEpochState records an epoch's state. Uploading is kept in memory only:
+// recovery treats it exactly like frozen, so it is not worth an fsync.
 func (m *Mount) setEpochState(id int, state string) {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
+	changed := false
 	for i := range m.st.Epochs {
-		if m.st.Epochs[i].E == id {
+		if m.st.Epochs[i].E == id && m.st.Epochs[i].State != state {
 			m.st.Epochs[i].State = state
+			changed = true
 		}
 	}
-	_ = m.saveStateLocked()
+	if changed && state != epUploading {
+		_ = m.saveStateLocked()
+	}
 }
 
 // noteFailure records a failed commit; after 60 s the mount is reported
@@ -699,7 +785,10 @@ func (m *Mount) stopLoop() {
 // loop is the per-mount commit scheduler. One commit runs at a time; flushes,
 // explicit requests and the background timer all coalesce into it.
 //
-//   - background: every policy.backgroundMs while dirty;
+//   - background: policy.backgroundMs after the mount first went dirty
+//     since the last commit started, so a burst of writes lands in one
+//     commit and an explicit commit right after it does not queue behind a
+//     background commit of half of it;
 //   - flush: at max(now+200ms, lastStart+minInterval), which makes `sync`
 //     commit within about 200 ms when idle;
 //   - explicit: as soon as minInterval allows (waiting, never failing);
@@ -711,11 +800,12 @@ func (m *Mount) loop() {
 		return
 	}
 	var (
-		lastStart time.Time
-		waiters   []*commitWaiter
-		flushAt   time.Time
-		retryAt   time.Time
-		backoff   time.Duration
+		lastStart  time.Time
+		dirtySince time.Time
+		waiters    []*commitWaiter
+		flushAt    time.Time
+		retryAt    time.Time
+		backoff    time.Duration
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -754,6 +844,11 @@ func (m *Mount) loop() {
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.
 		realDirty := activeDirty && !onlyThawNoise(ls.active)
+		if !realDirty {
+			dirtySince = time.Time{}
+		} else if dirtySince.IsZero() {
+			dirtySince = now
+		}
 		if m.closed.Load() && len(waiters) == 0 && m.isClean() {
 			m.closeStop()
 			m.d.retire(m)
@@ -766,6 +861,9 @@ func (m *Mount) loop() {
 		case len(waiters) > 0 && now.After(lastStart.Add(minInterval())):
 			due, reason = true, waiters[0].opts.Reason
 			for _, w := range waiters {
+				if w.opts.explicit() {
+					reason = w.opts.Reason
+				}
 				o.WaitMerge = o.WaitMerge || w.opts.WaitMerge
 				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
 				o.Unmounted = o.Unmounted || w.opts.Unmounted
@@ -776,7 +874,7 @@ func (m *Mount) loop() {
 			due, reason = true, "pending"
 		case !flushAt.IsZero() && now.After(flushAt) && realDirty:
 			due, reason = true, "flush"
-		case realDirty && now.After(lastStart.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):
+		case realDirty && now.After(dirtySince.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):
 			due = true
 		}
 		if !due {
@@ -785,7 +883,9 @@ func (m *Mount) loop() {
 			}
 			continue
 		}
+		o.Reason = reason
 		lastStart = now
+		dirtySince = time.Time{}
 		flushAt = time.Time{}
 		batch := waiters
 		waiters = nil
@@ -810,10 +910,55 @@ func (m *Mount) loop() {
 	}
 }
 
-// onlyThawNoise reports whether an epoch holds nothing but the superblock
-// write ext4 makes when it thaws (unit 0 of the image).
+// explicit reports whether a caller asked for this commit (API, helper, pull,
+// final) rather than the cadence noticing dirty data.
+func (o CommitOpts) explicit() bool {
+	switch o.Reason {
+	case "api", "helper", "pull", "final":
+		return true
+	}
+	return false
+}
+
+// activeClean reports whether the active epoch holds nothing to commit. With
+// noise set, a lone superblock write (a freeze or thaw) does not count.
+func (m *Mount) activeClean(noise bool) bool {
+	a := m.ls.Load().active
+	return a == nil || a.bm.empty() || (noise && onlyThawNoise(a))
+}
+
+// onlyThawNoise reports whether an epoch holds nothing but the bookkeeping
+// ext4 writes with no file changing: the superblock (unit 0), rewritten by
+// every freeze, thaw and mount, and the journal superblock, which a mount
+// rewrites too. Committing that alone would make a commit, and on a volume
+// whose head moved a merge, out of every mount and every thaw.
 func onlyThawNoise(e *epoch) bool {
-	return e.bm.setUnits.Load() == 1 && e.bm.state(0) != unitNone
+	n := e.bm.setUnits.Load()
+	if n == 0 || n > 2 {
+		return false
+	}
+	for _, blk := range e.bm.dirtyBlocks() {
+		for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u++ {
+			switch st := e.bm.state(u); {
+			case st == unitNone || u == 0:
+			case st != unitWritten || !isJournalSuper(e, u):
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isJournalSuper reports whether unit u of the epoch holds a jbd2 journal
+// superblock (magic c03b3998, block type 3 or 4, big-endian).
+func isJournalSuper(e *epoch, u int64) bool {
+	var h [8]byte
+	if _, err := e.ovl.ReadAt(h[:], u*UnitSize); err != nil {
+		return false
+	}
+	magic := uint32(h[0])<<24 | uint32(h[1])<<16 | uint32(h[2])<<8 | uint32(h[3])
+	typ := uint32(h[4])<<24 | uint32(h[5])<<16 | uint32(h[6])<<8 | uint32(h[7])
+	return magic == 0xC03B3998 && (typ == 3 || typ == 4)
 }
 
 // isClean reports whether nothing is left to commit. The superblock write of

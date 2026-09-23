@@ -93,6 +93,9 @@ type CommitResult struct {
 	// Ref is the image this mount now serves as its base. Not on the wire to
 	// the control plane; host-agent uses it for vol-meta.json.
 	Ref *CommitRef `json:"ref,omitempty"`
+	// HeadRef is the head a merge wait saw land (the derived image for a
+	// sub_path mount), so a pull can open it without asking again.
+	HeadRef *CommitRef `json:"headRef,omitempty"`
 }
 
 // CommitStats is the `stats` object sent with a commit.
@@ -252,7 +255,10 @@ type IndexReq struct {
 // IndexResult is the new index root. Root is the exact index.bin body; vold
 // writes it to the commit directory and hashes it.
 type IndexResult struct {
-	Root         []byte
+	Root []byte
+	// RootStored says the builder already stored Root as the commit's
+	// index.bin.
+	RootStored   bool
 	LogicalBytes int64
 	FileCount    int64
 	ChangedPaths int

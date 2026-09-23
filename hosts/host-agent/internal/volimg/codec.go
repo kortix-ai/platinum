@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -50,7 +51,9 @@ func encoder() *zstd.Encoder {
 	encOnce.Do(func() {
 		e, err := zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(1),
+			// One encoder per CPU: EncodeAll takes an encoder from a pool of
+			// this size, and a commit compresses up to 64 blocks at once.
+			zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)),
 			zstd.WithLowerEncoderMem(true))
 		if err != nil {
 			panic(fmt.Sprintf("volimg: zstd writer: %v", err))

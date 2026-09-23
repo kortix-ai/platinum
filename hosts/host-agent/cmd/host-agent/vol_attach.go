@@ -39,6 +39,27 @@ var (
 	volPendingStart = map[string][]vold.VolMount{}
 )
 
+// volSteps times the steps of one volume operation for its [perf] line.
+type volSteps struct {
+	t0, last time.Time
+	b        strings.Builder
+}
+
+func newVolSteps() *volSteps {
+	now := time.Now()
+	return &volSteps{t0: now, last: now}
+}
+
+func (s *volSteps) mark(step string) {
+	now := time.Now()
+	fmt.Fprintf(&s.b, " %s=%dms", step, now.Sub(s.last).Milliseconds())
+	s.last = now
+}
+
+func (s *volSteps) String() string {
+	return fmt.Sprintf("%s total=%dms", s.b.String(), time.Since(s.t0).Milliseconds())
+}
+
 func jailDirFor(sandboxID string) string { return filepath.Join(dataRoot, "vms", sandboxID) }
 
 func volSpec(sandboxID string, m vold.VolMount) vold.MountSpec {
@@ -56,8 +77,11 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 		return errVolUnavailable
 	}
 	disks := make([]volBootDisk, 0, len(mounts))
+	steps := newVolSteps()
+	defer func() { log.Printf("[perf] %s volPrepareBoot mounts=%d%s", sandboxID, len(mounts), steps) }()
 	for _, m := range mounts {
 		mi, err := c.Open(ctx, volSpec(sandboxID, m))
+		steps.mark("open")
 		if err != nil {
 			for _, d := range disks {
 				_, _ = c.Close(context.Background(), d.Mount.MountID, d.Mount.Generation, true, false)
@@ -130,8 +154,15 @@ func volAfterBoot(ctx context.Context, sandboxID string) {
 	disks := volBootDisks[sandboxID]
 	delete(volBootDisks, sandboxID)
 	volBootMu.Unlock()
+	steps := newVolSteps()
+	defer func() {
+		if len(disks) > 0 {
+			log.Printf("[perf] %s volAfterBoot mounts=%d%s", sandboxID, len(disks), steps)
+		}
+	}()
 	for _, d := range disks {
 		_, err := volGuest{}.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: d.Device.Serial, MountPath: d.Mount.MountPath, ReadOnly: d.Mount.ReadOnly})
+		steps.mark("guestMount")
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
 		if err != nil {
@@ -139,6 +170,7 @@ func volAfterBoot(ctx context.Context, sandboxID string) {
 			r = vold.MountReport{State: "unmounted", Error: "guest mount failed: " + err.Error()}
 		}
 		volReport(sandboxID, d.Mount.MountID, r)
+		steps.mark("report")
 	}
 }
 
@@ -268,7 +300,10 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	steps := newVolSteps()
+	defer func() { log.Printf("[perf] %s volume.mount %s%s", p.SandboxID, p.Mount.MountID, steps) }()
 	mi, err := c.Open(ctx, volSpec(p.SandboxID, p.Mount))
+	steps.mark("open")
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +316,9 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 		rollback()
 		return nil, err
 	}
+	steps.mark("addDisk")
 	guestDev, err := volGuest{}.Mount(ctx, p.SandboxID, vold.GuestMountReq{Serial: d.Serial, MountPath: p.Mount.MountPath, ReadOnly: p.Mount.ReadOnly})
+	steps.mark("guestMount")
 	if err != nil {
 		_ = volRemoveDisk(apiSock, d.CHID)
 		rollback()
@@ -350,7 +387,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying: " + err.Error()})
 			return nil, &vold.CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: true}
 		}
-		res.Ref = nil
+		res.Ref, res.HeadRef = nil, nil
 		final = &res
 	}
 	if running {
@@ -397,7 +434,7 @@ func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	res.Ref = nil
+	res.Ref, res.HeadRef = nil, nil
 	return res, nil
 }
 
@@ -427,6 +464,8 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	lk.(*sync.Mutex).Lock()
 	defer lk.(*sync.Mutex).Unlock()
+	steps := newVolSteps()
+	defer func() { log.Printf("[perf] %s volume.pull %s%s", sandboxID, mountID, steps) }()
 	c := volClient()
 	if c == nil {
 		return nil, errVolUnavailable
@@ -443,11 +482,13 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		return nil, fmt.Errorf("mount %s is not live on %s", mountID, sandboxID)
 	}
 	g := volGuest{}
+	steps.mark("lookup")
 	if holders, err := g.Busy(ctx, sandboxID, mi.Device.Serial); err != nil {
 		return nil, err
 	} else if len(holders) > 0 {
 		return nil, volBusy(holders)
 	}
+	steps.mark("busy")
 	latest := func() (*vold.CommitRef, error) {
 		hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
 		if err == nil && hr.Head.ImageSha != "" {
@@ -458,10 +499,15 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		}
 		return nil, fmt.Errorf("pull: no head: %v", err)
 	}
-	h, err := latest()
-	if err != nil {
-		return nil, err
+	// The command carries the head as of the request; asking again would
+	// only cost a round trip to the control plane.
+	h := head
+	if h == nil || h.ImageSha == "" {
+		if h, err = latest(); err != nil {
+			return nil, err
+		}
 	}
+	steps.mark("head")
 	out := map[string]any{"commit": nil, "generation": mi.Generation, "deviceId": mi.Device.CHID, "serial": mi.Device.Serial,
 		"mountedCommitId": mi.BaseRef.CommitID}
 	if mi.Clean && h.ImageSha == mi.BaseRef.ImageSha {
@@ -478,17 +524,31 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		}
 		return nil, err
 	}
+	steps.mark("unmount")
 	if !mi.ReadOnly {
 		res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "pull", WaitMerge: true, Unmounted: true})
 		if err != nil {
 			remount()
 			return nil, err
 		}
-		res.Ref = nil
+		ref, merged := res.Ref, res.HeadRef
+		res.Ref, res.HeadRef = nil, nil
 		out["commit"] = &res
-		if h, err = latest(); err != nil {
-			remount()
-			return nil, err
+		steps.mark("commit")
+		switch {
+		case res.Outcome == "noop":
+			// Nothing was committed: the head as of the request stands.
+		case res.Outcome == "fast" && ref != nil && mi.SubPath == "":
+			h = ref // our own commit is the head
+		case res.Outcome == "merged" && merged != nil:
+			h = merged // the head the merge wait saw land
+		default:
+			// Merged, or a sub_path mount whose head is a derived image.
+			if h, err = latest(); err != nil {
+				remount()
+				return nil, err
+			}
+			steps.mark("head2")
 		}
 	}
 	// The next generation is lazy: opening it costs the image map, not data.
@@ -500,12 +560,14 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		remount()
 		return nil, err
 	}
+	steps.mark("open")
 	dropNext := func() { _, _ = c.Close(context.Background(), mountID, next.Generation, true, false) }
 	if err := volRemoveDisk(apiSock, mi.Device.CHID); err != nil {
 		dropNext()
 		remount()
 		return nil, err
 	}
+	steps.mark("removeDisk")
 	if err := volAddDisk(apiSock, nmi.Device); err != nil {
 		dropNext()
 		if aerr := volAddDisk(apiSock, mi.Device); aerr == nil {
@@ -513,6 +575,7 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		}
 		return nil, err
 	}
+	steps.mark("addDisk")
 	if _, err := g.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: nmi.Device.Serial, MountPath: mi.MountPath, ReadOnly: mi.ReadOnly}); err != nil {
 		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
 		dropNext()
@@ -521,6 +584,7 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		}
 		return nil, err
 	}
+	steps.mark("guestMount")
 	// The old generation is committed and unmounted: nothing in it is kept.
 	if _, err := c.Close(ctx, mountID, mi.Generation, true, false); err != nil {
 		log.Printf("[host-agent] %s: close %s g%d after pull: %v", sandboxID, mountID, mi.Generation, err)

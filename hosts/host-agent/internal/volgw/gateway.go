@@ -202,30 +202,55 @@ type session struct {
 	parents  map[string]bool     // dirs whose mtime moves to now
 	keepVids map[string]bool     // dirs re-read for size only (merge)
 	started  time.Time
+	steps    stepTimer
+}
+
+// stepTimer times the steps of one gateway operation for its [perf] line.
+type stepTimer struct {
+	last time.Time
+	b    []byte
+}
+
+func (t *stepTimer) mark(step string) {
+	now := time.Now()
+	if !t.last.IsZero() {
+		t.b = fmt.Appendf(t.b, " %s=%dms", step, now.Sub(t.last).Milliseconds())
+	}
+	t.last = now
 }
 
 func (g *Gateway) open(ctx context.Context, org, vol string, base volimg.CommitRef, commitID string) (*session, error) {
+	var st stepTimer
+	st.mark("")
 	img, err := volimg.LoadImage(ctx, g.cfg.Store, org, vol, base)
 	if err != nil {
 		return nil, fmt.Errorf("volgw: base image: %w", err)
 	}
+	st.mark("image")
 	idx, err := volimg.LoadIndex(ctx, g.cfg.Store, org, vol, base)
 	if err != nil {
 		return nil, fmt.Errorf("volgw: base index: %w", err)
 	}
-	return g.openOn(ctx, org, vol, base, img, idx, commitID)
+	st.mark("index")
+	s, err := g.openOn(ctx, org, vol, base, img, idx, commitID)
+	if s != nil {
+		s.steps.b = append(st.b, s.steps.b...)
+	}
+	return s, err
 }
 
 func (g *Gateway) openOn(ctx context.Context, org, vol string, base volimg.CommitRef, img *volimg.ImageMap, idx *volimg.Index, commitID string) (*session, error) {
 	s := &session{g: g, ctx: ctx, org: org, vol: vol, base: base, baseIdx: idx, commitID: commitID,
 		nowNs: time.Now().UnixNano(), vids: map[string][16]byte{}, removed: map[string]bool{},
 		walks: map[string][16]byte{}, parents: map[string]bool{}, keepVids: map[string]bool{}, started: time.Now()}
+	s.steps.mark("")
 	s.img = volimg.NewLayered(ctx, g.cfg.Store, org, img, g.cfg.ScratchLimit)
 	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: g.cfg.Helper, RW: true}, s.img)
 	if err != nil {
 		return nil, fmt.Errorf("volgw: pt-volfs: %w", err)
 	}
 	s.fs = fs
+	s.steps.mark("volfs")
 	return s, nil
 }
 
@@ -304,6 +329,10 @@ type CommitOut struct {
 // publishes image and index into dir in one parallel upload wave.
 func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	defer s.abort()
+	s.steps.mark("apply")
+	defer func() {
+		s.g.cfg.Logf("[perf] volgw %s %s%s total=%dms", s.vol, s.commitID, s.steps.b, time.Since(s.started).Milliseconds())
+	}()
 	var out CommitOut
 	var ops []volimg.EntryOp
 	vid := s.vid()
@@ -363,6 +392,7 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 		}
 		ops = append(ops, volimg.EntryOp{Entry: e})
 	}
+	s.steps.mark("entries")
 	if err := s.fs.Flush(); err != nil {
 		return out, fmt.Errorf("volgw: flush: %w", err)
 	}
@@ -380,21 +410,26 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 		return out, fmt.Errorf("volgw: close: %w", err)
 	}
 	s.fs = nil
+	s.steps.mark("close")
 
 	m, imageSha, ups, pst, err := s.img.Prepare(s.ctx, dir)
 	if err != nil {
 		return out, err
 	}
+	s.steps.mark("prepare")
 	idx, iups, err := volimg.BuildIndex(s.ctx, s.g.cfg.Store, s.org, s.baseIdx, ops)
 	if err != nil {
 		return out, err
 	}
+	s.steps.mark("buildIndex")
 	ups = append(ups, iups...)
 	ups = append(ups, volimg.Upload{File: dir + "/index.bin", Raw: idx.Raw})
 	res, err := volimg.UploadAll(s.ctx, s.g.cfg.Store, s.org, ups, s.g.cfg.Parallelism)
 	if err != nil {
 		return out, fmt.Errorf("volgw: upload: %w", err)
 	}
+	s.steps.b = fmt.Appendf(s.steps.b, " uploads=%d", len(ups))
+	s.steps.mark("upload")
 	changed, deleted := 0, 0
 	for _, op := range ops {
 		if op.Del {
