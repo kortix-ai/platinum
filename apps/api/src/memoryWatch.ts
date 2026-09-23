@@ -300,6 +300,18 @@ export function shouldForceCollection(a: {
 export const HEAP_SNAPSHOT_AT_BYTES = parseBytesEnv('PT_HEAP_SNAPSHOT_AT_BYTES', 2.5 * 1024 ** 3);
 export const HEAP_SNAPSHOT_MIN_INTERVAL_MS = 60 * 60_000;
 export const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+
+/**
+ * The same directory, resolved per call.
+ *
+ * HEAP_SNAPSHOT_DIR freezes the env at module load, which is right for the
+ * watcher (one process, one directory, decided at boot) and wrong for anything
+ * that wants to point a single snapshot somewhere else — a test, or an
+ * operator with a bigger disk mounted after the fact.
+ */
+export function heapSnapshotDir(): string {
+  return process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+}
 export const HEAP_SNAPSHOT_KEEP = 3;
 
 function parseBytesEnv(name: string, dflt: number): number {
