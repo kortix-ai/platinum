@@ -92,7 +92,7 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const body = await c.req.json().catch(() => ({}));
     const temporary = body?.temporary === true;
-    if (!temporary && !validVolumeName(body?.name)) return err(c, 400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp-');
+    if (!temporary && !validVolumeName(body?.name)) return err(c, 400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
     const vol = await createVolume(auth.orgId, { name: body?.name, temporary, author: authorOf(auth) });
     await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary } });
     return c.json(serializeVolume(vol), 201);
@@ -232,8 +232,9 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const body = await c.req.json().catch(() => ({}));
-    const to = await resolveRef(vol, body?.to);
-    if (!to || !body?.to) return err(c, 404, 'not_found', 'commit not found');
+    if (typeof body?.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
+    const to = await resolveRef(vol, body.to);
+    if (!to) return err(c, 404, 'not_found', 'commit not found');
     const row = await restoreVolume(vol, to, authorOf(auth));
     await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
     return c.json(serializeCommit(row));
@@ -376,11 +377,13 @@ async function loadSandbox(c: any) {
   return sbx;
 }
 
-/** `{mount}`: a mount id, or an absolute mount path (URL-encoded, e.g. %2Fdata). */
+/**
+ * `{mount}`: a mount id, or an absolute mount path URL-encoded as one segment
+ * (%2Fdata). The router has already decoded it once; decoding again would turn
+ * a literal '%' in a path into something else.
+ */
 function mountParam(c: any): string {
-  let m = c.req.param('mount') as string;
-  if (m.includes('%')) { try { m = decodeURIComponent(m); } catch { /* keep raw */ } }
-  return m;
+  return c.req.param('mount') as string;
 }
 
 /** Turn a failed host command into the API error the host named in `result.code`. */
@@ -447,6 +450,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const sbx = await loadSandbox(c);
     const body = await c.req.json().catch(() => ({}));
     const raw = mountParam(c);
+    if (raw.startsWith('/') && typeof body?.mount_path === 'string' && body.mount_path !== raw) {
+      return err(c, 400, 'bad_request', 'the mount path in the URL and mount_path in the body disagree');
+    }
     const mountPath = validateGuestMountPath(raw.startsWith('/') ? raw : body?.mount_path);
     if (sbx.state !== 'running' || !sbx.hostId) return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
     if (typeof body?.volume !== 'string' || !body.volume) return err(c, 400, 'bad_request', 'volume is required');

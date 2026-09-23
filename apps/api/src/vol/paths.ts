@@ -24,7 +24,9 @@ export class VolPathError extends Error {
 export function validVolumeName(name: unknown): name is string {
   if (typeof name !== 'string' || !NAME_RE.test(name)) return false;
   const lower = name.toLowerCase();
-  return !lower.startsWith('vol_') && !lower.startsWith('tmp-');
+  // 'limits' is a route (GET /v1/volumes/limits), so a volume by that name
+  // could never be read back by name.
+  return !lower.startsWith('vol_') && !lower.startsWith('tmp-') && lower !== 'limits';
 }
 
 export function validTagName(name: unknown): name is string {

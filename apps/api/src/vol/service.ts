@@ -195,7 +195,7 @@ export async function createVolume(orgId: string, opts: { name?: string | null; 
   const temporary = opts.temporary === true;
   const name = temporary ? tempVolumeName() : opts.name;
   if (!temporary && !validVolumeName(name)) {
-    throw new VolConflict(400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp-');
+    throw new VolConflict(400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
   }
   const s3 = requireS3();
   const gw = await pickGatewayHost(null);

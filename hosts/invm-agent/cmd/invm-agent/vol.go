@@ -351,8 +351,13 @@ func doVolMount(r req) resp {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
 	}
 
-	flags := uintptr(unix.MS_NOATIME)
-	data := ""
+	// nodev: a volume is shared across sandboxes, so a device node another
+	// writer put on it must not open anything here.
+	flags := uintptr(unix.MS_NOATIME | unix.MS_NODEV)
+	// discard: freed blocks reach the host as discards, which it turns into
+	// holes, so deleted data stops being uploaded and stored. The kernel drops
+	// the option on its own when the disk does not advertise discard.
+	data := "discard"
 	if r.ReadOnly {
 		// noload: a read-only view must never replay a journal, which would be
 		// a write to a disk the host serves with readonly=on.
