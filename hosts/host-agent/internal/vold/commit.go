@@ -1,0 +1,935 @@
+//go:build linux
+
+package vold
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// CommitOpts controls one explicit commit.
+type CommitOpts struct {
+	Reason string // api | pull | final | helper | flush | background
+	// WaitMerge waits for a queued side commit to be merged into head.
+	WaitMerge bool
+	// NoFreeze takes a crash-consistent epoch (the VM is gone or wedged).
+	NoFreeze bool
+	// Unmounted takes the epoch without the guest: its filesystem is
+	// cleanly unmounted, so the image needs neither a freeze nor a replay.
+	Unmounted bool
+}
+
+// CloseOpts controls Close.
+type CloseOpts struct {
+	// Discard drops uncommitted data. Without it a mount that is still dirty
+	// keeps its overlays and keeps retrying its commit with the device gone.
+	Discard bool
+}
+
+type commitWaiter struct {
+	opts CommitOpts
+	ctx  context.Context
+	done chan commitOutcome
+}
+
+type commitOutcome struct {
+	res CommitResult
+	err error
+}
+
+// Commit runs freeze, epoch switch, thaw, upload and the head CAS. It honours
+// the mount's minimum commit interval by waiting, never by failing, and
+// coalesces with commits already queued.
+func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult, error) {
+	if m.st.ReadOnly {
+		return CommitResult{}, ErrReadOnly
+	}
+	if g != nil {
+		m.d.setGuest(g)
+	}
+	w := &commitWaiter{opts: o, ctx: ctx, done: make(chan commitOutcome, 1)}
+	select {
+	case m.commitCh <- w:
+	case <-ctx.Done():
+		return CommitResult{}, ctx.Err()
+	case <-m.stopCh:
+		return CommitResult{}, ErrClosed
+	}
+	select {
+	case r := <-w.done:
+		return r.res, r.err
+	case <-ctx.Done():
+		return CommitResult{}, ctx.Err()
+	}
+}
+
+// FreezeForPause freezes the guest filesystem (held for the pause budget) and
+// switches the epoch, leaving the guest frozen. The returned func ends the
+// freeze; thawGuest=false skips the guest call when the VM is already down.
+func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (func(thawGuest bool), error) {
+	if m.st.ReadOnly {
+		return func(bool) {}, nil
+	}
+	m.freezeMu.Lock()
+	frozenGuest := false
+	if g != nil && m.hasCap(ctx, g) {
+		if err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, PauseFreezeHold); err != nil {
+			log.Printf("[vold] %s pause freeze: %v; taking a crash-consistent epoch", m.key(), err)
+		} else {
+			frozenGuest = true
+		}
+	}
+	_, err := m.switchEpoch(!frozenGuest)
+	thaw := func(thawGuest bool) {
+		defer m.freezeMu.Unlock()
+		if frozenGuest && thawGuest {
+			tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial); terr != nil {
+				log.Printf("[vold] %s thaw after pause: %v (the guest watchdog thaws it)", m.key(), terr)
+			}
+			m.lastThaw.Store(time.Now().UnixNano())
+		}
+	}
+	if err != nil {
+		thaw(true)
+		return func(bool) {}, err
+	}
+	return thaw, nil
+}
+
+// AwaitFlushed commits every frozen epoch (the final commit of a pause or a
+// stop). The guest stays wherever FreezeForPause left it.
+func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
+	if m.st.ReadOnly {
+		return CommitResult{Outcome: "noop", HeadCommitID: m.BaseRef().CommitID, Ref: ptr(m.BaseRef())}, nil
+	}
+	m.commitMu.Lock()
+	defer m.commitMu.Unlock()
+	return m.drainFrozen(ctx)
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// drainFrozen commits frozen epochs oldest first. Callers hold commitMu.
+func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
+	res := CommitResult{Outcome: "noop", HeadCommitID: m.BaseRef().CommitID}
+	for {
+		e := m.oldestFrozen()
+		if e == nil {
+			if res.Ref == nil {
+				res.Ref = ptr(m.BaseRef())
+			}
+			return res, nil
+		}
+		r, err := m.commitEpoch(ctx, e)
+		if err != nil {
+			return r, err
+		}
+		res = r
+	}
+}
+
+func (m *Mount) hasCap(ctx context.Context, g Guest) bool {
+	if c := m.caps.Load(); c != nil {
+		return slices.Contains(*c, GuestCap)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	caps, err := g.Caps(cctx, m.st.SandboxID)
+	if err != nil {
+		return false
+	}
+	m.caps.Store(&caps)
+	return slices.Contains(caps, GuestCap)
+}
+
+// freezeSwitch takes a point-in-time epoch: with the guest frozen when it can
+// freeze (a few ms of paused writes), otherwise at a write boundary.
+func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Duration, error) {
+	// A pause holds freezeMu while it waits for commitMu (AwaitFlushed); the
+	// pause already switched the epoch, so there is nothing to take here.
+	if !m.freezeMu.TryLock() {
+		return nil, 0, nil
+	}
+	defer m.freezeMu.Unlock()
+	if o.Unmounted {
+		e, err := m.switchEpoch(false)
+		return e, 0, err
+	}
+	g := m.d.guest()
+	if o.NoFreeze || g == nil || m.closed.Load() || !m.hasCap(ctx, g) {
+		e, err := m.switchEpoch(true)
+		return e, 0, err
+	}
+	t0 := time.Now()
+	if err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, CommitFreezeHold); err != nil {
+		log.Printf("[vold] %s freeze: %v; taking a crash-consistent epoch", m.key(), err)
+		e, serr := m.switchEpoch(true)
+		return e, 0, serr
+	}
+	e, err := m.switchEpoch(false)
+	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
+	cancel()
+	m.lastThaw.Store(time.Now().UnixNano())
+	pause := time.Since(t0)
+	if terr != nil {
+		log.Printf("[vold] %s thaw: %v (the guest watchdog thaws it)", m.key(), terr)
+	}
+	return e, pause, err
+}
+
+// runCommit is one full commit: drain anything frozen, then take and commit
+// a new epoch when the active one has data.
+func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (CommitResult, error) {
+	m.commitMu.Lock()
+	defer m.commitMu.Unlock()
+	res, err := m.drainFrozen(ctx)
+	if err != nil {
+		return res, err
+	}
+	ls := m.ls.Load()
+	if ls.active == nil || ls.active.bm.empty() || (onlyThawNoise(ls.active) && !o.NoFreeze && !o.Unmounted) {
+		return res, nil
+	}
+	t0 := time.Now()
+	e, pause, err := m.freezeSwitch(ctx, o)
+	if err != nil {
+		return res, err
+	}
+	if e == nil {
+		return res, nil
+	}
+	e.pause = pause
+	r, err := m.commitEpoch(ctx, e)
+	if err == nil && r.Outcome == "queued" && o.WaitMerge {
+		r, err = m.awaitMerge(ctx, r)
+	}
+	if err == nil {
+		r.DurationMs = time.Since(t0).Milliseconds()
+	}
+	return r, err
+}
+
+// commitEpoch uploads one frozen epoch and swaps the head. Retrying it after
+// a failure repeats the same work under the same commit id.
+func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error) {
+	t0 := time.Now()
+	st := m.snapshotState()
+	res := CommitResult{CommitID: e.commitID, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
+	m.setEpochState(e.id, epUploading)
+	fail := func(err error) (CommitResult, error) {
+		m.setEpochState(e.id, epFrozen)
+		m.noteFailure(err)
+		return res, err
+	}
+	if e.bm.empty() {
+		m.mergeDown(e, m.ls.Load().base)
+		_ = m.saveState()
+		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
+		return res, nil
+	}
+	cp := m.d.cfg.CP
+	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
+		return fail(ErrStoreDisabled)
+	}
+	// The intent is taken while the blocks hash locally; nothing reaches
+	// the store before it exists.
+	type intentRes struct {
+		in  Intent
+		err error
+	}
+	intentCh := make(chan intentRes, 1)
+	go func() {
+		in, err := cp.BeginIntent(ctx, IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, BaseCommitID: st.BaseCommitID})
+		intentCh <- intentRes{in, err}
+	}()
+	base := m.ls.Load().base
+	if e.crash && e.replay == nil && m.d.cfg.Journal != nil {
+		pin := &layerSet{frozen: []*epoch{e}, base: base}
+		replay, rerr := m.d.cfg.Journal.Replay(ctx, view{ls: pin, br: m}, m.d.cfg.Helper)
+		if rerr != nil {
+			<-intentCh
+			return fail(fmt.Errorf("journal replay: %w", rerr))
+		}
+		e.replay = replay
+		for u := range replay {
+			e.bm.touch(u / unitsPerBlock)
+		}
+	}
+	dirty := e.bm.dirtyBlocks()
+	stats := CommitStats{DirtyBlocks: len(dirty), PauseMs: e.pause.Milliseconds(), CrashConsistent: e.crash}
+	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil
+
+	// 1. Compose and hash every dirty block locally (into L1).
+	newMap := base.Clone()
+	if err := m.parallel(ctx, len(dirty), func(i int, buf []byte) error {
+		sha, err := m.composeBlock(ctx, e, base, dirty[i], buf)
+		if err != nil {
+			return fmt.Errorf("block %d: %w", dirty[i], err)
+		}
+		newMap.Blocks[dirty[i]] = sha
+		return nil
+	}); err != nil {
+		<-intentCh
+		return fail(err)
+	}
+	dirtySegs := map[int]bool{}
+	for _, blk := range dirty {
+		dirtySegs[int(blk/SegmentBlocks)] = true
+	}
+	desc, bodies := newMap.Describe(dirtySegs)
+	imgJSON := desc.Canonical()
+	imageSha := sum(imgJSON).String()
+	ir := <-intentCh
+	if ir.err != nil {
+		return fail(fmt.Errorf("begin intent: %w", ir.err))
+	}
+	intent := ir.in
+
+	// 2. Blocks, the map and the index go to the store at the same time: the
+	// commit is invisible until the head CAS below, so their order is free.
+	uniq := map[Sha]int64{}
+	for _, blk := range dirty {
+		if sha := newMap.Blocks[blk]; !sha.IsZero() {
+			if _, ok := uniq[sha]; !ok {
+				uniq[sha] = blk
+			}
+		}
+	}
+	type upJob struct {
+		sha Sha
+		blk int64
+	}
+	jobs := make([]upJob, 0, len(uniq))
+	for sha, blk := range uniq {
+		jobs = append(jobs, upJob{sha, blk})
+	}
+	var uploaded atomic.Int64
+	indexSha := st.BaseRef.IndexSha
+	var logical, files int64
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		errs <- m.parallel(ctx, len(jobs), func(i int, buf []byte) error {
+			up, err := m.uploadBlock(ctx, e, base, jobs[i].blk, jobs[i].sha, buf, fastAck)
+			if up {
+				uploaded.Add(1)
+			}
+			return err
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		if err := m.putSegments(ctx, st.OrgID, bodies); err != nil {
+			errs <- err
+			return
+		}
+		if err := m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, e.commitID, "image.json", imgJSON); err != nil {
+			errs <- fmt.Errorf("put image.json: %w", err)
+			return
+		}
+		_ = writeFileDurable(filepath.Join(m.d.cfg.DataDir, "images", imageSha), imgJSON)
+		errs <- nil
+	}()
+	go func() {
+		defer wg.Done()
+		// The file index, from the frozen image in userspace.
+		if imageSha == st.BaseRef.ImageSha {
+			errs <- nil
+			return
+		}
+		if m.d.cfg.Index == nil {
+			errs <- ErrNoIndexer
+			return
+		}
+		pin := &layerSet{frozen: []*epoch{e}, base: base}
+		r, err := m.d.cfg.Index.Build(ctx, IndexReq{Org: st.OrgID, VolumeID: st.VolumeID, CommitID: e.commitID,
+			Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper})
+		if err != nil {
+			errs <- fmt.Errorf("index: %w", err)
+			return
+		}
+		if err := m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, e.commitID, "index.bin", r.Root); err != nil {
+			errs <- fmt.Errorf("put index.bin: %w", err)
+			return
+		}
+		indexSha = sum(r.Root).String()
+		logical, files = r.LogicalBytes, r.FileCount
+		stats.ChangedPaths, stats.DeletedPaths = r.ChangedPaths, r.DeletedPaths
+		errs <- nil
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			return fail(err)
+		}
+	}
+	newMap.adoptSegments(desc)
+	stats.UploadedBlocks = int(uploaded.Load())
+	stats.UploadedBytes = uploaded.Load() * BlockSize
+
+	stats.DurationMs = time.Since(t0).Milliseconds()
+	resp, err := cp.SubmitCommit(ctx, CommitReq{
+		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, IntentID: intent.IntentID,
+		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
+		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Stats: stats,
+	})
+	if err != nil {
+		return fail(fmt.Errorf("submit commit: %w", err))
+	}
+	// The new image lives in the commit's own directory, even for a sub_path
+	// mount, so its ref names no derived image.
+	ref := CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}
+	if resp.Outcome == "noop" {
+		ref = st.BaseRef
+	}
+	m.mergeDown(e, newMap)
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), newMap.marshal()); err != nil {
+		log.Printf("[vold] %s persist base: %v", m.key(), err)
+	}
+	now := time.Now().UTC()
+	m.stMu.Lock()
+	if resp.Outcome != "noop" {
+		m.st.BaseCommitID = e.commitID
+		m.st.BaseRef = ref
+	}
+	m.st.LastCommitID = m.st.BaseCommitID
+	m.st.LastCommitAt = now
+	wasUnflushed := !m.st.UnflushedAt.IsZero()
+	m.st.UnflushedAt = time.Time{}
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+	m.lastErr.Store(nil)
+	go func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = cp.ReleaseIntent(rctx, intent.IntentID)
+		if wasUnflushed || m.closed.Load() {
+			m.report(rctx)
+		}
+	}()
+	res.Outcome = resp.Outcome
+	res.HeadCommitID = resp.HeadCommitID
+	res.MergeJobID = resp.MergeJobID
+	res.DurationMs = time.Since(t0).Milliseconds()
+	res.Ref = &ref
+	return res, nil
+}
+
+// composeBlock builds one dirty block (base plus the epoch's units) in buf,
+// hashes it, and keeps it warm in L1. An all-zero block is a hole.
+func (m *Mount) composeBlock(ctx context.Context, e *epoch, base *ImageMap, blk int64, buf []byte) (Sha, error) {
+	u0 := blk * unitsPerBlock
+	full := true
+	for u := u0; u < u0+unitsPerBlock; u++ {
+		if e.bm.state(u) == unitNone && e.replay[u] == nil {
+			full = false
+			break
+		}
+	}
+	if !full {
+		if sha := base.Blocks[blk]; sha.IsZero() {
+			clear(buf)
+		} else if _, err := m.d.readBlock(ctx, m.org(), sha, buf, 0, m.st.Policy.L2); err != nil {
+			return Sha{}, err
+		}
+	}
+	for u := u0; u < u0+unitsPerBlock; {
+		st := e.bm.state(u)
+		if rp := e.replay[u]; rp != nil {
+			copy(buf[(u-u0)*UnitSize:], rp)
+			u++
+			continue
+		}
+		if st == unitNone {
+			u++
+			continue
+		}
+		v := u + 1
+		for v < u0+unitsPerBlock && e.bm.state(v) == st && e.replay[v] == nil {
+			v++
+		}
+		seg := buf[(u-u0)*UnitSize : (v-u0)*UnitSize]
+		if st == unitZero {
+			clear(seg)
+		} else if _, err := e.ovl.ReadAt(seg, u*UnitSize); err != nil {
+			return Sha{}, err
+		}
+		u = v
+	}
+	if isZero(buf) {
+		return Sha{}, nil
+	}
+	sha := sum(buf)
+	if err := m.d.l1.Insert(m.org(), sha.String(), buf); err != nil {
+		log.Printf("[vold] %s l1 insert: %v", m.key(), err)
+	}
+	return sha, nil
+}
+
+// uploadBlock stores one composed block: from L1, or composed again from the
+// still-frozen epoch if L1 dropped it. With fast ack the block is acknowledged
+// once it sits on L1 and the L2, and its S3 PUT follows behind.
+func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk int64, sha Sha, buf []byte, fastAck bool) (bool, error) {
+	org, h := m.org(), sha.String()
+	if _, err := m.d.l1.ReadAt(ctx, org, h, buf, 0, func(context.Context) ([]byte, error) { return nil, errRecompose }); err != nil {
+		got, cerr := m.composeBlock(ctx, e, base, blk, buf)
+		if cerr != nil {
+			return false, cerr
+		}
+		if got != sha {
+			return false, fmt.Errorf("block %d changed while frozen", blk)
+		}
+	}
+	if fastAck {
+		lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := m.d.cfg.L2.PutProducer(lctx, h, EncodeEnvelope(buf))
+		cancel()
+		if err == nil && m.d.queueFastAck(org, h, append([]byte(nil), buf...)) {
+			return true, nil
+		}
+	}
+	_, up, err := m.d.cfg.Store.Put(ctx, org, buf)
+	return up, err
+}
+
+var errRecompose = errors.New("vold: block left L1; composing it again")
+
+// commitBlock composes and stores one block.
+func (m *Mount) commitBlock(ctx context.Context, e *epoch, base *ImageMap, blk int64, buf []byte, fastAck bool) (Sha, bool, error) {
+	sha, err := m.composeBlock(ctx, e, base, blk, buf)
+	if err != nil || sha.IsZero() {
+		return sha, false, err
+	}
+	up, err := m.uploadBlock(ctx, e, base, blk, sha, buf, fastAck)
+	return sha, up, err
+}
+
+// parallel runs fn over n items on up to Parallelism workers, each with its
+// own 1 MiB buffer, and returns the first error.
+func (m *Mount) parallel(ctx context.Context, n int, fn func(i int, buf []byte) error) error {
+	if n == 0 {
+		return nil
+	}
+	workers := min(m.d.cfg.Parallelism, n)
+	work := make(chan int)
+	errc := make(chan error, 1)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, BlockSize)
+			for i := range work {
+				if err := fn(i, buf); err != nil {
+					select {
+					case errc <- err:
+					default:
+					}
+				}
+			}
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		work <- i
+	}
+	close(work)
+	wg.Wait()
+	select {
+	case err := <-errc:
+		return err
+	default:
+		return ctx.Err()
+	}
+}
+
+func (m *Mount) putSegments(ctx context.Context, org string, bodies map[int][]byte) error {
+	var wg sync.WaitGroup
+	errc := make(chan error, len(bodies))
+	for _, b := range bodies {
+		wg.Add(1)
+		go func(b []byte) {
+			defer wg.Done()
+			if _, err := m.d.cfg.Objects.PutMap(ctx, org, b); err != nil {
+				errc <- fmt.Errorf("put map segment: %w", err)
+				return
+			}
+			_ = writeFileDurable(filepath.Join(m.d.cfg.DataDir, "maps", sum(b).String()), b)
+		}(b)
+	}
+	wg.Wait()
+	close(errc)
+	return <-errc
+}
+
+// awaitMerge long-polls the control plane until a queued side commit has been
+// merged into head, and returns the merge's result.
+func (m *Mount) awaitMerge(ctx context.Context, r CommitResult) (CommitResult, error) {
+	cp := m.d.cfg.CP
+	for {
+		hr, err := cp.AwaitHead(ctx, m.st.MountID, r.MergeJobID, 30*time.Second)
+		if err != nil {
+			if ctx.Err() != nil {
+				return r, ctx.Err()
+			}
+			time.Sleep(time.Second)
+			continue
+		}
+		switch hr.JobState {
+		case "done":
+			out := r
+			out.Outcome = "merged"
+			out.HeadCommitID = hr.Head.CommitID
+			if hr.JobResult != nil {
+				out.Overwritten = hr.JobResult.Overwritten
+				out.Skipped = hr.JobResult.Skipped
+				out.OverwrittenCount = hr.JobResult.OverwrittenCount
+			}
+			return out, nil
+		case "failed":
+			return r, &CodedError{Code: "commit_failed", Msg: "merge failed", Retryable: true}
+		}
+	}
+}
+
+func (m *Mount) snapshotState() mountState {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	st := m.st
+	st.Epochs = append([]epochRec(nil), m.st.Epochs...)
+	return st
+}
+
+func (m *Mount) setEpochState(id int, state string) {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	for i := range m.st.Epochs {
+		if m.st.Epochs[i].E == id {
+			m.st.Epochs[i].State = state
+		}
+	}
+	_ = m.saveStateLocked()
+}
+
+// noteFailure records a failed commit; after 60 s the mount is reported
+// unflushed, and after 15 min it alerts.
+func (m *Mount) noteFailure(err error) {
+	s := err.Error()
+	m.lastErr.Store(&s)
+	m.stMu.Lock()
+	if m.st.UnflushedAt.IsZero() {
+		m.st.UnflushedAt = time.Now()
+		_ = m.saveStateLocked()
+	}
+	since := time.Since(m.st.UnflushedAt)
+	m.stMu.Unlock()
+	log.Printf("[vold] %s commit failed (%s unflushed): %v", m.key(), since.Round(time.Second), err)
+	if since > time.Minute {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			m.report(ctx)
+		}()
+	}
+	if since > 15*time.Minute && m.d.cfg.Alert != nil {
+		m.d.cfg.Alert(fmt.Errorf("volume mount %s unflushed for %s: %w", m.st.MountID, since.Round(time.Minute), err),
+			map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
+	}
+}
+
+// report tells the control plane where the mount stands.
+func (m *Mount) report(ctx context.Context) {
+	if m.d.cfg.CP == nil {
+		return
+	}
+	s := m.Stats()
+	r := MountReport{DirtyBytes: s.DirtyBytes, LastCommitID: s.LastCommitID, Error: s.LastError}
+	if len(r.Error) > 1000 {
+		r.Error = r.Error[:1000]
+	}
+	if !s.LastCommitAt.IsZero() {
+		r.LastCommitAt = s.LastCommitAt.UTC().Format(time.RFC3339Nano)
+	}
+	switch {
+	case s.Unflushed:
+		r.State = "unflushed"
+	case s.Closed:
+		r.State = "unmounted"
+	default:
+		r.State = "mounted"
+	}
+	if err := m.d.cfg.CP.ReportMount(ctx, m.st.MountID, r); err != nil {
+		log.Printf("[vold] %s report %s: %v", m.key(), r.State, err)
+	}
+}
+
+// ---- cadence ----
+
+func (m *Mount) startLoop() {
+	m.stopCh = make(chan struct{})
+	m.stopOnce = &sync.Once{}
+	m.loopDone = make(chan struct{})
+	go m.loop()
+}
+
+func (m *Mount) closeStop() { m.stopOnce.Do(func() { close(m.stopCh) }) }
+
+func (m *Mount) stopLoop() {
+	m.closeStop()
+	<-m.loopDone
+}
+
+// loop is the per-mount commit scheduler. One commit runs at a time; flushes,
+// explicit requests and the background timer all coalesce into it.
+//
+//   - background: every policy.backgroundMs while dirty;
+//   - flush: at max(now+200ms, lastStart+minInterval), which makes `sync`
+//     commit within about 200 ms when idle;
+//   - explicit: as soon as minInterval allows (waiting, never failing);
+//   - failed epochs retry with backoff 1 s, 2 s, ... capped at 30 s.
+func (m *Mount) loop() {
+	defer close(m.loopDone)
+	if m.st.ReadOnly {
+		<-m.stopCh
+		return
+	}
+	var (
+		lastStart time.Time
+		waiters   []*commitWaiter
+		flushAt   time.Time
+		retryAt   time.Time
+		backoff   time.Duration
+	)
+	bgEvery := func() time.Duration {
+		if ms := m.st.Policy.BackgroundMs; ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+		return 5 * time.Second
+	}
+	minInterval := func() time.Duration { return time.Duration(max(m.st.Policy.MinIntervalMs, 0)) * time.Millisecond }
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			for _, w := range waiters {
+				w.done <- commitOutcome{err: ErrClosed}
+			}
+			return
+		case <-m.d.ctx.Done():
+			return
+		case w := <-m.commitCh:
+			waiters = append(waiters, w)
+		case <-m.flushCh:
+			at := time.Now().Add(200 * time.Millisecond)
+			if next := lastStart.Add(minInterval()); next.After(at) {
+				at = next
+			}
+			if flushAt.IsZero() || at.Before(flushAt) {
+				flushAt = at
+			}
+		case <-tick.C:
+		}
+		now := time.Now()
+		ls := m.ls.Load()
+		pending := len(ls.frozen) > 0
+		activeDirty := ls.active != nil && !ls.active.bm.empty()
+		// A thaw rewrites the superblock, so every commit leaves that unit
+		// behind in the new epoch. Only more than that is worth a commit.
+		realDirty := activeDirty && !onlyThawNoise(ls.active)
+		if m.closed.Load() && len(waiters) == 0 && m.isClean() {
+			m.closeStop()
+			m.d.retire(m)
+			return
+		}
+		due := false
+		reason := "background"
+		o := CommitOpts{NoFreeze: m.closed.Load()}
+		switch {
+		case len(waiters) > 0 && now.After(lastStart.Add(minInterval())):
+			due, reason = true, waiters[0].opts.Reason
+			for _, w := range waiters {
+				o.WaitMerge = o.WaitMerge || w.opts.WaitMerge
+				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
+				o.Unmounted = o.Unmounted || w.opts.Unmounted
+			}
+		case pending && !retryAt.IsZero() && now.After(retryAt):
+			due, reason = true, "retry"
+		case pending && retryAt.IsZero():
+			due, reason = true, "pending"
+		case !flushAt.IsZero() && now.After(flushAt) && realDirty:
+			due, reason = true, "flush"
+		case realDirty && now.After(lastStart.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):
+			due = true
+		}
+		if !due {
+			if !flushAt.IsZero() && !activeDirty {
+				flushAt = time.Time{}
+			}
+			continue
+		}
+		lastStart = now
+		flushAt = time.Time{}
+		batch := waiters
+		waiters = nil
+		ctx, cancel := context.WithTimeout(m.d.ctx, 10*time.Minute)
+		res, err := m.runCommit(ctx, o)
+		cancel()
+		if err != nil {
+			backoff = min(max(2*backoff, time.Second), 30*time.Second)
+			retryAt = time.Now().Add(backoff)
+			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, backoff)
+		} else {
+			backoff, retryAt = 0, time.Time{}
+		}
+		for _, w := range batch {
+			w.done <- commitOutcome{res: res, err: err}
+		}
+		if err == nil && m.closed.Load() && m.isClean() {
+			m.closeStop()
+			m.d.retire(m)
+			return
+		}
+	}
+}
+
+// onlyThawNoise reports whether an epoch holds nothing but the superblock
+// write ext4 makes when it thaws (unit 0 of the image).
+func onlyThawNoise(e *epoch) bool {
+	return e.bm.setUnits.Load() == 1 && e.bm.state(0) != unitNone
+}
+
+// isClean reports whether nothing is left to commit. The superblock write of
+// the last thaw alone does not count: the committed image is the frozen one.
+func (m *Mount) isClean() bool {
+	ls := m.ls.Load()
+	return len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active))
+}
+
+// Close stops the device. A clean (or discarded) mount's state is removed;
+// a dirty one keeps its overlays and its commit loop until it flushes.
+func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
+	if m.closed.Swap(true) {
+		return nil
+	}
+	var err error
+	if m.dev != nil {
+		err = m.dev.Stop()
+		m.dev = nil
+	}
+	if m.device.NodePath != "" {
+		_ = os.Remove(m.device.NodePath)
+	}
+	m.stMu.Lock()
+	m.st.Closed = true
+	m.st.DevID = -1
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+	if o.Discard || m.st.ReadOnly || m.isClean() {
+		m.stopLoop()
+		m.d.retire(m)
+		return err
+	}
+	log.Printf("[vold] %s closed with uncommitted data; it keeps retrying its commit", m.key())
+	return err
+}
+
+// retire forgets a mount and removes its state once no reader can reach it.
+func (d *Daemon) retire(m *Mount) {
+	m.retireOnce.Do(func() { d.retireOnce(m) })
+}
+
+func (d *Daemon) retireOnce(m *Mount) {
+	d.mu.Lock()
+	if d.mounts[m.key()] == m {
+		delete(d.mounts, m.key())
+	}
+	d.mu.Unlock()
+	m.lsMu.Lock()
+	cur := m.ls.Load()
+	m.publish(&layerSet{base: cur.base})
+	m.lsMu.Unlock()
+	// Out of the way at once, so a new mount of the same generation can take
+	// the directory while readers of this one drain.
+	dir := m.dir
+	gone := fmt.Sprintf("%s.retired.%d", dir, time.Now().UnixNano())
+	if err := os.Rename(dir, gone); err != nil {
+		gone = ""
+	}
+	m.drainRetired(func() {
+		if cur.active != nil {
+			cur.active.close()
+		}
+		for _, e := range cur.frozen {
+			e.close()
+		}
+		if gone != "" {
+			_ = os.RemoveAll(gone)
+		}
+		if rest, _ := os.ReadDir(filepath.Dir(dir)); len(rest) == 0 {
+			_ = os.Remove(filepath.Dir(dir))
+		}
+	})
+}
+
+// Orphan re-labels a dirty closed mount as an orphan: its sandbox is gone,
+// and its remaining commit goes through the merge path like any side commit.
+func (m *Mount) Orphan() {
+	m.stMu.Lock()
+	m.st.Orphan = true
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+}
+
+func (d *Daemon) setGuest(g Guest) {
+	d.mu.Lock()
+	if d.cfg.Guest == nil {
+		d.cfg.Guest = g
+	}
+	d.mu.Unlock()
+}
+
+func (d *Daemon) guest() Guest {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.Guest
+}
+
+// dirtyExtents are the ranges this epoch changed: its written and zeroed
+// units plus whatever a journal replay rewrote.
+func (e *epoch) dirtyExtents() []Extent {
+	ex := e.bm.dirtyExtents()
+	if len(e.replay) == 0 {
+		return ex
+	}
+	seen := map[int64]bool{}
+	for _, x := range ex {
+		for u := x.Off / UnitSize; u < (x.Off+x.Len)/UnitSize; u++ {
+			seen[u] = true
+		}
+	}
+	for u := range e.replay {
+		if !seen[u] {
+			ex = append(ex, Extent{Off: u * UnitSize, Len: UnitSize})
+		}
+	}
+	sort.Slice(ex, func(i, j int) bool { return ex[i].Off < ex[j].Off })
+	return ex
+}

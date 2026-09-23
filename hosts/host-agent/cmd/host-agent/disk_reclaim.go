@@ -25,6 +25,7 @@ package main
 // skip and log. No new env knobs — the one threshold is hardcoded inline.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -327,8 +328,15 @@ func reclaimUnderDiskPressure() {
 		log.Printf("[disk-reclaim] pushed stop-snap eviction freed %d MiB logical across %d sandbox(es)", freed>>20, n)
 	}
 	sweepOrphanSnapStaging()
+	// 0.5) The volume block cache (vol-blocks/) is a true per-block LRU, every
+	//      block of it is in S3, and it refills lazily on the next read, so half
+	//      of it goes before any template or chunk. Never vold's overlays: those
+	//      hold uncommitted data.
+	if freed := volEvictL1UnderPressure(); freed > 0 {
+		log.Printf("[disk-reclaim] volume block cache eviction freed %d MiB", freed>>20)
+	}
 	if now, ok := dataDiskUsedPct(); ok && now < diskPressureHighWaterPct {
-		log.Printf("[disk-reclaim] disk at %d%% after stop-snap eviction — chunk cache and templates left alone", now)
+		log.Printf("[disk-reclaim] disk at %d%% after stop-snap and volume-cache eviction — chunk cache and templates left alone", now)
 		return
 	}
 
@@ -548,6 +556,23 @@ func evictColdChunks() int64 {
 		if n > 0 {
 			log.Printf("[cold-evict] age>%s: evicted %d chunks (%d MiB)", age, n, bytes>>20)
 		}
+	}
+	return freed
+}
+
+// volEvictL1UnderPressure halves the volume daemon's block cache. Returns bytes
+// freed (0 when volumes are off on this host).
+func volEvictL1UnderPressure() int64 {
+	c := volClient()
+	if c == nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	freed, err := c.EvictL1(ctx, volL1Bytes.Load()/2)
+	if err != nil {
+		log.Printf("[disk-reclaim] volume block cache eviction: %v", err)
+		return 0
 	}
 	return freed
 }

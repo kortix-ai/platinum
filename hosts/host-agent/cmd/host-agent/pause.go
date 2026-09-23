@@ -724,6 +724,9 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 		token = captureToken[0]
 	}
 	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+	// Volume mounts: the final commit while the guest can still freeze. The
+	// next start cold-boots, so it mounts head; no vol-meta.json is kept.
+	volFinalCommit(sandboxID, true)
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	// Defensive spec fallback: a vmEntry rebuilt by recovery can carry
 	// cpu/ramMb 0 (older entryFromDisk didn't parse them from CH info).
@@ -746,6 +749,7 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 		return err
 	}
 	stopVMKeepDisk(sandboxID)
+	volCloseAll(sandboxID, false)
 	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
 	// A PRIOR full stop may have uploaded snap refs to S3 and persisted the
 	// pointers in the CP DB. This stop produced NO memory image, so those
@@ -810,6 +814,9 @@ func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
 		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
 	}
 	stopVMKeepDisk(sandboxID)
+	// The VMM is gone: a crash-consistent final commit (no guest freeze; the
+	// journal is replayed in userspace), then the devices close.
+	volFinalCommitAndClose(sandboxID, false, false)
 	if metaErr != nil {
 		_ = os.RemoveAll(snapDir)
 		log.Printf("[host-agent] sandbox %s: %s; torn down with NO stop snapshot (disk-only meta: %v)", sandboxID, reason, metaErr)
@@ -1206,6 +1213,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return out, err
 	}
 
+	// Volume mounts first: freeze each one's filesystem and switch its epoch,
+	// held through the pause and snapshot, so the memory image and the final
+	// commit are the same point in time.
+	volPause := volQuiesceForPause(sandboxID)
 	// I/O QUIESCE GATE (2026-09-17, sbx_01M2KN2… on prod ams-3; the full account
 	// is in stop_quiesce.go). Freeze the guest's root filesystem so the pause
 	// finds its block queue empty: a request in flight at snapshot time is a
@@ -1226,6 +1237,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// thaw, or the guest's writes stay blocked until its own watchdog fires.
 	resumeVM := func() ([]byte, error) {
 		out, err := chRemote(30*time.Second, "resume")
+		volPause.thaw()
 		if fsFrozen {
 			if terr := thawGuestFS(sandboxID); terr != nil {
 				log.Printf("[host-agent] sandbox %s: fs_thaw after an abandoned stop snapshot failed (%v); the guest's own %dms watchdog thaws it", sandboxID, terr, stopFreezeHoldMs)
@@ -1293,6 +1305,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
 	stopVMKeepDisk(sandboxID)
+	// The final commit of every frozen volume epoch, vol-meta.json for the
+	// resume, and the devices closed. Before the stop-snap upload below, which
+	// carries vol-meta.json to whichever host resumes it.
+	volPause.finish(snapDir)
 	// Full snapshot taken (either a cold-booted VM, or an ondemand restore
 	// whose prefault CONFIRMED full residency) — the new stop-snap is
 	// complete and canonical, so memory provenance resets here too.
@@ -1808,6 +1824,24 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if err := json.Unmarshal(mb, &meta); err != nil {
 		return "", err
 	}
+	// Volume mounts of a memory image reopen at the same node paths before CH
+	// restores. One whose final commit failed on another host cannot be paired
+	// with this image here, so the start cold-boots on head instead.
+	if !meta.DiskOnly {
+		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cold, verr := volPrepareForRestore(vctx, sandboxID, snapDir)
+		vcancel()
+		if verr != nil {
+			return "", fmt.Errorf("volume mounts: %w", verr)
+		}
+		if cold {
+			log.Printf("[host-agent] sandbox %s: a volume mount's final commit never landed and its overlay is on another host; cold-booting on head (memory image discarded)", sandboxID)
+			if perr := postGuestStateEvent(sandboxID, "volume-unflushed-cold-boot", ""); perr != nil {
+				log.Printf("[host-agent] sandbox %s: could not report the discarded memory image: %v", sandboxID, perr)
+			}
+			meta.DiskOnly = true
+		}
+	}
 
 	// Rotate ch.log one-deep before this session spawns its CH. The log is
 	// opened O_APPEND across CH sessions in the same jailDir, so a stale
@@ -1853,17 +1887,27 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		if cid < 3 || cid > 99999999 {
 			cid = uint32(100 + rand.Int31n(1000000))
 		}
+		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		verr := volPrepareBoot(vctx, sandboxID, volTakeStart(sandboxID))
+		vcancel()
+		if verr != nil {
+			_ = os.Rename(src, live)
+			return "", fmt.Errorf("disk-only resume: %w", verr)
+		}
 		timing.begin("disk_only_boot")
 		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, egress)
 		if err != nil {
+			volAbortBoot(sandboxID)
 			_ = os.Rename(src, live) // restore the disk for a retry
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
 		}
 		timing.begin("guest_ready")
 		if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
 			stopVMKeepDisk(sandboxID)
+			volAbortBoot(sandboxID)
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
 		}
+		volAfterBoot(context.Background(), sandboxID)
 		_ = os.Remove(src)
 		// (Cold boot = fully-resident memory. startVM already reset the ondemand
 		// provenance for us — it owns that invariant for every cold-boot path.)
@@ -2070,6 +2114,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			log.Printf("[host-agent] sandbox %s: guest fs thawed after resume (snapshot was I/O-quiescent)", sandboxID)
 		}
 	}
+	volAfterRestore(sandboxID, snapDir)
 	guestSyncClock(sandboxID)
 	// Off the critical path. This is a best-effort keepalive against the CH-v52
 	// post-restore virtio-net RX stall: it dials and launches immediately either

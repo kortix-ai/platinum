@@ -1,0 +1,143 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"syscall"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+// The volume daemon stores, indexes and journal-replays through the shared
+// image primitives in internal/volimg, the same code the gateway uses, so
+// both writers apply one set of uploader rules and one index format.
+
+// volObjects adapts a volimg store to the daemon's ObjectStore.
+type volObjects struct{ st volimg.BlockStore }
+
+func (o volObjects) PutMap(ctx context.Context, org string, raw []byte) (string, error) {
+	sha, _, err := o.st.PutMeta(ctx, volimg.KindMaps, org, raw)
+	return sha, err
+}
+
+func (o volObjects) GetMap(ctx context.Context, org, sha string) ([]byte, error) {
+	return o.st.GetMeta(ctx, volimg.KindMaps, org, sha)
+}
+
+func (o volObjects) PutCommitFile(ctx context.Context, org, volumeID, commitID, name string, body []byte) error {
+	return o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body)
+}
+
+func (o volObjects) GetRefFile(ctx context.Context, org, volumeID string, ref vold.CommitRef, name string) ([]byte, error) {
+	return o.st.GetFile(ctx, volimg.RefDir(org, volumeID, volimgRef(ref))+"/"+name)
+}
+
+func volimgRef(r vold.CommitRef) volimg.CommitRef {
+	return volimg.CommitRef{CommitID: r.CommitID, ImageSha: r.ImageSha, IndexSha: r.IndexSha, SizeBytes: r.SizeBytes, SubPath: r.SubPath}
+}
+
+// volImageIO lets pt-volfs read a frozen image; the index build never writes.
+type volImageIO struct {
+	ctx context.Context
+	img vold.ImageView
+}
+
+func (v volImageIO) ReadAt(p []byte, off int64) (int, error) {
+	if err := v.img.ReadAt(v.ctx, p, off); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (v volImageIO) WriteAt(p []byte, off int64) (int, error) { return 0, syscall.EROFS }
+
+// volScratchIO lets pt-volfs replay a journal into a scratch overlay.
+type volScratchIO struct {
+	ctx context.Context
+	sc  *vold.Scratch
+}
+
+func (v volScratchIO) ReadAt(p []byte, off int64) (int, error) {
+	if err := v.sc.ReadAt(v.ctx, p, off); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
+	if err := v.sc.WriteAt(v.ctx, p, off); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// volIndexer builds a commit's file index: pt-volfs reads the changed inodes
+// of the frozen image in userspace, and the index writer rewrites only the
+// pages they touch.
+type volIndexer struct{ st volimg.BlockStore }
+
+func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResult, error) {
+	var base *volimg.Index
+	if r.Base.IndexSha == "" {
+		base = volimg.EmptyIndex(x.st, r.Org)
+	} else {
+		b, err := volimg.LoadIndex(ctx, x.st, r.Org, r.VolumeID, volimgRef(r.Base))
+		if err != nil {
+			return vold.IndexResult{}, fmt.Errorf("base index: %w", err)
+		}
+		base = b
+	}
+	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: r.Helper}, volImageIO{ctx: ctx, img: r.Image})
+	if err != nil {
+		return vold.IndexResult{}, err
+	}
+	defer fs.Close()
+	bs := uint64(fs.Info.BlockSize)
+	if bs == 0 {
+		return vold.IndexResult{}, errors.New("pt-volfs reported no block size")
+	}
+	seen := map[uint64]bool{}
+	var blocks []uint64
+	for _, e := range r.Dirty {
+		for b := uint64(e.Off) / bs; b*bs < uint64(e.Off+e.Len); b++ {
+			if !seen[b] {
+				seen[b] = true
+				blocks = append(blocks, b)
+			}
+		}
+	}
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+	ops, stats, err := volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID)
+	if err != nil {
+		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
+	}
+	idx, err := volimg.WriteIndex(ctx, x.st, r.Org, base, ops)
+	if err != nil {
+		return vold.IndexResult{}, fmt.Errorf("write index: %w", err)
+	}
+	sfs, err := fs.StatFS()
+	if err != nil {
+		return vold.IndexResult{}, err
+	}
+	return vold.IndexResult{Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
+		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}, nil
+}
+
+// volJournal replays the ext4 journal of an epoch taken without a guest
+// freeze, into a scratch overlay the commit publishes with it.
+type volJournal struct{}
+
+func (volJournal) Replay(ctx context.Context, img vold.ImageView, helper string) (map[int64][]byte, error) {
+	sc := vold.NewScratch(img)
+	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true}, volScratchIO{ctx: ctx, sc: sc})
+	if err != nil {
+		return nil, err
+	}
+	if err := fs.Close(); err != nil {
+		return nil, err
+	}
+	return sc.Units(), nil
+}

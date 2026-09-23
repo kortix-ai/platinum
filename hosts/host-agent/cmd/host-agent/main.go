@@ -696,6 +696,12 @@ func acquireSingletonLock() {
 }
 
 func main() {
+	// The volume daemon is this binary run as a child of the agent; see
+	// vol_daemon.go. It must not take the agent's singleton lock.
+	if len(os.Args) > 1 && os.Args[1] == voldSubcommand {
+		runVoldChild()
+		return
+	}
 	// One-shot CAS chunk GC. Runs WITHOUT the singleton lock / server so an
 	// operator can invoke it alongside the live agent:
 	//   host-agent --cas-gc-dryrun   (report orphaned chunks, delete nothing)
@@ -969,6 +975,10 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	// 1.505. Volumes: adopt (or start) the volume daemon, which recovers every
+	// mount's device, and re-open the in-guest helper sockets of the VMs just
+	// recovered. Before pollLoop, so no volume command runs ahead of it.
+	volStartup(ctx)
 	// 1.51. Re-apply the canonical egress policy to every VM we just recovered.
 	//
 	// nft rules are KERNEL state and survive an agent restart; proxyReg and the
@@ -1686,6 +1696,16 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
+			// Volumes: unconditional, a missing field reads as 0 (same discipline
+			// as casTrashV). The CP places mounts and gateways only on volV>=1
+			// hosts whose fingerprint matches the volume's storage.
+			body["volV"] = volAdvertisedV()
+			if fp := volConfigFingerprint(); fp != "" {
+				body["volConfigFingerprint"] = fp
+			} else {
+				body["volConfigFingerprint"] = nil
+			}
+			body["volL1Bytes"] = volL1Bytes.Load()
 			body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
 			// Which executors this host can run, for the CP's placement gate.
 			// Unconditional, same discipline as secretsV and casTrashV above: a
@@ -1981,6 +2001,8 @@ func heartbeatLoop(ctx context.Context) {
 					// malformed/transient CP response must never replace a working
 					// topology, and expiry naturally returns this path to static/S3.
 					log.Printf("[host-agent] regional cache: rejected heartbeat topology: %v", err)
+				} else {
+					volNoteL2Topology(*resp.RegionalCacheConfig)
 				}
 			}
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
@@ -2534,6 +2556,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// The Worker this cell serves: its folder under the org prefix.
 			// Absent (older CP, or a cell created without one) means the org root.
 			Worker string `json:"worker,omitempty"`
+			// Volume mounts: opened before the boot, attached as disks, and
+			// mounted in the guest once it answers (vol_attach.go).
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -2587,6 +2612,14 @@ func handle(ctx context.Context, c hostCommand) {
 			envVarsMu.Lock()
 			pendingEnvVars[p.SandboxID] = env
 			envVarsMu.Unlock()
+		}
+		// Volume devices open before the first boot attempt; every attempt's
+		// startVM attaches them (vol_attach.go).
+		if err := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); err != nil {
+			errMsg = fmt.Sprintf("sandbox.create: %v", err)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			clearPendingEnv(p.SandboxID)
+			break
 		}
 		// Cold-boot the guest, retrying the WHOLE VM bring-up if it doesn't reach
 		// vsock-ready in time. The retry is a backstop for a transient cause of
@@ -2656,10 +2689,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// retried attempt would boot env-less → daemon 503s forever, never ready).
 		clearPendingEnv(p.SandboxID)
 		if err != nil {
+			volAbortBoot(p.SandboxID)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
+			volAfterBoot(ctx, p.SandboxID)
 			// Finish a create-time transform policy: the nft half was in force
 			// before the guest booted, but importing the MITM authority into
 			// its trust store needs an agent to talk to. Synchronous on purpose
@@ -2669,6 +2704,7 @@ func handle(ctx context.Context, c hostCommand) {
 			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
+			volAbortBoot(p.SandboxID)
 			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
 			if bootDiag != "" {
 				errMsg = bootDiag // a kernel-panic-at-init cause beats the generic timeout
@@ -2737,7 +2773,15 @@ func handle(ctx context.Context, c hostCommand) {
 		// L2 (see l2iso.go). Placed above the refusal-free part of the teardown
 		// so a later failure cannot leave it behind.
 		releaseCellS3Identity(p.SandboxID)
+		// Final commit of every volume mount while the guest can still freeze.
+		// A failed one keeps its overlay and keeps retrying through the merge
+		// path; the delete itself goes on.
+		vmsMu.Lock()
+		_, volGuestAlive := vms[p.SandboxID]
+		vmsMu.Unlock()
+		volFinalCommit(p.SandboxID, volGuestAlive)
 		stopVM(p.SandboxID)
+		volCloseAll(p.SandboxID, true)
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
 		// (its VCPU is gone; only disk remains), so teardownVM early-returns and
@@ -3992,8 +4036,13 @@ func handle(ctx context.Context, c hostCommand) {
 			Cpu      int    `json:"cpu,omitempty"`
 			RamMb    int    `json:"ramMb,omitempty"`
 			VsockCid uint32 `json:"vsockCid,omitempty"`
+			// Volume mounts at head, for a start that cold-boots. A memory
+			// resume reopens the mounts its vol-meta.json names instead.
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		volStashStart(p.SandboxID, volParseMounts(p.VolMounts))
+		defer volTakeStart(p.SandboxID)
 		// Cell storage on the RESUME path, and it matters most when this host has
 		// never seen the sandbox before — the cross-host case the comment below
 		// already handles for the disk bytes but not for the credential.
@@ -4606,6 +4655,10 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	default:
+		if res, msg, ok := handleVolCommand(ctx, c); ok {
+			result, errMsg = res, msg
+			break
+		}
 		errMsg = "unknown op: " + c.Op
 	}
 
@@ -5054,6 +5107,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
 	}
 	diskArgs := []string{diskSpec(overlayPath)}
+	// Volume disks follow the rootfs (and the guest finds them by serial, not
+	// by vd letter). Only a cold boot that opened them carries any.
+	diskArgs = append(diskArgs, volDiskSpecs(sandboxID, blkQueues)...)
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
 	// Serial console. Default is "null" (a DRAINING sink), NOT "off". The guest
@@ -7287,6 +7343,20 @@ func prepareJailForCopy(sandboxID, jailDir string) (excludes []string, err error
 	if _, statErr := os.Lstat(jailDir); os.IsNotExist(statErr) {
 		return nil, nil
 	}
+	// Volume block nodes and the volume helper socket are this host's view of
+	// devices the volume daemon serves; volume data travels through its own
+	// commits, never with the jail.
+	var volExcludes []string
+	for _, name := range []string{"vol", filepath.Base(volHelperSocket(sandboxID))} {
+		if _, statErr := os.Lstat(filepath.Join(jailDir, name)); statErr == nil {
+			volExcludes = append(volExcludes, name)
+		}
+	}
+	excludes, err = prepareJailForCopyRestore(sandboxID, jailDir)
+	return append(volExcludes, excludes...), err
+}
+
+func prepareJailForCopyRestore(sandboxID, jailDir string) (excludes []string, err error) {
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		return nil, fmt.Errorf("recover interrupted stop snapshot restore: %w", err)
 	}

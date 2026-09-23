@@ -1,0 +1,583 @@
+package volimg
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+)
+
+// Kind is a content-addressed namespace under P/vol/<org>/.
+type Kind string
+
+const (
+	KindBlocks Kind = "blocks"
+	KindMaps   Kind = "maps"
+	KindIdx    Kind = "idx"
+)
+
+// ErrNotFound is returned when an object is in none of org, trash, _platform.
+var ErrNotFound = errors.New("volimg: object not found")
+
+// BlockStore is the storage surface vold and the gateway share. Get, Put and
+// Has address image blocks; the Meta calls address map segments and index
+// pages; the File calls address the per-commit files (image.json, index.bin)
+// by key relative to P/vol/.
+//
+// Put hashes raw itself. An all-zero block is a hole and is never stored:
+// Put returns the zero sha as "" with uploaded=false. Byte slices returned by
+// the Get calls may be shared with a cache and must not be modified.
+type BlockStore interface {
+	Get(ctx context.Context, org, sha string) ([]byte, error)
+	Put(ctx context.Context, org string, raw []byte) (sha string, uploaded bool, err error)
+	Has(ctx context.Context, org, sha string) (bool, error)
+
+	GetMeta(ctx context.Context, kind Kind, org, sha string) ([]byte, error)
+	PutMeta(ctx context.Context, kind Kind, org string, raw []byte) (sha string, uploaded bool, err error)
+	// Claim makes an existing block count as referenced now (claim-on-dedup)
+	// without the caller holding its bytes, restoring it from trash or
+	// _platform into the org namespace when needed.
+	Claim(ctx context.Context, org, sha string) error
+
+	GetFile(ctx context.Context, key string) ([]byte, error)
+	PutFile(ctx context.Context, key string, body []byte) error
+}
+
+// S3Config configures S3Store.
+type S3Config struct {
+	Client      *minio.Client
+	Bucket      string
+	Root        string // "P/vol" (no trailing slash)
+	Parallelism int    // in-flight requests across the host; default 64
+	CacheBytes  int64  // decoded meta cache (maps, idx, files); default 256 MiB
+	BlockCache  int64  // decoded block cache; default 256 MiB, 0 keeps the default, <0 disables
+}
+
+// S3Store implements BlockStore on S3 with the section 3 uploader rules.
+type S3Store struct {
+	mc     *minio.Client
+	bucket string
+	root   string
+	sem    chan struct{}
+
+	knownMu sync.Mutex
+	known   map[knownKey]time.Time
+
+	meta   *lru
+	blocks *lru
+}
+
+type knownKey struct {
+	org string
+	sha SHA
+}
+
+const (
+	dedupRefreshAge = 24 * time.Hour
+	knownTTL        = 12 * time.Hour
+	knownMax        = 2 << 20
+	hedgeAfter      = 250 * time.Millisecond
+	getTimeout      = 20 * time.Second
+	putTimeout      = 60 * time.Second
+	statTimeout     = 5 * time.Second
+)
+
+// NewS3Store builds a store over an existing minio client.
+func NewS3Store(cfg S3Config) *S3Store {
+	if cfg.Parallelism <= 0 {
+		cfg.Parallelism = 64
+	}
+	if cfg.CacheBytes <= 0 {
+		cfg.CacheBytes = 256 << 20
+	}
+	bc := cfg.BlockCache
+	if bc == 0 {
+		bc = 256 << 20
+	}
+	s := &S3Store{
+		mc:     cfg.Client,
+		bucket: cfg.Bucket,
+		root:   cfg.Root,
+		sem:    make(chan struct{}, cfg.Parallelism),
+		known:  map[knownKey]time.Time{},
+		meta:   newLRU(cfg.CacheBytes),
+	}
+	if bc > 0 {
+		s.blocks = newLRU(bc)
+	}
+	return s
+}
+
+func (s *S3Store) key(rel string) string {
+	if s.root == "" {
+		return rel
+	}
+	return s.root + "/" + rel
+}
+
+func (s *S3Store) acquire(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (s *S3Store) release() { <-s.sem }
+
+func isNoSuchKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	r := minio.ToErrorResponse(err)
+	return r.Code == "NoSuchKey" || r.StatusCode == http.StatusNotFound
+}
+
+// getOnce fetches one key with a per-request timeout and a single hedge after
+// hedgeAfter: a stalled S3 GET (4 to 17 s measured) costs one extra request
+// instead of the whole read.
+func (s *S3Store) getOnce(ctx context.Context, key string) ([]byte, error) {
+	type res struct {
+		b   []byte
+		err error
+	}
+	ch := make(chan res, 2)
+	cctx, cancel := context.WithTimeout(ctx, getTimeout)
+	defer cancel()
+	fetch := func() {
+		if err := s.acquire(cctx); err != nil {
+			ch <- res{nil, err}
+			return
+		}
+		defer s.release()
+		obj, err := s.mc.GetObject(cctx, s.bucket, key, minio.GetObjectOptions{})
+		if err != nil {
+			ch <- res{nil, err}
+			return
+		}
+		defer obj.Close()
+		b, err := io.ReadAll(io.LimitReader(obj, maxObject+64))
+		ch <- res{b, err}
+	}
+	go fetch()
+	timer := time.NewTimer(hedgeAfter)
+	defer timer.Stop()
+	pending := 1
+	var lastErr error
+	for {
+		select {
+		case <-timer.C:
+			if pending == 1 {
+				pending++
+				go fetch()
+			}
+		case r := <-ch:
+			pending--
+			if r.err == nil {
+				return r.b, nil
+			}
+			if isNoSuchKey(r.err) {
+				return nil, ErrNotFound
+			}
+			lastErr = r.err
+			if pending == 0 {
+				return nil, lastErr
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// getVerified GETs, decodes and checks the sha of one object. Transient errors
+// retry twice; a missing object returns ErrNotFound at once.
+func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte, error) {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		var blob []byte
+		blob, err = s.getOnce(ctx, key)
+		if err == nil {
+			raw, derr := Decode(blob)
+			if derr == nil && Sum(raw) == want {
+				return raw, nil
+			}
+			err = fmt.Errorf("volimg: %s failed verification", key)
+		}
+		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {
+			return nil, err
+		}
+		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+	}
+	return nil, err
+}
+
+func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
+	var err error
+	for attempt := 0; attempt < 4; attempt++ {
+		if err = s.acquire(ctx); err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, putTimeout)
+		_, err = s.mc.PutObject(cctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
+			minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
+		cancel()
+		s.release()
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+	}
+	return err
+}
+
+func (s *S3Store) stat(ctx context.Context, key string) (minio.ObjectInfo, bool, error) {
+	if err := s.acquire(ctx); err != nil {
+		return minio.ObjectInfo{}, false, err
+	}
+	defer s.release()
+	cctx, cancel := context.WithTimeout(ctx, statTimeout)
+	defer cancel()
+	oi, err := s.mc.StatObject(cctx, s.bucket, key, minio.StatObjectOptions{})
+	if err != nil {
+		if isNoSuchKey(err) {
+			return oi, false, nil
+		}
+		return oi, false, err
+	}
+	return oi, true, nil
+}
+
+// refresh bumps LastModified with a metadata-replacing self-copy, the same
+// claim-on-dedup rule template CAS uses.
+func (s *S3Store) refresh(ctx context.Context, key string) error {
+	if err := s.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.release()
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := s.mc.CopyObject(cctx,
+		minio.CopyDestOptions{Bucket: s.bucket, Object: key, ReplaceMetadata: true,
+			UserMetadata: map[string]string{"Content-Type": "application/octet-stream"}},
+		minio.CopySrcOptions{Bucket: s.bucket, Object: key})
+	return err
+}
+
+func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
+	if err := s.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.release()
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
+		minio.CopySrcOptions{Bucket: s.bucket, Object: from})
+	return err
+}
+
+func (s *S3Store) isKnown(org string, sha SHA) bool {
+	s.knownMu.Lock()
+	defer s.knownMu.Unlock()
+	t, ok := s.known[knownKey{org, sha}]
+	return ok && time.Since(t) < knownTTL
+}
+
+func (s *S3Store) markKnown(org string, sha SHA) {
+	s.knownMu.Lock()
+	defer s.knownMu.Unlock()
+	if len(s.known) >= knownMax {
+		s.known = map[knownKey]time.Time{}
+	}
+	s.known[knownKey{org, sha}] = time.Now()
+}
+
+// putObject is the one uploader (volimg.PutBlock in the contract): the host
+// hashed raw itself; HEAD the org key; PUT on a miss; refresh LastModified on
+// a hit older than 24 h; skip the HEAD for shas verified within 12 h.
+func (s *S3Store) putObject(ctx context.Context, kind Kind, org string, raw []byte) (SHA, bool, error) {
+	sha := Sum(raw)
+	if s.isKnown(org, sha) {
+		return sha, false, nil
+	}
+	key := s.key(ObjectKey(org, kind, sha.String()))
+	oi, ok, err := s.stat(ctx, key)
+	if err != nil {
+		return sha, false, err
+	}
+	if ok {
+		if time.Since(oi.LastModified) <= dedupRefreshAge {
+			s.markKnown(org, sha)
+			return sha, false, nil
+		}
+		rerr := s.refresh(ctx, key)
+		if rerr == nil {
+			s.markKnown(org, sha)
+			return sha, false, nil
+		}
+		if !isNoSuchKey(rerr) {
+			return sha, false, rerr
+		}
+		// Swept between the HEAD and the copy: fall through and PUT.
+	}
+	if err := s.put(ctx, key, Encode(raw)); err != nil {
+		return sha, false, err
+	}
+	s.markKnown(org, sha)
+	return sha, true, nil
+}
+
+// PutBlock uploads one image block. See BlockStore.Put.
+func PutBlock(ctx context.Context, st BlockStore, org string, raw []byte) (string, bool, error) {
+	return st.Put(ctx, org, raw)
+}
+
+func (s *S3Store) Put(ctx context.Context, org string, raw []byte) (string, bool, error) {
+	if IsZero(raw) {
+		return "", false, nil
+	}
+	sha, up, err := s.putObject(ctx, KindBlocks, org, raw)
+	if err != nil {
+		return "", false, err
+	}
+	if s.blocks != nil && len(raw) == BlockSize {
+		s.blocks.put(knownKey{org, sha}, raw)
+	}
+	return sha.String(), up, nil
+}
+
+func (s *S3Store) PutMeta(ctx context.Context, kind Kind, org string, raw []byte) (string, bool, error) {
+	sha, up, err := s.putObject(ctx, kind, org, raw)
+	if err != nil {
+		return "", false, err
+	}
+	s.meta.put(knownKey{org + "/" + string(kind), sha}, raw)
+	return sha.String(), up, nil
+}
+
+// getObject reads org, then trash (resurrecting the object into org), then
+// _platform.
+func (s *S3Store) getObject(ctx context.Context, kind Kind, org string, sha SHA) ([]byte, error) {
+	hexSha := sha.String()
+	raw, err := s.getVerified(ctx, s.key(ObjectKey(org, kind, hexSha)), sha)
+	if err == nil || !errors.Is(err, ErrNotFound) {
+		return raw, err
+	}
+	if org != PlatformOrg {
+		raw, err = s.getVerified(ctx, s.key(TrashKey(org, kind, hexSha)), sha)
+		if err == nil {
+			// Resurrect so the next sweep sees a live, fresh object.
+			if cerr := s.copyObj(ctx, s.key(TrashKey(org, kind, hexSha)), s.key(ObjectKey(org, kind, hexSha))); cerr != nil {
+				_ = s.put(ctx, s.key(ObjectKey(org, kind, hexSha)), Encode(raw))
+			}
+			return raw, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+		return s.getVerified(ctx, s.key(ObjectKey(PlatformOrg, kind, hexSha)), sha)
+	}
+	return nil, ErrNotFound
+}
+
+func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
+	sha, err := ParseSHA(shaHex)
+	if err != nil {
+		return nil, err
+	}
+	if s.blocks != nil {
+		if b, ok := s.blocks.get(knownKey{org, sha}); ok {
+			return b, nil
+		}
+	}
+	raw, err := s.getObject(ctx, KindBlocks, org, sha)
+	if err != nil {
+		return nil, err
+	}
+	if s.blocks != nil {
+		s.blocks.put(knownKey{org, sha}, raw)
+	}
+	return raw, nil
+}
+
+func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([]byte, error) {
+	sha, err := ParseSHA(shaHex)
+	if err != nil {
+		return nil, err
+	}
+	ck := knownKey{org + "/" + string(kind), sha}
+	if b, ok := s.meta.get(ck); ok {
+		return b, nil
+	}
+	raw, err := s.getObject(ctx, kind, org, sha)
+	if err != nil {
+		return nil, err
+	}
+	s.meta.put(ck, raw)
+	return raw, nil
+}
+
+func (s *S3Store) Has(ctx context.Context, org, shaHex string) (bool, error) {
+	sha, err := ParseSHA(shaHex)
+	if err != nil {
+		return false, err
+	}
+	if s.isKnown(org, sha) {
+		return true, nil
+	}
+	_, ok, err := s.stat(ctx, s.key(ObjectKey(org, KindBlocks, shaHex)))
+	if ok {
+		s.markKnown(org, sha)
+	}
+	return ok, err
+}
+
+func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
+	sha, err := ParseSHA(shaHex)
+	if err != nil {
+		return err
+	}
+	if s.isKnown(org, sha) {
+		return nil
+	}
+	key := s.key(ObjectKey(org, KindBlocks, shaHex))
+	oi, ok, err := s.stat(ctx, key)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if time.Since(oi.LastModified) > dedupRefreshAge {
+			if rerr := s.refresh(ctx, key); rerr == nil {
+				s.markKnown(org, sha)
+				return nil
+			} else if !isNoSuchKey(rerr) {
+				return rerr
+			}
+		} else {
+			s.markKnown(org, sha)
+			return nil
+		}
+	}
+	// Not in the org namespace (swept to trash, or a _platform block): take
+	// the bytes from wherever they are and store an org copy.
+	raw, err := s.Get(ctx, org, shaHex)
+	if err != nil {
+		return err
+	}
+	if err := s.put(ctx, key, Encode(raw)); err != nil {
+		return err
+	}
+	s.markKnown(org, sha)
+	return nil
+}
+
+func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer s.release()
+	cctx, cancel := context.WithTimeout(ctx, getTimeout)
+	defer cancel()
+	obj, err := s.mc.GetObject(cctx, s.bucket, s.key(key), minio.GetObjectOptions{})
+	if err != nil {
+		if isNoSuchKey(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	defer obj.Close()
+	b, err := io.ReadAll(io.LimitReader(obj, 64<<20))
+	if isNoSuchKey(err) {
+		return nil, ErrNotFound
+	}
+	return b, err
+}
+
+func (s *S3Store) PutFile(ctx context.Context, key string, body []byte) error {
+	return s.put(ctx, s.key(key), body)
+}
+
+// IsZero reports whether b is all zero bytes.
+func IsZero(b []byte) bool {
+	for len(b) >= 8 {
+		if b[0]|b[1]|b[2]|b[3]|b[4]|b[5]|b[6]|b[7] != 0 {
+			return false
+		}
+		b = b[8:]
+	}
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ---- a small byte-bounded LRU for decoded immutable objects ----
+
+type lruEntry struct {
+	key        knownKey
+	val        []byte
+	prev, next *lruEntry
+}
+
+type lru struct {
+	mu    sync.Mutex
+	max   int64
+	size  int64
+	items map[knownKey]*lruEntry
+	head  lruEntry // sentinel; head.next is most recent
+}
+
+func newLRU(max int64) *lru {
+	l := &lru{max: max, items: map[knownKey]*lruEntry{}}
+	l.head.next, l.head.prev = &l.head, &l.head
+	return l
+}
+
+func (l *lru) unlink(e *lruEntry) { e.prev.next, e.next.prev = e.next, e.prev }
+func (l *lru) front(e *lruEntry) {
+	e.next, e.prev = l.head.next, &l.head
+	l.head.next.prev = e
+	l.head.next = e
+}
+
+func (l *lru) get(k knownKey) ([]byte, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.items[k]
+	if !ok {
+		return nil, false
+	}
+	l.unlink(e)
+	l.front(e)
+	return e.val, true
+}
+
+func (l *lru) put(k knownKey, v []byte) {
+	if int64(len(v)) > l.max/4 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e, ok := l.items[k]; ok {
+		l.unlink(e)
+		l.front(e)
+		return
+	}
+	e := &lruEntry{key: k, val: v}
+	l.items[k] = e
+	l.front(e)
+	l.size += int64(len(v))
+	for l.size > l.max && l.head.prev != &l.head {
+		old := l.head.prev
+		l.unlink(old)
+		delete(l.items, old.key)
+		l.size -= int64(len(old.val))
+	}
+}

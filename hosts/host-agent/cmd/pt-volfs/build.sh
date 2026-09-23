@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Build a static linux/amd64 pt-volfs in a container, from any machine.
+# Usage: cmd/pt-volfs/build.sh [out-path]   (default: ./pt-volfs-linux-amd64)
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+out="${1:-$PWD/pt-volfs-linux-amd64}"
+docker run --rm --platform linux/amd64 -v "$here":/src:ro -v "$(dirname "$out")":/out debian:trixie-slim sh -ec '
+  apt-get update -qq >/dev/null
+  apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
+  cp /src/main.c /src/Makefile /tmp/ && cd /tmp && make -s OUT=/out/'"$(basename "$out")"'
+'
+echo "built $out"

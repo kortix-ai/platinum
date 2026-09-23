@@ -1,0 +1,101 @@
+// Package volimg holds the storage primitives shared by vold (the per-mount
+// block server) and volgw (the volume gateway): the S3 layout under P/vol/,
+// the binary map/index formats, the block store with claim-on-dedup uploads,
+// the layered scratch image, the file index, the merge planner and the client
+// for the pt-volfs ext4 helper.
+package volimg
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+// BlockSize is the image block size and the unit of content addressing.
+const BlockSize = 1 << 20
+
+// SegmentBlocks is the number of image blocks one map segment covers (4 GiB).
+const SegmentBlocks = 4096
+
+// maxObject bounds any decoded object: a block is 1 MiB, an index page
+// normally stays under 1 MiB but one oversized entry may push it further.
+const maxObject = 16 << 20
+
+// FSBlockSize is the ext4 block size every volume image is made with.
+const FSBlockSize = 4096
+
+// envelope is the v2 codec magic shared with internal/cas/codec.go. Objects
+// without it are raw v1 bytes. The sha of an object is always over the raw
+// bytes, never over the envelope.
+var envelope = [4]byte{0xCA, 0x5F, 0x00, 0x02}
+
+// compress decides whether new uploads are zstd-wrapped. The vol prefix has
+// no legacy readers, so compression is on unless PT_VOL_CODEC=raw.
+var compress = func() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("PT_VOL_CODEC")), "raw")
+}()
+
+var (
+	encOnce sync.Once
+	enc     *zstd.Encoder
+	decOnce sync.Once
+	dec     *zstd.Decoder
+)
+
+func encoder() *zstd.Encoder {
+	encOnce.Do(func() {
+		e, err := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithLowerEncoderMem(true))
+		if err != nil {
+			panic(fmt.Sprintf("volimg: zstd writer: %v", err))
+		}
+		enc = e
+	})
+	return enc
+}
+
+func decoder() *zstd.Decoder {
+	decOnce.Do(func() {
+		d, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(0),
+			zstd.WithDecoderMaxMemory(maxObject))
+		if err != nil {
+			panic(fmt.Sprintf("volimg: zstd reader: %v", err))
+		}
+		dec = d
+	})
+	return dec
+}
+
+// Encode wraps raw bytes in the wire envelope used for blocks, maps and index
+// pages. It returns raw unchanged when compression is off or does not pay.
+func Encode(raw []byte) []byte {
+	if !compress {
+		return raw
+	}
+	out := make([]byte, 0, len(envelope)+len(raw)/2)
+	out = append(out, envelope[:]...)
+	out = encoder().EncodeAll(raw, out)
+	if len(out) >= len(raw) && !bytes.Equal(raw[:min(4, len(raw))], envelope[:min(4, len(raw))]) {
+		return raw
+	}
+	return out
+}
+
+// Decode reverses Encode. Callers verify the sha of the result.
+func Decode(blob []byte) ([]byte, error) {
+	if len(blob) >= 4 && bytes.Equal(blob[:4], envelope[:]) {
+		raw, err := decoder().DecodeAll(blob[4:], nil)
+		if err != nil {
+			return nil, fmt.Errorf("volimg: zstd decode: %w", err)
+		}
+		return raw, nil
+	}
+	return blob, nil
+}
