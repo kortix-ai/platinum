@@ -117,39 +117,6 @@ function hostHeartbeating(sandboxId: string): boolean {
   return _proxyCache.get(sandboxId)?.hostHeartbeating ?? true;
 }
 
-// shareRequest forwards an HTTP request to the per-host-agent /v1/share/<sbx>/<op>
-// endpoint. It bypasses vsock — the file ops operate directly on the host-side
-// virtio-fs share directory (<jailDir>/share), which is mirrored into the guest
-// at /mnt/pt-share by the virtio-fs daemon. Used by sandboxesRoute's /share/*
-// handlers; the request/response semantics are 1:1 with the host-agent route.
-export async function shareRequest(opts: {
-  sandboxId: string;
-  op: 'list' | 'stat' | 'get' | 'put' | 'mkdir' | 'delete';
-  method: 'GET' | 'POST' | 'DELETE';
-  path?: string;          // relative inside the share root (default "")
-  body?: any;             // for PUT only — passes straight to fetch (Uint8Array/ReadableStream/etc.)
-  recursive?: boolean;    // for DELETE only
-  timeoutMs?: number;
-}): Promise<Response> {
-  const proxyURL = await vsockProxyURLFor(opts.sandboxId);
-  const tlsOpts = await vsockProxyTLSOpts();
-  const q = new URLSearchParams();
-  if (opts.path) q.set('path', opts.path);
-  if (opts.recursive) q.set('recursive', '1');
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 120_000);
-  try {
-    return await fetch(`${proxyURL}/v1/share/${encodeURIComponent(opts.sandboxId)}/${opts.op}?${q}`, {
-      method: opts.method,
-      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}` },
-      body: opts.body ?? null,
-      signal: ctl.signal,
-      // @ts-ignore Bun pin
-      tls: tlsOpts,
-    });
-  } finally { clearTimeout(timer); }
-}
-
 // Same lookup as vsockProxyURLFor but returns just the hostname — used by the
 // terminal WS bridge which speaks raw TLS to the host-agent (not via fetch).
 export async function vsockProxyHostFor(sandboxId: string): Promise<string | null> {

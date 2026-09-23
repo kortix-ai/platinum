@@ -98,11 +98,6 @@ type Site = { readonly file: string; readonly sites: number; readonly safety: Sa
  * DestroyReason below), so an enqueue site cannot exist without an entry here.
  */
 export const DESTROY_SITES = {
-  'juicefs-unmaterialized-create-cancel': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'Retires only the original failed JuiceFS volume generation after exact host cancellation '
-       + 'and directory, quota, and transport absence proof. Does not delete sandbox rows or artifacts.',
-  },
   // ── SAFE: the 08-01 predicate, applied ────────────────────────────────────
   'sweep-failed-start': {
     file: 'sweepFailed.ts', sites: 1, safety: 'restorable-checked',
@@ -145,50 +140,6 @@ export const DESTROY_SITES = {
   'org-tombstone-upsert': {
     file: 'auth/index.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'writes org_tombstones.deleted_at; touches no sandbox row.',
-  },
-  'volume-delete': {
-    file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'DELETE /v1/volumes/:id soft-deletes a volume row.',
-  },
-  'shared-volume-delete-request': {
-    file: 'api/volumes.ts', sites: 2, safety: 'not-a-sandbox',
-    why: 'DELETE /v1/volumes/:id atomically tombstones an unattached shared-volume row; the bounded object reaper removes its isolated S3 prefix later.',
-  },
-  'shared-volume-snapshot-generation-delete': {
-    file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'DELETE /v1/volumes/:id/snapshots/:snapshotId tombstones an immutable Shared Volume generation only after its run-fenced object deletion completes.',
-  },
-  'local-volume-snapshot-generation-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'The Local Volume snapshot command reconciler tombstones only the named offline snapshot generation after its exact host command succeeds.',
-  },
-  'shared-volume-parent-reap-snapshots': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'The Shared Volume reaper tombstones child snapshot rows only after the user-tombstoned parent volume namespace has been confirmed empty in object storage.',
-  },
-  'local-volume-lease-release': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: "The SQL reads an already-terminal sandbox state but writes only the Local Volume row, releasing its exclusive lease after the sandbox is deleted.",
-  },
-  'juicefs-git-workspace-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones an isolated JuiceFS Git workspace row; it never changes a sandbox row.',
-  },
-  'juicefs-git-project-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones an isolated JuiceFS Git project row only after its canonical bare repository and quota are proven absent.',
-  },
-  'juicefs-snapshot-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones a JuiceFS snapshot generation row; it is not a sandbox lifecycle write.',
-  },
-  'juicefs-volume-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones a JuiceFS volume row only after its canonical namespace absence proof; it is not a sandbox lifecycle write.',
-  },
-  'juicefs-volume-delete-manual-resolution': {
-    file: 'juicefsParkedResolution.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'Tombstones a JuiceFS volume row when a super-admin states the namespace is gone on a delete whose bounded retries were spent and whose outcome the control plane could not prove. It never changes a sandbox row, it is fenced on the exact volume generation the original delete was dispatched against plus state=deleting, and the assertion is audited synchronously with the operator. The alternative it replaces is hand-written SQL on the rig database, which is what an operator actually did for three volumes on 2026-09-19.',
   },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',

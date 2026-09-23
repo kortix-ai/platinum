@@ -86,8 +86,7 @@ app.route('/', sandboxesRoute);
 
 test('clone survives a vsock-cid collision: re-rolls and does NOT 500', async () => {
   sbxInsertAttempts = 0;
-  // loadSbx → [sbx]; snapshot ownership check → [{id}]; active + legacy
-  // volume manifests → []; templates → [tpl]
+  // loadSbx → [sbx]; snapshot ownership check → [{id}]; templates → [tpl]
   selectQueue = [
     // The runtime capability gate (src/runtimeGate.ts) loads the sandbox before
     // the route does, to learn its runtime — /clone and /fork are gated because
@@ -97,7 +96,6 @@ test('clone survives a vsock-cid collision: re-rolls and does NOT 500', async ()
     [{ id: 'sbx_src', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', cpu: 1, ramMb: 512, diskGb: 2, state: 'running', deletedAt: null }],
     [{ id: 'sbx_src', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', cpu: 1, ramMb: 512, diskGb: 2, state: 'running', deletedAt: null }],
     [{ id: 'snap_1' }],
-    [], [],
     [{ id: 'tpl_1', kernelPath: '/k', rootfsPath: '/r' }],
   ];
   const res = await app.request('/sbx_src/clone', {

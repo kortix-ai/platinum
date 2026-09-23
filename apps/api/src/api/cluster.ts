@@ -13,7 +13,7 @@ import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
-import { hosts, hostBootstrapTokens, sandboxes, apiKeys, juicefsVolumeOperations } from '../db/schema';
+import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -21,11 +21,6 @@ import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
-import { wakeHost } from '../commandWake';
-import { publicJuicefsOperation } from './volumes';
-import { JuicefsOperationRecoveryError, resumeHistoricalDeletedCheckpoint, resumeJuicefsOperation, resumeManualCheckpointCancellation } from '../juicefsOperationRecovery';
-import { cancelUnmaterializedJuicefsCreate } from '../juicefsUnmaterializedCreate';
-import { dispatchPendingJuicefsCheckpoints, JuicefsCheckpointCancellationError, requestJuicefsCheckpointCancellation } from '../juicefsCheckpointDispatch';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -733,85 +728,6 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'host.bootstrap_token_deleted', { resourceType: 'host', resourceId: c.req.param('id'),
       metadata: {} });
     return c.json({ ok: true });
-  })
-
-  // Operator recovery retains the original host receipt and resource fences.
-  // Checkpoint cancellation unwinds its writer children; no action is allowed
-  // to discard a lease using only the control plane's sandbox tombstone.
-  .post('/juicefs/operations/:id/resolve', async (c) => {
-    const denied = requireAdmin(c); if (denied) return denied;
-    const opId = c.req.param('id');
-    const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel']).default('resume'),
-      incident_id: z.string().min(1).max(200).optional(), source_host_id: z.string().min(1).max(200).optional(),
-      lease_id: z.string().min(1).max(200).optional() });
-    let body: z.infer<typeof Body>;
-    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
-    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body', code: 'bad_request' }, 400); }
-
-    const [op] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, opId)).limit(1);
-    if (!op) return c.json({ error: 'operation not found' }, 404);
-    if (body.action === 'cancel') {
-      try {
-        if (op.kind === 'create') {
-          if (!body.incident_id || !body.source_host_id || !body.lease_id) {
-            return c.json({ error: 'failed-create cancellation requires the exact current filesystem recovery tuple', code: 'juicefs_recovery_identity_required' }, 409);
-          }
-          const recovered = await cancelUnmaterializedJuicefsCreate(opId, {
-            incidentId: body.incident_id, sourceHostId: body.source_host_id, leaseId: body.lease_id,
-          });
-          if (!recovered.replayed) wakeHost(recovered.hostId);
-          await audit(c, 'juicefs.admin_unmaterialized_create_cancel_requested', {
-            orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
-            metadata: { volume_id: op.volumeId, incident_id: body.incident_id }, sync: true,
-          });
-          return c.json({ ok: true, action: 'cancel', operation: publicJuicefsOperation(recovered.operation) }, recovered.operation.state === 'cancelled' ? 200 : 202);
-        }
-        // A legacy delete path could tombstone the volume/snapshot before the
-        // checkpoint parent reached the cancellation dispatcher. That shape
-        // has no live cancellation lease to reopen; recover only its exact
-        // detached writer barrier and keep the failed parent terminal.
-        if (op.kind === 'checkpoint' && op.state === 'failed' && op.manualResolution === 'attachment_transport') {
-          const historical = await resumeHistoricalDeletedCheckpoint(opId);
-          await audit(c, 'juicefs.admin_historical_checkpoint_resume', {
-            orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
-            metadata: { command_id: historical.commandId, host_id: historical.hostId, replayed: historical.replayed }, sync: true,
-          });
-          return c.json({ ok: true, action: 'cancel', historical }, 202);
-        }
-        const operation = await requestJuicefsCheckpointCancellation(opId);
-        await resumeManualCheckpointCancellation(opId);
-        await audit(c, 'juicefs.admin_checkpoint_cancel_requested', {
-          orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
-          metadata: { volume_id: op.volumeId, snapshot_id: op.snapshotId }, sync: true,
-        });
-        await dispatchPendingJuicefsCheckpoints();
-        return c.json({ ok: true, action: 'cancel', operation: publicJuicefsOperation(operation) }, operation.state === 'failed' ? 200 : 202);
-      } catch (error) {
-        if (error instanceof JuicefsCheckpointCancellationError || error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
-        throw error;
-      }
-    }
-    if (body.action === 'abandon') {
-      return c.json({
-        error: 'resume the exact host cleanup operation; attachment absence must be verified before releasing its lease',
-        code: 'juicefs_host_cleanup_required',
-      }, 409);
-    }
-    try {
-      const recovered = await resumeJuicefsOperation(opId);
-      if (!recovered.replayed) {
-        wakeHost(recovered.hostId);
-        await audit(c, 'juicefs.admin_operation_resumed', {
-          orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: op.id,
-          metadata: { operation_id: recovered.operation.id, kind: op.kind, host_id: recovered.hostId }, sync: true,
-        });
-      }
-      return c.json({ ok: true, action: 'resume', operation: publicJuicefsOperation(recovered.operation) },
-        recovered.operation.state === 'succeeded' ? 200 : 202);
-    } catch (error) {
-      if (error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
-      throw error;
-    }
   })
 
   // ── Scaleway integration: design-stage stub ──────────────────────────

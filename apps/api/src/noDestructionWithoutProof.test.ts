@@ -22,9 +22,11 @@ const HERE = import.meta.dir;
 const HOST_AGENT = join(HERE, '../../../hosts/host-agent/cmd/host-agent');
 
 /** Strip // line comments and /* *\/ blocks so guards match code, not prose. */
+// Block comments are stripped only where they start a line: a `/*` inside a
+// string (a route glob such as '/:id/*') is not a comment opener.
 function stripped(path: string): string {
   return readFileSync(path, 'utf8')
-    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|\n)[ \t]*\/\*[\s\S]*?\*\//g, '$1')
     .split('\n').map(l => l.replace(/(^|\s)\/\/.*$/, '$1')).join('\n');
 }
 const RECONCILER = stripped(join(HERE, 'reconciler.ts'));

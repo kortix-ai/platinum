@@ -258,19 +258,3 @@ dbTest('a sandbox refused as stale is RECONSIDERED once its backup is fresh', as
   await restoreLostStopSnap();
   expect((await stateOf(id)).state).toBe('restoring');
 });
-
-dbTest('the Local-Volume refusal is NOT re-swept — it can never succeed', async () => {
-  // Distinct from the stale refusal on purpose. A host-pinned Local Volume
-  // cannot follow the sandbox to a fresh host, so retrying it would re-run
-  // something guaranteed to fail; that message says "use explicit same-host
-  // recovery" and must stay out of the sweep even with a fresh backup.
-  const id = `${PREFIX}localvolrefusal`;
-  await seedSandbox(id, {
-    err: 'stop snapshot was lost; automatic backup restore was not attempted because a Local Volume is host-pinned. Use explicit same-host recovery.',
-    intervalMin: 60, backupAgeMin: 5,
-  });
-  await restoreLostStopSnap();
-  const st = await stateOf(id);
-  expect(st.state).toBe('failed-start');
-  expect(st.error_message).toContain('Local Volume is host-pinned');
-});

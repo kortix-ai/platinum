@@ -198,9 +198,8 @@ export function setAuditShipperNudge(fn: () => void) { nudgeAuditShipper = fn; }
 export function actorTypeOf(auth: AuthCtx): ActorType {
   if (auth.sessionId) return 'user';
   if (auth.apiKeyId?.startsWith('bootstrap:')
-    || auth.apiKeyId?.startsWith('bootstrap-cache:')
-    || auth.apiKeyId?.startsWith('bootstrap-storage:')) return 'system';
-  if (auth.hostId || auth.cacheNodeId || auth.storageNodeId) return 'system';
+    || auth.apiKeyId?.startsWith('bootstrap-cache:')) return 'system';
+  if (auth.hostId || auth.cacheNodeId) return 'system';
   if (auth.apiKeyId) return 'api_key';
   if (auth.role === 'admin') return 'admin_token';
   return 'system';
@@ -287,7 +286,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-// Per-operation data-plane surfaces (in-guest file/share I/O). These are NOT
+// Per-operation data-plane surfaces (in-guest file I/O). These are NOT
 // control-plane actions — the audit boundary excludes them (a busy sandbox
 // does thousands of file ops), so the safety net must not emit one
 // unaudited_mutation row per call and bury the real events. exec/run_code DO
@@ -301,7 +300,7 @@ const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 // unaudited_mutation. At kortix's rate that was ~88% of the audit log and
 // crushed real retention to ~90 min. Skipping the net here keeps every genuine
 // lifecycle/expose event (handler-audited) and drops only the duplicate no-ops.
-const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|share|watch|fs|expose|start|stop|pause|resume)\b/;
+const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|watch|fs|expose|start|stop|pause|resume)\b/;
 
 /**
  * Safety net: any mutating /v1/* request that completes without an audit()

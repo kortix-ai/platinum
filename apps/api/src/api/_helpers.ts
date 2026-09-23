@@ -29,9 +29,9 @@ import type { AuthCtx } from '../auth';
  * org-switcher actually changes the visible data.
  *
  * Usage:
- *   const [row] = await db.select().from(volumes).where(and(
- *     eq(volumes.id, id),
- *     orgScope(auth, volumes),
+ *   const [row] = await db.select().from(templates).where(and(
+ *     eq(templates.id, id),
+ *     orgScope(auth, templates),
  *   )).limit(1);
  */
 export function orgScope(auth: AuthCtx, table: { orgId: any }): SQL {
@@ -60,8 +60,8 @@ export function isCrossOrgActor(auth: AuthCtx): boolean {
  * Wait for a host_commands row to reach a terminal state ('done' or
  * 'failed'), or return null on timeout.
  *
- * Replaces the same 8-line poll loop that appeared 9 times across
- * sandboxes.ts and volumes.ts.
+ * Replaces the same 8-line poll loop that appeared several times across the
+ * route modules.
  *
  * Returns the command row (with status + result + errorMessage) when
  * it reaches terminal state, or null if the timeout elapses first.

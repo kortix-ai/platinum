@@ -168,7 +168,6 @@ export const COMPONENTS: Record<string, JSON> = {
       vsockCid: { type: ['integer', 'null'] },
       internalIp: { type: ['string', 'null'] },
       exposedPorts: { type: 'array', items: { type: 'integer' } },
-      volume_attachments: { type: 'array', items: ref('SandboxVolumeAttachment'), description: 'Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy.' },
       metadata: { type: 'object', additionalProperties: true },
       errorMessage: { type: ['string', 'null'] },
       createdAt: { type: 'string' },
@@ -248,187 +247,11 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { status: { type: 'string' }, ts: { type: 'string' } },
     required: ['status', 'ts'],
   },
-  VolumeAttachmentRequest: {
-    type: 'object',
-    description: 'A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.',
-    properties: {
-      volume_id: { type: 'string' },
-      mount_path: { type: 'string', description: 'Absolute guest path. System directories and conflicting mount paths are refused.' },
-      subpath: { type: 'string', description: 'Relative Shared Volume subtree. Empty means the volume root.' },
-      mode: { type: 'string', enum: ['rw', 'ro'], description: 'Shared Volume access mode. Local Volumes are read/write.' },
-    },
-    required: ['volume_id', 'mount_path'],
-    additionalProperties: false,
-  },
-  VolumeAttachment: {
-    type: 'object',
-    properties: {
-      id: { type: 'string' }, volume_id: { type: 'string' }, sandbox_id: { type: 'string' },
-      host_id: { type: ['string', 'null'] }, mount_path: { type: 'string' }, subpath: { type: 'string' },
-      mode: { type: 'string', enum: ['rw', 'ro'] }, driver: { type: ['string', 'null'], enum: ['local', 'object_fuse', 'juicefs', null] },
-      state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'] },
-      error: { type: ['string', 'null'] }, attached_at: { type: ['string', 'null'] }, detached_at: { type: ['string', 'null'] },
-      created_at: { type: 'string' }, updated_at: { type: 'string' },
-      consistency: { $ref: '#/components/schemas/VolumeAttachmentConsistency' },
-      durability: { $ref: '#/components/schemas/VolumeDurability' },
-    },
-    required: ['id', 'volume_id', 'sandbox_id', 'mount_path', 'subpath', 'mode', 'state', 'created_at', 'updated_at'],
-  },
-  VolumeAttachmentConsistency: {
-    type: 'object',
-    description:
-      'What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer '
-      + 'was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear '
-      + 'writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the '
-      + 'virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared '
-      + 'mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry '
-      + 'no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data '
-      + 'file \u2014 most embedded databases do \u2014 belongs on a host-local volume. A host-local volume is an '
-      + 'ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a '
-      + 'sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.',
-    properties: {
-      model: { type: 'string', enum: ['close-to-open', 'whole-object-replace', 'posix'] },
-      atomic_append: { type: 'boolean' },
-      advisory_locks: { type: 'boolean' },
-      shared_mmap: { type: 'boolean', description: 'Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected.' },
-      extended_attributes: { type: 'boolean', description: 'Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP.' },
-      shared_file_writes: { type: 'string', enum: ['unsafe', 'single-writer'] },
-      attachment_model: { type: 'string', enum: ['single-writer', 'multi-writer'], description: 'Whether more than one live read-write attachment can exist at once. This reflects the organization\u2019s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.' },
-      safe_pattern: { type: 'string' },
-    },
-    required: ['model', 'atomic_append', 'advisory_locks', 'shared_mmap', 'extended_attributes', 'shared_file_writes', 'attachment_model', 'safe_pattern'],
-    additionalProperties: false,
-  },
-  VolumeDurability: {
-    type: 'object',
-    description:
-      'Where an acknowledged write to this volume has actually landed, and what is deliberately NOT true of it. '
-      + 'Published on every volume: silence here was being read as "it is replicated somewhere". '
-      + '`replicated` is the state `unavailable` — one region, one bucket, one copy — reported as a state rather '
-      + 'than as 0 or by omission, because an omitted field reads as fine and a 0 reads as a counter that might move. '
-      + '`buffered_writes` is `not-observable`: nothing in the API can see a sandbox\u2019s page cache, so bytes written '
-      + 'but not yet closed or fsynced are never counted, never covered, and never reported as zero. '
-      + '`atomic_multi_file_snapshot` is always false: no barrier, checkpoint or restore point captures every file of a '
-      + 'volume at one instant, and none of them makes a database data directory on a shared volume crash-safe.',
-    properties: {
-      class: { type: 'string', enum: ['remote-object-store', 'single-machine-disk'] },
-      acknowledged_writes: { type: 'string', enum: ['accepted-by-the-remote-object-store', 'written-to-one-machines-disk'], description: 'What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.' },
-      replicated: { type: 'string', enum: ['unavailable'] },
-      scope: { type: 'string', enum: ['single-region-single-bucket', 'single-machine'] },
-      buffered_writes: { type: 'string', enum: ['not-observable'] },
-      atomic_multi_file_snapshot: { type: 'boolean', enum: [false] },
-      barrier_supported: { type: 'boolean', description: 'False when there is no remote durable store to verify against; POST /v1/volumes/{id}/barriers then returns 409 volume_barrier_unsupported rather than inventing a receipt.' },
-      verification: { type: 'string', enum: ['barrier', 'unavailable'] },
-    },
-    required: ['class', 'acknowledged_writes', 'replicated', 'scope', 'buffered_writes', 'atomic_multi_file_snapshot', 'barrier_supported', 'verification'],
-    additionalProperties: false,
-  },
-  VolumeBarrier: {
-    type: 'object',
-    description:
-      'A durability barrier receipt. It is NOT a flush: an acknowledged close()/fsync() on this deployment has '
-      + 'already been accepted by the durable store, so there is no staging queue to drain. It is a verification '
-      + 'primitive that identifies exactly what it covers \u2014 one volume, one generation, and the live read-write '
-      + 'attachments frozen at the instant it was accepted \u2014 and records whether that coverage could be confirmed. '
-      + 'It covers writes CLOSED OR FSYNCED BEFORE `covers.accepted_at`; it never covers bytes still in a '
-      + 'sandbox\u2019s page cache, and it is never widened to cover writes other attachments made afterwards. It '
-      + 'takes no lock and blocks no writer. A checkpoint or restore point receipt is a different thing and is not a '
-      + 'capture of every write to the volume.',
-    properties: {
-      barrier_id: { type: 'string' },
-      volume_id: { type: 'string' },
-      generation: { type: 'integer', minimum: 1, description: 'The volume generation this receipt is bound to. A restore moves the generation and supersedes the receipt.' },
-      state: { type: 'string', enum: ['pending', 'settled', 'failed', 'uncertain'], description: '`uncertain` is a first-class outcome: a check that could not be completed \u2014 including a timeout \u2014 is reported as uncertain, never as failed and never as success.' },
-      covers: { type: 'object', description: 'The verbatim coverage statement, stored on the receipt so an old receipt re-reads exactly as issued. Carries accepted_at, the buffered/durable/replicated states, what is excluded, and what is not implied.' },
-      attachments_at_barrier: { type: 'array', items: ref('VolumeBarrierAttachment') },
-      reason: { type: ['string', 'null'], enum: ['storage_binding_unconfirmed', 'machine_unreachable', 'storage_recovery_in_progress', 'generation_advanced', 'volume_deleted', 'settle_window_elapsed', null], description: 'A stable code, never prose and never machine detail. Null once settled.' },
-      created_at: { type: 'string' },
-      settled_at: { type: ['string', 'null'] },
-      poll_after_ms: { type: ['integer', 'null'] },
-    },
-    required: ['barrier_id', 'volume_id', 'generation', 'state', 'covers', 'attachments_at_barrier', 'created_at', 'settled_at'],
-  },
-  VolumeBarrierAttachment: {
-    type: 'object',
-    description: 'One covered attachment, frozen at admission. `verification` is filled in when the receipt settles and says whether the machine serving it still reports the same storage binding the control plane holds \u2014 machine-reported evidence, not an assumption from configuration.',
-    properties: {
-      attachment_id: { type: 'string' }, sandbox_id: { type: 'string' }, host_id: { type: ['string', 'null'] },
-      mount_path: { type: 'string' }, mode: { type: 'string' }, state_at_barrier: { type: 'string' },
-      verification: { type: 'string', enum: ['confirmed', 'unconfirmed'] },
-      reason: { type: ['string', 'null'] },
-    },
-    required: ['attachment_id', 'sandbox_id', 'mount_path', 'mode', 'state_at_barrier'],
-  },
-  VolumeSyncStatus: {
-    type: 'object',
-    description:
-      'Per-attachment write state and the volume\u2019s durability class. `state` is `verified` if and ONLY if a '
-      + 'SETTLED barrier receipt of the volume\u2019s CURRENT generation proves it \u2014 no attachment state, machine '
-      + 'health or elapsed time produces that word on its own, and a receipt taken before a restore replaced the '
-      + 'volume\u2019s contents is reported as superseded (`last_settled_barrier.current: false`) rather than as proof. '
-      + '`unverifiable` means this volume has no remote durable store to verify against.',
-    properties: {
-      volume_id: { type: 'string' }, generation: { type: 'integer', minimum: 1 },
-      durability: { $ref: '#/components/schemas/VolumeDurability' },
-      state: { type: 'string', enum: ['verified', 'verifying', 'unverified', 'uncertain', 'unverifiable'] },
-      verified_through: { type: ['string', 'null'], description: 'The instant a current-generation receipt proved coverage through. Null whenever state is not `verified`.' },
-      last_settled_barrier: { type: ['object', 'null'] },
-      pending_barrier_id: { type: ['string', 'null'] },
-      attachments: { type: 'array', items: ref('VolumeSyncAttachment') },
-      error: { type: ['object', 'null'] },
-      caveat: { type: 'string' },
-    },
-    required: ['volume_id', 'generation', 'durability', 'state', 'attachments'],
-  },
-  VolumeSyncAttachment: {
-    type: 'object',
-    description: 'One live read-write attachment. `writes` uses the same three words everywhere a durability state is reported, so one cannot be taken for another: buffered (not observable from here), durable (on-close when the machine confirms its binding, unconfirmed when it does not), replicated (unavailable).',
-    properties: {
-      attachment_id: { type: 'string' }, sandbox_id: { type: 'string' }, host_id: { type: ['string', 'null'] },
-      mount_path: { type: 'string' }, mode: { type: 'string' }, state: { type: 'string' },
-      writes: {
-        type: 'object',
-        properties: {
-          buffered: { type: 'string', enum: ['not-observable'] },
-          durable: { type: 'string', enum: ['on-close', 'unconfirmed'] },
-          replicated: { type: 'string', enum: ['unavailable'] },
-        },
-        required: ['buffered', 'durable', 'replicated'],
-        additionalProperties: false,
-      },
-      verification: { type: 'string', enum: ['confirmed', 'unconfirmed'] },
-      reason: { type: ['string', 'null'] },
-    },
-    required: ['attachment_id', 'sandbox_id', 'mount_path', 'mode', 'state', 'writes', 'verification'],
-  },
-  SandboxVolumeAttachment: {
-    type: 'object',
-    description: 'Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.',
-    properties: {
-      volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
-      mount_path: { type: 'string' }, subpath: { type: 'string' }, mode: { type: 'string', enum: ['rw', 'ro'] },
-      state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'], description: 'Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.' },
-      error: { type: 'string', nullable: true, description: 'Why the attachment failed, when state is failed. Null otherwise.' },
-    },
-    required: ['volume_id', 'type', 'mount_path', 'subpath', 'mode'],
-    additionalProperties: false,
-  },
-  VolumePolicyError: {
-    type: 'object',
-    description: 'A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.',
-    properties: {
-      error: { type: 'string' },
-      code: { type: 'string', description: 'For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.' },
-      snapshot_id: { type: 'string' },
-    },
-    required: ['error', 'code'],
-    additionalProperties: true,
-  },
   SandboxCloneResult: {
     type: 'object',
     properties: {
       id: { type: 'string' }, cloned_from: { type: 'string' }, snapshot_id: { type: 'string' },
-      state: { type: 'string', enum: ['resuming'] }, warning: { type: 'string' },
+      state: { type: 'string', enum: ['resuming'] },
     },
     required: ['id', 'cloned_from', 'snapshot_id', 'state'],
   },
@@ -437,262 +260,9 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       id: { type: 'string' }, forked_from: { type: 'string' }, snapshot_id: { type: 'string' },
       state: { type: 'string', enum: ['resuming'] }, snapshot_size_bytes: { type: 'integer', minimum: 0 },
-      snapshot_took_ms: { type: 'integer', minimum: 0 }, warning: { type: 'string' },
+      snapshot_took_ms: { type: 'integer', minimum: 0 },
     },
     required: ['id', 'forked_from', 'snapshot_id', 'state'],
-  },
-  Volume: {
-    type: 'object',
-    properties: {
-      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
-      kind: { type: 'string', enum: ['volume', 'local-legacy', 'shared-object-legacy'], description: 'The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn.' },
-      placement: {
-        type: 'object',
-        description: 'Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume\u2019s bytes live on one machine, so a sandbox that mounts it is scheduled there.',
-        properties: { pinned: { type: 'boolean' }, reason: { type: 'string', enum: ['single_host_backed'] } },
-        required: ['pinned'],
-        additionalProperties: false,
-      },
-      capacity: {
-        type: 'object',
-        description: 'Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself.',
-        properties: { gib: { type: 'integer', minimum: 0 }, bytes: { type: 'integer', minimum: 0 } },
-        required: ['gib', 'bytes'],
-        additionalProperties: false,
-      },
-      consistency: { $ref: '#/components/schemas/VolumeAttachmentConsistency' },
-      size_gb: { type: 'integer', minimum: 1, maximum: 8192, description: 'Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed.' }, state: { type: 'string' },
-      host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
-      attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
-      usage_bytes: { type: ['integer', 'null'], minimum: 0, description: 'Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero.' },
-      inode_quota: { type: ['integer', 'null'], minimum: 1, description: 'JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.' },
-      usage_inodes: { type: ['integer', 'null'], minimum: 0, description: 'Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume.' },
-      usage_drift_bytes: { type: ['integer', 'null'], description: 'Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed.' },
-      usage_drift_inodes: { type: ['integer', 'null'], description: 'Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed.' },
-      usage_reconciled_at: { type: ['string', 'null'], description: 'Timestamp of the last completed JuiceFS usage reconciliation.' },
-      generation: { type: 'integer', minimum: 1, description: 'JuiceFS namespace generation. Checkpoints are valid only for their source generation.' },
-      write_locked: { type: 'boolean', description: 'True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.' },
-      object_count: { type: 'integer', minimum: 0 }, usage_updated_at: { type: ['string', 'null'] },
-      created_at: { type: 'string' }, deleted_at: { type: ['string', 'null'] },
-      deletion_started_at: { type: ['string', 'null'], description: 'Shared Volume object-reaping start time.' },
-      deletion_completed_at: { type: ['string', 'null'], description: 'Set only after the complete isolated S3 namespace has been reaped.' },
-      deletion_error: { type: ['string', 'null'], description: 'Sanitized last asynchronous deletion error; the reaper continues retrying.' },
-    },
-    required: ['id', 'name', 'type', 'size_gb', 'state'],
-  },
-  VolumeLimits: {
-    type: 'object',
-    description: 'The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.',
-    properties: {
-      capacity: {
-        type: 'object',
-        description: 'GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.',
-        properties: {
-          default_gib: { type: 'integer', minimum: 1, description: 'What a create form should pre-fill. Advisory: never substituted for a size the caller actually sent.' },
-          max_gib: { type: 'integer', minimum: 1, description: 'Largest capacity a create, or a resize that grows a volume, may ask for.' },
-          unit: { type: 'string', enum: ['GiB'] },
-          default_bytes: { type: 'integer', minimum: 0 },
-          max_bytes: { type: 'integer', minimum: 0 },
-        },
-        required: ['default_gib', 'max_gib', 'unit', 'default_bytes', 'max_bytes'],
-        additionalProperties: false,
-      },
-      inodes: {
-        type: 'object',
-        description: 'The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.',
-        properties: {
-          default: { type: 'integer', minimum: 0, description: 'What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`.' },
-          max: { type: 'integer', minimum: 0, description: 'Largest inode_quota a create may ask for. The same value admission enforces.' },
-          unit: { type: 'string', enum: ['inodes'] },
-          required: { type: 'boolean', description: 'Whether inode_quota must be supplied on a Shared Volume create. Always true today.' },
-        },
-        required: ['default', 'max', 'unit', 'required'],
-        additionalProperties: false,
-      },
-      permitted: {
-        type: 'object',
-        description: 'What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.',
-        properties: { local: { type: 'boolean' }, shared: { type: 'boolean' }, juicefs: { type: 'boolean' } },
-        required: ['local', 'shared', 'juicefs'],
-        additionalProperties: false,
-      },
-    },
-    required: ['capacity', 'inodes', 'permitted'],
-    additionalProperties: false,
-  },
-  VolumeCapacityError: {
-    type: 'object',
-    description: 'A capacity refusal a caller can act on: what was asked for, what the ceiling is, and the unit both are in.',
-    properties: {
-      error: { type: 'string' },
-      code: { type: 'string', enum: ['volume_capacity_above_max'] },
-      requested_gib: { type: 'integer', minimum: 1 },
-      max_gib: { type: 'integer', minimum: 1 },
-      unit: { type: 'string', enum: ['GiB'] },
-    },
-    required: ['error', 'code', 'requested_gib', 'max_gib', 'unit'],
-    additionalProperties: false,
-  },
-  VolumeAvailability: {
-    type: 'object',
-    description: 'Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.',
-    properties: {
-      local: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
-      shared: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
-      juicefs: { type: 'object', properties: { enabled: { type: 'boolean' }, available: { type: 'boolean' } }, required: ['enabled', 'available'], additionalProperties: false },
-    },
-    required: ['local', 'shared', 'juicefs'],
-    additionalProperties: false,
-  },
-  VolumeCreateResponse: {
-    type: 'object',
-    description: 'Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.',
-    properties: {
-      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse'] },
-      size_gb: { type: 'integer' }, state: { type: 'string' }, mount_path: { type: ['string', 'null'] }, host_id: { type: ['string', 'null'] },
-      attachment_id: { type: 'string' }, attached_to: { type: 'string' }, device_path: { type: 'string' },
-      auto_attach: { type: 'object', additionalProperties: true },
-    },
-    required: ['id', 'name', 'type', 'size_gb', 'state'],
-    additionalProperties: false,
-  },
-  VolumeDeleteResponse: {
-    type: 'object',
-    description: 'Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.',
-    properties: { id: { type: 'string' }, state: { type: 'string', enum: ['deleting', 'deleted'] } },
-    required: ['id', 'state'],
-  },
-  VolumeLocalAttachResponse: {
-    type: 'object',
-    description: 'Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.',
-    properties: {
-      id: { type: 'string' }, attachment_id: { type: 'string' }, sandbox_id: { type: 'string' }, mount_path: { type: 'string' },
-      device_path: { type: 'string' }, state: { type: 'string' },
-    },
-    required: ['id'],
-    additionalProperties: false,
-  },
-  VolumeLocalDetachResponse: {
-    type: 'object',
-    description: 'Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.',
-    properties: { id: { type: 'string' }, attachment_id: { type: 'string' }, state: { type: 'string' } },
-    required: ['id', 'state'],
-    additionalProperties: false,
-  },
-  VolumeRenameResponse: {
-    type: 'object',
-    properties: { id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] } },
-    required: ['id', 'name', 'type'],
-    additionalProperties: false,
-  },
-  VolumeSnapshot: {
-    type: 'object',
-    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.',
-    properties: {
-      id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] }, driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'] },
-      state: { type: 'string', enum: ['creating', 'ready', 'failed', 'restoring', 'restored', 'deleting', 'deleted'] },
-      manifest_key: { type: ['string', 'null'] }, object_count: { type: 'integer', minimum: 0 }, size_bytes: { type: 'integer', minimum: 0 },
-      logical_bytes: { type: 'integer', minimum: 0, description: 'Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count.' },
-      inode_count: { type: 'integer', minimum: 0, description: 'Logical checkpoint inode count.' },
-      error: { type: ['string', 'null'] }, source_generation: { type: ['integer', 'null'] }, restore_volume_id: { type: ['string', 'null'] }, retention_until: { type: ['string', 'null'] },
-      created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] },
-    },
-    required: ['id', 'volume_id', 'state'],
-  },
-  JuicefsVolumeOperation: {
-    type: 'object',
-    description: 'Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response.',
-    properties: {
-      id: { type: 'string' }, operation_id: { type: 'string' }, kind: { type: 'string', enum: ['bootstrap', 'create', 'resize', 'usage', 'checkpoint', 'snapshot_delete', 'restore', 'delete', 'attach', 'detach', 'git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge', 'git_project_usage', 'git_project_delete'] },
-      state: { type: 'string', enum: ['pending', 'dispatched', 'running', 'succeeded', 'failed', 'uncertain', 'cancelled'] },
-      volume_id: { type: ['string', 'null'] }, target_volume_id: { type: ['string', 'null'] }, attachment_id: { type: ['string', 'null'] }, snapshot_id: { type: ['string', 'null'] },
-      error: { type: ['string', 'null'] },
-      manual_required: { type: 'boolean', description: 'True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation.' },
-      manual_resolution: { type: ['string', 'null'], enum: ['bootstrap_identity', 'attachment_transport', 'namespace_mutation', 'git_workspace', 'usage_evidence', null] },
-      created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] },
-      poll_after_ms: { type: ['integer', 'null'], minimum: 0, description: 'Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay.' },
-    },
-    required: ['id', 'operation_id', 'kind', 'state', 'created_at'],
-    additionalProperties: false,
-  },
-  JuicefsVolumeCreateResponse: {
-    type: 'object',
-    description: 'Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly.',
-    properties: {
-      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['shared'] }, driver: { type: 'string', enum: ['juicefs'] },
-      size_gb: { type: 'integer', minimum: 1 }, inode_quota: { type: 'integer', minimum: 1 }, state: { type: 'string', enum: ['pending'] }, operation_id: { type: 'string' },
-    },
-    required: ['id', 'name', 'type', 'driver', 'size_gb', 'inode_quota', 'state', 'operation_id'],
-    additionalProperties: false,
-  },
-  JuicefsCheckpointResponse: {
-    type: 'object',
-    description: 'Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay.',
-    properties: { id: { type: 'string' }, volume_id: { type: 'string' }, driver: { type: 'string', enum: ['juicefs'] }, operation: ref('JuicefsVolumeOperation') },
-    required: ['id', 'volume_id', 'driver', 'operation'], additionalProperties: false,
-  },
-  JuicefsRestoreForkResponse: {
-    type: 'object',
-    description: 'Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten.',
-    properties: { operation: ref('JuicefsVolumeOperation'), target_volume_id: { type: 'string' }, source_volume_id: { type: 'string' }, snapshot_id: { type: 'string' } },
-    required: ['operation', 'target_volume_id', 'source_volume_id', 'snapshot_id'], additionalProperties: false,
-  },
-  JuicefsGitOperation: {
-    type: 'object',
-    description: 'Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned.',
-    properties: {
-      id: { type: 'string' }, state: { type: 'string', enum: ['pending', 'dispatched', 'running', 'succeeded', 'failed', 'uncertain', 'cancelled'] },
-      kind: { type: 'string', enum: ['git_workspace_create', 'git_checkpoint', 'git_restore', 'git_workspace_delete', 'git_merge', 'git_project_usage', 'git_project_delete'] },
-      result: { type: ['object', 'null'], additionalProperties: true }, error: { type: ['string', 'null'] },
-      manual_required: { type: 'boolean' }, manual_resolution: { type: ['string', 'null'], enum: ['bootstrap_identity', 'attachment_transport', 'namespace_mutation', 'git_workspace', 'usage_evidence', null] },
-      created_at: { type: 'string' }, updated_at: { type: 'string' },
-    },
-    required: ['id', 'state', 'kind', 'manual_required', 'manual_resolution', 'created_at', 'updated_at'], additionalProperties: false,
-  },
-  JuicefsGitProject: {
-    type: 'object',
-    description: 'Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only.',
-    properties: {
-      id: { type: 'string' }, default_branch: { type: 'string' }, default_commit: { type: ['string', 'null'] },
-      quota_bytes: { type: 'integer', minimum: 1 }, inode_quota: { type: 'integer', minimum: 1 },
-      logical_bytes: { type: ['integer', 'null'], minimum: 0 }, logical_inodes: { type: ['integer', 'null'], minimum: 0 }, usage_reconciled_at: { type: ['string', 'null'] },
-      state: { type: 'string', enum: ['creating', 'ready', 'conflicted', 'failed', 'deleting', 'deleted'] }, created_at: { type: 'string' }, updated_at: { type: 'string' },
-    }, required: ['id', 'default_branch', 'quota_bytes', 'inode_quota', 'logical_bytes', 'logical_inodes', 'usage_reconciled_at', 'state', 'created_at', 'updated_at'], additionalProperties: false,
-  },
-  JuicefsGitWorkspace: {
-    type: 'object',
-    properties: {
-      id: { type: 'string' }, project_id: { type: 'string' }, volume_id: { type: 'string' }, sandbox_id: { type: 'string' }, attachment_id: { type: 'string' }, branch: { type: 'string' },
-      base_commit: { type: ['string', 'null'] }, head_commit: { type: ['string', 'null'] }, head_tree: { type: ['string', 'null'] },
-      state: { type: 'string', enum: ['creating', 'ready', 'checkpointing', 'restoring', 'deleting', 'retained', 'conflicted', 'failed', 'deleted'] }, generation: { type: 'integer', minimum: 1 },
-      retention_until: { type: ['string', 'null'] }, last_checkpoint_at: { type: ['string', 'null'] }, created_at: { type: 'string' }, updated_at: { type: 'string' },
-    }, required: ['id', 'project_id', 'volume_id', 'sandbox_id', 'attachment_id', 'branch', 'base_commit', 'head_commit', 'head_tree', 'state', 'generation', 'retention_until', 'last_checkpoint_at', 'created_at', 'updated_at'], additionalProperties: false,
-  },
-  JuicefsGitCheckpoint: {
-    type: 'object',
-    properties: { id: { type: 'string' }, branch: { type: 'string' }, commit: { type: ['string', 'null'] }, tree: { type: ['string', 'null'] }, message: { type: 'string' }, state: { type: 'string', enum: ['creating', 'ready', 'failed', 'deleted'] }, created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] }, restored_at: { type: ['string', 'null'] } },
-    required: ['id', 'branch', 'commit', 'tree', 'message', 'state', 'created_at', 'completed_at', 'restored_at'], additionalProperties: false,
-  },
-  JuicefsGitMerge: {
-    type: 'object',
-    properties: { id: { type: 'string' }, source_branch: { type: 'string' }, target_branch: { type: 'string' }, commit: { type: ['string', 'null'] }, tree: { type: ['string', 'null'] }, state: { type: 'string', enum: ['creating', 'ready', 'conflicted', 'failed'] }, conflict_code: { type: ['string', 'null'] }, created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] } },
-    required: ['id', 'source_branch', 'target_branch', 'commit', 'tree', 'state', 'conflict_code', 'created_at', 'completed_at'], additionalProperties: false,
-  },
-  JuicefsGitWorkspaceCreateResponse: { type: 'object', properties: { workspace_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['workspace_id', 'operation'], additionalProperties: false },
-  JuicefsGitCheckpointCreateResponse: { type: 'object', properties: { checkpoint_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['checkpoint_id', 'operation'], additionalProperties: false },
-  JuicefsGitRestoreResponse: { type: 'object', properties: { checkpoint_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['checkpoint_id', 'operation'], additionalProperties: false },
-  JuicefsGitWorkspaceDeleteResponse: { type: 'object', properties: { operation: ref('JuicefsGitOperation') }, required: ['operation'], additionalProperties: false },
-  JuicefsGitMergeResponse: { type: 'object', properties: { merge_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['merge_id', 'operation'], additionalProperties: false },
-  JuicefsGitProjectUsageResponse: { type: 'object', properties: { project_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['project_id', 'operation'], additionalProperties: false },
-  JuicefsGitProjectDeleteResponse: { type: 'object', properties: { project_id: { type: 'string' }, operation: ref('JuicefsGitOperation') }, required: ['project_id', 'operation'], additionalProperties: false },
-  JuicefsGitRead: { type: 'object', properties: { status: { type: 'string' }, diff: { type: 'string' }, log: { type: 'string' }, branches: { type: 'string' } }, additionalProperties: false },
-  SharedVolumeFileEntry: {
-    type: 'object',
-    properties: {
-      path: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory'] },
-      size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, last_modified: { type: ['string', 'null'] },
-    },
-    required: ['path', 'name', 'type'],
   },
   // Org secrets. NOTE what is absent and must stay absent: there is no `value`
   // field on any response schema here, and no `placeholder` on Binding. The
@@ -829,13 +399,6 @@ const CreateRequest: JSON = {
     disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
     gpus: { type: 'integer', minimum: 0, maximum: 8 },
     env: { type: 'object', additionalProperties: { type: 'string' } },
-    // Backward-compatible Local Volume shorthand. It deliberately carries no
-    // path/subpath/mode; callers needing those must use `volumes` below.
-    volume_ids: { type: 'array', items: { type: 'string' } },
-    volumes: {
-      type: 'array', maxItems: 16, items: ref('VolumeAttachmentRequest'),
-      description: 'Explicit Local or Shared Volume attachments. May be mixed with `volume_ids`; all mount paths must be distinct.',
-    },
     ssh_keys: { type: 'array', items: { type: 'string' } },
     language: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
     auto_stop_minutes: { type: 'integer', minimum: 0 },
@@ -885,110 +448,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes': CreateRequest,
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
-    description: 'Clone the latest or selected sandbox snapshot. volume_policy is required whenever that snapshot recorded volume attachments.',
+    description: 'Clone the latest or selected sandbox snapshot.',
     properties: {
       snapshot_id: { type: 'string' },
-      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.' },
     },
     additionalProperties: false,
   },
   'POST /v1/sandboxes/{id}/fork': {
     type: 'object',
-    description: 'Snapshot a running sandbox and clone it. volume_policy is required whenever the source has volume attachments.',
-    properties: {
-      volume_policy: { type: 'string', enum: ['omit', 'reattach', 'clone'], description: 'omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported.' },
-    },
+    description: 'Snapshot a running sandbox and clone it.',
+    properties: {},
     additionalProperties: false,
-  },
-  'POST /v1/volumes': {
-    type: 'object',
-    properties: {
-      name: { type: 'string', minLength: 1, maxLength: 128 },
-      type: { type: 'string', enum: ['local', 'shared'], default: 'local' },
-      driver: { type: 'string', enum: ['local', 'object_fuse', 'juicefs'], description: 'Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes.' },
-      size_gb: { type: 'integer', minimum: 1, maximum: 8192, default: 1, description: 'Capacity in GiB (2^30 bytes) — the `gb` in this frozen wire name has always meant gibibytes. The effective maximum is server policy, identical for every storage implementation, and is readable at GET /v1/volumes/limits; exceeding it returns 413 volume_capacity_above_max. Per-implementation organization caps still apply on top.' },
-      inode_quota: { type: 'integer', minimum: 1, maximum: 100000000, description: 'Required for driver=juicefs; the logical inode hard quota.' },
-      mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
-      mount_path_policy: { type: 'string', enum: ['volume_id'], description: 'Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.' },
-      sandbox_id: { type: 'string', description: 'Local Volume only: pick this sandbox host and attach when it is running.' },
-      host_id: { type: 'string', description: 'Local Volume only: pin the backing disk to this host.' },
-    },
-    description: 'Name is required for Shared Volumes. Legacy Local Volume clients may omit it and receive a deterministic immutable-id-derived name.',
-    additionalProperties: false,
-  },
-  'PATCH /v1/volumes/{id}': {
-    type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['name'], additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/resize': {
-    type: 'object',
-    properties: { size_gb: { type: 'integer', minimum: 1, maximum: 8192, description: 'New capacity in GiB (2^30 bytes). The capacity maximum is enforced only when GROWING: a volume already larger than the current maximum keeps working and may still be resized DOWN to any legal value.' } },
-    required: ['size_gb'], additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/usage/reconcile': { type: 'object', properties: {}, additionalProperties: false },
-  'POST /v1/volumes/{id}/snapshots': { type: 'object', properties: {}, additionalProperties: false },
-  'POST /v1/volumes/{id}/attach': {
-    type: 'object',
-    properties: {
-      sandbox_id: { type: 'string' }, mount_path: { type: 'string', default: '/mnt/data' },
-      subpath: { type: 'string', default: '' }, mode: { type: 'string', enum: ['rw', 'ro'], default: 'rw' },
-    },
-    required: ['sandbox_id'], additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/detach': {
-    type: 'object',
-    properties: { sandbox_id: { type: 'string' }, mount_path: { type: 'string' } },
-    additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': {
-    type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 128, description: 'Optional name for the new JuiceFS fork volume.' } }, additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/git/workspaces': {
-    type: 'object', description: 'Creates a separately gated guest project-file export and host-owned Git workspace. No path, remote, gitdir, or credential is accepted.',
-    properties: {
-      project_id: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }, sandbox_id: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' },
-      branch: { type: 'string', minLength: 1, maxLength: 255, pattern: '^[A-Za-z0-9_-]+$' }, base_commit: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' },
-      mount_path: { type: 'string', minLength: 2, maxLength: 512, default: '/mnt/workspace' },
-    }, required: ['project_id', 'sandbox_id'], additionalProperties: false,
-  },
-  'POST /v1/git-workspaces/{id}/checkpoints': {
-    type: 'object', properties: { expected_head: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' }, message: { type: 'string', maxLength: 512, default: '' } }, additionalProperties: false,
-  },
-  'POST /v1/git-workspaces/{id}/restore': {
-    type: 'object', properties: { checkpoint_id: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }, expected_head: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' } }, required: ['checkpoint_id'], additionalProperties: false,
-  },
-  'POST /v1/git-projects/{projectId}/usage/reconcile': { type: 'object', properties: {}, additionalProperties: false },
-  'DELETE /v1/git-projects/{projectId}': { type: 'object', properties: {}, additionalProperties: false },
-  'DELETE /v1/git-workspaces/{id}': {
-    type: 'object', properties: { retention_days: { type: 'integer', minimum: 0, maximum: 365, default: 30 } }, additionalProperties: false,
-  },
-  'POST /v1/git-projects/{projectId}/merge': {
-    type: 'object', properties: { source_branch: { type: 'string', minLength: 1, maxLength: 255, pattern: '^[A-Za-z0-9_-]+$' }, target_branch: { type: 'string', minLength: 1, maxLength: 255, pattern: '^[A-Za-z0-9_-]+$' }, expected_target: { type: ['string', 'null'], pattern: '^[0-9a-fA-F]{40,64}$' }, message: { type: 'string', maxLength: 512, default: '' } }, required: ['source_branch', 'target_branch'], additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/files/mkdir': {
-    type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false,
-  },
-  'DELETE /v1/volumes/{id}/files': {
-    type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', default: false } }, required: ['path'], additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/files/copy': {
-    type: 'object', properties: { source_path: { type: 'string' }, destination_path: { type: 'string' } }, required: ['source_path', 'destination_path'], additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/files/move': {
-    type: 'object', properties: { source_path: { type: 'string' }, destination_path: { type: 'string' } }, required: ['source_path', 'destination_path'], additionalProperties: false,
-  },
-  'POST /v1/volumes/{id}/files/presign': {
-    type: 'object',
-    properties: {
-      path: { type: 'string' }, operation: { type: 'string', enum: ['download'], default: 'download' },
-      expires_in: { type: 'integer', minimum: 60, maximum: 3600, default: 900 }, content_type: { type: 'string', maxLength: 255 },
-    },
-    required: ['path', 'operation'], additionalProperties: false,
-  },
-  // The direct file endpoint pipes request bytes into staged object storage;
-  // it is not JSON and callers must stream it rather than stringify/base64 it.
-  'PUT /v1/volumes/{id}/files': {
-    type: 'string', format: 'binary',
-    description: 'Raw file bytes. Stream this request body; do not buffer large uploads in client memory.',
   },
   'POST /v1/sandboxes/{id}/exec': {
     type: 'object',
@@ -1146,12 +616,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
-  'PUT /v1/volumes/{id}/files': 'application/octet-stream',
 };
 
-export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
-  'GET /v1/volumes/{id}/files/download': { '200': 'application/octet-stream' },
-};
+export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {};
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
@@ -1160,84 +627,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
   'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
-  'POST /v1/volumes': {
-    '201': ref('VolumeCreateResponse'), '207': ref('VolumeCreateResponse'),
-    '200': ref('JuicefsVolumeOperation'),
-    '202': { oneOf: [ref('JuicefsVolumeCreateResponse'), ref('JuicefsVolumeOperation')] },
-    '413': ref('VolumeCapacityError'),
-  },
-  'GET /v1/volumes/limits': { '200': ref('VolumeLimits') },
-  'GET /v1/volumes': { '200': { type: 'array', items: ref('Volume') } },
-  'GET /v1/volumes/availability': { '200': ref('VolumeAvailability') },
-  'GET /v1/volumes/by-name': { '200': ref('Volume') },
-  'GET /v1/volumes/{id}': { '200': ref('Volume') },
-  'PATCH /v1/volumes/{id}': { '200': ref('VolumeRenameResponse') },
-  'POST /v1/volumes/{id}/resize': {
-    '200': { oneOf: [{ type: 'object', properties: { id: { type: 'string' }, size_gb: { type: 'integer' } }, required: ['id', 'size_gb'] }, ref('JuicefsVolumeOperation')] },
-    '202': ref('JuicefsVolumeOperation'),
-    '413': ref('VolumeCapacityError'),
-  },
-  'POST /v1/volumes/{id}/usage/reconcile': { '200': ref('JuicefsVolumeOperation'), '202': ref('JuicefsVolumeOperation') },
-  'DELETE /v1/volumes/{id}': {
-    '200': { oneOf: [ref('VolumeDeleteResponse'), ref('JuicefsVolumeOperation')] },
-    '202': { oneOf: [ref('VolumeDeleteResponse'), ref('JuicefsVolumeOperation')] },
-  },
-  'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
-  'POST /v1/volumes/{id}/attach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalAttachResponse'), ref('JuicefsVolumeOperation')] } },
-  'POST /v1/volumes/{id}/detach': { '200': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] }, '202': { oneOf: [ref('VolumeAttachment'), ref('VolumeLocalDetachResponse'), ref('JuicefsVolumeOperation')] } },
-  'POST /v1/volumes/{id}/barriers': { '200': ref('VolumeBarrier'), '201': ref('VolumeBarrier') },
-  'GET /v1/volumes/{id}/barriers/{barrierId}': { '200': ref('VolumeBarrier') },
-  'GET /v1/volumes/{id}/sync': { '200': ref('VolumeSyncStatus') },
-  'GET /v1/volumes/{id}/snapshots': { '200': { type: 'array', items: ref('VolumeSnapshot') } },
-  'POST /v1/volumes/{id}/snapshots': { '201': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsCheckpointResponse')] } },
-  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsRestoreForkResponse')] } },
-  'DELETE /v1/volumes/{id}/snapshots/{snapshotId}': { '200': ref('VolumeSnapshot'), '202': { oneOf: [ref('VolumeSnapshot'), ref('JuicefsVolumeOperation')] } },
-  'GET /v1/volume-operations/{id}': { '200': ref('JuicefsVolumeOperation') },
-  'GET /v1/git-projects': { '200': { type: 'array', items: ref('JuicefsGitProject') } },
-  'POST /v1/volumes/{id}/git/workspaces': { '200': ref('JuicefsGitWorkspaceCreateResponse'), '202': ref('JuicefsGitWorkspaceCreateResponse') },
-  'GET /v1/git-workspaces/{id}': { '200': ref('JuicefsGitWorkspace') },
-  // Git reads wait for one bounded host command. They return content only on
-  // 200; a timeout/failure is retryable 503, not a fake 202 receipt without a
-  // public polling token.
-  'GET /v1/git-workspaces/{id}/status': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
-  'GET /v1/git-workspaces/{id}/diff': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
-  'GET /v1/git-workspaces/{id}/log': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
-  'GET /v1/git-workspaces/{id}/branches': { '200': ref('JuicefsGitRead'), '503': ref('ApiError') },
-  'GET /v1/git-projects/{projectId}/workspaces': { '200': { type: 'array', items: ref('JuicefsGitWorkspace') } },
-  'GET /v1/git-workspaces/{id}/checkpoints': { '200': { type: 'array', items: ref('JuicefsGitCheckpoint') } },
-  'GET /v1/git-projects/{projectId}/merges': { '200': { type: 'array', items: ref('JuicefsGitMerge') } },
-  'POST /v1/git-projects/{projectId}/usage/reconcile': { '200': ref('JuicefsGitProjectUsageResponse'), '202': ref('JuicefsGitProjectUsageResponse') },
-  'DELETE /v1/git-projects/{projectId}': { '200': ref('JuicefsGitProjectDeleteResponse'), '202': ref('JuicefsGitProjectDeleteResponse') },
-  'POST /v1/git-workspaces/{id}/checkpoints': { '200': ref('JuicefsGitCheckpointCreateResponse'), '202': ref('JuicefsGitCheckpointCreateResponse') },
-  'POST /v1/git-workspaces/{id}/restore': { '200': ref('JuicefsGitRestoreResponse'), '202': ref('JuicefsGitRestoreResponse') },
-  'DELETE /v1/git-workspaces/{id}': { '200': ref('JuicefsGitWorkspaceDeleteResponse'), '202': ref('JuicefsGitWorkspaceDeleteResponse') },
-  'POST /v1/git-projects/{projectId}/merge': { '200': ref('JuicefsGitMergeResponse'), '202': ref('JuicefsGitMergeResponse') },
-  'PUT /v1/volumes/{id}/files': {
-    '201': { type: 'object', properties: { path: { type: 'string' }, size_bytes: { type: 'integer', minimum: 0 } }, required: ['path', 'size_bytes'] },
-  },
-  'GET /v1/volumes/{id}/files/download': {
-    '200': { type: 'string', format: 'binary', description: 'File bytes. This response is streamed and must not be buffered for large files.' },
-  },
-  'GET /v1/volumes/{id}/files/stat': {
-    '200': { type: 'object', properties: { path: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory'] }, size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, content_type: { type: ['string', 'null'] }, last_modified: { type: 'string' } }, required: ['path', 'type', 'size_bytes', 'last_modified'] },
-  },
-  'GET /v1/volumes/{id}/files': {
-    '200': { type: 'object', properties: { path: { type: 'string' }, entries: { type: 'array', items: ref('SharedVolumeFileEntry') }, next_cursor: { type: ['string', 'null'] } }, required: ['path', 'entries', 'next_cursor'] },
-  },
-  'POST /v1/volumes/{id}/files/mkdir': {
-    '201': { type: 'object', properties: { path: { type: 'string' }, type: { type: 'string', enum: ['directory'] } }, required: ['path', 'type'] },
-  },
-  'DELETE /v1/volumes/{id}/files': {
-    '200': { type: 'object', properties: { path: { type: 'string' }, deleted: { type: 'integer', minimum: 0 }, recursive: { type: 'boolean' } }, required: ['path', 'deleted', 'recursive'] },
-  },
-  'POST /v1/volumes/{id}/files/copy': { '201': { type: 'object', additionalProperties: true } },
-  'POST /v1/volumes/{id}/files/move': { '200': { type: 'object', additionalProperties: true } },
-  'POST /v1/volumes/{id}/files/presign': {
-    '200': { type: 'object', properties: { path: { type: 'string' }, operation: { type: 'string', enum: ['download'] }, url: { type: 'string', format: 'uri' }, expires_in: { type: 'integer' } }, required: ['path', 'operation', 'url', 'expires_in'] },
-  },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
-  'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult'), '400': ref('VolumePolicyError'), '409': ref('VolumePolicyError') },
-  'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult'), '400': ref('VolumePolicyError'), '409': ref('VolumePolicyError') },
+  'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult') },
+  'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult') },
   'GET /v1/sandboxes': {
     '200': {
       type: 'object',
@@ -1468,13 +860,6 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes': [
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
-  'GET /v1/volumes': [q('include_deleted'), q('include_deleting')],
-  'GET /v1/volumes/by-name': [q('name', 'string', true)],
-  'PUT /v1/volumes/{id}/files': [q('path', 'string', true)],
-  'GET /v1/volumes/{id}/files/download': [q('path', 'string', true)],
-  'GET /v1/volumes/{id}/files/stat': [q('path', 'string', true)],
-  'GET /v1/volumes/{id}/files': [q('path'), q('cursor'), q('limit', 'integer')],
-  'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
   // Atomic whole-file replace: the guest writes a temp file and renames it over
@@ -1505,32 +890,4 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
 };
 
-const h = (name: string, required = false, extra: JSON = {}): JSON =>
-  ({ name, in: 'header', required, schema: { type: 'string', minLength: 1, maxLength: 128, ...extra } });
-
-/** JuiceFS writes use an idempotency key. Retain the same key when retrying the
- * same logical operation; use a new key for a new request body. Volume routes
- * remain mixed-driver during rollout, so their header is conditional on a
- * JuiceFS resource/driver; Git routes are Development-only JuiceFS and require
- * it unconditionally. */
-const juicefsIdempotencyHeader = (required: boolean) => h(
-  'Idempotency-Key', required, { minLength: 8, maxLength: 255 },
-);
-export const HEADER_PARAMS: Record<string, JSON[]> = {
-  'POST /v1/volumes': [juicefsIdempotencyHeader(false)],
-  'POST /v1/volumes/{id}/resize': [juicefsIdempotencyHeader(false)],
-  'POST /v1/volumes/{id}/usage/reconcile': [juicefsIdempotencyHeader(false)],
-  'POST /v1/volumes/{id}/snapshots': [juicefsIdempotencyHeader(false)],
-  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': [juicefsIdempotencyHeader(false)],
-  'DELETE /v1/volumes/{id}/snapshots/{snapshotId}': [juicefsIdempotencyHeader(false)],
-  'POST /v1/volumes/{id}/attach': [juicefsIdempotencyHeader(false)],
-  'POST /v1/volumes/{id}/detach': [juicefsIdempotencyHeader(false)],
-  'DELETE /v1/volumes/{id}': [juicefsIdempotencyHeader(false)],
-  'POST /v1/volumes/{id}/git/workspaces': [juicefsIdempotencyHeader(true)],
-  'POST /v1/git-workspaces/{id}/checkpoints': [juicefsIdempotencyHeader(true)],
-  'POST /v1/git-workspaces/{id}/restore': [juicefsIdempotencyHeader(true)],
-  'DELETE /v1/git-workspaces/{id}': [juicefsIdempotencyHeader(true)],
-  'POST /v1/git-projects/{projectId}/usage/reconcile': [juicefsIdempotencyHeader(true)],
-  'DELETE /v1/git-projects/{projectId}': [juicefsIdempotencyHeader(true)],
-  'POST /v1/git-projects/{projectId}/merge': [juicefsIdempotencyHeader(true)],
-};
+export const HEADER_PARAMS: Record<string, JSON[]> = {};

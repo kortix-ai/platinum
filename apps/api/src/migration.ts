@@ -14,15 +14,11 @@
 // passed `keep_stopped=true`.)
 
 import { db } from './db/client';
-import { sandboxes, hosts, hostCommands, volumes, volumeAttachments } from './db/schema';
-import { eq, sql, and, isNull } from 'drizzle-orm';
+import { sandboxes, hosts, hostCommands } from './db/schema';
+import { eq, sql } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
-import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
-import { moveSharedVolumeAttachmentsToHost } from './sharedVolumeAttachmentDispatch';
-import { lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
-import { hostSupportsJuicefs, readyJuicefsConfigFingerprint } from './juicefsHostCapability';
 import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
@@ -238,54 +234,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
   if (!['running', 'stopped'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 
-  // Volume safety gate. v1 volumes are host-local ext4 files with NO cross-host
-  // transfer (hosts/host-agent/.../volumes.go) — migration moves only vms/<id>/,
-  // not volumes/. Moving a sandbox with an attached volume would silently leave
-  // the data on the source: the VM boots on the target without it and the volume
-  // row strands pointing at a sandbox that's no longer co-located. Fail closed —
-  // the caller must detach first. (Host-loss failover routes through here too:
-  // the volume is already gone with the dead host, so refusing surfaces that
-  // honestly instead of a silent partial restore.)
-  const attached = await db.select({ id: volumes.id }).from(volumes).where(and(
-    eq(volumes.attachedTo, sandboxId),
-    eq(volumes.state, 'attached'),
-    isNull(volumes.deletedAt),
-  ));
-  if (attached.length) {
-    const ids = attached.map((v) => v.id).join(', ');
-    throw new Error(
-      `cross-host move refused: sandbox has attached volume(s) [${ids}] which are ` +
-      `host-local in v1 and cannot follow. Detach them first ` +
-      `(POST /v1/volumes/:id/detach), then migrate.`,
-    );
-  }
-
   const [src] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
-  // `shared` is a public type, not a storage backend. A JuiceFS export can
-  // follow a sandbox only onto a fresh host advertising the exact ready
-  // fingerprint. Local and object-FUSE handling remains unchanged above/in its
-  // own dispatcher; never let a type='shared' fall through that namespace.
-  const juicefsAttachments = await db.select({ storageConfigFingerprint: volumes.storageConfigFingerprint })
-    .from(volumeAttachments)
-    .innerJoin(volumes, eq(volumes.id, volumeAttachments.volumeId))
-    .where(and(
-      eq(volumeAttachments.sandboxId, sandboxId),
-      isNull(volumeAttachments.detachedAt),
-      eq(volumeAttachments.driver, 'juicefs'),
-      eq(volumes.driver, 'juicefs'),
-      isNull(volumes.deletedAt),
-    ));
-  if (juicefsAttachments.length) {
-    const fingerprint = await readyJuicefsConfigFingerprint();
-    if (!fingerprint
-      || juicefsAttachments.some((a) => a.storageConfigFingerprint !== fingerprint)
-      || !hostSupportsJuicefs(tgt, fingerprint)) {
-      throw new Error('target host is not configured for this JuiceFS volume namespace');
-    }
-  }
   const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sandboxId);
   if (Number(tgt.secretPolicyV ?? 0) < minSecretPolicyV) {
     throw new Error(
@@ -604,25 +556,19 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // booting a sandbox whose credential transform cannot be enforced.
   const requiredNow = await requiredSecretPolicyVForSandbox(sandboxId);
   const [targetNow] = await db.select({ secretPolicyV: hosts.secretPolicyV })
-    .from(hosts).where(and(eq(hosts.id, tgt.id), juicefsRecoveryMaintenanceHostGate(hosts.id))).limit(1);
+    .from(hosts).where(eq(hosts.id, tgt.id)).limit(1);
   if (Number(targetNow?.secretPolicyV ?? 0) < requiredNow) {
     throw new Error(
-      `target host ${tgt.id} is unavailable for migration because it lost required secrets capability or entered recovery maintenance `
+      `target host ${tgt.id} is unavailable for migration because it lost required secrets capability `
       + `(requires secret_policy_v >= ${requiredNow}, advertises ${targetNow?.secretPolicyV ?? 0})`,
     );
   }
 
-  // Flip the host pointer and re-home desired Shared mounts together.  The
-  // attachment id stays stable across the VM generation; the target start
-  // completion dispatches it, while a late source command is ignored by the
-  // host-id-correlated attachment reconciler.
+  // Flip the host pointer, refusing if the sandbox moved underneath us.
   await db.transaction(async (tx) => {
-    await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
     const [locked] = await tx.select({ hostId: sandboxes.hostId })
       .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
     if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
-    await moveSharedVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
-    await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, tgt.id);
     await tx.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
   });
   flipped = true;
@@ -674,9 +620,6 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // ALSO fails do we settle on 'stopped' (still /start-recoverable).
     if (flipped) {
       await db.transaction(async (tx) => {
-        await lockJuicefsAttachmentOrgsForSandbox(tx, sandboxId);
-        await moveSharedVolumeAttachmentsToHost(tx, sandboxId, src.id);
-        await moveJuicefsVolumeAttachmentsToHost(tx, sandboxId, src.id);
         await tx.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId));
       }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);

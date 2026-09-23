@@ -29,11 +29,11 @@ beforeAll(async () => {
   saved = await pg`SELECT key, value, updated_by FROM app_config WHERE key = ${K.ORG_OVERRIDES}` as any;
   await setConfig(K.ORG_OVERRIDES, {
     [ORG]: {
-      tier: 'enterprise', volumes: true, localVolumes: true,
-      localVolumeMaxCount: 3, sharedVolumeMaxCount: 7,
+      tier: 'enterprise', apps: true,
+      maxCpu: 3, maxTotalDiskGb: 70,
       futureField: 'must-survive',
     },
-    [OTHER]: { tier: 'pro', sharedVolumes: true },
+    [OTHER]: { tier: 'pro', apps: true },
   }, 'orgOverridePatch.int.test');
 });
 
@@ -50,16 +50,17 @@ afterAll(async () => {
 });
 
 dbTest('grant, revoke, quota patch, and resets preserve every unrelated field', async () => {
-  await patchOrgOverride(ORG, { set: { sharedVolumes: true } }, 'test');
-  expect(current()[ORG]).toMatchObject({ tier: 'enterprise', volumes: true, localVolumes: true, sharedVolumes: true, localVolumeMaxCount: 3, sharedVolumeMaxCount: 7, futureField: 'must-survive' });
+  await patchOrgOverride(ORG, { set: { apps: false } }, 'test');
+  expect(current()[ORG]).toMatchObject({ tier: 'enterprise', apps: false, maxCpu: 3, maxTotalDiskGb: 70, futureField: 'must-survive' });
 
-  await patchOrgOverride(ORG, { set: { sharedVolumeMaxTotalGiB: 42 } }, 'test');
-  await patchOrgOverride(ORG, { unset: ['sharedVolumeMaxCount', 'sharedVolumeMaxTotalGiB'] }, 'test');
-  expect(current()[ORG]).toMatchObject({ tier: 'enterprise', volumes: true, localVolumes: true, sharedVolumes: true, localVolumeMaxCount: 3, futureField: 'must-survive' });
+  await patchOrgOverride(ORG, { set: { maxTotalRamMb: 42 } }, 'test');
+  await patchOrgOverride(ORG, { unset: ['maxTotalDiskGb', 'maxTotalRamMb'] }, 'test');
+  expect(current()[ORG]).toMatchObject({ tier: 'enterprise', apps: false, maxCpu: 3, futureField: 'must-survive' });
+  expect(current()[ORG]?.maxTotalDiskGb).toBeUndefined();
 
-  await patchOrgOverride(ORG, { set: { sharedVolumes: false } }, 'test');
-  expect(current()[ORG]).toMatchObject({ tier: 'enterprise', volumes: true, localVolumes: true, sharedVolumes: false, localVolumeMaxCount: 3, futureField: 'must-survive' });
-  expect(current()[OTHER]).toEqual({ tier: 'pro', sharedVolumes: true });
+  await patchOrgOverride(ORG, { set: { apps: true } }, 'test');
+  expect(current()[ORG]).toMatchObject({ tier: 'enterprise', apps: true, maxCpu: 3, futureField: 'must-survive' });
+  expect(current()[OTHER]).toEqual({ tier: 'pro', apps: true });
 });
 
 dbTest('an unknown historical field can be removed but cannot be written', async () => {
@@ -72,25 +73,24 @@ dbTest('an unknown historical field can be removed but cannot be written', async
 
 dbTest('concurrent product and tier writes serialize and retain both changes', async () => {
   await Promise.all([
-    patchOrgOverride(ORG, { set: { sharedVolumes: true, sharedVolumeMaxCount: 9 } }, 'writer-shared'),
-    patchOrgOverride(ORG, { set: { localVolumeMaxTotalGiB: 20 } }, 'writer-local'),
+    patchOrgOverride(ORG, { set: { apps: false, maxCpu: 9 } }, 'writer-apps'),
+    patchOrgOverride(ORG, { set: { maxTotalDiskGb: 20 } }, 'writer-disk'),
     patchOrgOverride(ORG, { set: { tier: 'pro' }, unset: ['inflight', 'templates'] }, 'writer-tier'),
   ]);
   expect(current()[ORG]).toMatchObject({
-    tier: 'pro', sharedVolumes: true, localVolumes: true, sharedVolumeMaxCount: 9,
-    localVolumeMaxCount: 3, localVolumeMaxTotalGiB: 20, futureField: 'must-survive',
+    tier: 'pro', apps: false, maxCpu: 9, maxTotalDiskGb: 20, futureField: 'must-survive',
   });
 });
 
 dbTest('malformed or unowned patches are refused without changing the stored map', async () => {
   const before = JSON.parse(JSON.stringify(current()));
-  await expect(patchOrgOverride(ORG, { set: { sharedVolumes: 'yes' as any } }, 'test')).rejects.toThrow(/boolean/);
+  await expect(patchOrgOverride(ORG, { set: { apps: 'yes' as any } }, 'test')).rejects.toThrow(/boolean/);
   await expect(patchOrgOverride(ORG, { set: { futureField: 'overwrite' } }, 'test')).rejects.toThrow(/not patchable/);
   await expect(patchOrgOverride(ORG, { set: { tier: 'pro' }, unset: ['tier'] }, 'test')).rejects.toThrow(/only once/);
   expect(current()).toEqual(before);
 });
 
-dbTest('Admin endpoint rejects stale whole-map saves and exposes raw grant state', async () => {
+dbTest('Admin endpoint rejects stale whole-map saves and patches one organization', async () => {
   const stale = await adminApp.request('/a/config/limits.org_overrides', {
     method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value: {} }),
   });
@@ -98,16 +98,14 @@ dbTest('Admin endpoint rejects stale whole-map saves and exposes raw grant state
   const wholeReset = await adminApp.request('/a/config/limits.org_overrides', { method: 'DELETE' });
   expect(wholeReset.status).toBe(409);
   expect(current()[ORG]?.futureField).toBe('must-survive');
-  expect(current()[OTHER]).toEqual({ tier: 'pro', sharedVolumes: true });
+  expect(current()[OTHER]).toEqual({ tier: 'pro', apps: true });
   const grant = await adminApp.request(`/a/org-overrides/${ORG}`, {
-    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ set: { sharedVolumes: true } }),
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ set: { apps: true } }),
   });
   expect(grant.status).toBe(200);
-  const effective = await adminApp.request(`/a/shared-volume-limits.json?org_id=${ORG}`);
-  expect(effective.status).toBe(200);
-  expect((await effective.json() as any).granted).toBe(true);
+  expect(current()[ORG]?.apps).toBe(true);
   const malformed = await adminApp.request(`/a/org-overrides/${ORG}`, {
-    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ set: { sharedVolumes: 'yes' } }),
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ set: { apps: 'yes' } }),
   });
   expect(malformed.status).toBe(400);
 });

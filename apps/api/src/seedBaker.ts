@@ -490,7 +490,6 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,
-        volumes: [],
         envVars: cfg.envVars ?? {},
         // Chunked-template materialization. Mirror of the field set in
         // /v1/sandboxes (sandboxes.ts) — without these the host-agent's
@@ -506,8 +505,6 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         // CH snapshot/restore can't replay the vhost-user virtio-fs handshake
         // across processes — a snapshot taken with --fs hangs on restore.
         // Builders boot without virtio-fs so restored clones come up clean.
-        // Trade-off: warm-claimed VMs don't have /mnt/pt-share. Cold-boot
-        // VMs still get it.
         skipVirtiofs: true,
       },
     }, tx);

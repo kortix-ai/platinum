@@ -76,10 +76,6 @@ export const ErrorCodes = {
   ORG_TEMPLATE_QUOTA_EXCEEDED: 'org_template_quota_exceeded',
   TEMPLATE_SIZE_CAP_EXCEEDED: 'template_size_cap_exceeded',
   FLOATING_TAG_REJECTED: 'floating_tag_rejected',
-  // volumes
-  VOLUME_NOT_FOUND: 'volume_not_found',
-  VOLUME_IN_USE: 'volume_in_use',
-  VOLUME_ATTACH_FAILED: 'volume_attach_failed',
   // auth
   SCOPE_FORBIDDEN: 'scope_forbidden',
   INVALID_API_KEY: 'invalid_api_key',
