@@ -42,15 +42,14 @@ print(created)
 ```curl
 curl --fail-with-body -sS "$PT_API_URL/v1/volumes" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -H "Idempotency-Key: project-data-create-01" \
-  -d '{"name":"project-data","type":"shared","driver":"juicefs","size_gb":1,"inode_quota":1000}'
+  -d '{"name":"project-data","size_gib":1}'
 ```
 
-Save the returned volume ID and `operation_id`. Replace `vol_...` and `jfop_...` below with those IDs.
+Save the returned volume ID and replace `vol_...` below with it. A `202` means the volume is still `creating`; poll `GET /v1/volumes/$VOLUME_ID` until it is `ready`.
 
 ### Wait for changes to finish
 
-Create, attach, detach, and delete return an `operation_id`. Wait for `succeeded` after each request before continuing.
+Attach and detach return an `operation_id`. Wait for `succeeded` after each request before continuing.
 
 ```ts
 const operation = await client.volumes.operations.wait("jfop_...");
@@ -177,8 +176,7 @@ print(client.volumes.delete("vol_..."))
 ```
 ```curl
 curl --fail-with-body -sS -X DELETE "$PT_API_URL/v1/volumes/$VOLUME_ID" \
-  -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Idempotency-Key: project-data-delete-01"
+  -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Wait for the delete operation to succeed.
+A `204` means the volume is gone; a `202` means it is still `deleting`.

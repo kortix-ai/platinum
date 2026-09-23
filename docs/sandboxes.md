@@ -52,7 +52,7 @@ Common create fields:
 | `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
 
-The create body also accepts `ssh_keys` ([Terminal](terminal.md)), `volume_ids` ([Volumes](volumes.md)), and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
+The create body also accepts `ssh_keys` ([Terminal](terminal.md)), `volumes` ([Volumes](volumes.md)), and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
 
 - TypeScript: [`sandboxes.create` options](sdk/typescript.md#create-options)
 - Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxes)
