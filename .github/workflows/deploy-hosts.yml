@@ -36,7 +36,33 @@ on:
       - 'apps/api/src/sharedVolumeHostCapability.ts'
       - 'apps/api/src/sharedVolumeWriteGateway.ts'
       - 'apps/api/src/sharedVolumeAttachmentDispatch.ts'
-      - 'apps/api/src/api/sandboxes.ts'
+      # apps/api/src/api/sandboxes.ts is DELIBERATELY NOT HERE. It arrived in
+      # 6d023843 ("complete the Shared Volumes rollout") beside the three
+      # sharedVolume*.ts files, which really do carry a host capability
+      # contract — it was swept in with them. Nothing in the host build reads
+      # it: build-host-binaries.sh, deploy-hosts.sh, host-install.sh and every
+      # infra/scripts/* shared-volume script reference it zero times. The tests
+      # that DO read it are CP-side source fences run by api-unit, which
+      # deploy-cp gates.
+      #
+      # What it cost. sandboxes.ts is the most-edited file in the repo, so a
+      # control-plane-only PR rolled the ENTIRE host fleet. Measured 2026-09-23:
+      # of five rolls that day, 0b5fb9ad and 9bd4a9a1 touched zero host files
+      # and rolled all five hosts anyway. Three rolls landed in nine hours.
+      #
+      # And a roll is not free. A host-agent restart drops its in-memory `vms`
+      # map; recoverRunningVMs re-adopts most entries but not all, and the next
+      # stop on a missed one force-kills the VM with NO stop-snapshot written
+      # (pause.go, "with no stop-meta written, the next sandbox.start hard-fails
+      # on read stop-meta"). That sandbox can then never resume: it needs
+      # restoreLostStopSnap and a backup fresher than 1.5x its interval, and
+      # without one it is stranded. The .121 restart at 06:52 orphaned 26
+      # running sandboxes in a single minute and also produced a false
+      # "hardware fault suspected" cordon.
+      #
+      # So a CP-only edit must not roll hosts. If a genuine CP<->host contract
+      # ever lands in this file, extract the contract to its own module and list
+      # THAT here — do not re-add the route file.
       - 'infra/build-host-binaries.sh'
       - 'infra/build-juicefs-runtime.sh'
       - 'infra/juicefs-runtime/**'
