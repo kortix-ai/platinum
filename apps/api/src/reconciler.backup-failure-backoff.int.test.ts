@@ -431,8 +431,24 @@ dbTest('MUTANT: the backoff needs an EXHAUSTED chain, not merely a failed row', 
 dbTest('MUTANT: the backoff reads finished_at, so it can only decay', () => {
   const body = claimBody();
   // The backoff's own subquery, not the in-flight NOT EXISTS that precedes it.
-  const clause = body.slice(body.indexOf('SELECT 1 FROM ${hostCommands} f'),
-                            body.indexOf('ORDER BY host_id'));
+  //
+  // DELIMITED BY ITS OWN CLOSING PAREN, not by whatever happens to follow it.
+  // This used to end the slice at 'ORDER BY host_id', which stopped existing
+  // when the claim moved that ordering into a window function — indexOf gave
+  // -1, slice(start, -1) swallowed the rest of the statement including the
+  // outer UPDATE ... SET backup_state, and this test failed for a reason that
+  // had nothing to do with the backoff. A landmark in someone else's clause is
+  // not a boundary.
+  const start = body.indexOf('SELECT 1 FROM ${hostCommands} f');
+  expect(start).toBeGreaterThan(-1);
+  const end = body.indexOf('\n         )', start);
+  expect(end).toBeGreaterThan(start);
+  const clause = body.slice(start, end);
+  // And the slice must stay SMALL. If it ever swallows the statement again the
+  // assertions below pass or fail on text they were never about — the
+  // vacuous-pass shape this suite exists to catch.
+  expect(clause).not.toContain('UPDATE ${sandboxes}');
+  expect(clause.split('\n').length).toBeLessThan(12);
   // finished_at is written once (finalize, or the visibility reaper) and never
   // refreshed. Keying on created_at or picked_at instead would be a clock a
   // re-enqueue can move forward — a backoff that extends itself.

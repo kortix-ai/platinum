@@ -289,8 +289,15 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  * backup_state='pending' so the next cycle can't claim them twice.
  *
  * Five rules beyond "is it due", two of which are ONE fact asked twice:
- *   • at most ONE NEW claim per host per cycle (DISTINCT ON (host_id)) — backups
- *     are tar+S3 and starting 25 at once saturates the NIC (2026-07-21 storm).
+ *   • per host per cycle, claim only as many as archiveGate has FREE SLOTS:
+ *     BACKUP_INFLIGHT_PER_HOST minus what is already in flight. This used to be
+ *     DISTINCT ON (host_id) — exactly one — which is not the same bound and was
+ *     the one that actually bound. Measured on prod 2026-09-23, the gap between
+ *     consecutive claims was 117-137 s on EVERY host regardless of its load (49
+ *     running sandboxes and 23 got claims at the same rate), i.e. one per
+ *     reconciler cycle, ~30/host/h. The NIC guard the old rule cited is
+ *     BACKUP_INFLIGHT_PER_HOST itself — 2, archiveGate's real capacity — so
+ *     filling to it cannot start 25 at once; it starts at most 2.
  *   • this SANDBOX has no backup in flight. That exclusion used to read
  *     backup_state, which is cleared only by the host's completion callback, so
  *     one lost completion removed a running customer sandbox from backup FOR
@@ -352,7 +359,15 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
     WITH live AS (${LIVE_BACKUP_CMDS}),
     inflight AS (SELECT host_id, count(*) AS n FROM live GROUP BY host_id),
     due AS (
-      SELECT DISTINCT ON (host_id) id, host_id
+      SELECT id, host_id FROM (
+      SELECT id, host_id,
+             -- Oldest copy first WITHIN each host, which is the order the old
+             -- DISTINCT ON already imposed; the rank is what lets more than the
+             -- first one through.
+             row_number() OVER (PARTITION BY s.host_id
+                                ORDER BY (s.last_backup_at IS NOT NULL),
+                                         COALESCE(s.last_backup_at, s.created_at) ASC) AS rn,
+             COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0) AS busy
         FROM ${sandboxes} s
        WHERE state = 'running'
          AND backup_interval_min > 0
@@ -493,7 +508,16 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
               AND f.finished_at > NOW() - make_interval(
                     mins => LEAST(s.backup_interval_min, ${BACKUP_FAILURE_BACKOFF_MAX_MIN}))
          )
-       ORDER BY host_id, (last_backup_at IS NOT NULL), COALESCE(last_backup_at, created_at) ASC
+      ) ranked
+       -- FILL the host to archiveGate capacity, do not top it up by one.
+       -- busy is this cycle's snapshot of LIVE_BACKUP_CMDS for the host, so
+       -- BACKUP_INFLIGHT_PER_HOST - busy is exactly the free slot count and the
+       -- rank can never overshoot it. When busy >= the cap this is <= 0 and the
+       -- host is skipped, which is the same outcome the in-flight predicate
+       -- above already produces — kept in both places because that predicate is
+       -- one of the five documented rules and should not become load-bearing by
+       -- accident.
+       WHERE rn <= ${BACKUP_INFLIGHT_PER_HOST} - busy
     )
     -- The due CTE is a statement snapshot. A user DELETE can commit after that scan
     -- but before this UPDATE obtains the row lock; re-check the terminal fence
