@@ -172,7 +172,7 @@ func volHelperServe(sandboxID string, req volHelperReq) volHelperResp {
 		}
 	}
 	if mi == nil {
-		return volHelperResp{Error: "not a volume of this sandbox", Code: "not_found"}
+		return volHelperResp{Error: "not a volume of this sandbox", Code: "not_a_volume"}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
