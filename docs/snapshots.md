@@ -57,53 +57,50 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorizat
 Each fork reserves the parent's full cpu, ram, and disk. Capacity limits how far you can fan out.
 
 ```ts
-// volumePolicy is required only when the source/snapshot has recorded attachments.
-const c = await sbx.clone({ snapshotId: snap.id, volumePolicy: "omit" });
-const f = await sbx.fork({ volumePolicy: "omit" });
+// Volumes are mounted again by default; "omit" starts the child without them.
+const c = await sbx.clone({ snapshotId: snap.id, volumes: "omit" });
+const f = await sbx.fork({ volumes: "omit" });
 const child = await client.sandboxes.connect(f.id);
 await child.waitRunning();
 ```
 ```python
-c = sbx.clone(snapshot_id=snap["id"], volume_policy="omit")
-f = sbx.fork(volume_policy="omit")
+c = sbx.clone(snapshot_id=snap["id"], volumes="omit")
+f = sbx.fork(volumes="omit")
 child = client.sandboxes.connect(f["id"])
 child.wait_running()
 ```
 ```bash
-pt sandbox clone $SBX --snapshot snap_… --volume-policy omit
-pt sandbox fork $SBX --volume-policy omit
+pt sandbox clone $SBX --snapshot snap_… --volumes omit
+pt sandbox fork $SBX --volumes omit
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"snapshot_id": "snap_…", "volume_policy": "omit"}'
+  -d '{"snapshot_id": "snap_…", "volumes": "omit"}'
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"volume_policy": "omit"}'
+  -d '{"volumes": "omit"}'
 ```
 
 The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
 
 ### Volumes and snapshot policies
 
-Sandbox snapshots and backups never copy attached volume contents. They record
-only `{volume_id, type, mount_path, subpath, mode}` attachment metadata.
+Sandbox snapshots and backups never copy volume contents. They record only
+which volumes were mounted, where, and whether read-only.
 
-- A same-sandbox restore replays recorded **Shared Volume** attachments from
-  control-plane state. If the current mount set conflicts, detach the changed
-  mount first; the restore fails explicitly rather than changing it silently.
-- A backup restore replays Shared Volume attachments on its newly scheduled
-  host. Read/write Shared mounts remain the same shared data: concurrent writes
-  to one path are last-writer-wins, not transactional.
-- Local Volume bytes are not included in sandbox snapshots or backups. Sandbox
-  snapshot, clone, and fork with an attached Local Volume are rejected until a
-  proven freeze/detach consistency mode exists. A sandbox backup records the
-  attachment metadata, but restore returns an explicit unsupported-consistency
-  error rather than moving or copying the host-local disk.
-- `clone` and `fork` require `volume_policy` whenever the source has volume
-  attachments: `omit` creates no child attachments; `reattach` reattaches only
-  Shared Volumes and warns for `rw`; `clone` returns an explicit unsupported
-  error until independent, consistent volume cloning is implemented.
-- When there are no recorded attachments, omit `volume_policy` entirely; clone
-  and fork stay a one-click/no-extra-flag operation.
+- A same-sandbox restore mounts the recorded volumes again. If the current
+  mount set conflicts, unmount the changed mount first; the restore fails
+  explicitly rather than changing it silently.
+- A backup restore mounts the recorded volumes on its newly scheduled host.
+  Read/write mounts remain the same shared data: concurrent writes to one path
+  are last-writer-wins, not transactional.
+- `clone` and `fork` mount the same volumes in the child by default
+  (`volumes: "reattach"`). A read/write mount returns a `warning`, because the
+  child's writes are shared with the source. `volumes: "omit"` starts the child
+  without them. To copy a volume's files, snapshot the volume and create a new
+  volume from that snapshot.
+- A snapshot or backup that records a Local Volume or an object-storage volume
+  cannot mount it again. Restore, clone, and fork refuse it with
+  `volume_driver_removed`; clone or fork with `volumes: "omit"` instead.
 
 ## Back up and restore from backup
 

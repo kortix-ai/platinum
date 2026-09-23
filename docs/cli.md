@@ -140,14 +140,16 @@ Build flags: `--cpu`, `--ram`, and `--disk` set the template's sandbox defaults.
 
 ## Manage volumes
 
-`pt volume` is feature-gated per org. If the API reports the feature is not enabled, it is not available for your org yet. See [Volumes](volumes.md).
+`pt volume` is feature-gated per org. If the API reports the feature is not enabled, it is not available for your org yet. `<volume>` is a volume ID or name. See [Volumes](volumes.md).
 
 | Command | What it does |
 |---|---|
-| `pt volume create --size <GB> [--mount-path p] [--sandbox id] [--host id]` | Create a volume. Pin to a sandbox (hot-attaches if running) or a host. |
-| `pt volume attach <id> --sandbox <id> [--mount-path p]` | Attach a volume to a running sandbox on the same host. |
-| `pt volume detach <id>` | Detach a volume from its sandbox. |
-| `pt volume list` / `get <id>` / `rm <id>` | List / show / delete. |
+| `pt volume create <name> [--size GiB] [--from-snapshot id] [--sandbox id] [--mount-path p] [--read-only]` | Create a volume and wait until it is ready. With `--sandbox`, also mount it there. |
+| `pt volume mount <volume> --sandbox <id> [--mount-path p] [--read-only] [--sub-path s]` | Mount a volume in a running sandbox. |
+| `pt volume unmount <volume> [--sandbox <id>] [--mount-path p]` | Unmount a volume from a sandbox. |
+| `pt volume list` / `get <volume>` / `rename <volume> <name>` / `resize <volume> <GiB>` / `rm <volume>` | List / show / rename / resize / delete. |
+| `pt volume snapshots list\|create\|rm <volume>` | Manage point-in-time snapshots of a volume. |
+| `pt volume files list\|upload\|download\|rm\|cp <volume> ...` | Work with a volume's files without a sandbox. |
 
 ## Deploy apps
 

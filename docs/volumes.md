@@ -4,15 +4,15 @@ title: Volumes
 description: Keep files between sandboxes and share them with other sandboxes.
 ---
 
-A volume keeps your files after a sandbox is deleted. Attach it to another sandbox to keep working with the same data.
+A volume keeps your files after a sandbox is deleted. Mount it in another sandbox to keep working with the same data.
 
-This guide creates a Shared Volume, writes a file, and reads it from a second sandbox.
+This guide creates a volume, writes a file, and reads it from a second sandbox.
 
 ## Create a volume
 
 Use your workspace's API key as `PT_TOKEN`. For cURL, set `PT_API_URL` to `https://api.platinum.dev`.
 
-This example requests 1 GiB and space for 1,000 files and directories (`inode_quota`). Your workspace's limits apply.
+This example requests 1 GiB. Your workspace's limits apply.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -20,10 +20,7 @@ import { Platinum } from "@platinum-dev/sdk";
 const client = new Platinum({
   apiUrl: "https://api.platinum.dev", token: process.env.PT_TOKEN,
 });
-const created = await client.volumes.create({
-  name: "project-data", type: "shared", driver: "juicefs",
-  size_gb: 1, inode_quota: 1000,
-});
+const created = await client.volumes.create({ name: "project-data", size_gib: 1 });
 console.log(created);
 ```
 ```python
@@ -31,13 +28,11 @@ import os
 from platinum import Platinum
 
 client = Platinum(api_url="https://api.platinum.dev", token=os.environ["PT_TOKEN"])
-created = client.volumes.create(
-    "project-data", type="shared", driver="juicefs", size_gb=1, inode_quota=1000,
-)
+created = client.volumes.create("project-data", size_gib=1)
 print(created)
 ```
 ```bash
-# Use the cURL tab to create this Shared Volume.
+pt volume create project-data --size 1
 ```
 ```curl
 curl --fail-with-body -sS "$PT_API_URL/v1/volumes" \
@@ -45,65 +40,37 @@ curl --fail-with-body -sS "$PT_API_URL/v1/volumes" \
   -d '{"name":"project-data","size_gib":1}'
 ```
 
-Save the returned volume ID and replace `vol_...` below with it. A `202` means the volume is still `creating`; poll `GET /v1/volumes/$VOLUME_ID` until it is `ready`.
+Save the returned volume ID and replace `vol_...` below with it; the volume's name works too. The SDKs and CLI wait until the volume is `ready`. With cURL, a `202` means it is still `creating`: poll `GET /v1/volumes/$VOLUME_ID` until it is `ready`.
 
-### Wait for changes to finish
-
-Attach and detach return an `operation_id`. Wait for `succeeded` after each request before continuing.
-
-```ts
-const operation = await client.volumes.operations.wait("jfop_...");
-if (operation.state !== "succeeded") throw new Error(JSON.stringify(operation));
-```
-```python
-operation = client.volumes.wait_operation("jfop_...")
-if operation["state"] != "succeeded":
-    raise RuntimeError(operation)
-```
-```bash
-# Use the cURL tab to check the operation.
-```
-```curl
-curl --fail-with-body -sS "$PT_API_URL/v1/volume-operations/$OPERATION_ID?wait_ms=5000" \
-  -H "Authorization: Bearer $PT_TOKEN"
-```
-
-Wait for `succeeded` before continuing; when retrying a request, reuse its original idempotency key.
-
-## Attach to sandboxes
+## Mount in sandboxes
 
 [Create two sandboxes](sandboxes.md) and wait until both are running. Replace `sbx_writer` and `sbx_reader` with their IDs.
 
-Start with a read/write (`rw`) attachment:
+Start with a read/write mount:
 
 ```ts
-console.log(await client.volumes.attach("vol_...", "sbx_writer", {
-  mountPath: "/mnt/project", mode: "rw",
-}));
+console.log(await client.volumes.mount("vol_...", "sbx_writer", "/mnt/project"));
 ```
 ```python
-print(client.volumes.attach(
-    "vol_...", "sbx_writer", mount_path="/mnt/project", mode="rw",
-))
+print(client.volumes.mount("vol_...", "sbx_writer", "/mnt/project"))
 ```
 ```bash
-# Use the cURL tab to attach this Shared Volume.
+pt volume mount vol_... --sandbox sbx_writer --mount-path /mnt/project
 ```
 ```curl
-curl --fail-with-body -sS "$PT_API_URL/v1/volumes/$VOLUME_ID/attach" \
+curl --fail-with-body -sS "$PT_API_URL/v1/volumes/$VOLUME_ID/mounts" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -H "Idempotency-Key: project-data-writer-01" \
-  -d '{"sandbox_id":"sbx_writer","mount_path":"/mnt/project","mode":"rw"}'
+  -d '{"sandbox_id":"sbx_writer","mount_path":"/mnt/project"}'
 ```
 
-Wait for success. Repeat for `sbx_reader`, changing `mode` to `ro`. With cURL, also use a new key such as `project-data-reader-01`.
+The SDKs and CLI wait until the mount is `attached`. With cURL, a `202` means it is still `attaching`: poll `GET /v1/volumes/$VOLUME_ID/mounts` until it is `attached`. Repeat for `sbx_reader` as a read-only mount: pass `{ readOnly: true }`, `read_only=True`, `--read-only`, or `"read_only":true`.
 
 A volume supports multiple read/write mounts when enabled for your workspace.
 Use read-only mounts for sandboxes that only need to read.
 
 ## Write and read files
 
-After both attachments succeed, `/mnt/project` is a shared folder inside each sandbox.
+After both mounts are attached, `/mnt/project` is a shared folder inside each sandbox.
 Your code can use normal file operations there, or the [filesystem API](filesystem.md):
 
 ```ts
@@ -135,44 +102,38 @@ Changes can take a moment to appear in another sandbox. Read-only mounts see the
 
 **Concurrent writes:** Have each sandbox write to different files. Writing to the same file at once can overwrite or mix data.
 
-## Detach and reuse
+## Unmount and reuse
 
-Stop using the files before detaching. Detaching removes the folder from that sandbox; it keeps the volume's files.
+Stop using the files before unmounting. Unmounting removes the folder from that sandbox; it keeps the volume's files.
 
 ```ts
-console.log(await client.volumes.detach("vol_...", {
-  sandboxId: "sbx_writer", mountPath: "/mnt/project",
-}));
+await client.volumes.unmount("vol_...", "sbx_writer", { mountPath: "/mnt/project" });
 ```
 ```python
-print(client.volumes.detach(
-    "vol_...", sandbox_id="sbx_writer", mount_path="/mnt/project",
-))
+client.volumes.unmount("vol_...", "sbx_writer", mount_path="/mnt/project")
 ```
 ```bash
-# Use the cURL tab to detach this Shared Volume.
+pt volume unmount vol_... --sandbox sbx_writer --mount-path /mnt/project
 ```
 ```curl
-curl --fail-with-body -sS "$PT_API_URL/v1/volumes/$VOLUME_ID/detach" \
-  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -H "Idempotency-Key: project-data-detach-writer-01" \
-  -d '{"sandbox_id":"sbx_writer","mount_path":"/mnt/project"}'
+curl --fail-with-body -sS -X DELETE "$PT_API_URL/v1/volumes/$VOLUME_ID/mounts/sbx_writer?mount_path=/mnt/project" \
+  -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Wait for success. Attach the same volume ID to another sandbox. Your files remain there.
+With cURL, a `204` means the mount is gone; a `202` means it is still `detaching`. Mount the same volume in another sandbox. Your files remain there.
 
 ## Delete a volume
 
-**Deleting a volume permanently deletes its files.** Detach every sandbox first, including the reader, and wait for each detachment.
+**Deleting a volume permanently deletes its files and its snapshots.** Unmount it from every sandbox first, including the reader. A mounted volume answers `409`.
 
 ```ts
-console.log(await client.volumes.delete("vol_..."));
+await client.volumes.delete("vol_...");
 ```
 ```python
-print(client.volumes.delete("vol_..."))
+client.volumes.delete("vol_...")
 ```
 ```bash
-# Use the cURL tab to delete this Shared Volume.
+pt volume rm vol_...
 ```
 ```curl
 curl --fail-with-body -sS -X DELETE "$PT_API_URL/v1/volumes/$VOLUME_ID" \

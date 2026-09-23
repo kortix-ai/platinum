@@ -70,7 +70,7 @@ sbx = client.sandboxes.create(
 )
 ```
 
-`create` also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
+`create` also accepts lifecycle timers, `ssh_keys`, `volumes` (`[{"volume", "mount_path", "read_only"?, "sub_path"?}]`), `gpus`, and `metadata`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
 
 Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the handle with `sbx.exposed_url(port)`.
 
@@ -268,7 +268,7 @@ The allowlist is the security boundary: a sandbox can spend the credential again
 
 | Method | |
 |---|---|
-| `client.volumes` | `create` / `list` / `get` / `delete` / `attach` / `detach` (see [volumes](../volumes.md)) |
+| `client.volumes` | `create` / `get_or_create` / `list` / `get` / `update` / `delete` / `mount` / `unmount` / `create_snapshot` / `list_files` / `upload_files` (see [volumes](../volumes.md)) |
 | `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retry_delivery` (see [webhooks](../webhooks.md)) |
 | `client.templates` | `build` / `list` / `get` / `delete` (see [templates](../templates.md)) |
 | `client.regions.list()` | regions that can place a sandbox now |
@@ -291,6 +291,7 @@ Every SDK exception subclasses `PlatinumError`. It carries `.status`, `.body`, a
 | `NotFoundError` | the sandbox, template, or volume does not exist |
 | `ConflictError` | the resource is in the wrong state for the call |
 | `RateLimitError` | too many requests; back off with `.retry_after_seconds` |
+| `QuotaExceededError` | a volume limit was reached; see `.limit` and `.requested` |
 | `ServerError` | the API failed |
 | `PlatinumTimeoutError` | a client deadline or a wait helper expired |
 | `PlatinumConnectionError` | the connection failed; the original error is on `__cause__` |

@@ -40,7 +40,7 @@ The region is fixed at create. You cannot move a sandbox to another region.
 
 If the region has no capacity for the requested shape, create fails. Retry with another region or a smaller shape.
 
-A [volume](volumes.md) pins placement. An attached volume ties the sandbox to the host that holds the volume. This overrides the `region` you pass.
+A [volume](volumes.md) does not pin placement. A sandbox that mounts volumes is placed on any host in the `region` you pass that can reach volume storage.
 
 Pass `region` on [sandbox create](sandboxes.md).
 

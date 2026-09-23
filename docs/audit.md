@@ -74,7 +74,7 @@ The log covers account and sandbox management. It records code execution as an e
 | `apikey.*` | `created`, `revoked` |
 | `sandbox.*` | `create`, `exec`, `run_code`, `rename`, `stop`, `start`, `pause`, `resume`, `snapshot`, `restore`, `clone`, `fork`, `archive`, `backup`, `restore_from_backup`, `resize`, `expose`, `unexpose`, `revoke_token`, `egress_policy`, `delete` |
 | `snapshot.*` | `delete` |
-| `volume.*` | `create`, `attach`, `detach`, `delete` |
+| `volume.*` | `create`, `rename`, `resize`, `delete`, `mount`, `unmount`, `snapshot_create`, `snapshot_delete`, `file_copy`, `file_remove`, `upload_open`, `upload_close`, `upload_abort` |
 | `app.*` | `create`, `update`, `delete`, `deploy`, `rollback`, `stop`, `start`, `restart` |
 | `git_connection.*` | `create`, `delete` |
 | `user.*` | `account_deleted` |

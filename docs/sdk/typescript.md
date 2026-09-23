@@ -66,7 +66,7 @@ const sbx = await client.sandboxes.create(
 );
 ```
 
-The spec also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
+The spec also accepts lifecycle timers, `ssh_keys`, `volumes` (`[{ volume, mount_path, read_only?, sub_path? }]`), `gpus`, and `metadata`. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
 
 | `client.sandboxes` | |
 |---|---|
@@ -263,7 +263,7 @@ The allowlist is the security boundary: a sandbox can spend the credential again
 
 | Method | |
 |---|---|
-| `client.volumes` | `create` / `list` / `get` / `delete` / `attach` / `detach` (feature-gated, see [volumes](../volumes.md)) |
+| `client.volumes` | `create` / `getOrCreate` / `list` / `get` / `update` / `delete` / `mount` / `unmount` / `snapshots` / `files` / `uploads` (feature-gated, see [volumes](../volumes.md)) |
 | `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retryDelivery` (see [webhooks](../webhooks.md)) |
 | `client.regions.list()` | Regions that can place a sandbox now |
 | `client.me()` | Identity and role of the current bearer |
@@ -294,6 +294,7 @@ try {
 | `NotFoundError` | The sandbox, template, or volume does not exist |
 | `ConflictError` | The resource is in the wrong state for the call |
 | `RateLimitError` | Too many requests, back off with `.retryAfterSeconds` |
+| `QuotaExceededError` | A volume limit was reached; see `.limit` and `.requested` |
 | `ServerError` | The API failed |
 | `PlatinumTimeoutError` | A client deadline or a wait helper expired |
 | `PlatinumConnectionError` | The connection failed, with the original error on `.cause` |
