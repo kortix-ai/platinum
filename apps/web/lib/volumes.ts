@@ -1,0 +1,304 @@
+// Volumes: the pure half of the dashboard's volume pages. Paths, names, the
+// sandbox-create mount map, and the missing-blocks upload protocol
+// (POST /files/upload → PUT each missing block → POST /commit). Nothing here
+// renders; VolumesTab.tsx and the spawn modal consume it.
+
+/** One image block and one upload chunk: file bytes [i MiB, (i+1) MiB). */
+export const VOL_BLOCK_SIZE = 1_048_576;
+/** POST /v1/sandboxes refuses a ninth mount. */
+export const VOL_MAX_MOUNTS = 8;
+/** Server bounds for one upload plan. A bigger drop is split into several plans (and commits). */
+export const VOL_PLAN_MAX_FILES = 10_000;
+export const VOL_PLAN_MAX_BLOCKS = 1_000_000;
+/** Inline preview bounds. Anything bigger is a download. */
+export const VOL_PREVIEW_TEXT_BYTES = 256 * 1024;
+export const VOL_PREVIEW_IMAGE_BYTES = 16 * 1024 * 1024;
+
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const ID_RE = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
+
+/** Why a volume name is refused, or null. Mirrors the API's own rule. */
+export function volumeNameError(raw: string): string | null {
+  const name = String(raw ?? '').trim();
+  if (!name) return 'Enter a name.';
+  if (!NAME_RE.test(name)) return 'Use letters, digits, dot, dash or underscore (max 63), starting with a letter or digit.';
+  if (/^(vol_|tmp-)/i.test(name)) return 'Names cannot start with vol_ or tmp-.';
+  return null;
+}
+
+export const isVolumeId = (s: string) => ID_RE.test(s);
+
+/** The route prefix for one volume. A name and an id both address it. */
+export const volPath = (v: string, suffix = '') => `/v1/volumes/${encodeURIComponent(v)}${suffix}`;
+
+/** `?path=…&at=…` with `at` omitted for head. */
+export function volQuery(params: Record<string, string | number | boolean | null | undefined>): string {
+  const q = Object.entries(params)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`);
+  return q.length ? '?' + q.join('&') : '';
+}
+
+/** The GET that streams a file. Used as a plain link so the browser writes it to disk as it arrives. */
+export const volFileUrl = (v: string, path: string, at?: string | null) =>
+  volPath(v, '/files/content') + volQuery({ path, at: at || undefined });
+
+/** Collapse `//`, `.` and `..` (clamped at the root) into an absolute POSIX path. */
+export function normalizeVolPath(raw: string): string {
+  const out: string[] = [];
+  for (const part of String(raw ?? '').split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') { out.pop(); continue; }
+    out.push(part);
+  }
+  return '/' + out.join('/');
+}
+export const joinVolPath = (dir: string, name: string) => normalizeVolPath(`${dir}/${name}`);
+export const volParent = (p: string) => normalizeVolPath(p + '/..');
+export const volBase = (p: string) => normalizeVolPath(p).split('/').pop() || '/';
+
+/** Breadcrumb segments for a directory: [{label, path}] starting at the root. */
+export function volCrumbs(dir: string): { label: string; path: string }[] {
+  const parts = normalizeVolPath(dir).split('/').filter(Boolean);
+  const out = [{ label: '/', path: '/' }];
+  let acc = '';
+  for (const p of parts) { acc += '/' + p; out.push({ label: p, path: acc }); }
+  return out;
+}
+
+/** True when one mount path contains the other (or they are equal). */
+export function mountPathsOverlap(a: string, b: string): boolean {
+  const x = normalizeVolPath(a), y = normalizeVolPath(b);
+  if (x === y) return true;
+  return x.startsWith(y === '/' ? '/' : y + '/') || y.startsWith(x === '/' ? '/' : x + '/');
+}
+
+export type MountRow = { volume: string; mountPath: string; readOnly: boolean; subdir: string };
+export type MountSpec = { volume: string; read_only: boolean; subdir?: string };
+
+/**
+ * The `volumes` map POST /v1/sandboxes takes, or the first reason it would be
+ * refused. Rows with no volume picked are ignored, so an empty row never blocks
+ * a create. The server re-validates the guest-side blocked prefixes.
+ */
+export function buildMountMap(rows: MountRow[]): { map: Record<string, MountSpec> | null; error: string | null } {
+  const live = (rows || []).filter(r => r && r.volume);
+  if (!live.length) return { map: null, error: null };
+  if (live.length > VOL_MAX_MOUNTS) return { map: null, error: `A sandbox takes at most ${VOL_MAX_MOUNTS} volume mounts.` };
+  const map: Record<string, MountSpec> = {};
+  const paths: string[] = [];
+  for (const r of live) {
+    const raw = String(r.mountPath ?? '').trim();
+    if (!raw.startsWith('/')) return { map: null, error: `Mount path "${raw || '(empty)'}" must be absolute, like /data.` };
+    const p = normalizeVolPath(raw);
+    if (p === '/') return { map: null, error: 'A volume cannot be mounted at /.' };
+    const clash = paths.find(q => mountPathsOverlap(p, q));
+    if (clash) return { map: null, error: clash === p ? `Two volumes use ${p}.` : `${p} and ${clash} overlap. Use separate paths.` };
+    paths.push(p);
+    const sub = String(r.subdir ?? '').trim();
+    const subdir = sub ? normalizeVolPath(sub) : '';
+    map[p] = { volume: r.volume, read_only: !!r.readOnly, ...(subdir && subdir !== '/' ? { subdir } : {}) };
+  }
+  return { map, error: null };
+}
+
+/** A first free mount path for a volume name: /mnt/<name>, then /mnt/<name>-2… */
+export function suggestMountPath(name: string, taken: string[]): string {
+  const base = '/mnt/' + (String(name || 'data').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'data');
+  let p = base, i = 2;
+  while (taken.some(t => normalizeVolPath(t) === p)) p = `${base}-${i++}`;
+  return p;
+}
+
+// ── display ──────────────────────────────────────────────────────────────
+
+export function fmtVolBytes(n: any): string {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 ** 2) return (n / 1024).toFixed(1) + ' KiB';
+  if (n < 1024 ** 3) return (n / 1024 ** 2).toFixed(1) + ' MiB';
+  return (n / 1024 ** 3).toFixed(n < 10 * 1024 ** 3 ? 2 : 1) + ' GiB';
+}
+
+/** `vc_01J…XYZ` → `vc_…XYZ12`: enough to tell commits apart in a timeline. */
+export const shortCommit = (id: any) => typeof id === 'string' && id.length > 12 ? `${id.slice(0, 3)}…${id.slice(-6).toLowerCase()}` : String(id ?? '');
+
+/** Who wrote a commit, in words. */
+export function commitAuthor(author: any): { label: string; detail: string | null; kind: 'sandbox' | 'api' | 'system' } {
+  const k = author?.kind;
+  if (k === 'sandbox') return { label: 'Sandbox', detail: author?.id ?? null, kind: 'sandbox' };
+  if (k === 'api_key') return { label: 'API', detail: author?.id ?? null, kind: 'api' };
+  if (k === 'user') return { label: 'Dashboard', detail: author?.email ?? author?.id ?? null, kind: 'api' };
+  return { label: 'Platform', detail: null, kind: 'system' };
+}
+
+const KIND_LABEL: Record<string, string> = {
+  init: 'Created', fork: 'Forked', fast: 'Commit', merged: 'Merged commit', restore: 'Restored',
+};
+export const commitKindLabel = (kind: any) => KIND_LABEL[String(kind)] ?? 'Commit';
+
+/** Toast line for a CommitResult. Names overwritten paths when a merge replaced newer work. */
+export function commitResultLine(verb: string, r: any): string {
+  const id = r?.commit_id ? ` · ${shortCommit(r.commit_id)}` : '';
+  if (r?.outcome === 'noop') return `${verb}: nothing changed`;
+  if (r?.outcome === 'queued') return `${verb}: queued behind another commit${id}`;
+  const n = Number(r?.overwritten_count ?? 0);
+  return n > 0 ? `${verb}${id} · replaced ${n} newer path${n === 1 ? '' : 's'}` : `${verb}${id}`;
+}
+
+/**
+ * One readable line for a failed volume call: the server message, its code in
+ * brackets, and the holders or mounts a volume_busy carries.
+ */
+export function volErrorText(e: any): string {
+  const body = e?.body && typeof e.body === 'object' ? e.body : null;
+  const msg = body?.error || e?.message || String(e);
+  const code = body?.code ? ` [${body.code}]` : '';
+  const holders = Array.isArray(body?.holders) && body.holders.length
+    ? ' · held by ' + body.holders.slice(0, 4).map((x: any) => `${x.comm ?? '?'} (pid ${x.pid}, ${x.kind}${x.path ? ' ' + x.path : ''})`).join(', ') + (body.holders.length > 4 ? ` +${body.holders.length - 4}` : '')
+    : '';
+  const mounts = Array.isArray(body?.mounts) && body.mounts.length
+    ? ' · mounted by ' + body.mounts.slice(0, 4).map((m: any) => `${m.sandbox_id} at ${m.mount_path}`).join(', ') + (body.mounts.length > 4 ? ` +${body.mounts.length - 4}` : '')
+    : '';
+  return msg + code + holders + mounts;
+}
+
+const TEXT_EXT = /\.(txt|md|markdown|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|env|csv|tsv|log|xml|html?|css|scss|js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|proto|lock|gitignore|dockerfile|makefile|tf|lua|r|swift|scala|vue|svelte)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
+
+/** What the inline preview can show for this entry, or null (download only). */
+export function previewKind(name: string, size: number): 'text' | 'image' | 'maybe-text' | null {
+  if (IMAGE_EXT.test(name)) return size <= VOL_PREVIEW_IMAGE_BYTES ? 'image' : null;
+  if (TEXT_EXT.test(name) || /^(Dockerfile|Makefile|README|LICENSE)$/i.test(name)) return 'text';
+  // No extension or an unknown one: read the head and sniff for binary.
+  return 'maybe-text';
+}
+
+/** A NUL in the first bytes means binary. */
+export function looksBinary(bytes: Uint8Array): boolean {
+  const n = Math.min(bytes.length, 8192);
+  for (let i = 0; i < n; i++) if (bytes[i] === 0) return true;
+  return false;
+}
+
+// ── upload protocol ─────────────────────────────────────────────────────────
+
+export type UploadItem = { file: Blob & { lastModified?: number }; path: string };
+export type HashedItem = UploadItem & { blocks: string[] };
+export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number };
+
+const hex = (buf: ArrayBuffer) => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+
+/** SHA-256 of each 1 MiB chunk of a file. An empty file has no chunks. */
+export async function hashChunks(file: Blob): Promise<string[]> {
+  const out: string[] = [];
+  for (let off = 0; off < file.size; off += VOL_BLOCK_SIZE) {
+    const buf = await file.slice(off, Math.min(file.size, off + VOL_BLOCK_SIZE)).arrayBuffer();
+    out.push(hex(await crypto.subtle.digest('SHA-256', buf)));
+  }
+  return out;
+}
+
+/** Splits hashed files into plans the server accepts (≤10k files, ≤1M blocks each). */
+export function planBatches<T extends { blocks: string[] }>(items: T[]): T[][] {
+  const out: T[][] = [];
+  let cur: T[] = [], blocks = 0;
+  for (const it of items) {
+    if (cur.length && (cur.length >= VOL_PLAN_MAX_FILES || blocks + it.blocks.length > VOL_PLAN_MAX_BLOCKS)) {
+      out.push(cur); cur = []; blocks = 0;
+    }
+    cur.push(it); blocks += it.blocks.length;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+/** The minimal slice of the dashboard's api wrapper the upload needs. */
+export type VolApi = {
+  post: (p: string, body: any, o?: any) => Promise<any>;
+  put: (p: string, raw: any, o?: any) => Promise<any>;
+};
+
+async function pool<T>(items: T[], width: number, fn: (it: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const run = async () => { while (next < items.length) { const i = next++; await fn(items[i]); } };
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, run));
+}
+
+/**
+ * One plan → blocks → commit round. Only the blocks the server says it is
+ * missing are sent; a re-upload of known bytes sends none. Throws the API error
+ * (err.body carries `code`, `paths`, `missing`).
+ */
+export async function uploadPlan(
+  api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean,
+  onProgress?: (p: UploadPhase) => void,
+): Promise<any> {
+  onProgress?.({ phase: 'planning', done: 0, total: items.length });
+  const plan = await api.post(volPath(vol, '/files/upload'), {
+    overwrite,
+    files: items.map(it => ({
+      path: it.path, size: it.file.size, mode: 420,
+      mtime: Math.floor(Number(it.file.lastModified ?? Date.now())),
+      blocks: it.blocks,
+    })),
+    dirs,
+  }, { quiet: true });
+  // First location of each sha; the same bytes in two files upload once.
+  const where = new Map<string, { file: Blob; index: number }>();
+  for (const it of items) it.blocks.forEach((sha, index) => { if (!where.has(sha)) where.set(sha, { file: it.file, index }); });
+  const missing: string[] = Array.from(new Set<string>(plan?.missing || [])).filter(sha => where.has(sha));
+  let done = 0, bytes = 0;
+  onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
+  await pool(missing, 6, async (sha) => {
+    const loc = where.get(sha)!;
+    const chunk = loc.file.slice(loc.index * VOL_BLOCK_SIZE, Math.min(loc.file.size, (loc.index + 1) * VOL_BLOCK_SIZE));
+    await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), chunk,
+      { quiet: true, headers: { 'content-type': 'application/octet-stream' } });
+    done++; bytes += chunk.size;
+    onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
+  });
+  onProgress?.({ phase: 'committing', done: 0, total: 1 });
+  return api.post(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/commit`), {}, { quiet: true });
+}
+
+// ── drag and drop ────────────────────────────────────────────────────────────
+
+/**
+ * Everything a drop carries: files with their paths relative to the drop, and
+ * the empty folders (a folder with files is created by its files). Folders are
+ * walked through the entries API; a browser without it falls back to the flat
+ * file list.
+ */
+export async function collectDrop(dt: DataTransfer): Promise<{ files: { file: File; rel: string }[]; dirs: string[] }> {
+  const files: { file: File; rel: string }[] = [];
+  const dirs: string[] = [];
+  const entries = Array.from(dt.items || [])
+    .filter(i => i.kind === 'file')
+    .map(i => (i as any).webkitGetAsEntry?.())
+    .filter(Boolean);
+  if (!entries.length) {
+    for (const f of Array.from(dt.files || [])) files.push({ file: f, rel: f.name });
+    return { files, dirs };
+  }
+  const walk = async (entry: any, prefix: string): Promise<void> => {
+    if (entry.isFile) {
+      const f: File = await new Promise((res, rej) => entry.file(res, rej));
+      files.push({ file: f, rel: prefix + entry.name });
+      return;
+    }
+    if (!entry.isDirectory) return;
+    const reader = entry.createReader();
+    const kids: any[] = [];
+    // readEntries answers in batches (100 in Chromium) until it returns none.
+    for (;;) {
+      const batch: any[] = await new Promise((res, rej) => reader.readEntries(res, rej));
+      if (!batch.length) break;
+      kids.push(...batch);
+    }
+    if (!kids.length) dirs.push(prefix + entry.name);
+    for (const k of kids) await walk(k, prefix + entry.name + '/');
+  };
+  for (const e of entries) await walk(e, '');
+  return { files, dirs };
+}

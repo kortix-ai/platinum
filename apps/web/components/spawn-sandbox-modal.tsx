@@ -11,6 +11,7 @@ import { PlatinumSelect } from '@/components/platinum-select';
 import React, { useState, useEffect } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { buildMountMap, suggestMountPath, VOL_MAX_MOUNTS, type MountRow } from '@/lib/volumes';
 const h = React.createElement as any;
 
 type ApiPost = (path: string, body: unknown) => Promise<any>;
@@ -33,6 +34,13 @@ interface Region {
   region: string;
   label?: string;
   gpuAvailable?: boolean;
+}
+
+// One volume, as GET /v1/volumes lists it. Mount path, read-only and subdir
+// belong to the mount, not to the volume, so they live on the form row.
+interface VolumeOption {
+  id: string;
+  name: string;
 }
 
 // One org secret, as GET /v1/secrets returns it. `allow` is the exact hostnames
@@ -64,6 +72,9 @@ export interface SpawnSandboxModalProps {
   secrets?: Secret[];
   gpuEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
+  /** GET /v1/volumes. The Volumes block renders only when volumesEnabled (me.features.volV1Enabled). */
+  volumes?: VolumeOption[];
+  volumesEnabled?: boolean;
 }
 
 // Right-side drawer (standardised with the dashboard's <Drawer>) — the create
@@ -143,6 +154,8 @@ export function SpawnSandboxModal({
   secrets = [],
   gpuEnabled = false,
   templatesLoaded = true,
+  volumes = [],
+  volumesEnabled = false,
 }: SpawnSandboxModalProps) {
   const ready = (templates || []).filter(t => t.state === 'ready');
   const initialTpl = (
@@ -169,6 +182,9 @@ export function SpawnSandboxModal({
   // changes it behind the user's back. Restricted mode is an explicit hardening
   // choice and the secret destinations become its managed exceptions.
   const [openEgress, setOpenEgress] = useState(true);
+  // Volume mounts: one row per mount. The same volume may be mounted twice
+  // (say a read-only root and a read/write subdir), so rows are keyed by index.
+  const [mounts, setMounts] = useState<MountRow[]>([]);
   const [envRaw,      setEnvRaw]      = useState('');
   const [metadataRaw, setMetadataRaw] = useState('');
   const [rightTab, setRightTab] = useState<'env' | 'metadata'>('env');   // right-pane tab
@@ -225,11 +241,22 @@ export function SpawnSandboxModal({
   // be attached to the next sandbox without anyone asking for it.
   useEffect(() => {
     if (!open) {
-      setErr(''); setName(''); setSecretSel([]); setOpenEgress(true);
+      setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
     }
   }, [open]);
 
   if (!open) return null;
+
+  // ── Volumes ────────────────────────────────────────────────────────────
+  const mountPlan = buildMountMap(mounts);
+  const addMount = () => setMounts(curr => {
+    const taken = curr.map(m => m.mountPath);
+    const used = new Set(curr.map(m => m.volume));
+    const pick = volumes.find(v => !used.has(v.id)) ?? volumes[0];
+    return pick ? [...curr, { volume: pick.id, mountPath: suggestMountPath(pick.name, taken), readOnly: false, subdir: '' }] : curr;
+  });
+  const updateMount = (i: number, patch: Partial<MountRow>) => setMounts(curr => curr.map((m, j) => j === i ? { ...m, ...patch } : m));
+  const removeMount = (i: number) => setMounts(curr => curr.filter((_, j) => j !== i));
 
   // ── Secrets ────────────────────────────────────────────────────────────
   // The API caps one sandbox at 16 bindings and refuses the 17th outright, so
@@ -302,6 +329,8 @@ export function SpawnSandboxModal({
     try { metadata = metadataRaw.trim() ? JSON.parse(metadataRaw) : undefined; }
     catch { setErr('metadata: invalid JSON'); return; }
 
+    if (mountPlan.error) { setErr(mountPlan.error); return; }
+
     setBusy(true);
     try {
       const body = {
@@ -320,6 +349,8 @@ export function SpawnSandboxModal({
         auto_archive_days: Number(autoArchiveDay) || 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
         ...(secretSel.length ? { secrets: secretSel.map(toEntry) } : {}),
+        // Map shape: { "/data": { volume, read_only, subdir } }.
+        ...(mountPlan.map ? { volumes: mountPlan.map } : {}),
         // A secret must never choose the sandbox's network posture implicitly.
         // With no secrets, omit the ordinary open default unless the user chose
         // Restricted. With secrets, send the explicit choice so the request is
@@ -372,7 +403,7 @@ export function SpawnSandboxModal({
       h('button', {
         type: 'button',
         onClick: submit,
-        disabled: busy || !tpl,
+        disabled: busy || !tpl || !!mountPlan.error,
         className: 'h-9 px-4 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-white disabled:opacity-50 disabled:cursor-not-allowed',
       }, busy ? 'creating…' : 'Create sandbox'),
     ),
@@ -555,6 +586,54 @@ export function SpawnSandboxModal({
       // Region is intentionally omitted — the template is already bound to a
       // region, and the scheduler places the sandbox there; a second picker just
       // duplicated it.
+
+      // ── Volumes (only when the org has the feature and at least one volume) ──
+      volumesEnabled && volumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
+        h('div', { className: 'flex items-center justify-between' },
+          h('span', { className: labelCls }, mounts.length ? `Volumes (${mounts.length} of ${VOL_MAX_MOUNTS})` : 'Volumes'),
+          mounts.length < VOL_MAX_MOUNTS && h('button', {
+            type: 'button', onClick: addMount,
+            className: 'text-[11px] text-zinc-400 hover:text-zinc-100',
+          }, mounts.length ? 'Add another' : 'Mount a volume'),
+        ),
+        mounts.length > 0 && h('div', { className: 'border border-zinc-800 divide-y divide-zinc-900' },
+          mounts.map((m, i) => h('div', { key: i, className: 'p-2.5 flex flex-col gap-1.5' },
+            h('div', { className: 'flex items-center gap-1.5' },
+              h('div', { className: 'flex-1 min-w-0' },
+                h(PlatinumSelect, {
+                  value: m.volume, onChange: (e: any) => updateMount(i, { volume: e.target.value }),
+                  className: fieldCls, 'aria-label': `volume for mount ${i + 1}`,
+                }, volumes.map(v => h('option', { key: v.id, value: v.id }, v.name)))),
+              h('button', {
+                type: 'button', 'aria-pressed': m.readOnly, onClick: () => updateMount(i, { readOnly: !m.readOnly }),
+                title: m.readOnly ? 'Read-only: the sandbox cannot write here' : 'Read/write: the sandbox commits its writes back',
+                className: 'h-9 w-12 shrink-0 text-[11px] font-mono border transition-colors ' +
+                  (m.readOnly ? 'border-sky-900/70 bg-sky-950/20 text-sky-200' : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'),
+              }, m.readOnly ? 'RO' : 'RW'),
+              h('button', {
+                type: 'button', onClick: () => removeMount(i), 'aria-label': `remove mount ${i + 1}`,
+                className: 'h-9 w-8 shrink-0 text-zinc-500 hover:text-zinc-200 text-[15px]',
+              }, '×'),
+            ),
+            h('div', { className: 'grid grid-cols-2 gap-1.5' },
+              h('input', {
+                value: m.mountPath, onChange: (e: any) => updateMount(i, { mountPath: e.target.value }),
+                placeholder: '/data', spellCheck: false, autoComplete: 'off',
+                className: fieldCls + ' font-mono', 'aria-label': `mount path for mount ${i + 1}`,
+              }),
+              h('input', {
+                value: m.subdir, onChange: (e: any) => updateMount(i, { subdir: e.target.value }),
+                placeholder: 'subdir (whole volume)', spellCheck: false, autoComplete: 'off',
+                className: fieldCls + ' font-mono', 'aria-label': `subdir for mount ${i + 1}`,
+              }),
+            ),
+          )),
+        ),
+        mountPlan.error
+          ? h('span', { className: hintWarnCls }, mountPlan.error)
+          : mounts.length > 0 && h('span', { className: hintCls },
+              'Writes reach the volume when the sandbox commits: every few seconds, on sync, and on stop. A missing subdir is created.'),
+      ),
 
       // ── 5. Secrets (only when the org has any) ──────────────────────────
       // An org credential the sandbox SPENDS but never HOLDS: the host's egress

@@ -22,7 +22,8 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
-import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
+import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';
+import { VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
@@ -725,6 +726,12 @@ const Ico = {
   camera: () => _icoSvg([
     h('path',   { d: 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z' }),
     h('circle', { cx: 12, cy: 13, r: 3 }),
+  ]),
+  // database (Lucide "Database") — Volumes tab
+  disk: () => _icoSvg([
+    h('ellipse', { cx: 12, cy: 5, rx: 9, ry: 3 }),
+    h('path',    { d: 'M3 5v14a9 3 0 0 0 18 0V5' }),
+    h('path',    { d: 'M3 12a9 3 0 0 0 18 0' }),
   ]),
   // history (Lucide "History") — Webhook deliveries
   history: () => _icoSvg([
@@ -1474,6 +1481,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
       ['templates', 'Templates',     'layers'],
+      // Volumes only when this org has them (me.features.volV1Enabled, the same
+      // resolution every /v1/volumes route answers 404 behind).
+      ...(me?.features?.volV1Enabled ? [['volumes', 'Volumes', 'disk']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
@@ -1770,7 +1780,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [tplsLoaded, setTplsLoaded] = useState(false);   // false while /v1/templates is in flight → modal shows "loading" vs "no templates"
   const [regions,  setRegions]    = useState([]);
   const [secrets,  setSecrets]    = useState([]);
+  const [volumes,  setVolumes]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
+  const volumesEnabled = !!me?.features?.volV1Enabled;
 
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
@@ -1796,6 +1808,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       .then(r => setSecrets(r?.items || []))
       .catch(() => setSecrets([]));
   }, [api, authedAt]);
+  // Volumes for the New-sandbox drawer's mount picker. Re-read on every open so
+  // a volume created a moment ago on the Volumes tab is there to pick.
+  useEffect(() => {
+    if (!volumesEnabled || !spawnOpen) return;
+    api.get('/v1/volumes?limit=100', { quiet: true })
+      .then(r => setVolumes(r?.volumes || []))
+      .catch(() => setVolumes([]));
+  }, [api, volumesEnabled, spawnOpen]);
 
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
@@ -1990,6 +2010,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     regions,
     secrets,
     gpuEnabled,
+    volumes: volumesEnabled ? volumes : [],
+    volumesEnabled,
   });
 
   return h(React.Fragment, null,
@@ -8519,6 +8541,7 @@ const TAB_META = {
   sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
+  volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
@@ -9074,6 +9097,18 @@ function App() {
       // drift apart: search box, skeleton rows + remembered row count, the badge
       // tone map, the client-side pager, and the shared Drawer.
       body = h(WorkersTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, stateColour, EmptyState, EaArt, IconBtn, Drawer, Segmented } });
+    }
+  }
+  else if (tab === 'volumes')   {
+    // Flag-gated like #apps and #workers, with the same pre-probe `!me` guard so
+    // a refresh on #volumes does not bounce while the features are loading.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.volV1Enabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes are not enabled for this organization.');
+    } else {
+      body = h(VolumesTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, Drawer, Modal } });
     }
   }
   else if (tab === 'cluster')   {
