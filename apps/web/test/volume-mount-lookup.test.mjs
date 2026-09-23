@@ -13,12 +13,12 @@ function fakeApi(responses) {
 
 describe('loadOccupiedVolumeMounts', () => {
   test('builds both the per-sandbox map and the settled per-volume path', async () => {
-    const volumes = [{ id: 'vol_a', name: 'shared-team', attachment_count: 2 }];
+    const volumes = [{ id: 'vol_a', name: 'shared-team' }];
     const api = fakeApi({
-      '/v1/volumes/vol_a/attachments': [
-        { sandbox_id: 'sbx_1', mount_path: '/mnt/shared' },
-        { sandbox_id: 'sbx_2', mount_path: '/mnt/shared' },
-      ],
+      '/v1/volumes/vol_a/mounts': { mounts: [
+        { sandbox_id: 'sbx_1', mount_path: '/mnt/shared', status: 'attached' },
+        { sandbox_id: 'sbx_2', mount_path: '/mnt/shared', status: 'attaching' },
+      ] },
     });
     const { map, byVolume, failed } = await loadOccupiedVolumeMounts(api, volumes);
     expect(failed).toBeFalse();
@@ -27,32 +27,23 @@ describe('loadOccupiedVolumeMounts', () => {
     expect(map.get('sbx_2')).toEqual([{ path: '/mnt/shared', holder: 'shared-team', volumeId: 'vol_a' }]);
   });
 
-  test('ignores detached attachments and volumes with no reported attachment count', async () => {
-    const volumes = [
-      { id: 'vol_a', name: 'a', attachment_count: 1 },
-      { id: 'vol_b', name: 'b', attachment_count: 0 },
-    ];
-    const api = fakeApi({
-      '/v1/volumes/vol_a/attachments': [
-        { sandbox_id: 'sbx_1', mount_path: '/mnt/vol_a', detached_at: '2026-01-01T00:00:00Z' },
-      ],
-    });
-    const { map, byVolume, failed } = await loadOccupiedVolumeMounts(api, volumes);
-    expect(failed).toBeFalse();
+  test('a body that is not { mounts: [...] } is a failed lookup, never an empty one', async () => {
+    const api = fakeApi({ '/v1/volumes/vol_a/mounts': [{ sandbox_id: 'sbx_1', mount_path: '/mnt/a' }] });
+    const { map, failed } = await loadOccupiedVolumeMounts(api, [{ id: 'vol_a', name: 'a' }]);
+    expect(failed).toBeTrue();
     expect(map.size).toBe(0);
-    expect(byVolume.size).toBe(0);
   });
 
   test('a single failed lookup among several sets failed=true — a partial failure still fails closed', async () => {
     const volumes = [
-      { id: 'vol_a', name: 'a', attachment_count: 1 },
-      { id: 'vol_b', name: 'b', attachment_count: 1 },
-      { id: 'vol_c', name: 'c', attachment_count: 1 },
+      { id: 'vol_a', name: 'a', },
+      { id: 'vol_b', name: 'b', },
+      { id: 'vol_c', name: 'c', },
     ];
     const api = fakeApi({
-      '/v1/volumes/vol_a/attachments': [{ sandbox_id: 'sbx_1', mount_path: '/mnt/vol_a' }],
-      '/v1/volumes/vol_b/attachments': new Error('network error'),
-      '/v1/volumes/vol_c/attachments': [{ sandbox_id: 'sbx_2', mount_path: '/mnt/vol_c' }],
+      '/v1/volumes/vol_a/mounts': { mounts: [{ sandbox_id: 'sbx_1', mount_path: '/mnt/vol_a' }] },
+      '/v1/volumes/vol_b/mounts': new Error('network error'),
+      '/v1/volumes/vol_c/mounts': { mounts: [{ sandbox_id: 'sbx_2', mount_path: '/mnt/vol_c' }] },
     });
     const { map, byVolume, failed } = await loadOccupiedVolumeMounts(api, volumes);
     // The two successful lookups still populate real data...
@@ -63,8 +54,8 @@ describe('loadOccupiedVolumeMounts', () => {
   });
 
   test('every lookup failing still resolves with an empty (not thrown) result, marked failed', async () => {
-    const volumes = [{ id: 'vol_a', name: 'a', attachment_count: 1 }];
-    const api = fakeApi({ '/v1/volumes/vol_a/attachments': new Error('boom') });
+    const volumes = [{ id: 'vol_a', name: 'a', }];
+    const api = fakeApi({ '/v1/volumes/vol_a/mounts': new Error('boom') });
     const { map, byVolume, failed } = await loadOccupiedVolumeMounts(api, volumes);
     expect(failed).toBeTrue();
     expect(map.size).toBe(0);
@@ -72,7 +63,7 @@ describe('loadOccupiedVolumeMounts', () => {
   });
 
   test('a request that never resolves times out and is treated as failed, not an infinite hang', async () => {
-    const volumes = [{ id: 'vol_a', name: 'a', attachment_count: 1 }];
+    const volumes = [{ id: 'vol_a', name: 'a', }];
     // Never settles on its own — honors the AbortSignal passed in `opts`
     // exactly like the real fetch-backed api.get does, so this proves the
     // lookup itself enforces a deadline rather than relying on the caller.
@@ -90,32 +81,13 @@ describe('loadOccupiedVolumeMounts', () => {
 });
 
 describe('settledMountPath', () => {
-  test('a volume already live somewhere inherits that exact path', () => {
+  test('a volume already mounted somewhere inherits that exact path', () => {
     const byVolume = new Map([['vol_shared', '/mnt/shared']]);
-    expect(settledMountPath({ volumeId: 'vol_shared', shared: true, byVolume })).toBe('/mnt/shared');
+    expect(settledMountPath({ volumeId: 'vol_shared', byVolume })).toBe('/mnt/shared');
   });
 
-  test('a volume with no live mount derives a fresh path from its id', () => {
-    const byVolume = new Map();
-    expect(settledMountPath({ volumeId: 'vol_01K4M8C2Y7G3Q9N6X5T1B4R8PZ', shared: true, byVolume }))
+  test('a volume with no mount derives a fresh path from its id', () => {
+    expect(settledMountPath({ volumeId: 'vol_01K4M8C2Y7G3Q9N6X5T1B4R8PZ', byVolume: new Map() }))
       .toBe('/mnt/vol_01K4M8C2Y7G3Q9N6X5T1B4R8PZ');
-  });
-
-  test('a Local volume with no live attachment falls back to its own row before deriving fresh', () => {
-    const byVolume = new Map();
-    expect(settledMountPath({ volumeId: 'vol_local', shared: false, localMountPath: '/mnt/data', byVolume }))
-      .toBe('/mnt/data');
-  });
-
-  test('a live attachment outranks the Local row (the row can be stale once actually attached)', () => {
-    const byVolume = new Map([['vol_local', '/mnt/data-old']]);
-    expect(settledMountPath({ volumeId: 'vol_local', shared: false, localMountPath: '/mnt/data-new', byVolume }))
-      .toBe('/mnt/data-old');
-  });
-
-  test('a Shared volume never falls back to a Local-style row even if one is passed', () => {
-    const byVolume = new Map();
-    expect(settledMountPath({ volumeId: 'vol_shared', shared: true, localMountPath: '/mnt/should-be-ignored', byVolume }))
-      .toBe('/mnt/vol_shared');
   });
 });

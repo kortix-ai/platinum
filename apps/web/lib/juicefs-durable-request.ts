@@ -42,21 +42,23 @@ export function sameJuicefsIdentityScope(left: JuicefsRequestScope | null | unde
   return candidate.userId === left.userId && candidate.organizationId === left.organizationId;
 }
 
-/** Only lifecycle routes may enter a pre-I/O replay record. */
+/**
+ * Only the older durable-operation routes may enter a pre-I/O replay record:
+ * snapshot restore, usage reconcile and the Git project/workspace actions.
+ * Create, delete, mount, unmount and snapshot create/delete answer on the
+ * volumes API directly (a resource, not an operation receipt), so a record for
+ * them could never be settled and is refused here.
+ */
 export function isDurableJuicefsMutationRoute(methodInput: unknown, pathInput: unknown): boolean {
   const method = String(methodInput || '').toUpperCase();
   const path = String(pathInput || '');
-  // The exact collection route is intentionally allowed: it is the public
-  // JuiceFS create operation. No other collection or file/object endpoint is.
-  if (method === 'POST' && path === '/v1/volumes') return true;
   const segment = '[A-Za-z0-9._~-]+';
-  const volumePost = new RegExp(`^/v1/volumes/${segment}/(?:attach|detach|usage/reconcile|snapshots|snapshots/${segment}/restore|git/workspaces)$`);
+  const volumePost = new RegExp(`^/v1/volumes/${segment}/(?:usage/reconcile|snapshots/${segment}/restore|git/workspaces)$`);
   const gitProjectPost = new RegExp(`^/v1/git-projects/${segment}/(?:merge|usage/reconcile)$`);
   const gitWorkspacePost = new RegExp(`^/v1/git-workspaces/${segment}/(?:checkpoints|restore)$`);
   if (method === 'POST') return volumePost.test(path) || gitProjectPost.test(path) || gitWorkspacePost.test(path);
   if (method !== 'DELETE') return false;
-  return new RegExp(`^/v1/volumes/${segment}(?:/snapshots/${segment})?$`).test(path)
-    || new RegExp(`^/v1/git-projects/${segment}$`).test(path)
+  return new RegExp(`^/v1/git-projects/${segment}$`).test(path)
     || new RegExp(`^/v1/git-workspaces/${segment}$`).test(path);
 }
 

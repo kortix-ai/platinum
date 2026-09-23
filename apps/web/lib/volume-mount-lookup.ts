@@ -8,75 +8,63 @@ export type OccupiedVolumeMounts = {
   /** Where a volume is ALREADY mounted, if it is mounted anywhere — its
    *  settled location. See `settledMountPath` below. */
   byVolume: Map<string, string>;
-  /** Whether ANY attachment lookup in this pass was refused. A refused
-   *  request must never read as "this volume has no mounts": that would make
-   *  an unknown mount set indistinguishable from an empty one, which is
-   *  exactly the gap that let a create/attach proceed as if a sandbox were
-   *  clear when the API simply could not be reached. Every caller is
-   *  expected to fail closed on this flag — never on `map`/`byVolume` alone. */
+  /** Whether ANY lookup in this pass was refused. A refused request must
+   *  never read as "nothing is mounted": that would make an unknown mount set
+   *  indistinguishable from an empty one, and a create/mount would proceed as
+   *  if a sandbox were clear when the API simply could not be reached. Every
+   *  caller is expected to fail closed on this flag, never on `map`/`byVolume`
+   *  alone. */
   failed: boolean;
 };
 
 type ApiLike = { get: (path: string, opts?: unknown) => Promise<unknown> };
 
-type VolumeLike = {
-  id: string;
-  name?: string | null;
-  attachment_count?: number | null;
-  attachmentCount?: number | null;
-};
+type VolumeLike = { id: string; name?: string | null };
 
-type AttachmentLike = {
-  sandbox_id?: string | null; sandboxId?: string | null;
-  mount_path?: string | null; mountPath?: string | null;
-  detached_at?: string | null; detachedAt?: string | null;
-};
+type MountLike = { sandbox_id?: unknown; mount_path?: unknown };
 
-// A hung (never-resolving) attachments request must not hang this lookup
-// forever: without a deadline, `mountsLoading` stays true indefinitely, the
-// Retry banner (gated on `failed`) never appears, and a caller that falls
-// back to an id-derived path while "loading" ends up advertising the WRONG
-// mount path for as long as the request hangs. Treat a timeout exactly like
-// any other refusal — `failed = true` — so the existing Retry path fires.
-const ATTACHMENTS_LOOKUP_TIMEOUT_MS = 8_000;
+type ManifestEntryLike = { volume_id?: unknown; mount_path?: unknown };
+
+// A hung (never-resolving) request must not hang a lookup forever: the Retry
+// banner (gated on `failed`) would never appear. A timeout is treated exactly
+// like any other refusal, `failed = true`.
+const MOUNT_LOOKUP_TIMEOUT_MS = 8_000;
+
+function lookupDeadline(timeoutMs: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs) : undefined;
+}
 
 /**
- * Reads every live mount of every volume that has one, and answers two
- * questions from the same pass: which sandboxes already have mounts (`map`),
- * and its preferred existing location (`byVolume`). A new attachment prefers
- * that location, falling back only when the selected sandbox has a conflict.
- *
- * `failed` is the point of this shape over a plain `.catch(() => null)`: a
- * refused request stays visible as a refusal all the way to the caller.
+ * Reads every mount of the given volumes (`GET /v1/volumes/{id}/mounts`) and
+ * answers two questions from the same pass: which sandboxes already hold one
+ * of these volumes (`map`), and each volume's preferred existing location
+ * (`byVolume`). A new mount prefers that location, falling back only when the
+ * selected sandbox has a conflict.
  */
 export async function loadOccupiedVolumeMounts(
   api: ApiLike,
   volumes: readonly VolumeLike[] | null | undefined,
   // Overridable only so a test can prove the timeout path without waiting
-  // out the real 8s deadline. Callers should never pass this.
-  timeoutMs: number = ATTACHMENTS_LOOKUP_TIMEOUT_MS,
+  // out the real deadline. Callers should never pass this.
+  timeoutMs: number = MOUNT_LOOKUP_TIMEOUT_MS,
 ): Promise<OccupiedVolumeMounts> {
-  const withAttachments = (volumes || []).filter(v => (v.attachment_count ?? v.attachmentCount ?? 0) > 0);
   const map = new Map<string, OccupiedMountEntry[]>();
   const byVolume = new Map<string, string>();
   let failed = false;
-  // Shared across every parallel request in this pass: one deadline for the
-  // whole lookup, not a fresh 8s per volume.
-  const deadline = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-    ? AbortSignal.timeout(timeoutMs) : undefined;
-  await Promise.all(withAttachments.map(async v => {
-    const list = await api.get(`/v1/volumes/${encodeURIComponent(v.id)}/attachments`, { quiet: true, signal: deadline }).catch(() => {
-      failed = true;
-      return null;
-    }) as AttachmentLike[] | null;
+  // One deadline for the whole lookup, not a fresh one per volume.
+  const signal = lookupDeadline(timeoutMs);
+  await Promise.all((volumes || []).map(async v => {
+    const body = await api.get(`/v1/volumes/${encodeURIComponent(v.id)}/mounts`, { quiet: true, signal }).catch(() => null) as { mounts?: unknown } | null;
+    const list = body?.mounts;
     if (!Array.isArray(list)) { failed = true; return; }
-    for (const a of list) {
-      const sandboxId = a.sandbox_id ?? a.sandboxId;
-      const mountPath = a.mount_path ?? a.mountPath;
-      if (!sandboxId || !mountPath || (a.detached_at ?? a.detachedAt)) continue;
+    for (const m of list as MountLike[]) {
+      const sandboxId = m?.sandbox_id;
+      const mountPath = m?.mount_path;
+      if (typeof sandboxId !== 'string' || !sandboxId || typeof mountPath !== 'string' || !mountPath) continue;
       if (!map.has(sandboxId)) map.set(sandboxId, []);
       map.get(sandboxId)!.push({ path: mountPath, holder: v.name || v.id, volumeId: v.id });
-      // API order must not change the preferred location for a new attachment.
+      // API order must not change the preferred location for a new mount.
       const previous = byVolume.get(v.id);
       if (!previous || mountPath < previous) byVolume.set(v.id, mountPath);
     }
@@ -84,18 +72,46 @@ export async function loadOccupiedVolumeMounts(
   return { map, byVolume, failed };
 }
 
-/** Preferred location for a new attachment. Reuse an existing location or
- * the Local volume's stored path when free; otherwise automaticMountPlan
- * chooses a sibling for the new attachment without relocating existing ones. */
-export function settledMountPath(opts: {
-  volumeId: string;
-  shared: boolean;
-  localMountPath?: string | null;
-  byVolume: Map<string, string>;
-}): string {
-  return opts.byVolume.get(opts.volumeId)
-    ?? (!opts.shared ? (opts.localMountPath ?? null) : null)
-    ?? volumeMountPath(opts.volumeId);
+/**
+ * Everything already mounted on each of the given sandboxes, read from the
+ * sandbox's own manifest (`GET /v1/sandboxes/{id}` `volume_attachments`). The
+ * manifest is complete for that sandbox, so this never depends on how many
+ * volumes the organization has. A malformed entry fails the lookup closed.
+ */
+export async function loadSandboxMounts(
+  api: ApiLike,
+  sandboxIds: readonly string[],
+  timeoutMs: number = MOUNT_LOOKUP_TIMEOUT_MS,
+): Promise<{ map: Map<string, OccupiedMountEntry[]>; failed: boolean }> {
+  const map = new Map<string, OccupiedMountEntry[]>();
+  let failed = false;
+  const signal = lookupDeadline(timeoutMs);
+  await Promise.all([...new Set(sandboxIds)].map(async sandboxId => {
+    try {
+      const sandbox = await api.get(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`, { quiet: true, signal });
+      map.set(sandboxId, manifestEntries((sandbox as { volume_attachments?: unknown })?.volume_attachments));
+    } catch {
+      failed = true;
+    }
+  }));
+  return { map, failed };
+}
+
+function manifestEntries(manifest: unknown): OccupiedMountEntry[] {
+  if (!Array.isArray(manifest)) throw new Error('incomplete mount inventory');
+  return manifest.map((entry: ManifestEntryLike) => {
+    if (typeof entry?.volume_id !== 'string' || !entry.volume_id
+      || typeof entry.mount_path !== 'string' || !entry.mount_path.startsWith('/')) {
+      throw new Error('invalid mount');
+    }
+    return { volumeId: entry.volume_id, path: entry.mount_path, holder: entry.volume_id };
+  });
+}
+
+/** Preferred location for a new mount: where the volume is already mounted
+ *  elsewhere, otherwise the path derived from its id. */
+export function settledMountPath(opts: { volumeId: string; byVolume: Map<string, string> }): string {
+  return opts.byVolume.get(opts.volumeId) ?? volumeMountPath(opts.volumeId);
 }
 
 export type AutomaticMountPlan =
@@ -104,15 +120,15 @@ export type AutomaticMountPlan =
   | { kind: 'blocked'; path: null };
 
 /** Prefer an established location, but resolve a collision without moving any
- * existing attachment. IDs, not names or random values, make retries stable.
- * The API remains authoritative: it checks overlap while holding the sandbox
- * lock before reserving the attachment and enqueueing any host work. */
+ * existing mount. IDs, not names or random values, make retries stable. The
+ * API remains authoritative: it checks overlap while holding the sandbox lock
+ * before it reserves the mount. */
 export function automaticMountPlan(
   opts: Parameters<typeof settledMountPath>[0] & { occupied?: readonly OccupiedMountEntry[] },
 ): AutomaticMountPlan {
   const occupied = opts.occupied ?? [];
   const own = occupied.find(entry => entry.volumeId === opts.volumeId);
-  // Includes pending/failed-but-retained attachments. Never mount the same
+  // Includes attaching and failed-but-retained mounts. Never mount the same
   // volume a second time just because an earlier request has no final answer.
   if (own) return { kind: 'assigned', path: own.path };
   const free = (path: string) => !occupied.some(entry => entry.path === '/' || volumeMountPathsCollide(entry.path, path));
@@ -137,50 +153,44 @@ export class AutomaticMountError extends Error {
   }
 }
 
+/** The API's answer when another mount took the path between our read and our
+ *  write: `409 in_use`, "something is already mounted at (or around) that path". */
+export function isMountPathCollision(error: unknown): boolean {
+  const response = error as { status?: number; body?: { code?: string; error?: string } } | null;
+  return response?.status === 409 && response.body?.code === 'in_use'
+    && /^something is already mounted at/.test(String(response.body?.error ?? ''));
+}
+
 /** Recheck on the explicit user action, not just when the drawer opened.
- * Retry ONLY a definitive pre-effect mount collision, once. A timeout, 202,
- * quota refusal or unknown outcome must never cause a second attachment. */
-export async function attachVolumeAutomatically<T>(opts: {
+ * Retry ONLY a definitive pre-effect mount-path collision, once. A timeout,
+ * 202, quota refusal or unknown outcome must never cause a second mount. */
+export async function mountVolumeAutomatically<T>(opts: {
   api: ApiLike;
   volumeId: string;
   sandboxId: string;
-  shared: boolean;
-  localMountPath?: string | null;
-  attach: (mountPath: string) => Promise<T>;
+  mount: (mountPath: string) => Promise<T>;
 }): Promise<{ kind: 'assigned'; path: string } | { kind: 'submitted'; path: string; result: T }> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    let occupied: OccupiedMountEntry[];
+    let occupied: OccupiedMountEntry[] | undefined;
     let byVolume: Map<string, string>;
     try {
-      const signal = AbortSignal.timeout(ATTACHMENTS_LOOKUP_TIMEOUT_MS);
-      // The organization volume list is capped. The sandbox manifest includes
-      // ALL retained attachments, including legacy Local volume rows.
       const [sandbox, inventory] = await Promise.all([
-        opts.api.get(`/v1/sandboxes/${encodeURIComponent(opts.sandboxId)}`, { quiet: true, signal }),
-        loadOccupiedVolumeMounts(opts.api, [{ id: opts.volumeId, attachment_count: 1 }]),
+        loadSandboxMounts(opts.api, [opts.sandboxId]),
+        loadOccupiedVolumeMounts(opts.api, [{ id: opts.volumeId }]),
       ]);
-      const manifest = (sandbox as { volume_attachments?: unknown })?.volume_attachments;
-      if (!Array.isArray(manifest) || inventory.failed) throw new Error('incomplete attachment inventory');
-      occupied = manifest.map((entry: { volume_id?: unknown; mount_path?: unknown }) => {
-        if (typeof entry?.volume_id !== 'string' || !entry.volume_id
-          || typeof entry.mount_path !== 'string' || !entry.mount_path.startsWith('/')) {
-          throw new Error('invalid attachment');
-        }
-        return { volumeId: entry.volume_id, path: entry.mount_path, holder: entry.volume_id };
-      });
+      occupied = sandbox.map.get(opts.sandboxId);
+      if (sandbox.failed || inventory.failed || !occupied) throw new Error('incomplete mount inventory');
       byVolume = inventory.byVolume;
     } catch {
       throw new AutomaticMountError('unverified');
     }
-    const plan = automaticMountPlan({ ...opts, byVolume, occupied });
+    const plan = automaticMountPlan({ volumeId: opts.volumeId, byVolume, occupied });
     if (plan.kind === 'blocked') throw new AutomaticMountError('blocked');
     if (plan.kind === 'assigned') return plan;
     try {
-      return { kind: 'submitted', path: plan.path, result: await opts.attach(plan.path) };
+      return { kind: 'submitted', path: plan.path, result: await opts.mount(plan.path) };
     } catch (error) {
-      const response = error as { status?: number; body?: { error?: string } };
-      if (attempt === 0 && response.status === 409
-        && response.body?.error === 'mount path is already attached on this sandbox') continue;
+      if (attempt === 0 && isMountPathCollision(error)) continue;
       throw error;
     }
   }

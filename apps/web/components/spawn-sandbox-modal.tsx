@@ -35,20 +35,15 @@ interface Region {
   gpuAvailable?: boolean;
 }
 
+// One volume as GET /v1/volumes lists it.
 interface Volume {
   id: string;
   name?: string;
-  type?: 'local' | 'shared';
-  state?: string;
-  hostId?: string;
-  host_id?: string;
-  sizeGb?: number;
-  size_gb?: number;
-  mountPath?: string;
-  mount_path?: string;
+  status?: 'creating' | 'ready' | 'deleting' | 'failed';
+  size_gib?: number;
 }
 
-function defaultSharedMount(v: Volume): string {
+function defaultMountPath(v: Volume): string {
   const raw = (v.name || v.id).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
   return '/mnt/' + (raw || v.id);
 }
@@ -79,9 +74,8 @@ export interface SpawnSandboxModalProps {
   apiPost: ApiPost;
   templates?: Template[];
   regions?: Region[];
+  /** Ready volumes the new sandbox may mount. */
   volumes?: Volume[];
-  /** Shared Volume capability, supplied by /v1/auth/me. */
-  sharedVolumesEnabled?: boolean;
   secrets?: Secret[];
   gpuEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
@@ -162,7 +156,6 @@ export function SpawnSandboxModal({
   templates = [],
   regions = [],
   volumes = [],
-  sharedVolumesEnabled = false,
   secrets = [],
   gpuEnabled = false,
   templatesLoaded = true,
@@ -183,12 +176,10 @@ export function SpawnSandboxModal({
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
   const [gpus, setGpus] = useState<number | string>(0);
-  // Local volumes retain the legacy `volume_ids` shorthand. Shared volumes
-  // carry an explicit attachment, because their mount path, subpath and mode
-  // belong to the attachment rather than to the volume.
-  const [volIds, setVolIds] = useState<string[]>([]);
-  const [sharedAttachments, setSharedAttachments] = useState<{
-    volumeId: string; mountPath: string; subpath: string; mode: 'rw' | 'ro';
+  // A mount carries its own path, sub path and mode: they belong to the
+  // mount, not to the volume, and one volume can be mounted many times.
+  const [volumeMounts, setVolumeMounts] = useState<{
+    volumeId: string; mountPath: string; subPath: string; mode: 'rw' | 'ro';
   }[]>([]);
   // Attached org secrets. Both overrides start empty and stay empty for the
   // common attach — the placeholder shows the default instead of pre-filling it,
@@ -256,33 +247,22 @@ export function SpawnSandboxModal({
   useEffect(() => {
     if (!open) {
       setErr(''); setName(''); setSecretSel([]); setOpenEgress(true);
-      setVolIds([]); setSharedAttachments([]);
+      setVolumeMounts([]);
     }
   }, [open]);
 
   if (!open) return null;
 
-  const localVolumes = volumes.filter(v => (v.type ?? 'local') === 'local');
-  const sharedVolumes = sharedVolumesEnabled
-    ? volumes.filter(v => v.type === 'shared')
-    : [];
-  const pinnedVolHost = volIds.length === 0
-    ? null
-    : (localVolumes.find(v => v.id === volIds[0])?.hostId ?? localVolumes.find(v => v.id === volIds[0])?.host_id ?? null);
-  const toggleVol = (id: string) =>
-    setVolIds(curr => curr.includes(id) ? curr.filter(x => x !== id) : [...curr, id]);
-  const toggleSharedVolume = (v: Volume) => setSharedAttachments(curr => {
-    const existing = curr.find(a => a.volumeId === v.id);
+  const readyVolumes = volumes.filter(v => (v.status ?? 'ready') === 'ready');
+  const toggleVolume = (v: Volume) => setVolumeMounts(curr => {
+    const existing = curr.find(m => m.volumeId === v.id);
     return existing
-      ? curr.filter(a => a.volumeId !== v.id)
-      : [...curr, { volumeId: v.id, mountPath: defaultSharedMount(v), subpath: '', mode: 'rw' }];
+      ? curr.filter(m => m.volumeId !== v.id)
+      : [...curr, { volumeId: v.id, mountPath: defaultMountPath(v), subPath: '', mode: 'rw' }];
   });
-  const updateSharedAttachment = (volumeId: string, patch: Partial<{ mountPath: string; subpath: string; mode: 'rw' | 'ro' }>) =>
-    setSharedAttachments(curr => curr.map(a => a.volumeId === volumeId ? { ...a, ...patch } : a));
-  const allMountPaths = [
-    ...volIds.map(id => localVolumes.find(v => v.id === id)?.mountPath ?? localVolumes.find(v => v.id === id)?.mount_path ?? '/mnt/data'),
-    ...sharedAttachments.map(a => a.mountPath.trim()),
-  ];
+  const updateVolumeMount = (volumeId: string, patch: Partial<{ mountPath: string; subPath: string; mode: 'rw' | 'ro' }>) =>
+    setVolumeMounts(curr => curr.map(m => m.volumeId === volumeId ? { ...m, ...patch } : m));
+  const allMountPaths = volumeMounts.map(m => m.mountPath.trim());
   const duplicateMountPath = allMountPaths.some((path, i) => !!path && allMountPaths.indexOf(path) !== i);
 
   // ── Secrets ────────────────────────────────────────────────────────────
@@ -373,13 +353,12 @@ export function SpawnSandboxModal({
         auto_stop_minutes: Number(autoStopMin)    || 0,
         auto_archive_days: Number(autoArchiveDay) || 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
-        ...(volIds.length ? { volume_ids: volIds }    : {}),
-        ...(sharedAttachments.length ? {
-          volumes: sharedAttachments.map(a => ({
-            volume_id: a.volumeId,
-            mount_path: a.mountPath.trim(),
-            subpath: a.subpath.trim(),
-            mode: a.mode,
+        ...(volumeMounts.length ? {
+          volumes: volumeMounts.map(m => ({
+            volume: m.volumeId,
+            mount_path: m.mountPath.trim(),
+            ...(m.mode === 'ro' ? { read_only: true } : {}),
+            ...(m.subPath.trim() ? { sub_path: m.subPath.trim() } : {}),
           })),
         } : {}),
         ...(secretSel.length ? { secrets: secretSel.map(toEntry) } : {}),
@@ -617,61 +596,26 @@ export function SpawnSandboxModal({
 
       // Region is intentionally omitted — the template is already bound to a
       // region, and the scheduler places the sandbox there; a second picker just
-      // duplicated it. (Volume host-pinning still constrains placement below.)
+      // duplicated it.
 
-      // ── 5. Local Volumes ─────────────────────────────────────────────────
-      localVolumes.length > 0 && h('div', { className: 'flex flex-col gap-1' },
-        h('div', { className: 'flex items-center justify-between' },
-          h('span', { className: labelCls },
-            `Local Volumes (${volIds.length} of ${localVolumes.length} selected)`),
-          pinnedVolHost && h('span', { className: 'text-[10px] text-amber-400' },
-            `host pinned: ${pinnedVolHost.slice(0, 22)}`),
-        ),
-        h('div', { className: 'border border-zinc-800 max-h-40 overflow-auto divide-y divide-zinc-900' },
-          localVolumes.map(v => {
-            const hostId = v.hostId ?? v.host_id;
-            const disabled = pinnedVolHost && hostId !== pinnedVolHost;
-            const checked  = volIds.includes(v.id);
-            return h('label', {
-              key: v.id,
-              className: 'flex items-center gap-2 px-3 py-1.5 text-[12px] ' +
-                (disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/40'),
-              title: disabled ? 'volume on a different host than your other selection' : '',
-            },
-              h('input', {
-                type: 'checkbox', checked, disabled,
-                onChange: () => !disabled && toggleVol(v.id),
-                className: 'accent-zinc-300',
-              }),
-              h('span', { className: 'text-zinc-200 flex-1 truncate' }, v.name || v.id),
-              h('span', { className: 'text-zinc-500' }, `${v.sizeGb ?? v.size_gb} GiB`),
-              h('span', { className: 'text-zinc-600' }, v.mountPath ?? v.mount_path ?? '/mnt/data'),
-            );
-          }),
-        ),
-      ),
-
-      // Shared volumes are absent until the server-side gates grant access.
-      // They are portable and multi-attachable, so do not apply the legacy
-      // local-host pinning rule here.
-      sharedVolumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
-        h('span', { className: labelCls }, `Shared Volumes (${sharedAttachments.length} selected)`),
-        h('div', { className: 'border border-sky-900/60 bg-sky-950/15 px-3 py-2 text-[10px] text-sky-200 leading-snug' },
-          'Portable, multi-sandbox storage. Concurrent writes to the same path are last-writer-wins. Not for databases.'),
+      // ── 5. Volumes ───────────────────────────────────────────────────────
+      // Only ready volumes are offered. A volume is portable and can be
+      // mounted by many sandboxes, so nothing here pins placement.
+      readyVolumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
+        h('span', { className: labelCls }, `Volumes (${volumeMounts.length} of ${readyVolumes.length} selected)`),
         h('div', { className: 'border border-zinc-800 max-h-64 overflow-auto divide-y divide-zinc-900' },
-          sharedVolumes.map(v => {
-            const attachment = sharedAttachments.find(a => a.volumeId === v.id);
+          readyVolumes.map(v => {
+            const mount = volumeMounts.find(m => m.volumeId === v.id);
             return h('div', { key: v.id },
               h('label', { className: 'flex items-center gap-2 px-3 py-1.5 text-[12px] cursor-pointer hover:bg-zinc-900/40' },
-                h('input', { type: 'checkbox', checked: !!attachment, onChange: () => toggleSharedVolume(v), className: 'accent-zinc-300' }),
+                h('input', { type: 'checkbox', checked: !!mount, onChange: () => toggleVolume(v), className: 'accent-zinc-300' }),
                 h('span', { className: 'text-zinc-200 flex-1 truncate' }, v.name || v.id),
-                h('span', { className: 'text-zinc-500' }, `${v.sizeGb ?? v.size_gb} GiB`),
-                h('span', { className: 'badge border-sky-800 text-sky-300' }, 'shared'),
+                v.size_gib != null && h('span', { className: 'text-zinc-500' }, `${v.size_gib} GiB`),
               ),
-              attachment && h('div', { className: 'grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_72px] gap-1.5 px-3 pb-3 pt-1' },
-                h('input', { value: attachment.mountPath, onChange: (e: any) => updateSharedAttachment(v.id, { mountPath: e.target.value }), placeholder: '/mnt/project', className: fieldCls + ' font-mono', 'aria-label': `mount path for ${v.name || v.id}` }),
-                h('input', { value: attachment.subpath, onChange: (e: any) => updateSharedAttachment(v.id, { subpath: e.target.value }), placeholder: 'subpath (optional)', className: fieldCls + ' font-mono', 'aria-label': `subpath for ${v.name || v.id}` }),
-                h(PlatinumSelect, { value: attachment.mode, onChange: (e: any) => updateSharedAttachment(v.id, { mode: e.target.value as 'rw' | 'ro' }), className: fieldCls, 'aria-label': `mode for ${v.name || v.id}` },
+              mount && h('div', { className: 'grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_72px] gap-1.5 px-3 pb-3 pt-1' },
+                h('input', { value: mount.mountPath, onChange: (e: any) => updateVolumeMount(v.id, { mountPath: e.target.value }), placeholder: '/mnt/project', className: fieldCls + ' font-mono', 'aria-label': `mount path for ${v.name || v.id}` }),
+                h('input', { value: mount.subPath, onChange: (e: any) => updateVolumeMount(v.id, { subPath: e.target.value }), placeholder: 'sub path (optional)', className: fieldCls + ' font-mono', 'aria-label': `sub path for ${v.name || v.id}` }),
+                h(PlatinumSelect, { value: mount.mode, onChange: (e: any) => updateVolumeMount(v.id, { mode: e.target.value as 'rw' | 'ro' }), className: fieldCls, 'aria-label': `mode for ${v.name || v.id}` },
                   h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only')),
               ),
             );

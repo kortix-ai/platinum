@@ -5,13 +5,14 @@ import { readFileSync } from 'node:fs';
 const dashboard = readFileSync(new URL('../app/dashboard/page.tsx', import.meta.url), 'utf8');
 const admin = readFileSync(new URL('../app/admin/admin-app.tsx', import.meta.url), 'utf8');
 
-test('dashboard uses durable JuiceFS operations and never offers direct object actions', () => {
+test('Git workspace actions keep durable operations; volume actions use the volumes API', () => {
   assert.match(dashboard, new RegExp('/v1/volume-operations/'));
   assert.match(dashboard, new RegExp("'idempotency-key': durable.key"));
   assert.match(dashboard, new RegExp('/compatible-hosts'));
-  assert.match(dashboard, new RegExp('/snapshots/'));
-  assert.match(dashboard, /operation\?\.state !== 'succeeded'/, 'attach must wait for the durable create operation');
-  assert.match(dashboard, new RegExp('Direct object/file actions are intentionally unavailable'));
+  // No volume action goes through the older durable routes any more.
+  for (const route of ['/attach`', '/attachments`', '/files/download', 'include_deleting', '/snapshots/${snapshot.id}/restore']) {
+    assert.ok(!dashboard.includes(route), `dashboard still calls ${route}`);
+  }
   assert.doesNotMatch(dashboard, /juicefs_checkpoint_rw_detach_required/, 'checkpoint must quiesce and restore live writers through its durable barrier');
 });
 
@@ -41,10 +42,6 @@ test('dashboard persists an exact pre-I/O JuiceFS request and resumes it after a
   assert.match(dashboard, /isDurableJuicefsMutationRoute\(method, path\)/);
   assert.doesNotMatch(dashboard, /catch \{ return juicefsIdempotencyKey\(\); \}/, 'storage failure must fail closed before a destructive/create request');
   assert.doesNotMatch(dashboard, /juicefsRequestOpts\(\)/, 'every mutation must name its resource/body intent');
-  // Different target IDs form different storage keys, while a reload in the
-  // same tab reads the same key for a lost-response retry.
-  assert.match(dashboard, /volume-attach:\$\{volume\.id\}:\$\{target\}:\$\{mount\}/);
-  assert.match(dashboard, /volume-snapshot-delete:\$\{volume\.id\}:\$\{snapshot\.id\}/);
 });
 
 test('Git workspaces stay capability-gated and surface only safe project/workspace actions', () => {
