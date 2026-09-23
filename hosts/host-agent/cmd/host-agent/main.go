@@ -304,6 +304,10 @@ type vmEntry struct {
 	// confirms full residency. Persisted as <jailDir>/resumed-ondemand so it
 	// survives host-agent restarts; entryFromDisk repopulates it.
 	resumedOndemand bool
+	// chState is the hypervisor's own vm.info state (Running, Paused, ...) as
+	// read by entryFromDisk. Only recovery reads it, to tell a VM to adopt from
+	// the leftover of a stop whose kill never landed (recovery.IsGhost).
+	chState string
 	// epoch uniquely identifies THIS boot of the sandbox. The vms map is keyed
 	// by sandboxID, which a stop→start / resize reuses for a brand-new VM — so
 	// the boot-watchdog carries the epoch it was spawned with and only acts while
@@ -6767,6 +6771,8 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		return nil, fmt.Errorf("ch-remote info: %w", err)
 	}
 	var info struct {
+		// vm.info's state: Created | Running | Shutdown | Paused | BreakPoint.
+		State  string `json:"state"`
 		Config struct {
 			Net  []struct{ Tap, Mac string } `json:"net"`
 			Cpus struct {
@@ -6807,6 +6813,7 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
+		chState:         info.State,
 		cpu:             info.Config.Cpus.BootVcpus,
 		ramMb:           int(info.Config.Memory.Size / (1024 * 1024)),
 	}, nil
@@ -7346,6 +7353,25 @@ func recoverRunningVMs() {
 	if err != nil {
 		return
 	}
+	// Register every jail a live hypervisor still serves as HELD before probing
+	// anything. From this instant the owned set and isPendingRecovery are right
+	// for every live VM, whatever its probe later says; a probe that answers
+	// moves it into vms[], one that fails leaves it held. Nothing below may
+	// read a slow probe as a reason to kill.
+	preIdx, preOK := scanCHProcs()
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") {
+			continue
+		}
+		apiSock := filepath.Join(dataRoot, "vms", e.Name(), "api.sock")
+		if _, err := os.Stat(apiSock); err != nil {
+			continue
+		}
+		// A failed /proc scan cannot prove death: hold every socketed jail.
+		if pid := preIdx[apiSock]; pid > 0 || !preOK {
+			addPending(e.Name(), newHeldVM(e.Name(), pid))
+		}
+	}
 	// Parallelize the ch-remote probes so a host with N live VMs doesn't
 	// take N×timeout to come up. Each entryFromDisk runs in its own
 	// goroutine with its own 2 s context (set inside the helper). A
@@ -7393,10 +7419,20 @@ func recoverRunningVMs() {
 			held += handleRecoveryFailure(r.name, r.err, sockIdx, procScanOK)
 			continue
 		}
+		// The probe answered, so there is evidence to judge a ghost on.
+		if ghost, _ := killIfGhost(r.name, r.v); ghost {
+			continue
+		}
+		// trackVM before dropPending, so the VM is never in neither set.
 		trackVM(r.name, r.v)
+		dropPending(r.name)
 		// FMEA G8: attach a death-watcher so a recovered CH that later dies
 		// releases its TAP/IP/GPU promptly (it's not our child → PID-poll).
-		if pid := findCHPidForSock(r.v.apiSock); pid > 0 {
+		pid := sockIdx[r.v.apiSock]
+		if pid == 0 && !procScanOK {
+			pid = findCHPidForSock(r.v.apiSock)
+		}
+		if pid > 0 {
 			go watchCHByPid(r.name, pid, r.v.epoch)
 		}
 		recovered++

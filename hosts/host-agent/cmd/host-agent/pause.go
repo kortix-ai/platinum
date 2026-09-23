@@ -879,6 +879,43 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
+	// A VM the recovery path is deliberately HOLDING (live CH found, probe not
+	// yet answering) must not be judged by the short 3-attempt loop below. The
+	// pending registry exists precisely because a transient probe failure is
+	// not proof of death. Force-killing here on ~2s of failures would undo
+	// that, and the loss is worse than memory state: with no stop-meta written,
+	// the next sandbox.start hard-fails on "read stop-meta".
+	//
+	// But refusing outright failed the stop (sandbox.stop runs once), so give
+	// the VMM one probe with a generous budget and adopt it inline. Only a VMM
+	// that still does not answer gets the refusal.
+	if !ok && isPendingRecovery(sandboxID) {
+		pv, perr := entryFromDiskT(sandboxID, 10*time.Second)
+		if perr != nil {
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it and the VMM did not answer (%v); "+
+				"refusing the wedged verdict and letting adoption finish", sandboxID, perr)
+			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		}
+		if ghost, kerr := killIfGhost(sandboxID, pv); ghost {
+			if kerr != nil {
+				return kerr
+			}
+			return fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
+		}
+		if adoptPending(sandboxID, pv) {
+			if pid := findCHPidForSock(pv.apiSock); pid > 0 {
+				go watchCHByPid(sandboxID, pid, pv.epoch)
+			}
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, pv.chState)
+		}
+		// Adopted here or, concurrently, by the retry loop.
+		vmsMu.Lock()
+		v, ok = vms[sandboxID]
+		vmsMu.Unlock()
+		if !ok {
+			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		}
+	}
 	if !ok {
 		// vms map lost the entry across a host-agent restart and recoverRunningVMs
 		// missed it. Try to recover-on-demand from disk: if the sandbox dir + a live
@@ -891,19 +928,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// VM was fine 8 min later — Running, ch-remote working). A one-shot probe is
 		// too brittle to base an unstoppable-box decision on. Retry a few times with
 		// short backoff first — this alone fixes the transient-under-load case.
-		// A VM the recovery path is deliberately HOLDING (live CH found, probe not
-		// yet answering) must not be judged by this short 3-attempt loop. The
-		// pending registry exists precisely because a transient probe failure is
-		// not proof of death, and the background loop re-probes it with a longer
-		// timeout for ~10 minutes. Force-killing here on ~2s of failures would
-		// undo that, and the loss is worse than memory state: with no stop-meta
-		// written, the next sandbox.start hard-fails on "read stop-meta".
-		if isPendingRecovery(sandboxID) {
-			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it; "+
-				"refusing the wedged verdict and letting adoption finish", sandboxID)
-			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
-		}
-
 		var recovered *vmEntry
 		var err error
 		for attempt := 1; attempt <= 3; attempt++ {
