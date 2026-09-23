@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+- **Volumes.** `pt.volumes.open/create/get/list/delete/rename/temp/limits` return a
+  `Volume` whose `files.list/stat/read/readText/readBytes/write/upload/copy/move/remove`
+  work with no sandbox running, plus `history`, `tag`, `untag`, `tags`, `restore`, `fork`
+  and `mounts`. `files.upload()` sends only the 1 MiB blocks the server does not already
+  have, and `files.write()` switches to it above 64 MiB. Mount at create with
+  `volumes: { '/data': vol, '/ref': vol.subdir('/u/42').readOnly() }`, or live with
+  `sbx.volumes.attach/detach/list/get`; `sbx.volumes.get(path).commit()` / `.pull()`.
+  Typed errors: `VolumeNotFoundError`, `VolumeExistsError`, `VolumeBusyError`
+  (`holders`), `QuotaExceededError`, `ReadOnlyMountError`, `CommitFailedError`
+  (retried three times before it is thrown).
+
 ### Removed
 - **`volumes.*`** and every type behind it (`Volume*`, `Juicefs*`, `SharedVolume*`),
   `JuicefsManualRecoveryRequiredError`, the `volume_ids` / `volumes` create fields, and

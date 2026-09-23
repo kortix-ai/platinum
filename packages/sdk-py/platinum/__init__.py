@@ -44,6 +44,10 @@ __all__ = [
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError",
     "AtomicReplaceUnsupportedError",
+    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "QuotaExceededError",
+    "ReadOnlyMountError", "CommitFailedError",
+    # volumes
+    "Volume", "VolumeMountSpec", "VolumeUploader", "SandboxVolume",
     "ALL_TRAFFIC",
     "serialize_network",
     # exec
@@ -181,6 +185,72 @@ class PlatinumConnectionError(PlatinumError):
         super().__init__(0, body, message, "connection_error")
 
 
+# ── Volumes: the closed error set, keyed on ``code`` ──
+# Each one subclasses the status class it arrives as, so existing
+# ``except ConflictError`` / ``except NotFoundError`` handlers keep matching.
+
+
+def _body_field(body: Any, key: str) -> Any:
+    return body.get(key) if isinstance(body, dict) else None
+
+
+class VolumeNotFoundError(NotFoundError):
+    """404 ``volume_not_found``."""
+
+
+class VolumeExistsError(ConflictError):
+    """409 ``volume_exists`` — the name is taken (unique per org, case-insensitively)."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "volume_exists"):
+        super().__init__(status, body, message, code)
+        self.volume_name: Optional[str] = _body_field(body, "name")
+
+
+class VolumeBusyError(ConflictError):
+    """409 ``volume_busy``. A pull or detach found processes holding the mount
+    (``holders``: ``[{pid, comm, kind, path}]``), or a volume delete found live
+    mounts (``mounts``)."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "volume_busy"):
+        super().__init__(status, body, message, code)
+        self.holders: List[Dict[str, Any]] = _body_field(body, "holders") or []
+        self.mounts: List[Dict[str, Any]] = _body_field(body, "mounts") or []
+
+
+class QuotaExceededError(ForbiddenError):
+    """403 ``quota_exceeded``. ``limit`` says which: ``volumes``, ``bytes`` or ``mounts``."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "quota_exceeded"):
+        super().__init__(status, body, message, code)
+        self.limit: Optional[str] = _body_field(body, "limit")
+        self.max: Optional[int] = _body_field(body, "max")
+
+
+class ReadOnlyMountError(ConflictError):
+    """409 ``read_only_mount`` — commit on a mount attached read-only."""
+
+
+class CommitFailedError(ServerError):
+    """503 ``commit_failed``. Always retryable; the SDK already retried a few
+    times before raising it."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "commit_failed",
+                 retry_after_seconds: Optional[int] = None):
+        super().__init__(status, body, message, code)
+        retryable = _body_field(body, "retryable")
+        self.retryable: bool = True if retryable is None else bool(retryable)
+        self.retry_after_seconds = retry_after_seconds
+
+
+_VOLUME_ERRORS: Dict[str, Any] = {
+    "volume_not_found": VolumeNotFoundError,
+    "volume_exists": VolumeExistsError,
+    "volume_busy": VolumeBusyError,
+    "quota_exceeded": QuotaExceededError,
+    "read_only_mount": ReadOnlyMountError,
+}
+
+
 def _error_from_response(method: str, path: str, status: int, body: Any,
                          retry_after_seconds: Optional[int] = None) -> PlatinumError:
     """Build the right subclass for an HTTP status, folding the API's ``code``
@@ -196,6 +266,10 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
         message += f" [{code}]"
     if detail and isinstance(detail, str):
         message += f": {detail}"
+    if code == "commit_failed":
+        return CommitFailedError(status, body, message, code, retry_after_seconds)
+    if code in _VOLUME_ERRORS:
+        return cast(PlatinumError, _VOLUME_ERRORS[code](status, body, message, code))
     if status in (400, 422):
         return ValidationError(status, body, message, code)
     if status == 401:
@@ -275,6 +349,9 @@ class Platinum:
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
         self.secrets = _Secrets(self)
+        #: Volumes: named, versioned filesystems you mount into sandboxes or
+        #: reach directly with ``vol.files``. See :class:`Volume`.
+        self.volumes = _Volumes(self)
 
     def _for_origin(self, origin: Optional[str]) -> "Platinum":
         """This client, addressed at another API origin. Same token, same HTTP
@@ -395,6 +472,7 @@ class _Sandboxes:
                allow_internet_access: Optional[bool] = None,
                network: Optional[dict[str, Any]] = None,
                secrets: Optional[List[Any]] = None,
+               volumes: Optional[Dict[str, Any]] = None,
                wait_for_running: bool = False,
                wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
@@ -427,6 +505,12 @@ class _Sandboxes:
         cannot spend what it was created with is the failure this exists to
         kill. Nothing lands in the guest: no env var, no file, no placeholder.
         Read back what is attached with ``sbx.secrets.list()``.
+
+        ``volumes``: volumes to mount before first boot, keyed by guest mount
+        path (max 8). A value is a :class:`Volume`, a
+        ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
+
+            volumes={"/data": vol, "/ref": other.read_only()}
         """
         body: Dict[str, Any] = {}
         if template is not None:
@@ -460,6 +544,8 @@ class _Sandboxes:
         # loop is exactly the silent-drop this whitelist exists to prevent.
         if secrets is not None:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
+        if volumes is not None:
+            body["volumes"] = serialize_volume_mounts(volumes)
 
         query = None
         rpc_timeout = None
@@ -1005,6 +1091,9 @@ class Sandbox:
         # Managed processes — the only way to run something that outlives the
         # call that started it. `exec` SIGKILLs its process group on return.
         self.process = _SandboxProcesses(self)
+        #: Volumes mounted on this sandbox. ``sbx.volumes.get("/data").commit()``
+        #: is one request: the handle itself makes none.
+        self.volumes = _SandboxVolumes(self)
 
     def exposed_url(self, port: int) -> Optional[str]:
         """URL of an exposed port — from the inline expose at create or a later
@@ -2591,6 +2680,13 @@ class Template:
             f"Template.build: template {tid} still building after {wait_ms}ms "
             f"(build continues server-side; poll templates.get('{tid}'))")
 
+
+# ── volumes ─────────────────────────────────────────────────────────────────
+# Imported here, after every name it borrows from this module is defined.
+from ._volumes import (  # noqa: E402
+    SandboxVolume, Volume, VolumeListing, VolumeMountSpec, VolumeUploader,
+    _SandboxVolumes, _Volumes, serialize_volume_mounts,
+)
 
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this

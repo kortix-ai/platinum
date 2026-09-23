@@ -6,6 +6,7 @@ import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sd
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
+import { repeated, reportCommit, volumeFlagsToMap } from './volume';
 
 // citty parses `--no-wait` as the NEGATION of a `wait` flag (args.wait === false)
 // rather than setting args['no-wait'], so reading only the latter silently
@@ -130,6 +131,7 @@ const create = defineCommand({
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
+    volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
   },
@@ -169,6 +171,8 @@ const create = defineCommand({
     // is attached with `pt sandbox secrets <id>`.
     const secrets = secretRefs(args.secret);
     if (secrets.length) body.secrets = secrets;
+    const volumes = volumeFlagsToMap(repeated(args.volume));
+    if (volumes) body.volumes = volumes;
     const sp = spinner('creating sandbox');
     let sb;
     try {
@@ -774,70 +778,121 @@ const ssh = defineCommand({
           : 'wait for it to reach "running", then retry',
       );
     }
+    await openTerminal(ctx, id, sb);
+  }),
+});
 
-    const { default: WebSocket } = await import('ws');
-    // A WebSocket cannot be proxied between control planes, so open it at the
-    // origin that OWNS the sandbox (its region's control plane, `api_url` on the
-    // sandbox object). One GET first; on a single-region deployment the answer
-    // is the same origin we were going to use anyway.
-    let origin = ctx.apiUrl;
-    try {
-      const s = await ctx.client.get(`/v1/sandboxes/${id}`);
-      if (typeof s?.api_url === 'string' && s.api_url) origin = s.api_url;
-    } catch { /* fall back to the configured origin; the server will say why */ }
-    const wsUrl = origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
-    const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
+/** Attach this terminal to a running sandbox's PTY until the shell exits.
+ *  `beforeExit` runs after the terminal is restored and before the process
+ *  exits (pt shell uses it to commit and clean up). */
+async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
+  const { default: WebSocket } = await import('ws');
+  // A WebSocket cannot be proxied between control planes, so open it at the
+  // origin that OWNS the sandbox (its region's control plane, `api_url` on the
+  // sandbox object). On a single-region deployment that is the same origin.
+  const origin = typeof sb?.api_url === 'string' && sb.api_url ? sb.api_url : ctx.apiUrl;
+  const wsUrl = origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+  const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
-    const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
-    const isTTY = !!stdin.isTTY;
-    let done = false;
+  const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
+  const isTTY = !!stdin.isTTY;
+  let done = false;
 
-    return await new Promise<void>((resolve) => {
-      // Idempotent teardown — MUST run on every exit path or the user's
-      // terminal is left in raw mode (invisible input, broken echo).
-      const cleanup = (code: number, msg?: string) => {
-        if (done) return; done = true;
-        clearTimeout(idle);
-        try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {}
-        stdin.pause();
-        stdin.removeListener('data', onStdin);
-        stdin.removeListener('end', onEnd);
-        try { ws.close(); } catch {}
-        try { ws.terminate(); } catch {}
-        if (isTTY) process.stdout.write('\x1b[0m');     // reset any lingering SGR
-        if (msg) process.stderr.write(msg);
-        process.off('exit', onProcExit);
-        // exit directly: raw-mode stdin keeps the loop alive otherwise
-        process.exit(code);
-      };
-      const onProcExit = () => { try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {} };
-      process.on('exit', onProcExit);
-
-      const onStdin = (d: Buffer) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); };
-      // Non-TTY (piped/scripted): when input ends, tell the shell to exit
-      // (Ctrl-D). The host doesn't always propagate the shell's exit back as a
-      // WS close, so arm an idle timer — once output goes quiet after the last
-      // input, tear down deterministically. Interactive TTY sessions never end
-      // stdin, so this path is scripting-only.
-      let idle: ReturnType<typeof setTimeout> | undefined;
-      const armIdle = () => { if (isTTY) return; clearTimeout(idle); idle = setTimeout(() => cleanup(0), 2500); };
-      const onEnd = () => { try { if (ws.readyState === WebSocket.OPEN) ws.send(Buffer.from([0x04])); } catch {} armIdle(); };
-
-      ws.on('open', () => {
-        process.stderr.write(paint.dim(`✓ connected — ${id}   ${isTTY ? "(Ctrl-D or 'exit' to leave)" : ''}\n`));
-        if (isTTY && stdin.setRawMode) stdin.setRawMode(true);
-        stdin.resume();
-        stdin.on('data', onStdin);
-        stdin.on('end', onEnd);
+  return await new Promise<void>((resolve) => {
+    // Idempotent teardown — MUST run on every exit path or the user's
+    // terminal is left in raw mode (invisible input, broken echo).
+    const cleanup = (code: number, msg?: string) => {
+      if (done) return; done = true;
+      clearTimeout(idle);
+      try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {}
+      stdin.pause();
+      stdin.removeListener('data', onStdin);
+      stdin.removeListener('end', onEnd);
+      try { ws.close(); } catch {}
+      try { ws.terminate(); } catch {}
+      if (isTTY) process.stdout.write('\x1b[0m');     // reset any lingering SGR
+      if (msg) process.stderr.write(msg);
+      process.off('exit', onProcExit);
+      // exit directly: raw-mode stdin keeps the loop alive otherwise
+      if (!beforeExit) process.exit(code);
+      beforeExit().then(() => process.exit(code), (e) => {
+        process.stderr.write(paint.red('✗ ') + (e?.message ?? String(e)) + '\n');
+        process.exit(1);
       });
-      ws.on('message', (data: Buffer, isBinary: boolean) => {
-        process.stdout.write(isBinary ? data : data.toString('utf8'));
-        if (idle) armIdle();  // fresh output resets the quiet-timer
-      });
-      ws.on('close', () => cleanup(0, paint.dim(`✗ ${id} — connection closed\n`)));
-      ws.on('error', (e: Error) => cleanup(1, paint.red(`connection error: ${e.message}\n`)));
+    };
+    const onProcExit = () => { try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {} };
+    process.on('exit', onProcExit);
 
-      void resolve; // handler awaits; cleanup exits the process
+    const onStdin = (d: Buffer) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); };
+    // Non-TTY (piped/scripted): when input ends, tell the shell to exit
+    // (Ctrl-D). The host doesn't always propagate the shell's exit back as a
+    // WS close, so arm an idle timer — once output goes quiet after the last
+    // input, tear down deterministically. Interactive TTY sessions never end
+    // stdin, so this path is scripting-only.
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const armIdle = () => { if (isTTY) return; clearTimeout(idle); idle = setTimeout(() => cleanup(0), 2500); };
+    const onEnd = () => { try { if (ws.readyState === WebSocket.OPEN) ws.send(Buffer.from([0x04])); } catch {} armIdle(); };
+
+    ws.on('open', () => {
+      process.stderr.write(paint.dim(`✓ connected — ${id}   ${isTTY ? "(Ctrl-D or 'exit' to leave)" : ''}\n`));
+      if (isTTY && stdin.setRawMode) stdin.setRawMode(true);
+      stdin.resume();
+      stdin.on('data', onStdin);
+      stdin.on('end', onEnd);
+    });
+    ws.on('message', (data: Buffer, isBinary: boolean) => {
+      process.stdout.write(isBinary ? data : data.toString('utf8'));
+      if (idle) armIdle();  // fresh output resets the quiet-timer
+    });
+    ws.on('close', () => cleanup(0, paint.dim(`✗ ${id} — connection closed\n`)));
+    ws.on('error', (e: Error) => cleanup(1, paint.red(`connection error: ${e.message}\n`)));
+
+    void resolve; // cleanup exits the process
+  });
+}
+
+// `pt shell -v data -v ref` — a throwaway sandbox with volumes mounted under
+// /mnt/<name>, an interactive shell in it, and on exit a commit of every
+// read-write mount before the sandbox is deleted (unless --keep).
+export const shellCommand = defineCommand({
+  meta: { name: 'shell', description: 'Open a shell in a new throwaway sandbox, with volumes mounted under /mnt/<name>.' },
+  args: {
+    ...GLOBAL_ARGS,
+    volume: { type: 'string', alias: 'v', description: 'Volume to mount: NAME (at /mnt/NAME) or NAME:/mount[:ro][:subdir=/path]. Repeatable' },
+    template: { type: 'string', alias: 't', description: 'Template name or id (default: a ready template in your org)' },
+    region: { type: 'string', description: 'Region' },
+    keep: { type: 'boolean', description: 'Keep the sandbox after the shell exits' },
+    timeout: { type: 'string', description: 'Seconds to wait for the sandbox to boot (default 120)' },
+  },
+  run: handler(async (ctx, args) => {
+    let template = args.template as string | undefined;
+    if (!template) {
+      const ready = await readyTemplates(ctx);
+      if (!ready.length) throw new CliError('no ready templates in this org', 'pass -t <template>');
+      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
+    }
+    const volumes = volumeFlagsToMap(repeated(args.volume), '/mnt');
+    const body: Record<string, unknown> = { template, type: 'ephemeral' };
+    if (volumes) body.volumes = volumes;
+    if (args.region || ctx.region) body.region = args.region || ctx.region;
+    const waitMs = Number(args.timeout || 120) * 1000;
+    const sp = spinner('starting sandbox');
+    let sb = await ctx.client.post('/v1/sandboxes', body, { wait_for_state: 'running', wait_timeout_ms: waitMs }).finally(() => sp.stop());
+    if (sb.state !== 'running') sb = await waitFor(ctx, sb.id, 'running', waitMs);
+    const id = resourceIdSegment(sb.id, 'sandbox id');
+    for (const [path, m] of Object.entries(volumes ?? {})) {
+      note(ctx, paint.dim(`  ${(m as any).volume} → ${path}${(m as any).read_only ? ' (read-only)' : ''}`));
+    }
+    await openTerminal(ctx, id, sb, async () => {
+      for (const [path, m] of Object.entries(volumes ?? {})) {
+        if ((m as any).read_only) continue;
+        const r = await viaSdk(() => new Sandbox(sdk(ctx).forOrigin(sb.api_url), id).volumes.get(path).commit())
+          .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${e?.message ?? e}\n`); return null; });
+        if (r) reportCommit(ctx, `committed ${path}`, r);
+      }
+      if (args.keep) return void note(ctx, paint.dim(`kept ${id} (pt sandbox rm ${id} when done)`));
+      await ctx.client.del(`/v1/sandboxes/${id}`);
+      note(ctx, paint.dim(`deleted ${id}`));
     });
   }),
 });

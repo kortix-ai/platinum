@@ -1,0 +1,920 @@
+// Volumes — named, versioned filesystems that outlive any sandbox.
+//
+// A mount is a private working copy: nobody sees your writes until you commit,
+// and you see nobody's commits until you pull. Commits merge per file, last
+// writer wins, and every commit is a version you can tag, restore or fork.
+//
+//   const vol = await pt.volumes.open('data');                 // get or create
+//   await vol.files.write('/config.json', JSON.stringify(cfg));
+//   const sbx = await pt.sandboxes.create({
+//     template: 'base',
+//     volumes: { '/data': vol, '/ref': other.subdir('/users/42').readOnly() },
+//   });
+//   await sbx.volumes.get('/data').commit();                  // durable in S3 on return
+//
+// File calls need no sandbox: they are served by the volume's gateway host.
+
+import {
+  PlatinumError, ValidationError, CommitFailedError, errorFromResponse,
+} from './errors.js';
+// Type-only: keeps this module out of a runtime import cycle with index.ts.
+import type { Platinum } from './index.js';
+import { resourceIdSegment } from './resource-id.js';
+
+// ───────────────────────── wire types ─────────────────────────
+
+/** GET /v1/volumes/{v} — the wire shape behind a {@link Volume}. */
+export interface VolumeData {
+  id: string;
+  name: string;
+  kind: 'volume' | string;
+  temporary: boolean;
+  head_commit_id: string;
+  size_limit_bytes: number;
+  logical_bytes: number;
+  unique_bytes: number;
+  file_count: number;
+  region: string | null;
+  forked_from: { volume_id: string; commit_id: string } | null;
+  created_at: string;
+  updated_at: string;
+  last_commit_at: string | null;
+  live_mounts: number;
+}
+
+export interface VolumeFileEntry {
+  path: string;
+  type: 'file' | 'dir' | 'symlink' | 'other';
+  size: number;
+  /** Unix milliseconds. */
+  mtime: number;
+}
+
+export interface VolumeStat extends VolumeFileEntry {
+  mode: number;
+  uid: number;
+  gid: number;
+  symlink_target: string | null;
+  version: string;
+  commit_id: string;
+}
+
+export interface VolumeOverwrite { path: string; reason: 'newer_remote_replaced' | 'resurrected' | 'type_change' | string; }
+export interface VolumeSkip { path: string; reason: 'delete_lost_to_newer_remote' | 'dir_kept_unseen_children' | string; }
+
+/** The answer to every mutation: a sandbox commit, a pull, or a file call. */
+export interface CommitResult {
+  commit_id: string;
+  outcome: 'fast' | 'merged' | 'queued' | 'noop';
+  head_commit_id: string;
+  /** Paths whose newer remote version this commit replaced (capped at 1000). */
+  overwritten: VolumeOverwrite[];
+  skipped: VolumeSkip[];
+  overwritten_count: number;
+  duration_ms: number;
+}
+
+export interface VolumeCommit {
+  id: string;
+  volume_id: string;
+  seq: number | null;
+  on_head: boolean;
+  kind: 'fast' | 'merged' | 'init' | 'fork' | 'restore' | string;
+  parent_id: string | null;
+  base_id: string | null;
+  merged_from: string[];
+  author: { kind: 'sandbox' | 'api_key' | 'user' | string; id: string; mount_id?: string };
+  created_at: string;
+  logical_bytes: number;
+  file_count: number;
+  overwritten_count: number;
+  tags: string[];
+  stats?: {
+    changed_paths: number; deleted_paths: number; dirty_blocks: number;
+    uploaded_blocks: number; uploaded_bytes: number; duration_ms: number;
+  };
+}
+
+export interface VolumeMount {
+  id: string;
+  sandbox_id: string;
+  volume_id: string;
+  volume_name: string;
+  mount_path: string;
+  read_only: boolean;
+  subdir: string;
+  state: 'pending' | 'mounting' | 'mounted' | 'committing' | 'pulling' | 'unmounting' | 'unmounted' | 'unflushed' | 'lost' | 'failed' | string;
+  generation: number;
+  base_commit_id: string;
+  mounted_commit_id: string;
+  last_commit_id: string | null;
+  last_commit_at: string | null;
+  dirty_bytes: number;
+  unflushed: boolean;
+  created_at: string;
+}
+
+export interface VolumeTag { name: string; commit_id: string; created_at: string; }
+
+export interface VolumeLimits {
+  max_volumes: number;
+  max_bytes_per_volume: number;
+  commits_per_minute: number;
+  max_mounts_per_sandbox: number;
+  subdir_max_bytes: number;
+  used_volumes: number;
+}
+
+export interface VolumePage { volumes: Volume[]; nextCursor: string | null; }
+export interface VolumeHistoryPage { commits: VolumeCommit[]; nextCursor: string | null; }
+
+/** `files.write` answer: the commit plus what landed. `version` is absent when
+ *  a large write went through the upload protocol. */
+export type VolumeWriteResult = CommitResult & { path: string; size: number; version?: string };
+
+/** `files.upload` answer: the last commit, plus totals across every batch. */
+export type VolumeUploadResult = CommitResult & {
+  files: number;
+  /** Blocks the server did not already have, and their bytes. Zero on a re-upload. */
+  uploaded_blocks: number;
+  uploaded_bytes: number;
+  /** One commit per batch of at most 10,000 files. */
+  commits: CommitResult[];
+};
+
+export interface PullResult {
+  commit: CommitResult | null;
+  head_commit_id: string;
+  mounted_commit_id: string;
+  generation: number;
+}
+
+// ───────────────────────── constants ─────────────────────────
+
+/** Volume block size and upload chunk size: 1 MiB. */
+export const VOLUME_BLOCK_SIZE = 1_048_576;
+/** Largest single `files.write` body; anything bigger goes through upload. */
+export const VOLUME_MAX_PUT_BYTES = 64 * 1_048_576;
+const PLAN_MAX_FILES = 10_000;
+const PLAN_MAX_BLOCKS = 1_000_000;
+const BLOCK_PUT_CONCURRENCY = 16;
+const COMMIT_RETRIES = 3;
+const TEMP_HEARTBEAT_MS = 30_000;
+const LONG_CALL_MS = 180_000;
+
+const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
+const REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+// `await using` needs the well-known symbol; older runtimes get the registered one.
+const asyncDispose: typeof Symbol.asyncDispose =
+  (Symbol as { asyncDispose?: symbol }).asyncDispose as typeof Symbol.asyncDispose
+  ?? (Symbol.for('Symbol.asyncDispose') as typeof Symbol.asyncDispose);
+
+// ───────────────────────── helpers ─────────────────────────
+
+function bad(message: string, field: string): ValidationError {
+  return new ValidationError(0, { field }, message, 'bad_request');
+}
+
+/** A volume name or id, validated for use as one URL segment. */
+export function volumeSegment(nameOrId: string): string {
+  const v = String(nameOrId ?? '');
+  if (!VOLUME_ID.test(v) && !VOLUME_NAME.test(v)) {
+    throw bad(`invalid volume name or id ${JSON.stringify(v)}: names are 1-63 of [A-Za-z0-9._-], starting with a letter or digit`, 'volume');
+  }
+  return encodeURIComponent(v);
+}
+
+function refSegment(ref: string, label = 'ref'): string {
+  const r = String(ref ?? '');
+  if (!REF.test(r)) throw bad(`invalid ${label} ${JSON.stringify(r)}`, label);
+  return encodeURIComponent(r);
+}
+
+function absPath(p: string, label = 'path'): string {
+  const s = String(p ?? '');
+  if (!s.startsWith('/') || s.includes('\0')) throw bad(`${label} must be an absolute path, got ${JSON.stringify(s)}`, label);
+  return s;
+}
+
+/** A mount's address in a sandbox route: its `vm_…` id, or its mount path. */
+function mountSegment(pathOrId: string): string {
+  const s = String(pathOrId ?? '');
+  if (s.startsWith('vm_')) return resourceIdSegment(s, 'mount id');
+  return encodeURIComponent(absPath(s, 'mount path'));
+}
+
+function octal(mode: number | string | undefined): string | undefined {
+  if (mode === undefined) return undefined;
+  if (typeof mode === 'string') return mode;
+  return '0' + (mode & 0o7777).toString(8);
+}
+
+function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+
+/** Retry `commit_failed` (always retryable) a few times with backoff. */
+async function withCommitRetry<T>(fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!(e instanceof CommitFailedError) || !e.retryable || attempt >= COMMIT_RETRIES) throw e;
+      const hinted = e.retryAfterSeconds !== undefined && Number.isFinite(e.retryAfterSeconds) ? e.retryAfterSeconds * 1000 : 0;
+      await sleep(Math.max(hinted, 500 * 2 ** attempt));
+    }
+  }
+}
+
+type NodeHash = { update(b: Uint8Array): NodeHash; digest(enc: 'hex'): string };
+type NodeCrypto = { createHash(alg: string): NodeHash };
+let nodeCrypto: Promise<NodeCrypto | null> | undefined;
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  nodeCrypto ??= import('node:crypto').then((m) => m as unknown as NodeCrypto).catch(() => null);
+  const nc = await nodeCrypto;
+  if (nc) return nc.createHash('sha256').update(bytes).digest('hex');
+  const d = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes as unknown as ArrayBuffer));
+  let hex = '';
+  for (const b of d) hex += b.toString(16).padStart(2, '0');
+  return hex;
+}
+
+type NodeFs = typeof import('node:fs/promises');
+let nodeFs: Promise<NodeFs> | undefined;
+function fsp(): Promise<NodeFs> {
+  nodeFs ??= import('node:fs/promises').catch(() => {
+    throw new PlatinumError(0, undefined, 'local paths need a runtime with node:fs; pass bytes instead', 'unsupported_runtime');
+  });
+  return nodeFs;
+}
+
+function joinPath(dir: string, name: string): string {
+  return dir === '/' ? `/${name}` : `${dir.replace(/\/+$/, '')}/${name}`;
+}
+
+// ───────────────────────── mount specs ─────────────────────────
+
+/**
+ * How to mount a volume: which one, which subdirectory, read-only or not.
+ * Immutable — `subdir()` and `readOnly()` return new specs, so one spec can be
+ * reused across sandboxes.
+ *
+ *     volumes: { '/home': vol.subdir(`/users/${uid}`), '/ref': vol.readOnly() }
+ */
+export class VolumeMountSpec {
+  constructor(
+    /** Volume id or name. */
+    readonly volume: string,
+    readonly subdirPath: string = '',
+    readonly isReadOnly: boolean = false,
+  ) {}
+
+  /** Mount only this subdirectory (created on mount if missing). `/` is the whole volume. */
+  subdir(path: string): VolumeMountSpec {
+    return new VolumeMountSpec(this.volume, absPath(path, 'subdir'), this.isReadOnly);
+  }
+
+  /** Mount read-only. Writes fail with EROFS; `pull()` still works. */
+  readOnly(): VolumeMountSpec {
+    return new VolumeMountSpec(this.volume, this.subdirPath, true);
+  }
+
+  /** The `POST /v1/sandboxes` map value. */
+  toJSON(): { volume: string; read_only: boolean; subdir: string } {
+    return { volume: this.volume, read_only: this.isReadOnly, subdir: this.subdirPath };
+  }
+}
+
+/** Anything a mount accepts: a volume handle, a spec, or a volume name or id. */
+export type VolumeMountInput = Volume | VolumeMountSpec | string;
+
+export function toMountSpec(v: VolumeMountInput): VolumeMountSpec {
+  if (v instanceof VolumeMountSpec) return v;
+  if (v instanceof Volume) return new VolumeMountSpec(v.id);
+  if (typeof v === 'string') { volumeSegment(v); return new VolumeMountSpec(v); }
+  throw bad('a volume mount is a Volume, a volume.subdir()/readOnly() spec, or a volume name', 'volumes');
+}
+
+/** Serialize the `volumes` field of a sandbox create. The map form goes out as
+ *  the 4.4 map; a legacy array is passed through untouched. */
+export function serializeVolumeMounts(volumes: Record<string, VolumeMountInput> | unknown[]): unknown {
+  if (Array.isArray(volumes)) return volumes;
+  const out: Record<string, unknown> = {};
+  for (const [path, v] of Object.entries(volumes)) out[absPath(path, 'mount path')] = toMountSpec(v).toJSON();
+  return out;
+}
+
+// ───────────────────────── upload ─────────────────────────
+
+type UploadSource =
+  | { kind: 'bytes'; data: Uint8Array }
+  | { kind: 'blob'; data: Blob }
+  | { kind: 'path'; path: string };
+
+interface PlannedFile {
+  path: string;
+  size: number;
+  mode: number;
+  mtime: number;
+  source: UploadSource;
+}
+
+export interface UploadFileOptions { mode?: number; mtime?: number; }
+
+/** Collects what one `files.upload()` sends. Local paths are read lazily. */
+export class VolumeUploader {
+  /** @internal */ readonly _entries: Array<Promise<PlannedFile | PlannedFile[] | string[]>> = [];
+  /** @internal */ readonly _dirs: string[] = [];
+
+  /**
+   * Upload one file to `dst`. `src` is a local file path, or the bytes
+   * themselves (Uint8Array, ArrayBuffer or Blob). To upload a string's
+   * contents, encode it first: `new TextEncoder().encode(text)`.
+   */
+  file(src: string | Uint8Array | ArrayBuffer | Blob, dst: string, opts?: UploadFileOptions): this {
+    const path = absPath(dst, 'dst');
+    this._entries.push((async (): Promise<PlannedFile> => {
+      const now = Date.now();
+      if (typeof src === 'string') {
+        const st = await (await fsp()).stat(src);
+        if (!st.isFile()) throw bad(`${src} is not a regular file`, 'src');
+        return { path, size: st.size, mode: opts?.mode ?? (st.mode & 0o7777), mtime: opts?.mtime ?? Math.floor(st.mtimeMs), source: { kind: 'path', path: src } };
+      }
+      if (typeof Blob !== 'undefined' && src instanceof Blob) {
+        return { path, size: src.size, mode: opts?.mode ?? 0o644, mtime: opts?.mtime ?? now, source: { kind: 'blob', data: src } };
+      }
+      const data = src instanceof Uint8Array ? src : new Uint8Array(src as ArrayBuffer);
+      return { path, size: data.byteLength, mode: opts?.mode ?? 0o644, mtime: opts?.mtime ?? now, source: { kind: 'bytes', data } };
+    })());
+    return this;
+  }
+
+  /** Upload a local directory tree to `dst`. Empty directories are kept;
+   *  symlinks and special files are skipped. */
+  dir(localDir: string, dst: string): this {
+    const root = absPath(dst, 'dst');
+    this._entries.push((async () => {
+      const fs = await fsp();
+      const out: PlannedFile[] = [];
+      const walk = async (local: string, remote: string): Promise<void> => {
+        const ents = await fs.readdir(local, { withFileTypes: true });
+        if (ents.length === 0) this._dirs.push(remote);
+        for (const e of ents) {
+          const lp = `${local.replace(/\/+$/, '')}/${e.name}`;
+          const rp = joinPath(remote, e.name);
+          if (e.isDirectory()) await walk(lp, rp);
+          else if (e.isFile()) {
+            const st = await fs.stat(lp);
+            out.push({ path: rp, size: st.size, mode: st.mode & 0o7777, mtime: Math.floor(st.mtimeMs), source: { kind: 'path', path: lp } });
+          }
+        }
+      };
+      await walk(localDir, root);
+      return out;
+    })());
+    return this;
+  }
+
+  /** Create an empty directory (and its parents) at `dst`. */
+  mkdir(dst: string): this {
+    this._dirs.push(absPath(dst, 'dst'));
+    return this;
+  }
+}
+
+async function readSlice(src: UploadSource, offset: number, length: number): Promise<Uint8Array> {
+  if (src.kind === 'bytes') return src.data.subarray(offset, offset + length);
+  if (src.kind === 'blob') return new Uint8Array(await src.data.slice(offset, offset + length).arrayBuffer());
+  const fh = await (await fsp()).open(src.path, 'r');
+  try {
+    const buf = new Uint8Array(length);
+    let got = 0;
+    while (got < length) {
+      const { bytesRead } = await fh.read(buf, got, length - got, offset + got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    if (got !== length) throw new PlatinumError(0, { path: src.path }, `${src.path} changed size during upload`, 'bad_request');
+    return buf;
+  } finally {
+    await fh.close();
+  }
+}
+
+/** sha256 of every 1 MiB chunk, streaming (a 5 GiB file never sits in memory). */
+async function hashBlocks(f: PlannedFile): Promise<string[]> {
+  const out: string[] = [];
+  if (f.source.kind === 'path') {
+    const fh = await (await fsp()).open(f.source.path, 'r');
+    try {
+      const buf = new Uint8Array(VOLUME_BLOCK_SIZE);
+      for (let off = 0; off < f.size; off += VOLUME_BLOCK_SIZE) {
+        const want = Math.min(VOLUME_BLOCK_SIZE, f.size - off);
+        let got = 0;
+        while (got < want) {
+          const { bytesRead } = await fh.read(buf, got, want - got, off + got);
+          if (bytesRead === 0) break;
+          got += bytesRead;
+        }
+        if (got !== want) throw new PlatinumError(0, { path: f.source.path }, `${f.source.path} changed size during upload`, 'bad_request');
+        out.push(await sha256Hex(buf.subarray(0, want)));
+      }
+    } finally {
+      await fh.close();
+    }
+    return out;
+  }
+  for (let off = 0; off < f.size; off += VOLUME_BLOCK_SIZE) {
+    out.push(await sha256Hex(await readSlice(f.source, off, Math.min(VOLUME_BLOCK_SIZE, f.size - off))));
+  }
+  return out;
+}
+
+async function pool<T>(items: T[], limit: number, fn: (t: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await fn(items[next++]);
+  });
+  await Promise.all(workers);
+}
+
+// ───────────────────────── Volume ─────────────────────────
+
+export interface VolumeReadOptions {
+  /** Commit id, tag, or `head` (default). */
+  at?: string;
+  /** Byte window: `offset` onward, `length` bytes (to EOF when omitted). */
+  range?: { offset: number; length?: number };
+  signal?: AbortSignal;
+}
+
+export interface VolumeWriteOptions {
+  /** Default true. False refuses an existing path with `path_exists`. */
+  overwrite?: boolean;
+  /** Permission bits, e.g. 0o644. */
+  mode?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** A volume handle. Calls address it by id, so a rename never breaks a handle. */
+export class Volume {
+  private _data: VolumeData;
+  private _heartbeat?: ReturnType<typeof setInterval>;
+
+  constructor(readonly client: Platinum, data: VolumeData) {
+    this._data = data;
+  }
+
+  get id(): string { return this._data.id; }
+  get name(): string { return this._data.name; }
+  get temporary(): boolean { return this._data.temporary; }
+  get headCommitId(): string { return this._data.head_commit_id; }
+  get sizeLimitBytes(): number { return this._data.size_limit_bytes; }
+  get logicalBytes(): number { return this._data.logical_bytes; }
+  get fileCount(): number { return this._data.file_count; }
+  get region(): string | null { return this._data.region; }
+  get forkedFrom(): VolumeData['forked_from'] { return this._data.forked_from; }
+  get createdAt(): string { return this._data.created_at; }
+  get lastCommitAt(): string | null { return this._data.last_commit_at; }
+  get liveMounts(): number { return this._data.live_mounts; }
+  /** The last wire object this handle saw. */
+  get data(): Readonly<VolumeData> { return this._data; }
+
+  private get base(): string { return `/v1/volumes/${volumeSegment(this._data.id)}`; }
+
+  /** Re-read the volume (head, sizes, live mounts). */
+  async refresh(): Promise<this> {
+    this._data = await this.client.request<VolumeData>('GET', this.base);
+    return this;
+  }
+
+  async rename(newName: string): Promise<this> {
+    volumeSegment(newName);
+    this._data = await this.client.request<VolumeData>('PATCH', this.base, { name: newName });
+    return this;
+  }
+
+  /** Delete the volume. Refused with `VolumeBusyError` while it is mounted. */
+  async delete(opts?: { missingOk?: boolean }): Promise<void> {
+    this.stopHeartbeat();
+    await this.client.request('DELETE', this.base, undefined, { query: { missing_ok: opts?.missingOk ? 'true' : undefined } });
+  }
+
+  // ── mount specs ──
+  /** Mount only this subdirectory. */
+  subdir(path: string): VolumeMountSpec { return new VolumeMountSpec(this.id).subdir(path); }
+  /** Mount read-only. */
+  readOnly(): VolumeMountSpec { return new VolumeMountSpec(this.id).readOnly(); }
+
+  // ── versions ──
+  /** Commits on this volume, newest first. */
+  async history(opts?: { limit?: number; before?: string; includeSide?: boolean }): Promise<VolumeHistoryPage> {
+    const r = await this.client.request<{ commits: VolumeCommit[]; next_cursor: string | null }>('GET', `${this.base}/commits`, undefined, {
+      query: { limit: opts?.limit, before: opts?.before, include_side: opts?.includeSide ? 'true' : undefined },
+    });
+    return { commits: r.commits ?? [], nextCursor: r.next_cursor ?? null };
+  }
+
+  /** One commit by id, tag, or `head`, with its overwritten list. */
+  async getCommit(ref: string): Promise<VolumeCommit & { overwritten?: VolumeOverwrite[] }> {
+    return this.client.request('GET', `${this.base}/commits/${refSegment(ref)}`);
+  }
+
+  /** Point `name` at `commit` (default head). Moves an existing tag. */
+  async tag(name: string, commit?: string): Promise<VolumeTag> {
+    return this.client.request('PUT', `${this.base}/tags/${refSegment(name, 'tag')}`, commit ? { commit } : {});
+  }
+
+  async untag(name: string): Promise<void> {
+    await this.client.request('DELETE', `${this.base}/tags/${refSegment(name, 'tag')}`);
+  }
+
+  async tags(): Promise<VolumeTag[]> {
+    return (await this.client.request<{ tags: VolumeTag[] }>('GET', `${this.base}/tags`)).tags ?? [];
+  }
+
+  /** Make `ref` (commit id or tag) the head again, as a new `restore` commit.
+   *  Nothing is lost: the replaced head stays in history. */
+  async restore(ref: string): Promise<VolumeCommit> {
+    const c = await this.client.request<VolumeCommit>('POST', `${this.base}/restore`, { to: ref });
+    this._data = { ...this._data, head_commit_id: c.id };
+    return c;
+  }
+
+  /** A new volume starting at `at` (default head). Zero bytes are copied. */
+  async fork(name: string, opts?: { at?: string }): Promise<Volume> {
+    volumeSegment(name);
+    const d = await this.client.request<VolumeData>('POST', `${this.base}/fork`, { name, ...(opts?.at ? { at: opts.at } : {}) });
+    return new Volume(this.client, d);
+  }
+
+  /** Live mounts of this volume across every sandbox. */
+  async mounts(): Promise<VolumeMount[]> {
+    return (await this.client.request<{ mounts: VolumeMount[] }>('GET', `${this.base}/mounts`)).mounts ?? [];
+  }
+
+  // ── files (no sandbox needed) ──
+  readonly files = {
+    /** Entries under `path` (all pages). */
+    list: async (path = '/', opts?: { recursive?: boolean; at?: string; limit?: number }): Promise<VolumeFileEntry[]> => {
+      const out: VolumeFileEntry[] = [];
+      let cursor: string | undefined;
+      for (;;) {
+        const r = await this.client.request<{ entries: VolumeFileEntry[]; next_cursor: string | null }>('GET', `${this.base}/files`, undefined, {
+          query: { path: absPath(path), recursive: opts?.recursive ? 'true' : undefined, at: opts?.at, limit: opts?.limit, cursor },
+        });
+        out.push(...(r.entries ?? []));
+        if (opts?.limit !== undefined && out.length >= opts.limit) return out.slice(0, opts.limit);
+        if (!r.next_cursor) return out;
+        cursor = r.next_cursor;
+      }
+    },
+
+    stat: async (path: string, opts?: { at?: string }): Promise<VolumeStat> =>
+      this.client.request('GET', `${this.base}/files/stat`, undefined, { query: { path: absPath(path), at: opts?.at } }),
+
+    /** Stream a file's bytes. Symlinks are never followed (`not_a_file`). */
+    read: async (path: string, opts?: VolumeReadOptions): Promise<ReadableStream<Uint8Array>> => {
+      const res = await this.rawRead(path, opts);
+      if (!res.body) return new ReadableStream({ start(c) { c.close(); } });
+      return res.body;
+    },
+
+    readBytes: async (path: string, opts?: VolumeReadOptions): Promise<Uint8Array> =>
+      new Uint8Array(await (await this.rawRead(path, opts)).arrayBuffer()),
+
+    readText: async (path: string, opts?: VolumeReadOptions): Promise<string> =>
+      (await this.rawRead(path, opts)).text(),
+
+    /**
+     * Write one file as one commit. Bodies over 64 MiB switch to the upload
+     * protocol on their own, which also skips blocks the volume already has.
+     */
+    write: async (path: string, data: Uint8Array | string | ArrayBuffer | Blob, opts?: VolumeWriteOptions): Promise<VolumeWriteResult> => {
+      absPath(path);
+      const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+      const size = bytes instanceof Uint8Array ? bytes.byteLength : bytes instanceof ArrayBuffer ? bytes.byteLength : (bytes as Blob).size;
+      if (size > VOLUME_MAX_PUT_BYTES) {
+        const r = await this.files.upload((up) => { up.file(bytes as Uint8Array | ArrayBuffer | Blob, path, { mode: opts?.mode }); },
+          { overwrite: opts?.overwrite ?? true });
+        return { ...r, path, size };
+      }
+      return this.client.request('PUT', `${this.base}/files/content`, undefined, {
+        query: { path, overwrite: opts?.overwrite === false ? 'false' : 'true', mode: octal(opts?.mode) },
+        rawBody: bytes, headers: { 'content-type': 'application/octet-stream' },
+        timeoutMs: opts?.timeoutMs ?? Math.max(this.client.timeoutMs, LONG_CALL_MS), signal: opts?.signal,
+      });
+    },
+
+    /**
+     * Upload many files as one commit per 10,000 files, sending only the 1 MiB
+     * blocks the volume's org does not already hold:
+     *
+     *     await vol.files.upload((up) => {
+     *       up.dir('./dataset', '/dataset');
+     *       up.file('./model.bin', '/models/model.bin');
+     *     }, { overwrite: true });
+     *
+     * Without `overwrite`, an existing path fails the whole batch with `path_exists`.
+     */
+    upload: async (fill: (up: VolumeUploader) => void | Promise<void>, opts?: { overwrite?: boolean; concurrency?: number }): Promise<VolumeUploadResult> =>
+      this.runUpload(fill, opts),
+
+    /** Copy within this volume. Whole 1 MiB blocks are shared, not copied. */
+    copy: async (src: string, dst: string, opts?: { recursive?: boolean; overwrite?: boolean }): Promise<CommitResult> =>
+      this.client.request('POST', `${this.base}/files/copy`, {
+        src: absPath(src, 'src'), dst: absPath(dst, 'dst'), recursive: !!opts?.recursive, overwrite: !!opts?.overwrite,
+      }),
+
+    move: async (src: string, dst: string, opts?: { overwrite?: boolean }): Promise<CommitResult> =>
+      this.client.request('POST', `${this.base}/files/move`, {
+        src: absPath(src, 'src'), dst: absPath(dst, 'dst'), overwrite: !!opts?.overwrite,
+      }),
+
+    remove: async (path: string, opts?: { recursive?: boolean }): Promise<CommitResult> =>
+      this.client.request('DELETE', `${this.base}/files`, undefined, {
+        query: { path: absPath(path), recursive: opts?.recursive ? 'true' : undefined },
+      }),
+  };
+
+  private async rawRead(path: string, opts?: VolumeReadOptions): Promise<Response> {
+    const headers: Record<string, string> = {};
+    if (opts?.range) {
+      const { offset, length } = opts.range;
+      if (!Number.isInteger(offset) || offset < 0 || (length !== undefined && (!Number.isInteger(length) || length < 1))) {
+        throw bad('range needs an integer offset >= 0 and a positive length', 'range');
+      }
+      headers.range = `bytes=${offset}-${length !== undefined ? offset + length - 1 : ''}`;
+    }
+    const route = `${this.base}/files/content`;
+    const res = await this.client.request<Response>('GET', route, undefined, {
+      query: { path: absPath(path), at: opts?.at }, headers, rawResponse: true, signal: opts?.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let body: unknown = text;
+      try { body = JSON.parse(text); } catch { /* keep text */ }
+      throw errorFromResponse('GET', route, res.status, body);
+    }
+    return res;
+  }
+
+  private async runUpload(fill: (up: VolumeUploader) => void | Promise<void>, opts?: { overwrite?: boolean; concurrency?: number }): Promise<VolumeUploadResult> {
+    const up = new VolumeUploader();
+    await fill(up);
+    const files: PlannedFile[] = [];
+    for (const e of await Promise.all(up._entries)) {
+      if (Array.isArray(e)) files.push(...(e as PlannedFile[]));
+      else files.push(e as PlannedFile);
+    }
+    const seen = new Set<string>();
+    for (const f of files) {
+      if (seen.has(f.path)) throw bad(`${f.path} appears twice in one upload`, 'dst');
+      seen.add(f.path);
+    }
+
+    // Batches that fit one plan: ≤10k files, ≤1M blocks.
+    const batches: PlannedFile[][] = [];
+    let cur: PlannedFile[] = [];
+    let curBlocks = 0;
+    for (const f of files) {
+      const blocks = Math.ceil(f.size / VOLUME_BLOCK_SIZE);
+      if (cur.length && (cur.length >= PLAN_MAX_FILES || curBlocks + blocks > PLAN_MAX_BLOCKS)) {
+        batches.push(cur); cur = []; curBlocks = 0;
+      }
+      cur.push(f); curBlocks += blocks;
+    }
+    if (cur.length || batches.length === 0) batches.push(cur);
+
+    const concurrency = Math.max(1, opts?.concurrency ?? BLOCK_PUT_CONCURRENCY);
+    const commits: CommitResult[] = [];
+    let uploadedBlocks = 0;
+    let uploadedBytes = 0;
+    for (let i = 0; i < batches.length; i++) {
+      const batch = batches[i];
+      // Where each block's bytes live, so a missing sha can be read back.
+      const where = new Map<string, { f: PlannedFile; off: number; len: number }>();
+      const planFiles: Array<{ path: string; size: number; mode: number; mtime: number; blocks: string[] }> = [];
+      await pool(batch.map((f, idx) => ({ f, idx })), 8, async ({ f, idx }) => {
+        const blocks = await hashBlocks(f);
+        blocks.forEach((sha, b) => {
+          if (!where.has(sha)) where.set(sha, { f, off: b * VOLUME_BLOCK_SIZE, len: Math.min(VOLUME_BLOCK_SIZE, f.size - b * VOLUME_BLOCK_SIZE) });
+        });
+        planFiles[idx] = { path: f.path, size: f.size, mode: f.mode, mtime: f.mtime, blocks };
+      });
+      const plan = await this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
+        overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
+      }, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) });
+      const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
+
+      const putBlocks = async (shas: string[]) => {
+        await pool([...new Set(shas)], concurrency, async (sha) => {
+          const w = where.get(sha);
+          if (!w) throw new PlatinumError(0, { sha }, `server asked for block ${sha} that is not in this upload`, 'bad_request');
+          const bytes = await readSlice(w.f.source, w.off, w.len);
+          await this.client.request('PUT', `${this.base}/files/upload/${uploadId}/blocks/${resourceIdSegment(sha, 'block sha')}`, undefined, {
+            rawBody: bytes, headers: { 'content-type': 'application/octet-stream' },
+          });
+          uploadedBlocks++;
+          uploadedBytes += w.len;
+        });
+      };
+      await putBlocks(plan.missing ?? []);
+
+      let result: CommitResult & { files?: number } | undefined;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          result = await withCommitRetry(() => this.client.request<CommitResult & { files?: number }>('POST',
+            `${this.base}/files/upload/${uploadId}/commit`, {}, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) }));
+          break;
+        } catch (e) {
+          // A block that went missing between plan and commit (for example a
+          // GC race) is named in `missing`; send those and commit again.
+          const missing = e instanceof ValidationError ? (e.body as { missing?: string[] } | null)?.missing : undefined;
+          if (!missing?.length || attempt >= 2) throw e;
+          await putBlocks(missing);
+        }
+      }
+      commits.push(result);
+    }
+    const last = commits[commits.length - 1];
+    this._data = { ...this._data, head_commit_id: last.head_commit_id ?? this._data.head_commit_id };
+    return { ...last, files: files.length, uploaded_blocks: uploadedBlocks, uploaded_bytes: uploadedBytes, commits };
+  }
+
+  // ── temporary volumes ──
+  /** @internal */
+  _startHeartbeat(): void {
+    if (this._heartbeat) return;
+    this._heartbeat = setInterval(() => {
+      this.client.request('POST', `${this.base}/heartbeat`).catch(() => {});
+    }, TEMP_HEARTBEAT_MS);
+    (this._heartbeat as { unref?: () => void }).unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this._heartbeat) clearInterval(this._heartbeat);
+    this._heartbeat = undefined;
+  }
+
+  /** Stop heartbeating and delete a temporary volume. Also run by `await using`. */
+  async close(): Promise<void> {
+    this.stopHeartbeat();
+    if (this._data.temporary) await this.delete({ missingOk: true });
+  }
+
+  async [asyncDispose](): Promise<void> { await this.close(); }
+}
+
+// ───────────────────────── pt.volumes ─────────────────────────
+
+/** `pt.volumes.list()` — await it for the first page, or iterate every volume:
+ *
+ *      const { volumes, nextCursor } = await pt.volumes.list({ limit: 20 });
+ *      for await (const v of pt.volumes.list()) console.log(v.name);
+ */
+export class VolumeListing implements AsyncIterable<Volume>, PromiseLike<VolumePage> {
+  constructor(private readonly fetchPage: (before?: string) => Promise<VolumePage>, private readonly before?: string) {}
+
+  /** One page. */
+  page(): Promise<VolumePage> { return this.fetchPage(this.before); }
+
+  then<A = VolumePage, B = never>(ok?: ((v: VolumePage) => A | PromiseLike<A>) | null, fail?: ((e: unknown) => B | PromiseLike<B>) | null): Promise<A | B> {
+    return this.page().then(ok, fail);
+  }
+
+  async *[Symbol.asyncIterator](): AsyncIterator<Volume> {
+    let before = this.before;
+    for (;;) {
+      const p = await this.fetchPage(before);
+      for (const v of p.volumes) yield v;
+      if (!p.nextCursor || p.volumes.length === 0) return;
+      before = p.nextCursor;
+    }
+  }
+}
+
+export class Volumes {
+  constructor(private readonly client: Platinum) {}
+
+  private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
+
+  /** The volume called `name`, created if it does not exist. */
+  async open(name: string): Promise<Volume> {
+    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, {}));
+  }
+
+  /** Create a volume. Throws `VolumeExistsError` when the name is taken. */
+  async create(name: string): Promise<Volume> {
+    volumeSegment(name);
+    return this.wrap(await this.client.request('POST', '/v1/volumes', { name }));
+  }
+
+  async get(nameOrId: string): Promise<Volume> {
+    return this.wrap(await this.client.request('GET', `/v1/volumes/${volumeSegment(nameOrId)}`));
+  }
+
+  list(opts?: { limit?: number; before?: string; includeTemporary?: boolean }): VolumeListing {
+    return new VolumeListing(async (before) => {
+      const r = await this.client.request<{ volumes: VolumeData[]; next_cursor: string | null }>('GET', '/v1/volumes', undefined, {
+        query: { limit: opts?.limit, before, include_temporary: opts?.includeTemporary ? 'true' : undefined },
+      });
+      return { volumes: (r.volumes ?? []).map((d) => this.wrap(d)), nextCursor: r.next_cursor ?? null };
+    }, opts?.before);
+  }
+
+  async delete(nameOrId: string, opts?: { missingOk?: boolean }): Promise<void> {
+    await this.client.request('DELETE', `/v1/volumes/${volumeSegment(nameOrId)}`, undefined,
+      { query: { missing_ok: opts?.missingOk ? 'true' : undefined } });
+  }
+
+  async rename(oldName: string, newName: string): Promise<Volume> {
+    volumeSegment(newName);
+    return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(oldName)}`, { name: newName }));
+  }
+
+  /**
+   * A temporary volume, deleted when you are done with it (and by the server
+   * 10 minutes after the last heartbeat, if your process dies first):
+   *
+   *     await using vol = await pt.volumes.temp();
+   */
+  async temp(): Promise<Volume> {
+    const v = this.wrap(await this.client.request('POST', '/v1/volumes', { temporary: true }));
+    v._startHeartbeat();
+    return v;
+  }
+
+  /** This org's volume limits and current usage. */
+  async limits(): Promise<VolumeLimits> {
+    return this.client.request('GET', '/v1/volumes/limits');
+  }
+}
+
+// ───────────────────────── sandbox mounts ─────────────────────────
+
+/** One mount on one sandbox, addressed by mount path (or `vm_…` id). Creating
+ *  the handle makes no request: `sbx.volumes.get('/data').commit()` is one call. */
+export class SandboxVolume {
+  constructor(private readonly client: Platinum, readonly sandboxId: string, readonly mount: string) {
+    mountSegment(mount);
+  }
+
+  private get base(): string { return `/v1/sandboxes/${this.sandboxId}/volumes/${mountSegment(this.mount)}`; }
+
+  /** The mount's state, generation, dirty bytes and last commit. */
+  async info(): Promise<VolumeMount> { return this.client.request('GET', this.base); }
+
+  /**
+   * Commit this mount's changes now and wait until they are durable in S3
+   * (and merged, when another writer got there first). `commit_failed` is
+   * retried a few times before it is thrown. A read-only mount throws
+   * `ReadOnlyMountError`.
+   */
+  commit(): Promise<CommitResult>;
+  commit(opts: { wait: false }): Promise<{ command_id: string }>;
+  commit(opts?: { wait?: boolean }): Promise<CommitResult | { command_id: string }>;
+  async commit(opts?: { wait?: boolean }): Promise<CommitResult | { command_id: string }> {
+    const wait = opts?.wait ?? true;
+    return withCommitRetry(() => this.client.request('POST', `${this.base}/commit`, { wait }, { timeoutMs: LONG_CALL_MS }));
+  }
+
+  /** Commit pending changes, then switch the mount to the latest head.
+   *  Throws `VolumeBusyError` (with `holders`) while a process holds a file open. */
+  async pull(): Promise<PullResult> {
+    return withCommitRetry(() => this.client.request('POST', `${this.base}/pull`, {}, { timeoutMs: LONG_CALL_MS }));
+  }
+
+  /** Unmount, committing first unless `commit: false`. */
+  async detach(opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {
+    return this.client.request('DELETE', this.base, undefined,
+      { query: { commit: opts?.commit === false ? 'false' : 'true' }, timeoutMs: LONG_CALL_MS });
+  }
+}
+
+/** `sbx.volumes` — mount, unmount and commit volumes on a running sandbox. */
+export class SandboxVolumes {
+  constructor(private readonly client: Platinum, private readonly sandboxId: string) {}
+
+  /** Mount a volume at `path`. Waits up to 30 s for the mount; a slower one
+   *  comes back with `state: 'pending'`. */
+  async attach(path: string, volume: VolumeMountInput): Promise<VolumeMount> {
+    const spec = toMountSpec(volume).toJSON();
+    return this.client.request('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${mountSegment(absPath(path, 'mount path'))}`,
+      spec, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) });
+  }
+
+  async detach(path: string, opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {
+    return new SandboxVolume(this.client, this.sandboxId, path).detach(opts);
+  }
+
+  async list(): Promise<VolumeMount[]> {
+    return (await this.client.request<{ mounts: VolumeMount[] }>('GET', `/v1/sandboxes/${this.sandboxId}/volumes`)).mounts ?? [];
+  }
+
+  /** A handle for the mount at `path` (no request is made). */
+  get(path: string): SandboxVolume {
+    return new SandboxVolume(this.client, this.sandboxId, path);
+  }
+}

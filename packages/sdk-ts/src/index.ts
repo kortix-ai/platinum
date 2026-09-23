@@ -134,6 +134,13 @@ export interface SandboxSpec {
    *  Nothing lands in the guest: no env var, no file, no placeholder. Read
    *  back what is attached with `sbx.secrets.list()`. */
   secrets?:           SecretAttach[];
+  /** Volumes to mount before first boot, keyed by guest mount path (max 8):
+   *
+   *      volumes: { '/data': vol, '/home': vol.subdir(`/users/${uid}`), '/ref': 'shared-ref' }
+   *
+   *  A value is a `Volume`, a `vol.subdir(p).readOnly()` spec, or a volume
+   *  name or id. The response's sandbox carries the mounts as `volume_mounts`. */
+  volumes?:           Record<string, VolumeMountInput>;
 }
 
 /** `0.0.0.0/0` — every destination. Prefer the selector form
@@ -777,13 +784,26 @@ export {
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
+  VolumeNotFoundError, VolumeExistsError, VolumeBusyError, QuotaExceededError,
+  ReadOnlyMountError, CommitFailedError,
 } from './errors.js';
+export type { VolumeHolder } from './errors.js';
 
 // Managed processes (`sbx.process.*`) — a process that outlives the call that
 // started it, with offset-addressed output that survives a dropped connection.
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
+export {
+  Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
+  VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
+} from './volumes.js';
+export type {
+  VolumeData, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult,
+  VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
+} from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {
   ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
@@ -1024,6 +1044,7 @@ export class Platinum {
       // the network config is: the object form has exactly three keys and a
       // typo'd fourth silently attaching nothing is worse than a 400.
       if (spec.secrets) body.secrets = serializeAttachList(spec.secrets);
+      if (spec.volumes) body.volumes = serializeVolumeMounts(spec.volumes);
       const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
       const query = wait
         ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
@@ -1090,6 +1111,10 @@ export class Platinum {
       offset += page.rows.length;
     }
   }
+
+  /** Volumes: named, versioned filesystems you mount into sandboxes or reach
+   *  directly with `vol.files.*`. See `Volume`. */
+  readonly volumes = new Volumes(this);
 
   readonly templates = {
     list: async (): Promise<Array<{ id: string; name: string; version: string; state: string; defaultCpu?: number; defaultRamMb?: number; defaultDiskGb?: number; region?: string | null }>> =>
@@ -1338,6 +1363,14 @@ export class Sandbox {
    *  would capture undefined for both. */
   readonly process: SandboxProcesses;
 
+  /** Volumes mounted on this sandbox:
+   *
+   *      await sbx.volumes.attach('/data', vol);
+   *      const r = await sbx.volumes.get('/data').commit();   // durable on return
+   *      await sbx.volumes.get('/data').pull();               // take others' commits
+   */
+  readonly volumes: SandboxVolumes;
+
   constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
     this.id = resourceIdSegment(id, 'sandbox id');
     this.warm = !!init.warm;
@@ -1345,6 +1378,7 @@ export class Sandbox {
     this.hostId = init.hostId ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
+    this.volumes = new SandboxVolumes(client, this.id);
   }
 
   /** Convenience: URL of an exposed port — whether from the inline `expose:` at

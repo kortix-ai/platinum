@@ -1942,6 +1942,9 @@ _ASYNC_PARAM_EXEMPT: dict[str, str] = {}
 # request and so have nothing to await on either side.
 _ASYNC_SYNC_TWIN_OK = {
     "sandbox.exposed_url": "reads the handle's own state — makes no request",
+    "sandbox.volumes.get": "builds a mount handle — makes no request",
+    "client.volumes.list": "returns a listing that is awaitable (first page) and async-iterable (every volume)",
+    "client.volumes.temp": "returns an object that is awaitable and an async context manager (`async with dn.volumes.temp()`)",
 }
 
 

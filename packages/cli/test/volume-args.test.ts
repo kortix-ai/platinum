@@ -1,0 +1,32 @@
+// `pt vol` operand parsing: a misread `:ro` mounts read-write, and a misread
+// NAME:/path sends a local file somewhere else. Both are table-driven here.
+import { describe, test, expect } from 'bun:test';
+import { parseRemote, parseVolumeFlag } from '../src/commands/volume';
+
+describe('parseRemote', () => {
+  const cases: Array<[string, unknown]> = [
+    ['data:/a/b.txt', { volume: 'data', path: '/a/b.txt' }],
+    ['data:', { volume: 'data', path: '/' }],
+    ['data:/a/../b', { volume: 'data', path: '/b' }],
+    ['vol_01J0000000000000000000000A:/x', { volume: 'vol_01J0000000000000000000000A', path: '/x' }],
+    ['./data:/a', null],
+    ['/tmp/x', null],
+    ['data', null],
+    ['C:\\Users\\x', null],
+  ];
+  for (const [input, want] of cases) test(input, () => expect(parseRemote(input)).toEqual(want as any));
+});
+
+describe('parseVolumeFlag', () => {
+  const cases: Array<[string, string | undefined, unknown]> = [
+    ['data:/data', undefined, { path: '/data', mount: { volume: 'data', read_only: false, subdir: '' } }],
+    ['data:/data:ro', undefined, { path: '/data', mount: { volume: 'data', read_only: true, subdir: '' } }],
+    ['data:/d:ro:subdir=/u/42', undefined, { path: '/d', mount: { volume: 'data', read_only: true, subdir: '/u/42' } }],
+    ['data', '/mnt', { path: '/mnt/data', mount: { volume: 'data', read_only: false, subdir: '' } }],
+    ['data:ro', '/mnt', { path: '/mnt/data', mount: { volume: 'data', read_only: true, subdir: '' } }],
+  ];
+  for (const [input, root, want] of cases) test(input, () => expect(parseVolumeFlag(input, root)).toEqual(want as any));
+  for (const bad of ['data', 'data:/d:rx', 'data:/d:subdir=rel', '../x:/d']) {
+    test(`rejects ${bad}`, () => expect(() => parseVolumeFlag(bad)).toThrow());
+  }
+});

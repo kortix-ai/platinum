@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+- **Volumes**, sync and async. `client.volumes.open/create/get/list/delete/rename/temp/limits`
+  return a `Volume` with `files.list/stat/read/read_text/write/upload/copy/move/remove`
+  (no sandbox needed), `history`, `tag`, `untag`, `tags`, `restore`, `fork` and `mounts`.
+  `with client.volumes.temp() as vol:` / `async with dn.volumes.temp() as vol:`.
+  Mount with `sandboxes.create(volumes={"/data": vol.subdir("/u").read_only()})` or
+  `sbx.volumes.attach()`; commit and pull with `sbx.volumes.get("/data").commit()`.
+  Typed errors: `VolumeNotFoundError`, `VolumeExistsError`, `VolumeBusyError`,
+  `QuotaExceededError`, `ReadOnlyMountError`, `CommitFailedError`.
+
 ### Removed
 - **`client.volumes`** (sync and async), its Git workspace helpers,
   `JuicefsManualRecoveryRequiredError`, the `VOLUME_GIB_BYTES` / `volume_gib_to_bytes` /

@@ -44,6 +44,8 @@ const FOREIGN_CALLS: Record<string, Record<string, unknown>> = {
   sandbox_set_egress: { sandbox_id: B, policy: { action: 'block_all' } },
   sandbox_secrets_list: { sandbox_id: B },
   secret_bind: { sandbox_id: B, secret: 'stripe', alias: 'stripe' },
+  sandbox_volume_commit: { sandbox_id: B, mount_path: '/data' },
+  sandbox_volume_pull: { sandbox_id: B, mount_path: '/data' },
 };
 
 describe('T2 confinement', () => {
@@ -124,7 +126,10 @@ describe('T2 confinement', () => {
     expect(names).toContain('sandbox_revoke_exposure');
     expect(names).toContain('sandbox_set_egress');
     expect(names).not.toContain('secret_delete'); // revokes bindings org-wide → escapes the scope
-    expect(names.length).toBe(20);
+    // Volume tools reach org storage outside the box; only its own mounts stay reachable.
+    expect(names.filter((n) => n.startsWith('volume_'))).toEqual([]);
+    expect(names).toContain('sandbox_volume_commit');
+    expect(names.length).toBe(22);
     await close();
   });
 

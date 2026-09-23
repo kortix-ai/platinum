@@ -27,11 +27,15 @@ export function isPathNotFound(e: unknown): boolean {
  *    (so it never triggers a wasteful default-box recreate). */
 export function isSandboxNotFound(e: unknown): boolean {
   if (e instanceof PlatinumError && e.code === 'sandbox_not_found') return true;
+  // A volume, or a mount on a volume route, is never the sandbox itself.
+  if (e instanceof PlatinumError && (e.code === 'volume_not_found' || /\/volumes\b/.test(e.message))) return false;
   return e instanceof NotFoundError && !isPathNotFound(e);
 }
 
 export function toolErrorMessage(e: unknown, ctx?: { sandboxId?: string }): string {
   const sbx = ctx?.sandboxId ? ` ${ctx.sandboxId}` : '';
+  const vol = volumeErrorMessage(e);
+  if (vol) return vol;
 
   if (e instanceof RateLimitError) {
     const wait = e.retryAfterSeconds ? `wait ~${e.retryAfterSeconds}s` : 'wait before the next call';
@@ -97,4 +101,46 @@ export function toolErrorMessage(e: unknown, ctx?: { sandboxId?: string }): stri
   }
   if (e instanceof PlatinumError) return e.message;
   return e instanceof Error ? e.message : String(e);
+}
+
+/** The volume error set, each with the next step. Null for anything else. */
+function volumeErrorMessage(e: unknown): string | null {
+  if (!(e instanceof PlatinumError)) return null;
+  const body = (e.body && typeof e.body === 'object' ? e.body : {}) as Record<string, any>;
+  switch (e.code) {
+    case 'volume_not_found':
+      return `Volume not found — check the name with volume_list. ${e.message}`;
+    case 'volume_exists':
+      return `A volume named ${body.name ?? 'that'} already exists — pick another name, or use the existing one. ${e.message}`;
+    case 'volume_busy': {
+      const holders = Array.isArray(body.holders) ? body.holders : [];
+      if (holders.length) {
+        const list = holders.slice(0, 20).map((h: any) => `pid ${h.pid} ${h.comm} (${h.kind}) ${h.path}`).join('; ');
+        return `Volume mount is busy — these processes hold it: ${list}. Stop them or cd out of the mount `
+          + `(run_command), then retry. ${e.message}`;
+      }
+      return `Volume is busy — it is mounted by a sandbox. Detach it or delete that sandbox first. ${e.message}`;
+    }
+    case 'path_exists':
+      return `Path already exists — pass overwrite: true to replace it. ${e.message}`;
+    case 'not_a_directory':
+    case 'not_a_file':
+    case 'directory_not_empty':
+      return `${e.code.replace(/_/g, ' ')}: ${e.message} — check the path with volume_ls (a non-empty directory needs recursive: true).`;
+    case 'read_only_mount':
+      return `That mount is read-only, so it has nothing to commit. ${e.message}`;
+    case 'quota_exceeded':
+      return `Volume quota exceeded (${body.limit ?? 'limit'}${body.max !== undefined ? ` max ${body.max}` : ''}). `
+        + `Do NOT retry — free space or volumes first. ${e.message}`;
+    case 'sub_path_too_large':
+      return `The subdirectory is too large to mount on its own (${body.bytes ?? '?'} > ${body.max_bytes ?? '?'} bytes) — `
+        + `mount the whole volume instead. ${e.message}`;
+    case 'commit_failed':
+      return `Commit failed after automatic retries; it is safe to call again in a few seconds — the changes `
+        + `stay on the mount. ${e.message}`;
+    case 'path_not_found':
+      if (/\/v1\/volumes\//.test(e.message)) return `Path not found in the volume — check it with volume_ls. ${e.message}`;
+      return null;
+  }
+  return null;
 }

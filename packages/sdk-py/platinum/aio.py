@@ -69,7 +69,15 @@ from . import (
     _to_secret_page,
 )
 
-__all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+from ._volumes import (
+    AsyncSandboxVolume,
+    AsyncVolume,
+    _AsyncSandboxVolumes,
+    _AsyncVolumes,
+    serialize_volume_mounts,
+)
+
+__all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AsyncVolume", "AsyncSandboxVolume"]
 
 _Bytes = Union[bytes, bytearray, str]
 
@@ -93,6 +101,7 @@ class AsyncPlatinum:
         self.health = _AsyncHealth(self)
         self.webhooks = _AsyncWebhooks(self)
         self.secrets = _AsyncSecrets(self)
+        self.volumes = _AsyncVolumes(self)
 
     def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
         """This client, addressed at another API origin (see ``Platinum._for_origin``).
@@ -201,6 +210,7 @@ class _AsyncSandboxes:
                      allow_internet_access: Optional[bool] = None,
                      network: Optional[dict[str, Any]] = None,
                      secrets: Optional[List[Any]] = None,
+                     volumes: Optional[Dict[str, Any]] = None,
                      wait_for_running: bool = False,
                      wait_timeout_ms: Optional[int] = None) -> "AsyncSandbox":
         """Async twin of sandboxes.create — same params and wait semantics.
@@ -234,6 +244,8 @@ class _AsyncSandboxes:
             body["network"] = serialize_network(network)
         if secrets is not None:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
+        if volumes is not None:
+            body["volumes"] = serialize_volume_mounts(volumes)
 
         query = None
         rpc_timeout = None
@@ -514,6 +526,7 @@ class AsyncSandbox:
         self.secrets = _AsyncSandboxSecrets(self)
         # Managed processes — async twin of Sandbox.process.
         self.process = _AsyncSandboxProcesses(self)
+        self.volumes = _AsyncSandboxVolumes(self)
 
     def exposed_url(self, port: int) -> Optional[str]:
         for e in self.exposed:

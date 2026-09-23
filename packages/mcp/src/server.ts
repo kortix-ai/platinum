@@ -21,7 +21,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
-  Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError,
+  Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, VolumeMountSpec,
+  type CommitResult, type Volume,
 } from '@platinum-dev/sdk';
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
@@ -53,6 +54,7 @@ export const SANDBOX_BOUND_TOOLS: string[] = [
   'run_command', 'run_code', 'fs_read', 'fs_write', 'fs_list', 'fs_search', 'fs_stat',
   'fs_mkdir', 'fs_delete', 'sandbox_expose', 'sandbox_unexpose', 'sandbox_revoke_exposure',
   'sandbox_set_egress', 'sandbox_secrets_list', 'secret_bind',
+  'sandbox_volume_commit', 'sandbox_volume_pull',
 ];
 
 export interface BuildServerOpts {
@@ -987,6 +989,18 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         + 'HTTPS to that secret\'s allowed hostnames, and the egress those hostnames need is derived and '
         + 'applied before first boot. No env var, no placeholder, nothing readable from inside. An entry '
         + 'that does not resolve fails the create. Check what landed with sandbox_secrets_list.'),
+      volumes: z.record(
+        z.string().min(2).max(255).regex(/^\//, 'absolute mount path'),
+        z.object({
+          volume: z.string().min(1).max(63).describe('Volume name or id, from volume_list.'),
+          read_only: z.boolean().default(false),
+          subdir: z.string().max(1024).optional().describe('Mount only this subdirectory (created if missing).'),
+        }),
+      ).refine((o) => Object.keys(o).length <= 8, 'at most 8 mounts').optional().describe(
+        'Volumes to mount before boot, keyed by guest mount path, e.g. {"/data": {"volume": "data"}}. '
+        + 'Each mount is a private working copy: writes become visible to others after a commit '
+        + "(automatic every few seconds, or sandbox_volume_commit), and the mount sees others' commits "
+        + 'after sandbox_volume_pull.'),
     },
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
@@ -1009,6 +1023,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
         ...LIFECYCLE[a.type],
         secrets: a.secrets,
+        volumes: a.volumes
+          ? Object.fromEntries(Object.entries(a.volumes).map(([p, m]) => {
+              let spec = new VolumeMountSpec(m.volume);
+              if (m.subdir) spec = spec.subdir(m.subdir);
+              return [p, m.read_only ? spec.readOnly() : spec];
+            }))
+          : undefined,
       }, { waitForRunning: true, waitTimeoutMs: 60_000, signal: extra.signal });
       const st = await client.sandboxes.get(sbx.id);
       const idle = idlePhrase(a.auto_stop_minutes);
@@ -1756,6 +1777,320 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     } catch (e) {
       return errResult(e);
     }
+  });
+
+  // ═══ Volumes ═════════════════════════════════════════════════════════════
+  // Volume tools act on the VOLUME, not a sandbox: files are readable and
+  // writable with no sandbox running. Under --confine-sandbox none of them are
+  // registered (they reach storage outside the confined box); the two
+  // sandbox_volume_* tools stay, since they only touch the confined box's own
+  // mounts. Bulk bytes are deliberately not an MCP concern: volume_read is
+  // capped at 1 MiB of text, and large data moves with `pt vol cp`.
+  const canVolumeRegister = (p: Permission) => enabled(p) && !confined;
+  const volumeRef = z.string().min(1).max(63).describe('Volume name or id (vol_…), from volume_list.');
+  const volPath = z.string().min(1).max(4096).regex(/^\//, 'absolute path').describe('Absolute path inside the volume, e.g. /data/a.txt.');
+  const refSchema = z.string().min(1).max(128).describe('Commit id (vc_…), tag, or head.');
+  const commitShape = {
+    commit_id: z.string(), outcome: z.string(), head_commit_id: z.string(),
+    overwritten: z.array(z.object({ path: z.string(), reason: z.string() })),
+    overwritten_count: z.number().int(),
+  };
+  const commitOut = (r: CommitResult) => ({
+    commit_id: r.commit_id, outcome: r.outcome, head_commit_id: r.head_commit_id,
+    overwritten: (r.overwritten ?? []).slice(0, 100), overwritten_count: r.overwritten_count ?? (r.overwritten ?? []).length,
+  });
+  const commitLines = (what: string, r: CommitResult): string[] => {
+    const lines = [`${what} → commit ${r.commit_id} (${r.outcome})`];
+    const ow = r.overwritten ?? [];
+    if (ow.length) {
+      lines.push(`[replaced ${r.overwritten_count ?? ow.length} path(s) someone else had changed since this copy's base — per-file last writer wins:]`);
+      for (const o of ow.slice(0, 20)) lines.push(`  ${o.path} (${o.reason})`);
+      if (ow.length > 20) lines.push(`  … ${ow.length - 20} more in structuredContent`);
+    }
+    for (const sk of (r.skipped ?? []).slice(0, 20)) lines.push(`  kept ${sk.path} (${sk.reason})`);
+    return lines;
+  };
+  const openVol = (v: string): Promise<Volume> => client.volumes.get(v);
+  const volLine = (v: Volume) =>
+    `${v.name.padEnd(24)} ${v.id}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
+
+  if (canVolumeRegister('read')) server.registerTool('volume_list', {
+    title: 'List volumes',
+    description:
+      "List the org's volumes: named, versioned filesystems that outlive any sandbox. Mount one into a "
+      + 'sandbox with sandbox_create (volumes), or read and write its files directly with the volume_* tools.',
+    inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
+    outputSchema: {
+      volumes: z.array(z.object({
+        id: z.string(), name: z.string(), head_commit_id: z.string().nullable(),
+        file_count: z.number().nullable(), logical_bytes: z.number().nullable(), live_mounts: z.number().nullable(),
+      })),
+      next_cursor: z.string().nullable(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ limit }) => {
+    try {
+      const page = await client.volumes.list({ limit });
+      const volumes = page.volumes.map((v) => ({
+        id: v.id, name: v.name, head_commit_id: v.headCommitId ?? null,
+        file_count: v.fileCount ?? null, logical_bytes: v.logicalBytes ?? null, live_mounts: v.liveMounts ?? null,
+      }));
+      const lines = page.volumes.map(volLine);
+      if (page.nextCursor) lines.push('[more volumes exist — raise limit (max 200)]');
+      return { content: [text(lines.length ? lines.join('\n') : '(no volumes)')], structuredContent: { volumes, next_cursor: page.nextCursor } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_create', {
+    title: 'Create volume',
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken.',
+    inputSchema: { name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -') },
+    outputSchema: { id: z.string(), name: z.string() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ name }) => {
+    try {
+      const v = await client.volumes.create(name);
+      return { content: [text(`created volume ${v.name} (${v.id})`)], structuredContent: { id: v.id, name: v.name } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_delete', {
+    title: 'Delete volume',
+    description:
+      'Delete a volume and every version of it. Refused (volume_busy) while any sandbox has it mounted. '
+      + 'Irreversible — prefer volume_fork or volume_restore when you only want to undo changes.',
+    inputSchema: { volume: volumeRef, missing_ok: z.boolean().default(false) },
+    outputSchema: { volume: z.string(), deleted: z.boolean() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume, missing_ok }) => {
+    try {
+      await client.volumes.delete(volume, { missingOk: missing_ok });
+      return { content: [text(`deleted volume ${volume}`)], structuredContent: { volume, deleted: true } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_ls', {
+    title: 'List volume files',
+    description: 'List a directory in a volume (no sandbox needed). `at` reads an older commit or tag.',
+    inputSchema: {
+      volume: volumeRef,
+      path: volPath.default('/'),
+      recursive: z.boolean().default(false),
+      at: refSchema.optional(),
+    },
+    outputSchema: {
+      entries: z.array(z.object({ path: z.string(), type: z.string(), size: z.number(), mtime: z.number() })),
+      shown: z.number().int(), total: z.number().int(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume, path, recursive, at }) => {
+    try {
+      const v = await openVol(volume);
+      const all = await v.files.list(path, { recursive, at });
+      const capped = capList(all, 500);
+      const lines = capped.items.map((e) => `${e.type === 'dir' ? 'd' : e.type === 'symlink' ? 'l' : '-'} ${String(e.type === 'dir' ? '' : e.size).padStart(12)}  ${e.path}`);
+      if (capped.truncated) lines.unshift(`[showing 500 of ${capped.total} entries — list a narrower path]`);
+      return {
+        content: [text(lines.length ? lines.join('\n') : `(empty: ${volume}:${path})`)],
+        structuredContent: { entries: capped.items, shown: capped.items.length, total: capped.total },
+      };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_read', {
+    title: 'Read volume file',
+    description:
+      'Read a UTF-8 text file from a volume (no sandbox needed). Refuses files over 1 MiB and binary '
+      + 'files — move those with `pt vol cp NAME:/path ./local`. `at` reads an older commit or tag.',
+    inputSchema: { volume: volumeRef, path: volPath, at: refSchema.optional() },
+    outputSchema: { path: z.string(), size: z.number(), content: z.string(), commit_id: z.string().nullable() },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume, path, at }) => {
+    try {
+      const v = await openVol(volume);
+      const st = await v.files.stat(path, { at });
+      if (st.type !== 'file') return errText(`${volume}:${path} is a ${st.type}, not a file — use volume_ls for directories.`);
+      if (st.size > 1_048_576) {
+        return errText(`${volume}:${path} is ${st.size} bytes; volume_read returns at most 1 MiB of text. `
+          + `Copy it out with \`pt vol cp ${volume}:${path} ./\`, or mount the volume and read a slice with run_command.`);
+      }
+      // Read the commit the stat saw, so size check and bytes agree.
+      const bytes = await v.files.readBytes(path, { at: st.commit_id ?? at });
+      let content: string;
+      try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch { return errText(`${volume}:${path} is not UTF-8 text (binary). Copy it out with \`pt vol cp ${volume}:${path} ./\`.`); }
+      const capped = capBytes(content, MAX_TEXT_BYTES);
+      return {
+        content: [text(capped.text + truncationNote(capped, 'mount the volume and read a slice with run_command'))],
+        structuredContent: { path, size: st.size, content: capped.text, commit_id: st.commit_id ?? null },
+      };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_write', {
+    title: 'Write volume file',
+    description:
+      'Write a text file into a volume as one commit (no sandbox needed). Missing parent directories are '
+      + 'created. Running sandboxes see it after their next pull. overwrite=false refuses an existing path.',
+    inputSchema: {
+      volume: volumeRef, path: volPath,
+      content: z.string().max(1_048_576).describe('UTF-8 text, at most 1 MiB.'),
+      overwrite: z.boolean().default(true),
+    },
+    outputSchema: { path: z.string(), size: z.number(), ...commitShape },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ volume, path, content, overwrite }) => {
+    try {
+      const v = await openVol(volume);
+      const r = await v.files.write(path, content, { overwrite });
+      return { content: [text(commitLines(`wrote ${volume}:${path} (${r.size} bytes)`, r).join('\n'))], structuredContent: { path, size: r.size, ...commitOut(r) } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_remove', {
+    title: 'Remove volume path',
+    description:
+      'Delete a file (or, with recursive, a directory tree) from a volume as one commit. Older commits keep '
+      + 'it: volume_history + volume_restore bring it back.',
+    inputSchema: { volume: volumeRef, path: volPath, recursive: z.boolean().default(false) },
+    outputSchema: { path: z.string(), ...commitShape },
+    annotations: { destructiveHint: true },
+  }, async ({ volume, path, recursive }) => {
+    if (/^\/+$/.test(path)) return errText('refusing to remove the volume root — use volume_delete for the whole volume.');
+    try {
+      const r = await (await openVol(volume)).files.remove(path, { recursive });
+      return { content: [text(commitLines(`removed ${volume}:${path}`, r).join('\n'))], structuredContent: { path, ...commitOut(r) } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_move', {
+    title: 'Move volume path',
+    description: 'Move or rename a file or directory inside one volume, as one commit.',
+    inputSchema: { volume: volumeRef, src: volPath, dst: volPath, overwrite: z.boolean().default(false) },
+    outputSchema: { src: z.string(), dst: z.string(), ...commitShape },
+    annotations: { destructiveHint: true },
+  }, async ({ volume, src, dst, overwrite }) => {
+    try {
+      const r = await (await openVol(volume)).files.move(src, dst, { overwrite });
+      return { content: [text(commitLines(`moved ${volume}:${src} → ${dst}`, r).join('\n'))], structuredContent: { src, dst, ...commitOut(r) } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_history', {
+    title: 'Volume history',
+    description: 'List commits on a volume, newest first. Each is a version you can read (at=…), restore or fork.',
+    inputSchema: {
+      volume: volumeRef,
+      limit: z.number().int().min(1).max(100).default(20),
+      before: z.string().max(256).optional().describe('next_cursor from a previous page.'),
+    },
+    outputSchema: {
+      commits: z.array(z.object({
+        id: z.string(), kind: z.string(), created_at: z.string(), author: z.string(),
+        file_count: z.number().nullable(), overwritten_count: z.number().nullable(), tags: z.array(z.string()),
+      })),
+      next_cursor: z.string().nullable(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume, limit, before }) => {
+    try {
+      const page = await (await openVol(volume)).history({ limit, before });
+      const commits = page.commits.map((c) => ({
+        id: c.id, kind: c.kind, created_at: c.created_at, author: `${c.author?.kind ?? '?'}:${c.author?.id ?? '?'}`,
+        file_count: c.file_count ?? null, overwritten_count: c.overwritten_count ?? null, tags: c.tags ?? [],
+      }));
+      const lines = commits.map((c) => `${c.id}  ${c.created_at}  ${c.kind.padEnd(8)} ${c.author}${c.tags.length ? `  [${c.tags.join(',')}]` : ''}`);
+      if (page.nextCursor) lines.push(`[older commits: before="${page.nextCursor}"]`);
+      return { content: [text(lines.length ? lines.join('\n') : '(no commits)')], structuredContent: { commits, next_cursor: page.nextCursor } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_restore', {
+    title: 'Restore volume version',
+    description:
+      "Make an earlier commit or tag the volume's head again. This is a NEW commit — the replaced head stays "
+      + 'in history, so a restore can itself be undone. Mounted sandboxes see it after sandbox_volume_pull.',
+    inputSchema: { volume: volumeRef, ref: refSchema },
+    outputSchema: { volume: z.string(), head_commit_id: z.string(), restored: z.string() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume, ref }) => {
+    try {
+      const c = await (await openVol(volume)).restore(ref);
+      return { content: [text(`${volume} head → ${c.id} (restored ${ref})`)], structuredContent: { volume, head_commit_id: c.id, restored: ref } };
+    } catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_fork', {
+    title: 'Fork volume',
+    description: 'Create a new volume starting at a commit or tag (default head) of another. No bytes are copied.',
+    inputSchema: {
+      volume: volumeRef,
+      name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
+      at: refSchema.optional(),
+    },
+    outputSchema: { id: z.string(), name: z.string(), forked_from: z.string() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume, name, at }) => {
+    try {
+      const f = await (await openVol(volume)).fork(name, { at });
+      return { content: [text(`forked ${volume}${at ? `@${at}` : ''} → ${f.name} (${f.id})`)], structuredContent: { id: f.id, name: f.name, forked_from: volume } };
+    } catch (e) { return errResult(e); }
+  });
+
+  const mountPathSchema = z.string().min(2).max(255).regex(/^\//, 'absolute mount path').describe('Where the volume is mounted in the sandbox, e.g. /data.');
+
+  if (enabled('write')) server.registerTool('sandbox_volume_commit', {
+    title: 'Commit a sandbox volume mount',
+    description:
+      "Commit a mounted volume's changes now and wait until they are durable. Mounts also commit on their "
+      + 'own every few seconds and when the sandbox stops; call this when another sandbox must see the '
+      + 'writes right away. If someone else committed meanwhile, changes merge per file (last writer wins) '
+      + 'and the result lists what was replaced.',
+    inputSchema: {
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),
+      mount_path: mountPathSchema,
+    },
+    outputSchema: { sandbox_id: z.string(), mount_path: z.string(), ...commitShape },
+    annotations: { destructiveHint: false, idempotentHint: true },
+  }, async ({ sandbox_id, mount_path }) => {
+    const notes: string[] = [];
+    let id: string | undefined;
+    try {
+      ({ id } = await resolveSandbox(sandbox_id, 'fs-write', notes));
+      const r = await new Sandbox(client, id).volumes.get(mount_path).commit();
+      return {
+        content: [text([...notes.map((n) => `[${n}]`), ...commitLines(`committed ${mount_path}`, r)].join('\n'))],
+        structuredContent: { sandbox_id: id, mount_path, ...commitOut(r) },
+      };
+    } catch (e) { return toolError(e, id); }
+  });
+
+  if (enabled('write')) server.registerTool('sandbox_volume_pull', {
+    title: 'Pull latest into a sandbox volume mount',
+    description:
+      "Commit the mount's pending changes, then switch it to the volume's latest head so the sandbox sees "
+      + 'what others committed. Fails with volume_busy (listing the processes) while any process holds a '
+      + 'file open or has its working directory on the mount — stop them or cd out, then retry.',
+    inputSchema: {
+      sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),
+      mount_path: mountPathSchema,
+    },
+    outputSchema: { sandbox_id: z.string(), mount_path: z.string(), mounted_commit_id: z.string(), generation: z.number() },
+    annotations: { destructiveHint: false },
+  }, async ({ sandbox_id, mount_path }) => {
+    const notes: string[] = [];
+    let id: string | undefined;
+    try {
+      ({ id } = await resolveSandbox(sandbox_id, 'fs-write', notes));
+      const r = await new Sandbox(client, id).volumes.get(mount_path).pull();
+      const lines = notes.map((n) => `[${n}]`);
+      if (r.commit) lines.push(...commitLines(`committed pending changes on ${mount_path}`, r.commit));
+      lines.push(`${mount_path} now at ${r.mounted_commit_id} (head ${r.head_commit_id}, generation ${r.generation})`);
+      return {
+        content: [text(lines.join('\n'))],
+        structuredContent: { sandbox_id: id, mount_path, mounted_commit_id: r.mounted_commit_id, generation: r.generation },
+      };
+    } catch (e) { return toolError(e, id); }
   });
 
   return server;
