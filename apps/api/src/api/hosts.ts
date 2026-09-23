@@ -16,7 +16,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -4445,7 +4445,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // (cold-boots failing across MANY distinct templates → drain) from a
       // single bad image (failures all on one template → don't drain).
       const [fs] = origCmd?.sandboxId
-        ? await db.select({ templateId: sandboxes.templateId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
+        ? await db.select({ templateId: sandboxes.templateId, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
         : [undefined as any];
       // A guest-address conflict is a PLACEMENT problem, not a defect: this host
       // cannot serve this box, another one can, and the S3 stop-snap restores
@@ -4462,6 +4463,36 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Stack as a production Error from EITHER row.
       const tenantFault = isBuildOp(origCmd?.op)
         && isTenantBuildFault(body.sandboxStateUpdate.errorMessage, (body.result as any)?.buildLogs);
+      // AND THE SAME RULE THE cmd_failed ARM ABOVE ALREADY APPLIES. That arm asks
+      // isBenignCommandFailure and files 'warn'; this one never asked, so ONE
+      // command failure produced a benign cmd_failed AND a paging failed_start —
+      // the two gates in this handler disagreeing about the same request.
+      // Measured on prod 2026-09-22: a start that lost the race to its own
+      // delete filed cmd_failed_benign/warn here and failed_start/error there.
+      //
+      // Severity, not kind: the row still says failed_start, because the boot
+      // really did not happen and the timeline should say so. What changes is
+      // who is woken — and, just as load-bearing, the host-drain count in
+      // reconciler.ts reads `kind='failed_start' AND severity='error'`, so an
+      // error row for a sandbox somebody deliberately deleted votes to cordon a
+      // healthy host. That is the same reasoning start_replace_needed already
+      // uses one line up.
+      //
+      // A resume that fails on a vanished jail path has TWO causes wearing one
+      // message (see isVanishedJailResume, buildRetry.ts):
+      //   - the sandbox was DELETED out from under a queued start — nobody
+      //     wanted that boot, nothing is lost;
+      //   - the stop never wrote stop-meta.json because push_snap was timing
+      //     out. The sandbox is alive, left 'failed-start', and its owner can
+      //     no longer resume it.
+      // Prod 2026-09-23: twelve of these in twelve hours and NOT ONE was
+      // deleted. Judging on the message alone would have silenced every one, so
+      // the deleted_at check IS the point of this line — do not drop it to
+      // "simplify" the condition.
+      const benignStart =
+        isBenignCommandFailure(origCmd?.op, body.sandboxStateUpdate.errorMessage)
+        || (isVanishedJailResume(origCmd?.op, body.sandboxStateUpdate.errorMessage)
+            && fs?.deletedAt != null);
       // internal_ip STAYS. Clearing it here erased the one field the re-placement
       // needs: /resume decides whether to migrate off this host with
       // `!!sbx.internalIp && ...` (ipHeldByLiveNeighbour, api/sandboxes.ts), so a
@@ -4483,7 +4514,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId,
         sandboxId: body.sandboxStateUpdate.sandboxId,
         kind: ipConflict ? 'start_replace_needed' : 'failed_start',
-        severity: (ipConflict || tenantFault) ? 'warn' : 'error',
+        severity: (ipConflict || tenantFault || benignStart) ? 'warn' : 'error',
         message: body.sandboxStateUpdate.errorMessage ?? 'sandbox failed to start (no detail)',
         context: { op: origCmd?.op, commandId: origCmd?.id, templateId: fs?.templateId ?? null, errorMessage: body.sandboxStateUpdate.errorMessage },
       });

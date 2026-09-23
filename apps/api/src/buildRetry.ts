@@ -286,6 +286,30 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // Narrow on purpose — it must name the vanished JAIL PATH. A resize2fs that
   // fails for any other reason (ENOSPC, a corrupt fs) is still a real failure
   // that cost a user their sandbox.
+  //
+  // START IS DELIBERATELY NOT IN THIS LIST, and the reason is worth keeping.
+  // A start can fail with the identical "no such file" shape:
+  //
+  //   read stop-meta: open /var/platinum/data/vms/sbx_.../stop-snap/stop-meta.json:
+  //   no such file or directory
+  //
+  // and it has TWO causes that this function cannot tell apart, because it sees
+  // only an op and a string:
+  //
+  //   BENIGN  prod 2026-09-22 21:36:51 — a box created, stopped, started and
+  //           deleted inside four seconds. delete and start were enqueued in the
+  //           same second, delete ran first and removed the jail. Nobody wanted
+  //           that start.
+  //   REAL    prod 2026-09-23 — 12 starts failed with this message in 12 hours
+  //           and NOT ONE of their sandboxes was deleted; every one was left
+  //           'failed-start'. push_snap was timing out under disk pressure, so
+  //           the stop never wrote stop-meta.json at all. Those are customers
+  //           who can no longer resume their sandbox.
+  //
+  // Adding start here would have silenced all twelve. The difference is not in
+  // the message, it is in whether the sandbox still exists — so the judgement
+  // belongs at the call site that can read deleted_at (see api/hosts.ts), and
+  // this function stays honest about what it can actually know.
   if (op === 'sandbox.create' || op === 'sandbox.restore_clone' || op === 'sandbox.fork') {
     if (/no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg)) return true;
   }
@@ -342,6 +366,20 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
  * subject that has already gone away. A deferred delete still needs delivery
  * after the earlier command drains; this function is observability-only.
  */
+/**
+ * The vanished-jail SHAPE for a resume, and nothing more. A true answer means
+ * only "the jail this start needed is gone" — which is benign when the sandbox
+ * was deleted and a real lost-resume when it was not. The caller MUST establish
+ * which; on its own this is not permission to stay silent. Split out of
+ * isBenignCommandFailure after that distinction cost twelve silenced failures.
+ */
+export function isVanishedJailResume(op?: string | null, errorMessage?: string | null): boolean {
+  const msg = errorMessage ?? '';
+  if (!msg) return false;
+  if (op !== 'sandbox.start' && op !== 'sandbox.resume') return false;
+  return /no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg);
+}
+
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
   return op === 'sandbox.delete'
     && /deferred: another command is still executing/i.test(errorMessage ?? '');
